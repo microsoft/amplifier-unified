@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -238,7 +239,7 @@ def test_complete_validation_keeps_two_readers_and_hashes_every_member(tmp_path,
     active, maximum, starts = 0, 0, 0
     hashed = []
 
-    def digest(path):
+    def digest(path, *, check_cancelled=None):
         nonlocal active, maximum, starts
         with lock:
             starts += 1
@@ -248,7 +249,7 @@ def test_complete_validation_keeps_two_readers_and_hashes_every_member(tmp_path,
         try:
             if ordinal <= 2:
                 first_pair.wait(timeout=5)
-            result = original(path)
+            result = original(path, check_cancelled=check_cancelled)
             with lock:
                 hashed.append(path.relative_to(source).as_posix())
             return result
@@ -273,7 +274,8 @@ def test_member_failure_waits_for_second_reader_and_preserves_first_error(tmp_pa
     release_second, finished = threading.Event(), threading.Event()
     starts, errors = [], []
 
-    def verify(path, entry):
+    def verify(path, entry, *, check_cancelled=None):
+        assert check_cancelled is None
         starts.append(path.name)
         if path.name == "first":
             assert second_started.wait(5)
@@ -314,7 +316,8 @@ def test_traversal_failure_settles_earlier_read_and_keeps_serial_error_order(tmp
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     errors = []
 
-    def verify(path, entry):
+    def verify(path, entry, *, check_cancelled=None):
+        assert check_cancelled is None
         started.set()
         assert release.wait(5)
         if reader_fails:
@@ -358,3 +361,219 @@ def test_parallel_validation_still_refuses_linked_member_with_identical_bytes(tm
         pytest.skip("filesystem does not permit fixture link creation")
     with pytest.raises(ValueError, match="regular, unlinked"):
         bundles.validate_bundle(source, expected_sha256=digest)
+
+
+@pytest.mark.parametrize("cancel_after_reads", [None, 0, 1, 2])
+def test_checked_hash_stops_at_a_chunk_boundary_and_closes_its_input(
+        tmp_path, monkeypatch, cancel_after_reads):
+    path = tmp_path / "large-member"
+    body = b"a" * (2 * 1024 * 1024) + b"last bytes"
+    path.write_bytes(body)
+    opened, reads = [], []
+    cancelled = threading.Event()
+    if cancel_after_reads == 0:
+        cancelled.set()
+    original_open = Path.open
+
+    class Reader:
+        def __init__(self, stream):
+            self.stream = stream
+            opened.append(stream)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def read(self, size):
+            reads.append(size)
+            value = self.stream.read(size)
+            if len(reads) == cancel_after_reads:
+                cancelled.set()
+            return value
+
+    def checked_open(current, *args, **kwargs):
+        stream = original_open(current, *args, **kwargs)
+        return Reader(stream) if current == path else stream
+
+    def check_cancelled():
+        if cancelled.is_set():
+            raise InterruptedError("hash cancelled")
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    if cancel_after_reads is None:
+        assert bundles._digest(path, check_cancelled=check_cancelled) == hashlib.sha256(body).hexdigest()
+        assert len(reads) == 4  # Three bounded pieces and EOF.
+    else:
+        with pytest.raises(InterruptedError, match="hash cancelled"):
+            bundles._digest(path, check_cancelled=check_cancelled)
+        assert len(reads) == cancel_after_reads
+    assert all(size == 1024 * 1024 for size in reads)
+    assert len(opened) == 1 and opened[0].closed
+    with original_open(path, "rb") as stream:
+        assert stream.read() == body
+
+
+@pytest.mark.parametrize("cancel_after_reads", [None, 0, 1, 2])
+def test_checked_copy_does_not_write_the_chunk_that_observed_cancellation(cancel_after_reads):
+    body = b"b" * (2 * 1024 * 1024) + b"last bytes"
+    reads = []
+    cancelled = threading.Event()
+    if cancel_after_reads == 0:
+        cancelled.set()
+
+    class Incoming(io.BytesIO):
+        def read(self, size):
+            reads.append(size)
+            value = super().read(size)
+            if len(reads) == cancel_after_reads:
+                cancelled.set()
+            return value
+
+    def check_cancelled():
+        if cancelled.is_set():
+            raise InterruptedError("copy cancelled")
+
+    incoming, outgoing = Incoming(body), io.BytesIO()
+    if cancel_after_reads is None:
+        bundles._copy_member(incoming, outgoing, len(body), check_cancelled=check_cancelled)
+        assert outgoing.getvalue() == body
+        assert len(reads) == 4
+    else:
+        with pytest.raises(InterruptedError, match="copy cancelled"):
+            bundles._copy_member(incoming, outgoing, len(body), check_cancelled=check_cancelled)
+        assert len(reads) == cancel_after_reads
+        assert outgoing.getvalue() == body[:max(0, cancel_after_reads - 1) * 1024 * 1024]
+    assert all(size == 1024 * 1024 for size in reads)
+
+
+def test_checked_copy_retains_declared_size_refusal_before_writing_excess():
+    body = b"c" * (1024 * 1024) + b"excess"
+    outgoing = io.BytesIO()
+    with pytest.raises(ValueError, match="exceeds its declared size"):
+        bundles._copy_member(io.BytesIO(body), outgoing, 1024 * 1024, check_cancelled=lambda: None)
+    assert outgoing.getvalue() == body[:1024 * 1024]
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "first-reader-error", "cleanup-error"])
+def test_archive_cancellation_joins_real_readers_before_waiting_for_owned_cleanup(
+        tmp_path, monkeypatch, outcome):
+    source, value, _ = fixture_bundle(tmp_path)
+    for name in ("second", "third"):
+        path = source / name
+        path.write_bytes(name.encode())
+        path.chmod(0o644)
+        value["files"].append({"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                               "size": path.stat().st_size, "mode": 0o644})
+    (source / bundles.MANIFEST).write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+    source_before = {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()}
+    archive = tmp_path / "host.zip"
+    archive_hash = archive_bundle(source, archive)
+    destination = tmp_path / "stage"
+    kept = tmp_path / "kept"
+    kept.write_bytes(b"unrelated installation")
+    first, second = destination / value["python"], destination / "second"
+    started = {first: threading.Event(), second: threading.Event()}
+    releases = {first: threading.Event(), second: threading.Event()}
+    first_read_finished, cleanup_started = threading.Event(), threading.Event()
+    release_cleanup, finished, cancelled = threading.Event(), threading.Event(), threading.Event()
+    opened, errors, cleaned = [], [], []
+    original_open, original_members, original_remove = Path.open, bundles._members, bundles.shutil.rmtree
+
+    class Reader:
+        def __init__(self, path, stream):
+            self.path, self.stream = path, stream
+            opened.append((path, stream))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def read(self, size):
+            started[self.path].set()
+            assert releases[self.path].wait(10), "test did not release its owned reader"
+            try:
+                if self.path == first and outcome == "first-reader-error":
+                    raise OSError("first member read failed")
+                return self.stream.read(size)
+            finally:
+                if self.path == first:
+                    first_read_finished.set()
+
+    def checked_open(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        return Reader(path, stream) if path in started and args == ("rb",) else stream
+
+    def ordered_members(folder, wanted):
+        if folder == destination:
+            for name in (value["python"], "second", "third"):
+                yield name, folder / name, wanted[name]
+        else:
+            yield from original_members(folder, wanted)
+
+    def check_cancelled():
+        if cancelled.is_set():
+            raise InterruptedError("preparation cancelled")
+
+    def remove(path):
+        assert path == destination
+        assert len(opened) == 2 and all(stream.closed for _, stream in opened)
+        cleaned.append(path)
+        cleanup_started.set()
+        assert release_cleanup.wait(10), "test did not release its owned cleanup"
+        if outcome == "cleanup-error":
+            raise PermissionError("owned stage cleanup refused")
+        original_remove(path)
+
+    def stage():
+        try:
+            bundles.stage_archive(archive, destination, expected_archive_sha256=archive_hash,
+                                  expected_sha256=digest, target=value["target"],
+                                  check_cancelled=check_cancelled)
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    monkeypatch.setattr(bundles, "_members", ordered_members)
+    monkeypatch.setattr(bundles.shutil, "rmtree", remove)
+    caller = threading.Thread(target=stage)
+    caller.start()
+    try:
+        assert all(event.wait(10) for event in started.values())
+        cancelled.set()
+        releases[first].set()
+        assert first_read_finished.wait(10)
+        assert not cleanup_started.wait(0.05) and not finished.is_set()
+        assert destination.exists()
+        releases[second].set()
+        assert cleanup_started.wait(10)
+        assert not finished.wait(0.05)
+    finally:
+        for event in releases.values():
+            event.set()
+        release_cleanup.set()
+        caller.join(timeout=10)
+    assert not caller.is_alive()
+    assert cleaned == [destination] and len(errors) == 1
+    if outcome == "cleanup-error":
+        assert isinstance(errors[0], PermissionError)
+        assert str(errors[0]) == "owned stage cleanup refused"
+        assert isinstance(errors[0].__context__, InterruptedError)
+        assert destination.exists()  # No successful cleanup or retry is invented.
+    elif outcome == "first-reader-error":
+        assert isinstance(errors[0], OSError) and str(errors[0]) == "first member read failed"
+        assert not destination.exists()
+    else:
+        assert isinstance(errors[0], InterruptedError) and str(errors[0]) == "preparation cancelled"
+        assert not destination.exists()
+    assert {path for path, _ in opened} == {first, second}
+    assert all(stream.closed for _, stream in opened)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == archive_hash
+    assert {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()} == source_before
+    assert kept.read_bytes() == b"unrelated installation"

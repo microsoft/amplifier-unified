@@ -3,10 +3,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script src="/browser-entry.js" defer></script>
+<script type="module" src="/reset-status.js"></script>
 <title>Open from Windows - Amplifier</title>
 <link rel="stylesheet" href="/app-pages.css">
 </head><body><main>
 <h1>Open Amplifier on Windows</h1>
+<section id="reset-outcome" aria-label="Start fresh result" hidden></section>
 <p id="entry-status" role="status">__REOPEN__</p>
 <p>No Windows password or Hello PIN is needed for this local sign-in.</p>
 <details><summary>Using another device?</summary><p>Open this host’s configured remote HTTPS address and sign in with your Amplifier username and password, not your Windows password or Hello PIN. Remote access must be configured first; follow the <a href="https://github.com/microsoft/amplifier-unified/blob/main/docs/DEPLOYMENT.md#windows-host-reach-unified-from-another-device" target="_blank" rel="noopener noreferrer">Windows deployment steps</a>. Do not continue past a certificate warning. Remote sign-in is separate from connecting a device or granting browser access.</p></details>

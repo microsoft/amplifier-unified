@@ -136,6 +136,27 @@ def _write_scope_violations(filename, source):
                    and call.func.value.attr=='journal'
                    and isinstance(call.func.value.value,ast.Name)
                    and call.func.value.value.id=='self'}
+    # Removal writes Setup's private operation journal, not AppService state.
+    # Admit only its exact local module binding; a reused/shadowed name is not proof.
+    setup_journal_calls=set()
+    for function in tree.body if filename=='consumer_uninstall.py' else ():
+        if not isinstance(function,ast.AsyncFunctionDef) or function.name!='remove':continue
+        imports=[(node,alias) for node in ast.walk(function)
+                 if isinstance(node,(ast.Import,ast.ImportFrom)) for alias in node.names
+                 if (alias.asname or alias.name.split('.')[0])=='operations']
+        if len(imports)!=1:continue
+        node,alias=imports[0]
+        if (node is not function.body[0] or not isinstance(node,ast.ImportFrom)
+                or node.level!=1 or node.module is not None
+                or alias.name!='consumer_setup_operations' or alias.asname!='operations'):continue
+        if any(isinstance(node,ast.Name) and node.id=='operations' and not isinstance(node.ctx,ast.Load)
+               or isinstance(node,ast.arg) and node.arg=='operations'
+               or isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda)) and node is not function
+               for node in ast.walk(function)):continue
+        setup_journal_calls.update(call for call in ast.walk(function)
+            if isinstance(call,ast.Call) and isinstance(call.func,ast.Attribute)
+            and call.func.attr=='_save' and isinstance(call.func.value,ast.Name)
+            and call.func.value.id=='operations')
     violations=[]
     for function in ast.walk(tree):
         if not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
@@ -145,7 +166,7 @@ def _write_scope_violations(filename, source):
             keys={kw.arg for kw in call.keywords}
             if method in {'_publish','_save','_publish_progress'} and 'session_ids' not in keys:
                 if filename=='service.py' and function.name in boundaries:continue
-                if call in journal_calls:continue
+                if call in journal_calls or call in setup_journal_calls:continue
                 if (function in file_writers and method=='_publish'
                         and isinstance(call.func.value,ast.Name) and call.func.value.id=='self'):continue
                 violations.append(f'{filename}:{call.lineno}: {method} has no scope')
@@ -186,6 +207,24 @@ def test_scope_scanner_distinguishes_operation_journal_owner(filename,owner,func
     # through the enclosing method. Only the exact journal call is exempt.
     nested='        def ingest():\n    ' if function=='observe' else ''
     source=f'class {owner}:\n    def {function}(self):\n{nested}        {receiver}.{method}()\n'
+    assert bool(_write_scope_violations(filename,source)) is not allowed
+
+
+@pytest.mark.parametrize('filename,function,imported,receiver,method,rebind,allowed', [
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','operations','_save','',True),
+    ('another_module.py','remove','from . import consumer_setup_operations as operations','operations','_save','',False),
+    ('consumer_uninstall.py','another_method','from . import consumer_setup_operations as operations','operations','_save','',False),
+    ('consumer_uninstall.py','remove','from . import service as operations','operations','_save','',False),
+    ('consumer_uninstall.py','remove','from elsewhere import consumer_setup_operations as operations','operations','_save','',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','self','_save','',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','self.service','_save','',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','operations','_publish','',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','operations','_save_full','',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','operations','_save','    operations = service\n',False),
+    ('consumer_uninstall.py','remove','from . import consumer_setup_operations as operations','operations','_save','    from . import service as operations\n',False),
+])
+def test_scope_scanner_distinguishes_setup_journal_module(filename,function,imported,receiver,method,rebind,allowed):
+    source=f'async def {function}(root, saved):\n    {imported}\n{rebind}    {receiver}.{method}(root, saved)\n'
     assert bool(_write_scope_violations(filename,source)) is not allowed
 
 

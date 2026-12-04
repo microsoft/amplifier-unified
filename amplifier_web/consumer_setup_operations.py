@@ -94,7 +94,7 @@ def _result(saved, *, status=None, message=None, **extra):
 
 
 def _finished(saved):
-    return saved.get("phase") in {"ready", "installed", "rolled-back"} or (
+    return (saved.get("operationType") == "remove" and saved.get("phase") == "removed") or saved.get("phase") in {"ready", "installed", "rolled-back"} or (
         saved.get("kind") == "consumer" and saved.get("phase") == "failed" and not saved.get("repair"))
 
 
@@ -368,6 +368,8 @@ async def discover(destination):
             if not _finished(saved):
                 return await observe({"id": saved.get("id"), "root": str(current_root)})
         found["canRepair"] = True
+        if found.get("removed") is True:
+            return found  # No removed program may be executed as health proof.
         # Discovery runs in the separately verified installer. Do not execute
         # the old launcher merely to decide whether its program needs repair.
         from . import installation_health, deployment_service as services
@@ -394,7 +396,11 @@ def online_confirmation(found):
     root = installation._root(found["root"])
     saved = read(root / RECORD) if os.path.lexists(root / RECORD) else None
     home = found.get("home")
-    channel = read_saved(Path(home)) or DEFAULT if home else DEFAULT
+    if found.get("removed") is True:
+        from .consumer_uninstall import retained
+        channel = retained(root)["removal"].get("releaseChannel") or DEFAULT
+    else:
+        channel = read_saved(Path(home)) or DEFAULT if home else DEFAULT
     if saved and not _finished(saved) and saved.get("releaseChannel"):
         channel = saved["releaseChannel"]
     return {"channel": channel, "operation": _fingerprint(saved) if saved is not None else None}
@@ -532,6 +538,8 @@ async def prepare(value):
                      "version": payload["version"], "revision": payload["revision"],
                      "home": found["home"], "launcher": found["launcher"],
                      **({"releaseChannel": value["releaseChannel"]} if "releaseChannel" in value else {})}
+            if found.get("removed") is True:
+                saved["reinstall"] = True
             folder = installation.repair_folder(root, saved["id"])
             folder.mkdir(mode=0o700)
             if prior:
@@ -539,7 +547,8 @@ async def prepare(value):
             _save(root, saved)
             try:
                 repair = await installation.prepare_repair(payload["archive"], root, saved["id"],
-                    **{key: payload[key] for key in ("delivery", "revision", "version", "target")})
+                    **{key: payload[key] for key in ("delivery", "revision", "version", "target")},
+                    **({"removed": prior} if saved.get("reinstall") else {}))
                 prepared = {**saved, "phase": "prepared", "repair": repair, "network": repair["network"],
                             "message": "Ready to replace Amplifier's program files and keep your chats."}
                 _save(root, prepared)
@@ -656,7 +665,7 @@ async def activate(operation, *, expected=None):
         _require_online(expected, saved)
         if saved["phase"] not in {"prepared", "waiting"}:
             return await observe(operation)
-        if saved["kind"] in {"script", "consumer"}:
+        if saved["kind"] in {"script", "consumer"} and not saved.get("reinstall"):
             state = installation_health.service_state(Path(saved["home"]))
             if state == "running":
                 # This explicit Update action can pause the selected idle host
@@ -687,7 +696,7 @@ async def activate(operation, *, expected=None):
             if saved["kind"] == "consumer":
                 installation.replace_prepared(root, saved["id"], saved["repair"])
                 service = (await _start(saved["launcher"]) if saved["startup"] else
-                           {"requested": False, "registered": True, "ready": False})
+                           {"requested": False, "registered": not saved.get("reinstall", False), "ready": False})
             elif saved["kind"] == "script":
                 outcome = await adoption.activate_existing(root, startup=saved["startup"])
                 service = {"requested": saved["startup"], "registered": True,
@@ -713,6 +722,11 @@ async def observe(operation):
     from . import consumer_adoption as adoption
     from .consumer_setup import _observe
     root, saved = _handle(operation)
+    if saved.get("operationType") == "remove":
+        from .consumer_uninstall import result, retained
+        if saved["phase"] == "removed":
+            retained(root, saved=saved)
+        return result(saved)
     privacy = saved.get("sharedFolderPrivacy", {})
     if (saved["phase"] in {"preparing", "stopping", "activating", "starting", "securing-shared-folder"}
             or not isinstance(privacy, dict) or privacy.get("status") in {"started", "unknown"}):
@@ -981,6 +995,17 @@ async def request(value):
     if os.name == "nt":
         from .windows_consumer_adoption import request as windows_request
         return await windows_request(value)
+    if action in {"remove-plan", "remove", "remove-observe"}:
+        from . import consumer_uninstall
+        if action == "remove-plan" and set(value) == {"schemaVersion", "action", "root"}:
+            return consumer_uninstall.plan(value["root"])
+        if action == "remove-observe" and set(value) == {"schemaVersion", "action", "root", "plan"}:
+            return await consumer_uninstall.observe_plan(value["root"], value["plan"])
+        required = {"schemaVersion", "action", "root", "plan", "deleteData"}
+        if action == "remove" and required <= set(value) <= required | {"deleteDataConfirmation"}:
+            return await consumer_uninstall.remove(value["root"], value["plan"],
+                delete_data=value["deleteData"], confirmation=value.get("deleteDataConfirmation"))
+        raise ValueError("Choose the exact offered removal plan and data option.")
     if action == "discover" and set(value) == {"schemaVersion", "action", "destination"}:
         return await discover(value["destination"])
     if action == "prepare":

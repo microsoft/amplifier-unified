@@ -31,6 +31,8 @@ class Management:
         self.placement_snapshots={}
         self.cleanup_review=None
         self.preference_reset_review=None
+        self.clean_start_review=None
+        self.clean_start_active=None
         self.draft_default_tasks={}
         self.after_publication=[]
         pending_refresh=[session['id'] for session in service.state.get('sessions',[]) if session.get('configurationPending')]
@@ -534,10 +536,11 @@ class Management:
             while len(results) > 100:
                 results.pop(next(iter(results)))
 
-    def preference_reset_ready(self, command_id, operation):
+    def preference_reset_ready(self, command_id, operation, *, scope='preferences'):
         """Stage the reset outcome inside its preference owner's transaction."""
         self.service.state['maintenance'] = {'phase': 'ready', 'operationId': operation,
-            'scope': 'preferences', 'detail': 'Preferences reset. Chats, connections and installation settings were kept.'}
+            'scope': scope, 'detail': ('Start fresh completed. The named settings and local access were cleared; chats and installed software were kept.' if scope == 'cleanStart'
+                else 'Preferences reset. Chats, connections and installation settings were kept.')}
         self.service.state['management'] = {'phase': 'ready', 'operation': 'maintenance.reset', 'error': None}
         previous = self.service.state.setdefault('actionStatus', {}).get('maintenance.reset', {})
         if previous.get('commandId') == command_id:

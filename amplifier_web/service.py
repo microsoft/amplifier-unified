@@ -239,7 +239,7 @@ ACTION_DEFINITIONS = {
     "maintenance.backup": ("Back up shared session files, app settings, artifacts and receipts",schema()),
     "maintenance.canonicalizeBundleReferences": ("Preview or repair legacy Work chat IDs to work without replacing bundles or replaying messages", schema({"apply": {"type": "boolean"}})),
     "maintenance.restoreResource": ("Restore missing saved content from an exact hash-matching JSON value without replaying tools",schema({"id":string(64),"value":{"type":"object"}},["id","value"])),
-    "maintenance.reset": ("Preview or reset selected app data. Preferences is a separate scope, requiring the same client's unchanged preview token; it keeps chats, connections and installation settings.",schema({"parts":{"type":"array","items":{"enum":["runtime","cache","settings","conversations","preferences"]}},"apply":{"type":"boolean"},"confirmation":string(20),"confirmationToken":string(32)},["parts"])),
+    "maintenance.reset": ("Preview or reset selected app data. Preferences keeps connections. Start fresh clears only its named settings and access, keeping chats and installed software; it requires the same client's unchanged preview and explicit shared-home consent.",schema({"parts":{"type":"array","items":{"enum":["runtime","cache","settings","conversations","preferences","cleanStart"]}},"apply":{"type":"boolean"},"confirmation":string(20),"confirmationToken":string(32),"operationId":string(32),"sharedHome":{"type":"boolean"}},["parts"])),
     "maintenance.resetCleanup": ("Retry older successful reset recovery cleanup without repeating the reset",schema({},[])),
     "maintenance.repair": ("Repair runtime dependency installation while idle",schema()),
     "maintenance.repairInfo": ("Read this installation's supported repair entry without starting repair",schema({},[])),
@@ -2001,7 +2001,7 @@ class AppService:
         finally:
             self.worktrees.release_creation(reservation)
 
-    def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings):
+    def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings, *, scope='preferences'):
         """Commit selected preference records and their outcome together.
 
         Caller holds the service lock and the existing reset lease. Notifications
@@ -2010,6 +2010,8 @@ class AppService:
         """
         keys = {'settings', 'notificationSettings', 'maintenance', 'management',
                 'actionStatus', 'managementResults'}
+        if scope == 'cleanStart':
+            keys.update({'setup', 'smartTools'})
         before = {key: copy.deepcopy(self.state[key]) for key in keys if key in self.state}
         previous_revision = self.state['revision']
         depth = getattr(self.shell, '_transaction_depth', 0)
@@ -2024,13 +2026,16 @@ class AppService:
                 settings.update(suggestedMessages=False,
                     suggestedMessagesRevision=expected['suggestions']['revision'] + 1)
             self.state['notificationSettings'] = notification_settings
-            manager.preference_reset_ready(command_id, operation)
+            if scope == 'cleanStart':
+                settings.update(preferredVoice='gpt-live-1', fallbackVoice='gpt-realtime-2.1', bundle='work')
+                self.state['setup'] = {}
+            manager.preference_reset_ready(command_id, operation, scope=scope)
             self._publish_changes(globals=keys)
         except BaseException:
             self.db.rollback()
             row = self.db.execute("SELECT value FROM state_records WHERE kind='global' AND id='maintenance'").fetchone()
             durable = json.loads(row[0])['value'] if row else {}
-            committed = (durable.get('phase') == 'ready' and durable.get('scope') == 'preferences'
+            committed = (durable.get('phase') == 'ready' and durable.get('scope') == scope
                          and durable.get('operationId') == operation)
             if not committed:
                 for key in keys:
@@ -4288,7 +4293,7 @@ class AppService:
                     values += ({'recovery': self.management.recovery_admission_binding(target)},)
                 elif action == 'history.cleanup':
                     values += ({'origin': origin, 'callerSessionId': caller_session_id},)
-                elif action == 'maintenance.reset' and 'preferences' in args.get('parts', []):
+                elif action == 'maintenance.reset' and set(args.get('parts', [])) & {'preferences', 'cleanStart'}:
                     values += ({'origin': origin, 'callerSessionId': caller_session_id,
                                 'clientId': self.clients.current.get()},)
                 pending.append((self.management.command, values))

@@ -11,6 +11,12 @@ from .auth import with_history_scope
 
 @web.middleware
 async def client_context(request, handler):
+    from .clean_start_reset import RESULT_PATH
+    import re
+    if request.method == 'GET' and re.fullmatch(re.escape(RESULT_PATH) + r'[a-f0-9]{32}', request.path):
+        # Its exact proof is checked in the result reader. Observation cannot
+        # attach/reconcile a client or restore an authenticated view.
+        return await handler(request)
     if request.path == '/api/connections/v1' or request.path.startswith('/api/connections/v1/'):
         # Device enrollment is independent of conversation/view attachment.
         return await handler(request)

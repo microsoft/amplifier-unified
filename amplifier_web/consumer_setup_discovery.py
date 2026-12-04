@@ -368,6 +368,9 @@ def _discover(destination, *, reserved=False):
     if not exists:
         if state != "absent":
             raise ValueError("Another service registration already uses Amplifier's name.")
+        if fresh is None and os.path.lexists(destination / "consumer-setup-operation.json"):
+            from .consumer_uninstall import rediscover
+            return rediscover(destination)
         if fresh is None and destination.exists() and any(destination.iterdir()):
             raise ValueError("This installation folder already contains files. Keep them and choose its existing setup or recovery.")
         info = parent.stat()

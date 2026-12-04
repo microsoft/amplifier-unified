@@ -88,6 +88,17 @@ class Notifications:
         from .reset_retention import _sync_directory
         _sync_directory(self.path.parent)
         return result
+    def clean_start(self, expected):
+        """Clear only this owner's named presentation and delivery settings."""
+        if self.reset_snapshot() != expected:
+            raise ValueError('Notification settings changed. Preview Start fresh again.')
+        if not expected['present']:
+            return self.public()
+        result = self.save({**PRESENTATION_DEFAULTS, 'enabled': False,
+            'server': 'https://ntfy.sh', 'topic': '', 'token': ''}, expected=expected)
+        from .reset_retention import _sync_directory
+        _sync_directory(self.path.parent)
+        return result
     async def send(self,session,generation):
         identity=generation.get('generation_id')
         if not identity or identity in self.sent:return

@@ -577,7 +577,9 @@ def run():
             print("CLI PATH: setup integration finished", flush=True)
             first = launcher(root, "--no-open")
             report["firstStart"] = first
-            state, status = task_facts(home), cli(root, "service", "status", "--json")
+            # Use the product's ordinary readiness read after Start, not one
+            # two-second sample. This observes the original host; it does not start again.
+            state, status = task_facts(home), cli(root, "service", "status", "--wait", "60", "--json")
             if first["exitCode"] or not running(state) or not healthy(status):
                 log = home / "config/services/task-output.log"
                 from amplifier_web.runtime_environment import receipt_directory
@@ -671,7 +673,7 @@ def run():
             passed(7, launcher=second)
 
             begin(8)
-            state, status = task_facts(home), cli(root, "service", "status", "--json")
+            state, status = task_facts(home), cli(root, "service", "status", "--wait", "60", "--json")
             after_port, after_folders = windows_installation.saved_port(home), releases(root)
             # The failure handler saves these facts even when passed(8) is not reached.
             verification = dict(task=state, serviceStatus=status,

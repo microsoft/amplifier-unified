@@ -82,11 +82,11 @@ def validate_recipe(value, *, target=None):
     return result
 
 
-def verify_artifact(path, artifact):
+def verify_artifact(path, artifact, *, check_cancelled=None):
     artifact = validate_artifact(artifact)
     path = Path(path)
     if (bundles._regular(path).st_size != artifact["size"]
-            or bundles._digest(path) != artifact["sha256"]):
+            or bundles._digest(path, check_cancelled=check_cancelled) != artifact["sha256"]):
         raise ValueError("Composition artifact differs from the selected release")
     return path
 
@@ -267,12 +267,12 @@ def _read_runtime_manifest(archive):
     return raw, runtime_descriptor(json.loads(raw, object_pairs_hook=bundles._object))
 
 
-def compose(application_archive, runtime_archive, manifest_path, destination, *, recipe):
+def compose(application_archive, runtime_archive, manifest_path, destination, *, recipe, check_cancelled=None):
     """Create one new complete payload; failure removes only that owned stage."""
     recipe = validate_recipe(recipe)
-    application_archive = verify_artifact(application_archive, recipe["application"])
-    runtime_archive = verify_artifact(runtime_archive, recipe["runtime"])
-    manifest_path = verify_artifact(manifest_path, recipe["manifest"])
+    application_archive = verify_artifact(application_archive, recipe["application"], check_cancelled=check_cancelled)
+    runtime_archive = verify_artifact(runtime_archive, recipe["runtime"], check_cancelled=check_cancelled)
+    manifest_path = verify_artifact(manifest_path, recipe["manifest"], check_cancelled=check_cancelled)
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("Composition requires a new destination")
@@ -288,18 +288,22 @@ def compose(application_archive, runtime_archive, manifest_path, destination, *,
         if manifest_path.read_bytes() != expected:
             raise ValueError("Composed inventory differs from the published exact combination")
         bundles.stage_archive(runtime_archive, destination, expected_archive_sha256=recipe["runtime"]["sha256"],
-                              expected_sha256=hashlib.sha256(raw_runtime).hexdigest(), target=recipe["target"])
+                              expected_sha256=hashlib.sha256(raw_runtime).hexdigest(), target=recipe["target"],
+                              check_cancelled=check_cancelled)
         try:
             prefix = destination / site_packages(recipe["target"])
             for row in application["files"]:
+                if check_cancelled is not None:
+                    check_cancelled()
                 path = prefix / bundles._path(row["path"])
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 with package.open(row["path"]) as incoming, path.open("xb") as outgoing:
-                    shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
+                    bundles._copy_member(incoming, outgoing, row["size"], check_cancelled=check_cancelled)
                 path.chmod(row["mode"])
-                bundles._verify_member(path, row)
+                bundles._verify_member(path, row, check_cancelled=check_cancelled)
             (destination / bundles.MANIFEST).write_bytes(expected)
-            bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"], target=recipe["target"])
+            bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"], target=recipe["target"],
+                                    check_cancelled=check_cancelled)
         except BaseException:
             shutil.rmtree(destination)
             raise

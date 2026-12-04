@@ -51,6 +51,107 @@ profiles, other appearance records, connections, access grants, installation and
 TLS identity, update choices, chats, drafts and queues remain outside this scope.
 The older broad recovery command remains a separate explicitly selected path.
 
+### Clean-start Reset
+
+**Start fresh** is a separate choice in the same Reset page. It keeps installed
+software, chats, workspace files, drafts and held input. Before confirmation, the
+host names the exact preferences, saved AI connections, locally held credentials
+and access grants that its existing owners can clear. External provider keys,
+OS permissions, native client credentials and grants held on another host are
+named separately; clearing a local copy does not claim remote revocation.
+
+The request uses `maintenance.reset` with the exclusive `parts: ["cleanStart"]`
+scope. Preview is read-only. If the selected shared settings home also serves
+other Amplifier apps, the person must explicitly include that named shared scope
+and request its updated preview. The confirmation binds the exact originating
+client, operation, choice and owner preimages. Active or unknown work and
+unsupported retirement refuse before credential changes; warm idle workers use
+the existing exact-owner retirement operation. Reset never cancels a conversation
+to make itself admissible. A changed owner or an uncertain issued effect is not
+permission to try the operation again.
+
+The existing reset journal keeps secret-free progress and the hash of a narrow
+result token. It does not keep cleared credentials in a recovery archive. Reset
+signs out browser sessions; the original browser may use that token to read only
+its fixed operation result, including from the normal sign-in page. This does
+not grant sign-in, a new client, state access or another action. An unavailable
+or unknown result remains unknown. The caller never repeats Apply on reconnect.
+When the same journal proves that no settings or access participant began, the
+original client may clear its pending browser receipt and explicitly review a
+new Reset after current work settles. That does not rewrite the original failure
+or imply that idle-runtime retirement completed. Once any participant might have
+acted, the result stays unknown. The existing preference-only Reset remains
+distinct and retains its original
+scope and recovery rules.
+
+A native Reset entry opens the same selected local installation's signed-in Reset
+page. It grants no extra authority to a restricted native viewing connection.
+The native app's ordinary credential and OS-consent owners remain responsible
+for their separately named scopes. A Settings link only navigates; it does not
+preview, confirm or start Reset.
+
+### Per-user removal and retained-data reinstall
+
+The common POSIX removal owner removes the selected consumer host's program
+files and its owned per-user service. It keeps data by default. Its read-only
+`remove-plan` binds the account, original installation and roots, application
+selection, service and exact paths. Confirmation must match that plan. Normal
+stop, native session leases and process checks precede deletion; changed work,
+registration or filesystem identity refuses further effects. Deletion uses pinned
+parent descriptors and does not follow links or cross mounted filesystems.
+
+Removal uses the existing `consumer-setup-operation.json` journal and ordinary
+prior-operation archive. It records intent before effects and preserves an
+uncertain outcome. The external verified bootstrap retains its staged runtime
+through the plan and confirmation, so deletion does not depend on the installed
+launcher continuing to exist. `observe` reads the original operation; when its
+reply was lost before the caller received a handle, `remove-observe` requires the
+original root and exact offered plan. Neither route repeats removal or starts a
+host. Cancellation before confirmation has no removal effects.
+
+The separate, unchecked data choice is deliberately limited: it names present
+local `app.sqlite3`, its WAL/SHM files, and `sessions` entries, excluding any saved
+workspace. The database contains other local app state as well as the chat
+index. This choice is not complete data deletion. Shared history and connection
+files, TLS material, ownership roots and workspace files stay; a workspace stays
+even when Setup originally created its directory. Broader credential, grant,
+history and certificate removal belongs to those existing owners, not a tree
+walk of the shared home.
+
+A completed removal retains the private installation record, roots, application
+pointer witness and update channel. Ordinary Setup recognizes that exact completed
+operation with absent software and service, then creates a distinct reinstall
+operation and archives the removal receipt. It qualifies the replacement through
+the existing payload owner and keeps the retained roots and settings. A stopped
+installation remains stopped unless Start/Open is explicitly chosen. Unknown or
+changed removal evidence does not authorize reinstall or replay. Native callers
+may retire only their stale removal marker after observing the distinct completed
+installation at the same root; unrelated access-setup uncertainty remains.
+The verified online backend also accepts the exact saved installation operation
+for passive observation or an explicit Start. It delegates both to the existing
+Setup operation owner; reopening never repeats a previously admitted Start.
+
+Linux uses the canonical systemd owner. WSL additionally removes only the exact
+account/distribution-bound sign-in keepalive registration, without terminating the
+distribution. Darwin uses the per-user launchd owner and Mac-specific local
+filesystem and ACL checks. The result explicitly reports `scope: per-user-host`
+and `nativeApplicationRemoved: false`: it does not remove a Mac app in
+`/Applications`, its privileged helper, a system-installed Ubuntu package or an
+OS trust entry. Windows retains its separate native removal owner. An unconverted
+script installation without a consumer binding is not admitted by this route.
+Source and temporary-fixture tests do not establish installed platform acceptance;
+actual removal/reinstall acceptance remains pending.
+
+### Shared native software removal
+
+Full native app removal is a separate explicit administrator choice. Its confirmation names that the shared Amplifier application and Installer will become unavailable to every account on this computer. That choice does not authorize removing another account’s data, credentials, drafts, services or running work. Current-user host removal and optional current-user native-settings cleanup remain separate named choices, with keep-data defaults.
+
+The existing native/Installer owners must refuse active app, helper or installation operations and changed identities before removing the exact signed, fixed software bundles. They never terminate another account’s work or treat one signed-in user as proof of exclusive use. Ordinary OS approval supplies permission for the named shared-software scope; a signed-out account’s possible future use is not an exclusive-use requirement. Shared or unproved certificate trust remains explicitly retained, and retained TLS identity is not a prerequisite for deleting app software. Partial or unknown results keep their original evidence and cannot be represented as complete removal.
+
+This shared-software direction does not change the current per-user result above. Full native removal and its installed acceptance are a separate pending implementation.
+
+### Installed payload and platform acceptance
+
 Setup installs a complete, selected application payload. The runtime, host,
 included conversation modules and required dependencies arrive together; a
 consumer must not need a package registry connection to assemble them. Provider
@@ -63,6 +164,20 @@ installation successfully updating itself does not establish either case. Native
 Windows, macOS, Linux and WSL need their own evidence. WSL uses the matching Linux
 payload inside the selected distribution; it never adopts a Windows-native task
 or moves history between operating systems.
+
+## Stop during candidate preparation
+
+Consumer candidate preparation now asks its current file owner to stop between archive
+members and bounded 1 MiB reads/writes. The existing settled-thread owner still joins
+all started reads, writes and owned-stage cleanup before cancellation returns; parallel
+validation retains its two-reader limit and ordered errors. Successful preparation still
+verifies every required byte before qualification. Cancelled preparation publishes no
+validated receipt or active pointer, and no thread or cleanup is detached. An in-flight
+OS operation or synchronous cleanup can still delay shutdown; this is not a hard Stop
+deadline. Focused real-archive cases cover repeated cancellation, both readers,
+composition cleanup and final inventory. A local 1,026-file/17.8 MB complete-inventory
+comparison measured 75.0 ms baseline and 81.8 ms with checks; native Windows timing
+remains separate.
 
 ## Find the existing owner before changing anything
 

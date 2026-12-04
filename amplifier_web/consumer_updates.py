@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 from urllib.parse import urlsplit
 import uuid
 
@@ -54,7 +55,7 @@ def validate_delivery(value, *, version, target):
     return dict(value)
 
 
-def stage_payload(source, destination, delivery):
+def stage_payload(source, destination, delivery, *, check_cancelled=None):
     """Use either immutable original delivery form, then the same lifecycle."""
     if delivery.get("kind") == "composed":
         from .consumer_composition import compose
@@ -63,18 +64,20 @@ def stage_payload(source, destination, delivery):
             raise ValueError("Composition inputs must be an ordinary staged directory")
         selected = validate_delivery(delivery, version=delivery["recipe"]["version"], target=delivery["target"])
         return compose(source / "application.zip", source / "runtime.zip", source / "manifest.json",
-                       destination, recipe=selected["recipe"])
+                       destination, recipe=selected["recipe"], check_cancelled=check_cancelled)
     return stage_archive(source, destination, expected_archive_sha256=delivery["sha256"],
-                         expected_sha256=delivery["manifestSha256"], target=delivery["target"])
+                         expected_sha256=delivery["manifestSha256"], target=delivery["target"],
+                         check_cancelled=check_cancelled)
 
 
-def selected_runtime(folder, validated):
+def selected_runtime(folder, validated, *, check_cancelled=None):
     """Read the fixed payload location and bind it to the qualified receipt."""
     selection = validated.get("consumerBundle")
     if not isinstance(selection, dict):
         raise ValueError("Missing consumer payload qualification")
     delivery = validate_delivery(selection, version=validated["version"], target=selection.get("target"))
-    runtime = load_runtime(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"])
+    runtime = load_runtime(Path(folder) / "payload", expected_sha256=delivery["manifestSha256"],
+                           check_cancelled=check_cancelled)
     if (runtime.manifest["source"] != validated["revision"]
             or runtime.manifest["version"] != validated["version"]
             or runtime.manifest["target"] != delivery["target"]):
@@ -238,10 +241,22 @@ async def read_graph(run, runtime):
     return component_graph(rows, runtime)
 
 
+async def _preparation_file_work(function, *args, **kwargs):
+    """Ask owned file work to stop; still join its reads, writes and cleanup."""
+    from .consumer_setup_operations import _settled_thread
+    cancelled = threading.Event()
+
+    def check_cancelled():
+        if cancelled.is_set():
+            raise InterruptedError("Consumer preparation was interrupted.")
+
+    return await _settled_thread(function, *args, check_cancelled=check_cancelled,
+                                 on_cancel=cancelled.set, **kwargs)
+
+
 async def qualify_runtime(runtime, *, run=None):
     """Shared installed package qualification for setup and update candidates."""
     from .app_updates import PROBE, validated_extras
-    from .consumer_setup_operations import _settled_thread
     from .update_diagnostics import probe_record
     from .updates import process
     run = process if run is None else run
@@ -254,7 +269,7 @@ async def qualify_runtime(runtime, *, run=None):
             or any(report.get(key) is not True for key in flags)):
         raise ValueError("Consumer application did not pass the installed-package probe")
     graph = await read_graph(run, runtime)
-    await _settled_thread(load_runtime, runtime.folder, expected_sha256=runtime.sha256)
+    await _preparation_file_work(load_runtime, runtime.folder, expected_sha256=runtime.sha256)
     return {"probe": report, "componentGraph": graph, "componentDigest": components.digest(graph), "extras": features}
 
 
@@ -266,7 +281,6 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     candidates never gain a validated receipt or active pointer; maintenance may
     remove their unused original payload while retaining the selection/evidence.
     """
-    from .consumer_setup_operations import _settled_thread
     from .deployment import write_private
     from .updates import process
     run = process if run is None else run
@@ -280,10 +294,10 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     options = {"owned_root": home} if os.name == "nt" else {}
     write_private(folder / "selection.json", json.dumps({"schema": 1, "revision": revision,
         "generation": generation, "version": version, "consumerBundle": delivery}), **options)
-    await _settled_thread(stage_payload, archive, folder / "payload", delivery)
+    await _preparation_file_work(stage_payload, archive, folder / "payload", delivery)
     validated = {"revision": revision, "generation": generation, "version": version,
                  "extras": [], "consumerBundle": delivery}
-    runtime = await _settled_thread(selected_runtime, folder, validated)
+    runtime = await _preparation_file_work(selected_runtime, folder, validated)
     qualification = await qualify_runtime(runtime, run=run)
     validated.update(qualification)
     graph = qualification["componentGraph"]

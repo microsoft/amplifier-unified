@@ -494,6 +494,25 @@ def saved_sign_out(data_dir: Path) -> int:
     return _read_epoch(data_dir)
 
 
+def clean_start_snapshot(data_dir: Path):
+    """Read the two selected access records; preserve the service's identity."""
+    from .clean_start_reset import private_snapshot
+    read_sign_in_key(data_dir)
+    _read_epoch(data_dir)
+    return {'key': private_snapshot(_sign_in_key_path(data_dir), data_dir),
+            'epoch': private_snapshot(_epoch_path(data_dir), data_dir)}
+
+
+def clean_start(data_dir: Path, expected):
+    """End browser sessions and forget the app password, without remote effects."""
+    if clean_start_snapshot(data_dir) != expected:
+        raise ValueError('Local access changed. Preview Start fresh again.')
+    if expected['key']['content'] is not None:
+        if not swap_sign_in_key(data_dir, expected['key']['content'], None):
+            raise ValueError('Local sign-in changed during Start fresh.')
+    sign_out_all(data_dir)
+
+
 def refresh_sessions(app, streams=()) -> bool:
     """Apply a changed saved sign-out to the running host; True for a newer time.
 
@@ -656,6 +675,11 @@ async def auth_required(request: web.Request, handler):
     cross_site = request.headers.get("Sec-Fetch-Site") == "cross-site"
     if not extension and ((cross_site and not is_entry_navigation(request)) or not allowed_origin(request)):
         return web.json_response({"error": "Cross-origin requests are not permitted."}, status=403)
+    from .clean_start_reset import RESULT_PATH
+    if request.method == 'GET' and re.fullmatch(re.escape(RESULT_PATH) + r'[a-f0-9]{32}', request.path):
+        # The handler accepts only the original plan's observation proof. It
+        # returns a closed outcome, never a session, state or another action.
+        return await handler(request)
     if request.method == "POST" and request.path in request.app.get("linked_instance_peer_paths", ()):
         # These exact routes authenticate their own narrowly scoped requests.
         # A link credential never acquires a normal app principal.
@@ -688,7 +712,7 @@ async def auth_required(request: web.Request, handler):
     # every API, and all user-authored files/canvas documents.
     public = {"/oauth/mcp/callback", "/oauth/mcp/complete", "/login", "/setup", "/api/ca", "/ca.crt", "/api/health",
               "/manifest.webmanifest", "/sw.js", "/pwa.js", "/offline.html", "/app-pages.css", "/favicon.ico", "/browser-entry.js",
-              "/branding/favicons/favicon.ico", "/branding/favicons/favicon-32.png",
+              "/reset-status.js", "/branding/favicons/favicon.ico", "/branding/favicons/favicon-32.png",
               "/branding/favicons/apple-touch-icon.png", "/branding/icons/amplifier-icon-128.png",
               "/branding/pwa/pwa-192.png", "/branding/pwa/pwa-512.png"}
     public.update(f'/instance-icon/{size}.png' for size in (32, 180, 192, 512))

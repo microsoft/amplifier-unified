@@ -107,7 +107,38 @@ def _same_prepared(saved, value):
             and saved.get('version') == value.get('version') and saved.get('revision') == value.get('revision'))
 
 
-async def run(value):
+async def _remove(value):
+    from .consumer_online import _remove_request_value
+    _remove_request_value(value)
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Use this computer's native Amplifier removal entry.")
+    from . import consumer_setup_operations as operations
+    if value["action"] == "observe":
+        _, saved = operations._handle(value["operation"])
+        if saved.get("operationType") != "remove":
+            raise ValueError("Choose the original saved removal operation.")
+    return await operations.request(value)
+
+
+async def _operation(value):
+    from .consumer_online import _operation_request_value
+    _operation_request_value(value)
+    if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
+        raise ValueError("Use this computer's native Amplifier setup entry.")
+    from . import consumer_setup_operations as operations
+    _, saved = operations._handle(value["operation"])
+    if "operationType" in saved:
+        raise ValueError("Choose the original saved installation operation, not a removal operation.")
+    return await operations.request(value)
+
+
+async def run(value, *, remove_mode=False, operation_mode=False):
+    if remove_mode and operation_mode:
+        raise ValueError("Choose one setup request mode.")
+    if operation_mode:
+        return await _operation(value)
+    if remove_mode:
+        return await _remove(value)
     if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "plan", "install"}:
         raise ValueError("The setup request is invalid.")
     if "confirmPlan" in value and type(value["confirmPlan"]) is not bool:
@@ -128,7 +159,9 @@ async def run(value):
     from . import consumer_setup_operations as operations
     from .release_channel_settings import read_saved
     found = await operations.discover(value["destination"])
-    if found.get("home"):
+    if found.get("removed") is True:
+        found["channel"] = operations.online_confirmation(found)["channel"]
+    elif found.get("home"):
         found["channel"] = read_saved(Path(found["home"])) or release_channels.DEFAULT
     else:
         found["channel"] = release_channels.DEFAULT
@@ -203,20 +236,40 @@ def main(argv=None):
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--native-client", action="store_true")
     parser.add_argument("--confirm-plan", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--remove-mode", action="store_true")
+    modes.add_argument("--operation-mode", action="store_true")
     args = parser.parse_args(argv)
     phase = "validate"
     try:
-        raw = args.request.read_bytes()
-        if len(raw) > 128 * 1024:
-            raise ValueError("The setup request is too large.")
-        value = json.loads(raw, object_pairs_hook=_object)
-        if not isinstance(value, dict) or args.native_client != value.get("nativeClient", False):
-            raise ValueError("The native setup mode does not match its request.")
-        if args.confirm_plan != value.get("confirmPlan", False):
-            raise ValueError("The setup confirmation mode does not match its request.")
-        if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "plan", "install"):
-            phase = value["action"]
-        result = asyncio.run(run(value))
+        if args.operation_mode:
+            from .consumer_online import _operation_request_file
+            if args.native_client or args.confirm_plan:
+                raise ValueError("Operation requests cannot be combined with installation or repair modes.")
+            with _operation_request_file(args.request) as (value, check):
+                check()
+                phase = value["action"]
+                result = asyncio.run(run(value, operation_mode=True))
+        elif args.remove_mode:
+            from .consumer_online import _remove_request_file
+            if args.native_client or args.confirm_plan:
+                raise ValueError("Removal cannot be combined with installation or repair modes.")
+            with _remove_request_file(args.request) as (value, check):
+                check()
+                phase = value["action"]
+                result = asyncio.run(run(value, remove_mode=True))
+        else:
+            raw = args.request.read_bytes()
+            if len(raw) > 128 * 1024:
+                raise ValueError("The setup request is too large.")
+            value = json.loads(raw, object_pairs_hook=_object)
+            if not isinstance(value, dict) or args.native_client != value.get("nativeClient", False):
+                raise ValueError("The native setup mode does not match its request.")
+            if args.confirm_plan != value.get("confirmPlan", False):
+                raise ValueError("The setup confirmation mode does not match its request.")
+            if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "plan", "install"):
+                phase = value["action"]
+            result = asyncio.run(run(value))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": str(error),
                   "failurePhase": phase, **exception_facts(error)}

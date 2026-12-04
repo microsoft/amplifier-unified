@@ -240,14 +240,14 @@ class PackagedRuntime:
             raise SourceResolutionDenied(str(error)) from None
 
 
-def load_runtime(folder: Path, *, expected_sha256: str) -> PackagedRuntime:
+def load_runtime(folder: Path, *, expected_sha256: str, check_cancelled=None) -> PackagedRuntime:
     """Verify the selected complete payload and its intended source closure.
 
     A profile list describes intended coverage, not evidence of a passed chat.
     A consumer installation must separately run its normal runtime qualification.
     """
     folder = Path(folder).absolute()
-    manifest = validate_bundle(folder, expected_sha256=expected_sha256)
+    manifest = validate_bundle(folder, expected_sha256=expected_sha256, check_cancelled=check_cancelled)
     descriptor = manifest.get("runtime")
     if (not isinstance(descriptor, dict) or set(descriptor) != {"schema_version", "sources", "profiles", "local_roots"}
             or descriptor["schema_version"] != 1 or descriptor["sources"] != "runtime/sources.json"
@@ -267,6 +267,8 @@ def load_runtime(folder: Path, *, expected_sha256: str) -> PackagedRuntime:
     sources, identities, roots = [], set(), set()
     wheels = {row["name"]: row for row in manifest.get("build_inputs", {}).get("wheels", [])}
     for row in document["sources"]:
+        if check_cancelled is not None:
+            check_cancelled()
         if not isinstance(row, dict) or set(row) != {"uri", "revision", "root", "packages"}:
             raise ValueError("Invalid runtime source binding")
         base, suffix = source_identity(row["uri"])
