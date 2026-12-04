@@ -89,6 +89,7 @@ on:
       - tests/test_worker_platform_io.py
       - tests/test_shell_tool_containment.py
       - tests/test_windows_files.py
+      - tests/test_windows_clean_start_reset.py
       - tests/test_instance_branding_storage.py
       - tests/test_windows_uv_tool.py
       - tests/test_windows_app_activation.py
@@ -281,6 +282,32 @@ jobs:
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_deployment.py tests/test_windows_tls.py tests/test_windows_service.py tests/test_windows_task_runtime.py -k "not native_synthetic_task_create_run_stop_remove and not stop_reads_the_receipt_while_the_host_writes_its_phases"
           if ($LASTEXITCODE -ne 0) { throw 'Windows configuration, TLS or service policy checks failed.' }
+      # Test-only Reset prerequisites: the real selected Foundation writer and
+      # native directory-flush API statuses. No Reset, service, account, policy,
+      # privilege enabling or power-cut qualification is performed here.
+      - name: Prepare the exact selected Foundation settings owner in the existing test environment
+        shell: pwsh
+        run: |
+          $foundationRevision = & .\.native-test-venv\Scripts\python.exe -I -B -c "import pathlib,tomllib; p=tomllib.loads(pathlib.Path('uv.lock').read_text()); print(next(r['source']['git'].split('#')[1] for r in p['package'] if r['name']=='amplifier-foundation'))"
+          if ($LASTEXITCODE -ne 0 -or $foundationRevision -notmatch '^[a-f0-9]{40}$') { throw 'Selected Foundation source is invalid.' }
+          .\.native-test-venv\Scripts\python.exe -m pip install --index-url https://pypi.org/simple --only-binary=:all: "amplifier-core==2.0.2"
+          if ($LASTEXITCODE -ne 0) { throw 'Foundation import dependencies failed.' }
+          .\.native-test-venv\Scripts\python.exe -m pip install --no-deps "amplifier-foundation @ git+https://github.com/microsoft/amplifier-foundation@$foundationRevision"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Foundation settings owner installation failed.' }
+      - name: Require all six native Reset prerequisite discriminators without skips
+        shell: pwsh
+        run: |
+          .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml tests/test_windows_clean_start_reset.py -k native_discriminator | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0) { throw 'Native Reset prerequisites remain unqualified; retain the original statuses.' }
+          if (-not (($report -join "`n") -match '\b6 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native discriminator must actually run.' }
+      - name: Retain native token, flush and canonical settings publication facts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-reset-prerequisites
+          path: windows-reset-prerequisites.xml
+          if-no-files-found: warn
+          retention-days: 7
       - name: Require native current-account process observation and exact pointer repair
         shell: pwsh
         run: |

@@ -1,11 +1,15 @@
 """Windows Reset participant seams; full Windows Reset remains unavailable.
 
-Portable models check ownership and routing. Native cases qualify only private
-snapshots/ordinary participant transactions, never archive or journal durability.
+Portable models check ownership and routing. Native cases qualify private
+snapshots/ordinary participant transactions. The test-only flush discriminator
+records API behavior; it cannot prove archive or journal power-loss durability.
 """
 import asyncio
 from contextlib import contextmanager
 import copy
+import ctypes as C
+import hashlib
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -13,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
+import tomllib
 import uuid
 
 import pytest
@@ -248,3 +253,367 @@ def test_native_lock_pin_uses_existing_filelock_contention_and_preserves_metadat
             with FileLock(path, timeout=0):
                 pass
         assert path.read_bytes() == b'owner metadata'
+
+
+# These are discriminators, not a durable-storage implementation. In particular,
+# a successful native flush/reopen is not a simulated power cut or permission to
+# remove the Windows Reset guards. MS-FSA 2.1.5.7 and product note 80 describe
+# NTFS directory persistence; the local user-mode invocation is measured here.
+@contextmanager
+def _ordinary_token(api):
+    """Same account, medium integrity, administrator deny-only; no enabling.
+
+    Unlike token_user_default_owner (which changes an elevated process token),
+    this only changes the newly restricted token's default owner. File creation
+    uses that effective thread token; the process token is never modified.
+    """
+    H, D, P, B = windows_files.HANDLE, windows_files.DWORD, windows_files.PVOID, windows_files.BOOL
+    security = C.WinDLL('advapi32', use_last_error=True)
+    kernel = C.WinDLL('kernel32', use_last_error=True)
+    class SidAttributes(C.Structure):
+        _fields_ = [('sid', P), ('attributes', D)]
+    class Luid(C.Structure):
+        _fields_ = [('low', D), ('high', C.c_int32)]
+    class Privilege(C.Structure):
+        _fields_ = [('luid', Luid), ('attributes', D)]
+    signatures = {
+        'CreateRestrictedToken': (B, [H, D, D, C.POINTER(SidAttributes), D, P, D, P, C.POINTER(H)]),
+        'SetTokenInformation': (B, [H, C.c_int32, P, D]),
+        'ConvertStringSidToSidW': (B, [C.c_wchar_p, C.POINTER(P)]),
+        'GetLengthSid': (D, [P]),
+        'ImpersonateLoggedOnUser': (B, [H]), 'RevertToSelf': (B, []),
+        'OpenThreadToken': (B, [H, D, B, C.POINTER(H)]),
+        'CheckTokenMembership': (B, [H, P, C.POINTER(B)]),
+        'LookupPrivilegeValueW': (B, [C.c_wchar_p, C.c_wchar_p, C.POINTER(Luid)]),
+    }
+    for name, (result, args) in signatures.items():
+        function = getattr(security, name)
+        function.restype, function.argtypes = result, args
+    kernel.GetCurrentThread.restype, kernel.GetCurrentThread.argtypes = H, []
+    primary, restricted, effective, existing, administrators, medium = H(), H(), H(), H(), P(), P()
+    impersonating = False
+    def info(token, kind):
+        size = D()
+        assert not api.GetTokenInformation(token, kind, None, 0, C.byref(size))
+        assert C.get_last_error() == 122 and 0 < size.value <= 65536
+        data = C.create_string_buffer(size.value)
+        api.ok(api.GetTokenInformation(token, kind, data, size, C.byref(size)))
+        return data
+    try:
+        if security.OpenThreadToken(kernel.GetCurrentThread(), 8, True, C.byref(existing)):
+            raise AssertionError('The discriminator must not replace an existing thread token')
+        assert C.get_last_error() == 1008  # ERROR_NO_TOKEN
+        api.ok(api.OpenProcessToken(api.GetCurrentProcess(), 0x8A, C.byref(primary)))
+        api.ok(security.ConvertStringSidToSidW('S-1-5-32-544', C.byref(administrators)))
+        disabled = SidAttributes(administrators, 0)
+        api.ok(security.CreateRestrictedToken(primary, 1, 1, C.byref(disabled),
+                                              0, None, 0, None, C.byref(restricted)))
+        user = info(restricted, 1)
+        owner = P(C.cast(user, C.POINTER(P))[0])
+        api.ok(security.SetTokenInformation(restricted, 4, C.byref(owner), C.sizeof(owner)))
+        api.ok(security.ConvertStringSidToSidW('S-1-16-8192', C.byref(medium)))
+        label = SidAttributes(medium, 0x20)  # SE_GROUP_INTEGRITY, medium (never raise a token).
+        original_label = info(restricted, 25)
+        assert int(api.sid_text(C.cast(original_label, C.POINTER(P))[0]).split('-')[-1]) >= 8192
+        api.ok(security.SetTokenInformation(restricted, 25, C.byref(label),
+                                            C.sizeof(label) + security.GetLengthSid(medium)))
+        api.ok(security.ImpersonateLoggedOnUser(restricted))
+        impersonating = True
+        api.ok(security.OpenThreadToken(kernel.GetCurrentThread(), 8, True, C.byref(effective)))
+        effective_user, effective_owner = info(effective, 1), info(effective, 4)
+        assert api.sid_text(C.cast(effective_user, C.POINTER(P))[0]) == api.sid
+        assert api.sid_text(C.cast(effective_owner, C.POINTER(P))[0]) == api.sid
+        integrity = info(effective, 25)
+        assert api.sid_text(C.cast(integrity, C.POINTER(P))[0]) == 'S-1-16-8192'
+        is_admin = B()
+        api.ok(security.CheckTokenMembership(None, administrators, C.byref(is_admin)))
+        assert not is_admin.value
+        traverse = Luid()
+        api.ok(security.LookupPrivilegeValueW(None, 'SeChangeNotifyPrivilege', C.byref(traverse)))
+        privileges = info(effective, 3)
+        count = C.cast(privileges, C.POINTER(D))[0]
+        assert 4 + count * C.sizeof(Privilege) <= len(privileges)
+        enabled = []
+        for index in range(count):
+            item = Privilege.from_buffer(privileges, 4 + index * C.sizeof(Privilege))
+            if item.attributes & 2:
+                assert (item.luid.low, item.luid.high) == (traverse.low, traverse.high)
+                enabled.append('SeChangeNotifyPrivilege')
+        yield {'sameTokenUser': api.sid, 'defaultOwnerIsTokenUser': True,
+               'administratorMember': False, 'integritySid': 'S-1-16-8192',
+               'enabledPrivileges': enabled, 'scope': 'restricted thread, not a new user logon',
+               'privilegesEnabledByFixture': [], 'processTokenChanged': False}
+    finally:
+        if impersonating:
+            api.ok(security.RevertToSelf())
+        for handle in (existing, effective, restricted, primary):
+            if handle:
+                api.close(handle)
+        if administrators:
+            api.LocalFree(administrators)
+        if medium:
+            api.LocalFree(medium)
+
+
+@pytest.fixture
+def native_discriminator(record_property):
+    if os.name != 'nt':
+        pytest.skip('requires actual Windows NTFS and a restricted current-account token')
+    assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 13)
+    api = windows_files._API()
+    root = windows_files.address(Path.home() / ('.unified-reset-discriminator-' + uuid.uuid4().hex))
+    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-created',
+              'python': sys.version, 'windows': tuple(sys.getwindowsversion())}
+    try:
+        with _ordinary_token(api) as token:
+            report['token'] = token
+            with windows_files.directory(root, owned_root=root, create=True) as pinned:
+                report['rootIdentity'] = pinned.identity()[-1][1]
+                report['filesystem'] = 'local-fixed-NTFS'
+            try:
+                yield SimpleNamespace(root=root, api=api, report=report)
+            finally:
+                with windows_files.directory(root, owned_root=root) as pinned:
+                    assert pinned.identity()[-1][1] == report['rootIdentity']
+                shutil.rmtree(root)
+                report['cleanup'] = 'owned-root-removed'
+    except BaseException as error:
+        report['failure'] = {'type': type(error).__name__,
+                             'winerror': getattr(error, 'winerror', None)}
+        raise
+    finally:
+        record_property('native_reset_discriminator', json.dumps(report, sort_keys=True))
+        print('native_reset_discriminator=' + json.dumps(report, sort_keys=True))
+
+
+@contextmanager
+def _flush_directory(case, path, *, writable=True, delete=False):
+    # BACKUP_SEMANTICS opens directories; it enables no backup/restore privilege.
+    access = 0x20080 | (0x40000000 if writable else 0) | (0x10000 if delete else 0)
+    handle = case.api.CreateFileW(str(path), access, 3, None, 3, 0x02200000, None)
+    if handle == windows_files._INVALID:
+        raise C.WinError(C.get_last_error())
+    try:
+        identity = windows_files._identity(case.api.info(handle, path, directory=True))
+        acl = case.api.validate_acl(handle, private=True)
+        assert identity[0] == case.report['rootIdentity'][0]
+        case.report.setdefault('directoryHandles', []).append({
+            'role': 'root' if path == case.root else 'child', 'identity': identity,
+            'access': f'{access:08x}', 'share': 3, 'flags': '02200000',
+            'aclSha256': hashlib.sha256(json.dumps(acl).encode()).hexdigest()})
+        yield handle, identity
+        if not delete:  # A successful disposition may already unname this handle.
+            assert windows_files._identity(case.api.info(handle, path, directory=True)) == identity
+    finally:
+        case.api.close(handle)
+
+
+def _flush_status(case, handle, stage):
+    # https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntflushbuffersfileex
+    # Measure the user-mode export separately from Win32 FlushFileBuffers. This
+    # does not fill the documented directory-access/support gap by assertion.
+    class IoStatus(C.Structure):
+        # IO_STATUS_BLOCK's first member is the pointer-sized Status/Pointer union.
+        _fields_ = [('status', C.c_size_t), ('information', C.c_size_t)]
+    function = C.WinDLL('ntdll').NtFlushBuffersFileEx
+    function.argtypes = [windows_files.HANDLE, windows_files.DWORD, windows_files.PVOID,
+                         windows_files.DWORD, C.POINTER(IoStatus)]
+    function.restype = C.c_int32
+    C.set_last_error(0)
+    win32 = bool(case.api.FlushFileBuffers(handle))
+    winerror = 0 if win32 else C.get_last_error()
+    result = IoStatus(0xFFFFFFFF, 0)
+    status = function(handle, 0, None, 0, C.byref(result)) & 0xFFFFFFFF
+    row = {'stage': stage, 'win32Success': win32, 'winerror': winerror,
+           'ntStatus': f'{status:08x}', 'ioStatus': f'{result.status & 0xFFFFFFFF:08x}'}
+    case.report.setdefault('flushes', []).append(row)
+    return row
+
+
+def test_native_discriminator_ntfs_directory_namespace_flush(native_discriminator):
+    case, rows = native_discriminator, []
+    with _flush_directory(case, case.root) as (parent, _):
+        child = case.root / 'member'
+        with case.api.private_security(directory=True) as security:
+            case.api.ok(case.api.CreateDirectoryW(str(child), C.byref(security)))
+        with _flush_directory(case, child) as (directory, _):
+            rows.append(_flush_status(case, directory, 'created-child-directory'))
+        rows.append(_flush_status(case, parent, 'created-directory-parent'))
+        path, final = case.root / 'temporary.json', case.root / 'state.json'
+        handle = case.api.open(path, create=True)
+        try:
+            identity = windows_files._identity(case.api.info(handle, path, directory=False))
+            case.api.write(handle, b'{"intent":"synthetic"}\n')
+            case.api.flush(handle)
+            case.api.move(handle, final, replace=False)
+            assert windows_files._identity(case.api.info(handle, final, directory=False)) == identity
+            rows.append(_flush_status(case, parent, 'handle-rename-parent'))
+            case.api.discard(handle, final, identity)
+        finally:
+            case.api.close(handle)
+        assert not final.exists()
+        rows.append(_flush_status(case, parent, 'file-deletion-parent'))
+        # Exact retained directory handle; no path-delete durability shortcut.
+        with _flush_directory(case, child, delete=True) as (directory, _):
+            delete = windows_files.BYTE(1)
+            case.api.ok(case.api.SetFileInformationByHandle(directory, 4, C.byref(delete), 1))
+        assert not child.exists()
+        rows.append(_flush_status(case, parent, 'directory-deletion-parent'))
+    # The Win32 results remain separate observations. The candidate NT call must
+    # actually complete its documented flags=0 operation at EVERY boundary.
+    assert all(row['ntStatus'] == row['ioStatus'] == '00000000' for row in rows), rows
+
+
+def test_native_discriminator_flush_requires_write_access(native_discriminator):
+    case = native_discriminator
+    with _flush_directory(case, case.root, writable=False) as (handle, _):
+        row = _flush_status(case, handle, 'read-only-directory-refusal')
+    assert row['ntStatus'] == 'c0000022', row  # STATUS_ACCESS_DENIED, no write/append access.
+
+
+def _settings_owner(case):
+    from amplifier_foundation import settings
+    from amplifier_web.preferences import SettingsStore
+    lock = tomllib.loads((Path(__file__).parents[1] / 'uv.lock').read_text())
+    selected = next(row['source']['git'].split('#')[1] for row in lock['package']
+                    if row['name'] == 'amplifier-foundation')
+    distribution = metadata.distribution('amplifier-foundation')
+    original = json.loads(distribution.read_text('direct_url.json'))
+    assert selected == original['vcs_info']['commit_id'] == 'f67e7093b240b3fb715b9602664ad604177ab80d'
+    # Git on native runners may materialize CRLF. Compare the immutable Python
+    # source's Git line endings, not an incidental checkout setting.
+    digest = hashlib.sha256(Path(settings.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+    assert digest == '824486de3aab88c1a93559ba7a6778d227222c6fa33a2ea3680cfae59b1e603a'
+    case.report['foundation'] = {'revision': selected, 'settingsSha256': digest}
+    store = SettingsStore(case.root / 'app', shared_home=case.root / 'shared')
+    return settings, store, store.path(case.root, 'global')
+
+
+def _file_security(case, path):
+    handle = case.api.open(path, metadata=True)
+    try:
+        identity = windows_files._identity(case.api.info(handle, path, directory=False))
+        acl = case.api.validate_acl(handle, private=True)
+        case.report.setdefault('settingsObjects', []).append({
+            'name': path.name, 'identity': identity, 'owner': acl[0],
+            'aclSha256': hashlib.sha256(json.dumps(acl).encode()).hexdigest()})
+        return identity, acl
+    finally:
+        case.api.close(handle)
+
+
+def test_native_discriminator_foundation_private_temporary_and_publication(native_discriminator, monkeypatch):
+    case = native_discriminator
+    settings, store, path = _settings_owner(case)
+    events = []
+    mkstemp, fsync, replace = settings.tempfile.mkstemp, settings.os.fsync, settings.os.replace
+    def temporary(*args, **kwargs):
+        fd, name = mkstemp(*args, **kwargs)
+        try:
+            assert Path(name).parent == path.parent and os.fstat(fd).st_size == 0
+            with windows_files.directory(path.parent, owned_root=case.root) as pinned:
+                assert pinned.identity()[-1][2][0] == case.api.sid
+            _file_security(case, Path(name))  # Real inherited DACL BEFORE any YAML write.
+            _file_security(case, Path(str(path) + '.lock'))  # Foundation is holding it now.
+            events.append('private-empty-temp')
+            return fd, name
+        except BaseException:
+            os.close(fd)
+            Path(name).unlink()
+            raise
+    def flushed(fd):
+        result = fsync(fd)
+        events.append('file-flushed')
+        return result
+    def published(source, destination):
+        assert Path(destination) == path
+        _file_security(case, Path(source))
+        assert events[-1] == 'file-flushed'
+        result = replace(source, destination)
+        _file_security(case, path)
+        events.append('replaced')
+        return result
+    with monkeypatch.context() as observed:
+        observed.setattr(settings.tempfile, 'mkstemp', temporary)
+        observed.setattr(settings.os, 'fsync', flushed)
+        observed.setattr(settings.os, 'replace', published)
+        store.update(case.root, 'global', lambda value: value.update(
+            voice={'preferred_model': 'synthetic'}, future={'retained': True}, updates={'autoInstall': False}))
+        before_security = _file_security(case, path)[1]
+        def clear_voice(value):
+            value.pop('voice')
+        store.update(case.root, 'global', clear_voice)
+    assert store.read(case.root) == {'future': {'retained': True}, 'updates': {'autoInstall': False}}
+    assert _file_security(case, path)[1] == before_security
+    assert events == ['private-empty-temp', 'file-flushed', 'replaced'] * 2
+    assert not list(path.parent.glob('.settings.yaml-*'))
+    case.report['publication'] = {'events': events, 'retainedFields': True,
+                                  'namespaceBarrierObserved': False}
+
+
+def test_native_discriminator_foundation_same_lock_across_processes(native_discriminator):
+    case = native_discriminator
+    _settings, store, path = _settings_owner(case)
+    store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
+    before = path.read_bytes()
+    with FileLock(str(path) + '.lock', timeout=0):
+        result = subprocess.run([sys.executable, '-I', '-B', '-c',
+            'import sys; sys.path.insert(0, sys.argv[1]); from amplifier_web.preferences import SettingsStore\n'
+            'from filelock import Timeout\n'
+            'try: SettingsStore(sys.argv[2], shared_home=sys.argv[3]).update(sys.argv[2], "global", '
+            'lambda value: value.update(forbidden=True))\n'
+            'except Timeout: sys.exit(17)\n',
+            str(Path(__file__).parents[1]), str(case.root / 'app'), str(path.parent)],
+            capture_output=True, timeout=20)
+    assert result.returncode == 17, {'returncode': result.returncode, 'stderrBytes': len(result.stderr)}
+    assert path.read_bytes() == before
+    store.update(case.root, 'global', lambda value: value.update(afterLock=True))
+    assert store.read(case.root) == {'future': {'retained': True}, 'afterLock': True}
+    case.report['lock'] = {'sameName': 'settings.yaml.lock', 'foundationTimeoutSeconds': 10,
+                           'contenderReturncode': 17, 'originalRetained': True,
+                           'contenderUsesInheritedProcessToken': True}
+
+
+def test_native_discriminator_foundation_sharing_refusal_keeps_original(native_discriminator):
+    case = native_discriminator
+    _settings, store, path = _settings_owner(case)
+    store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
+    before, identity = path.read_bytes(), _file_security(case, path)
+    handle = case.api.open(path, lock_pin=True)  # No DELETE sharing; real replace must refuse.
+    try:
+        with pytest.raises(OSError) as error:
+            store.update(case.root, 'global', lambda value: value.update(forbidden=True))
+        assert error.value.winerror == 32
+    finally:
+        case.api.close(handle)
+    assert path.read_bytes() == before and _file_security(case, path) == identity
+    assert not list(path.parent.glob('.settings.yaml-*'))
+    case.report['sharing'] = {'winerror': 32, 'originalIdentityAndBytesRetained': True}
+
+
+def test_native_discriminator_foundation_refuses_foreign_read_acl(native_discriminator):
+    case = native_discriminator
+    _settings, store, path = _settings_owner(case)
+    store.update(case.root, 'global', lambda value: value.update(future={'retained': True}))
+    before, mutated = path.read_bytes(), []
+    descriptor = windows_files.PVOID()
+    case.api.ok(case.api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f'D:P(A;;FA;;;{case.api.sid})(A;;FA;;;SY)(A;;FR;;;WD)',
+        1, C.byref(descriptor), None))
+    function = C.WinDLL('advapi32', use_last_error=True).SetFileSecurityW
+    function.argtypes, function.restype = [C.c_wchar_p, windows_files.DWORD, windows_files.PVOID], windows_files.BOOL
+    try:
+        case.api.ok(function(str(path), 0x80000004, descriptor))
+    finally:
+        case.api.LocalFree(descriptor)
+    with pytest.raises(PermissionError):
+        _file_security(case, path)  # Prove the synthetic unsafe input actually exists.
+    error = None
+    try:
+        store.update(case.root, 'global', lambda value: mutated.append(True))
+    except PermissionError as failure:
+        error = failure
+    case.report['foreignAcl'] = {'refused': error is not None, 'mutatorReached': bool(mutated),
+                                 'originalBytesRetained': path.read_bytes() == before}
+    assert error is not None and not mutated, case.report['foreignAcl']
+    assert path.read_bytes() == before
