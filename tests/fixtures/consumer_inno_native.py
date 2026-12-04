@@ -508,6 +508,14 @@ class ResetBrowser:
                      and isinstance(value.get("hostInstanceId"), str) and bool(value.get("historyScope")),
                      "The normal signed-in client attachment was not confirmed")
         self.attached = True
+        # The real browser receives its initial browser_state projection from
+        # the event stream before actions. This HTTP-only journey uses the
+        # same owner's bounded snapshot route before seeding its baseline.
+        state = self.json("GET", "/api/state")
+        client = state.get("client")
+        account.need(isinstance(client, dict) and client.get("id") == self.client_id
+                     and client.get("hostInstanceId") == value["hostInstanceId"],
+                     "The original attached browser baseline was not confirmed")
         return value
 
     def action(self, name, args, command_id):

@@ -1,5 +1,5 @@
 """Admission, provenance and no-replay contracts of actual hosted Inno tests."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import asyncio
 import hashlib
@@ -405,7 +405,10 @@ def _local_tls(home, config):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Portable HTTPS protocol proof; native ownership has its own hosted cases")
 @pytest.mark.parametrize("hostname", ["127.0.0.1", "localhost"])
-def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_original_outcome(tmp_path, monkeypatch, hostname):
+@pytest.mark.parametrize("seed_retained_view", [False, True], ids=["reset-outcome", "preview-view"])
+def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_original_outcome(
+    tmp_path, monkeypatch, hostname, seed_retained_view
+):
     """Real application handlers, TLS, signed cookie and Reset; no fabricated UI source."""
     from aiohttp import Fingerprint
     from aiohttp.test_utils import TestServer, unused_port
@@ -471,17 +474,60 @@ def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_origina
                 await asyncio.to_thread(browser.attach)
             ledger, path = {"case": "protocol", "actions": {}}, root / "ledger.json"
             identity = auth.data_identity(home)
+            def saved_view():
+                with closing(host.database()) as db:
+                    return json.loads(db.execute("SELECT value FROM client_views WHERE id=?",
+                                                 (browser.client_id,)).fetchone()[0])
+
+            if seed_retained_view:
+                session = "46b36613-1da8-4a12-996c-978d3bd54417"
+                async def seed(step, action, args):
+                    return await asyncio.to_thread(case.reset_action, browser, host, ledger, path,
+                                                   step, action, args)
+                await seed("create", "session.create", {"id": session, "title": "Installed Start fresh verification",
+                    "bundle": "work", "select": False, "location": {"kind": "managed"}})
+                await seed("naming", "session.naming", {"id": session, "automatic": False})
+                await seed("stop", "conversation.stop", {"sessionId": session})
+                row = case.api.Host.session(host, session)
+                await seed("held", "conversation.send", {"sessionId": session, "deliveryMode": "after_turn",
+                    "text": "Keep this fixture input held; never run it.",
+                    "expectedInterruptionRevision": row["interruptionRevision"]})
+                await seed("draft", "view.update", {"sessionId": session,
+                    "patch": {"draft": "Retain this unsent fixture draft."}})
+                await seed("voice", "settings.update", {"patch": {"voiceName": "sage", "voiceInterruptions": False}})
+                before_view = saved_view()
+                before_session = case.api.Host.session(host, session)
+                assert before_session["queuedMessages"]["status"] == "held"
+                assert not before_session.get("messages") and not before_session.get("collaborationGeneration")
             await asyncio.to_thread(case.reset_action, browser, host, ledger, path, "preview", "maintenance.reset",
                                     {"parts": ["cleanStart"], "sharedHome": False}, management=True)
+            if seed_retained_view:
+                before_detail = saved_view()
             refused = await asyncio.to_thread(browser.detail_preview)
             assert refused["allowed"] is False and refused["requiresSharedHomeConsent"] is True
             assert refused["sharedScope"]["path"] == str(shared)
             assert "confirmationToken" not in refused and "operationId" not in refused
-            await asyncio.to_thread(case.reset_action, browser, host, ledger, path, "consent", "maintenance.reset",
+            if seed_retained_view:
+                after_detail = saved_view()
+                projected_view = deepcopy(app["service"].clients.records[browser.client_id])
+            await asyncio.to_thread(case.reset_action, browser, host, ledger, path,
+                                    "shared-preview" if seed_retained_view else "consent", "maintenance.reset",
                                     {"parts": ["cleanStart"], "sharedHome": True}, management=True)
             shown = await asyncio.to_thread(browser.detail_preview)
             assert shown["allowed"] is True and shown["sharedHome"] is True
             assert shown["requiresSharedHomeConsent"] is False
+            if seed_retained_view:
+                after_view = saved_view()
+                evidence = {"before": before_view, "beforeDetail": before_detail,
+                            "afterDetail": after_detail, "projected": projected_view, "after": after_view,
+                            "actions": ledger["actions"]}
+                (tmp_path / "view-reproduction.json").write_text(json.dumps(evidence, indent=2))
+                assert before_detail == after_detail == before_view
+                assert after_view == before_view
+                assert case.api.Host.session(host, session) == before_session
+                assert list(ledger["actions"]) == ["create", "naming", "stop", "held", "draft", "voice",
+                                                   "preview", "shared-preview"]
+                assert all(value["phase"] == "accepted" for value in ledger["actions"].values())
             operation, token = shown["operationId"], shown["confirmationToken"]
             await asyncio.to_thread(case.reset_action, browser, host, ledger, path, "apply", "maintenance.reset",
                 {"parts": ["cleanStart"], "sharedHome": True, "apply": True, "confirmation": "RESET",
@@ -500,6 +546,10 @@ def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_origina
                 assert (await asyncio.to_thread(browser.request, "GET", result_path, headers=changed, use_cookie=False))[0] == 404
             assert auth.data_identity(home) == identity
             assert app["service"].clients.records.keys() == {browser.client_id}
+            if seed_retained_view:
+                assert saved_view() == before_view
+                assert case.api.Host.session(host, session) == before_session
+                assert list(ledger["actions"])[-1] == "apply" and len(ledger["actions"]) == 9
             assert token not in path.read_text() and ticket not in path.read_text()
             assert parse_qs(urlsplit(ticket).fragment)["ticket"][0] not in path.read_text()
             assert auth.SESSION_COOKIE not in path.read_text()
@@ -529,6 +579,32 @@ def test_reset_action_saves_original_intent_before_post_and_never_replays_uncert
     with pytest.raises(AssertionError, match="cannot be replayed"):
         case.reset_action(browser, host, json.loads(path.read_text()), path, "apply", "maintenance.reset", {})
     assert calls == ["inno-reset-lost-response-apply"]
+
+
+@pytest.mark.parametrize("change", [{"id": "other-client"}, {"hostInstanceId": "other-host"}, None])
+def test_reset_attach_refuses_an_unbound_initial_browser_snapshot(tmp_path, monkeypatch, change):
+    from amplifier_web import consumer_network
+    monkeypatch.setattr(consumer_network, "existing_network", lambda *_: {"origin": "https://127.0.0.1:8941"})
+    browser = case.ResetBrowser(SimpleNamespace(home=tmp_path, port=8941), "original-client")
+    calls = []
+
+    def request(method, path, payload=None):
+        calls.append((method, path))
+        if method == "POST":
+            assert path == "/api/clients/attach" and not browser.attached
+            return {"clientId": browser.client_id, "protocolVersion": 1,
+                    "hostInstanceId": "original-host", "historyScope": "original-history"}
+        assert method == "GET" and path == "/api/state" and browser.attached
+        return {"client": None if change is None else
+                {"id": browser.client_id, "hostInstanceId": "original-host", **change}}
+
+    monkeypatch.setattr(browser, "json", request)
+    with pytest.raises(AssertionError, match="original attached browser baseline"):
+        browser.attach()
+    assert calls == [("POST", "/api/clients/attach"), ("GET", "/api/state")]
+    with pytest.raises(AssertionError, match="attach twice"):
+        browser.attach()
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("receipt", [None, {"accepted": True}])
