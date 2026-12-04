@@ -2273,8 +2273,9 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
             for step in job["steps"]:
                 if step.get("name") in excluded:
                     assert step.pop("if") == "${{ !inputs.reset_adapters_only }}"
-            new = {"Reject conflicting Reset adapter selections", "Require all fourteen native Reset adapter cases without skips"}
-            assert len([step for step in job["steps"] if step.get("name") in new]) == 2
+            new = {"Reject conflicting Reset adapter selections", "Require all fourteen native Reset adapter cases without skips",
+                   "Prepare the declared Reset tool participant dependency"}
+            assert len([step for step in job["steps"] if step.get("name") in new]) == 3
             job["steps"] = [step for step in job["steps"] if step.get("name") not in new]
         accepted = [step for step in job["steps"] if step.get("name") in added[name]]
         assert [step["name"] for step in accepted] == list(added[name])
@@ -2318,9 +2319,18 @@ def cold_ci_runner():
 def test_reset_adapter_only_collects_exact_fourteen_cases_and_keeps_evidence_owner():
     import os
     import re
+    import tomllib
     workflow = yaml.safe_load((ROOT / '.github/workflows/platform-mechanisms.yml').read_text())
     job = workflow['jobs']['windows-private-config-tls']
     assert job['runs-on'] == 'windows-latest' and job['timeout-minutes'] == 5
+    dependency = next(step for step in job['steps']
+                      if step.get('name') == 'Prepare the declared Reset tool participant dependency')
+    assert dependency['if'] == '${{ inputs.reset_adapters_only }}' and dependency['shell'] == 'pwsh'
+    declared = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['dependencies']
+    assert 'jsonschema>=4.23,<5' in declared
+    assert dependency['run'].count('.\\.native-test-venv\\Scripts\\python.exe') == 2
+    assert '--only-binary=:all: "jsonschema>=4.23,<5"' in dependency['run']
+    assert 'import jsonschema' in dependency['run'] and dependency['run'].count('$LASTEXITCODE -ne 0') == 2
     event = workflow.get('on', workflow.get(True))
     assert event['workflow_dispatch']['inputs']['reset_adapters_only'] == {
         'description': 'Run only the fourteen native Reset adapter cases; consumer Reset remains disabled',

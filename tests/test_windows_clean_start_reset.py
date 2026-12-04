@@ -326,10 +326,11 @@ def test_access_participant_signs_out_without_replacing_installation_identity(pa
 
 
 @pytest.mark.parametrize('changed', [False, True])
-def test_links_participant_revokes_access_but_keeps_original_results(participant_home, changed):
+def test_links_participant_revokes_access_but_keeps_original_results(
+        participant_home, changed, monkeypatch, record_property):
     links = linked_instances.LinkedInstances(participant_home,
         {'public_origins': [], 'linked_instances': False, 'tls': {}})
-    with links.store.transaction() as state:
+    with _observed_link_transaction(links.store, monkeypatch, record_property) as state:
         state['links']['one'] = {'revoked': False, 'credential': 'synthetic-private',
                                 'credentialDigest': 'synthetic-digest', 'direction': 'outgoing'}
         state['commands']['one'] = {'offer': {'secret': 'synthetic-offer', 'scope': 'link'},
@@ -353,6 +354,158 @@ def test_links_participant_revokes_access_but_keeps_original_results(participant
             assert state == expected
         assert links.clean_start_snapshot()['content'] is not None
     assert not (participant_home / 'reset-recovery').exists()
+
+
+def _closed_exception(error):
+    """Keep codes and source locations, never messages, paths, args or locals."""
+    owners = {
+        'amplifier_web.linked_instances', 'amplifier_web.deployment',
+        'amplifier_web.windows_files', 'amplifier_web.windows_removal',
+        'amplifier_web.reset_retention', 'amplifier_web.application_retention',
+        'filelock._api', 'filelock._windows', 'subprocess',
+    }
+    rows, seen = [], set()
+    while error is not None and id(error) not in seen and len(rows) < 4:
+        seen.add(id(error))
+        row = {'type': type(error).__name__[:80]}
+        for name in ('errno', 'winerror', 'native_status', 'returncode'):
+            value = getattr(error, name, None)
+            if type(value) is int and -(2**63) <= value < 2**63:
+                row[name] = value
+        frames, trace = [], error.__traceback__
+        while trace is not None:
+            owner = trace.tb_frame.f_globals.get('__name__')
+            if owner in owners:
+                frames.append({'owner': owner, 'line': trace.tb_lineno})
+            trace = trace.tb_next
+        row['frames'] = frames[-8:]
+        rows.append(row)
+        # `raise ... from None` hides context in pytest output but preserves it
+        # here. Observe it without changing the original exception or cause.
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return rows
+
+
+@contextmanager
+def _observed_link_transaction(store, monkeypatch, record_property):
+    report = {'filelock': metadata.version('filelock'),
+              'publicationEntered': False, 'publicationReturned': False}
+    publish = linked_instances.write_private
+    def observed(*args, **kwargs):
+        report['publicationEntered'] = True
+        result = publish(*args, **kwargs)
+        report['publicationReturned'] = True
+        return result
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(linked_instances, 'write_private', observed)
+            with store.transaction() as state:
+                yield state
+    except Exception as error:
+        report['failure'] = _closed_exception(error)
+        raise
+    finally:
+        record_property('native_reset_link_transaction', json.dumps(report, sort_keys=True))
+        print('native_reset_link_transaction=' + json.dumps(report, sort_keys=True))
+
+
+def _retention_error_summary(report, state):
+    def fingerprints(errors):
+        return [{'bytes': len(value.encode('utf-8')),
+                 'sha256': hashlib.sha256(value.encode('utf-8')).hexdigest()}
+                for value in errors[:8]]
+    errors = report['errors']
+    rows = [row.get('errors', []) for row in state['operations'].values() if row.get('errors')]
+    return {'cleanupComplete': report['cleanupComplete'], 'errorCount': len(errors),
+            'errors': fingerprints(errors), 'rowErrorCounts': [len(row) for row in rows],
+            'rowErrors': [fingerprints(row) for row in rows],
+            'reportMatchesRows': errors == [error for row in rows for error in row]}
+
+
+def _observed_retention_call(report, stage, call):
+    def observed(*args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except Exception as error:
+            report.setdefault('boundaryFailures', []).append(
+                {'stage': stage, 'exceptions': _closed_exception(error)})
+            raise
+    return observed
+
+
+@pytest.mark.parametrize('boundary', ['publication', 'lock-exit'])
+def test_link_failure_diagnostic_preserves_suppressed_cause_and_publication_outcome(
+        participant_home, monkeypatch, boundary, capsys):
+    error = PermissionError(13, 'synthetic secret at C:/private/account/credential')
+    error.winerror = 32
+    store, records = linked_instances.LinkStore(participant_home), []
+    if boundary == 'publication':
+        def refuse(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(linked_instances, 'write_private', refuse)
+    else:
+        real_lock = linked_instances.FileLock
+        @contextmanager
+        def lock(*args, **kwargs):
+            with real_lock(*args, **kwargs):
+                yield
+            raise error
+        monkeypatch.setattr(linked_instances, 'FileLock', lock)
+    with pytest.raises(linked_instances.AppError) as failure:
+        with _observed_link_transaction(store, monkeypatch,
+                lambda name, value: records.append((name, value))) as state:
+            state['unrelated'] = {'kept': True}
+    assert failure.value.code == 'link_store_unavailable'
+    assert failure.value.__context__ is error and failure.value.__suppress_context__
+    assert len(records) == 1 and records[0][0] == 'native_reset_link_transaction'
+    report = json.loads(records[0][1])
+    assert report['publicationEntered']
+    assert report['publicationReturned'] == (boundary == 'lock-exit')
+    assert report['failure'][0]['type'] == 'AppError'
+    assert report['failure'][1]['type'] == 'PermissionError'
+    assert report['failure'][1]['errno'] == 13 and report['failure'][1]['winerror'] == 32
+    assert report['failure'][0]['frames'][-1]['owner'] == 'amplifier_web.linked_instances'
+    for output in (records[0][1], capsys.readouterr().out):
+        assert 'synthetic secret' not in output and 'C:/private' not in output
+
+
+def test_retention_error_diagnostic_preserves_report_row_equality_without_text():
+    errors = ['owned-operation: synthetic private C:/private/path --credential=secret'] * 10
+    report = {'cleanupComplete': False, 'errors': errors}
+    state = {'operations': {'owned': {'errors': list(errors)}}}
+    result = _retention_error_summary(report, state)
+    assert result['errorCount'] == 10 and result['rowErrorCounts'] == [10]
+    assert len(result['errors']) == len(result['rowErrors'][0]) == 8
+    assert result['reportMatchesRows'] and not result['cleanupComplete']
+    assert result['errors'][0] == {
+        'bytes': len(errors[0].encode()), 'sha256': hashlib.sha256(errors[0].encode()).hexdigest()}
+    assert 'private/path' not in json.dumps(result) and 'credential' not in json.dumps(result)
+    state['operations']['owned']['errors'].pop()
+    assert not _retention_error_summary(report, state)['reportMatchesRows']
+
+
+def test_retention_boundary_diagnostic_preserves_real_failure_and_bounds_context():
+    error = OSError(13, 'private path and secret')
+    error.winerror = 5
+    error.native_status = -1073741790
+    error.returncode = 'private-value-is-not-a-code'
+    error.__context__ = error
+    calls, report = [], {}
+    def refuse(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise error
+    observed = _observed_retention_call(report, 'remove-member', refuse)
+    with pytest.raises(OSError) as caught:
+        observed('owned input', expected='identity')
+    assert caught.value is error and calls == [(('owned input',), {'expected': 'identity'})]
+    assert report == {'boundaryFailures': [{'stage': 'remove-member', 'exceptions': [{
+        'type': 'PermissionError', 'errno': 13, 'winerror': 5,
+        'native_status': -1073741790, 'frames': []}]}]}
+    previous = error
+    for _ in range(8):
+        current = ValueError('private')
+        current.__context__, previous = previous, current
+    assert len(_closed_exception(previous)) == 4
 
 
 @pytest.mark.parametrize('changed', [False, True])
@@ -671,7 +824,20 @@ def test_native_retention_archive_lease_order_and_exact_pruning(native_discrimin
             owner.clean_start_effect(operation, 'committed')
             owner.succeed(operation)
         before_cleanup = copy.deepcopy(owner.state)
-        report = owner.cleanup()
+        # These faithful boundary observers run only around cleanup. Its owner
+        # still catches/reports failures and retains the original recovery set.
+        detail = case.report['retentionCleanup'] = {}
+        with monkeypatch.context() as observed:
+            for target, name, stage in (
+                (policy.Retention, 'validate', 'validate-members'),
+                (policy, '_assert_unused', 'process-references'),
+                (policy, 'remove_member', 'remove-member'),
+                (policy, '_write', 'publish-ledger'),
+            ):
+                observed.setattr(target, name,
+                    _observed_retention_call(detail, stage, getattr(target, name)))
+            report = owner.cleanup()
+        detail.update(_retention_error_summary(report, owner.state))
         assert report['cleanupComplete'] and report['retainedByCoverage'] == {'cleanStart': operations[-1]}
         assert owner.state['operations'][operations[0]]['cleanup'] == 'removed'
         assert all(not Path(row['path']).exists()

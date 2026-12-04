@@ -285,6 +285,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Focused test dependency installation failed.' }
           .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m; print({name:m.version(name) for name in ('pytest','cryptography','PyYAML','filelock','aiohttp')})"
           if ($LASTEXITCODE -ne 0) { throw 'Dependency readback failed.' }
+      - name: Prepare the declared Reset tool participant dependency
+        if: ${{ inputs.reset_adapters_only }}
+        shell: pwsh
+        run: |
+          .\.native-test-venv\Scripts\python.exe -m pip install --index-url https://pypi.org/simple --only-binary=:all: "jsonschema>=4.23,<5"
+          if ($LASTEXITCODE -ne 0) { throw 'Reset tool participant dependency installation failed.' }
+          .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m; import jsonschema; print({'jsonschema':m.version('jsonschema')})"
+          if ($LASTEXITCODE -ne 0) { throw 'Reset tool participant dependency readback failed.' }
       - name: Check private configuration, TLS and service policy without task registration
         if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
