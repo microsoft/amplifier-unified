@@ -1390,6 +1390,24 @@ graph and source identities are checked again after tests. The private loop-live
 package is explicitly removed from this job's cache before saving it; access to
 the dedicated-key checkout does not grant other cache readers its package build.
 
+After the ordinary worker startup probes, the surface/recipe suite and the
+goal/peer suite run concurrently against that same frozen runtime. Each owns
+its temporary files, pytest cache, JUnit and traces. Both groups settle, and each
+must pass its existing no-skip validator, before the unchanged-graph receipt can
+be written. Cancellation settles the same owned process groups used by Fast;
+an existing output directory is refused rather than accepting an older report.
+Historical publication retains this scheduler from the workflow revision while
+using tests and validators from the explicitly selected source.
+
+For [0.141.47](https://github.com/microsoft/amplifier-unified/actions/runs/47291274919),
+those two sequential groups took **29s** and **23s** within a **122s** preparation
+job. Their overlap can save at most **23s** at that workload; a later ordinary
+publication must measure the actual result. This alone does not meet the
+five-minute target: 0.141.47 took **11m44.2s** through package smoke and **20m13.9s**
+through all six targets and final channel readback. Its required Fast job took
+**251s**, including **194.85s** for 2,870 Python cases; frontend tests and complete
+test collection already ran alongside those cases. No checks are removed here.
+
 ## Coverage map
 
 | Boundary | Coverage owner |

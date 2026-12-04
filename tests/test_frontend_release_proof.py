@@ -351,8 +351,7 @@ def test_workflows_keep_full_fallback_and_fresh_package_runtime():
     assert ['npm', 'test', '--prefix', 'tests/web'] in current
     assert current[-1] == ['npm', 'run', 'test:artifact-assets', '--prefix', '.build/web-client']
     assert release['jobs']['release']['needs'] == ['prepare', 'windows-consumer']
-    for name in ('Build and verify distributions', 'Verify surface context and recipe children through Core and loop-live',
-                 'Require native goal and peer continuation regressions without skips'):
+    for name in ('Build and verify distributions', 'Verify surface, goal and peer runtime regressions in parallel'):
         check = next(s for s in frontend if s.get('name') == name)
         assert 'if' not in check  # Reusing frontend proof never skips package/native checks.
     receipt = next(s for s in frontend if s.get('name') == 'Record frontend qualification for this candidate')
