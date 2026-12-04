@@ -2347,9 +2347,10 @@ async def test_removal_discovery_rejects_unrepresentable_page_offset_without_eff
     assert removal_read_snapshot(app, row) == before
 
 
-async def test_finish_cleanup_preserves_original_unknown_and_keeps_owner(app, backend, monkeypatch):
-    # Integration contract deliberately differs from the upstream positive
-    # UNKNOWN continuation: stopped inventory cannot settle an old executor.
+async def unresolved_cleanup_owner(app, monkeypatch):
+    # Saving the slot limit starts queue maintenance, which also takes the
+    # environment lock. Each refusal test below controls that contention itself.
+    monkeypatch.setattr(app.test_queue, 'start', lambda: None)
     # Make the retained owner consume a configured slot; counts default to unlimited.
     current = (await app.dispatch('testing.execution.read', {}))['result']
     await app.dispatch('testing.execution.save', {
@@ -2361,6 +2362,7 @@ async def test_finish_cleanup_preserves_original_unknown_and_keeps_owner(app, ba
     row = (await act(app, 'stop', row, 'stop'))['resource']
     monkeypatch.setattr(owner, 'invoke', lambda *args: {'ok': False, 'status': 'unknown'})
     failed = await act(app, 'remove', row, 'lost-removal')
+    assert failed['request']['state'] == 'outcome_unknown'
     calls = observer(monkeypatch, 'stopped')
     row = (await act(app, 'reconcile', failed['resource'], 'inspect-stopped'))['resource']
     def finish(config, home, current, action, args):
@@ -2369,8 +2371,44 @@ async def test_finish_cleanup_preserves_original_unknown_and_keeps_owner(app, ba
         return {'ok': True, 'status': 'removed', 'retention': {'verified': True, 'archiveOnly': True}}
     monkeypatch.setattr(owner, 'invoke', finish)
     before = owner.get(app.data_dir, row['sessionId'], row['id'])
+    return original, row, failed, calls, before
+
+
+async def test_finish_cleanup_preserves_original_unknown_and_keeps_owner(app, backend, monkeypatch):
+    # Integration contract deliberately differs from the upstream positive
+    # UNKNOWN continuation: stopped inventory cannot settle an old executor.
+    original, row, failed, calls, before = await unresolved_cleanup_owner(app, monkeypatch)
     with pytest.raises(AppError, match='original removal remains unresolved'):
         await act(app, 'finishCleanup', row, 'finish-cleanup', previousRequestId='lost-removal')
+    assert owner.get(app.data_dir, row['sessionId'], row['id']) == before
+    assert app.operations.requests.read(row['sessionId'], 'lost-removal') == failed['request']
+    assert calls == ['reconcile']
+    monkeypatch.setattr(owner, 'invoke', original)
+    with pytest.raises(AppError, match='already owns'):
+        await start(app, 'next-check')
+
+
+async def test_finish_cleanup_contended_admission_keeps_original_unknown_and_owner(app, backend, monkeypatch):
+    original, row, failed, calls, before = await unresolved_cleanup_owner(app, monkeypatch)
+    begin, collisions = owner.begin_removal, []
+    lock = app.data_dir / 'workspace-resources' / ('environment-' + row['id'] + '.lock')
+
+    def contended_begin(*args, **kwargs):
+        assert args[2] == 'workspace.environments.finishCleanup'
+        # A passive observer can hold admission's lock and release it before
+        # effect(). The same unresolved original must then refuse via a receipt.
+        with FileLock(str(lock), timeout=0):
+            collisions.append(args[3]['requestId'])
+            return begin(*args, **kwargs)
+
+    monkeypatch.setattr(owner, 'begin_removal', contended_begin)
+    result = await act(app, 'finishCleanup', row, 'finish-cleanup', previousRequestId='lost-removal')
+    request = result['request']
+    assert collisions == ['finish-cleanup']
+    assert request['state'] == 'failed'
+    assert request['result']['effectAdmitted'] is False
+    assert request['result']['code'] == 'original_cleanup_unresolved'
+    assert app.operations.requests.read(row['sessionId'], 'finish-cleanup') == request
     assert owner.get(app.data_dir, row['sessionId'], row['id']) == before
     assert app.operations.requests.read(row['sessionId'], 'lost-removal') == failed['request']
     assert calls == ['reconcile']
