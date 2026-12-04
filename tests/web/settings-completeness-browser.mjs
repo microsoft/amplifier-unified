@@ -156,6 +156,15 @@ try{
  await page.reload();await page.getByRole('button',{name:/Fixture catalog tool.*disconnected/i}).waitFor();
  // Every declared destination is reachable by pointer and remains inside the
  // dialog on small phones, tablets, desktop, and both appearance schemes.
+ // Chat & input offers "Suggested messages · Advanced settings" through its
+ // "Advanced settings" button. That button names no destination, so the client's
+ // openSettingsPage finds no control for it there. Take the button a person takes.
+ const openDestination=async destination=>{
+  if(destination!=='suggestion-advanced')return openSettingsPage(page,destination);
+  await openSettingsPage(page,'chat-input');
+  await page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Advanced settings',exact:true}).click();
+  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','suggestion-advanced');
+ };
  let layouts=0;
  for(const scheme of ['light','dark']){
   await openSettingsPage(page,'appearance');await presentation('scheme',scheme);
@@ -208,7 +217,7 @@ try{
       console.log(JSON.stringify({diagnosticNavigation:observation}));
      }finally{releaseDiagnostics();await page.unroute('**/api/actions',hold)}
     }else{
-     await openSettingsPage(page,id);
+     await openDestination(id);
      await expect(page.locator('.a-settings-page-content:not([hidden])'),id).toBeVisible({timeout:5000});
     }
     assert.ok(await page.locator('.a-settings-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} overflow at ${width} ${scheme}`);
