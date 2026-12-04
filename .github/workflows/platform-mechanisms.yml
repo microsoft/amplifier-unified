@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       reset_adapters_only:
-        description: Run only the fourteen native Reset adapter cases; consumer Reset remains disabled
+        description: Run only the eighteen native Reset adapter cases; consumer Reset remains disabled
         type: boolean
         default: false
   pull_request:
@@ -318,7 +318,7 @@ jobs:
           .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml tests/test_windows_clean_start_reset.py -k native_discriminator | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'Native Reset prerequisites remain unqualified; retain the original statuses.' }
           if (-not (($report -join "`n") -match '\b6 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native discriminator must actually run.' }
-      - name: Require all fourteen native Reset adapter cases without skips
+      - name: Require all eighteen native Reset adapter cases without skips
         if: ${{ inputs.reset_adapters_only }}
         shell: pwsh
         run: |
@@ -333,11 +333,13 @@ jobs:
             'tests/test_windows_clean_start_reset.py::test_native_retention_archive_lease_order_and_exact_pruning',
             'tests/test_windows_clean_start_reset.py::test_access_participant_signs_out_without_replacing_installation_identity',
             'tests/test_windows_clean_start_reset.py::test_links_participant_revokes_access_but_keeps_original_results',
-            'tests/test_windows_clean_start_reset.py::test_tools_participant_forgets_only_selected_inactive_oauth_copies'
+            'tests/test_windows_clean_start_reset.py::test_tools_participant_forgets_only_selected_inactive_oauth_copies',
+            'tests/test_windows_clean_start_reset.py::test_keys_participant_clears_only_current_private_copy_inside_stable_lock',
+            'tests/test_windows_clean_start_reset.py::test_devices_participant_revokes_current_grants_and_credentials_inside_stable_lock'
           )
           .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml @cases | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'Native Reset adapters remain unqualified; retain the original statuses.' }
-          if (-not (($report -join "`n") -match '\b14 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native Reset adapter case must actually run.' }
+          if (-not (($report -join "`n") -match '\b18 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native Reset adapter case must actually run.' }
       - name: Retain native token, flush and canonical settings publication facts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

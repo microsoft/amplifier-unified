@@ -2273,7 +2273,7 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
             for step in job["steps"]:
                 if step.get("name") in excluded:
                     assert step.pop("if") == "${{ !inputs.reset_adapters_only }}"
-            new = {"Reject conflicting Reset adapter selections", "Require all fourteen native Reset adapter cases without skips",
+            new = {"Reject conflicting Reset adapter selections", "Require all eighteen native Reset adapter cases without skips",
                    "Prepare the declared Reset tool participant dependency"}
             assert len([step for step in job["steps"] if step.get("name") in new]) == 3
             job["steps"] = [step for step in job["steps"] if step.get("name") not in new]
@@ -2316,7 +2316,7 @@ def cold_ci_runner():
     return workflow, job, ast.parse(code)
 
 
-def test_reset_adapter_only_collects_exact_fourteen_cases_and_keeps_evidence_owner():
+def test_reset_adapter_only_collects_exact_eighteen_cases_and_keeps_evidence_owner():
     import os
     import re
     import tomllib
@@ -2333,25 +2333,27 @@ def test_reset_adapter_only_collects_exact_fourteen_cases_and_keeps_evidence_own
     assert 'import jsonschema' in dependency['run'] and dependency['run'].count('$LASTEXITCODE -ne 0') == 2
     event = workflow.get('on', workflow.get(True))
     assert event['workflow_dispatch']['inputs']['reset_adapters_only'] == {
-        'description': 'Run only the fourteen native Reset adapter cases; consumer Reset remains disabled',
+        'description': 'Run only the eighteen native Reset adapter cases; consumer Reset remains disabled',
         'type': 'boolean', 'default': False}
     step = next(step for step in job['steps']
-                if step.get('name') == 'Require all fourteen native Reset adapter cases without skips')
+                if step.get('name') == 'Require all eighteen native Reset adapter cases without skips')
     assert step['if'] == '${{ inputs.reset_adapters_only }}' and step['shell'] == 'pwsh'
     cases = re.findall(r"'([^']+)'", step['run'].split('$cases = @(\n', 1)[1].split('\n)', 1)[0])
     path = 'tests/test_windows_clean_start_reset.py'
     participants = {'test_access_participant_signs_out_without_replacing_installation_identity',
                     'test_links_participant_revokes_access_but_keeps_original_results',
-                    'test_tools_participant_forgets_only_selected_inactive_oauth_copies'}
+                    'test_tools_participant_forgets_only_selected_inactive_oauth_copies',
+                    'test_keys_participant_clears_only_current_private_copy_inside_stable_lock',
+                    'test_devices_participant_revokes_current_grants_and_credentials_inside_stable_lock'}
     tree = ast.parse((ROOT / path).read_text())
     functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
                  and (node.name.startswith(('test_native_discriminator_', 'test_native_retention_'))
                       or node.name in participants)}
-    assert len(functions) == 11 and len(cases) == 11
+    assert len(functions) == 13 and len(cases) == 13
     assert set(cases) == {path + '::' + name for name in functions}
     assert '--junitxml=windows-reset-prerequisites.xml @cases' in step['run']
     assert '$LASTEXITCODE -ne 0' in step['run']
-    assert "-match '\\b14 passed\\b'" in step['run'] and "-match '\\bskipped\\b'" in step['run']
+    assert "-match '\\b18 passed\\b'" in step['run'] and "-match '\\bskipped\\b'" in step['run']
     assert 'continue-on-error' not in step
     upload = next(step for step in job['steps'] if step.get('name') ==
                   'Retain native token, flush and canonical settings publication facts')
@@ -2372,7 +2374,7 @@ def test_reset_adapter_only_collects_exact_fourteen_cases_and_keeps_evidence_own
     observed = {line for line in collected.stdout.splitlines() if line.startswith(path + '::')}
     expected = {path + '::' + name + suffix for name in functions
                 for suffix in (('[False]', '[True]') if name in participants else ('',))}
-    assert len(observed) == 14 and observed == expected
+    assert len(observed) == 18 and observed == expected
 
 
 def test_default_command_job_is_separate_finite_and_requires_real_native_node():
