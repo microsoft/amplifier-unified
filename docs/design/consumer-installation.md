@@ -98,7 +98,7 @@ The native app's ordinary credential and OS-consent owners remain responsible
 for their separately named scopes. A Settings link only navigates; it does not
 preview, confirm or start Reset.
 
-The unpublished Windows clean-start candidate now enters the same direct-client,
+Windows clean-start Reset enters the same direct-client,
 shared-home-consent and private-snapshot admission as POSIX. Native participant
 and retention qualification is retained separately from the combined app-service
 proof and ordinary installed-user acceptance; source enablement is not delivery.
@@ -133,6 +133,14 @@ selection, service and exact paths. Confirmation must match that plan. Normal
 stop, native session leases and process checks precede deletion; changed work,
 registration or filesystem identity refuses further effects. Deletion uses pinned
 parent descriptors and does not follow links or cross mounted filesystems.
+
+For the separately selected local database deletion, the existing read-only
+SQLite owner stays open through normal stop and the final committed-state
+snapshot, without holding a stale read transaction. The channel-settings reader
+closes its own connection. Before any selected file deletion, all original
+identities are checked again after shutdown; replaced WAL or SHM files are
+refused even when their bytes match. These checks preserve the consented objects
+rather than treating SQLite sidecars as interchangeable.
 
 Removal uses the existing `consumer-setup-operation.json` journal and ordinary
 prior-operation archive. It records intent before effects and preserves an
