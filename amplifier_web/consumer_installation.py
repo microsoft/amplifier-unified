@@ -193,13 +193,18 @@ def _verify_previous_payload(folder, repair):
         raise ValueError("The saved previous program files changed; they were kept.")
 
 
-def repair_selection(root, *, delivery, version, target):
+def repair_selection(root, *, delivery, version, target, removed=None):
     """Read the exact existing repair order without staging or executing it."""
     from .consumer_updates import validate_delivery
     from .app_updates import version_tuple
     root = _root(root)
     home = installation_home(root)
-    original = record(home, repair=True)
+    from . import consumer_uninstall as removal
+    previous = removed or removal._saved(root)
+    if previous and previous.get("operationType") == "remove":
+        original = removal.retained(root, saved=previous)["removal"]["record"]
+    else:
+        original = record(home, repair=True)
     if target != _target() or target != original["target"]:
         raise ValueError("This download is for another kind of computer.")
     if version_tuple(version) < version_tuple(original["version"]):
@@ -229,7 +234,7 @@ def repair_selection(root, *, delivery, version, target):
     return original, pointer, selected
 
 
-async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None):
+async def prepare_repair(archive, root, operation, *, delivery, revision, version, target, run=None, removed=None):
     """Qualify new program bytes independently; preserve the existing data owner."""
     from . import consumer_adoption as adoption, deployment_service as services, installation_health
     from .consumer_updates import qualify_runtime, stage_payload, validate_delivery
@@ -238,17 +243,25 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     home = installation_home(root)
     from .execution_suspension import require_package_unused
     require_package_unused(home, root / 'bootstrap')
-    original, pointer, _ = repair_selection(root, delivery=delivery, version=version, target=target)
+    original, pointer, _ = repair_selection(root, delivery=delivery, version=version, target=target, removed=removed)
     delivery = validate_delivery(delivery, version=version, target=target)
     locations = paths(root, original)
     service_state = installation_health.service_state(home)
-    if service_state not in {"running", "stopped"}:
+    if service_state not in {"running", "stopped"} and not removed:
         raise ValueError("Confirm Amplifier's background service before repair.")
-    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True)
-    service_path, service = services.registration(home)
+    if removed:
+        from . import consumer_uninstall as removal
+        removal.retained(root, saved=removed)
+        snapshot = removal._snapshot(home, locations, removed=removed)
+        service_path = services.launchd_path() if sys.platform == "darwin" else services.unit_path()
+        service = None
+    else:
+        snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True)
+        service_path, service = services.registration(home)
     # The snapshot can observe live work. Do not stage against a selection
     # that moved while it was read; all version/order rules remain above.
-    if record(home, repair=True) != original or _pointer_bytes(home) != pointer:
+    if ((removal.retained(root, saved=removed)["removal"]["record"] if removed else record(home, repair=True)) != original
+            or _pointer_bytes(home) != pointer):
         raise ValueError("The application selection changed before repair preparation.")
     folder = repair_folder(root, operation)
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -262,7 +275,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     from . import app_worker_qualification
     worker = app_worker_qualification.prepared(home)
     worker_result = None
-    if snapshot["componentPointer"] is not None and (not worker or worker["readiness"] != "prepared"):
+    if snapshot.get("componentPointer") is not None and (not worker or worker["readiness"] != "prepared"):
         raise ValueError("The retained conversation runtime needs qualification before repair.")
     if worker:
         worker_result = await app_worker_qualification.qualify(home, runtime.python, folder, worker)
@@ -273,15 +286,19 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     identity["prefix"] = original["bootstrap"]
     replacement = {**original, **qualified, "delivery": delivery, "version": version,
                    "revision": revision, "installation": identity}
+    if removed:
+        replacement["startupRegistered"] = False
     repair = {"original": original, "recordBytes": (root / RECORD).read_bytes().hex(),
               "pointerBytes": pointer.hex() if pointer is not None else None,
-              "servicePath": str(service_path), "serviceSha256": hashlib.sha256(service).hexdigest(),
+              "servicePath": str(service_path), "serviceSha256": hashlib.sha256(service).hexdigest() if service is not None else None,
               "serviceState": service_state,
               "snapshot": snapshot, "network": existing_network(home), "replacement": replacement,
-              "previousPayload": _directory_identity(root / "bootstrap"),
-              "previousPayloadSnapshot": _previous_payload_snapshot(root, original),
+              "previousPayload": _directory_identity(root / "bootstrap") if not removed else None,
+              "previousPayloadSnapshot": _previous_payload_snapshot(root, original) if not removed else None,
               "newPayload": _directory_identity(folder / "payload"),
               "retainedWorker": worker, "retainedWorkerResult": worker_result}
+    if removed:
+        repair["completedRemoval"] = removed
     _repair_unchanged(root, repair, allow_idle_workers=True)
     return repair
 
@@ -291,6 +308,15 @@ def _repair_unchanged(root, repair, *, allow_idle_workers=False):
     value = repair["original"]
     locations = paths(root, value)
     home = locations["home"]
+    if repair.get("completedRemoval"):
+        from . import consumer_uninstall as removal
+        removed = removal.retained(root, saved=repair["completedRemoval"])
+        if (removed["removal"]["record"] != value
+                or (root / RECORD).read_bytes().hex() != repair["recordBytes"]
+                or _pointer_bytes(home) != (bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None)
+                or removal._snapshot(home, locations, removed=removed) != repair["snapshot"]):
+            raise ValueError("The retained installation changed before reinstall; its files were kept.")
+        return
     service_path, service = services.registration(home)
     if (record(home, repair=True) != value or (root / RECORD).read_bytes().hex() != repair["recordBytes"]
             or _directory_identity(root / "bootstrap") != repair["previousPayload"]
@@ -331,15 +357,21 @@ def replacement_locks(root, repair):
     from .reset import repair_lock
     locations = paths(root, repair["original"])
     home = locations["home"]
-    if installation_health.service_state(home) != "stopped":
+    removed = repair.get("completedRemoval")
+    if removed:
+        from . import consumer_uninstall as removal
+        removal.retained(root, saved=removed)
+    elif installation_health.service_state(home) != "stopped":
         raise ValueError("Stop Amplifier normally before replacing its program files.")
     with repair_lock(home), ExitStack() as locks:
-        current = adoption._snapshot_existing(home, locations=locations,
-            **({"expected_update": repair["expectedRestart"]} if repair.get("expectedRestart") else {}))
+        current = (removal._snapshot(home, locations, removed=removed) if removed else
+                   adoption._snapshot_existing(home, locations=locations,
+                    **({"expected_update": repair["expectedRestart"]} if repair.get("expectedRestart") else {})))
         if current != repair["snapshot"]:
             raise ValueError("Work, Stop or settings changed; the existing data was kept.")
         if current["ownershipDirectory"]["state"] == "present":
-            for row in current["sessions"]:
+            sessions = removed["removal"]["snapshot"]["sessions"] if removed else current["sessions"]
+            for row in sessions:
                 if row.get("workspace"):
                     lease = adoption._retained_store(row, locations).acquire(app="amplifier-unified-setup")
                     locks.callback(lease.release)
@@ -367,6 +399,22 @@ def _replace_payload(root, operation, repair, home):
     from .execution_suspension import require_package_unused
     require_package_unused(home, root / 'bootstrap')
     folder = repair_folder(root, operation)
+    if repair.get("completedRemoval"):
+        from .deployment import write_file
+        _repair_unchanged(root, repair)
+        if _directory_identity(folder / "payload") != repair["newPayload"]:
+            raise ValueError("The prepared reinstall changed.")
+        value = repair["replacement"]
+        runtime = load_runtime(folder / "payload", expected_sha256=value["delivery"]["manifestSha256"])
+        if runtime.manifest["source"] != value["revision"] or runtime.manifest["version"] != value["version"]:
+            raise ValueError("The qualified reinstall changed before activation.")
+        (folder / "payload").rename(root / "bootstrap")
+        write_file(Path(value["launcher"]), _launcher(root), mode=0o700)
+        _write(root / RECORD, value)
+        baseline_runtime(home)
+        generations.replace_binding(home,
+            bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None, None)
+        return
     if (_directory_identity(root / "bootstrap") != repair["previousPayload"]
             or _directory_identity(folder / "payload") != repair["newPayload"]
             or os.path.lexists(folder / "previous")):
@@ -489,6 +537,10 @@ def restore_repair(root, operation, repair):
     """Restore exact program bindings only; never restore a chat or settings snapshot."""
     from . import application_generations as generations, deployment_service as services
     from .deployment import write_private
+    if repair.get("completedRemoval"):
+        # There is no previous executable to restore after an intentional
+        # uninstall. Keep an incomplete reinstall fenced for exact observation.
+        raise ValueError("Reinstall has no earlier program to restore. Keep its saved operation for inspection.")
     root = _root(root)
     folder = repair_folder(root, operation)
     with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600), replacement_locks(root, repair) as home:

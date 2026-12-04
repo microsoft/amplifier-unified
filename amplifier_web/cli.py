@@ -119,6 +119,12 @@ def _parse() -> argparse.Namespace:
     repair.add_argument("--json", action="store_true")
     repair.add_argument("--make-shared-private", action="store_true",
                         help="Allow Setup to make its recognized shared Amplifier folder private")
+    uninstall = subcommands.add_parser("uninstall", help="Remove this installation's app and service, keeping data by default")
+    uninstall.add_argument("--plan", action="store_true", help="Show the exact removal plan without changes")
+    uninstall.add_argument("--yes", action="store_true", help="Confirm software removal only")
+    uninstall.add_argument("--delete-data", action="store_true", help="Also offer deletion of the listed local app records")
+    uninstall.add_argument("--confirm-delete-data", help="Confirm the exact displayed data-deletion plan identity")
+    uninstall.add_argument("--json", action="store_true")
     reset = subcommands.add_parser("reset", help="Reinstall a clean app and runtime while preserving user data")
     from .reset import options
     options(reset)
@@ -765,6 +771,9 @@ def main():
             if getattr(args, name):
                 options.append("--" + name.replace("_", "-"))
         return repair(options, expected_home=_data_dir(args.data_dir))
+    if recovery is not None and recovery.command == "uninstall":
+        from .consumer_uninstall import cli as uninstall
+        return uninstall(_parse(), _data_dir(recovery.data_dir))
     if recovery is not None and recovery.command == "reset":
         from .reset import run
         return run(_parse())

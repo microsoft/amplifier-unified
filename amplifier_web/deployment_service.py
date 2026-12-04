@@ -456,7 +456,33 @@ def _uninstall_launchd() -> None:
     path.unlink(missing_ok=True)
 
 
-def uninstall(data_dir: Path | None = None) -> None:
+def uninstall(data_dir: Path | None = None, *, expected_registration_sha256=None) -> None:
+    if expected_registration_sha256 is not None:
+        # Consumer removal has already journalled and confirmed normal stop.
+        # Do not use marker-only ownership or issue a second stop here.
+        from . import consumer_setup_discovery as discovery
+        if sys.platform not in {"linux", "darwin"} or data_dir is None:
+            raise ValueError("Exact consumer removal requires its POSIX service owner.")
+        path, original = registration(data_dir)
+        _expected_registration(original, expected_registration_sha256)
+        if discovery._manager(path) not in {"stopped", "absent"}:
+            raise ValueError("The selected service is not confirmed stopped.")
+        if sys.platform == "linux":
+            _systemctl("disable", UNIT_NAME, timeout=30)
+        elif discovery._manager(path) != "absent":
+            # A loaded idle launchd job can restart under KeepAlive. Normal
+            # stop must have booted it out before its definition is removed.
+            raise ValueError("The selected launch agent is still loaded; its registration was kept.")
+        if (registration(data_dir) != (path, original)
+                or discovery._manager(path) not in {"stopped", "absent"}):
+            raise ValueError("The selected service changed before removal; its registration was kept.")
+        from .consumer_uninstall import _remove, _stamp
+        _remove(path, _stamp(path), delete=True)
+        if sys.platform == "linux":
+            _systemctl("daemon-reload", timeout=30)
+        if os.path.lexists(path) or discovery._manager(path) != "absent":
+            raise ValueError("The service removal result is not confirmed.")
+        return
     if sys.platform == "win32":
         from . import windows_service
         windows_service.uninstall(data_dir)

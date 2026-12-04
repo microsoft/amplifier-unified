@@ -148,6 +148,199 @@ def test_status_is_read_only_and_remove_disables_keeper_before_task_mutation(ins
     assert [call['op'] for call in calls] == ['probe', 'status', 'remove']
 
 
+def test_removal_identity_observes_exact_root_account_and_startup_without_effects(installed):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    before = (root / wsl.RECORD).read_bytes()
+
+    identity = wsl.removal_identity(root)
+
+    assert identity == {'root': str(root), 'record': saved, 'registered': True, 'binding': value}
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert calls == [{'op': 'probe'}, {'op': 'status', 'installationId': value['installationId'],
+                                     'sid': windows['sid']}]
+    assert not (root / '.wsl-startup.lock').exists()
+
+
+@pytest.mark.parametrize('field,changed', [
+    ('installationId', 'b' * 32), ('distro', 'Other Ubuntu'), ('user', 'bob'),
+    ('uid', 1001), ('launcher', '/another-installation/bin/amplifier-unified'),
+])
+def test_bound_removal_refuses_changed_installation_binding(installed, monkeypatch, field, changed):
+    root, value, windows, calls = installed
+    setup._write(root / wsl.RECORD, {'binding': value, 'sid': windows['sid'], 'enabled': True})
+    expected = wsl.removal_identity(root)
+    before = (root / wsl.RECORD).read_bytes()
+    calls.clear()
+    monkeypatch.setattr(wsl, 'binding', lambda _: {**value, field: changed})
+    monkeypatch.setattr(wsl, 'configure', lambda *args: pytest.fail('Changed binding must not remove startup'))
+
+    with pytest.raises(ValueError, match='another account or installation'):
+        wsl.remove_bound(root, expected)
+
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert calls == [{'op': 'probe'}]
+
+
+@pytest.mark.parametrize('changed_owner', ['windows-account', 'saved-account'])
+def test_bound_removal_refuses_changed_windows_account(installed, monkeypatch, changed_owner):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    expected = wsl.removal_identity(root)
+    if changed_owner == 'windows-account':
+        windows['sid'] = 'S-1-5-21-123-456-789-1001'
+    else:
+        setup._write(root / wsl.RECORD, {**saved, 'sid': 'S-1-5-21-123-456-789-1001'})
+    before = (root / wsl.RECORD).read_bytes()
+    calls.clear()
+    monkeypatch.setattr(wsl, 'configure', lambda *args: pytest.fail('Changed account must not remove startup'))
+
+    with pytest.raises(ValueError, match='another account or installation'):
+        wsl.remove_bound(root, expected)
+
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert calls == [{'op': 'probe'}]
+
+
+def test_bound_removal_refuses_same_receipt_at_another_root(installed, monkeypatch):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    expected = wsl.removal_identity(root)
+    other = root / 'other-installation'
+    other.mkdir()
+    setup._write(other / wsl.RECORD, saved)
+    before = {path: (path / wsl.RECORD).read_bytes() for path in (root, other)}
+    calls.clear()
+    monkeypatch.setattr(wsl, 'configure', lambda *args: pytest.fail('A copied receipt does not authorize another root'))
+
+    with pytest.raises(ValueError, match='changed before removal'):
+        wsl.remove_bound(other, expected)
+
+    assert all((path / wsl.RECORD).read_bytes() == raw for path, raw in before.items())
+    assert all(call['op'] in {'probe', 'status'} for call in calls)
+
+
+@pytest.mark.parametrize('change', ['enabled', 'registered'])
+def test_bound_removal_refuses_changed_startup_state(installed, monkeypatch, change):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    expected = wsl.removal_identity(root)
+    if change == 'enabled':
+        setup._write(root / wsl.RECORD, {**saved, 'enabled': False})
+    else:
+        original = wsl.call
+        monkeypatch.setattr(wsl, 'call', lambda payload:
+                            {**original(payload), 'registered': False} if payload['op'] == 'status'
+                            else original(payload))
+    before = (root / wsl.RECORD).read_bytes()
+    calls.clear()
+    monkeypatch.setattr(wsl, 'configure', lambda *args: pytest.fail('Changed startup state must be observed first'))
+
+    with pytest.raises(ValueError, match='changed before removal'):
+        wsl.remove_bound(root, expected)
+
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert [call['op'] for call in calls] == ['probe', 'status']
+
+
+@pytest.mark.parametrize('missing', ['binding', 'sid'])
+def test_removal_identity_refuses_incomplete_saved_owner(installed, missing):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    del saved[missing]
+    setup._write(root / wsl.RECORD, saved)
+    before = (root / wsl.RECORD).read_bytes()
+
+    with pytest.raises(ValueError, match='another account or installation'):
+        wsl.removal_identity(root)
+
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert calls == [{'op': 'probe'}]
+
+
+@pytest.mark.parametrize('status', [{}, {'registered': None}, {'registered': 0},
+                                  {'registered': 1}, {'registered': 'false'}])
+def test_bound_removal_refuses_unknown_or_incomplete_observation(installed, monkeypatch, status):
+    root, value, windows, calls = installed
+    setup._write(root / wsl.RECORD, {'binding': value, 'sid': windows['sid'], 'enabled': True})
+    expected = wsl.removal_identity(root)
+    before = (root / wsl.RECORD).read_bytes()
+    calls.clear()
+    original = wsl.call
+    def invoke(payload):
+        result = original(payload)
+        return status if payload['op'] == 'status' else result
+    monkeypatch.setattr(wsl, 'call', invoke)
+    monkeypatch.setattr(wsl, 'configure', lambda *args: pytest.fail('Unknown status cannot authorize removal'))
+
+    with pytest.raises(ValueError):
+        wsl.remove_bound(root, expected)
+
+    assert (root / wsl.RECORD).read_bytes() == before
+    assert [call['op'] for call in calls] == ['probe', 'status']
+
+
+def test_bound_removal_uses_existing_owner_once_without_stopping_service_or_distro(installed, monkeypatch):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    expected = wsl.removal_identity(root)
+    data = root / 'retained-home' / 'saved-chat.json'
+    data.write_text('{"unchanged": true}\n')
+    before = data.read_bytes()
+    original = wsl.call
+    def invoke(payload):
+        if payload['op'] == 'remove':
+            assert setup._read(root / wsl.RECORD) == {**saved, 'enabled': False}
+        return original(payload)
+    monkeypatch.setattr(wsl, 'call', invoke)
+    monkeypatch.setattr(wsl.subprocess, 'run', lambda *args, **kwargs:
+                        pytest.fail('Removal must not run a distro or service command'))
+    monkeypatch.setattr(services, 'uninstall', lambda *args, **kwargs:
+                        pytest.fail('The WSL sign-in owner does not remove the Linux service'))
+    calls.clear()
+
+    result = wsl.remove_bound(root, expected)
+
+    assert result['registered'] is False
+    assert [call['op'] for call in calls] == ['probe', 'status', 'probe', 'status', 'remove']
+    assert all(call == {'op': call['op'], 'installationId': value['installationId'], 'sid': windows['sid']}
+               for call in calls if call['op'] != 'probe')
+    assert setup._read(root / wsl.RECORD) == {**saved, 'enabled': False}
+    assert data.read_bytes() == before
+
+
+@pytest.mark.parametrize('outcome', ['timeout', 'missing', 'unknown', 'still-registered'])
+def test_bound_removal_never_repeats_an_unconfirmed_external_removal(installed, monkeypatch, outcome):
+    root, value, windows, calls = installed
+    saved = {'binding': value, 'sid': windows['sid'], 'enabled': True}
+    setup._write(root / wsl.RECORD, saved)
+    expected = wsl.removal_identity(root)
+    original = wsl.call
+    def invoke(payload):
+        result = original(payload)
+        if payload['op'] == 'remove':
+            if outcome == 'timeout':
+                raise TimeoutError('Unknown external removal')
+            if outcome == 'missing':
+                result.pop('registered')
+            else:
+                result['registered'] = None if outcome == 'unknown' else True
+        return result
+    monkeypatch.setattr(wsl, 'call', invoke)
+    calls.clear()
+
+    with pytest.raises(TimeoutError if outcome == 'timeout' else ValueError):
+        wsl.remove_bound(root, expected)
+
+    assert [call['op'] for call in calls] == ['probe', 'status', 'probe', 'status', 'remove']
+    assert setup._read(root / wsl.RECORD) == {**saved, 'enabled': False}
+
+
 @pytest.mark.parametrize('ending', ['service-stopped', 'disabled', 'identity-changed'])
 async def test_keepalive_exits_without_restarting_after_shutdown(installed, monkeypatch, ending):
     root, value, windows, calls = installed

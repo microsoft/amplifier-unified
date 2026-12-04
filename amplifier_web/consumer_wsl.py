@@ -189,6 +189,31 @@ def configure(root, operation):
         return _configure(root, operation)
 
 
+def removal_identity(root):
+    """Read only the current installation/account's optional sign-in owner."""
+    from . import consumer_installation as setup
+    root = setup._root(root)
+    value = binding(root)
+    saved = setup._read(Path(root) / RECORD)
+    windows = call({"op": "probe"})
+    if saved.get("binding") != value or saved.get("sid") != windows["sid"]:
+        raise ValueError("The WSL sign-in registration belongs to another account or installation.")
+    result = call({"op": "status", "installationId": value["installationId"], "sid": windows["sid"]})
+    if type(result.get("registered")) is not bool:
+        raise ValueError("The WSL sign-in registration state is unknown; no removal can begin.")
+    return {"root": str(root), "record": saved, "registered": result["registered"], "binding": value}
+
+
+def remove_bound(root, expected):
+    """Use the existing keepalive/task removal, never terminate a distribution."""
+    if removal_identity(root) != expected:
+        raise ValueError("The WSL sign-in registration changed before removal.")
+    result = configure(root, "remove")
+    if result.get("registered") is not False:
+        raise ValueError("The WSL sign-in removal is not confirmed; it will not be repeated.")
+    return result
+
+
 def _configure(root, operation):
     from . import consumer_installation as setup
     root = setup._root(root)
