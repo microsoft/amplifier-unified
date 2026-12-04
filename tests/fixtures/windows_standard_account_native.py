@@ -1122,6 +1122,144 @@ def rdp_window_facts(pids):
     return {"count": len(rows), "windows": rows}
 
 
+def rdp_static_text(record, session):
+    """Read only static labels in the original viewer's visible native windows.
+
+    This private diagnostic never reads edit/password values, another process,
+    a remote framebuffer, or the desktop. A custom-rendered message may have no
+    readable labels. No message here activates a control or supplies input.
+    """
+    deadline = time.monotonic() + 1
+
+    def original():
+        facts = rdp_process_context(record)
+        need(facts.get("state") == "alive" and facts.get("session") == session
+             and facts.get("image") == str(system("mstsc.exe"))
+             and facts.get("processMachine") == 0 and facts.get("nativeMachine") == 0xAA64,
+             "RDP static text requires the original live native viewer")
+
+    original()
+    user = C.WinDLL("user32", use_last_error=True)
+    callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    user.EnumWindows.argtypes = [callback, W.LPARAM]
+    user.EnumChildWindows.argtypes = [W.HWND, callback, W.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+    user.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
+    user.IsWindowVisible.argtypes = [W.HWND]
+    user.GetAncestor.argtypes, user.GetAncestor.restype = [W.HWND, W.UINT], W.HWND
+    user.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT,
+                                        W.UINT, C.POINTER(C.c_size_t)]
+    user.SendMessageTimeoutW.restype = C.c_ssize_t
+    counts = {"tops": 0, "children": 0, "texts": 0}
+    rows, errors = [], []
+
+    def budget():
+        remaining = int((deadline - time.monotonic()) * 1000)
+        need(remaining > 0, "RDP static-text sample exceeded its time bound")
+        return min(50, remaining)
+
+    def owner(handle):
+        pid = W.DWORD()
+        user.GetWindowThreadProcessId(handle, C.byref(pid))
+        return pid.value
+
+    def kind(handle):
+        value = C.create_unicode_buffer(128)
+        size = user.GetClassNameW(handle, value, 128)
+        need(0 < size < 127, "RDP window class is unavailable or exceeds its bound")
+        return value.value
+
+    def bound(handle, top, expected):
+        need(owner(handle) == record["pid"] and user.IsWindowVisible(handle)
+             and user.GetAncestor(handle, 2) == top and kind(handle) == expected,
+             "RDP static-text window identity changed")
+
+    def text(handle, top, expected):
+        bound(handle, top, expected)
+        counts["texts"] += 1
+        need(counts["texts"] <= 16, "RDP static-text control count exceeded its bound")
+        value, count = C.create_unicode_buffer(513), C.c_size_t()
+        # WM_GETTEXT only, SMTO_BLOCK | ABORTIFHUNG | ERRORONEXIT. No
+        # NOTIMEOUTIFNOTHUNG: the one-second sample bound must remain finite.
+        if not user.SendMessageTimeoutW(handle, 0xD, 513, C.cast(value, C.c_void_p).value,
+                                         0x23, budget(), C.byref(count)):
+            raise _failed()
+        need(count.value < 512 and count.value == len(value.value),
+             "RDP static text is truncated or invalid")
+        bound(handle, top, expected)
+        budget()
+        return value.value
+
+    def top(handle, _):
+        try:
+            budget()
+            counts["tops"] += 1
+            need(counts["tops"] <= 256, "RDP top-window enumeration exceeded its bound")
+            if owner(handle) != record["pid"] or not user.IsWindowVisible(handle):
+                return True
+            window_class = kind(handle)
+            if window_class not in {"#32770", "TscShellContainerClass"}:
+                return True
+            need(len(rows) < 4, "RDP visible-window count exceeded its bound")
+            row = {"class": window_class, "caption": text(handle, handle, window_class), "controls": []}
+            rows.append(row)
+
+            def child(control, _):
+                try:
+                    budget()
+                    counts["children"] += 1
+                    need(counts["children"] <= 64, "RDP child enumeration exceeded its bound")
+                    if owner(control) != record["pid"] or not user.IsWindowVisible(control):
+                        return True
+                    control_class = kind(control)
+                    # Never ask Edit, RichEdit, password/credential fields or
+                    # unknown/custom controls for their contents.
+                    if control_class in {"Static", "Button"}:
+                        row["controls"].append({"class": control_class,
+                                                "text": text(control, handle, control_class)})
+                    return True
+                except Exception as error:
+                    errors.append(error)
+                    return False
+
+            user.EnumChildWindows(handle, callback(child), 0)
+            if errors:
+                return False
+            bound(handle, handle, window_class)
+            return True
+        except Exception as error:
+            errors.append(error)
+            return False
+
+    complete = user.EnumWindows(callback(top), 0)
+    if errors:
+        raise errors[0]
+    need(complete, "RDP visible-window enumeration failed")
+    original()
+    budget()
+    return {"windows": rows}
+
+
+def record_rdp_static_text(value, sample, record, session):
+    """Keep at most eight distinct private snapshots; never export raw text."""
+    try:
+        snapshots = value.setdefault("staticTextSnapshots", [])
+        if len(snapshots) >= 8:
+            sample["staticTextLimitReached"] = True
+            return
+        snapshot = rdp_static_text(record, session)
+        if snapshot not in snapshots:
+            need(len(json.dumps([*snapshots, snapshot]).encode("utf-8")) <= 65536,
+                 "RDP private static text exceeded its storage bound")
+            snapshots.append(snapshot)
+        sample["staticTextIndex"] = snapshots.index(snapshot)
+    except Exception as error:
+        sample["staticTextErrorType"] = type(error).__name__ if type(error).__name__ in {
+            "OSError", "AssertionError", "PermissionError", "FileNotFoundError"} else "OtherError"
+        if type(getattr(error, "winerror", None)) is int:
+            sample["staticTextWinError"] = error.winerror
+
+
 def record_rdp_observation(record, phase):
     """Optional fixed facts never change the sign-in result, bound or cleanup ownership."""
     try:
@@ -1145,6 +1283,8 @@ def record_rdp_observation(record, phase):
                 sample["children"] = rdp_direct_children(record, value["callerSession"])
                 if sample["children"]:
                     sample["childWindows"] = rdp_window_facts({x["pid"] for x in sample["children"]})
+            if original.get("state") == "alive":
+                record_rdp_static_text(value, sample, record, value["callerSession"])
         except Exception as error:
             sample["errorType"] = type(error).__name__ if type(error).__name__ in {
                 "OSError", "AssertionError", "PermissionError", "FileNotFoundError"} else "OtherError"

@@ -982,6 +982,156 @@ def test_rdp_windows_are_exact_pids_allowlisted_classes_and_never_text(case, mon
             {"pid": 20, "class": "other", "visible": True}, {"pid": 10, "class": "#32770", "visible": False}]}
 
 
+def static_rdp_windows(case, monkeypatch, *, change=None):
+    """Model only native read messages; a control activation has no fake API."""
+    record = {"pid": 10, "created": 100}
+    windows = {
+        1: [10, "TscShellContainerClass", True, 1, "Remote Desktop Connection"],
+        2: [10, "Static", True, 1, "The connection was refused."],
+        3: [10, "Button", True, 1, "OK"],
+        4: [10, "Edit", True, 1, "never read a password"],
+        5: [10, "RichEdit50W", True, 1, "never read an edit"],
+        6: [10, "Credential Dialog Xaml Host", True, 1, "never read credentials"],
+        7: [10, "Static", False, 1, "never read hidden text"],
+        8: [99, "Static", True, 1, "never read another process"],
+        9: [99, "#32770", True, 9, "unrelated"],
+        10: [10, "#32770", False, 10, "hidden"],
+        11: [10, "other", True, 11, "custom unknown"],
+    }
+    top_handles, child_handles, messages, observations = [1, 9, 10, 11], list(range(2, 9)), [], []
+    facts = {**record, "state": "alive", "session": 2, "image": "/system/mstsc.exe",
+             "processMachine": 0, "nativeMachine": 0xAA64}
+
+    def context(actual):
+        assert actual == record
+        observations.append(dict(facts))
+        return dict(facts)
+
+    def owner(handle, pointer):
+        case.C.cast(pointer, case.C.POINTER(case.W.DWORD))[0] = windows[handle][0]
+        return 1
+
+    def kind(handle, buffer, size):
+        assert size == 128
+        buffer.value = windows[handle][1]
+        return len(buffer.value)
+
+    def enum(handles, callback, arg):
+        for handle in handles:
+            if not callback(handle, arg):
+                return False
+        return True
+
+    def message(handle, code, length, address, flags, timeout, result):
+        assert (code, length, flags) == (0xD, 513, 0x23) and 0 < timeout <= 50
+        assert windows[handle][1] in {"Static", "Button", "TscShellContainerClass", "#32770"}
+        messages.append(handle)
+        case.C.cast(address, case.C.POINTER(case.C.c_wchar * 513)).contents.value = windows[handle][4]
+        case.C.cast(result, case.C.POINTER(case.C.c_size_t))[0] = len(windows[handle][4])
+        if change:
+            change(handle, windows, facts)
+        return True
+
+    api = SimpleNamespace(GetWindowThreadProcessId=NativeCall(owner), GetClassNameW=NativeCall(kind),
+        IsWindowVisible=NativeCall(lambda h: windows[h][2]),
+        GetAncestor=NativeCall(lambda h, mode: windows[h][3] if mode == 2 else pytest.fail("not GA_ROOT")),
+        EnumWindows=NativeCall(lambda fn, arg: enum(top_handles, fn, arg)),
+        EnumChildWindows=NativeCall(lambda top, fn, arg: enum(child_handles, fn, arg)),
+        SendMessageTimeoutW=NativeCall(message))
+    monkeypatch.setattr(case.C, "WinDLL", lambda *a, **k: api, raising=False)
+    monkeypatch.setattr(case.C, "WINFUNCTYPE", lambda *a: lambda fn: fn, raising=False)
+    monkeypatch.setattr(case, "system", lambda name: Path("/system") / name)
+    monkeypatch.setattr(case, "rdp_process_context", context)
+    monkeypatch.setattr(case.time, "monotonic", lambda: 1.0)
+    monkeypatch.setattr(case, "_failed", lambda: OSError("unexported native message failure"))
+    return SimpleNamespace(record=record, windows=windows, facts=facts, tops=top_handles,
+                           children=child_handles, messages=messages, observations=observations, api=api)
+
+
+def test_rdp_static_text_only_reads_visible_original_native_static_controls(case, monkeypatch, capsys):
+    state = static_rdp_windows(case, monkeypatch)
+    value = case.rdp_static_text(state.record, 2)
+    assert value == {"windows": [{"class": "TscShellContainerClass", "caption": "Remote Desktop Connection",
+        "controls": [{"class": "Static", "text": "The connection was refused."},
+                     {"class": "Button", "text": "OK"}]}]}
+    assert state.messages == [1, 2, 3] and len(state.observations) == 2
+    assert "never read" not in json.dumps(value) and capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("field,value", [("state", "ended"), ("state", "absent"), ("session", 3),
+    ("image", "other"), ("processMachine", 0x8664), ("nativeMachine", 0x8664)])
+def test_rdp_static_text_refuses_wrong_process_context_before_any_text(case, monkeypatch, field, value):
+    state = static_rdp_windows(case, monkeypatch)
+    state.facts[field] = value
+    with pytest.raises(AssertionError): case.rdp_static_text(state.record, 2)
+    assert state.messages == []
+
+
+@pytest.mark.parametrize("change", ["pid", "ancestry", "class", "hidden", "process-end"])
+def test_rdp_static_text_discards_snapshot_if_window_or_process_changes(case, monkeypatch, change):
+    def alter(handle, windows, facts):
+        if handle != 2: return
+        if change == "pid": windows[handle][0] = 99
+        if change == "ancestry": windows[handle][3] = 9
+        if change == "class": windows[handle][1] = "Edit"
+        if change == "hidden": windows[handle][2] = False
+        if change == "process-end": facts["state"] = "ended"
+    state = static_rdp_windows(case, monkeypatch, change=alter)
+    with pytest.raises(AssertionError): case.rdp_static_text(state.record, 2)
+
+
+def test_rdp_static_text_refuses_foreign_root_before_reading_child_text(case, monkeypatch):
+    state = static_rdp_windows(case, monkeypatch)
+    state.windows[2][3] = 9
+    with pytest.raises(AssertionError): case.rdp_static_text(state.record, 2)
+    assert state.messages == [1]
+
+
+@pytest.mark.parametrize("limit", ["tops", "top-scan", "children", "texts", "characters", "time", "timeout", "enumeration"])
+def test_rdp_static_text_native_message_and_snapshot_bounds(case, monkeypatch, limit):
+    state = static_rdp_windows(case, monkeypatch)
+    if limit == "tops": state.tops[:] = [1] * 5
+    if limit == "top-scan": state.tops[:] = [9] * 257
+    if limit == "children": state.children[:] = [4] * 65
+    if limit == "texts": state.children[:] = [2] * 16
+    if limit == "characters": state.windows[2][4] = "x" * 512
+    if limit == "time":
+        tick = iter([1.0, 2.1])
+        monkeypatch.setattr(case.time, "monotonic", lambda: next(tick))
+    if limit == "timeout": state.api.SendMessageTimeoutW.call = lambda *a: False
+    if limit == "enumeration": state.api.EnumWindows.call = lambda *a: False
+    with pytest.raises((AssertionError, OSError)): case.rdp_static_text(state.record, 2)
+
+
+def test_rdp_static_text_empty_custom_content_is_not_a_connection_outcome(case, monkeypatch):
+    state = static_rdp_windows(case, monkeypatch)
+    state.tops[:] = [11]
+    assert case.rdp_static_text(state.record, 2) == {"windows": []}
+    assert state.messages == []
+
+
+@pytest.mark.parametrize("failure", [None, "read", "bytes"])
+def test_rdp_private_static_snapshots_deduplicate_bound_and_never_export_error_text(
+        case, monkeypatch, capsys, failure):
+    calls, value, sample = [], {}, {}
+    def read(record, session):
+        calls.append((record, session))
+        if failure == "read": raise OSError("sensitive synthetic dialog")
+        return {"windows": ["x" * 65537 if failure == "bytes" else "static refusal"]}
+    monkeypatch.setattr(case, "rdp_static_text", read)
+    for _ in range(3): case.record_rdp_static_text(value, sample, {"pid": 10, "created": 100}, 2)
+    if failure:
+        assert value["staticTextSnapshots"] == [] and "staticTextIndex" not in sample
+        assert sample["staticTextErrorType"] == ("OSError" if failure == "read" else "AssertionError")
+    else:
+        assert value["staticTextSnapshots"] == [{"windows": ["static refusal"]}]
+        assert sample == {"staticTextIndex": 0}
+    assert "sensitive" not in json.dumps(sample) and capsys.readouterr().out == ""
+    value["staticTextSnapshots"] = [{"windows": [str(i)]} for i in range(8)]
+    case.record_rdp_static_text(value, sample, {"pid": 10, "created": 100}, 2)
+    assert sample["staticTextLimitReached"] and len(calls) == 3
+
+
 @pytest.mark.parametrize("failure", [None, "children", "session", "save"])
 def test_rdp_optional_observer_keeps_live_and_successor_facts_without_changing_custody(case, monkeypatch, failure):
     files, calls = {}, []
