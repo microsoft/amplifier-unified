@@ -54,11 +54,28 @@ try{
   await reach(page.getByRole('group',{name:'App options',exact:true}).getByRole('button',{name:/^Settings(?: \d+ unread items)?$/}),'Settings');
   await page.keyboard.press('Enter');
   const panel=page.locator('.a-settings-experience');await expect(panel).toBeVisible();
-  for(const id of ['ai','smart-tools','appearance','workspaces','voice','notifications','privacy','updates']){
+  // Settings groups its pages into six destinations. A page that is not the first
+  // of its destination is reached from there: by its tab on a wide panel, by the
+  // "Settings page" picker on a compact one. Each step is a real key press.
+  for(const [section,destination] of [['ai'],['ai','smart-tools'],['appearance'],['general','workspaces'],['general','voice'],['appearance','notifications'],['privacy'],['updates']]){
+   const id=destination||section;
    if(await panel.getAttribute('data-compact')==='true'&&await panel.getAttribute('data-settings-index')!=='true'){
     await reach('.a-settings-mobile-head button[aria-label^="Back to "]','Back to Settings');await page.keyboard.press('Enter');await expect(panel).toHaveAttribute('data-settings-index','true');
    }
-   await reach('[data-settings-section="'+id+'"]',id+' section');await page.keyboard.press('Enter');
+   await reach('[data-settings-section="'+section+'"]',section+' section');await page.keyboard.press('Enter');
+   if(destination&&await panel.getAttribute('data-compact')==='true'){
+    const picker=panel.getByRole('combobox',{name:'Settings page',exact:true});
+    const pages=await picker.evaluate(el=>[...el.options].map(option=>option.value)),to=pages.indexOf(destination);
+    assert.ok(to>=0,destination+' is a page of the '+section+' picker');
+    for(let from=pages.indexOf(await picker.inputValue());from!==to;){
+     await reach(picker,destination+' page picker');await page.keyboard.press(to>from?'ArrowDown':'ArrowUp');
+     from+=to>from?1:-1;
+     await expect(picker).toHaveValue(pages[from]);await expect(panel).toHaveAttribute('data-settings-page',pages[from]);
+    }
+   }else if(destination){
+    await reach('.a-settings-subnav [data-settings-destination="'+destination+'"]',destination+' page');await page.keyboard.press('Enter');
+   }
+   await expect(panel).toHaveAttribute('data-settings-page',id==='ai'?'ai-connections':id);
    await expect(panel.locator('.a-settings-page-content:not([hidden])')).toBeVisible();
    const overflow=await panel.evaluate(el=>({scroll:el.scrollWidth,width:el.clientWidth}));assert.ok(overflow.scroll<=overflow.width+1,id+' panel has no horizontal overflow');
    await page.screenshot({path:output+'/'+zoom+'x-'+id+'.png'});
