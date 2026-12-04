@@ -234,7 +234,7 @@ class SetupManager:
         self.progress=progress; self.auth_command=auth_command; self.probe_command=probe_command; self.logins={}
 
     def clean_start_snapshot(self):
-        """Only declared global connection owners; never traverse workspace settings."""
+        """Only declared global settings owners; never traverse workspace settings."""
         from .clean_start_reset import private_snapshot
         root = self.store.shared_home
         settings = private_snapshot(root / 'settings.yaml', root)
@@ -286,6 +286,14 @@ class SetupManager:
                 config.pop('providers', None)
                 for name in ('decision_models', 'image_generation'):
                     value.pop(name, None)
+                for name, keys in (
+                        ('voice', ('preferred_model', 'fallback_model', 'voice', 'fallback_voice', 'interruptions')),
+                        ('bundle', ('active',))):
+                    preferences = value.get(name, {})
+                    if not isinstance(preferences, dict):
+                        raise ValueError('Global preference settings are invalid.')
+                    for key in keys:
+                        preferences.pop(key, None)
                 # Other shared settings, sources, policies and extension keys
                 # belong to their owners and remain byte-value equivalent.
                 return value

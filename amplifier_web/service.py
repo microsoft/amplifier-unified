@@ -2011,7 +2011,7 @@ class AppService:
         keys = {'settings', 'notificationSettings', 'maintenance', 'management',
                 'actionStatus', 'managementResults'}
         if scope == 'cleanStart':
-            keys.update({'setup', 'smartTools'})
+            keys.update({'setup', 'smartTools', 'bundleDefaults'})
         before = {key: copy.deepcopy(self.state[key]) for key in keys if key in self.state}
         previous_revision = self.state['revision']
         depth = getattr(self.shell, '_transaction_depth', 0)
@@ -2027,7 +2027,8 @@ class AppService:
                     suggestedMessagesRevision=expected['suggestions']['revision'] + 1)
             self.state['notificationSettings'] = notification_settings
             if scope == 'cleanStart':
-                settings.update(preferredVoice='gpt-live-1', fallbackVoice='gpt-realtime-2.1', bundle='work')
+                self._shared_preferences_stamp = None
+                self._refresh_shared_preferences()
                 self.state['setup'] = {}
             manager.preference_reset_ready(command_id, operation, scope=scope)
             self._publish_changes(globals=keys)
@@ -2044,6 +2045,8 @@ class AppService:
                     else:
                         self.state.pop(key, None)
                 self.state['revision'] = previous_revision
+                if scope == 'cleanStart':
+                    self._shared_preferences_stamp = None
                 self._browser_snapshot = None
                 self._client_snapshots.clear()
                 raise
