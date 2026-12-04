@@ -630,7 +630,7 @@ def test_reset_transport_refusals_close_once_without_redirect_or_retry(tmp_path,
     assert events[-1] == "close"
 
 
-def _reset_phase(monkeypatch, tmp_path, *, fault=None):
+def _reset_phase(monkeypatch, tmp_path, *, fault=None, preview_fault=None):
     """Real controller/ledger with isolated effects; portable, not native proof."""
     from amplifier_web import browser_entry, deployment, windows_consumer, windows_installation
     from amplifier_web import windows_consumer_payload
@@ -646,7 +646,8 @@ def _reset_phase(monkeypatch, tmp_path, *, fault=None):
     defaults = {"session": row, "view": {"draft": "kept"}, "settings": {"voiceName": "default", "appearance": "kept"},
                 "shared": {"voice": {"custom": "kept"}, "bundle": {"custom": "kept"}, "config": {}},
                 "tls": "same-certificate", "control": "same-control", "task": "same-task",
-                "payload": "same-payload", "paths": {key: str(value) for key, value in paths.items()}}
+                "payload": "same-payload", "paths": {key: str(value) for key, value in paths.items()},
+                "dataIdentity": "same-data", "server": "same-server", "sessionSecret": "same-secret"}
     before = deepcopy(defaults)
     before["settings"].update(voiceName="sage", voiceInterruptions=False)
     before["shared"]["voice"].update(voice="sage", interruptions=False)
@@ -660,7 +661,11 @@ def _reset_phase(monkeypatch, tmp_path, *, fault=None):
         after["settings"]["appearance"] = "changed"
     elif fault == "unrelated-shared":
         after["shared"]["voice"]["custom"] = "changed"
-    snapshots = iter((defaults, before, before, before, after))
+    previews = [deepcopy(before), deepcopy(before)]
+    if preview_fault:
+        phase, scope = preview_fault
+        previews[phase][scope] = "private-changed-preview-value"
+    snapshots = iter((defaults, before, *previews, after))
     actions, events, saved = [], [], []
     host = SimpleNamespace(home=paths["home"], command=lambda _: (False, None), session=lambda _: deepcopy(row))
     health = {"app": "amplifier", "version": prepared["version"], "revision": prepared["revision"],
@@ -731,7 +736,8 @@ def _reset_phase(monkeypatch, tmp_path, *, fault=None):
 
     monkeypatch.setattr(case, "ResetBrowser", Browser)
     return SimpleNamespace(run=lambda: case.reset(stage, exchange, prepared, steps), actions=actions, events=events,
-                           saved=saved, steps=steps, ledger=exchange / "reset-ledger.json", after=after)
+                           saved=saved, steps=steps, ledger=exchange / "reset-ledger.json", after=after,
+                           before=before, previews=previews)
 
 
 def test_reset_phase_requires_explicit_shared_consent_and_one_apply_preserving_unrelated_state(tmp_path, monkeypatch):
@@ -742,9 +748,66 @@ def test_reset_phase_requires_explicit_shared_consent_and_one_apply_preserving_u
     assert sum(args.get("apply") is True for args in resets) == 1
     assert trial.events.count("signin") == trial.events.count("attach") == 1
     assert all(trial.steps.report["preservation"]["comparisons"].values())
+    assert set(trial.steps.report["previewPreservation"]) == {"preview", "shared-preview"}
+    assert all(all(proof["comparisons"].values())
+               for proof in trial.steps.report["previewPreservation"].values())
     assert all(item["phase"] == "accepted" for item in json.loads(trial.ledger.read_text())["actions"].values())
     assert "b" * 32 not in json.dumps(trial.saved) + trial.ledger.read_text()
     assert "private-original-ticket" not in json.dumps(trial.saved) + trial.ledger.read_text()
+
+
+@pytest.mark.parametrize("phase", [0, 1])
+@pytest.mark.parametrize("scope", ["session", "settings", "task"])
+def test_reset_preview_preservation_refusal_saves_hashes_before_failure_without_apply(
+        tmp_path, monkeypatch, phase, scope):
+    trial = _reset_phase(monkeypatch, tmp_path, preview_fault=(phase, scope))
+    with pytest.raises(AssertionError, match="preview changed preserved state"):
+        trial.run()
+    name = ("preview", "shared-preview")[phase]
+    proof = trial.saved[-1]["previewPreservation"][name]
+    fields = {"session", "view", "settings", "shared", "paths", "dataIdentity",
+              "server", "tls", "control", "sessionSecret", "task", "payload"}
+    assert set(proof) == {"comparisons", "before", "after"}
+    assert all(set(proof[part]) == fields for part in proof)
+    assert proof["comparisons"] == {key: key != scope for key in fields}
+    assert proof["before"][scope] == case.api.digest(trial.before[scope])
+    assert proof["after"][scope] == case.api.digest(trial.previews[phase][scope])
+    assert all(len(value) == 64 and set(value) <= set("0123456789abcdef")
+               for part in ("before", "after") for value in proof[part].values())
+    assert len(json.dumps(proof)) < 4096
+    assert "private-changed-preview-value" not in json.dumps(trial.saved)
+    assert "same-control" not in json.dumps(proof) and "same-secret" not in json.dumps(proof)
+    assert "private-original-ticket" not in json.dumps(trial.saved)
+    assert "b" * 32 not in json.dumps(trial.saved)
+    resets = [args for action, args, _ in trial.actions if action == "maintenance.reset"]
+    assert [args["sharedHome"] for args in resets] == [False, True][:phase + 1]
+    assert not any(args.get("apply") for args in resets)
+    assert len({identity for _, _, identity in trial.actions}) == len(trial.actions)
+    assert trial.events.count("signin") == trial.events.count("attach") == 1
+    assert "apply" not in trial.steps.report["actions"]
+    assert "preservation" not in trial.steps.report
+
+
+@pytest.mark.parametrize("fault", ["phase", "before-key", "after-key", "before-kind", "after-kind"])
+def test_reset_preview_evidence_refuses_open_fields_without_recording_private_values(fault):
+    fields = ("session", "view", "settings", "shared", "paths", "dataIdentity",
+              "server", "tls", "control", "sessionSecret", "task", "payload")
+    before = {key: "private-value" for key in fields}
+    after, phase, saved = deepcopy(before), "preview", []
+    if fault == "phase":
+        phase = "private-unexpected-phase"
+    elif fault == "before-key":
+        before["private-unexpected-field"] = "private-value"
+    elif fault == "after-key":
+        after.pop("settings")
+    elif fault == "before-kind":
+        before = list(before)
+    else:
+        after = list(after)
+    steps = SimpleNamespace(report={}, save=lambda: saved.append(True))
+    with pytest.raises(AssertionError, match="evidence shape changed"):
+        case.reset_preview_evidence(steps, phase, before, after)
+    assert not steps.report and not saved
 
 
 @pytest.mark.parametrize("fault,scope", [("held-input", "session"), ("tls", "tls"),

@@ -603,6 +603,22 @@ def reset_snapshot(host, root, paths, session, client):
         "task": api.digest(task["xml"]), "payload": api.digest(payload.read(root))}
 
 
+def reset_preview_evidence(steps, phase, before, after):
+    # Retain the actual comparison before a refusal, never private snapshot
+    # values or an open-ended set of field names.
+    fields = ("session", "view", "settings", "shared", "paths", "dataIdentity",
+              "server", "tls", "control", "sessionSecret", "task", "payload")
+    account.need(phase in {"preview", "shared-preview"}
+                 and isinstance(before, dict) and isinstance(after, dict)
+                 and set(before) == set(after) == set(fields),
+                 "The Reset preview evidence shape changed")
+    steps.report.setdefault("previewPreservation", {})[phase] = {
+        "comparisons": {key: before[key] == after[key] for key in fields},
+        "before": {key: api.digest(before[key]) for key in fields},
+        "after": {key: api.digest(after[key]) for key in fields}}
+    steps.save()
+
+
 def reset(stage, exchange, prepared, steps):
     from amplifier_web import browser_entry, deployment, windows_consumer as consumer, windows_installation
     from amplifier_web import windows_consumer_payload as payload
@@ -684,7 +700,9 @@ def reset(stage, exchange, prepared, steps):
                  and preview["requiresSharedHomeConsent"] is True and preview["allowed"] is False
                  and "confirmationToken" not in preview and "operationId" not in preview,
                  "The first preview did not require its named shared-home choice")
-    account.need(reset_snapshot(host, root, paths, ledger["session"], ledger["client"]) == before,
+    after_preview = reset_snapshot(host, root, paths, ledger["session"], ledger["client"])
+    reset_preview_evidence(steps, "preview", before, after_preview)
+    account.need(after_preview == before,
                  "A read-only Reset preview changed preserved state")
     action("shared-preview", "maintenance.reset", {"parts": ["cleanStart"], "sharedHome": True}, management=True)
     preview = browser.detail_preview()
@@ -693,7 +711,9 @@ def reset(stage, exchange, prepared, steps):
                  and preview["sharedScope"]["path"] == str(paths["shared"])
                  and all(re.fullmatch(r"[a-f0-9]{32}", preview.get(key, "")) for key in ("operationId", "confirmationToken")),
                  "The same browser did not receive an exact allowed preview")
-    account.need(reset_snapshot(host, root, paths, ledger["session"], ledger["client"]) == before,
+    after_preview = reset_snapshot(host, root, paths, ledger["session"], ledger["client"])
+    reset_preview_evidence(steps, "shared-preview", before, after_preview)
+    account.need(after_preview == before,
                  "The consented preview changed preserved state")
     operation, token = preview["operationId"], preview["confirmationToken"]
     steps.report["resetOperation"] = operation
