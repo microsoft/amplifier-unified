@@ -63,6 +63,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import string
 import subprocess
 import sys
@@ -803,54 +804,133 @@ def rdp_session_facts(listing):
     return rows
 
 
+def rdp_policy():
+    """Read only the four existing DWORDs; absent policy is not a disabled server."""
+    import winreg
+    server = r"SYSTEM\CurrentControlSet\Control\Terminal Server"
+    policy = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+    def number(path, name):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ) as key:
+                value, kind = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+        need(kind == winreg.REG_DWORD and type(value) is int, "Unexpected RDP registry value type")
+        return value
+    return {"denyConnections": number(server, "fDenyTSConnections"),
+            "policyDenyConnections": number(policy, "fDenyTSConnections"),
+            "nlaRequired": number(server + r"\WinStations\RDP-Tcp", "UserAuthentication"),
+            "port": number(server + r"\WinStations\RDP-Tcp", "PortNumber")}
+
+
+class _RdpServiceStatus(C.Structure):
+    _fields_ = [(name, C.c_uint32) for name in
+                ("kind", "state", "controls", "win32Exit", "serviceExit", "checkpoint", "waitHint", "pid", "flags")]
+
+
+def rdp_service():
+    """SC_MANAGER_CONNECT and SERVICE_QUERY_STATUS only; never start/configure."""
+    _adv.OpenSCManagerW.argtypes = [W.LPCWSTR, W.LPCWSTR, W.DWORD]
+    _adv.OpenSCManagerW.restype = W.HANDLE
+    _adv.OpenServiceW.argtypes = [W.HANDLE, W.LPCWSTR, W.DWORD]
+    _adv.OpenServiceW.restype = W.HANDLE
+    _adv.QueryServiceStatusEx.argtypes = [W.HANDLE, W.DWORD, C.c_void_p, W.DWORD, C.POINTER(C.c_uint32)]
+    _adv.CloseServiceHandle.argtypes = [W.HANDLE]
+    manager = _adv.OpenSCManagerW(None, None, 1)
+    if not manager:
+        raise _failed()
+    service = None
+    try:
+        service = _adv.OpenServiceW(manager, "TermService", 4)
+        if not service:
+            raise _failed()
+        status, size = _RdpServiceStatus(), C.c_uint32()
+        if not _adv.QueryServiceStatusEx(service, 0, C.byref(status), C.sizeof(status), C.byref(size)):
+            raise _failed()
+        return {"running": status.state == 4, "pid": status.pid}
+    finally:
+        if service:
+            _adv.CloseServiceHandle(service)
+        _adv.CloseServiceHandle(manager)
+
+
+class _RdpTcpRow(C.Structure):
+    _fields_ = [(name, C.c_uint32) for name in
+                ("state", "address", "port", "remoteAddress", "remotePort", "pid")]
+
+
+def rdp_listeners(port):
+    """One bounded IP Helper snapshot of IPv4 listeners for the fixture's address."""
+    if port is None:
+        return []
+    need(type(port) is int and 0 < port < 65536, "Invalid RDP listener port")
+    api = C.WinDLL("iphlpapi", use_last_error=True).GetExtendedTcpTable
+    api.argtypes = [C.c_void_p, C.POINTER(C.c_uint32), W.BOOL, W.ULONG, C.c_int, W.ULONG]
+    api.restype = C.c_uint32
+    size = C.c_uint32()
+    # AF_INET=2; TCP_TABLE_OWNER_PID_LISTENER=3. If the table grows between
+    # these two reads, refuse rather than expanding or repeating the query.
+    need(api(None, C.byref(size), False, 2, 3, 0) == 122 and 4 <= size.value <= 4 + 24 * 4096,
+         "The IPv4 listener table size is unavailable or exceeds its bound")
+    data = C.create_string_buffer(size.value)
+    status = api(data, C.byref(size), False, 2, 3, 0)
+    need(status == 0, "The IPv4 listener snapshot failed", {"winError": status})
+    count = C.c_uint32.from_buffer(data).value
+    need(count <= 4096 and 4 + count * C.sizeof(_RdpTcpRow) <= len(data), "Invalid IPv4 listener snapshot")
+    rows = []
+    for index in range(count):
+        row = _RdpTcpRow.from_buffer_copy(data, 4 + index * C.sizeof(_RdpTcpRow))
+        if socket.ntohs(row.port & 0xFFFF) != port:
+            continue
+        need(row.state == 2, "The listener snapshot contains a non-listening socket")
+        address = socket.inet_ntoa(row.address.to_bytes(4, "little"))
+        rows.append({"address": address if address in {"0.0.0.0", "127.0.0.1", "127.0.0.2"} else "other",
+                     "port": port, "pid": row.pid})
+    need(len(rows) <= 8, "Too many listeners for the RDP port")
+    return rows
+
+
+def read_rdp_preflight():
+    """An existing-fixture child makes each read observable within the same 20s bound."""
+    need(foreground_diagnostic(saved("prepared.json") or {}), "Missing foreground-only input")
+    need(saved("rdp-preflight.json") is None, "The original RDP preflight already has evidence")
+    facts = {"phase": "policy", "completed": []}
+    try:
+        for phase in ("policy", "service", "listeners", "sessions", "runner-token"):
+            facts["phase"] = phase
+            save("rdp-preflight.json", facts)
+            if phase == "policy":
+                facts.update(rdp_policy())
+            elif phase == "service":
+                facts["service"] = rdp_service()
+            elif phase == "listeners":
+                facts["listeners"] = rdp_listeners(facts["port"])
+            elif phase == "sessions":
+                listing = execute([system("qwinsta.exe")], timeout=10)
+                need(listing["exitCode"] == 0, "The current RDP session read failed")
+                facts["sessions"] = rdp_session_facts(listing["stdout"])
+            else:
+                facts["runnerToken"] = token_facts()
+            facts["completed"].append(phase)
+        facts["phase"] = "complete"
+    except Exception as error:
+        facts["errorType"] = type(error).__name__
+        if type(getattr(error, "winerror", None)) is int:
+            facts["winError"] = error.winerror
+        raise
+    finally:
+        save("rdp-preflight.json", facts)
+    return True
+
+
 def rdp_preflight():
-    """Observe the current listener/policy/session facts without configuring RDP."""
-    result = powershell(r"""
-$ErrorActionPreference = 'Stop'
-$server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-function Number($path, $name) {
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    $key = Get-Item -LiteralPath $path
-    if ($key.GetValueNames() -notcontains $name) { return $null }
-    if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { throw 'Unexpected RDP value type.' }
-    return [long]$key.GetValue($name)
-}
-$service = Get-CimInstance Win32_Service -Filter "Name='TermService'"
-if ($null -eq $service) { throw 'RDP service identity unavailable.' }
-$port = Number "$server\WinStations\RDP-Tcp" 'PortNumber'
-$listeners = @()
-if ($null -ne $port) {
-    $listeners = @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port |
-        Select-Object -First 9 | ForEach-Object {
-            $address = if ($_.LocalAddress -in @('0.0.0.0', '::', '127.0.0.1', '127.0.0.2', '::1')) { $_.LocalAddress } else { 'other' }
-            @{address=$address; port=[int]$_.LocalPort; pid=[int]$_.OwningProcess}
-        })
-}
-@{denyConnections=(Number $server 'fDenyTSConnections'); policyDenyConnections=(Number $policy 'fDenyTSConnections');
-  nlaRequired=(Number "$server\WinStations\RDP-Tcp" 'UserAuthentication'); port=$port;
-  service=@{running=($service.State -eq 'Running'); pid=[int]$service.ProcessId}; listeners=$listeners} |
-    ConvertTo-Json -Depth 5 -Compress
-""", {}, timeout=20)
-    value = result.get("json")
-    fields = {"denyConnections", "policyDenyConnections", "nlaRequired", "port", "service", "listeners"}
-    need(result.get("exitCode") == 0 and isinstance(value, dict) and set(value) == fields,
-         "The bounded RDP service/policy read failed")
-    need(all(value[name] is None or type(value[name]) is int for name in
-             ("denyConnections", "policyDenyConnections", "nlaRequired", "port")), "Invalid RDP policy facts")
-    service, listeners = value["service"], value["listeners"]
-    need(isinstance(service, dict) and set(service) == {"running", "pid"}
-         and type(service["running"]) is bool and type(service["pid"]) is int,
-         "Invalid RDP service identity")
-    need(isinstance(listeners, list) and len(listeners) <= 8 and all(
-        isinstance(row, dict) and set(row) == {"address", "port", "pid"}
-        and row["address"] in {"0.0.0.0", "::", "127.0.0.1", "127.0.0.2", "::1", "other"}
-        and type(row["port"]) is int and type(row["pid"]) is int for row in listeners), "Invalid RDP listener facts")
-    listing = execute([system("qwinsta.exe")], timeout=10)
-    need(listing["exitCode"] == 0, "The current RDP session read failed")
-    value["sessions"] = rdp_session_facts(listing["stdout"])
-    value["runnerToken"] = token_facts()
-    return value
+    need(saved("rdp-preflight.json") is None, "The original RDP preflight already has evidence")
+    result = execute([sys.executable, "-I", "-B", __file__, "read_rdp_preflight"], timeout=20)
+    facts = saved("rdp-preflight.json")
+    need(result["exitCode"] == 0 and isinstance(facts, dict) and facts.get("phase") == "complete"
+         and facts.get("completed") == ["policy", "service", "listeners", "sessions", "runner-token"],
+         "The bounded RDP preflight did not complete")
+    return facts
 
 
 def rdp_preflight_admitted(value):
@@ -3635,7 +3715,7 @@ def standard(stage, exchange, phase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard"))
+    parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard", "read_rdp_preflight"))
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
     parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third", "foreground"))

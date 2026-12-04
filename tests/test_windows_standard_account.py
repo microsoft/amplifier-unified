@@ -751,41 +751,157 @@ def test_rdp_preflight_requires_enabled_server_and_exact_live_loopback_listener(
 
 
 def test_rdp_preflight_reads_only_existing_listener_policy_sessions_and_runner_token(case, monkeypatch):
-    scripts, commands = [], []
-    def read(script, data, timeout):
-        scripts.append(script)
-        assert data == {} and timeout == 20
-        return {"exitCode": 0, "json": rdp_facts()}
-    monkeypatch.setattr(case, "powershell", read)
+    files, stages, calls = {"prepared.json": foreground_prepared()}, [], []
+    facts = rdp_facts()
+    def save(name, value):
+        files[name] = json.loads(json.dumps(value))
+        stages.append((value["phase"], list(value["completed"])))
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", save)
+    monkeypatch.setattr(case, "rdp_policy", lambda: {k:v for k,v in facts.items() if k not in {"service", "listeners"}})
+    monkeypatch.setattr(case, "rdp_service", lambda: facts["service"])
+    monkeypatch.setattr(case, "rdp_listeners", lambda port: calls.append(("listeners", port)) or facts["listeners"])
+    monkeypatch.setattr(case, "powershell", lambda *a, **k: pytest.fail("No CIM/NetTCP module imports"))
     monkeypatch.setattr(case, "system", lambda name: name)
-    monkeypatch.setattr(case, "execute", lambda argv, timeout: commands.append((argv, timeout)) or
+    monkeypatch.setattr(case, "execute", lambda argv, timeout: calls.append((argv, timeout)) or
                         {"exitCode": 0, "stdout": SESSIONS})
     monkeypatch.setattr(case, "token_facts", lambda: {"desktopSession": 2})
-    result = case.rdp_preflight()
+    assert case.read_rdp_preflight() is True
+    result = files["rdp-preflight.json"]
     assert result["sessions"] == [{"id": 0, "kind": "other", "state": "Disc"},
                                   {"id": 1, "kind": "rdp", "state": "Active"},
                                   {"id": 2, "kind": "console", "state": "Active"},
                                   {"id": 65536, "kind": "other", "state": "Listen"},
                                   {"id": 65537, "kind": "rdp", "state": "Listen"}]
-    assert result["runnerToken"] == {"desktopSession": 2}
+    assert result["runnerToken"] == {"desktopSession": 2} and result["phase"] == "complete"
     assert "runneradmin" not in json.dumps(result) and "amp-std" not in json.dumps(result)
-    assert commands == [(["qwinsta.exe"], 10)]
-    assert len(scripts) == 1 and "Select-Object -First 9" in scripts[0]
-    for mutation in ("Set-", "New-", "Enable-", "Start-Service", "Stop-Service", "Remove-", "Invoke-"):
-        assert mutation not in scripts[0]
+    assert calls == [("listeners", 3389), (["qwinsta.exe"], 10)]
+    assert [x[0] for x in stages] == ["policy", "service", "listeners", "sessions", "runner-token", "complete"]
+    assert [len(x[1]) for x in stages] == list(range(6))
 
 
-@pytest.mark.parametrize("change", [
-    {"account": "private-name"}, {"denyConnections": "0"}, {"nlaRequired": True},
-    {"service": {"running": True, "pid": 1, "name": "private-name"}},
-    {"listeners": [{"address": "10.0.0.1", "port": 3389, "pid": 789}]},
-    {"listeners": rdp_facts()["listeners"] * 9},
-])
-def test_rdp_preflight_refuses_unexpected_facts_before_any_later_read(case, monkeypatch, change):
-    monkeypatch.setattr(case, "powershell", lambda *a, **k: {"exitCode": 0, "json": {**rdp_facts(), **change}})
-    monkeypatch.setattr(case, "execute", lambda *a, **k: pytest.fail("No later read"))
-    with pytest.raises(AssertionError):
-        case.rdp_preflight()
+@pytest.mark.parametrize("phase", ["policy", "service", "listeners", "sessions", "runner-token"])
+def test_rdp_native_preflight_retains_the_exact_first_failing_read(case, monkeypatch, phase):
+    files, calls = {"prepared.json": foreground_prepared()}, []
+    facts = rdp_facts()
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", lambda k,v: files.__setitem__(k,json.loads(json.dumps(v))))
+    def read(name, value):
+        calls.append(name)
+        if name == phase:
+            raise OSError("private native detail")
+        return value
+    monkeypatch.setattr(case, "rdp_policy", lambda: read("policy", {k:v for k,v in facts.items() if k not in {"service", "listeners"}}))
+    monkeypatch.setattr(case, "rdp_service", lambda: read("service", facts["service"]))
+    monkeypatch.setattr(case, "rdp_listeners", lambda p: read("listeners", facts["listeners"]))
+    monkeypatch.setattr(case, "system", lambda name: name)
+    monkeypatch.setattr(case, "execute", lambda *a, **k: read("sessions", {"exitCode":0,"stdout":SESSIONS}))
+    monkeypatch.setattr(case, "token_facts", lambda: read("runner-token", {"desktopSession":2}))
+    with pytest.raises(OSError):
+        case.read_rdp_preflight()
+    value = files["rdp-preflight.json"]
+    assert value["phase"] == phase and value["errorType"] == "OSError"
+    assert value["completed"] == calls[:-1] and calls[-1] == phase
+    assert "private native detail" not in json.dumps(value)
+
+
+@pytest.mark.parametrize("failure", [None, "exit", "incomplete", "prior"])
+def test_rdp_preflight_child_keeps_original_twenty_second_bound_and_no_replay(case, monkeypatch, failure):
+    files, calls = {}, []
+    if failure == "prior":
+        files["rdp-preflight.json"] = {"phase":"policy"}
+    def execute(argv, timeout):
+        calls.append((argv, timeout))
+        files["rdp-preflight.json"] = {"phase":"sessions" if failure == "incomplete" else "complete",
+                                      "completed":["policy","service","listeners","sessions","runner-token"]}
+        return {"exitCode":1 if failure == "exit" else 0}
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "execute", execute)
+    if failure:
+        with pytest.raises(AssertionError):
+            case.rdp_preflight()
+    else:
+        assert case.rdp_preflight() == files["rdp-preflight.json"]
+    assert calls == ([] if failure == "prior" else [([sys.executable,"-I","-B",case.__file__,"read_rdp_preflight"],20)])
+
+
+@pytest.mark.parametrize("wrong_kind", [False, True])
+def test_rdp_registry_reads_only_existing_values_with_read_rights(case, monkeypatch, wrong_kind):
+    calls = []
+    @contextmanager
+    def open_key(hive, path, reserved, rights):
+        assert (hive,reserved,rights) == (1,0,0x20019)
+        calls.append(path)
+        yield path
+    def value(path,name):
+        if "Policies" in path:
+            raise FileNotFoundError()
+        return ({"fDenyTSConnections":0,"UserAuthentication":1,"PortNumber":3389}[name],1 if wrong_kind else 4)
+    monkeypatch.setitem(sys.modules,"winreg",SimpleNamespace(HKEY_LOCAL_MACHINE=1,KEY_READ=0x20019,REG_DWORD=4,
+                                                            OpenKey=open_key,QueryValueEx=value))
+    if wrong_kind:
+        with pytest.raises(AssertionError,match="value type"):
+            case.rdp_policy()
+    else:
+        assert case.rdp_policy() == {k:v for k,v in rdp_facts().items() if k not in {"service","listeners"}}
+        assert len(calls)==4
+
+
+class NativeCall:
+    def __init__(self, call):
+        self.call = call
+    def __call__(self, *args):
+        return self.call(*args)
+
+
+@pytest.mark.parametrize("failure", [None,"manager","service","query"])
+def test_rdp_service_query_uses_only_read_access_and_closes_owned_handles(case,monkeypatch,failure):
+    calls=[]
+    def manager(machine,database,rights):
+        calls.append(("manager",machine,database,rights));return 0 if failure=="manager" else 11
+    def service(owner,name,rights):
+        calls.append(("service",owner,name,rights));return 0 if failure=="service" else 22
+    def query(owner,level,buffer,size,needed):
+        calls.append(("query",owner,level,size))
+        value=case.C.cast(buffer,case.C.POINTER(case._RdpServiceStatus)).contents
+        value.state,value.pid=4,789
+        return failure!="query"
+    api=SimpleNamespace(OpenSCManagerW=NativeCall(manager),OpenServiceW=NativeCall(service),
+                        QueryServiceStatusEx=NativeCall(query),CloseServiceHandle=NativeCall(lambda h:calls.append(("close",h))))
+    monkeypatch.setattr(case,"_adv",api)
+    monkeypatch.setattr(case,"_failed",lambda:OSError("native query failed"))
+    if failure:
+        with pytest.raises(OSError):case.rdp_service()
+    else:assert case.rdp_service()=={"running":True,"pid":789}
+    assert calls[0]==("manager",None,None,1)
+    if failure!="manager":assert calls[1]==("service",11,"TermService",4)
+    assert [x for x in calls if x[0]=="close"] == ([] if failure=="manager" else [("close",11)] if failure=="service" else [("close",22),("close",11)])
+    assert case.C.sizeof(case._RdpServiceStatus)==36
+
+
+@pytest.mark.parametrize("failure", [None,"size","grow","count","state","listeners"])
+def test_rdp_ipv4_table_is_bounded_and_only_returns_listener_pid_and_closed_address(case,monkeypatch,failure):
+    calls=[]
+    rows=[(2,0,case.socket.htons(3389),0,0,789),
+          (2,int.from_bytes(bytes((10,20,30,40)),"little"),case.socket.htons(3389),0,0,888),
+          (2,0,case.socket.htons(80),0,0,777)]
+    if failure=="state": rows[0]=(5,*rows[0][1:])
+    if failure=="listeners": rows=rows[:1]*9
+    data=(5000 if failure=="count" else len(rows)).to_bytes(4,"little")+b"".join(n.to_bytes(4,"little") for row in rows for n in row)
+    def read(buffer,size,ordered,family,kind,reserved):
+        calls.append(buffer is None)
+        assert (ordered,family,kind,reserved)==(False,2,3,0)
+        case.C.cast(size,case.C.POINTER(case.C.c_uint32))[0]=1000000 if failure=="size" else len(data)
+        if buffer is None:return 122
+        if failure=="grow":return 122
+        case.C.memmove(buffer,data,len(data));return 0
+    monkeypatch.setattr(case.C,"WinDLL",lambda *a,**k:SimpleNamespace(GetExtendedTcpTable=NativeCall(read)),raising=False)
+    if failure:
+        with pytest.raises(AssertionError):case.rdp_listeners(3389)
+    else:
+        assert case.rdp_listeners(3389)==[{"address":"0.0.0.0","port":3389,"pid":789},{"address":"other","port":3389,"pid":888}]
+    assert calls==([True] if failure=="size" else [True,False])
+    assert case.C.sizeof(case._RdpTcpRow)==24
 
 
 @pytest.mark.parametrize("listing", ["no heading", SESSIONS * 7, "x" * 8193,
