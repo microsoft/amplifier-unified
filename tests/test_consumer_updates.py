@@ -107,6 +107,51 @@ async def test_staging_uses_existing_probe_and_does_not_activate(tmp_path):
     assert generations.executable(candidate).name == "python3.13"
 
 
+async def test_cancellation_stops_real_archive_work_before_remaining_members(tmp_path, monkeypatch):
+    import asyncio
+    from test_update_readiness import HeldOwner
+
+    archive, delivery, rows = payload(tmp_path)
+    original_bytes = archive.read_bytes()
+    run, calls = fake_runner(rows)
+    home = tmp_path / "home"
+    folder = generations.directory(home, SOURCE, "d" * 32)
+    held = HeldOwner(None, questions=1)
+    original_read = zipfile.ZipExtFile.read
+    members = set()
+
+    def read(stream, *args, **kwargs):
+        if stream.name != "bundle.json":
+            if not members:
+                held(None)
+            members.add(stream.name)
+        return original_read(stream, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", read)
+    task = asyncio.create_task(updates.stage_candidate(home, archive, delivery=delivery,
+        revision=SOURCE, version=VERSION, target=TARGET, generation="d" * 32, run=run))
+    try:
+        await held.started(0)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        held.go()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert len(members) == 1
+        assert (folder / "selection.json").is_file()
+        assert not (folder / "payload").exists()
+        assert not (folder / "validated.json").exists() and not calls
+        assert generations.active(home) is None and archive.read_bytes() == original_bytes
+        await asyncio.sleep(0)
+        assert not (folder / "payload").exists()
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize("phase", ["payload", "selected-runtime", "final-inventory"])
 @pytest.mark.parametrize("finish", ["ready", "cancel", "cancel-worker-error"])
 async def test_candidate_file_work_keeps_http_responsive_and_settles_before_cancellation(
@@ -195,6 +240,64 @@ async def test_candidate_file_work_keeps_http_responsive_and_settles_before_canc
         await asyncio.gather(task, return_exceptions=True)
         await runner.cleanup()
         sock.close()
+
+
+@pytest.mark.parametrize("phase", ["selected-runtime", "final-inventory"])
+async def test_cancelled_runtime_inventory_joins_both_reads_without_qualification(tmp_path, monkeypatch, phase):
+    import asyncio
+    from amplifier_web import consumer_bundles as bundles
+    from test_update_readiness import HeldOwner
+
+    archive, delivery, rows = payload(tmp_path)
+    run, calls = fake_runner(rows)
+    home = tmp_path / "home"
+    folder = generations.directory(home, SOURCE, "d" * 32)
+    load = updates.load_runtime
+    verify = bundles._verify_member
+    held = HeldOwner(None, questions=2)
+    active_load, load_count, starts = False, 0, []
+
+    def runtime(*args, **kwargs):
+        nonlocal active_load, load_count
+        load_count += 1
+        active_load = load_count == (1 if phase == "selected-runtime" else 2)
+        try:
+            return load(*args, **kwargs)
+        finally:
+            active_load = False
+
+    def member(path, entry, **kwargs):
+        if active_load:
+            starts.append(path)
+            held(None)
+        return verify(path, entry, **kwargs)
+
+    monkeypatch.setattr(updates, "load_runtime", runtime)
+    monkeypatch.setattr(bundles, "_verify_member", member)
+    task = asyncio.create_task(updates.stage_candidate(home, archive, delivery=delivery,
+        revision=SOURCE, version=VERSION, target=TARGET, generation="d" * 32, run=run))
+    try:
+        await held.started(0)
+        await held.started(1)
+        task.cancel()
+        await asyncio.sleep(0)
+        held.go(0)
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()  # The other real member read still owns its handle.
+        held.go(1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert len(starts) == 2
+        assert len(calls) == (0 if phase == "selected-runtime" else 2)
+        assert not (folder / "validated.json").exists() and generations.active(home) is None
+        # Read-only qualification stopped; the complete, unqualified payload is retained.
+        bundles.validate_bundle(folder / "payload", expected_sha256=delivery["manifestSha256"])
+    finally:
+        held.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("failure", ["probe", "mutation", "source", "version", "archive", "manifest", "target"])

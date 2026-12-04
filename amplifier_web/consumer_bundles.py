@@ -54,10 +54,35 @@ def _regular(path):
     return info
 
 
-def _digest(path):
+def _digest(path, *, check_cancelled=None):
     _regular(path)
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        if check_cancelled is None:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while True:
+            check_cancelled()
+            chunk = stream.read(1024 * 1024)
+            check_cancelled()
+            if not chunk:
+                return digest.hexdigest()
+            digest.update(chunk)
+
+
+def _copy_member(incoming, outgoing, size, *, check_cancelled=None):
+    count = 0
+    while True:
+        if check_cancelled is not None:
+            check_cancelled()
+        chunk = incoming.read(1024 * 1024)
+        if check_cancelled is not None:
+            check_cancelled()
+        if not chunk:
+            return
+        count += len(chunk)
+        if count > size:
+            raise ValueError("Archive member exceeds its declared size")
+        outgoing.write(chunk)
 
 
 def manifest_digest(folder):
@@ -98,9 +123,10 @@ def repair_snapshot(folder, *, expected_sha256, target):
     return {"sha256": hashlib.sha256(raw).hexdigest(), "files": len(observed), "bytes": total}
 
 
-def validate_bundle(folder, *, expected_sha256=None, target=None):
+def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelled=None):
     """Check the full inventory, platform, interpreter and supplied release hash."""
-    return _validate_bundle(folder, expected_sha256=expected_sha256, target=target)
+    return _validate_bundle(folder, expected_sha256=expected_sha256, target=target,
+                            check_cancelled=check_cancelled)
 
 
 def _members(folder, wanted):
@@ -119,15 +145,15 @@ def _members(folder, wanted):
             yield relative, path, entry
 
 
-def _verify_member(path, entry):
+def _verify_member(path, entry, *, check_cancelled=None):
     info = _regular(path)
-    if info.st_size != entry["size"] or _digest(path) != entry["sha256"]:
+    if info.st_size != entry["size"] or _digest(path, check_cancelled=check_cancelled) != entry["sha256"]:
         raise ValueError("Bundle file differs from its release inventory")
     if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
         raise ValueError("Bundle file mode differs from its release inventory")
 
 
-def _verify_members(folder, wanted):
+def _verify_members(folder, wanted, *, check_cancelled=None):
     seen, pending = set(), deque()
 
     def settle_first():
@@ -142,6 +168,8 @@ def _verify_members(folder, wanted):
         members = iter(_members(folder, wanted))
         while True:
             try:
+                if check_cancelled is not None:
+                    check_cancelled()
                 relative, path, entry = next(members)
             except StopIteration:
                 break
@@ -151,7 +179,8 @@ def _verify_members(folder, wanted):
                 while pending:
                     settle_first()
                 raise
-            pending.append((relative, readers.submit(_verify_member, path, entry)))
+            pending.append((relative, readers.submit(_verify_member, path, entry,
+                                                     check_cancelled=check_cancelled)))
             if len(pending) == 2:
                 settle_first()
         while pending:
@@ -159,7 +188,7 @@ def _verify_members(folder, wanted):
     return seen
 
 
-def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=()):
+def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(), check_cancelled=None):
     """Internal recovery check of exact extra facts; public validation stays strict."""
     folder = Path(folder).absolute()
     if folder.is_symlink() or not folder.is_dir():
@@ -195,6 +224,8 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
     member_key = (lambda name: name) if value["target"].startswith("linux-") else str.casefold
     wanted, identities = {}, set()
     for entry in [*files, *extra_files]:
+        if check_cancelled is not None:
+            check_cancelled()
         if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size", "mode"}:
             raise ValueError("Invalid bundle inventory entry")
         name = str(_path(entry["path"]))
@@ -209,7 +240,7 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
         wanted[name] = entry
     if python not in wanted or (not value["target"].startswith("windows-") and not wanted[python]["mode"] & 0o100):
         raise ValueError("Bundle has no executable private interpreter")
-    seen = _verify_members(folder, wanted)
+    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
     if seen != wanted.keys():
         raise ValueError("Bundle is missing release files")
     return value
@@ -261,13 +292,14 @@ def stage_bundle(source, destination, *, expected_sha256, target):
             "directory": str(destination), "python": str(destination / value["python"])}
 
 
-def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target):
+def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
+                  check_cancelled=None):
     """Expand a sealed release payload without altering it during desktop signing."""
     archive, destination = Path(archive).absolute(), Path(destination).absolute()
     for checksum in (expected_archive_sha256, expected_sha256):
         if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
             raise ValueError("Archive staging requires both selected release digests")
-    if _digest(archive) != expected_archive_sha256:
+    if _digest(archive, check_cancelled=check_cancelled) != expected_archive_sha256:
         raise ValueError("Host archive differs from the selected release")
     if destination.parent.resolve() != destination.parent:
         raise ValueError("Staging parent cannot contain links")
@@ -289,6 +321,8 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
             raise ValueError("Invalid archive inventory")
         wanted = {}
         for row in value["files"]:
+            if check_cancelled is not None:
+                check_cancelled()
             if not isinstance(row, dict):
                 raise ValueError("Invalid archive inventory entry")
             path = str(_path(row.get("path")))
@@ -298,6 +332,8 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
         if set(names) != {*wanted, MANIFEST}:
             raise ValueError("Archive members differ from the release inventory")
         for info in entries:
+            if check_cancelled is not None:
+                check_cancelled()
             kind = stat.S_IFMT(info.external_attr >> 16)
             if info.is_dir() or kind not in (0, stat.S_IFREG):
                 raise ValueError("Host archive cannot contain links or special files")
@@ -309,17 +345,15 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
         destination.mkdir(mode=0o700)
         try:
             for info in entries:
+                if check_cancelled is not None:
+                    check_cancelled()
                 path = destination / _path(info.filename)
                 _stage_directory(path.parent, destination)
-                count = 0
                 with package.open(info) as incoming, path.open("xb") as outgoing:
-                    while chunk := incoming.read(1024 * 1024):
-                        count += len(chunk)
-                        if count > info.file_size:
-                            raise ValueError("Archive member exceeds its declared size")
-                        outgoing.write(chunk)
+                    _copy_member(incoming, outgoing, info.file_size, check_cancelled=check_cancelled)
                 path.chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])
-            checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target)
+            checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target,
+                                      check_cancelled=check_cancelled)
         except BaseException:
             shutil.rmtree(destination)
             raise
