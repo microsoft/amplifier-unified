@@ -70,7 +70,8 @@ class TerminalDevices:
                 from .windows_files import directory
                 pinned = stack.enter_context(directory(self.path.parent, owned_root=self.home, create=True))
                 stack.enter_context(pinned.lock_file(self.path.name + '.lock'))
-            stack.enter_context(FileLock(str(self.path) + '.lock'))
+            lock_options = {'preserve_lock_file': True} if os.name == 'nt' else {}
+            stack.enter_context(FileLock(str(self.path) + '.lock', **lock_options))
             state = self.read()
             yield state
             write_private(self.path, json.dumps(state), owned_root=self.home)
