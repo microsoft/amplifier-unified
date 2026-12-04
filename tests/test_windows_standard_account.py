@@ -1868,7 +1868,11 @@ def test_a_late_answer_is_named_with_what_the_case_did_then_and_not_while_the_ca
     for mark in case.STOPS:
         assert case.late_answers({"listener": watch(mark)}, "the first start") == []
         assert source.count(f'watch.mark("{mark}")') == 1
-    assert ('watch.mark("Stop Amplifier")\n        stopped = stop(again, root, notices)\n' in source
+    assert ('watch.mark("Stop Amplifier")\n'
+            '        if diagnostic:\n'
+            '            steps.report["stopInvokedAt"] = time.time()\n'
+            '            steps.save()\n'
+            '        stopped = stop(again, root, notices)\n' in source
             and 'watch.mark("the uninstall that keeps the folder")\n        notices, asked = [], []\n'
                 '        with answering(steps, asked, "delete", "no", marks):\n'
                 "            removed = again.uninstall(root, notices)\n" in source)
