@@ -32,13 +32,23 @@ def test_release_workflow_requires_and_retains_native_evidence():
     import yaml
     root = Path(__file__).parents[1]
     steps = yaml.safe_load((root / ".github/workflows/release.yml").read_text())["jobs"]["prepare"]["steps"]
-    gate = next(step for step in steps if step.get("name") == "Require native goal and peer continuation regressions without skips")
-    assert 'tests/test_goal_peer_continuation.py tests/test_task_goal_runtime.py' in gate["run"]
-    assert 'scripts/check_goal_peer_junit.py "$RUNNER_TEMP/goal-peer/results.xml"' in gate["run"]
-    assert gate["env"]["UNIFIED_RUNTIME_PYTHON"].endswith("/surface-runtime/.venv/bin/python")
-    assert gate["env"]["GOAL_PEER_EVIDENCE"].endswith("/goal-peer/traces")
+    gate = next(step for step in steps if step.get("name") == "Verify surface, goal and peer runtime regressions in parallel")
+    assert 'release-runtime-check --python "$RUNNER_TEMP/surface-runtime/.venv/bin/python"' in gate["run"]
+    assert '--output "$RUNNER_TEMP/runtime-checks"' in gate["run"]
+    assert 'if' not in gate and 'continue-on-error' not in gate
+    from scripts.integration_checks import release_runtime_commands
+    output = Path('runtime-checks') / 'goal-peer'
+    commands = release_runtime_commands('goal-peer', '/runtime/python', output)
+    assert commands[0][0][3:5] == ['tests/test_goal_peer_continuation.py', 'tests/test_task_goal_runtime.py']
+    assert commands[1][0][1:] == ['scripts/check_goal_peer_junit.py', str(output / 'results.xml')]
     upload = next(step for step in steps if step.get("with", {}).get("name") == "goal-peer-regression")
     assert upload["if"] == "always()" and upload["with"]["if-no-files-found"] == "error"
+    assert upload['with']['path'].splitlines() == [
+        '${{ runner.temp }}/runtime-checks/goal-peer/results.xml',
+        '${{ runner.temp }}/runtime-checks/goal-peer/traces',
+    ]
+    graph = next(step for step in steps if step.get('name') == 'Record the unchanged runtime graph and selected candidate')
+    assert steps.index(gate) < steps.index(graph) and 'if' not in graph
 
 
 @pytest.mark.parametrize("mutation", [

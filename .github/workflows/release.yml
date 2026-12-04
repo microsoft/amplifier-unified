@@ -66,6 +66,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-tools"
           cp scripts/release.py scripts/consumer_release_assets.py scripts/release_qualification.py scripts/frontend_release_proof.py scripts/historical_web_layout.py amplifier_web/worker_startup_probe.py "$RUNNER_TEMP/release-tools/"
           cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01375.py "$RUNNER_TEMP/release-tools/"
+          cp scripts/integration_checks.py "$RUNNER_TEMP/release-tools/"
           python "$RUNNER_TEMP/release-tools/release.py" plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag --output "$GITHUB_OUTPUT"
       - name: Pin the verified selected commit
         env:
@@ -256,24 +257,19 @@ jobs:
             "$RUNNER_TEMP/surface-runtime/.venv/bin/python" -I -B "$RUNNER_TEMP/release-tools/worker_startup_probe.py" \
               "$staging/startup-$registration" --installed-package "$app" --tool-registration "$registration"
           done
-      - name: Verify surface context and recipe children through Core and loop-live
-        run: |
-          UNIFIED_RUNTIME_PYTHON="$RUNNER_TEMP/surface-runtime/.venv/bin/python" WARM_RECIPES_PATH="$GITHUB_WORKSPACE/.ci/recipes" "$RUNNER_TEMP/surface-runtime/.venv/bin/python" -m pytest tests/test_app_guidance.py tests/test_host_children.py tests/test_child_image_policy.py tests/test_child_resume_admission.py tests/test_host_components.py tests/test_runtime_module_cache.py tests/test_steering_runtime.py tests/test_worker_background_naming.py -q --junitxml="$RUNNER_TEMP/surface-runtime/integration.xml"
-          python scripts/integration_checks.py check --lane release-runtime --junit "$RUNNER_TEMP/surface-runtime/integration.xml"
-      - name: Require native goal and peer continuation regressions without skips
+      - name: Verify surface, goal and peer runtime regressions in parallel
         env:
-          UNIFIED_RUNTIME_PYTHON: ${{ runner.temp }}/surface-runtime/.venv/bin/python
-          GOAL_PEER_EVIDENCE: ${{ runner.temp }}/goal-peer/traces
+          WARM_RECIPES_PATH: ${{ github.workspace }}/.ci/recipes
         run: |
-          mkdir -p "$RUNNER_TEMP/goal-peer"
-          "$UNIFIED_RUNTIME_PYTHON" -m pytest tests/test_goal_peer_continuation.py tests/test_task_goal_runtime.py -q --junitxml="$RUNNER_TEMP/goal-peer/results.xml"
-          python scripts/check_goal_peer_junit.py "$RUNNER_TEMP/goal-peer/results.xml"
+          python "$RUNNER_TEMP/release-tools/integration_checks.py" --root "$GITHUB_WORKSPACE" release-runtime-check --python "$RUNNER_TEMP/surface-runtime/.venv/bin/python" --output "$RUNNER_TEMP/runtime-checks"
       - name: Retain native goal and peer JUnit and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: goal-peer-regression
-          path: ${{ runner.temp }}/goal-peer
+          path: |
+            ${{ runner.temp }}/runtime-checks/goal-peer/results.xml
+            ${{ runner.temp }}/runtime-checks/goal-peer/traces
           if-no-files-found: error
       - name: Record the unchanged runtime graph and selected candidate
         run: |

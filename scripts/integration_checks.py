@@ -228,9 +228,15 @@ def run_commands(name, commands):
 
 
 def parallel_fast_checks(scope):
+    return _parallel_commands({name: [sys.executable, str(Path(__file__).resolve()), 'fast-lane',
+                                     '--lane', name, '--scope', scope]
+                               for name in ('python', 'frontend')})
+
+
+def _parallel_commands(commands):
     """Stream isolated lane pipes; cancellation cleans only their owned groups."""
     if os.name != 'posix':
-        raise ValueError('Fast checks require the configured POSIX runner')
+        raise ValueError('Parallel checks require the configured POSIX runner')
     from array import array
     import fcntl
     import termios
@@ -249,10 +255,9 @@ def parallel_fast_checks(scope):
     previous = signal.signal(signal.SIGTERM, interrupt)
     output = selectors.DefaultSelector()
     try:
-        for name in ('python', 'frontend'):
+        for name, command in commands.items():
             processes[name] = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), 'fast-lane',
-                 '--lane', name, '--scope', scope], cwd=ROOT, start_new_session=True,
+                command, cwd=ROOT, start_new_session=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             output.register(processes[name].stdout, selectors.EVENT_READ)
         # Node makes its inherited pipe nonblocking while it runs. Separate
@@ -322,6 +327,51 @@ def fast_checks(base, head, output=None):
                 stream.write(f'{name}={value}\n')
     print(json.dumps({'scope': scope, 'exitCodes': results}), flush=True)
     return int(any(results.values()))
+
+
+def release_runtime_commands(lane, python, output):
+    """The same two fresh-runtime suites and their independent proof readers."""
+    if lane == 'surface':
+        tests = ['tests/test_app_guidance.py', 'tests/test_host_children.py',
+                 'tests/test_child_image_policy.py', 'tests/test_child_resume_admission.py',
+                 'tests/test_host_components.py', 'tests/test_runtime_module_cache.py',
+                 'tests/test_steering_runtime.py', 'tests/test_worker_background_naming.py']
+        validator = [sys.executable, 'scripts/integration_checks.py', 'check',
+                     '--lane', 'release-runtime', '--junit', str(output / 'results.xml')]
+    elif lane == 'goal-peer':
+        tests = ['tests/test_goal_peer_continuation.py', 'tests/test_task_goal_runtime.py']
+        validator = [sys.executable, 'scripts/check_goal_peer_junit.py', str(output / 'results.xml')]
+    else:
+        raise ValueError('Unknown release runtime lane')
+    return [([python, '-m', 'pytest', *tests, '-q',
+              '--junitxml=' + str(output / 'results.xml'),
+              '--basetemp=' + str(output / 'tmp'), '-o', 'cache_dir=' + str(output / 'cache')], ROOT),
+            (validator, ROOT)]
+
+
+def run_release_runtime_lane(lane, python, output):
+    # An interrupted attempt's JUnit or traces cannot become this run's proof.
+    output.mkdir()
+    os.environ['UNIFIED_RUNTIME_PYTHON'] = python
+    if lane == 'goal-peer':
+        os.environ['GOAL_PEER_EVIDENCE'] = str(output / 'traces')
+    else:
+        os.environ.pop('GOAL_PEER_EVIDENCE', None)
+    return run_commands(lane, release_runtime_commands(lane, python, output))
+
+
+def release_runtime_checks(python, output):
+    # No environment installation or graph mutation occurs while these readers
+    # run. The caller records the unchanged graph only after both have settled.
+    output.mkdir()
+    results = _parallel_commands({name: [sys.executable, str(Path(__file__).resolve()),
+        '--root', str(ROOT), 'release-runtime-lane', '--lane', name,
+        '--python', python, '--output', str(output / name)]
+        for name in ('surface', 'goal-peer')})
+    result = {'exitCodes': results, 'passed': not any(results.values())}
+    (output / 'results.json').write_text(json.dumps(result, sort_keys=True) + '\n')
+    print(json.dumps(result), flush=True)
+    return int(not result['passed'])
 
 
 def verify_junit(path, selectors):
@@ -402,7 +452,24 @@ def run_lane(lane, python, output, environment=None, revision=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    global ROOT, MANIFEST
+    # A historical publication keeps current scheduling in release-tools while
+    # reading tests and validators from the explicitly selected checkout.
+    selection = argparse.ArgumentParser(add_help=False)
+    selection.add_argument('--root', type=Path)
+    selected, _ = selection.parse_known_args()
+    previous = ROOT, MANIFEST
+    try:
+        if selected.root is not None:
+            ROOT = selected.root.resolve()
+            MANIFEST = ROOT / 'scripts/integration-coverage.json'
+        return _main(selection)
+    finally:
+        ROOT, MANIFEST = previous
+
+
+def _main(selection):
+    parser = argparse.ArgumentParser(description=__doc__, parents=[selection])
     commands = parser.add_subparsers(dest='command', required=True)
     plan = commands.add_parser('plan')
     plan.add_argument('--changed', type=Path, help='newline-separated changed paths; absent means all automated lanes')
@@ -420,6 +487,13 @@ def main():
     lane = commands.add_parser('fast-lane', help='Internal child of the combined Fast check')
     lane.add_argument('--lane', choices=('python', 'frontend'), required=True)
     lane.add_argument('--scope', choices=('full', 'release-smoke'), required=True)
+    runtime = commands.add_parser('release-runtime-check', help='Run both fresh publisher runtime suites')
+    runtime.add_argument('--python', required=True)
+    runtime.add_argument('--output', type=Path, required=True)
+    runtime_lane = commands.add_parser('release-runtime-lane', help='Internal publisher runtime child')
+    runtime_lane.add_argument('--lane', choices=('surface', 'goal-peer'), required=True)
+    runtime_lane.add_argument('--python', required=True)
+    runtime_lane.add_argument('--output', type=Path, required=True)
     frontend = commands.add_parser('frontend-test')
     frontend.add_argument('--base', help='Exact PR base; absent means full frontend tests')
     frontend.add_argument('--head', help='Exact PR head; absent means full frontend tests')
@@ -438,6 +512,10 @@ def main():
         return fast_checks(args.base, args.head, args.output)
     if args.command == 'fast-lane':
         return run_fast_lane(args.lane, args.scope)
+    if args.command == 'release-runtime-check':
+        return release_runtime_checks(args.python, args.output)
+    if args.command == 'release-runtime-lane':
+        return run_release_runtime_lane(args.lane, args.python, args.output)
     if args.command == 'fast-scope':
         scope = frontend_test_scope(args.base, args.head)
         if args.output:

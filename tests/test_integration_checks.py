@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -354,6 +355,209 @@ raise SystemExit(''' + repr({'python': python_code, 'frontend': frontend_code}) 
                                   '\nfrontend=' + ('failure' if frontend_code else 'success') + '\n')
 
 
+@pytest.mark.parametrize('lane,selectors', [
+    ('surface', ['tests/test_app_guidance.py', 'tests/test_host_children.py',
+                 'tests/test_child_image_policy.py', 'tests/test_child_resume_admission.py',
+                 'tests/test_host_components.py', 'tests/test_runtime_module_cache.py',
+                 'tests/test_steering_runtime.py', 'tests/test_worker_background_naming.py']),
+    ('goal-peer', ['tests/test_goal_peer_continuation.py', 'tests/test_task_goal_runtime.py']),
+])
+def test_release_runtime_commands_keep_checks_and_isolate_mutable_pytest_paths(tmp_path, lane, selectors):
+    output = tmp_path / lane
+    commands = checks.release_runtime_commands(lane, '/qualified/runtime/python', output)
+    (pytest_command, test_cwd), (validator, validator_cwd) = commands
+    assert pytest_command[:3] == ['/qualified/runtime/python', '-m', 'pytest']
+    assert [arg for arg in pytest_command if arg.startswith('tests/')] == selectors
+    assert '--basetemp=' + str(output / 'tmp') in pytest_command
+    assert pytest_command[pytest_command.index('-o') + 1] == 'cache_dir=' + str(output / 'cache')
+    junit, = [arg.removeprefix('--junitxml=') for arg in pytest_command if arg.startswith('--junitxml=')]
+    assert Path(junit).parent == output
+    assert validator[-1] == junit
+    assert test_cwd == validator_cwd == checks.ROOT
+    if lane == 'surface':
+        assert validator[1:-1] == ['scripts/integration_checks.py', 'check', '--lane', 'release-runtime', '--junit']
+    else:
+        assert validator[1:-1] == ['scripts/check_goal_peer_junit.py']
+    assert not output.exists()
+
+
+def _release_runtime_report(lane, path, outcome):
+    """Synthetic execution results still pass through the real lane validators."""
+    root = ET.Element('testsuites')
+    suite = ET.SubElement(root, 'testsuite', failures='0', errors='0', skipped='0')
+    if lane == 'surface':
+        identities = [selector.split('::') for selector in checks.manifest()['lanes']['release-runtime']['selectors']]
+        identities = [(module.removesuffix('.py').replace('/', '.'), name) for module, name in identities]
+    else:
+        spec = importlib.util.spec_from_file_location('runtime_goal_peer_junit', ROOT / 'scripts/check_goal_peer_junit.py')
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        identities = [(module, name) for module, names in validator.EXPECTED.items() for name in sorted(names)]
+    for module, name in identities:
+        ET.SubElement(suite, 'testcase', classname=module, name=name)
+    if outcome in {'failure', 'skipped'}:
+        ET.SubElement(suite[0], outcome)
+    ET.ElementTree(root).write(path)
+
+
+@pytest.mark.parametrize('lane', ['surface', 'goal-peer'])
+@pytest.mark.parametrize('outcome', ['passed', 'missing', 'failure', 'skipped', 'pytest-failed'])
+def test_release_runtime_lane_requires_new_valid_report_and_owns_its_environment(
+        monkeypatch, tmp_path, lane, outcome):
+    output = tmp_path / lane
+    runtime = sys.executable
+    monkeypatch.setenv('UNIFIED_RUNTIME_PYTHON', '/unrelated/python')
+    monkeypatch.setenv('GOAL_PEER_EVIDENCE', '/unrelated/traces')
+    actual_run = subprocess.run
+    observed = {'pytest': 0, 'validators': 0}
+
+    def execute(command, cwd):
+        if command[:3] == [runtime, '-m', 'pytest']:
+            observed['pytest'] += 1
+            assert output.is_dir()
+            assert os.environ['UNIFIED_RUNTIME_PYTHON'] == runtime
+            assert os.environ.get('GOAL_PEER_EVIDENCE') == (str(output / 'traces') if lane == 'goal-peer' else None)
+            junit, = [Path(arg.removeprefix('--junitxml=')) for arg in command if arg.startswith('--junitxml=')]
+            assert not junit.exists()
+            if outcome != 'missing':
+                _release_runtime_report(lane, junit, outcome)
+            return SimpleNamespace(returncode=7 if outcome == 'pytest-failed' else 0)
+        observed['validators'] += 1
+        return actual_run(command, cwd=cwd)
+
+    monkeypatch.setattr(checks.subprocess, 'run', execute)
+    result = checks.run_release_runtime_lane(lane, runtime, output)
+    assert (result == 0) == (outcome == 'passed')
+    if outcome == 'pytest-failed':
+        assert result == 7
+    assert observed == {'pytest': 1, 'validators': int(outcome != 'pytest-failed')}
+
+
+@pytest.mark.parametrize('lane', [None, 'surface', 'goal-peer'])
+def test_release_runtime_refuses_existing_evidence_before_launch(monkeypatch, tmp_path, lane):
+    output = tmp_path / 'existing'
+    output.mkdir()
+    report = output / ('results.xml' if lane else 'results.json')
+    if lane:
+        _release_runtime_report(lane, report, 'passed')
+    else:
+        report.write_text(json.dumps({'exitCodes': {'surface': 0, 'goal-peer': 0}, 'passed': True}))
+    previous = report.read_bytes()
+    monkeypatch.setattr(checks, '_parallel_commands', lambda *args: pytest.fail('launched against old evidence'))
+    monkeypatch.setattr(checks, 'run_commands', lambda *args: pytest.fail('ran against old evidence'))
+    with pytest.raises(FileExistsError):
+        if lane:
+            checks.run_release_runtime_lane(lane, sys.executable, output)
+        else:
+            checks.release_runtime_checks(sys.executable, output)
+    assert report.read_bytes() == previous
+    assert list(output.iterdir()) == [report]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Release checks use owned POSIX process groups')
+@pytest.mark.parametrize('surface_code,goal_code', [(0, 0), (7, 0), (0, 9), (7, 9)])
+def test_release_runtime_runs_both_lanes_and_waits_after_failure(
+        monkeypatch, tmp_path, surface_code, goal_code):
+    child = tmp_path / 'runtime_lane.py'
+    child.write_text('''import pathlib, sys, time
+assert 'release-runtime-lane' in sys.argv
+assert sys.argv[sys.argv.index('--python') + 1] == '/qualified/runtime/python'
+assert pathlib.Path(sys.argv[sys.argv.index('--root') + 1]) == pathlib.Path.cwd()
+name = sys.argv[sys.argv.index('--lane') + 1]
+other = 'goal-peer' if name == 'surface' else 'surface'
+output = pathlib.Path(sys.argv[sys.argv.index('--output') + 1])
+output.mkdir()
+pathlib.Path(name + '.started').touch()
+deadline = time.monotonic() + 5
+while not pathlib.Path(other + '.started').exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit(97)
+    time.sleep(.01)
+if name == 'goal-peer':
+    time.sleep(.05)
+assert not (output.parent / 'results.json').exists()
+pathlib.Path(name + '.finished').touch()
+raise SystemExit(''' + repr({'surface': surface_code, 'goal-peer': goal_code}) + '''[name])
+''')
+    monkeypatch.setattr(checks, '__file__', str(child))
+    monkeypatch.setattr(checks, 'ROOT', tmp_path)
+    output = tmp_path / 'runtime-output'
+    assert checks.release_runtime_checks('/qualified/runtime/python', output) == int(bool(surface_code or goal_code))
+    assert all((tmp_path / (lane + '.finished')).exists() for lane in ('surface', 'goal-peer'))
+    assert json.loads((output / 'results.json').read_text()) == {
+        'exitCodes': {'surface': surface_code, 'goal-peer': goal_code},
+        'passed': not (surface_code or goal_code),
+    }
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Release checks use owned POSIX process groups')
+@pytest.mark.parametrize('goal_validator_code', [0, 11])
+def test_transferred_runtime_scheduler_uses_selected_root_and_validators(tmp_path, goal_validator_code):
+    selected = tmp_path / 'selected'
+    selected_scripts = selected / 'scripts'
+    selected_scripts.mkdir(parents=True)
+    (selected_scripts / 'integration-coverage.json').write_text(json.dumps({'lanes': {'release-runtime': {}}}))
+    tools = tmp_path / 'release-tools'
+    tools.mkdir()
+    scheduler = tools / 'integration_checks.py'
+    scheduler.write_bytes((ROOT / 'scripts/integration_checks.py').read_bytes())
+    (tools / 'check_goal_peer_junit.py').write_text('raise SystemExit(86)\n')
+    runtime = tmp_path / 'qualified-runtime'
+    runtime.write_text('#!' + sys.executable + '''
+import json, os, pathlib, sys
+assert sys.argv[1:3] == ['-m', 'pytest']
+output = pathlib.Path(next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('--junitxml=')))
+assert os.environ['UNIFIED_RUNTIME_PYTHON'] == sys.argv[0]
+goal = 'tests/test_goal_peer_continuation.py' in sys.argv
+assert os.environ.get('GOAL_PEER_EVIDENCE') == (str(output.parent / 'traces') if goal else None)
+output.write_text('<testsuite><testcase classname="selected" name="checked"/></testsuite>')
+(output.parent / 'execution.json').write_text(json.dumps({'cwd': str(pathlib.Path.cwd()), 'args': sys.argv[1:]}))
+''')
+    runtime.chmod(0o700)
+    for lane, filename, code in [('surface', 'integration_checks.py', 0),
+                                  ('goal-peer', 'check_goal_peer_junit.py', goal_validator_code)]:
+        (selected_scripts / filename).write_text('''import json, pathlib, sys
+report = pathlib.Path(sys.argv[-1])
+assert report.read_text() == '<testsuite><testcase classname="selected" name="checked"/></testsuite>'
+(report.parent / 'validator.json').write_text(json.dumps({'source': str(pathlib.Path(__file__).resolve()), 'cwd': str(pathlib.Path.cwd())}))
+raise SystemExit(''' + str(code) + ')\n')
+    output = tmp_path / 'runtime-output'
+    completed = subprocess.run([sys.executable, str(scheduler), '--root', str(selected),
+                                'release-runtime-check', '--python', str(runtime), '--output', str(output)],
+                               cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert completed.returncode == int(bool(goal_validator_code)), completed.stdout + completed.stderr
+    assert json.loads((output / 'results.json').read_text()) == {
+        'exitCodes': {'surface': 0, 'goal-peer': goal_validator_code}, 'passed': not goal_validator_code,
+    }
+    for lane, filename in [('surface', 'integration_checks.py'), ('goal-peer', 'check_goal_peer_junit.py')]:
+        assert json.loads((output / lane / 'execution.json').read_text())['cwd'] == str(selected)
+        assert json.loads((output / lane / 'validator.json').read_text()) == {
+            'source': str(selected_scripts / filename), 'cwd': str(selected),
+        }
+
+
+@pytest.mark.parametrize('outcome', ['success', 'exception'])
+def test_selected_root_is_restored_before_the_next_in_process_main_call(monkeypatch, tmp_path, outcome):
+    previous = checks.ROOT, checks.MANIFEST
+    selected = tmp_path / 'selected'
+    (selected / 'scripts').mkdir(parents=True)
+    (selected / 'scripts/integration-coverage.json').write_text(json.dumps({
+        'lanes': {'release-runtime': {'mode': 'publication', 'selectors': []}},
+    }))
+    command = (['plan'] if outcome == 'success' else
+               ['check', '--lane', 'release-runtime', '--junit', str(tmp_path / 'missing.xml')])
+    monkeypatch.setattr(sys, 'argv', ['integration_checks.py', '--root', str(selected), *command])
+    if outcome == 'exception':
+        with pytest.raises(FileNotFoundError):
+            checks.main()
+    else:
+        assert checks.main() == 0
+    assert (checks.ROOT, checks.MANIFEST) == previous
+    monkeypatch.setattr(sys, 'argv', ['integration_checks.py', 'fast-scope'])
+    assert checks.main() == 0
+    assert (checks.ROOT, checks.MANIFEST) == previous
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='Fast checks use POSIX pipes and process groups')
 @pytest.mark.parametrize('bytes_per_stream,frontend_code', [(1, 0), (1048576, 9)])
 def test_fast_isolates_nonblocking_lane_output_and_streams_all_bytes(tmp_path, bytes_per_stream, frontend_code):
@@ -517,7 +721,11 @@ while not Path(sys.argv[2]).exists():
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Ubuntu cancellation uses process groups; /proc observes exit')
 @pytest.mark.parametrize('ignores_term', [False, True])
-def test_fast_cancellation_stops_both_owned_lanes_and_their_children(tmp_path, ignores_term):
+@pytest.mark.parametrize('runner', ['fast', 'release-runtime'])
+def test_fast_cancellation_stops_both_owned_lanes_and_their_children(tmp_path, ignores_term, runner):
+    lanes = ('python', 'frontend') if runner == 'fast' else ('surface', 'goal-peer')
+    invocation = ("checks.parallel_fast_checks('full')" if runner == 'fast' else
+                  "checks.release_runtime_checks(sys.executable, checks.ROOT / 'runtime-output')")
     grandchild = tmp_path / 'grandchild.py'
     grandchild.write_text('''import pathlib, signal, sys, time
 name = sys.argv[1]
@@ -546,7 +754,7 @@ while time.monotonic() < deadline and not pathlib.Path(name + '.test-finished').
     time.sleep(.01)
 ''')
     driver = tmp_path / 'driver.py'
-    driver.write_text('''import importlib.util, json, os, signal
+    driver.write_text('''import importlib.util, json, os, signal, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location('checks', ''' + repr(str(ROOT / 'scripts/integration_checks.py')) + ''')
 checks = importlib.util.module_from_spec(spec)
@@ -562,19 +770,20 @@ def checked_killpg(pid, sig):
         (checks.ROOT / (str(pid) + '.unreaped')).touch()
     killpg(pid, sig)
 checks.os.killpg = checked_killpg
-checks.parallel_fast_checks('full')
+''' + invocation + '''
 ''')
     process = subprocess.Popen([sys.executable, str(driver)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     ids = []
     try:
         deadline = time.monotonic() + 10
-        while not all((tmp_path / (name + '.json')).exists() for name in ('python', 'frontend')):
+        while not all((tmp_path / (name + '.json')).exists() for name in lanes):
             assert process.poll() is None and time.monotonic() < deadline
             time.sleep(.01)
-        ids = [pid for name in ('python', 'frontend')
+        ids = [pid for name in lanes
                for pid in json.loads((tmp_path / (name + '.json')).read_text())]
         process.send_signal(signal.SIGTERM)
         assert process.wait(timeout=10) != 0
+        assert not (tmp_path / 'runtime-output/results.json').exists()
         assert all((tmp_path / (str(pid) + '.unreaped')).exists() for pid in ids[::2])
         # Reparented children may briefly be zombies; none may remain running.
         deadline = time.monotonic() + 2
@@ -586,7 +795,7 @@ checks.parallel_fast_checks('full')
     finally:
         # Failed regressions still release their own synthetic sleepers without
         # guessing whether a previously observed process ID has been reused.
-        for name in ('python', 'frontend'):
+        for name in lanes:
             (tmp_path / (name + '.test-finished')).touch()
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
