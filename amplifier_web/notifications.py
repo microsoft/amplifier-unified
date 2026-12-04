@@ -14,7 +14,16 @@ class Notifications:
         self.path=Path(home)/'config/notifications.json'
         self.sent=set()
     def read(self):
-        return json.loads(self.path.read_text()) if self.path.exists() else {'desktop':True,'enabled':False,'server':'https://ntfy.sh','topic':'','token':'','preview':False,'completionBadge':False}
+        if os.name == 'nt':
+            from . import windows_files
+            try:
+                with windows_files.directory(self.path.parent,owned_root=self.path.parent.parent,create=False) as pinned:
+                    return json.loads(pinned.read_private(self.path.name,limit=1024*1024))
+            except FileNotFoundError:
+                pass
+        elif self.path.exists():
+            return json.loads(self.path.read_text())
+        return {'desktop':True,'enabled':False,'server':'https://ntfy.sh','topic':'','token':'','preview':False,'completionBadge':False}
     def public(self):
         value=self.read()
         return {k:v for k,v in value.items() if k not in {'topic','token'}} | {'topicConfigured':bool(value.get('topic')),'tokenConfigured':bool(value.get('token'))}
@@ -30,7 +39,7 @@ class Notifications:
             if key in patch and type(patch[key]) is not bool:raise ValueError('Notification switches must be true or false')
         value.update(patch)
         self.validate_delivery(value)
-        write_private(self.path,json.dumps(value))
+        write_private(self.path,json.dumps(value),owned_root=self.path.parent.parent)
         return self.public()
     @staticmethod
     def validate_delivery(value):
@@ -41,6 +50,15 @@ class Notifications:
         if value.get('enabled') and not value.get('topic'):raise ValueError('Set a notification topic before enabling delivery')
     def reset_snapshot(self):
         """Read one private bounded preference file, retaining an absence witness."""
+        if os.name == 'nt':
+            from .clean_start_reset import private_snapshot
+            snapshot = private_snapshot(self.path, self.path.parent.parent)
+            raw = snapshot['content']
+            if raw is None:
+                return {'present':False,'parent':snapshot['parents'],'text':None,'identity':None}
+            self._reset_value(raw)
+            return {'present':True,'parent':snapshot['parents'],'text':raw.decode('utf-8'),
+                    'identity':snapshot['identity']}
         from .staged_sources import owned_path
         home=self.path.parent.parent
         owned_path(self.path,home)
@@ -63,6 +81,11 @@ class Notifications:
             raw=stream.read(1024*1024+1)
         if len(raw)!=info.st_size or len(raw)>1024*1024:
             raise ValueError('Notification preferences changed while being read.')
+        self._reset_value(raw)
+        return {'present':True,'parent':stamp,'text':raw.decode('utf-8'),
+                'identity':{'device':info.st_dev,'inode':info.st_ino,'mode':info.st_mode,'uid':info.st_uid,
+                            'size':info.st_size,'mtime':info.st_mtime_ns}}
+    def _reset_value(self,raw):
         value=json.loads(raw)
         if not isinstance(value,dict):raise ValueError('Notification preferences are not an object.')
         if any(key in value and type(value[key]) is not bool for key in PRESENTATION_DEFAULTS):
@@ -71,9 +94,6 @@ class Notifications:
             # Refuse a known unsupported writer input before reset intent. This
             # reuses the file owner's validation; it never edits delivery fields.
             self.validate_delivery(value)
-        return {'present':True,'parent':stamp,'text':raw.decode('utf-8'),
-                'identity':{'device':info.st_dev,'inode':info.st_ino,'mode':info.st_mode,'uid':info.st_uid,
-                            'size':info.st_size,'mtime':info.st_mtime_ns}}
     def reset_needed(self,snapshot):
         value=json.loads(snapshot['text']) if snapshot['present'] else {}
         return any(value.get(key,default)!=default for key,default in PRESENTATION_DEFAULTS.items())

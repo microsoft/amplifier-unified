@@ -22,6 +22,56 @@ SCOPED_LEDGER_VERSION = 2
 MARKER = ".reset-owner.json"
 
 
+def _lock_file_windows(stream, *, shared):
+    """Lock byte zero on the open file; return its checked unlock operation.
+
+    Keep Win32 imports local and stdlib-only for standalone emergency repair.
+    Closing the handle (including process death) also releases its kernel lock.
+    """
+    import ctypes
+    import msvcrt
+
+    class OVERLAPPED(ctypes.Structure):
+        # ULONG_PTR and HANDLE are pointer-sized; DWORD stays 32-bit even on
+        # Win64. The two offset DWORDs occupy the OVERLAPPED union's eight bytes.
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", ctypes.c_uint32),
+            ("OffsetHigh", ctypes.c_uint32),
+            ("hEvent", ctypes.c_void_p),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LockFileEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(OVERLAPPED),
+    ]
+    kernel32.LockFileEx.restype = ctypes.c_int32
+    kernel32.UnlockFileEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.POINTER(OVERLAPPED),
+    ]
+    kernel32.UnlockFileEx.restype = ctypes.c_int32
+    # Python opens non-inheritable descriptors; enforce that before locking so
+    # spawned children cannot keep a host's lease alive after the host exits.
+    os.set_inheritable(stream.fileno(), False)
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    overlapped = OVERLAPPED()
+    flags = 0x00000001 | (0 if shared else 0x00000002)  # FAIL_IMMEDIATELY | EXCLUSIVE
+    if not kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped)):
+        error = ctypes.get_last_error()
+        if error == 33:  # ERROR_LOCK_VIOLATION: only contention is "already using".
+            raise BlockingIOError(error, "The repair lock is held")
+        raise ctypes.WinError(error)
+
+    def unlock():
+        if not kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    return unlock
+
+
 def _coverage(row):
     # Older resets share their established retention policy. A small preference
     # archive proves neither the same coverage nor a replacement for that set.
@@ -34,7 +84,18 @@ def _coverage(row):
 
 
 def canonical(home):
+    if os.name == "nt":
+        return _windows_files().address(home)
     return Path(home).expanduser().resolve()
+
+
+def _windows_files():
+    # The standalone emergency CLI still refuses Windows before recovery. Its
+    # stdlib lock remains usable there without importing the installed package.
+    if not __package__:
+        raise ValueError("Windows recovery needs the installed application owner")
+    from . import windows_files
+    return windows_files
 
 
 def identity(home):
@@ -44,6 +105,16 @@ def identity(home):
 def _no_links(path):
     """Reject substituted ancestors, but allow a final member to be a link."""
     path = Path(path)
+    if os.name == "nt":
+        path = _windows_files().address(path)
+        for parent in (path, *path.parents):
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                continue
+            if info.st_file_attributes & 0x400:
+                raise ValueError("Linked Windows recovery ancestor")
+        return path
     for parent in (path, *path.parents):
         if parent.is_symlink():
             raise ValueError(f"Linked recovery ancestor: {parent}")
@@ -51,18 +122,41 @@ def _no_links(path):
 
 
 def _stamp(path):
+    if os.name == "nt":
+        files = _windows_files()
+        if path.is_dir():
+            with files.directory(path, owned_root=path) as pinned:
+                info = pinned._api.info(pinned._pins[-1][1], path, directory=True)
+                return {"device": info.volume, "inode": (info.index_high << 32) | info.index_low,
+                        "mode": stat.S_IFDIR}
+        with files.directory(path.parent, owned_root=path.parent) as pinned:
+            handle, info = pinned._existing_info(path.name)
+            try:
+                return {"device": info.volume, "inode": (info.index_high << 32) | info.index_low,
+                        "mode": stat.S_IFREG, "bytes": (info.size_high << 32) | info.size_low}
+            finally:
+                pinned._api.close(handle)
     info = path.lstat()
     return {"device": info.st_dev, "inode": info.st_ino, "mode": stat.S_IFMT(info.st_mode),
             **({"bytes": info.st_size} if stat.S_ISREG(info.st_mode) else {})}
 
 
 def _ancestors(path):
+    if os.name == "nt":
+        with _windows_files().directory(path, owned_root=path) as pinned:
+            # JSON normalization preserves exact identities/ACLs across reload.
+            return {"windowsParents": json.loads(json.dumps(pinned.identity()))}
     return {str(parent): _stamp(parent) for parent in (path, *path.parents)}
 
 
-def _check_ancestors(expected):
+def _check_ancestors(expected, path=None):
     if not isinstance(expected, dict) or not expected:
         raise ValueError("Missing recovery structural identities")
+    if os.name == "nt":
+        if (set(expected) != {"windowsParents"} or path is None
+                or _ancestors(path) != expected):
+            raise ValueError("Recovery structural root was substituted")
+        return
     for name, stamp in expected.items():
         if _stamp(Path(name)) != stamp:
             raise ValueError("Recovery structural root was substituted")
@@ -74,6 +168,11 @@ def _assert_unused(paths):
         for current in (Path(sys.prefix).resolve(), Path(sys.executable).resolve()):
             if current == path or current.is_relative_to(path):
                 raise ValueError("Recovery member is used by the current installation")
+    if os.name == "nt":
+        from .application_retention import process_references
+        if process_references([str(path) for path in paths]):
+            raise ValueError("Recovery member is still used by a process; stop that copy before cleanup")
+        return
     listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
                              text=True, check=True, timeout=30).stdout
     for line in listing.splitlines():
@@ -82,6 +181,10 @@ def _assert_unused(paths):
 
 
 def _sync_directory(path):
+    if os.name == "nt":
+        with _windows_files().directory(path, owned_root=path) as pinned:
+            pinned.flush()
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -89,7 +192,47 @@ def _sync_directory(path):
         os.close(fd)
 
 
+def _sync_file(path):
+    if os.name == "nt":
+        with _windows_files().directory(path.parent, owned_root=path.parent) as pinned:
+            pinned.flush(path.name)
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _mkdir(path, home, *, exist_ok=False):
+    if os.name == "nt":
+        files = _windows_files()
+        # An in-app Reset has an existing private data directory. It cannot
+        # silently create/normalize a different installation root.
+        with files.directory(home, owned_root=home):
+            if exist_ok:
+                with files.directory(path, owned_root=home, create=True) as pinned:
+                    pinned.flush()
+            else:
+                with files.directory(path.parent, owned_root=home, create=True) as pinned:
+                    pinned.create_directory(path.name)
+            current = path.parent
+            while current.is_relative_to(home):
+                _sync_directory(current)
+                current = current.parent
+        return
+    path.mkdir(parents=True, exist_ok=exist_ok, mode=0o700)
+
+
 def _write(path, value):
+    if os.name == "nt":
+        with _windows_files().directory(path.parent, owned_root=path.parent) as pinned:
+            with pinned.publish_stream(path.name, replace=True) as stream:
+                for chunk in json.JSONEncoder(indent=2).iterencode(value):
+                    stream.write(chunk.encode('utf-8'))
+                stream.write(b'\n')
+            pinned.flush()
+        return
     _no_links(path.parent)
     temporary = path.with_name("." + path.name + "-" + uuid.uuid4().hex)
     try:
@@ -106,6 +249,10 @@ def _write(path, value):
 
 
 def _read(path):
+    if os.name == "nt":
+        with _windows_files().directory(path.parent, owned_root=path.parent) as pinned:
+            with pinned.open_payload(path.name) as stream:
+                return json.load(stream)
     _no_links(path)
     with path.open() as stream:
         return json.load(stream)
@@ -117,8 +264,30 @@ class Retention:
         self.home = canonical(home)
         self.root = self.home / "reset-recovery"
         self.stream = None
+        self._native_lease = None
 
     def acquire(self):
+        if os.name == "nt":
+            import msvcrt
+            files = _windows_files()
+            stack = self._native_lease = ExitStack()
+            try:
+                _mkdir(self.root, self.home, exist_ok=True)
+                pinned = stack.enter_context(files.directory(self.root, owned_root=self.home))
+                stack.enter_context(pinned.lock_file('lock'))
+                expected = pinned.file_identity('lock')
+                self.stream = stack.enter_context((self.root / 'lock').open('r+b'))
+                handle = msvcrt.get_osfhandle(self.stream.fileno())
+                info = pinned._api.info(handle, self.root / 'lock', directory=False)
+                if (files._identity(info), pinned._api.validate_acl(handle, private=True)) != expected:
+                    raise ValueError("The retention lock changed before acquisition")
+                stack.callback(_lock_file_windows(self.stream, shared=False))
+                pinned._check()
+                self.load()
+            except BaseException:
+                self.close()
+                raise
+            return self
         _no_links(self.root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -138,6 +307,11 @@ class Retention:
         return self
 
     def close(self):
+        if self._native_lease is not None:
+            stack, self._native_lease = self._native_lease, None
+            self.stream = None
+            stack.close()
+            return
         if self.stream:
             self.stream.close()
             self.stream = None
@@ -156,7 +330,7 @@ class Retention:
                 or not isinstance(self.state.get("operations"), dict)
                 or any(not isinstance(row, dict) for row in self.state["operations"].values())):
             raise ValueError("Unrecognized reset recovery state; retained for explicit review")
-        _check_ancestors(self.state["ancestors"])
+        _check_ancestors(self.state["ancestors"], self.root)
         for operation, row in self.state["operations"].items():
             if _coverage(row) != "legacy" and self.state["version"] != SCOPED_LEDGER_VERSION:
                 raise ValueError("Reset recovery coverage requires its versioned ledger")
@@ -189,6 +363,8 @@ class Retention:
     def begin(self, origin, *, tool_root=None, coverage="legacy", operation=None, receipt=None):
         if origin not in {"cli", "in-app"}:
             raise ValueError("Unrecognized reset entry point")
+        if os.name == "nt" and origin == "cli":
+            raise ValueError("Windows recovery does not enroll a separate CLI installation")
         _coverage({"origin": origin, "coverage": coverage})
         if operation is not None and (coverage != "cleanStart" or not re.fullmatch(r"[a-f0-9]{32}", operation)):
             raise ValueError("Invalid reset operation identity")
@@ -237,14 +413,18 @@ class Retention:
         self.save()
         for role, path in locations:
             _no_links(path)
-            path.mkdir(parents=True, mode=0o700)
+            _mkdir(path, self.home)
             owner = {"version": VERSION, "operationId": operation, "role": role,
                      "dataDir": str(self.home), "dataIdentity": identity(self.home)}
             _write(path / MARKER, owner)
-            info = path.lstat()
+            stamp = _stamp(path)
             row["members"].append({"role": role, "path": str(path),
-                                   "device": info.st_dev, "inode": info.st_ino, "removed": False,
+                                   "device": stamp['device'], "inode": stamp['inode'], "removed": False,
                                    "ancestors": _ancestors(path.parent)})
+            if os.name == "nt":
+                from .windows_removal import folder
+                with folder(path.parent) as parent:
+                    row['members'][-1]['windowsIdentity'] = parent.identity(path.name)
             self.save()
         if origin == "cli":
             row["toolMembers"] = {"previous-installation": str(locations[1][1] / "previous"),
@@ -298,11 +478,7 @@ class Retention:
             for name, stamp in member["payload"].items():
                 child = path / name
                 if stamp["mode"] == stat.S_IFREG:
-                    fd = os.open(child, os.O_RDONLY | os.O_NOFOLLOW)
-                    try:
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
+                    _sync_file(child)
                 elif stamp["mode"] == stat.S_IFDIR:
                     _sync_directory(child)
             _sync_directory(path)
@@ -364,14 +540,19 @@ class Retention:
             if member.get("path") != str(path):
                 raise ValueError("Reset member is outside its exact owned namespace")
             _no_links(path.parent)
-            _check_ancestors(member["ancestors"])
+            _check_ancestors(member["ancestors"], path.parent)
             if not path.exists() and not path.is_symlink():
                 continue  # Crash after removal, before progress save.
-            info = path.lstat()
+            if os.name == "nt":
+                from .windows_removal import folder
+                with folder(path.parent) as parent:
+                    if parent.identity(path.name) != member.get('windowsIdentity'):
+                        raise ValueError("Reset member was substituted")
+            info = _stamp(path)
             if path.is_symlink():
                 # A substituted final link may be unlinked, never traversed.
                 continue
-            if (info.st_dev, info.st_ino) != (member.get("device"), member.get("inode")):
+            if (info['device'], info['inode']) != (member.get("device"), member.get("inode")):
                 raise ValueError("Reset member was substituted")
             marker = path / MARKER
             if member.get("deleting") and not marker.exists() and not marker.is_symlink():
@@ -491,6 +672,25 @@ class Retention:
 
 def remove_member(path, member):
     """Open every ancestor without following links, then fd-relative deletion."""
+    if os.name == "nt":
+        from .windows_removal import folder
+        _check_ancestors(member['ancestors'], path.parent)
+        with folder(path.parent) as parent:
+            if path.name not in parent.names():
+                return
+            expected = member.get('windowsIdentity')
+            with parent.child(path.name, expected=expected) as owned:
+                result = owned.remove([name for name in owned.names() if name != MARKER])
+                if result['leftCount'] or set(owned.names()) - {MARKER}:
+                    raise OSError("Retained recovery contents could not be removed")
+                _sync_directory(path)
+            # Preserve the marker until all other contents are gone. After a
+            # crash here, only this exact empty/marker-only member can resume.
+            result = parent.remove([path.name], expected_folders={path.name: expected})
+            if result['leftCount'] or path.name in parent.names():
+                raise OSError("Retained recovery directory could not be removed")
+            _sync_directory(path.parent)
+        return
     if not shutil.rmtree.avoids_symlink_attacks or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("Safe reset cleanup is unavailable on this host")
     with ExitStack() as stack:

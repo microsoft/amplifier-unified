@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shlex
 import sqlite3
+import subprocess
 import sys
 
 import pytest
@@ -432,3 +433,170 @@ async def test_cancelled_normal_stop_settles_original_thread_before_releasing_ow
         await task
     assert state[0] == "stopped" and operations.read(root / operations.RECORD)["phase"] == "unknown"
     assert (root / "bootstrap").is_dir() and unit.exists()
+
+
+def _wal_host(home):
+    database = home / "app.sqlite3"
+    database.touch(mode=0o600)
+    db = sqlite3.connect(database, check_same_thread=False)
+    assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    db.execute("CREATE TABLE state_records(kind TEXT,id TEXT,value TEXT,PRIMARY KEY(kind,id))")
+    db.executemany("INSERT INTO state_records VALUES(?,?,?)", [
+        ("global", "settings", "{}"), ("global", "updates", '{"phase":"idle"}')])
+    db.commit()
+    return db
+
+
+def _database_files(home):
+    return {name: removal._stamp(home / name) for name in removal.APP_DATA[:3]}
+
+
+async def test_real_wal_snapshot_reopens_sidecars_after_last_writer_closes(installed):
+    root, value, _ = installed
+    home = root / "app"
+    locations = installation.paths(root, value)
+    writer = _wal_host(home)
+    try:
+        live = _database_files(home)
+        first = removal._snapshot(home, locations)
+        assert _database_files(home) == live
+    finally:
+        writer.close()
+    stopped = _database_files(home)
+    assert stopped["app.sqlite3"] == live["app.sqlite3"]
+    assert stopped["app.sqlite3-wal"] is stopped["app.sqlite3-shm"] is None
+    assert removal._snapshot(home, locations) == first
+    reopened = _database_files(home)
+    assert reopened["app.sqlite3"] == live["app.sqlite3"]
+    assert reopened["app.sqlite3-wal"] is not None and reopened["app.sqlite3-shm"] is not None
+    assert (home / "app.sqlite3-wal").stat().st_size == 0
+
+
+@pytest.fixture
+def running_wal_host(installed, monkeypatch):
+    root, value, unit = installed
+    _service(root, value, unit)
+    home = root / "app"
+    database = home / "app.sqlite3"
+    database.touch(mode=0o600)
+    writer = subprocess.Popen([sys.executable, "-I", "-S", "-c", """
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+db.execute('CREATE TABLE state_records(kind TEXT,id TEXT,value TEXT,PRIMARY KEY(kind,id))')
+db.executemany('INSERT INTO state_records VALUES(?,?,?)', [
+    ('global', 'settings', '{}'), ('global', 'updates', '{"phase":"idle"}')])
+db.commit()
+print('ready', flush=True)
+records = json.loads(sys.stdin.readline())
+db.executemany('INSERT OR REPLACE INTO state_records VALUES(?,?,?)', records)
+db.commit()
+db.close()
+""", str(database)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert writer.stdout.readline() == "ready\n"
+    state = ["running"]
+    monkeypatch.setattr(discovery, "_manager", lambda path: state[0] if path.exists() else "absent")
+    monkeypatch.setattr(services, "_systemctl", lambda *a, **k: None)
+    stopped, final_records = [], []
+    def stop(command, selected_home, **kwargs):
+        assert command == "stop" and selected_home == home
+        stopped.append(_database_files(home))
+        writer.stdin.write(json.dumps(final_records) + "\n")
+        writer.stdin.flush()
+        assert writer.wait(timeout=10) == 0
+        stopped.append(_database_files(home))
+        state[0] = "stopped"
+    monkeypatch.setattr(services, "command", stop)
+    # Retain only file descriptors, not SQLite readers/locks. This prevents the
+    # filesystem reusing deleted inode numbers and hiding real sidecar churn.
+    pins = [os.open(home / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            for name in removal.APP_DATA[1:3]]
+    try:
+        yield stopped, final_records
+    finally:
+        if writer.poll() is None:
+            writer.communicate("[]\n", timeout=10)
+        for stream in (writer.stdin, writer.stdout, writer.stderr):
+            stream.close()
+        for fd in pins:
+            os.close(fd)
+
+
+async def test_delete_real_wal_database_survives_exact_normal_host_stop(installed, running_wal_host):
+    root, value, _ = installed
+    home = root / "app"
+    stopped, _ = running_wal_host
+    offered = removal.plan(root)
+    assert set(offered["dataPaths"]) == {str(home / name) for name in removal.APP_DATA[:3]}
+    selected = _database_files(home)
+    result = await removal.remove(root, offered["plan"], delete_data=True,
+                                  confirmation=offered["plan"]["identity"])
+    assert result["status"] == "removed" and result["dataRemoved"]
+    assert stopped == [selected, selected]
+    assert all(not (home / name).exists() for name in removal.APP_DATA[:3])
+    assert not (root / "bootstrap").exists() and not Path(value["launcher"]).exists()
+    assert (home / "config/tls/ca.crt").is_file()
+
+
+@pytest.mark.parametrize("kind,identity,value,reason", [
+    ("global", "settings", {"present": True, "value": {"updates": {"channel": "preview"}}},
+     "Work or installation identity changed"),
+    ("session", "late-work", {"id": "late-work", "status": "working"}, "Wait for existing work"),
+])
+async def test_post_stop_wal_state_is_fresh_before_any_deletion(
+        installed, running_wal_host, kind, identity, value, reason):
+    root, record, unit = installed
+    home = root / "app"
+    stopped, final_records = running_wal_host
+    offered = removal.plan(root)
+    selected = _database_files(home)
+    final_records.append((kind, identity, json.dumps(value)))
+    with pytest.raises(ValueError, match=reason):
+        await removal.remove(root, offered["plan"], delete_data=True,
+                             confirmation=offered["plan"]["identity"])
+    assert stopped == [selected, selected]
+    assert _database_files(home) == selected
+    assert (root / "bootstrap").is_dir() and Path(record["launcher"]).is_file() and unit.is_file()
+    saved = operations.read(root / operations.RECORD)
+    assert saved["phase"] == "unknown" and saved["completed"] == []
+    # The exact committed post-stop change survives; a held stale read snapshot
+    # must neither authorize removal nor hide this writer's last transaction.
+    from contextlib import closing
+    with closing(sqlite3.connect((home / "app.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        assert json.loads(db.execute("SELECT value FROM state_records WHERE kind=? AND id=?",
+                                     (kind, identity)).fetchone()[0]) == value
+
+
+@pytest.mark.parametrize("sidecar", ["app.sqlite3-wal", "app.sqlite3-shm"])
+async def test_identical_post_stop_sidecar_replacement_refuses_before_any_deletion(
+        installed, running_wal_host, monkeypatch, sidecar):
+    root, record, unit = installed
+    home = root / "app"
+    offered = removal.plan(root)
+    selected = _database_files(home)
+    replaced = []
+    def replace_after_snapshot(*args):
+        assert running_wal_host[0] == [selected, selected]
+        path = home / sidecar
+        raw = path.read_bytes()
+        replacement = home / "untrusted-replacement"
+        replacement.write_bytes(raw)
+        replacement.chmod(0o600)
+        os.replace(replacement, path)
+        assert path.read_bytes() == raw and removal._stamp(path) != selected[sidecar]
+        replaced.append(removal._stamp(path))
+    monkeypatch.setattr(reset, "assert_no_processes", replace_after_snapshot)
+    with pytest.raises(ValueError, match="selected removal entry changed"):
+        await removal.remove(root, offered["plan"], delete_data=True,
+                             confirmation=offered["plan"]["identity"])
+    assert replaced == [removal._stamp(home / sidecar)]
+    assert removal._stamp(home / "app.sqlite3") == selected["app.sqlite3"]
+    assert (root / "bootstrap").is_dir() and Path(record["launcher"]).is_file() and unit.is_file()
+    saved = operations.read(root / operations.RECORD)
+    assert saved["phase"] == "unknown" and saved["completed"] == []
+    # A detected replacement does not authorize a second removal.
+    before = (root / operations.RECORD).read_bytes()
+    with pytest.raises(ValueError, match="existing setup"):
+        await removal.remove(root, offered["plan"], delete_data=True,
+                             confirmation=offered["plan"]["identity"])
+    assert len(replaced) == 1 and (root / operations.RECORD).read_bytes() == before

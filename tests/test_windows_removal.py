@@ -208,6 +208,94 @@ def test_identity_guard_requires_a_complete_bounded_identity_before_effects(open
     assert 'new' in root['children']
 
 
+def test_child_pin_keeps_exact_member_while_payload_goes_before_marker(opened):
+    member = folder(payload=file(), **{'.reset-owner.json': file()})
+    root = folder(member=member, unrelated=folder(kept=file()))
+    tree = opened['use'](root)
+    with removal.folder(opened['path']) as owned:
+        identity = owned.identity('member')
+        with owned.child('member', expected=identity) as child:
+            assert child.remove(['payload'])['leftCount'] == 0
+            assert child.names() == ['.reset-owner.json']
+            assert any(node is member for node, *_ in tree.handles.values())
+        assert owned.remove(['member'], expected_folders={'member': identity})['leftCount'] == 0
+        assert list(root['children']) == ['unrelated']
+    assert not tree.handles
+
+
+@pytest.mark.parametrize('replacement', ['folder', 'link', 'foreign'])
+def test_child_pin_refuses_replacement_before_entering_payload(opened, replacement):
+    root = folder(member=folder(payload=file()))
+    tree = opened['use'](root)
+    with removal.folder(opened['path']) as owned:
+        identity = owned.identity('member')
+        changed = link(folder(valuable=file())) if replacement == 'link' else folder(valuable=file())
+        if replacement == 'foreign':
+            changed['foreign'] = True
+        root['children']['member'] = changed
+        with pytest.raises((ValueError, PermissionError)):
+            with owned.child('member', expected=identity):
+                pytest.fail('replacement was admitted')
+        assert changed not in tree.listed
+        assert root['children']['member'] is changed
+    assert not tree.handles
+
+
+def test_child_pin_closes_on_owner_failure_and_rechecks_identity(opened):
+    member = folder(payload=file())
+    tree = opened['use'](folder(member=member))
+    with removal.folder(opened['path']) as owned:
+        identity = owned.identity('member')
+        with pytest.raises(RuntimeError, match='interrupted'):
+            with owned.child('member', expected=identity):
+                raise RuntimeError('interrupted')
+        assert len(tree.handles) == 1
+        with pytest.raises(PermissionError):
+            with owned.child('member', expected=identity):
+                member['foreign'] = True
+        assert len(tree.handles) == 1
+    assert not tree.handles
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_native_retention_removal_keeps_marker_until_all_payload_is_gone(opened, monkeypatch, busy):
+    from types import SimpleNamespace
+    from amplifier_web import reset_retention as policy
+    marker = policy.MARKER
+    member = folder(payload=file(held=busy), **{marker: file()})
+    root = folder(member=member, unrelated=folder(kept=file()))
+    tree = opened['use'](root)
+    path = opened['path'] / 'member'
+    events = []
+    with removal.folder(path.parent) as parent:
+        expected = parent.identity(path.name)
+    monkeypatch.setattr(policy, 'os', SimpleNamespace(name='nt'))
+    def ancestors(actual, selected):
+        assert actual == {'parent': 'exact'} and selected == path.parent
+        events.append('ancestors')
+    def sync(selected):
+        if selected == path:
+            assert list(member['children']) == [marker]
+            assert any(node is member for node, *_ in tree.handles.values())
+            events.append('marker-only-flush')
+        else:
+            assert selected == path.parent and 'member' not in root['children']
+            events.append('removed-parent-flush')
+    monkeypatch.setattr(policy, '_check_ancestors', ancestors)
+    monkeypatch.setattr(policy, '_sync_directory', sync)
+    record = {'windowsIdentity': expected, 'ancestors': {'parent': 'exact'}}
+    if busy:
+        with pytest.raises(OSError, match='contents could not be removed'):
+            policy.remove_member(path, record)
+        assert set(member['children']) == {'payload', marker}
+        assert events == ['ancestors']
+    else:
+        policy.remove_member(path, record)
+        assert events == ['ancestors', 'marker-only-flush', 'removed-parent-flush']
+        assert list(root['children']) == ['unrelated']
+    assert not tree.handles
+
+
 @pytest.mark.parametrize("becomes", ["link", "file"])
 def test_folder_swapped_after_listing_is_judged_on_its_own_handle(opened, becomes):
     outside = folder(precious=file())

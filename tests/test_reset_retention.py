@@ -405,6 +405,43 @@ def test_removed_member_reappearing_is_not_deleted_or_reported_complete(tmp_path
         assert (paths[0] / "manual").read_text() == "new unrelated content"
 
 
+@pytest.mark.parametrize('boundary', ['file', 'member', 'home'])
+def test_failed_payload_barrier_never_commits_success_or_prunes(tmp_path, monkeypatch, boundary):
+    with policy.lease(tmp_path) as owner:
+        previous = completed(owner)
+        operation = owner.begin('in-app')
+        populate(owner, operation)
+        old_paths = members(owner, previous)
+        new_paths = members(owner, operation)
+        file_sync, directory_sync = policy._sync_file, policy._sync_directory
+        def sync_file(path):
+            if boundary == 'file':
+                raise OSError('native flush refused')
+            file_sync(path)
+        def sync_directory(path):
+            if (boundary == 'member' and path in new_paths) or (boundary == 'home' and path == tmp_path):
+                raise OSError('native flush refused')
+            directory_sync(path)
+        monkeypatch.setattr(policy, '_sync_file', sync_file)
+        monkeypatch.setattr(policy, '_sync_directory', sync_directory)
+        with pytest.raises(OSError, match='flush refused'):
+            owner.succeed(operation)
+        saved = json.loads((owner.root / 'state.json').read_text())
+        assert saved['sequence'] == 1 and saved['operations'][operation]['state'] == 'pending'
+        assert all(path.exists() for path in old_paths + new_paths)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX no-follow file sync regression')
+def test_file_sync_does_not_follow_a_replacement_link(tmp_path):
+    target = tmp_path / 'target'
+    target.write_text('private original')
+    link = tmp_path / 'archive'
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        policy._sync_file(link)
+    assert target.read_text() == 'private original'
+
+
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "hardlink"])
 def test_retention_and_repair_locks_reject_substitutions(tmp_path, kind):
     target = tmp_path / "target"

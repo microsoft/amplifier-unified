@@ -213,6 +213,14 @@ def bulk_sessions(service, *, include_native=False, for_cleanup=False):
 @contextmanager
 def _private_backup_archive(path):
     """Expose the completed archive name only after the compressed stream closes."""
+    if os.name == 'nt':
+        from .windows_files import directory
+        with directory(path.parent, owned_root=path.parent) as pinned:
+            with pinned.publish_stream(path.name, replace=True) as stream:
+                with tarfile.open(mode='w:gz', fileobj=stream) as output:
+                    yield output
+            pinned.flush()
+        return
     staging = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".private-state-", delete=False)
     try:
         with staging, tarfile.open(path, "w:gz", fileobj=staging) as output:
@@ -395,20 +403,28 @@ def _preference_snapshot(manager):
     service = manager.service
     from .staged_sources import owned_path
     home = service.data_dir
-    owned_path(home / 'app.sqlite3', home)
-    info = home.lstat()
-    database = (home / 'app.sqlite3').lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
-            or not stat.S_ISREG(database.st_mode) or database.st_uid != os.getuid()
-            or database.st_nlink != 1):
-        raise ValueError('Reset needs this installation’s unchanged private data folder.')
+    if os.name == 'nt':
+        from . import windows_files
+        home = windows_files.address(home)
+        with windows_files.directory(home, owned_root=home, create=False) as pinned:
+            identity = {'path': str(home), 'parents': pinned.identity(),
+                        'database': pinned.file_identity('app.sqlite3')}
+    else:
+        owned_path(home / 'app.sqlite3', home)
+        info = home.lstat()
+        database = (home / 'app.sqlite3').lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022
+                or not stat.S_ISREG(database.st_mode) or database.st_uid != os.getuid()
+                or database.st_nlink != 1):
+            raise ValueError('Reset needs this installation’s unchanged private data folder.')
+        identity = {'path': str(home), 'device': info.st_dev, 'inode': info.st_ino,
+                    'mode': info.st_mode, 'uid': info.st_uid,
+                    'databaseDevice': database.st_dev, 'databaseInode': database.st_ino}
     settings = service.state['settings']
     value, revision = settings.get('suggestedMessages', False), settings.get('suggestedMessagesRevision', 0)
     if type(value) is not bool or type(revision) is not int or revision < 0:
         raise ValueError('Suggested-message preferences are invalid. Nothing was reset.')
-    return {'home': {'path': str(home), 'device': info.st_dev, 'inode': info.st_ino,
-                     'mode': info.st_mode, 'uid': info.st_uid,
-                     'databaseDevice': database.st_dev, 'databaseInode': database.st_ino},
+    return {'home': identity,
             'appearance': service.appearance.reset_snapshot(),
             'suggestions': {'enabled': value, 'revision': revision,
                 'present': {key: key in settings for key in ('suggestedMessages', 'suggestedMessagesRevision')}},
@@ -440,9 +456,8 @@ def _preference_archive(owner, operation, snapshot):
         entry.size, entry.mode = len(content), 0o600
         archive.addfile(entry, io.BytesIO(content))
     # The private preimage must be durable before the first preference effect.
-    with path.open('rb') as stream:
-        os.fsync(stream.fileno())
-    from .reset_retention import _sync_directory
+    from .reset_retention import _sync_directory, _sync_file
+    _sync_file(path)
     _sync_directory(path.parent)
 
 

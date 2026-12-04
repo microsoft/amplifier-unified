@@ -7,7 +7,7 @@ are never deletion targets. A lost effect result is observed, never replayed.
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 from functools import lru_cache
 import hashlib
 import json
@@ -398,7 +398,7 @@ async def remove(root, expected, *, delete_data=False, confirmation=None):
     root = installation._root(root)
     if type(delete_data) is not bool or (confirmation is not None and not delete_data):
         raise ValueError("Choose the separate data deletion option only when it is offered.")
-    with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+    with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600), ExitStack() as database_lifetime:
         selected = selection(root)
         token = {"schemaVersion": 1, "identity": _digest(selected)}
         if expected != token or delete_data and (not selected["data"] or confirmation != token["identity"]):
@@ -408,6 +408,15 @@ async def remove(root, expected, *, delete_data=False, confirmation=None):
         entries = {**selected["software"], **(selected["data"] if delete_data else {})}
         for path, witness in entries.items():
             _remove(Path(path), witness, delete=False)
+        if delete_data and str(home / "app.sqlite3") in selected["data"]:
+            # Keep SQLite's read-only connection alive across normal host stop.
+            # Otherwise its last writer removes WAL/SHM and the stopped snapshot
+            # recreates different files than the person confirmed. No read
+            # transaction: the final snapshot must still see post-stop changes.
+            db = database_lifetime.enter_context(closing(adoption._database(home)))
+            db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+            if any(_stamp(Path(path)) != witness for path, witness in selected["data"].items()):
+                raise ValueError("A selected removal entry changed; it was kept.")
         saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root), "home": str(home),
                  "kind": "consumer", "operationType": "remove", "phase": "removing",
                  "deleteData": delete_data, "removal": selected, "completed": []}
@@ -443,6 +452,14 @@ async def remove(root, expected, *, delete_data=False, confirmation=None):
                             lease = adoption._retained_store(row, locations).acquire(app="amplifier-unified-setup")
                             locks.callback(lease.release)
                 assert_no_processes(Path(selected["record"]["bootstrap"]), home)
+                # No SQLite reads follow. Close its handles before raw file
+                # validation: closing another descriptor for the same inode
+                # would release this process's SQLite advisory locks.
+                database_lifetime.close()
+                # Refuse an already changed entry before removing software or
+                # the main database, not partway through the selected set.
+                for path, witness in entries.items():
+                    _remove(Path(path), witness, delete=False)
                 if selected["wsl"] is not None:
                     from .consumer_wsl import remove_bound
                     remove_bound(root, selected["wsl"])

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes as C
+import io
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -254,11 +255,13 @@ class _API:
             control, revision = WORD(), DWORD()
             self.ok(self.GetSecurityDescriptorControl(descriptor, C.byref(control), C.byref(revision)))
             trusted_owners = {self.sid} if private else {self.sid, *_OS_AUTHORITIES}
-            if self.sid_text(owner) not in trusted_owners or not control.value & 4 or not dacl:
+            owner_sid = self.sid_text(owner)
+            if owner_sid not in trusted_owners or not control.value & 4 or not dacl:
                 raise PermissionError("Windows private files require trusted ownership and a non-null DACL")
             # Existing safe inherited ACLs are accepted, never chmod-repaired.
             acl = ACL_INFO()
             self.ok(self.GetAclInformation(dacl, C.byref(acl), C.sizeof(acl), 2))
+            entries = []
             for index in range(acl.count):
                 pointer = PVOID()
                 self.ok(self.GetAce(dacl, index, C.byref(pointer)))
@@ -273,6 +276,10 @@ class _API:
                 principal = self.sid_text(sid)
                 _check_ace(ace.kind, ace.flags, ace.mask,
                            "owner" if principal == self.sid else principal, private=private)
+                entries.append((ace.kind, ace.flags, ace.mask, principal))
+            # An in-memory preview may need to refuse even a safe ACL change.
+            # Do not serialize a native pointer or treat mode bits as an ACL.
+            return (owner_sid, control.value, tuple(entries))
         finally:
             self.LocalFree(descriptor)
 
@@ -308,7 +315,8 @@ class _API:
         if not directory and not info.links:
             raise PrivateFileUnlinked("Windows private-file object was replaced or removed while open")
 
-    def open(self, path, *, directory=False, create=False, cleanup=False, exclusive=False):
+    def open(self, path, *, directory=False, create=False, cleanup=False, exclusive=False,
+             metadata=False, lock_pin=False, flush=False):
         _local(str(path))
         # A folder's pin: read attributes/control only. Its share mode leaves
         # out WRITE and DELETE, and that keeps no other program from renaming
@@ -316,6 +324,22 @@ class _API:
         # Readers: allow DELETE for atomic replacement, never WRITE/partial reads.
         access = 0x20080 | (0 if directory else 0x80000000)
         share = 1 if directory or exclusive else 5
+        if metadata:
+            if directory or create or cleanup or exclusive or lock_pin:
+                raise ValueError("Metadata observation has no file mutation or exclusion authority")
+            # SQLite remains open for writes. Observe only its object identity
+            # and ACL; never read bytes through this sharing boundary.
+            access, share = 0x20080, 7
+        if lock_pin:
+            if directory or create or cleanup or exclusive:
+                raise ValueError("A private lock pin opens only its existing regular file")
+            access, share = 0x20080, 3  # Attributes/security; never share DELETE.
+        if flush:
+            if create or cleanup or exclusive or metadata or lock_pin:
+                raise ValueError("A flush opens only an unchanged existing object")
+            # FlushFileBuffers requires GENERIC_WRITE. No backup/restore
+            # privilege, volume handle, data write or alternate API fallback.
+            access, share = 0x20080 | 0x40000000, 3
         if create:
             access = 0x20080 | 0x40000000 | 0x10000  # write + DELETE for exact-handle cleanup
         elif cleanup:
@@ -411,8 +435,9 @@ def current_process_sid() -> str:
 class PinnedDirectory:
     """Only live inside directory(); no independent access after pins close."""
 
-    def __init__(self, path, *, owned_root, create):
+    def __init__(self, path, *, owned_root, create, allow_missing=False):
         self.path, self._api, self._pins = address(path), _API(), []
+        self._missing = None
         root = address(owned_root)
         if not self.path.is_relative_to(root):
             raise ValueError("Windows private directory is outside owned_root")
@@ -426,6 +451,9 @@ class PinnedDirectory:
                 try:
                     handle = self._api.open(part, directory=True)
                 except FileNotFoundError:
+                    if allow_missing and not create and private:
+                        self._missing = part
+                        break
                     if not create or not private:
                         raise
                     # Every earlier parent was pinned AND ACL-validated before
@@ -463,6 +491,158 @@ class PinnedDirectory:
             if _identity(self._api.info(handle, path, directory=True)) != identity:
                 raise PermissionError("Windows private directory identity changed")
             self._api.validate_acl(handle, private=private)
+        if getattr(self, "_missing", None) is not None:
+            try:
+                handle = self._api.open(self._missing, directory=True)
+            except FileNotFoundError:
+                return
+            else:
+                self._api.close(handle)
+                raise PermissionError("An absent Windows private directory appeared")
+
+    def identity(self):
+        """Opaque stable parent identities and ACLs, including exact absence."""
+        self._check()
+        result = []
+        for path, handle, identity, private in self._pins:
+            info = self._api.info(handle, path, directory=True)
+            if _identity(info) != identity:
+                raise PermissionError("Windows private directory identity changed")
+            result.append((str(path), identity, self._api.validate_acl(handle, private=private)))
+        missing = getattr(self, "_missing", None)
+        if missing is not None:
+            result.append((str(missing), None, None))
+        self._check()
+        return result
+
+    def file_identity(self, name):
+        """Metadata only: identify an existing private file while SQLite writes."""
+        _component(name)
+        self._check()
+        handle = self._api.open(self.path / name, metadata=True)
+        try:
+            info = self._api.info(handle, self.path / name, directory=False)
+            if info.volume != self._pins[-1][2][0]:
+                raise PermissionError("Windows private file crosses volumes")
+            result = (_identity(info), self._api.validate_acl(handle, private=True))
+            self._check()
+            return result
+        finally:
+            self._api.close(handle)
+
+    def flush(self, name=None):
+        """Request the native flush on this exact existing directory or file.
+
+        This is an observed local-NTFS flush, not a claim of POSIX fsync
+        equivalence or a universal hardware/power-loss guarantee. Refusal is
+        never ignored; an earlier publication/removal may already be visible.
+        """
+        if name is not None:
+            _component(name)
+        self._check()
+        path = self.path if name is None else self.path / name
+        expected = self._pins[-1][2] if name is None else self.file_identity(name)[0]
+        handle = self._api.open(path, directory=name is None, flush=True)
+        try:
+            if _identity(self._api.info(handle, path, directory=name is None)) != expected:
+                raise PermissionError("Windows flush object changed")
+            self._api.validate_acl(handle, private=True)
+            self._check()
+            self._api.flush(handle)
+            if _identity(self._api.info(handle, path, directory=name is None)) != expected:
+                raise PermissionError("Windows flush object changed")
+            self._api.validate_acl(handle, private=True)
+            self._check()
+        finally:
+            self._api.close(handle)
+
+    def create_directory(self, name):
+        """Create one new private child, refusing even an existing private one."""
+        _component(name)
+        self._check()
+        path = self.path / name
+        with self._api.private_security(directory=True) as security:
+            self._api.ok(self._api.CreateDirectoryW(str(path), C.byref(security)))
+        # Reopen/validate; an uncertain creation is not deleted by pathname.
+        with directory(path, owned_root=self.path) as child:
+            child.flush()
+        self.flush()
+        self._check()
+
+    def _snapshot_identity(self, handle, name):
+        info = self._api.info(handle, self.path / name, directory=False)
+        return (_identity(info), info.attributes, info.size_high, info.size_low,
+                info.creation.high, info.creation.low, info.write.high, info.write.low,
+                self._api.validate_acl(handle, private=True))
+
+    def snapshot_private(self, name, *, limit):
+        """Exact bounded preimage; a replacement with equal bytes still differs."""
+        _component(name)
+        if type(limit) is not int or not 0 <= limit <= _MAX_CONTENT:
+            raise ValueError("private-file read limit must be between zero and 1 MiB")
+        parents = self.identity()
+        if getattr(self, "_missing", None) is not None:
+            return {"parents": parents, "identity": None, "content": None}
+        try:
+            handle = self._existing(name)
+        except FileNotFoundError:
+            if self.identity() != parents:
+                raise PermissionError("Windows private directory changed during observation")
+            try:
+                appeared = self._existing(name)
+            except FileNotFoundError:
+                return {"parents": parents, "identity": None, "content": None}
+            else:
+                self._api.close(appeared)
+                raise PermissionError("An absent Windows private file appeared")
+        try:
+            identity = self._snapshot_identity(handle, name)
+            content = self._api.read(handle, limit=limit)
+            if (len(content) != (identity[2] << 32 | identity[3])
+                    or self._snapshot_identity(handle, name) != identity):
+                raise PermissionError("Windows private file changed during observation")
+            current = self._existing(name)
+            try:
+                if self._snapshot_identity(current, name) != identity or self.identity() != parents:
+                    raise PermissionError("Windows private file or directory was replaced")
+            finally:
+                self._api.close(current)
+            return {"parents": parents, "identity": identity, "content": content}
+        finally:
+            self._api.close(handle)
+
+    @contextmanager
+    def lock_file(self, name):
+        """Pin a private named lock around its owner's existing FileLock.
+
+        This is not the lock: the owner must acquire its ordinary kernel lease
+        inside this context, with its existing timeout and error policy. The
+        metadata handle allows the lock owner's reads/writes but denies file
+        replacement/deletion until that lease releases. Existing lock metadata
+        is neither read nor rewritten, and no clock grants ownership.
+        """
+        _component(name)
+        try:
+            expected = self.file_identity(name)
+        except FileNotFoundError:
+            try:
+                self.publish_private(name, b"", replace=False)
+            except FileExistsError:
+                pass
+            expected = self.file_identity(name)
+        self._check()
+        handle = self._api.open(self.path / name, lock_pin=True)
+        try:
+            info = self._api.info(handle, self.path / name, directory=False)
+            if (_identity(info), self._api.validate_acl(handle, private=True)) != expected:
+                raise PermissionError("Windows private lock identity or ACL changed")
+            self._check()
+            yield
+            self._check()
+            self._api.info(handle, self.path / name, directory=False)
+            self._api.validate_acl(handle, private=True)
+        finally:
+            self._api.close(handle)
 
     def _close(self):
         failure = None
@@ -556,7 +736,7 @@ class PinnedDirectory:
             self._check()
 
     @contextmanager
-    def removal_private(self, name: str, expected_sha256: str):
+    def removal_private(self, name: str, expected_sha256: str, *, expected_identity=None):
         """Pin verified bytes, denying writes/replacement until exact deletion.
 
         Callers can acquire a whole set before any effect. Sharing conflicts
@@ -577,8 +757,12 @@ class PinnedDirectory:
                 raise PermissionError("Windows private file crosses volumes")
             if hashlib.sha256(self._api.read(handle, limit=_MAX_CONTENT)).hexdigest() != expected_sha256:
                 raise ValueError("Owned private file changed; removal refused.")
+            if expected_identity is not None and self._snapshot_identity(handle, name) != expected_identity:
+                raise PermissionError("Owned private file identity or ACL changed; removal refused")
             def remove():
                 self._check()
+                if expected_identity is not None and self._snapshot_identity(handle, name) != expected_identity:
+                    raise PermissionError("Owned private file identity or ACL changed before removal")
                 self._api.discard(handle, path, identity)
             yield remove
         finally:
@@ -636,6 +820,40 @@ class PinnedDirectory:
 
     def _publish(self, name, write, *, replace):
         """One ACL, identity, flush, publication and cleanup owner for both callers."""
+        with self._publication(name, replace=replace) as handle:
+            write(handle)
+
+    @contextmanager
+    def publish_stream(self, name, *, replace=False):
+        """Stream a private archive/ledger through the same publication owner.
+
+        Metadata APIs retain their bounds. The caller owns stream format and
+        content limits; no unbounded buffering or second temporary is added.
+        Leaving the context exceptionally never publishes an incomplete stream.
+        """
+        _component(name)
+        if type(replace) is not bool:
+            raise ValueError("replace must be a boolean")
+        with self._publication(name, replace=replace) as handle:
+            api = self._api
+            class Stream(io.RawIOBase):
+                position = 0
+                def writable(self):
+                    return True
+                def tell(self):
+                    return self.position
+                def write(self, content):
+                    if self.closed:
+                        raise ValueError("Private output stream is closed")
+                    content = bytes(content)
+                    api.write(handle, content)
+                    self.position += len(content)
+                    return len(content)
+            with Stream() as stream:
+                yield stream
+
+    @contextmanager
+    def _publication(self, name, *, replace):
         self._check()
         existing = None
         published = False
@@ -655,7 +873,7 @@ class PinnedDirectory:
                 if identity[0] != self._pins[-1][2][0]:
                     raise PermissionError("Windows temporary file crosses volumes")
                 self._api.validate_acl(handle, private=True)
-                write(handle)
+                yield handle
                 self._api.flush(handle)  # mandatory; failure must not publish
                 # Close WRITE access before publication. Otherwise a racing
                 # read/no-replace creator (which denies WRITE sharing) could
@@ -722,5 +940,24 @@ def directory(path: str | os.PathLike, *, owned_root: str | os.PathLike, create:
     pinned = PinnedDirectory(path, owned_root=owned_root, create=create)
     try:
         yield pinned
+    finally:
+        pinned._close()
+
+
+@contextmanager
+def private_snapshot(path, *, owned_root, limit=_MAX_CONTENT):
+    """Read-only preview with existing parent pins kept through the caller's effect.
+
+    The first absent directory is witnessed without creating it. A complete
+    snapshot includes every pinned ancestor and its validated ACL, not just
+    the selected file's content. Callers must compare the complete snapshot.
+    """
+    path, root = address(path), address(owned_root)
+    if path == root or not path.is_relative_to(root):
+        raise ValueError("Windows private snapshot must name a file within its owned root")
+    pinned = PinnedDirectory(path.parent, owned_root=root, create=False, allow_missing=True)
+    try:
+        yield pinned.snapshot_private(path.name, limit=limit), pinned
+        pinned._check()
     finally:
         pinned._close()

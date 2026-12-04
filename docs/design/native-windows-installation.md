@@ -5461,6 +5461,16 @@ credentials fail rather than regenerate. Config replacement uses a flushed
 same-directory temporary and never deletes the destination to bypass sharing
 errors. Atomic visibility does not establish namespace power-loss durability.
 
+The Reset retention adapter adds an explicit checked file/directory flush on
+its existing local-NTFS objects, separate from ordinary metadata publication.
+It requests `GENERIC_WRITE` for Win32 `FlushFileBuffers`, revalidates identity
+and private ownership, and propagates refusal; it changes no existing pin share
+modes. Actual production overlap must pass on Windows, including the existing
+metadata-only ancestor pins. No directory-handle success is a universal
+power-loss guarantee. The consumer process-interruption ordering and current
+disabled Reset scope are recorded in
+[the Reset design](consumer-installation.md#clean-start-reset).
+
 Shared settings migration, provider OAuth files, TLS material and SQLite/WAL
 storage remain separate privacy checks. Do not mark browser authorization
 ready merely because its ticket protocol passes with synthetic credentials.

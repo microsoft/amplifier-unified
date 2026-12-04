@@ -113,6 +113,10 @@ def _private_file(path, root):
 
 def private_snapshot(path, root):
     """Exact bounded preimage, including absent files and private parent identity."""
+    if os.name == 'nt':
+        from . import windows_files
+        with windows_files.private_snapshot(path, owned_root=root, limit=LIMIT) as (snapshot, _pinned):
+            return snapshot
     with _private_file(path, root) as (snapshot, _parent, _check):
         return snapshot
 
@@ -123,6 +127,19 @@ def require_snapshot(path, root, expected):
 
 
 def forget_file(path, root, expected):
+    if os.name == 'nt':
+        from . import windows_files
+        with windows_files.private_snapshot(path, owned_root=root, limit=LIMIT) as (snapshot, pinned):
+            if snapshot != expected:
+                raise ValueError('A selected setting or credential changed. Preview Start fresh again.')
+            if expected['content'] is not None:
+                with pinned.removal_private(Path(path).name, hashlib.sha256(expected['content']).hexdigest(),
+                                            expected_identity=expected['identity']) as remove:
+                    if pinned.identity() != expected['parents']:
+                        raise ValueError('A selected settings folder changed before removal.')
+                    remove()
+                pinned.flush()
+        return
     with _private_file(path, root) as (snapshot, parent, require_parents):
         if snapshot != expected:
             raise ValueError('A selected setting or credential changed. Preview Start fresh again.')
@@ -220,7 +237,7 @@ def _check(manager, args, source):
 def _archive(owner, operation):
     """Keep only the named scope, never copies of revoked credentials."""
     from .recovery import _private_backup_archive
-    from .reset_retention import _sync_directory
+    from .reset_retention import _sync_directory, _sync_file
     path = owner.home / 'backups' / operation / 'private-state.tar.gz'
     content = json.dumps({'version': 1, 'scope': 'cleanStart', 'operationId': operation,
                           'changes': CHANGES, 'retained': RETAINED,
@@ -229,8 +246,7 @@ def _archive(owner, operation):
         entry = tarfile.TarInfo('clean-start.json')
         entry.size, entry.mode = len(content), 0o600
         archive.addfile(entry, io.BytesIO(content))
-    with path.open('rb') as stream:
-        os.fsync(stream.fileno())
+    _sync_file(path)
     _sync_directory(path.parent)
 
 
@@ -259,8 +275,6 @@ async def _reset(manager, args, command_id, source):
         async with service.lock:
             manager.clean_start_review = None
             try:
-                if os.name == 'nt':
-                    raise CleanStartUnchanged('Start fresh is not available on Windows yet. Nothing was changed.')
                 before = _snapshot(manager)
             except Exception as error:
                 message = (str(error) if isinstance(error, CleanStartUnchanged) else
@@ -293,8 +307,6 @@ async def _reset(manager, args, command_id, source):
             if allowed:
                 manager.clean_start_review = review
         return
-    if os.name == 'nt':
-        raise CleanStartUnchanged('Start fresh is not available on Windows yet. Nothing was changed.')
     async with service.lock:
         review = _check(manager, args, source)
     owner = Retention(service.data_dir)

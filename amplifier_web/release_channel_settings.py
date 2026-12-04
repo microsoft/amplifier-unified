@@ -1,6 +1,7 @@
 """Channel preference in the existing settings and setup operation owners."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ def read_saved(home):
 
 
 def _saved_settings(path):
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         row = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE name='state_records'").fetchone():
             row = db.execute("SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()

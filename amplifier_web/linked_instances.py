@@ -201,20 +201,29 @@ class LinkStore:
         if os.name == "nt":
             from .windows_files import directory
             with directory(self.path.parent, owned_root=self.root, create=False) as pinned:
-                return pinned.read_private(self.path.name, limit=MAX_STATE)
+                return pinned.read_private(self.path.name, limit=min(MAX_STATE, 1024 * 1024))
         with self.path.open("rb") as stream:
             return stream.read(MAX_STATE + 1)
 
     @contextmanager
     def transaction(self):
         try:
-            if os.name == "nt":
-                from .windows_files import directory
-                with directory(self.path.parent, owned_root=self.root, create=True):
-                    pass
-            else:
-                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with FileLock(self.path.with_suffix(".lock"), timeout=0, mode=0o600):
+            from contextlib import ExitStack
+            # Native private metadata has a 1 MiB read/publication bound. The
+            # ledger must reject capacity before calling that same writer.
+            limit = min(MAX_STATE, 1024 * 1024) if os.name == "nt" else MAX_STATE
+            with ExitStack() as locks:
+                if os.name == "nt":
+                    from .windows_files import directory
+                    pinned = locks.enter_context(directory(self.path.parent, owned_root=self.root, create=True))
+                    locks.enter_context(pinned.lock_file(self.path.with_suffix(".lock").name))
+                else:
+                    self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                # The native private pin revalidates this same named object on
+                # exit. Release the kernel lease without unlinking its identity.
+                lock_options = {"preserve_lock_file": True} if os.name == "nt" else {}
+                locks.enter_context(FileLock(self.path.with_suffix(".lock"), timeout=0, mode=0o600,
+                                             **lock_options))
                 try:
                     data = self._read()
                 except FileNotFoundError:
@@ -223,7 +232,7 @@ class LinkStore:
                     state = {"version": 1, "instanceId": uuid.uuid4().hex, "commands": {}, "links": {}}
                 else:
                     state = json.loads(data)
-                    if (len(data) > MAX_STATE or type(state) is not dict
+                    if (len(data) > limit or type(state) is not dict
                             or type(state.get("version")) is not int or state["version"] != 1
                             or not re.fullmatch(IDENTITY, state.get("instanceId", ""))
                             or not all(type(state.get(key)) is dict for key in ("commands", "links"))):
@@ -231,7 +240,7 @@ class LinkStore:
                 before = _json(state)
                 yield state
                 after = _json(state)
-                if len(after) > MAX_STATE:
+                if len(after) > limit:
                     raise failure("link_capacity")
                 if data is None or before != after:
                     write_private(self.path, after, owned_root=self.root)
@@ -353,6 +362,8 @@ class LinkedInstances:
                     row['offer'].pop('secret', None)
                     row['resetRevoked'] = True
                     row['expiresAt'] = 0
+        from .reset_retention import _sync_directory
+        _sync_directory(self.store.path.parent)
 
     def __init__(self, root, config, *, transport=None, clock=time.time):
         self.config = config

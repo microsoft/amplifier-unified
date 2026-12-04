@@ -98,6 +98,32 @@ The native app's ordinary credential and OS-consent owners remain responsible
 for their separately named scopes. A Settings link only navigates; it does not
 preview, confirm or start Reset.
 
+Windows clean-start Reset enters the same direct-client,
+shared-home-consent and private-snapshot admission as POSIX. Native participant
+and retention qualification is retained separately from the combined app-service
+proof and ordinary installed-user acceptance; source enablement is not delivery.
+Preference-only Reset and the CLI/emergency Reset remain unavailable on Windows.
+The clean-start adapter uses the same reset ledger, success order and
+participant locks; it does not add a Windows recovery store. Private archives and
+ledger replacements stream through the existing checked private-file publisher.
+The retention lease uses the existing Windows byte-range lock. Cleanup validates
+the complete retained successor before retiring an older set, checks passive
+process references, and removes only identity-bound members through the native
+directory owner. The ownership marker remains until all other contents are gone.
+
+The recovery promise distinguishes an interrupted process from universal
+power-loss durability. Intent precedes participant effects; checked file and
+directory flushes precede a committed success order, and pruning follows that
+order. A native flush or post-publication validation error propagates even when
+the new name or deletion is already visible. Missing or ambiguous evidence never
+authorizes replay or deletion. Windows uses `FlushFileBuffers` on checked private
+local-NTFS handles with write access, without enabling volume privileges or
+falling back to an unchecked API. Native flush observations do not establish
+POSIX directory-fsync equivalence, storage-device guarantees or a tested power
+cut. The focused native cases must exercise the actual overlapping directory
+pins and archive/ledger lifecycle; passing a separate API discriminator or a
+portable model does not qualify combined or ordinary installed consumer Reset.
+
 ### Per-user removal and retained-data reinstall
 
 The common POSIX removal owner removes the selected consumer host's program
@@ -107,6 +133,14 @@ selection, service and exact paths. Confirmation must match that plan. Normal
 stop, native session leases and process checks precede deletion; changed work,
 registration or filesystem identity refuses further effects. Deletion uses pinned
 parent descriptors and does not follow links or cross mounted filesystems.
+
+For the separately selected local database deletion, the existing read-only
+SQLite owner stays open through normal stop and the final committed-state
+snapshot, without holding a stale read transaction. The channel-settings reader
+closes its own connection. Before any selected file deletion, all original
+identities are checked again after shutdown; replaced WAL or SHM files are
+refused even when their bytes match. These checks preserve the consented objects
+rather than treating SQLite sidecars as interchangeable.
 
 Removal uses the existing `consumer-setup-operation.json` journal and ordinary
 prior-operation archive. It records intent before effects and preserves an
