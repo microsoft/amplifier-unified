@@ -20,6 +20,23 @@ try{
  const base=await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error(stderr||'Fixture timeout')),60000);fixture.stdout.on('data',data=>{const match=String(data).match(/http:\/\/127\.0\.0\.1:\d+/);if(match){clearTimeout(timer);resolve(match[0])}});fixture.on('exit',code=>reject(Error('Fixture exited '+code+stderr)))});
  browser=await chromium.launch({headless:true,...(process.env.DTU_CHROMIUM_SINGLE_PROCESS?{args:['--no-zygote','--single-process','--disable-gpu']}:{})});page=await browser.newPage({viewport:{width:1280,height:920},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ // For the failure line of the width loop below: was a click on the compact
+ // header's first button seen, was history.back() called, did a popstate
+ // follow? A ring of the last 40 such rows, read only when that step fails.
+ // It observes and must not change what the page does; every part of it is
+ // guarded, and a part that cannot be installed is left out.
+ await page.addInitScript(()=>{
+  const rows=[];let sequence=0;
+  const note=row=>{try{const level=history.state?.amplifierSettings?.index;rows.push({n:++sequence,level:Number.isInteger(level)?level:null,...row});if(rows.length>40)rows.shift()}catch{}};
+  try{Object.defineProperty(window,Symbol.for('settings-everyday.back-ring'),{value:()=>rows.slice()})}catch{}
+  // Same receiver, arguments, return value and exception as the original.
+  try{History.prototype.back=new Proxy(History.prototype.back,{apply(target,self,args){note({kind:'history.back'});return Reflect.apply(target,self,args)}})}catch{}
+  try{addEventListener('popstate',()=>note({kind:'popstate'}),true)}catch{}
+  try{document.addEventListener('click',event=>{try{
+   const first=document.querySelector('.a-settings-mobile-head button');
+   if(first&&event.target instanceof Node&&first.contains(event.target))note({kind:'click',trusted:event.isTrusted,label:String(first.getAttribute('aria-label')||'').slice(0,40)});
+  }catch{}},true)}catch{}
+ });
  const preferenceLayouts=[];
  async function checkPreferenceLayout(surface){
   const control=page.locator('.a-settings-page-content:not([hidden])').getByLabel('Preferred chat connection',{exact:true});
@@ -171,6 +188,8 @@ try{
       header:[...document.querySelectorAll('.a-settings-mobile-head button')].slice(0,4).map(button=>({label:String(button.getAttribute('aria-label')||'').slice(0,40),disabled:button.disabled}))};
     }).catch(reason=>({unavailable:String(reason?.message||reason).slice(0,120)}));
     console.error('settings-everyday width loop stopped: '+JSON.stringify({destination,width,...facts}));
+    const ring=await page.evaluate(()=>window[Symbol.for('settings-everyday.back-ring')]?.()??null).catch(()=>null);
+    console.error('settings-everyday width loop, last Back rows: '+JSON.stringify(ring));
     throw error;
    }
    if(destination==='providers'&&!await page.locator('#advanced-preferred-chat-connection').isVisible()){
