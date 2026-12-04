@@ -160,7 +160,19 @@ try{
  for(const destination of ['ai-connections','providers']){
   for(const width of [320,390,600,601,736,960,1280,1920]){
    await page.setViewportSize({width,height:920});
-   await openSettingsPage(page,destination);
+   // This step has stopped in the client helper's wait after its Back click
+   // without saying where Settings stood. Record that, then fail as before.
+   try{await openSettingsPage(page,destination)}catch(error){
+    const facts=await page.evaluate(()=>{
+     const panel=document.querySelector('.a-settings-experience'),marker=history.state?.amplifierSettings;
+     return {route:panel?.dataset.settingsRoute??null,page:panel?.dataset.settingsPage??null,compact:panel?.dataset.compact??null,index:panel?.dataset.settingsIndex??null,detail:panel?.dataset.settingsDetail??null,
+      panelWidth:(panel?.closest('.a-overlay')||panel)?.clientWidth??null,viewportWidth:innerWidth,
+      history:{settingsLevel:Number.isInteger(marker?.index)?marker.index:null,length:history.length},
+      header:[...document.querySelectorAll('.a-settings-mobile-head button')].slice(0,4).map(button=>({label:String(button.getAttribute('aria-label')||'').slice(0,40),disabled:button.disabled}))};
+    }).catch(reason=>({unavailable:String(reason?.message||reason).slice(0,120)}));
+    console.error('settings-everyday width loop stopped: '+JSON.stringify({destination,width,...facts}));
+    throw error;
+   }
    if(destination==='providers'&&!await page.locator('#advanced-preferred-chat-connection').isVisible()){
     await page.getByRole('button',{name:'one fixture-model · credentials ready',exact:true}).click();
    }
