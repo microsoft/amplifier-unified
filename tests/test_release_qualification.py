@@ -970,8 +970,19 @@ def test_full_python_suite_is_post_release_or_manual_but_fast_proofs_remain():
     package = '\n'.join(step.get('run', '') for step in release['jobs']['prepare']['steps'])
     assert 'uv build' in package and 'release.py" verify' in package
     assert 'dist/*.whl' in package and 'from amplifier_web.app_updates import PROBE' in package
-    runtime = '\n'.join(step.get('run', '') for step in release['jobs']['prepare']['steps'])
-    assert 'tests/test_runtime_module_cache.py' in runtime
+    runtime = next(step for step in release['jobs']['prepare']['steps']
+                   if 'release-runtime-check' in step.get('run', ''))
+    assert '--root "$GITHUB_WORKSPACE" release-runtime-check' in runtime['run']
+    assert '--python "$RUNNER_TEMP/surface-runtime/.venv/bin/python"' in runtime['run']
+    assert 'if' not in runtime and 'continue-on-error' not in runtime
+    from scripts.integration_checks import release_runtime_commands
+    for lane in ('surface', 'goal-peer'):
+        commands = release_runtime_commands(lane, '/qualified/runtime/python', Path('/runtime-checks') / lane)
+        command = commands[0][0]
+        assert command[:3] == ['/qualified/runtime/python', '-m', 'pytest']
+        assert any(argument.startswith('tests/') for argument in command)
+        if lane == 'surface':
+            assert 'tests/test_runtime_module_cache.py' in command
 
 
 def test_full_python_evidence_budget_precedes_setup_and_always_finalizes_before_upload():
@@ -2723,12 +2734,25 @@ def test_native_core_qualification_is_manual_and_cannot_publish():
 @pytest.mark.parametrize('workflow', ['release.yml', 'core-wheels.yml'])
 def test_recipe_probe_installs_its_declared_module_before_freezing_runtime(workflow):
     jobs = yaml.load((ROOT / '.github/workflows' / workflow).read_text(), Loader=yaml.BaseLoader)['jobs']
-    commands = '\n'.join(step.get('run', '') for step in jobs['prepare' if workflow == 'release.yml' else 'runtime']['steps'])
+    steps = jobs['prepare' if workflow == 'release.yml' else 'runtime']['steps']
+    commands = '\n'.join(step.get('run', '') for step in steps)
     recipe = next(line for line in commands.splitlines()
                   if 'uv add ' in line and '.ci/recipes/modules/tool-recipes' in line)
     assert '--frozen --editable' in recipe
     assert commands.index(recipe) < commands.index('uv lock ') < commands.index(' cache-key ')
-    assert commands.index('uv sync --project') < commands.index('WARM_RECIPES_PATH=')
+    if workflow == 'release.yml':
+        install = next(i for i, step in enumerate(steps) if 'uv sync --project' in step.get('run', ''))
+        runtime = next(i for i, step in enumerate(steps) if 'release-runtime-check' in step.get('run', ''))
+        assert install < runtime and '--locked' in steps[install]['run']
+        assert steps[runtime]['env']['WARM_RECIPES_PATH'] == '${{ github.workspace }}/.ci/recipes'
+        assert '--root "$GITHUB_WORKSPACE"' in steps[runtime]['run']
+        assert '--python "$RUNNER_TEMP/surface-runtime/.venv/bin/python"' in steps[runtime]['run']
+        from scripts.integration_checks import release_runtime_commands
+        commands_for_runtime = release_runtime_commands('surface', '/qualified/runtime/python', Path('/runtime-checks/surface'))
+        assert commands_for_runtime[0][0][:3] == ['/qualified/runtime/python', '-m', 'pytest']
+        assert 'tests/test_host_children.py' in commands_for_runtime[0][0]
+    else:
+        assert commands.index('uv sync --project') < commands.index('WARM_RECIPES_PATH=')
     # Dependencies stay owned by the checked-out module, not a stale hand list.
     assert 'tree-sitter' not in commands
 
