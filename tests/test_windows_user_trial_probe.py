@@ -718,7 +718,7 @@ def test_actual_acl_refusal_offset_without_native_io_or_private_owner_output(fau
     assert len(released) == 1
     assert facts == [{"class": "PermissionError", "frames": [{
         "source": "private_acl_validate",
-        "codeSha256": probe.digest(native._API.validate_acl.__code__.co_code), "lineOffset": 11}]}]
+        "codeSha256": probe.digest(native._API.validate_acl.__code__.co_code), "lineOffset": 12}]}]
     assert "PRIVATE" not in json.dumps(facts)
 
 
