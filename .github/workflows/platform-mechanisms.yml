@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       reset_adapters_only:
-        description: Run only the eighteen native Reset adapter cases; consumer Reset remains disabled
+        description: Run only seven combined native Start fresh cases; reuse qualified adapter evidence
         type: boolean
         default: false
   pull_request:
@@ -257,7 +257,7 @@ jobs:
   windows-private-config-tls:
     if: ${{ inputs.reset_adapters_only || (!inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only) }}
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ inputs.reset_adapters_only && 15 || 5 }}
     env:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -274,6 +274,7 @@ jobs:
           python-version: '3.13'
           architecture: x64
       - name: Prepare only the focused test dependencies
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -285,14 +286,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Focused test dependency installation failed.' }
           .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m; print({name:m.version(name) for name in ('pytest','cryptography','PyYAML','filelock','aiohttp')})"
           if ($LASTEXITCODE -ne 0) { throw 'Dependency readback failed.' }
-      - name: Prepare the declared Reset tool participant dependency
+      - name: Prepare the combined Reset test environment
         if: ${{ inputs.reset_adapters_only }}
         shell: pwsh
         run: |
-          .\.native-test-venv\Scripts\python.exe -m pip install --index-url https://pypi.org/simple --only-binary=:all: "jsonschema>=4.23,<5"
-          if ($LASTEXITCODE -ne 0) { throw 'Reset tool participant dependency installation failed.' }
-          .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m; import jsonschema; print({'jsonschema':m.version('jsonschema')})"
-          if ($LASTEXITCODE -ne 0) { throw 'Reset tool participant dependency readback failed.' }
+          $ErrorActionPreference = 'Stop'
+          python -I -S -B -c "import sys,sysconfig,struct; assert sys.platform == 'win32'; assert sys.version_info[:2] == (3,13); assert struct.calcsize('P') == 8; assert not sysconfig.get_config_var('Py_GIL_DISABLED'); print(sys.version); print(sys.getwindowsversion())"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Python preflight failed.' }
+          python -m venv .native-test-venv
+          if ($LASTEXITCODE -ne 0) { throw 'Test environment creation failed.' }
+          .\.native-test-venv\Scripts\python.exe -m pip install --index-url https://pypi.org/simple --only-binary=:all: "pytest>=8,<10"
+          if ($LASTEXITCODE -ne 0) { throw 'Reset test tool installation failed.' }
+      - name: Prepare uv for combined native Reset
+        if: ${{ inputs.reset_adapters_only }}
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - name: Install the locked application in the existing Reset test environment
+        if: ${{ inputs.reset_adapters_only }}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.native-test-venv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          uv sync --locked --no-dev --inexact --python .\.native-test-venv\Scripts\python.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Locked Reset application dependencies failed.' }
+          .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m,pathlib,sys,tomllib; lock=tomllib.loads(pathlib.Path('uv.lock').read_text()); expected=next(p['version'] for p in lock['package'] if p['name']=='filelock'); assert m.version('filelock') == expected; assert pathlib.Path(sys.prefix).resolve() == pathlib.Path('.native-test-venv').resolve(); print({name:m.version(name) for name in ('amplifier-unified','amplifier-foundation','filelock','pytest')})"
+          if ($LASTEXITCODE -ne 0) { throw 'Locked Reset environment identity or FileLock version differs.' }
       - name: Check private configuration, TLS and service policy without task registration
         if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
@@ -303,6 +324,7 @@ jobs:
       # native directory-flush API statuses. No Reset, service, account, policy,
       # privilege enabling or power-cut qualification is performed here.
       - name: Prepare the exact selected Foundation settings owner in the existing test environment
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           $foundationRevision = & .\.native-test-venv\Scripts\python.exe -I -B -c "import pathlib,tomllib; p=tomllib.loads(pathlib.Path('uv.lock').read_text()); print(next(r['source']['git'].split('#')[1] for r in p['package'] if r['name']=='amplifier-foundation'))"
@@ -318,28 +340,22 @@ jobs:
           .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml tests/test_windows_clean_start_reset.py -k native_discriminator | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'Native Reset prerequisites remain unqualified; retain the original statuses.' }
           if (-not (($report -join "`n") -match '\b6 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native discriminator must actually run.' }
-      - name: Require all eighteen native Reset adapter cases without skips
+      # The eighteen native adapter cases retain their original passing evidence.
+      # This selection exercises only the combined in-process service boundary;
+      # it is not ordinary installed-account or power-cut qualification.
+      - name: Require all seven combined native Reset cases without skips
         if: ${{ inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           $cases = @(
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_ntfs_directory_namespace_flush',
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_flush_requires_write_access',
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_private_temporary_and_publication',
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_same_lock_across_processes',
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_sharing_refusal_keeps_original',
-            'tests/test_windows_clean_start_reset.py::test_native_discriminator_reset_revalidates_global_settings_before_mutation',
-            'tests/test_windows_clean_start_reset.py::test_native_retention_flush_overlaps_unchanged_private_pins',
-            'tests/test_windows_clean_start_reset.py::test_native_retention_archive_lease_order_and_exact_pruning',
-            'tests/test_windows_clean_start_reset.py::test_access_participant_signs_out_without_replacing_installation_identity',
-            'tests/test_windows_clean_start_reset.py::test_links_participant_revokes_access_but_keeps_original_results',
-            'tests/test_windows_clean_start_reset.py::test_tools_participant_forgets_only_selected_inactive_oauth_copies',
-            'tests/test_windows_clean_start_reset.py::test_keys_participant_clears_only_current_private_copy_inside_stable_lock',
-            'tests/test_windows_clean_start_reset.py::test_devices_participant_revokes_current_grants_and_credentials_inside_stable_lock'
+            'tests/test_windows_clean_start_reset.py::test_combined_reset_owner_snapshot_and_shared_home_admission',
+            'tests/test_windows_clean_start_reset.py::test_combined_reset_order_preservation_and_sqlite_reopen',
+            'tests/test_windows_clean_start_reset.py::test_combined_reset_result_after_signout',
+            'tests/test_windows_clean_start_reset.py::test_combined_reset_partial_and_completion_outcomes'
           )
           .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml @cases | Tee-Object -Variable report
-          if ($LASTEXITCODE -ne 0) { throw 'Native Reset adapters remain unqualified; retain the original statuses.' }
-          if (-not (($report -join "`n") -match '\b18 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native Reset adapter case must actually run.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Combined native Reset remains unqualified; retain the original statuses.' }
+          if (-not (($report -join "`n") -match '\b7 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every combined native Reset case must actually run.' }
       - name: Retain native token, flush and canonical settings publication facts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

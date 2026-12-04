@@ -1,11 +1,13 @@
-"""Windows Reset participant seams; full Windows Reset remains unavailable.
+"""Windows Reset participants and bounded combined service qualification.
 
 Portable models check ownership and routing. Native cases qualify private
-snapshots/ordinary participant transactions. The test-only flush discriminator
+snapshots/ordinary participant transactions. Combined cases use the actual app
+factory and process token; they are not installed ordinary-user acceptance.
+The test-only flush discriminator
 records API behavior; it cannot prove archive or journal power-loss durability.
 """
 import asyncio
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 import copy
 import ctypes as C
 import hashlib
@@ -89,23 +91,6 @@ def private(monkeypatch):
     model = PrivateModel()
     monkeypatch.setattr(windows_files, 'directory', model.directory)
     return model
-
-
-@pytest.mark.parametrize('apply', [False, True])
-async def test_native_preview_and_apply_remain_closed_before_any_participant(monkeypatch, apply):
-    service = SimpleNamespace(lock=asyncio.Lock(), state={}, _publish_changes=lambda **kwargs: None)
-    manager = SimpleNamespace(service=service)
-    monkeypatch.setattr(reset, 'os', SimpleNamespace(name='nt'))
-    monkeypatch.setattr(reset, '_owner', lambda *args: ('one', 'ui', None))
-    monkeypatch.setattr(reset, '_snapshot', lambda *args: pytest.fail('native Reset remains closed'))
-    monkeypatch.setattr(reset, '_check', lambda *args: pytest.fail('native Apply remains closed'))
-    if apply:
-        with pytest.raises(reset.CleanStartUnchanged, match='not available on Windows'):
-            await reset._reset(manager, {'parts': ['cleanStart'], 'apply': True}, 'one', {})
-    else:
-        await reset._reset(manager, {'parts': ['cleanStart']}, 'one', {})
-        assert service.state['maintenance']['resetPreview']['allowed'] is False
-        assert manager.clean_start_review is None
 
 
 def test_native_snapshot_and_removal_keep_the_same_exact_owner_until_effect(tmp_path, monkeypatch):
@@ -299,6 +284,387 @@ def participant_home(request, tmp_path):
     return home
 
 
+@pytest.fixture
+def combined_home(request, tmp_path, monkeypatch):
+    """The same service cases use actual filesystem owners on either platform."""
+    if os.name == 'nt':
+        root = request.getfixturevalue('native_retention_process').root
+    else:
+        root = tmp_path / 'combined'
+        root.mkdir(mode=0o700)
+    account, shared = root / 'account', root / 'account' / '.amplifier'
+    for path in (account, shared, root / 'app', root / 'workspace'):
+        if os.name == 'nt':
+            with windows_files.directory(path, owned_root=root, create=True):
+                pass
+        else:
+            path.mkdir(mode=0o700)
+    monkeypatch.setenv('HOME', str(account))
+    monkeypatch.setenv('USERPROFILE', str(account))
+    monkeypatch.setenv('AMPLIFIER_HOME', str(shared))
+    # These are synthetic values. Reset must forget only its loaded copy and
+    # retain the external override; monkeypatch restores the prior environment.
+    from amplifier_web.host import config
+    monkeypatch.setattr(config, '_KEY_FILE_VALUES', {})
+    monkeypatch.delenv('RESET_COMBINED_KEY', raising=False)
+    monkeypatch.setenv('RESET_COMBINED_EXTERNAL', 'external-override')
+    try:
+        yield root
+    finally:
+        if os.name != 'nt':
+            shutil.rmtree(root)  # Native removal/identity has its own fixture receipt.
+
+
+@asynccontextmanager
+async def _combined_service(root):
+    from aiohttp.test_utils import TestClient, TestServer
+    from amplifier_web.server import create_app
+    from test_service import Runtime
+    served = await create_app(root / 'app', workspace=root / 'workspace', runtime=Runtime(),
+        voice=False, preload_providers=False, background_updates=False, background_work=False)
+    client = TestClient(TestServer(served))
+    try:
+        await client.start_server()
+        service = served['service']
+        service.clients.attach('one')
+        service.clients.attach('two')
+        yield served, client
+    finally:
+        # Includes server tasks, real service owners and SQLite, before the
+        # private native root is removed or the process default owner restored.
+        await client.close()
+        if not served['service'].closed:
+            await served['service'].close()
+
+
+async def _combined_seed(served):
+    from amplifier_web import auth
+    from amplifier_web.deployment import write_private
+    from amplifier_web.host import config
+    from amplifier_web.smart_tools import configuration_key
+    service = served['service']
+    store = service.management.settings
+    store.update(service.data_dir, 'global', lambda value: value.update(
+        config={'providers': [{'id': 'openai', 'module': 'provider-openai',
+            'config': {'api_key': '${RESET_COMBINED_KEY}'}}], 'keep': True},
+        unknownSetting={'retained': True}, module_sources={'keep': 'retained-source'}))
+    write_private(store.shared_home / 'keys.env',
+        'RESET_COMBINED_KEY=synthetic-secret\nRESET_COMBINED_EXTERNAL=saved-copy\n',
+        owned_root=store.shared_home)
+    config._load_keys(store.shared_home / 'keys.env')
+    service.management.notifications.save({'enabled': True, 'topic': 'synthetic-topic',
+                                          'token': 'synthetic-notification'})
+    await service.dispatch('settings.update', {'patch': {'preferredVoice': 'gpt-realtime-2.1',
+        'voiceName': 'sage', 'voiceInterruptions': False}})
+    await service.dispatch('bundle.default', {'scope': 'shared', 'bundle': 'foundation'})
+    await service.dispatch('session.create', {})
+    row = service._session()
+    service._message(row, 'user', 'Retained synthetic history')
+    service._message(row, 'assistant', 'Retained synthetic answer')
+    row.update(status='stopped', stopRequested=True)
+    from amplifier_web.message_queue import enqueue
+    enqueue(service, row, {'text': 'kept held input'}, 'synthetic-held-input', 'ui')
+    row['queuedMessages']['status'] = 'held'
+    service.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=2)
+    service.state['settings']['updates'].update(autoCheck=False, autoInstall=False, channel='recommended')
+    service._save_changes(sessions={row['id']}, globals={'settings'})
+    # Named protected files are synthetic stored inputs, not a Task Scheduler
+    # registration or an installed TLS/OS trust qualification.
+    for name, content in [('config/retained-service.json', '{"owned":"service"}'),
+                          ('config/tls/retained.pem', 'synthetic-tls-identity'),
+                          ('sessions/' + row['id'] + '/configuration.json', '{"model":"retained"}')]:
+        write_private(service.data_dir / name, content, owned_root=service.data_dir)
+    workspace = Path(service.state['settings']['workspace'])
+    store.update(workspace, 'project', lambda value: value.update(policies={'retained': True}))
+    devices = served['terminal_setup'].devices
+    grant, _ = devices.grant('synthetic enrolled device', uuid.uuid4().hex)
+    enrolled = devices.redeem(grant)
+    devices.grant('synthetic pending grant', uuid.uuid4().hex)
+    served['device_pairing'].start('synthetic pending pairing', 'a' * 43)
+    await service.smart_tools.configure({'id': 'owned', 'name': 'Owned test',
+        'transport': 'streamable-http', 'url': 'https://example.invalid/mcp', 'auth': 'oauth'})
+    tool = service.smart_tools._server('owned')
+    credential = service.smart_tools.root / 'credentials' / (configuration_key(tool) + '.json')
+    write_private(credential, '{"tokens":{"access_token":"synthetic-tool"}}',
+                  owned_root=service.data_dir)
+    with service.linked_instances.store.transaction() as state:
+        state['links']['owned'] = {'direction': 'outgoing', 'revoked': False,
+                                   'credential': 'synthetic-link', 'credentialDigest': 'synthetic-digest'}
+        state['commands']['past'] = {'result': {'kept': True}}
+    auth.write_sign_in_key(service.data_dir, (1, 'b' * 64))
+    return {'device': enrolled, 'tool': credential,
+            'workspace': store.path(workspace, 'project')}
+
+
+def _combined_protected(service, paths):
+    from amplifier_web import auth
+    return {'sessions': copy.deepcopy(service.state['sessions']),
+        'clients': copy.deepcopy(service.clients.records),
+        'workspace': service.state['settings']['workspace'],
+        'updates': copy.deepcopy(service.state['settings']['updates']),
+        'identity': (auth.control_token(service.data_dir), auth.session_secret(service.data_dir),
+                     auth.data_identity(service.data_dir)),
+        'files': {str(path): path.read_bytes() for path in paths}}
+
+
+def _combined_fact(record_property, **facts):
+    record_property('combined_reset', json.dumps({'platform': os.name,
+        'realAppFactory': True, 'ordinaryInstalledUserQualified': False,
+        'warmWorkerQualified': False, 'powerCutQualified': False, **facts}, sort_keys=True))
+
+
+def test_combined_reset_owner_snapshot_and_shared_home_admission(combined_home, record_property):
+    from test_clean_start_reset import preview, apply, SOURCE
+
+    async def exercise():
+        async with _combined_service(combined_home) as (served, _client):
+            service = served['service']
+            await _combined_seed(served)
+            before = reset._snapshot(service.management)
+            refused = await preview(service, consent=False)
+            assert not refused['allowed'] and refused['requiresSharedHomeConsent']
+            assert 'confirmationToken' not in refused
+            assert reset._snapshot(service.management) == before
+            for source in ({**SOURCE, 'clientId': 'two'}, {**SOURCE, 'origin': 'agent'},
+                           {**SOURCE, 'callerSessionId': service._session()['id']}):
+                shown = await preview(service)
+                with pytest.raises(reset.CleanStartUnchanged):
+                    await apply(service, shown, source=source)
+                assert reset._snapshot(service.management) == before
+            shown = await preview(service)
+            with pytest.raises(reset.CleanStartUnchanged):
+                await apply(service, {**shown, 'sharedHome': False})
+            # Real same-account replacement, not a mocked snapshot or os.name.
+            from amplifier_web.deployment import write_private
+            keys = service.management.settings.shared_home / 'keys.env'
+            write_private(keys, keys.read_bytes() + b'RESET_LATER=retained\n',
+                          owned_root=service.management.settings.shared_home)
+            changed = reset._snapshot(service.management)
+            with pytest.raises(reset.CleanStartUnchanged, match='changed'):
+                await apply(service, shown)
+            assert reset._snapshot(service.management) == changed
+            assert not (service.data_dir / 'reset-recovery').exists()
+            row = service._session()
+            row['status'] = 'working'
+            active = await preview(service)
+            assert not active['allowed'] and 'active work' in active['message']
+            row['status'] = 'stopped'
+            async with service.update_manager.lock:
+                assert not (await preview(service))['allowed']
+            assert reset._snapshot(service.management) == changed
+            assert service.runtime.sent == service.runtime.stopped == []
+            _combined_fact(record_property, consent=True, owner=True, changedPreimage=True,
+                           noParticipantEffects=True)
+    asyncio.run(exercise())
+
+
+def test_combined_reset_order_preservation_and_sqlite_reopen(combined_home, monkeypatch, record_property):
+    import sqlite3
+    from amplifier_web import auth
+    from amplifier_web.reset_retention import Retention
+    from amplifier_web.setup import SetupManager
+    from test_clean_start_reset import preview, apply
+
+    async def exercise():
+        expected = {'preferredVoice': 'gpt-live-1', 'voiceName': 'marin',
+                    'voiceInterruptions': True, 'bundle': 'work',
+                    'suggestedMessages': False, 'suggestedMessagesRevision': 3}
+        async with _combined_service(combined_home) as (served, _client):
+            service = served['service']
+            seeded = await _combined_seed(served)
+            paths = [seeded['workspace'], service.data_dir / 'config/retained-service.json',
+                service.data_dir / 'config/tls/retained.pem',
+                service.data_dir / 'sessions' / service._session()['id'] / 'configuration.json']
+            before = _combined_protected(service, paths)
+            shown = await preview(service)
+            events = []
+            with monkeypatch.context() as patch:
+                def observe(owner, name, label):
+                    original = getattr(owner, name)
+                    def call(*args, **kwargs):
+                        events.append(label)
+                        return original(*args, **kwargs)
+                    patch.setattr(owner, name, call)
+                for owner, name, label in [
+                    (SetupManager, 'clean_start', 'setup'),
+                    (service.management.notifications, 'clean_start', 'notifications'),
+                    (service.smart_tools, 'clean_start', 'tools'),
+                    (service.linked_instances, 'clean_start', 'links'),
+                    (served['terminal_setup'].devices, 'clean_start', 'devices'),
+                    (auth, 'clean_start', 'auth'), (service, 'clear_reset_access', 'transient'),
+                    (service, '_reset_preference_records', 'sqlite')]:
+                    observe(owner, name, label)
+                original_effect, original_success = Retention.clean_start_effect, Retention.succeed
+                def effect(owner, operation, state):
+                    events.append(state)
+                    return original_effect(owner, operation, state)
+                def succeed(owner, operation):
+                    # Separate SQLite connection reads the committed result and
+                    # default projection before journal success or later refresh.
+                    with closing(sqlite3.connect(service.data_dir / 'app.sqlite3')) as db:
+                        values = {key: json.loads(db.execute(
+                            "SELECT value FROM state_records WHERE kind='global' AND id=?", (key,)
+                            ).fetchone()[0])['value'] for key in ('settings', 'maintenance')}
+                    assert {key: values['settings'][key] for key in expected} == expected
+                    assert values['maintenance']['phase'] == 'ready'
+                    assert values['maintenance']['operationId'] == operation == shown['operationId']
+                    assert owner.state['operations'][operation]['cleanStartEffect'] == 'committed'
+                    events.append('success')
+                    return original_success(owner, operation)
+                patch.setattr(Retention, 'clean_start_effect', effect)
+                patch.setattr(Retention, 'succeed', succeed)
+                assert await apply(service, shown) is True
+            assert events == ['started', 'setup', 'notifications', 'tools', 'links', 'devices',
+                              'auth', 'transient', 'sqlite', 'committed', 'success']
+            assert _combined_protected(service, paths) == before
+            store = service.management.settings
+            assert store.read(service.data_dir) == {'config': {'keep': True},
+                'unknownSetting': {'retained': True}, 'module_sources': {'keep': 'retained-source'},
+                'voice': {}, 'bundle': {}}
+            assert (store.shared_home / 'keys.env').read_bytes() == b''
+            assert 'RESET_COMBINED_KEY' not in os.environ
+            assert os.environ['RESET_COMBINED_EXTERNAL'] == 'external-override'
+            assert not service.management.notifications.read()['enabled']
+            assert service.management.notifications.read()['token'] == ''
+            assert not seeded['tool'].exists() and service.smart_tools.state['servers'] == []
+            assert served['terminal_setup'].devices.identify(seeded['device']['token']) is None
+            assert served['terminal_setup'].devices.read() == {'grants': {}, 'devices': {}}
+            assert served['device_pairing'].pending == {}
+            assert auth.read_sign_in_key(service.data_dir) is None
+            with service.linked_instances.store.transaction() as links:
+                assert links['links']['owned']['revoked'] and 'credential' not in links['links']['owned']
+                assert links['commands']['past']['result'] == {'kept': True}
+            import tarfile
+            with tarfile.open(service.data_dir / 'backups' / shown['operationId'] / 'private-state.tar.gz') as archive:
+                assert archive.getnames() == ['clean-start.json']
+                content = archive.extractfile('clean-start.json').read()
+                assert json.loads(content)['credentialPreimagesRetained'] is False
+                assert b'synthetic-secret' not in content and b'synthetic-tool' not in content
+            assert service.runtime.sent == service.runtime.stopped == []
+        async with _combined_service(combined_home) as (reopened, _client):
+            service = reopened['service']
+            reloaded = _combined_protected(service, paths)
+            assert {key: value for key, value in reloaded.items() if key != 'sessions'} == {
+                key: value for key, value in before.items() if key != 'sessions'}
+            # Startup re-observes transient execution/host fields. Full rows
+            # above were exact across Reset; these saved conversation/control
+            # fields must also survive the real close/reopen unchanged.
+            fields = ('id', 'title', 'workspace', 'bundle', 'messages', 'status', 'stopRequested',
+                      'queuedMessages', '_queuedMessageInputs', 'configuration', 'selection')
+            assert [{key: row.get(key) for key in fields} for row in reloaded['sessions']] == [
+                {key: row.get(key) for key in fields} for row in before['sessions']]
+            assert {key: service.get_state()['settings'][key] for key in expected} == expected
+            assert reset.observation(service.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'ready'
+            await service.dispatch('session.create', {})
+            assert service._session()['bundle'] == 'work'
+            _combined_fact(record_property, orderedParticipants=events, durableDefaults=True,
+                           reopenedResult=True, preserved=True, noRuntimeReplay=True)
+    asyncio.run(exercise())
+
+
+def test_combined_reset_result_after_signout(combined_home, record_property):
+    from amplifier_web import auth, browser_entry
+    from test_clean_start_reset import preview, apply
+
+    async def exercise():
+        async with _combined_service(combined_home) as (served, client):
+            service = served['service']
+            await _combined_seed(served)
+            cookie = {'Cookie': 'amplifier_unified_session=' + auth.new_session(served['session_secret'])}
+            assert (await client.get('/api/state', headers=cookie)).status == 200
+            grants = served['browser_entry']
+            if os.name == 'nt':
+                assert grants is not None  # Real native initialization must have succeeded.
+            binding = browser_entry.Binding(service.update_manager.running_identity['instanceId'],
+                auth.data_identity(service.data_dir), str(client.make_url('/')).rstrip('/'), 'synthetic-owner')
+            ticket = grants.issue(binding) if grants is not None else None
+            shown = await preview(service)
+            await apply(service, shown)
+            assert (await client.get('/api/state', headers=cookie)).status == 401
+            if grants is not None:
+                assert grants.consume(ticket, binding) is None
+            assert served['device_pairing'].pending == {}
+            before = copy.deepcopy(service.clients.records)
+            headers = {'X-Amplifier-Client': 'one', 'X-Amplifier-Reset-Token': shown['confirmationToken']}
+            path = reset.RESULT_PATH + shown['operationId']
+            response = await client.get(path, headers=headers)
+            assert response.status == 200 and response.headers['Cache-Control'] == 'no-store'
+            assert not response.cookies
+            assert await response.json() == {'operationId': shown['operationId'],
+                                             'scope': 'cleanStart', 'phase': 'ready'}
+            for changed in ({}, {**headers, 'X-Amplifier-Reset-Token': '0' * 32},
+                            {**headers, 'X-Amplifier-Client': 'two'}):
+                assert (await client.get(path, headers=changed)).status == 404
+            assert (await client.get(path, headers={**headers, 'Origin': 'https://other.invalid'})).status == 403
+            assert (await client.post(path, headers=headers)).status in {401, 403}
+            assert (await client.get('/api/state', headers=headers)).status == 401
+            assert service.clients.records == before
+            _combined_fact(record_property, signedOut=True, pendingGrantsCleared=True,
+                           resultOnly=True, noNewAuthority=True)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('mode', ['participant', 'sqlite-before', 'sqlite-after', 'journal'])
+def test_combined_reset_partial_and_completion_outcomes(combined_home, monkeypatch, record_property, mode):
+    from amplifier_web.reset_retention import Retention
+    from test_clean_start_reset import preview, apply
+
+    async def exercise():
+        async with _combined_service(combined_home) as (served, _client):
+            service = served['service']
+            seeded = await _combined_seed(served)
+            before = _combined_protected(service, [seeded['workspace']])
+            shown = await preview(service)
+            calls = []
+            with monkeypatch.context() as patch:
+                if mode == 'participant':
+                    original = service.management.notifications.clean_start
+                    def fail(expected):
+                        original(expected)
+                        calls.append(mode)
+                        raise OSError('synthetic failure after real notification effect')
+                    patch.setattr(service.management.notifications, 'clean_start', fail)
+                elif mode.startswith('sqlite-'):
+                    original = service._publish_changes
+                    def fail(*args, **kwargs):
+                        if (not calls and service.state.get('maintenance', {}).get('scope') == 'cleanStart'
+                                and service.state['maintenance'].get('phase') == 'ready'):
+                            if mode == 'sqlite-after':
+                                original(*args, **kwargs)
+                            calls.append(mode)
+                            raise OSError('synthetic SQLite publication failure')
+                        return original(*args, **kwargs)
+                    patch.setattr(service, '_publish_changes', fail)
+                else:
+                    def fail(owner, operation):
+                        assert owner.state['operations'][operation]['cleanStartEffect'] == 'committed'
+                        calls.append(mode)
+                        raise OSError('synthetic final journal failure')
+                    patch.setattr(Retention, 'succeed', fail)
+                if mode == 'sqlite-after':
+                    assert await apply(service, shown) is True
+                else:
+                    with pytest.raises(ValueError, match='saved outcome'):
+                        await apply(service, shown)
+            outcome = reset.observation(service.data_dir, shown['operationId'], shown['confirmationToken'], 'one')
+            assert outcome['phase'] == ('ready' if mode == 'sqlite-after' else 'unknown')
+            assert calls == [mode]
+            assert _combined_protected(service, [seeded['workspace']]) == before
+            assert (service.management.settings.shared_home / 'keys.env').read_bytes() == b''
+            original_row = copy.deepcopy(Retention(service.data_dir).load()['operations'][shown['operationId']])
+            if mode != 'sqlite-after':
+                with pytest.raises(reset.CleanStartUnchanged, match='unverified'):
+                    await apply(service, await preview(service))
+                assert Retention(service.data_dir).load()['operations'][shown['operationId']] == original_row
+            else:
+                with pytest.raises(reset.CleanStartUnchanged):
+                    await apply(service, shown)
+            assert calls == [mode] and service.runtime.sent == service.runtime.stopped == []
+            _combined_fact(record_property, phase=mode, outcome=outcome['phase'],
+                           originalPreserved=True, noReplay=True)
+    asyncio.run(exercise())
+
+
 @contextmanager
 def _participant_lock_witness(home, owner, lock_path, options, monkeypatch, record_property,
                               *, after_acquire=lambda: None):
@@ -446,7 +812,7 @@ def test_access_participant_signs_out_without_replacing_installation_identity(pa
         assert after['epoch']['identity'] != before['epoch']['identity']
     assert identity == (auth.control_token(home), auth.session_secret(home), auth.data_identity(home))
     # This direct participant test does not commit a Reset ledger or prove
-    # namespace persistence. The native Reset entry remains independently shut.
+    # namespace persistence. Combined service admission is qualified separately.
     assert not (home / 'reset-recovery').exists()
 
 
@@ -801,7 +1167,7 @@ def native_discriminator(record_property):
     assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 13)
     api = windows_files._API()
     root = windows_files.address(Path.home() / ('.unified-reset-discriminator-' + uuid.uuid4().hex))
-    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-attempted',
+    report = {'powerCutQualified': False, 'ordinaryInstalledResetQualified': False, 'cleanup': 'not-attempted',
               'python': sys.version, 'windows': tuple(sys.getwindowsversion())}
     try:
         with _ordinary_token(api) as token:
@@ -889,7 +1255,7 @@ def native_retention_process(record_property):
     api = windows_files._API()
     before = _hosted_token_state(api)
     root = windows_files.address(Path.home() / ('.unified-reset-retention-' + uuid.uuid4().hex))
-    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-attempted',
+    report = {'powerCutQualified': False, 'ordinaryInstalledResetQualified': False, 'cleanup': 'not-attempted',
               'python': sys.version, 'windows': tuple(sys.getwindowsversion()),
               'scope': 'existing hosted process; not an ordinary-user or new-logon qualification',
               'tokenBefore': before, 'tokenRestored': False}
@@ -1006,7 +1372,7 @@ def test_native_retention_flush_overlaps_unchanged_private_pins(native_discrimin
         with pytest.raises(ValueError):
             pinned.read_private('large-ledger.json', limit=1024 * 1024)
     case.report['productionFlush'] = {'metadataPinsUnchanged': True,
-                                      'directoryAndFileFlush': True, 'resetEnabled': False}
+                                      'directoryAndFileFlush': True, 'ordinaryInstalledResetQualified': False}
 
 
 def test_native_retention_archive_lease_order_and_exact_pruning(native_retention_process, monkeypatch):
@@ -1078,7 +1444,7 @@ def test_native_retention_archive_lease_order_and_exact_pruning(native_retention
             owner.begin('cli', tool_root=case.root / 'other')
     case.report['retentionAdapter'] = {'archiveVerified': True, 'kernelLockContention': True,
                                       'successBeforePruning': True, 'reopenedIntact': True,
-                                      'resetEnabled': False, 'powerCutQualified': False}
+                                      'ordinaryInstalledResetQualified': False, 'powerCutQualified': False}
 
 
 def _settings_owner(case):

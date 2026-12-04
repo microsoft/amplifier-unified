@@ -18,7 +18,7 @@ from amplifier_web.service import AppService
 from amplifier_web.setup import SetupManager
 from test_service import Runtime
 
-pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX named Reset participants; Windows is explicitly refused')
+pytestmark = pytest.mark.skipif(os.name == 'nt', reason='POSIX fixture paths; real native combined cases live in test_windows_clean_start_reset.py')
 SOURCE = {'clientId': 'one', 'origin': 'ui', 'callerSessionId': None}
 
 
