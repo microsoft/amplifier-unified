@@ -2261,7 +2261,11 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
             if name == "windows-private-config-tls" else
             "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}")
         if name == "windows-private-config-tls":
+            assert job["timeout-minutes"] == "${{ inputs.reset_adapters_only && 15 || 5 }}"
+            job["timeout-minutes"] = 5  # The ordinary path retains its exact budget.
             excluded = {
+                "Prepare only the focused test dependencies",
+                "Prepare the exact selected Foundation settings owner in the existing test environment",
                 "Check private configuration, TLS and service policy without task registration",
                 "Require all six native Reset prerequisite discriminators without skips",
                 "Require native current-account process observation and exact pointer repair",
@@ -2273,9 +2277,10 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
             for step in job["steps"]:
                 if step.get("name") in excluded:
                     assert step.pop("if") == "${{ !inputs.reset_adapters_only }}"
-            new = {"Reject conflicting Reset adapter selections", "Require all eighteen native Reset adapter cases without skips",
-                   "Prepare the declared Reset tool participant dependency"}
-            assert len([step for step in job["steps"] if step.get("name") in new]) == 3
+            new = {"Reject conflicting Reset adapter selections", "Require all seven combined native Reset cases without skips",
+                   "Prepare the combined Reset test environment", "Prepare uv for combined native Reset",
+                   "Install the locked application in the existing Reset test environment"}
+            assert len([step for step in job["steps"] if step.get("name") in new]) == 5
             job["steps"] = [step for step in job["steps"] if step.get("name") not in new]
         accepted = [step for step in job["steps"] if step.get("name") in added[name]]
         assert [step["name"] for step in accepted] == list(added[name])
@@ -2316,44 +2321,62 @@ def cold_ci_runner():
     return workflow, job, ast.parse(code)
 
 
-def test_reset_adapter_only_collects_exact_eighteen_cases_and_keeps_evidence_owner():
+def test_reset_adapter_only_collects_exact_seven_combined_cases_and_keeps_evidence_owner():
     import os
     import re
     import tomllib
     workflow = yaml.safe_load((ROOT / '.github/workflows/platform-mechanisms.yml').read_text())
     job = workflow['jobs']['windows-private-config-tls']
-    assert job['runs-on'] == 'windows-latest' and job['timeout-minutes'] == 5
+    assert job['runs-on'] == 'windows-latest'
+    assert job['timeout-minutes'] == '${{ inputs.reset_adapters_only && 15 || 5 }}'
+    prepare = next(step for step in job['steps']
+                   if step.get('name') == 'Prepare the combined Reset test environment')
+    assert prepare['if'] == '${{ inputs.reset_adapters_only }}' and prepare['shell'] == 'pwsh'
+    assert prepare['run'].count('python -m venv .native-test-venv') == 1
+    assert '"pytest>=8,<10"' in prepare['run']
+    assert 'filelock' not in prepare['run'] and 'pytest-asyncio' not in prepare['run']
+    uv = next(step for step in job['steps'] if step.get('name') == 'Prepare uv for combined native Reset')
+    assert uv['if'] == '${{ inputs.reset_adapters_only }}'
+    assert uv['uses'] == 'astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e'
+    assert uv['with'] == {'version': '0.13.6', 'enable-cache': False}
     dependency = next(step for step in job['steps']
-                      if step.get('name') == 'Prepare the declared Reset tool participant dependency')
+                      if step.get('name') == 'Install the locked application in the existing Reset test environment')
     assert dependency['if'] == '${{ inputs.reset_adapters_only }}' and dependency['shell'] == 'pwsh'
-    declared = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['dependencies']
-    assert 'jsonschema>=4.23,<5' in declared
-    assert dependency['run'].count('.\\.native-test-venv\\Scripts\\python.exe') == 2
-    assert '--only-binary=:all: "jsonschema>=4.23,<5"' in dependency['run']
-    assert 'import jsonschema' in dependency['run'] and dependency['run'].count('$LASTEXITCODE -ne 0') == 2
+    assert dependency['env'] == {'UV_PROJECT_ENVIRONMENT': '${{ github.workspace }}/.native-test-venv'}
+    assert 'uv sync --locked --no-dev --inexact --python .\\.native-test-venv\\Scripts\\python.exe' in dependency['run']
+    assert '--group' not in dependency['run'] and 'pip install' not in dependency['run']
+    assert 'python -m venv' not in dependency['run']
+    assert "assert m.version('filelock') == expected" in dependency['run']
+    assert "pathlib.Path(sys.prefix).resolve() == pathlib.Path('.native-test-venv').resolve()" in dependency['run']
+    assert dependency['run'].count('$LASTEXITCODE -ne 0') == 2
+    lock = tomllib.loads((ROOT / 'uv.lock').read_text())
+    assert next(row['version'] for row in lock['package'] if row['name'] == 'filelock') == '4.2.1'
+    # No later opt-in step may replace the locked graph. The old focused and
+    # Foundation installs remain byte-for-byte default-path preparation only.
+    for item in job['steps'][job['steps'].index(dependency) + 1:]:
+        if 'pip install' in item.get('run', ''):
+            assert item['if'] == '${{ !inputs.reset_adapters_only }}'
     event = workflow.get('on', workflow.get(True))
     assert event['workflow_dispatch']['inputs']['reset_adapters_only'] == {
-        'description': 'Run only the eighteen native Reset adapter cases; consumer Reset remains disabled',
+        'description': 'Run only seven combined native Start fresh cases; reuse qualified adapter evidence',
         'type': 'boolean', 'default': False}
     step = next(step for step in job['steps']
-                if step.get('name') == 'Require all eighteen native Reset adapter cases without skips')
+                if step.get('name') == 'Require all seven combined native Reset cases without skips')
     assert step['if'] == '${{ inputs.reset_adapters_only }}' and step['shell'] == 'pwsh'
     cases = re.findall(r"'([^']+)'", step['run'].split('$cases = @(\n', 1)[1].split('\n)', 1)[0])
     path = 'tests/test_windows_clean_start_reset.py'
-    participants = {'test_access_participant_signs_out_without_replacing_installation_identity',
-                    'test_links_participant_revokes_access_but_keeps_original_results',
-                    'test_tools_participant_forgets_only_selected_inactive_oauth_copies',
-                    'test_keys_participant_clears_only_current_private_copy_inside_stable_lock',
-                    'test_devices_participant_revokes_current_grants_and_credentials_inside_stable_lock'}
+    names = {'test_combined_reset_owner_snapshot_and_shared_home_admission',
+             'test_combined_reset_order_preservation_and_sqlite_reopen',
+             'test_combined_reset_result_after_signout',
+             'test_combined_reset_partial_and_completion_outcomes'}
     tree = ast.parse((ROOT / path).read_text())
     functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and (node.name.startswith(('test_native_discriminator_', 'test_native_retention_'))
-                      or node.name in participants)}
-    assert len(functions) == 13 and len(cases) == 13
+                 and node.name.startswith('test_combined_reset_')}
+    assert functions == names and len(cases) == 4
     assert set(cases) == {path + '::' + name for name in functions}
     assert '--junitxml=windows-reset-prerequisites.xml @cases' in step['run']
     assert '$LASTEXITCODE -ne 0' in step['run']
-    assert "-match '\\b18 passed\\b'" in step['run'] and "-match '\\bskipped\\b'" in step['run']
+    assert "-match '\\b7 passed\\b'" in step['run'] and "-match '\\bskipped\\b'" in step['run']
     assert 'continue-on-error' not in step
     upload = next(step for step in job['steps'] if step.get('name') ==
                   'Retain native token, flush and canonical settings publication facts')
@@ -2373,8 +2396,9 @@ def test_reset_adapter_only_collects_exact_eighteen_cases_and_keeps_evidence_own
     assert collected.returncode == 0, collected.stdout + collected.stderr
     observed = {line for line in collected.stdout.splitlines() if line.startswith(path + '::')}
     expected = {path + '::' + name + suffix for name in functions
-                for suffix in (('[False]', '[True]') if name in participants else ('',))}
-    assert len(observed) == 18 and observed == expected
+                for suffix in (('[participant]', '[sqlite-before]', '[sqlite-after]', '[journal]')
+                               if name == 'test_combined_reset_partial_and_completion_outcomes' else ('',))}
+    assert len(observed) == 7 and observed == expected
 
 
 def test_default_command_job_is_separate_finite_and_requires_real_native_node():

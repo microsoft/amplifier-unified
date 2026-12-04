@@ -275,8 +275,6 @@ async def _reset(manager, args, command_id, source):
         async with service.lock:
             manager.clean_start_review = None
             try:
-                if os.name == 'nt':
-                    raise CleanStartUnchanged('Start fresh is not available on Windows yet. Nothing was changed.')
                 before = _snapshot(manager)
             except Exception as error:
                 message = (str(error) if isinstance(error, CleanStartUnchanged) else
@@ -309,8 +307,6 @@ async def _reset(manager, args, command_id, source):
             if allowed:
                 manager.clean_start_review = review
         return
-    if os.name == 'nt':
-        raise CleanStartUnchanged('Start fresh is not available on Windows yet. Nothing was changed.')
     async with service.lock:
         review = _check(manager, args, source)
     owner = Retention(service.data_dir)

@@ -98,8 +98,12 @@ The native app's ordinary credential and OS-consent owners remain responsible
 for their separately named scopes. A Settings link only navigates; it does not
 preview, confirm or start Reset.
 
-Windows Reset remains disabled while its native participants and retention path
-are qualified. Its adapter uses the same reset ledger, success order and
+The unpublished Windows clean-start candidate now enters the same direct-client,
+shared-home-consent and private-snapshot admission as POSIX. Native participant
+and retention qualification is retained separately from the combined app-service
+proof and ordinary installed-user acceptance; source enablement is not delivery.
+Preference-only Reset and the CLI/emergency Reset remain unavailable on Windows.
+The clean-start adapter uses the same reset ledger, success order and
 participant locks; it does not add a Windows recovery store. Private archives and
 ledger replacements stream through the existing checked private-file publisher.
 The retention lease uses the existing Windows byte-range lock. Cleanup validates
@@ -118,7 +122,7 @@ falling back to an unchecked API. Native flush observations do not establish
 POSIX directory-fsync equivalence, storage-device guarantees or a tested power
 cut. The focused native cases must exercise the actual overlapping directory
 pins and archive/ledger lifecycle; passing a separate API discriminator or a
-portable model does not enable consumer Reset.
+portable model does not qualify combined or ordinary installed consumer Reset.
 
 ### Per-user removal and retained-data reinstall
 
