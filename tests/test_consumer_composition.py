@@ -375,6 +375,61 @@ async def test_composed_candidate_uses_ordinary_graph_probe_and_no_activation(tm
     assert updates.selected_runtime(result["folder"], result).sha256 == delivery["manifestSha256"]
 
 
+async def test_composed_candidate_cancellation_joins_its_application_copy_and_cleanup(tmp_path, monkeypatch):
+    import asyncio
+    from amplifier_web import consumer_updates as updates, application_generations as generations
+    from test_consumer_updates import fake_runner
+    from test_update_readiness import HeldOwner
+
+    source, delivery = downloaded_delivery(tmp_path)
+    before = {path.name: bundles._digest(path) for path in source.iterdir()}
+    runner, calls = fake_runner([])
+    home = tmp_path / "home"
+    folder = generations.directory(home, "a" * 40, "d" * 32)
+    read, remove = zipfile.ZipExtFile.read, shutil.rmtree
+    copying, cleaning = HeldOwner(None, 1), HeldOwner(None, 1)
+    members = set()
+
+    def incoming(stream, *args, **kwargs):
+        if stream.name.startswith("amplifier_web/") and (folder / "payload/bundle.json").exists():
+            if not members:
+                copying(None)
+            members.add(stream.name)
+        return read(stream, *args, **kwargs)
+
+    def cleanup(path, *args, **kwargs):
+        assert Path(path) == folder / "payload"
+        cleaning(None)
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, "read", incoming)
+    monkeypatch.setattr(shutil, "rmtree", cleanup)
+    task = asyncio.create_task(updates.stage_candidate(home, source, delivery=delivery, version="1.0.0",
+        revision="a" * 40, target="linux-x86_64", generation="d" * 32, run=runner))
+    try:
+        await copying.started(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        copying.go()
+        await cleaning.started(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done() and (folder / "payload").exists()
+        cleaning.go()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert len(members) == 1 and not calls
+        assert not (folder / "payload").exists() and not (folder / "validated.json").exists()
+        assert generations.active(home) is None and (folder / "selection.json").exists()
+        assert before == {path.name: bundles._digest(path) for path in source.iterdir()}
+    finally:
+        copying.go()
+        cleaning.go()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Existing POSIX setup owner")
 async def test_composed_fresh_setup_retains_exact_recipe_and_repeat_is_passive(tmp_path, monkeypatch):
     from amplifier_web import consumer_installation as setup, consumer_updates as updates
