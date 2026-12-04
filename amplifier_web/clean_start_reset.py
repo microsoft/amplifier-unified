@@ -311,8 +311,6 @@ async def _reset(manager, args, command_id, source):
                 receipt={'clientId': caller[0], 'tokenHash': hashlib.sha256(review['token'].encode()).hexdigest()})
             _archive(owner, operation)
             manager.clean_start_review = None
-            owner.clean_start_effect(operation, 'started')
-            started = True
             manager.clean_start_active = operation
             before = review['before']
         # Retire only the exact idle owners through the existing acknowledged
@@ -338,6 +336,12 @@ async def _reset(manager, args, command_id, source):
                 raise ValueError('Selected settings or runtime ownership changed during Start fresh.')
             # All credential effects now run synchronously under the state
             # lock; no new app work can enter between this check and effect.
+            # Retirement has its own runtime owner. Until this durable marker,
+            # no settings/access participant can have run: a new explicit Reset
+            # may proceed after those current blockers settle. Never rewrite the
+            # failed original, or infer no effect after this marker was saved.
+            owner.clean_start_effect(operation, 'started')
+            started = True
             SetupManager(service.data_dir, store=manager.settings).clean_start(before['shared'])
             notifications = manager.notifications.clean_start(before['preferences']['notifications'])
             if before['tools'] is not None:
@@ -371,8 +375,8 @@ async def _reset(manager, args, command_id, source):
         owner.close()
         manager.clean_start_active = None
         if started and isinstance(error, Exception):
-            # A fresh idle/CAS refusal after retirement is no longer proof of
-            # no effect. Keep the journal's unknown classification authoritative.
+            # A participant may have acted. Keep the journal's original unknown
+            # classification authoritative, including errors before its return.
             raise ValueError('Start fresh has an unverified original outcome.') from None
         raise
     try:
