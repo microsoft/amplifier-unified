@@ -111,7 +111,8 @@ def test_disposable_version_refuses_changed_or_nonolder_candidate_without_writin
     assert [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")] == before
 
 
-def test_prepare_records_both_original_candidate_and_disposable_build(case, tmp_path, monkeypatch):
+@pytest.mark.parametrize("diagnostic", [False, True])
+def test_prepare_records_original_candidate_and_built_or_public_input(case, tmp_path, monkeypatch, diagnostic):
     root, git = version_source(tmp_path)
     original = {"revision": git("rev-parse", "HEAD"), "version": "0.141.45"}
     release = case.load("standard_account_release_preparation", ROOT / "scripts/release.py")
@@ -130,6 +131,7 @@ def test_prepare_records_both_original_candidate_and_disposable_build(case, tmp_
         path.write_bytes(b"fixture")
         return path
     def build(argv, **kwargs):
+        assert not diagnostic, "The diagnostic must not build an application wheel"
         assert argv[:3] == [str(uv), "build", "--wheel"]
         folder = Path(argv[-1]); folder.mkdir()
         (folder / "amplifier_unified-0.999.0-py3-none-any.whl").write_bytes(b"fixture wheel")
@@ -144,13 +146,250 @@ def test_prepare_records_both_original_candidate_and_disposable_build(case, tmp_
                         else SimpleNamespace(build=build_setup))
     monkeypatch.setattr(case, "execute", build)
     monkeypatch.setattr(case, "save", lambda name, value: saved.__setitem__(name, value.copy()))
-    assert case.prepare() is True
-    built = {"version": "0.999.0", "revision": git("rev-parse", "HEAD")}
+    def public_wheel(folder):
+        path = folder / case.STOP_BASELINE["wheel"]
+        path.write_bytes(b"independently verified public wheel")
+        return path
+    monkeypatch.setattr(case, "public_stop_wheel", public_wheel)
+    assert case.prepare(stop_during_preparation=diagnostic) is True
+    built = ({key: case.STOP_BASELINE[key] for key in ("version", "revision")} if diagnostic
+             else {"version": "0.999.0", "revision": git("rev-parse", "HEAD")})
     for name in ("prepared.json", "preparation.json"):
         assert saved[name]["candidate"] == original
         assert saved[name]["builtAs"] == built
         assert {key: saved[name][key] for key in built} == built
     assert json.loads((stage / "prepared.json").read_text())["candidate"] == original
+    if diagnostic:
+        assert git("rev-parse", "HEAD") == original["revision"]
+        assert not (root / "amplifier_web/release-source.json").exists()
+        assert not (stage / "build").exists()
+        assert saved["prepared.json"]["stopDuringPreparation"] == {"baseline": case.STOP_BASELINE,
+                                                                   "target": case.STOP_TARGET}
+
+
+def diagnostic_prepared(case):
+    return {**case.STOP_BASELINE,
+            "stopDuringPreparation": {"baseline": dict(case.STOP_BASELINE), "target": dict(case.STOP_TARGET)}}
+
+
+def diagnostic_state(case, *, phase="staging", status="started", revision=None):
+    revision = revision or case.STOP_TARGET["revision"]
+    return {"phase": phase, "initialPreparation": True,
+            "application": {"latest": "v" + case.STOP_TARGET["version"], "revision": revision,
+                            "releaseRecipe": {"sha256": case.STOP_TARGET["recipeSha256"]},
+                            "consumerBundle": {"target": "windows-x86_64",
+                                               "manifestSha256": case.STOP_TARGET["manifestSha256"],
+                                               "recipe": {"revision": revision}}},
+            "diagnostics": {"latest": {"id": "e" * 32, "attemptId": "a" * 32, "kind": "application",
+                                       "phase": "candidate-probe", "status": status, "revision": revision}}}
+
+
+def test_manual_diagnostic_requires_exact_immutable_baseline_and_target(case):
+    assert not case.stop_diagnostic({})
+    original = diagnostic_prepared(case)
+    assert case.stop_diagnostic(original)
+    for key in ("version", "revision", "wheel", "sha256"):
+        with pytest.raises(AssertionError, match="public baseline"):
+            case.stop_diagnostic({**original, key: "changed"})
+    with pytest.raises(AssertionError, match="inputs changed"):
+        case.stop_diagnostic({**original, "stopDuringPreparation": {"baseline": case.STOP_BASELINE}})
+
+
+@pytest.mark.parametrize("change", [None, "digest", "source", "oversize"])
+def test_public_baseline_wheel_has_exact_digest_and_source_without_a_build(case, tmp_path, monkeypatch, change):
+    import hashlib
+    import zipfile
+    stamp = {"schema": 1, "repository": "microsoft/amplifier-unified",
+             **{key: case.STOP_BASELINE[key] for key in ("version", "revision")}}
+    if change == "source":
+        stamp["revision"] = "b" * 40
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("amplifier_web/release-source.json", json.dumps(stamp))
+    content = data.getvalue()
+    monkeypatch.setattr(case, "STOP_BASELINE", {**case.STOP_BASELINE,
+        "sha256": "0" * 64 if change == "digest" else hashlib.sha256(content).hexdigest()})
+    calls = []
+    def open_url(url, timeout):
+        calls.append((url, timeout))
+        if change == "oversize":
+            class TooLarge(io.BytesIO):
+                def read(self, count=-1):
+                    return b"x" * (33 * 1024 * 1024)
+            return TooLarge()
+        return io.BytesIO(content)
+    if change:
+        with pytest.raises(AssertionError):
+            case.public_stop_wheel(tmp_path, open_url=open_url)
+    else:
+        path = case.public_stop_wheel(tmp_path, open_url=open_url)
+        assert path.read_bytes() == content
+    assert calls == [(case.SOURCE + "/releases/download/v0.141.46/" + case.STOP_BASELINE["wheel"], 60)]
+
+
+def test_preparation_observer_waits_for_exact_original_stage_without_requesting_an_update(case, tmp_path):
+    steps = case.Steps(tmp_path / "result.json", case.STOP_JOURNEY)
+    states = [case.preparation_facts({"phase": "checking"}), case.preparation_facts(diagnostic_state(case))]
+    waits = []
+    result = case.await_preparation(steps, None, read=lambda: states.pop(0), wait=waits.append, timer=lambda: 0)
+    assert not states and waits == [0.25]
+    assert case.observed_preparation(result)
+    assert len(steps.report["automaticPreparation"]) == 2
+
+
+@pytest.mark.parametrize("change", ["source", "recipe", "manifest", "target", "pending", "finished", "bound"])
+def test_preparation_diagnostic_refuses_wrong_or_completed_target_before_stop(case, tmp_path, change):
+    state = diagnostic_state(case)
+    if change == "source":
+        state["application"]["revision"] = "f" * 40
+    elif change == "recipe":
+        state["application"]["releaseRecipe"]["sha256"] = "f" * 64
+    elif change == "manifest":
+        state["application"]["consumerBundle"]["manifestSha256"] = "f" * 64
+    elif change == "target":
+        state["application"]["consumerBundle"]["target"] = "windows-aarch64"
+    elif change == "pending":
+        state["pendingApp"] = {"revision": case.STOP_TARGET["revision"]}
+    elif change == "finished":
+        state["phase"] = "app-staged"
+    else:
+        state["diagnostics"]["latest"]["status"] = "succeeded"
+    steps = case.Steps(tmp_path / "result.json", case.STOP_JOURNEY)
+    with pytest.raises(AssertionError):
+        case.await_preparation(steps, None, read=lambda: case.preparation_facts(state), timer=lambda: 0,
+                               wait=lambda _: pytest.fail("No further observation is allowed"), limit=0)
+
+
+def test_preparation_facts_keep_original_substage_identity_without_notes_or_command_text(case):
+    state = diagnostic_state(case)
+    state["diagnostics"]["events"] = [{"id": "e" * 32, "phase": "candidate-probe", "status": "interrupted",
+                                         "errorType": "CancelledError", "durationMs": 1024,
+                                         "stdout": "PRIVATE", "stderr": "PRIVATE"}] * 70
+    state["application"]["releaseNotes"] = "PRIVATE"
+    state["diagnostics"]["latest"]["message"] = "PRIVATE"
+    result = case.preparation_facts(state)
+    assert len(result["events"]) == 64
+    assert result["events"][-1]["durationMs"] == 1024
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", [None, "completed", "other-attempt"])
+def test_preparation_is_rebound_after_process_observation_before_stop(case, tmp_path, monkeypatch, change):
+    original = diagnostic_state(case)
+    current = json.loads(json.dumps(original))
+    order = []
+    steps = case.Steps(tmp_path / "result.json", case.STOP_JOURNEY)
+    monkeypatch.setattr(case, "await_preparation", lambda *a: case.preparation_facts(original))
+    monkeypatch.setattr(case, "host_record", lambda *a: {"pid": 9, "created": "123", "run": "owned"})
+    def processes(record):
+        order.append("processes")
+        if change == "completed":
+            current["phase"] = "app-staged"
+        elif change == "other-attempt":
+            current["diagnostics"]["latest"]["attemptId"] = "b" * 32
+        return {"host": record}
+    monkeypatch.setattr(case, "preparation_process_facts", processes)
+    monkeypatch.setattr(case, "saved_updates", lambda *a: order.append("re-read") or current)
+    if change:
+        with pytest.raises(AssertionError, match="attempt changed"):
+            case.preparation_before_stop(steps, tmp_path)
+    else:
+        case.preparation_before_stop(steps, tmp_path)
+    assert order == ["processes", "re-read"]
+    assert json.loads(steps.path.read_text())["preparationBeforeStop"] == case.preparation_facts(current)
+    source = FIXTURE.read_text()
+    journey = source[source.index("def journey("):source.index("def trust_targets(")]
+    assert journey.index("preparation_before_stop(steps, home)") < journey.index("stopped = stop(again, root, notices)")
+
+
+@pytest.mark.parametrize("change", [None, "reused-before", "reused-during"])
+def test_process_snapshot_fences_host_with_precise_handle_birth_not_cim_time(case, monkeypatch, change):
+    # Win32 birth has 100ns precision. CIM's microsecond timestamp is not an identity fence.
+    birth = 134394059807909376
+    records = [{"pid": 9, "created": birth + (change == "reused-before")},
+               {"pid": 9, "created": birth + (change == "reused-during")}]
+    monkeypatch.setattr(case, "process_record", lambda pid: records.pop(0))
+    calls = []
+    def powershell(script, value, timeout):
+        calls.append((script, value, timeout))
+        assert "CommandLine" not in script and "CreationDate" not in script
+        return {"exitCode": 0, "json": {"rows": [{"ProcessId": 9, "ParentProcessId": 1,
+                "Name": "python.exe", "KernelModeTime": "10", "UserModeTime": "20", "secret": "PRIVATE"}]}}
+    monkeypatch.setattr(case, "powershell", powershell)
+    record = {"pid": 9, "created": str(birth), "run": "owned"}
+    if change:
+        with pytest.raises(AssertionError):
+            case.preparation_process_facts(record)
+    else:
+        result = case.preparation_process_facts(record)
+        assert result["host"] == record
+        assert "PRIVATE" not in json.dumps(result)
+        assert result["processes"][0]["KernelModeTime"] == "10"
+    assert len(calls) == (0 if change == "reused-before" else 1)
+
+
+@pytest.mark.parametrize("mode", ["gone", "ended", "live", "reused"])
+def test_passive_host_exit_is_exact_and_never_terminates_or_repeats_stop(case, mode):
+    calls = []
+    class Windows:
+        def open(self, pid, end):
+            calls.append(("open", pid, end))
+            return None if mode == "gone" else 99
+        def created(self, handle):
+            return 124 if mode == "reused" else 123
+        def ended(self, handle, seconds):
+            calls.append(("wait", handle, seconds))
+            return mode == "ended"
+        def close(self, handle):
+            calls.append(("close", handle))
+    if mode == "reused":
+        with pytest.raises(AssertionError, match="reused"):
+            case.natural_host_exit({"pid": 9, "created": "123"}, windows=Windows(), seconds=600)
+    else:
+        result = case.natural_host_exit({"pid": 9, "created": "123"}, windows=Windows(), seconds=600)
+        assert result["exited"] == (mode in {"gone", "ended"})
+    assert calls[0] == ("open", 9, False)
+    assert ("wait", 99, 600) in calls if mode in {"live", "ended"} else not any(c[0] == "wait" for c in calls)
+    if mode != "gone":
+        assert calls[-1] == ("close", 99)
+
+
+@pytest.mark.parametrize("stop_failed", [False, True])
+def test_manual_stop_case_ends_after_first_phase_without_another_start_or_uninstall(case, monkeypatch, stop_failed):
+    prepared = {**diagnostic_prepared(case), "stage": "stage", "exchange": "exchange", "python": "python"}
+    first = {"steps": [{"name": name, "status": "PASS"} for name in case.STOP_FIRST],
+             "journey": {"naturalHostExit": {"exited": True}}}
+    if stop_failed:
+        first["steps"][-1].update(status="FAIL", reason="Original Stop did not finish")
+        first["journey"]["stopFailure"] = {"reason": "shutdown-not-finished"}
+    saved = {"prepared.json": prepared, "ownership.json": {"user": "owned"}}
+    monkeypatch.setattr(case, "saved", saved.get)
+    monkeypatch.setattr(case, "save", lambda key, value: saved.__setitem__(key, value))
+    monkeypatch.setattr(case, "create_signed_in_account", lambda *a: ("owned", "unused-password", "sid", "viewer", 1))
+    phases = []
+    monkeypatch.setattr(case, "in_session", lambda sid, program, phase, *a, **k: phases.append(phase) or first)
+    monkeypatch.setattr(case, "sign_out", lambda *a: True)
+    monkeypatch.setattr(case, "task", lambda *a, **k: pytest.fail("No later task operation"))
+    assert case.run() is not stop_failed
+    assert phases == ["first"]
+    assert saved["result.json"]["hostExitConfirmed"] is True
+    assert saved["result.json"]["status"] == ("FAIL" if stop_failed else "PASS")
+    assert len(saved["result.json"]["steps"]) == 10
+
+
+def test_unconfirmed_diagnostic_host_exit_preserves_account_tasks_and_profile(case, monkeypatch):
+    saved = {"prepared.json": diagnostic_prepared(case), "ownership.json": {"user": "owned"},
+             "result.json": {"hostExitConfirmed": False}}
+    monkeypatch.setattr(case, "saved", saved.get)
+    monkeypatch.setattr(case, "save", lambda key, value: saved.__setitem__(key, value))
+    monkeypatch.setattr(case, "forget", lambda: "absent")
+    monkeypatch.setattr(case, "end_viewers", lambda *a: "ended")
+    monkeypatch.setattr(case, "folders", lambda: (Path("stage"), Path("exchange")))
+    monkeypatch.setattr(case, "read_json", lambda *a: None)
+    for name in ("sign_out", "ask_to_end_programs", "task", "remove_profile", "remove_account"):
+        monkeypatch.setattr(case, name, lambda *a, **k: pytest.fail("No forced or destructive diagnostic cleanup"))
+    assert case.cleanup() is False
+    assert "retained" in saved["cleanup.json"]["accountResources"]
 
 
 def test_the_fixture_runs_on_a_hosted_runner_with_its_opt_in(case):
@@ -1785,7 +2024,7 @@ def test_the_read_of_the_update_record_changes_nothing_and_says_when_there_is_no
     finally:
         database.close()
     source = FIXTURE.read_text(encoding="utf-8")
-    reader = source[source.index("def update_record(home):"):source.index("def seconds_since(")]
+    reader = source[source.index("def saved_updates(home):"):source.index("def preparation_facts(")]
     assert '.as_uri() + "?mode=ro", uri=True, timeout=2)' in reader and "connection.close()" in reader
     assert reader.count("connection.execute(") == 1 and "SELECT value FROM state_records" in reader
 
@@ -2043,8 +2282,13 @@ def test_the_watch_and_the_reads_for_the_record_end_before_the_folder_is_deleted
               'already.\n'
               '    if "listener" not in steps.report:\n'
               '        steps.report["listener"] = attempt(watch.stop)\n    return steps.finish()\n')
-    assert source.count("attempt(watch.stop)") == 3 and source.count("watch.stop") == 3
-    assert journey.count(ending) == 1 and second.count(ending) == 1
+    assert source.count("attempt(watch.stop)") == 4 and source.count("watch.stop") == 4
+    # The opt-in diagnostic ends after Stop; it still ends its watch once.
+    assert 'steps.report["listener"] = attempt(watch.stop)\n            return steps.finish()' in journey
+    assert second.count(ending) == 1
+    assert journey.count('if "listener" not in steps.report:') == 1
+    assert journey.index("steps.failed(error)") < journey.index("keep_after_failure(steps, watch)") \
+        < journey.index('if "listener" not in steps.report:')
     assert source.count("keep_after_failure(steps, watch)") == 2
     # `note_updates` is called only after a step has passed, never between a start and its reads.
     for part, moments in ((journey, ("after the first start", "at the end of the steps after the first sign-in")),
@@ -2209,20 +2453,29 @@ def test_the_password_holds_no_three_characters_in_a_row_of_the_users_name(case,
         assert not any(part in value for part in parts)
 
 
-def test_the_workflow_cannot_skip_and_always_removes_the_account():
+def test_the_workflow_cannot_skip_and_always_attempts_owned_cleanup():
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch", "pull_request"}
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
     assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer }}"
+    assert job["runs-on"] == "windows-latest"
+    assert job["if"] == "${{ !inputs.online_installer || inputs.stop_during_preparation }}"
+    opt_in = workflow["on"]["workflow_dispatch"]["inputs"]["stop_during_preparation"]
+    assert opt_in["type"] == "boolean" and opt_in["default"] == "false"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
     assert all("continue-on-error" not in step for step in steps)
     command = "python -I -B tests/fixtures/windows_standard_account_native.py "
     prepare, run, cleanup, retain = steps[-4:]
-    for step, operation in ((prepare, "prepare"), (run, "run"), (cleanup, "cleanup")):
+    assert prepare["env"]["STOP_DURING_PREPARATION"] == "${{ github.event_name == 'workflow_dispatch' && inputs.stop_during_preparation }}"
+    assert "throw 'Choose exactly one manual case.'" in prepare["run"].splitlines()[0]
+    assert "$diagnostic = @()" in prepare["run"]
+    assert "@('--stop-during-preparation')" in prepare["run"]
+    assert prepare["run"].splitlines()[-2] == command + "prepare @diagnostic"
+    assert prepare["run"].splitlines()[-1].startswith("if ($LASTEXITCODE -ne 0) { throw ")
+    for step, operation in ((run, "run"), (cleanup, "cleanup")):
         lines = step["run"].splitlines()
         assert lines[0] == command + operation
         # A failed fixture fails its step.
@@ -2307,10 +2560,12 @@ def test_the_jobs_time_limit_holds_every_step_and_the_run_step_holds_its_phases(
 def test_the_case_fails_when_a_step_fails():
     source = FIXTURE.read_text(encoding="utf-8")
     run = source[source.index("def run():"):source.index("PROFILE = ")]
-    # The run passes only at its last statement, after every step of both sign-ins passed.
-    assert run.count('report.update(status="PASS"') == 1
+    # The opt-in path passes only after its first phase. The default still
+    # requires both sign-ins and the delete choice before its final success.
+    assert run.count('report.update(status="PASS"') == 2
+    assert run.index('"A step after the first sign-in failed"') < run.index('if diagnostic:\n            report.update(status="PASS"')
     assert run.index('"A step after the first sign-in failed"') < run.index('"A step after the second sign-in failed"') \
-        < run.index('"The check after the delete choice failed"') < run.index('report.update(status="PASS"')
+        < run.index('"The check after the delete choice failed"') < run.rindex('report.update(status="PASS"')
     assert 'return report["status"] == "PASS"' in run
 
 
@@ -2364,7 +2619,7 @@ AMPLIFIER_TASK = "AmplifierUnified-" + OWNED["sid"]
 
 
 def clean_up(case, monkeypatch, tmp_path, *, owned=OWNED, comment="mark-1", later=None, broken=(),
-             profile="absent", setting=None, programs="asked"):
+             profile="absent", setting=None, programs="asked", diagnostic_exit=None):
     """Run the cleanup with stand-ins for Windows. `broken` names the parts that fail.
 
     `comment` is the comment of the account with the recorded name (None: no
@@ -2372,6 +2627,9 @@ def clean_up(case, monkeypatch, tmp_path, *, owned=OWNED, comment="mark-1", late
     `setting` is (the earlier value of the viewer's setting, the registry).
     """
     calls, files, exists, reads = [], {"ownership.json": owned}, {"account": comment is not None}, []
+    if diagnostic_exit is not None:
+        files.update({"prepared.json": diagnostic_prepared(case),
+                      "result.json": {"hostExitConfirmed": diagnostic_exit}})
     if setting:
         files["viewer-setting.json"] = {"earlier": setting[0]}
         monkeypatch.setitem(sys.modules, "winreg", setting[1])
@@ -2424,6 +2682,14 @@ def test_the_cleanup_passes_when_every_part_is_done(case, monkeypatch, tmp_path)
         "amplifierTask": "absent", "profile": "absent", "account": "absent", "viewerSetting": "unchanged"}
     assert calls == ["viewers", "sign_out", "programs", "remove AmplifierStandardAccountCheck",
                      "remove " + AMPLIFIER_TASK, "profile", "delete_user"]
+
+
+def test_confirmed_diagnostic_exit_cleans_owned_account_without_force_request(case, monkeypatch, tmp_path):
+    passed, result, calls = clean_up(case, monkeypatch, tmp_path, diagnostic_exit=True)
+    assert passed is True and result["account"] == "absent"
+    assert calls == ["viewers", "sign_out", "remove AmplifierStandardAccountCheck",
+                     "remove " + AMPLIFIER_TASK, "profile", "delete_user"]
+    assert result["programs"].startswith("no force request:")
 
 
 @pytest.mark.parametrize("part, label", [

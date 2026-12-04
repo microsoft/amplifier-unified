@@ -70,6 +70,8 @@ import threading
 import time
 import tomllib
 import uuid
+import urllib.request
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = "https://github.com/microsoft/amplifier-unified"
@@ -151,6 +153,53 @@ NOT_SHOWN = (
 # disposable setup/Stop journey without changing the person's update settings.
 # The source candidate and this version-only local build remain separate facts.
 BUILT_AS = "0.999.0"
+
+# One manual diagnostic of the previously observed Stop/preparation overlap.
+# Reuse the actual public wheel; do not manufacture an older installed version.
+STOP_BASELINE = {
+    "version": "0.141.46", "revision": "ce9c53501b8159f1d24cd43defa44e4625ca3175",
+    "wheel": "amplifier_unified-0.141.46-py3-none-any.whl",
+    "sha256": "5ade45b67ae1737fb25bf49b9721f8a6cac9aafea75b4356c37577170832675f",
+}
+STOP_TARGET = {
+    "version": "0.141.47", "revision": "d067e3a221136e96a70fa194952fbc93b04ec9bf",
+    "recipeSha256": "eecdf6a30ca4fc941e040043b7315748d21c62356624aef81e1acdabd50af7ab",
+    "manifestSha256": "11fdc67cff752352cf886fd0e1815ce25e572d087861a9085377722e70af6826",
+}
+STOP_FIRST, STOP_JOURNEY = FIRST[:10], JOURNEY[:7]
+
+
+def stop_diagnostic(prepared):
+    value = prepared.get("stopDuringPreparation")
+    if value is None:
+        return False
+    need(value == {"baseline": STOP_BASELINE, "target": STOP_TARGET},
+         "The automatic-preparation diagnostic inputs changed")
+    need(all(prepared.get(key) == STOP_BASELINE[key] for key in ("version", "revision", "wheel", "sha256")),
+         "The diagnostic is not using its exact public baseline")
+    return True
+
+
+def public_stop_wheel(stage, *, open_url=urllib.request.urlopen):
+    """One normal-TLS public asset read, with exact digest and embedded source binding."""
+    path = Path(stage) / STOP_BASELINE["wheel"]
+    url = f"{SOURCE}/releases/download/v{STOP_BASELINE['version']}/{path.name}"
+    size, checksum = 0, hashlib.sha256()
+    with open_url(url, timeout=60) as response, path.open("xb") as output:
+        while part := response.read(1024 * 1024):
+            size += len(part)
+            need(size <= 32 * 1024 * 1024, "The public baseline wheel exceeds its bound")
+            checksum.update(part)
+            output.write(part)
+    need(checksum.hexdigest() == STOP_BASELINE["sha256"], "The public baseline wheel digest changed")
+    with zipfile.ZipFile(path) as package:
+        info = package.getinfo("amplifier_web/release-source.json")
+        need(info.file_size <= 4096, "The baseline source record exceeds its bound")
+        stamp = json.loads(package.read(info))
+    need(stamp == {"schema": 1, "repository": "microsoft/amplifier-unified",
+                   **{key: STOP_BASELINE[key] for key in ("version", "revision")}},
+         "The public baseline embedded source changed")
+    return path
 
 
 def require_disposable_runner(environ=None, platform=None, interpreter=None):
@@ -1038,7 +1087,7 @@ def prepare_version(root, candidate, release):
     return {"version": BUILT_AS, "revision": revision}
 
 
-def prepare():
+def prepare(*, stop_during_preparation=False):
     """Build what the standard user installs and runs. Preparation is not the subject."""
     report = {"status": "FAIL", "stage": "candidate"}
     try:
@@ -1054,20 +1103,25 @@ def prepare():
         exchange.mkdir(parents=True)
         uv = shutil.which("uv")
         need(uv, "uv is not on PATH")
-        report["stage"] = "the app's version commit"
+        report["stage"] = "public baseline wheel" if stop_during_preparation else "the app's version commit"
         release = load("standard_account_release", ROOT / "scripts/release.py")
-        built_as = prepare_version(ROOT, candidate, release)
+        built_as = ({key: STOP_BASELINE[key] for key in ("version", "revision")}
+                    if stop_during_preparation else prepare_version(ROOT, candidate, release))
         report["builtAs"] = built_as
         revision, version = built_as["revision"], built_as["version"]
-        report["stage"] = "candidate wheel"
-        release.stage_source(ROOT, "microsoft/amplifier-unified", revision, version)
-        built = execute([uv, "build", "--wheel", "--out-dir", stage / "build"], cwd=ROOT, timeout=300)
-        need(built["exitCode"] == 0, "The candidate wheel build failed", built)
-        wheels = list((stage / "build").glob("*.whl"))
-        need(len(wheels) == 1 and wheels[0].name == f"amplifier_unified-{version}-py3-none-any.whl",
-             "Expected exactly one wheel of the disposable build")
-        wheel = stage / wheels[0].name
-        shutil.copyfile(wheels[0], wheel)
+        if stop_during_preparation:
+            wheel = public_stop_wheel(stage)
+            report["builtAsMeaning"] = "Reused immutable public wheel; no source version change or build"
+        else:
+            report["stage"] = "candidate wheel"
+            release.stage_source(ROOT, "microsoft/amplifier-unified", revision, version)
+            built = execute([uv, "build", "--wheel", "--out-dir", stage / "build"], cwd=ROOT, timeout=300)
+            need(built["exitCode"] == 0, "The candidate wheel build failed", built)
+            wheels = list((stage / "build").glob("*.whl"))
+            need(len(wheels) == 1 and wheels[0].name == f"amplifier_unified-{version}-py3-none-any.whl",
+                 "Expected exactly one wheel of the disposable build")
+            wheel = stage / wheels[0].name
+            shutil.copyfile(wheels[0], wheel)
         report["stage"] = "setup's compiled checks"
         setup = load("standard_account_setup", ROOT / "tests/fixtures/windows_setup_native.py")
         shutil.copyfile(setup.build(stage / "setup"), stage / "native-setup-tests.exe")
@@ -1083,6 +1137,8 @@ def prepare():
                     "candidate": candidate, "builtAs": built_as,
                     "wheel": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                     "python": sys.executable, "gitTree": str(git_tree)}
+        if stop_during_preparation:
+            prepared["stopDuringPreparation"] = {"baseline": STOP_BASELINE, "target": STOP_TARGET}
         (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
         save("prepared.json", prepared)
         report.update(status="PASS", stage="prepared", revision=revision, version=version)
@@ -1308,10 +1364,15 @@ def create_signed_in_account(prepared, report):
 
 
 def run():
+    prepared = saved("prepared.json") or {}
+    diagnostic = stop_diagnostic(prepared)
+    names = STOP_FIRST if diagnostic else FIRST + SECOND + THIRD
     report = {"status": "FAIL", "stage": "the account",
               "steps": [{"name": name, "status": "FAIL", "reason": "Not reached"}
-                        for name in FIRST + SECOND + THIRD],
+                        for name in names],
               "notShown": [{"name": name, "why": why} for name, why in NOT_SHOWN]}
+    if diagnostic:
+        report["scope"] = "One normal Stop after actual automatic public preparation; no later journey phases"
     viewer = None
     try:
         prepared = saved("prepared.json")
@@ -1324,6 +1385,10 @@ def run():
         report["first"] = {key: value for key, value in first.items() if key != "steps"}
         save("result.json", report)
         need(all(step["status"] == "PASS" for step in first["steps"]), "A step after the first sign-in failed")
+
+        if diagnostic:
+            report.update(status="PASS", stage="Complete")
+            return True
 
         report["stage"] = "the sign-out"
         need(sign_out(name, viewer), "Windows still lists a desktop session of the user after the sign-out")
@@ -1362,10 +1427,20 @@ def run():
     finally:
         try:
             owned = saved("ownership.json")
-            if owned:
+            if diagnostic:
+                journey = (report.get("first") or {}).get("journey") or {}
+                report["hostExitConfirmed"] = (journey.get("naturalHostExit") or {}).get("exited") is True
+            if owned and (not diagnostic or report["hostExitConfirmed"]):
                 report["signedOutAtEnd"] = sign_out(owned["user"], viewer)
+            elif owned:
+                report["signedOutAtEnd"] = "deferred: original host exit is not confirmed; no force-stop"
         except Exception as error:
             report["signedOutAtEnd"] = "failed: " + type(error).__name__
+        # Diagnostic success returns here instead of entering the wider journey.
+        if diagnostic:
+            report["lines"] = lines(report)
+            save("result.json", report)
+            print("\n".join(report["lines"]), flush=True)
     report["lines"] = lines(report)
     save("result.json", report)
     print("\n".join(report["lines"]), flush=True)
@@ -1638,6 +1713,19 @@ def cleanup():
                 save("user-" + name, report)
         return "saved"
 
+    diagnostic = stop_diagnostic(saved("prepared.json") or {})
+    if diagnostic and owned and (saved("result.json") or {}).get("hostExitConfirmed") is not True:
+        # Never force a preparation to stop merely to clean a disposable test.
+        # Keep its account/task/profile intact for the hosted guest's disposal.
+        part("credential", forget)
+        part("viewers", lambda: end_viewers(saved("viewers.json") or []))
+        part("viewerSetting", setting)
+        part("reports", reports)
+        result["accountResources"] = "retained: normal host exit unconfirmed; delegated to hosted guest disposal"
+        part("saved", lambda: save("cleanup.json", result) or "yes")
+        print(json.dumps(result), flush=True)
+        return False
+
     part("credential", forget)
     part("viewers", lambda: end_viewers(saved("viewers.json") or []))
     if owned:
@@ -1668,8 +1756,11 @@ def cleanup():
 
             if state in ("this run's", "absent"):
                 part("signedOut", lambda: sign_out(name, None))
-                part("programs", lambda: ask_to_end_programs(name) if state == "this run's"
-                     else "not asked: Windows has no account with this name")
+                if diagnostic:
+                    result["programs"] = "no force request: exact host exit confirmed before normal sign-out"
+                else:
+                    part("programs", lambda: ask_to_end_programs(name) if state == "this run's"
+                         else "not asked: Windows has no account with this name")
                 part("helperTask", lambda: gone(HELPER))
                 part("amplifierTask", lambda: by_sid(lambda sid: gone("AmplifierUnified-" + sid)))
                 part("profile", lambda: by_sid(remove_profile))
@@ -1850,13 +1941,8 @@ UPDATE_FACTS = ("phase", "lastCheck", "lastAttempt", "checkTiming", "recentCheck
                 "initialPreparation")
 
 
-def update_record(home):
-    """The installation's saved update state: when the app checked for updates, and what waits.
-
-    Read only, from the app's database, where the app saves it. Only the
-    fields that say when a check ran, in which stage the update work is,
-    whether an update waits, and whether the host prepares to restart for one.
-    """
+def saved_updates(home):
+    """Read the existing updater owner; no check, state publication or write."""
     import sqlite3
     connection = sqlite3.connect((Path(home) / "app.sqlite3").as_uri() + "?mode=ro", uri=True, timeout=2)
     try:
@@ -1864,7 +1950,17 @@ def update_record(home):
     finally:
         connection.close()
     need(row is not None, "The app's database has no update state")
-    state = json.loads(row[0])["value"]
+    return json.loads(row[0])["value"]
+
+
+def update_record(home):
+    """The installation's saved update state: when the app checked for updates, and what waits.
+
+    Read only, from the app's database, where the app saves it. Only the
+    fields that say when a check ran, in which stage the update work is,
+    whether an update waits, and whether the host prepares to restart for one.
+    """
+    state = saved_updates(home)
     application, sequence = state.get("application") or {}, state.get("sequence") or {}
     latest = (state.get("diagnostics") or {}).get("latest") or {}
     return {**{name: state.get(name) for name in UPDATE_FACTS},
@@ -1875,6 +1971,122 @@ def update_record(home):
             "sequence": {name: sequence.get(name) for name in ("stage", "nextStage", "install")},
             "application": {**{name: application.get(name) for name in ("status", "latest", "checkStage", "checkReason")},
                             "componentUpdates": len(application.get("componentUpdates") or [])}}
+
+
+def preparation_facts(state):
+    """Closed public selection and original diagnostic facts, never notes or raw command output."""
+    app, diagnostics = state.get("application") or {}, state.get("diagnostics") or {}
+    delivery = app.get("consumerBundle") or {}
+    recipe = delivery.get("recipe") or {}
+    allowed = ("id", "attemptId", "commandId", "kind", "phase", "status", "at", "revision",
+               "durationMs", "errorType", "exitCode", "osError", "failureLocation", "timedOut")
+    events = [{key: event[key] for key in allowed if key in event}
+              for event in (diagnostics.get("events") or [])[-64:] if isinstance(event, dict)]
+    latest = diagnostics.get("latest") or {}
+    return {"phase": state.get("phase"), "initialPreparation": state.get("initialPreparation"),
+            "pending": sorted(key for key in ("pendingApp", "pendingRelease", "pendingRestart", "pendingSmartTools")
+                              if state.get(key)),
+            "application": {"latest": app.get("latest"), "revision": app.get("revision"),
+                            "recipeSha256": (app.get("releaseRecipe") or {}).get("sha256"),
+                            "manifestSha256": delivery.get("manifestSha256"),
+                            "target": delivery.get("target"), "recipeRevision": recipe.get("revision")},
+            "latestEvent": {key: latest[key] for key in allowed if key in latest}, "events": events}
+
+
+def observed_preparation(facts):
+    app, event = facts["application"], facts["latestEvent"]
+    exact = {"latest": "v" + STOP_TARGET["version"], "revision": STOP_TARGET["revision"],
+             "recipeSha256": STOP_TARGET["recipeSha256"], "manifestSha256": STOP_TARGET["manifestSha256"],
+             "target": "windows-x86_64", "recipeRevision": STOP_TARGET["revision"]}
+    if app.get("revision") is not None:
+        need(app == exact, "The automatic preparation selected another public target", app)
+    return (app == exact and facts["phase"] == "staging" and not facts["pending"]
+            and event.get("kind") == "application" and event.get("revision") == STOP_TARGET["revision"]
+            and event.get("phase") == "candidate-probe" and event.get("status") == "started"
+            and isinstance(event.get("attemptId"), str) and re.fullmatch("[a-f0-9]{32}", event["attemptId"]) is not None)
+
+
+def await_preparation(steps, home, *, read=None, wait=time.sleep, timer=time.monotonic, limit=600):
+    """Observe one automatic attempt; no check/update request and no repeated Stop."""
+    read = read or (lambda: preparation_facts(saved_updates(home)))
+    deadline = timer() + limit
+    observations = steps.report["automaticPreparation"] = []
+    previous = None
+    while True:
+        facts = read()
+        marker = (facts["phase"], facts["latestEvent"].get("id"), facts["application"])
+        if marker != previous:
+            need(len(observations) < 64, "Automatic preparation exceeded its observation bound")
+            observations.append({"at": time.time(), **facts})
+            previous = marker
+            steps.save()
+        if observed_preparation(facts):
+            return facts
+        need(facts["phase"] not in {"error", "app-staged", "restarting"} and not facts["pending"],
+             "Preparation ended or advanced before the one Stop observation", facts)
+        need(timer() < deadline, "The expected automatic preparation was not observed", facts)
+        wait(0.25)
+
+
+def natural_host_exit(record, *, windows=None, seconds=600):
+    """Passively wait for this original process, without another Stop or TerminateProcess."""
+    windows = windows or _Processes()
+    handle = windows.open(record["pid"], end=False)
+    if handle is None:
+        return {"pid": record["pid"], "created": record["created"], "exited": True, "observed": "absent"}
+    try:
+        need(str(windows.created(handle)) == str(record["created"]), "The original host PID was reused")
+        began = time.monotonic()
+        return {"pid": record["pid"], "created": record["created"],
+                "exited": windows.ended(handle, seconds), "observationSeconds": round(time.monotonic() - began, 3),
+                "secondStopOrForce": False}
+    finally:
+        windows.close(handle)
+
+
+def preparation_process_facts(record):
+    """One bounded process/subprocess observation; no arguments, environment or memory reads."""
+    pid = record.get("pid")
+    need(type(pid) is int and 0 < pid < 2 ** 32, "The recorded host PID is invalid")
+    before = process_record(pid)
+    need(str(before["created"]) == str(record["created"]), "The observed host PID was reused")
+    reply = powershell(r"""
+$ErrorActionPreference = 'Stop'
+$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$rows = @(Get-CimInstance Win32_Process -Filter "ProcessId=$($p.pid) OR ParentProcessId=$($p.pid)" |
+    Select-Object ProcessId, ParentProcessId, Name, KernelModeTime, UserModeTime)
+if ($rows.Count -gt 32) { throw 'Too many processes in the bounded host observation.' }
+@{rows=$rows} | ConvertTo-Json -Depth 3 -Compress
+""", {"pid": pid}, timeout=30)
+    need(reply["exitCode"] == 0 and isinstance(reply.get("json"), dict),
+         "The bounded process observation failed")
+    rows = reply["json"].get("rows")
+    need(isinstance(rows, list) and len(rows) <= 32, "The process observation shape changed")
+    need(process_record(pid) == before, "The original host changed during process observation")
+    result = []
+    for row in rows:
+        need(isinstance(row, dict) and type(row.get("ProcessId")) is int
+             and type(row.get("ParentProcessId")) is int, "The process observation identity is invalid")
+        result.append({"pid": row["ProcessId"], "parentPid": row["ParentProcessId"],
+                       "image": row.get("Name") if row.get("Name") in {"python.exe", "pythonw.exe", "uv.exe", "git.exe"}
+                       else "other",
+                       **{key: str(row[key]) for key in ("KernelModeTime", "UserModeTime")
+                          if str(row.get(key, "")).isdigit()}})
+    return {"host": {key: record[key] for key in ("pid", "created", "run")}, "observedAt": time.time(),
+            "processes": result, "scope": "PID/parent/image/CPU only; does not identify a Python thread or prove a blocker"}
+
+
+def preparation_before_stop(steps, home):
+    """Bind the observed original attempt again after collecting the process facts."""
+    original = await_preparation(steps, home)
+    steps.report["hostBeforeStop"] = host_record(home)
+    steps.report["processesBeforeStop"] = preparation_process_facts(steps.report["hostBeforeStop"])
+    immediate = preparation_facts(saved_updates(home))
+    steps.report["preparationBeforeStop"] = immediate
+    steps.save()
+    need(observed_preparation(immediate)
+         and immediate["latestEvent"]["attemptId"] == original["latestEvent"]["attemptId"],
+         "The original automatic attempt changed before Stop", immediate)
 
 
 def seconds_since(created, at):
@@ -2314,7 +2526,9 @@ def setup_reads(stage, exchange):
 
 def first(stage, exchange, account, token):
     """Setup's own checks and the installation, with the runner's Python. Then the journey, with the app's own."""
-    steps = Steps(exchange / "first.json", FIRST, token=token)
+    prepared = json.loads((stage / "prepared.json").read_text(encoding="utf-8"))
+    diagnostic = stop_diagnostic(prepared)
+    steps = Steps(exchange / "first.json", STOP_FIRST if diagnostic else FIRST, token=token)
     try:
         prepared = json.loads((stage / "prepared.json").read_text(encoding="utf-8"))
         root = installation_folder()
@@ -2446,7 +2660,9 @@ def stop(again, root, notices):
 
 def journey(stage, exchange, account, token):
     """Setup's last steps and the starts, with the installation's own Python."""
-    steps, watch = Steps(exchange / "journey.json", JOURNEY), ListenerWatch()
+    prepared = json.loads((stage / "prepared.json").read_text(encoding="utf-8"))
+    diagnostic = stop_diagnostic(prepared)
+    steps, watch = Steps(exchange / "journey.json", STOP_JOURNEY if diagnostic else JOURNEY), ListenerWatch()
     try:
         prepared = json.loads((stage / "prepared.json").read_text(encoding="utf-8"))
         root = installation_folder()
@@ -2527,7 +2743,12 @@ def journey(stage, exchange, account, token):
 
         steps.begin(JOURNEY[6])
         notices = []
+        if diagnostic:
+            preparation_before_stop(steps, home)
         watch.mark("Stop Amplifier")
+        if diagnostic:
+            steps.report["stopInvokedAt"] = time.time()
+            steps.save()
         stopped = stop(again, root, notices)
         need(notices == [{"confirm": True, "message": "Stop Amplifier's background app?"}],
              "Stop asked something else than its one question", notices)
@@ -2536,6 +2757,13 @@ def journey(stage, exchange, account, token):
              and not (status["json"] or {}).get("responding", False)
              and not asyncio.run(again.listener_answers(home)),
              "The app still runs after Stop", {"result": stopped, "task": state, "status": status["json"]})
+        if diagnostic:
+            steps.report["naturalHostExit"] = natural_host_exit(steps.report["hostBeforeStop"], seconds=0)
+            need(steps.report["naturalHostExit"]["exited"], "The original host has not exited after Stop")
+            steps.report["preparationAfterStop"] = preparation_facts(saved_updates(home))
+            steps.passed(JOURNEY[6], result=stopped, task=state)
+            steps.report["listener"] = attempt(watch.stop)
+            return steps.finish()
         steps.passed(JOURNEY[6], result=stopped, task=state)
 
         steps.begin(JOURNEY[7])
@@ -2582,6 +2810,13 @@ def journey(stage, exchange, account, token):
     except BaseException as error:
         steps.failed(error)
         attempt(lambda: keep_after_failure(steps, watch))
+        if diagnostic and "stopInvokedAt" in steps.report:
+            steps.report["preparationAfterFailure"] = attempt(lambda: preparation_facts(saved_updates(home)))
+            steps.report["processesAfterFailure"] = attempt(
+                lambda: preparation_process_facts(steps.report["hostBeforeStop"]))
+            steps.report["naturalHostExit"] = attempt(lambda: natural_host_exit(steps.report["hostBeforeStop"]))
+            steps.report["preparationAfterNaturalWait"] = attempt(lambda: preparation_facts(saved_updates(home)))
+            steps.save()
     # Once: `second` stops the watch before the delete choice, and the report then holds its result already.
     if "listener" not in steps.report:
         steps.report["listener"] = attempt(watch.stop)
@@ -3037,8 +3272,13 @@ if __name__ == "__main__":
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
     parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third"))
+    parser.add_argument("--stop-during-preparation", action="store_true")
     args = parser.parse_args()
+    if args.stop_during_preparation and args.operation != "prepare":
+        parser.error("--stop-during-preparation belongs only to preparation of the guarded manual diagnostic")
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
     require_disposable_runner()
+    if args.operation == "prepare":
+        raise SystemExit(0 if prepare(stop_during_preparation=args.stop_during_preparation) else 1)
     raise SystemExit(0 if globals()[args.operation]() else 1)

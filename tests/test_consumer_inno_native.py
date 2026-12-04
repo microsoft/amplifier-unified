@@ -144,7 +144,7 @@ def test_changed_executable_cannot_run(tmp_path, monkeypatch):
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && inputs.online_installer }}"
+    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && inputs.online_installer && !inputs.stop_during_preparation }}"
     assert job["runs-on"] == "${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}"
     assert job["env"][case.account.OPT_IN] == "1"
     keys = [(index, step) for index, step in enumerate(job["steps"])
