@@ -154,13 +154,10 @@ NOT_SHOWN = (
 # The source candidate and this version-only local build remain separate facts.
 BUILT_AS = "0.999.0"
 
-# One manual diagnostic of the previously observed Stop/preparation overlap.
-# Reuse the actual public wheel; do not manufacture an older installed version.
-STOP_BASELINE = {
-    "version": "0.141.46", "revision": "ce9c53501b8159f1d24cd43defa44e4625ca3175",
-    "wheel": "amplifier_unified-0.141.46-py3-none-any.whl",
-    "sha256": "5ade45b67ae1737fb25bf49b9721f8a6cac9aafea75b4356c37577170832675f",
-}
+# One corrected-source qualification of the observed Stop/preparation overlap.
+# This version-only candidate build is deliberately disposable, never a public
+# baseline. The original public .46 diagnostic remains frozen at e10d98543.
+STOP_BUILT_AS = "0.0.0"
 STOP_TARGET = {
     "version": "0.141.47", "revision": "d067e3a221136e96a70fa194952fbc93b04ec9bf",
     "recipeSha256": "eecdf6a30ca4fc941e040043b7315748d21c62356624aef81e1acdabd50af7ab",
@@ -173,33 +170,33 @@ def stop_diagnostic(prepared):
     value = prepared.get("stopDuringPreparation")
     if value is None:
         return False
-    need(value == {"baseline": STOP_BASELINE, "target": STOP_TARGET},
+    baseline = {key: prepared.get(key) for key in ("version", "revision", "wheel", "sha256")}
+    candidate, built = prepared.get("candidate"), prepared.get("builtAs")
+    need(value == {"kind": "disposable-candidate", "baseline": baseline, "target": STOP_TARGET},
          "The automatic-preparation diagnostic inputs changed")
-    need(all(prepared.get(key) == STOP_BASELINE[key] for key in ("version", "revision", "wheel", "sha256")),
-         "The diagnostic is not using its exact public baseline")
+    need(baseline["version"] == STOP_BUILT_AS
+         and baseline["wheel"] == f"amplifier_unified-{STOP_BUILT_AS}-py3-none-any.whl"
+         and isinstance(baseline["revision"], str) and re.fullmatch(r"[a-f0-9]{40}", baseline["revision"])
+         and isinstance(baseline["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", baseline["sha256"])
+         and built == {key: baseline[key] for key in ("version", "revision")}
+         and isinstance(candidate, dict) and set(candidate) == {"version", "revision"}
+         and isinstance(candidate["version"], str) and re.fullmatch(r"\d+\.\d+\.\d+", candidate["version"])
+         and isinstance(candidate["revision"], str) and re.fullmatch(r"[a-f0-9]{40}", candidate["revision"])
+         and candidate["revision"] != baseline["revision"],
+         "The diagnostic is not using its exact disposable candidate build")
     return True
 
 
-def public_stop_wheel(stage, *, open_url=urllib.request.urlopen):
-    """One normal-TLS public asset read, with exact digest and embedded source binding."""
-    path = Path(stage) / STOP_BASELINE["wheel"]
-    url = f"{SOURCE}/releases/download/v{STOP_BASELINE['version']}/{path.name}"
-    size, checksum = 0, hashlib.sha256()
-    with open_url(url, timeout=60) as response, path.open("xb") as output:
-        while part := response.read(1024 * 1024):
-            size += len(part)
-            need(size <= 32 * 1024 * 1024, "The public baseline wheel exceeds its bound")
-            checksum.update(part)
-            output.write(part)
-    need(checksum.hexdigest() == STOP_BASELINE["sha256"], "The public baseline wheel digest changed")
+def verify_built_wheel(path, built_as):
+    """Bind the normal built wheel to its clean version-only source commit."""
+    need(0 < path.stat().st_size <= 32 * 1024 * 1024, "The candidate wheel exceeds its bound")
     with zipfile.ZipFile(path) as package:
         info = package.getinfo("amplifier_web/release-source.json")
-        need(info.file_size <= 4096, "The baseline source record exceeds its bound")
+        need(info.file_size <= 4096, "The candidate source record exceeds its bound")
         stamp = json.loads(package.read(info))
-    need(stamp == {"schema": 1, "repository": "microsoft/amplifier-unified",
-                   **{key: STOP_BASELINE[key] for key in ("version", "revision")}},
-         "The public baseline embedded source changed")
-    return path
+    need(stamp == {"schema": 1, "repository": "microsoft/amplifier-unified", **built_as},
+         "The candidate embedded source changed")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def require_disposable_runner(environ=None, platform=None, interpreter=None):
@@ -1054,14 +1051,19 @@ def folders():
     return base / "standard-account-stage", base / "standard-account-exchange"
 
 
-def prepare_version(root, candidate, release):
+def prepare_version(root, candidate, release, *, stop_during_preparation=False):
     """The existing launcher-follow version-only commit, in the guarded CI checkout."""
     git = lambda *args: subprocess.check_output(["git", *args], cwd=root, text=True).strip()
     need(not git("status", "--porcelain"), "The candidate checkout must be clean")
     need(git("rev-parse", "HEAD") == candidate["revision"], "The candidate source changed")
     need(release.version_at(root) == candidate["version"], "The candidate version changed")
-    need(tuple(map(int, BUILT_AS.split("."))) > tuple(map(int, candidate["version"].split("."))),
-         "The disposable build must be newer than the candidate")
+    version = STOP_BUILT_AS if stop_during_preparation else BUILT_AS
+    if stop_during_preparation:
+        need(tuple(map(int, version.split("."))) < tuple(map(int, STOP_TARGET["version"].split("."))),
+             "The disposable Stop build must be older than the exact public target")
+    else:
+        need(tuple(map(int, version.split("."))) > tuple(map(int, candidate["version"].split("."))),
+             "The disposable build must be newer than the candidate")
     changes = []
     for name, field in (("pyproject.toml", "version"), ("amplifier_web/__init__.py", "__version__")):
         path = root / name
@@ -1069,22 +1071,22 @@ def prepare_version(root, candidate, release):
         text = path.read_text(encoding="utf-8")
         block = re.search(r"(?ms)^\[project\][ \t]*\n.*?(?=^\[|\Z)", text) if field == "version" else None
         start, end = (block.start(), block.end()) if block else (0, len(text))
-        changed = release.replace_version(text[start:end], field, candidate["version"], BUILT_AS)
+        changed = release.replace_version(text[start:end], field, candidate["version"], version)
         changes.append((path, text[:start] + changed + text[end:], ending))
     # Validate both transformations before writing either file.
     for path, text, ending in changes:
         path.write_text(text, encoding="utf-8", newline=ending)
-    need(release.version_at(root) == BUILT_AS, "The disposable build version did not match")
+    need(release.version_at(root) == version, "The disposable build version did not match")
     subprocess.check_call(["git", "-c", "user.name=standard-account fixture",
                            "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--no-verify",
-                           "-m", "fixture: the app's version is " + BUILT_AS,
+                           "-m", "fixture: the app's version is " + version,
                            "--", "pyproject.toml", "amplifier_web/__init__.py"], cwd=root)
     revision = git("rev-parse", "HEAD")
     changed = git("diff", "--name-only", candidate["revision"], revision).splitlines()
     need(sorted(changed) == ["amplifier_web/__init__.py", "pyproject.toml"],
          "The disposable build changed more than its version", changed)
     need(not git("status", "--porcelain"), "The disposable build checkout must be clean")
-    return {"version": BUILT_AS, "revision": revision}
+    return {"version": version, "revision": revision}
 
 
 def prepare(*, stop_during_preparation=False):
@@ -1103,25 +1105,23 @@ def prepare(*, stop_during_preparation=False):
         exchange.mkdir(parents=True)
         uv = shutil.which("uv")
         need(uv, "uv is not on PATH")
-        report["stage"] = "public baseline wheel" if stop_during_preparation else "the app's version commit"
+        report["stage"] = "the app's version commit"
         release = load("standard_account_release", ROOT / "scripts/release.py")
-        built_as = ({key: STOP_BASELINE[key] for key in ("version", "revision")}
-                    if stop_during_preparation else prepare_version(ROOT, candidate, release))
+        built_as = prepare_version(ROOT, candidate, release, stop_during_preparation=stop_during_preparation)
         report["builtAs"] = built_as
         revision, version = built_as["revision"], built_as["version"]
         if stop_during_preparation:
-            wheel = public_stop_wheel(stage)
-            report["builtAsMeaning"] = "Reused immutable public wheel; no source version change or build"
-        else:
-            report["stage"] = "candidate wheel"
-            release.stage_source(ROOT, "microsoft/amplifier-unified", revision, version)
-            built = execute([uv, "build", "--wheel", "--out-dir", stage / "build"], cwd=ROOT, timeout=300)
-            need(built["exitCode"] == 0, "The candidate wheel build failed", built)
-            wheels = list((stage / "build").glob("*.whl"))
-            need(len(wheels) == 1 and wheels[0].name == f"amplifier_unified-{version}-py3-none-any.whl",
-                 "Expected exactly one wheel of the disposable build")
-            wheel = stage / wheels[0].name
-            shutil.copyfile(wheels[0], wheel)
+            report["builtAsMeaning"] = "Disposable version-only candidate build; not a public release wheel"
+        report["stage"] = "candidate wheel"
+        release.stage_source(ROOT, "microsoft/amplifier-unified", revision, version)
+        built = execute([uv, "build", "--wheel", "--out-dir", stage / "build"], cwd=ROOT, timeout=300)
+        need(built["exitCode"] == 0, "The candidate wheel build failed", built)
+        wheels = list((stage / "build").glob("*.whl"))
+        need(len(wheels) == 1 and wheels[0].name == f"amplifier_unified-{version}-py3-none-any.whl",
+             "Expected exactly one wheel of the disposable build")
+        wheel = stage / wheels[0].name
+        shutil.copyfile(wheels[0], wheel)
+        wheel_sha256 = verify_built_wheel(wheel, built_as)
         report["stage"] = "setup's compiled checks"
         setup = load("standard_account_setup", ROOT / "tests/fixtures/windows_setup_native.py")
         shutil.copyfile(setup.build(stage / "setup"), stage / "native-setup-tests.exe")
@@ -1135,10 +1135,13 @@ def prepare(*, stop_during_preparation=False):
         need((git_tree / "cmd/git.exe").is_file(), "The runner's Git tree was not found")
         prepared = {"stage": str(stage), "exchange": str(exchange), "version": version, "revision": revision,
                     "candidate": candidate, "builtAs": built_as,
-                    "wheel": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                    "wheel": wheel.name, "sha256": wheel_sha256,
                     "python": sys.executable, "gitTree": str(git_tree)}
         if stop_during_preparation:
-            prepared["stopDuringPreparation"] = {"baseline": STOP_BASELINE, "target": STOP_TARGET}
+            prepared["stopDuringPreparation"] = {"kind": "disposable-candidate",
+                "baseline": {key: prepared[key] for key in ("version", "revision", "wheel", "sha256")},
+                "target": STOP_TARGET}
+            stop_diagnostic(prepared)
         (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
         save("prepared.json", prepared)
         report.update(status="PASS", stage="prepared", revision=revision, version=version)

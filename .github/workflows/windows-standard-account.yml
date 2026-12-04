@@ -31,7 +31,7 @@ on:
         type: boolean
         default: false
       stop_during_preparation:
-        description: One guarded public .46 to .47 automatic-preparation Stop diagnostic; no later journey
+        description: One disposable corrected-source build to public .47 automatic-preparation Stop; no later journey
         type: boolean
         default: false
       target:

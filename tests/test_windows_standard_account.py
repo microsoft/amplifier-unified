@@ -10,6 +10,7 @@ belongs to, and what the workflow can never do silently.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -21,6 +22,7 @@ import sys
 import time
 import tokenize
 from types import SimpleNamespace
+import zipfile
 
 import pytest
 import yaml
@@ -68,21 +70,24 @@ def version_source(tmp_path, version="0.141.45", ending="\n"):
 
 
 @pytest.mark.parametrize("ending", ["\n", "\r\n"])
-def test_disposable_version_keeps_original_source_and_changes_only_two_version_values(case, tmp_path, ending):
+@pytest.mark.parametrize("diagnostic, expected_version", [(False, "0.999.0"), (True, "0.0.0")])
+def test_disposable_version_keeps_original_source_and_changes_only_two_version_values(
+        case, tmp_path, ending, diagnostic, expected_version):
     root, git = version_source(tmp_path, ending=ending)
     release = case.load("standard_account_release_test", ROOT / "scripts/release.py")
     candidate = {"revision": git("rev-parse", "HEAD"), "version": "0.141.45"}
     names = ("pyproject.toml", "amplifier_web/__init__.py")
     before = {name: (root / name).read_bytes() for name in names}
-    built = case.prepare_version(root, candidate, release)
-    assert built == {"version": "0.999.0", "revision": git("rev-parse", "HEAD")}
+    built = case.prepare_version(root, candidate, release, stop_during_preparation=diagnostic)
+    assert built == {"version": expected_version, "revision": git("rev-parse", "HEAD")}
     assert built["revision"] != candidate["revision"]
     assert git("rev-parse", "HEAD^") == candidate["revision"]
     assert release.version_at(root, candidate["revision"]) == candidate["version"] == "0.141.45"
-    assert release.version_at(root) == "0.999.0" and git("status", "--porcelain") == ""
+    assert release.version_at(root) == expected_version and git("status", "--porcelain") == ""
     assert sorted(git("diff", "--name-only", "HEAD^", "HEAD").splitlines()) == sorted(names)
     for name in names:
-        assert (root / name).read_bytes() == before[name].replace(b'"0.141.45"', b'"0.999.0"', 1)
+        assert (root / name).read_bytes() == before[name].replace(
+            b'"0.141.45"', ('"' + expected_version + '"').encode(), 1)
     release.stage_source(root, "microsoft/amplifier-unified", built["revision"], built["version"])
     stamped = json.loads((root / "amplifier_web/release-source.json").read_text())
     assert stamped == {"schema": 1, "repository": "microsoft/amplifier-unified", **built}
@@ -111,8 +116,20 @@ def test_disposable_version_refuses_changed_or_nonolder_candidate_without_writin
     assert [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")] == before
 
 
+def test_disposable_stop_version_must_be_below_the_public_target_before_writing(case, tmp_path, monkeypatch):
+    root, git = version_source(tmp_path)
+    release = case.load("standard_account_stop_version_refusal", ROOT / "scripts/release.py")
+    candidate = {"revision": git("rev-parse", "HEAD"), "version": release.version_at(root)}
+    monkeypatch.setattr(case, "STOP_TARGET", {**case.STOP_TARGET, "version": case.STOP_BUILT_AS})
+    before = [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")]
+    with pytest.raises(AssertionError, match="older than the exact public target"):
+        case.prepare_version(root, candidate, release, stop_during_preparation=True)
+    assert git("rev-parse", "HEAD") == candidate["revision"] and git("status", "--porcelain") == ""
+    assert [(root / name).read_bytes() for name in ("pyproject.toml", "amplifier_web/__init__.py")] == before
+
+
 @pytest.mark.parametrize("diagnostic", [False, True])
-def test_prepare_records_original_candidate_and_built_or_public_input(case, tmp_path, monkeypatch, diagnostic):
+def test_prepare_records_original_candidate_and_exact_disposable_build(case, tmp_path, monkeypatch, diagnostic):
     root, git = version_source(tmp_path)
     original = {"revision": git("rev-parse", "HEAD"), "version": "0.141.45"}
     release = case.load("standard_account_release_preparation", ROOT / "scripts/release.py")
@@ -131,10 +148,13 @@ def test_prepare_records_original_candidate_and_built_or_public_input(case, tmp_
         path.write_bytes(b"fixture")
         return path
     def build(argv, **kwargs):
-        assert not diagnostic, "The diagnostic must not build an application wheel"
         assert argv[:3] == [str(uv), "build", "--wheel"]
+        assert kwargs == {"cwd": root, "timeout": 300}
         folder = Path(argv[-1]); folder.mkdir()
-        (folder / "amplifier_unified-0.999.0-py3-none-any.whl").write_bytes(b"fixture wheel")
+        version = "0.0.0" if diagnostic else "0.999.0"
+        with zipfile.ZipFile(folder / f"amplifier_unified-{version}-py3-none-any.whl", "w") as package:
+            package.writestr("amplifier_web/release-source.json",
+                             (root / "amplifier_web/release-source.json").read_bytes())
         return {"exitCode": 0}
     saved = {}
     monkeypatch.setattr(case, "ROOT", root)
@@ -146,30 +166,39 @@ def test_prepare_records_original_candidate_and_built_or_public_input(case, tmp_
                         else SimpleNamespace(build=build_setup))
     monkeypatch.setattr(case, "execute", build)
     monkeypatch.setattr(case, "save", lambda name, value: saved.__setitem__(name, value.copy()))
-    def public_wheel(folder):
-        path = folder / case.STOP_BASELINE["wheel"]
-        path.write_bytes(b"independently verified public wheel")
-        return path
-    monkeypatch.setattr(case, "public_stop_wheel", public_wheel)
     assert case.prepare(stop_during_preparation=diagnostic) is True
-    built = ({key: case.STOP_BASELINE[key] for key in ("version", "revision")} if diagnostic
-             else {"version": "0.999.0", "revision": git("rev-parse", "HEAD")})
+    built = {"version": "0.0.0" if diagnostic else "0.999.0", "revision": git("rev-parse", "HEAD")}
     for name in ("prepared.json", "preparation.json"):
         assert saved[name]["candidate"] == original
         assert saved[name]["builtAs"] == built
         assert {key: saved[name][key] for key in built} == built
     assert json.loads((stage / "prepared.json").read_text())["candidate"] == original
+    assert git("rev-parse", "HEAD^") == original["revision"]
+    assert json.loads((root / "amplifier_web/release-source.json").read_text()) == {
+        "schema": 1, "repository": "microsoft/amplifier-unified", **built}
+    prepared = saved["prepared.json"]
+    wheel = stage / prepared["wheel"]
+    assert (stage / "build" / wheel.name).read_bytes() == wheel.read_bytes()
+    assert prepared["sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
     if diagnostic:
-        assert git("rev-parse", "HEAD") == original["revision"]
-        assert not (root / "amplifier_web/release-source.json").exists()
-        assert not (stage / "build").exists()
-        assert saved["prepared.json"]["stopDuringPreparation"] == {"baseline": case.STOP_BASELINE,
-                                                                   "target": case.STOP_TARGET}
+        assert saved["preparation.json"]["builtAsMeaning"] == (
+            "Disposable version-only candidate build; not a public release wheel")
+        assert prepared["stopDuringPreparation"] == {
+            "kind": "disposable-candidate",
+            "baseline": {key: prepared[key] for key in ("version", "revision", "wheel", "sha256")},
+            "target": case.STOP_TARGET}
+        assert case.stop_diagnostic(prepared)
+    else:
+        assert "stopDuringPreparation" not in prepared
 
 
 def diagnostic_prepared(case):
-    return {**case.STOP_BASELINE,
-            "stopDuringPreparation": {"baseline": dict(case.STOP_BASELINE), "target": dict(case.STOP_TARGET)}}
+    baseline = {"version": "0.0.0", "revision": "b" * 40,
+                "wheel": "amplifier_unified-0.0.0-py3-none-any.whl", "sha256": "c" * 64}
+    return {**baseline, "candidate": {"version": "0.141.47", "revision": "a" * 40},
+            "builtAs": {key: baseline[key] for key in ("version", "revision")},
+            "stopDuringPreparation": {"kind": "disposable-candidate", "baseline": baseline.copy(),
+                                      "target": dict(case.STOP_TARGET)}}
 
 
 def diagnostic_state(case, *, phase="staging", status="started", revision=None):
@@ -184,47 +213,53 @@ def diagnostic_state(case, *, phase="staging", status="started", revision=None):
                                        "phase": "candidate-probe", "status": status, "revision": revision}}}
 
 
-def test_manual_diagnostic_requires_exact_immutable_baseline_and_target(case):
+def test_manual_diagnostic_requires_exact_disposable_baseline_and_public_target(case):
     assert not case.stop_diagnostic({})
     original = diagnostic_prepared(case)
     assert case.stop_diagnostic(original)
     for key in ("version", "revision", "wheel", "sha256"):
-        with pytest.raises(AssertionError, match="public baseline"):
+        with pytest.raises(AssertionError, match="inputs changed"):
             case.stop_diagnostic({**original, key: "changed"})
     with pytest.raises(AssertionError, match="inputs changed"):
-        case.stop_diagnostic({**original, "stopDuringPreparation": {"baseline": case.STOP_BASELINE}})
+        case.stop_diagnostic({**original, "stopDuringPreparation": {"baseline": original}})
 
 
-@pytest.mark.parametrize("change", [None, "digest", "source", "oversize"])
-def test_public_baseline_wheel_has_exact_digest_and_source_without_a_build(case, tmp_path, monkeypatch, change):
-    import hashlib
-    import zipfile
-    stamp = {"schema": 1, "repository": "microsoft/amplifier-unified",
-             **{key: case.STOP_BASELINE[key] for key in ("version", "revision")}}
-    if change == "source":
-        stamp["revision"] = "b" * 40
-    data = io.BytesIO()
-    with zipfile.ZipFile(data, "w") as archive:
-        archive.writestr("amplifier_web/release-source.json", json.dumps(stamp))
-    content = data.getvalue()
-    monkeypatch.setattr(case, "STOP_BASELINE", {**case.STOP_BASELINE,
-        "sha256": "0" * 64 if change == "digest" else hashlib.sha256(content).hexdigest()})
-    calls = []
-    def open_url(url, timeout):
-        calls.append((url, timeout))
-        if change == "oversize":
-            class TooLarge(io.BytesIO):
-                def read(self, count=-1):
-                    return b"x" * (33 * 1024 * 1024)
-            return TooLarge()
-        return io.BytesIO(content)
+@pytest.mark.parametrize("change", ["version", "revision", "wheel", "sha256", "builtAs", "candidate", "same-source"])
+def test_manual_diagnostic_refuses_malformed_or_unbound_disposable_build(case, change):
+    prepared = diagnostic_prepared(case)
+    if change in {"version", "revision", "wheel", "sha256"}:
+        prepared[change] = "changed"
+        prepared["stopDuringPreparation"]["baseline"][change] = "changed"
+        if change in prepared["builtAs"]:
+            prepared["builtAs"][change] = "changed"
+    elif change == "builtAs":
+        prepared["builtAs"]["revision"] = "d" * 40
+    elif change == "candidate":
+        prepared["candidate"]["revision"] = "not-a-source"
+    else:
+        prepared["candidate"]["revision"] = prepared["revision"]
+    with pytest.raises(AssertionError, match="disposable candidate build"):
+        case.stop_diagnostic(prepared)
+
+
+@pytest.mark.parametrize("change", [None, "source", "version", "schema", "repository", "record-size", "wheel-size"])
+def test_built_wheel_binds_exact_embedded_source_and_version_with_finite_bounds(case, tmp_path, change):
+    built = {"version": "0.0.0", "revision": "b" * 40}
+    stamp = {"schema": 1, "repository": "microsoft/amplifier-unified", **built}
+    if change in {"source", "version", "schema", "repository"}:
+        stamp["revision" if change == "source" else change] = "changed"
+    content = json.dumps(stamp) if change != "record-size" else " " * 4097
+    path = tmp_path / "amplifier_unified-0.0.0-py3-none-any.whl"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("amplifier_web/release-source.json", content)
+    if change == "wheel-size":
+        with path.open("ab") as output:
+            output.truncate(32 * 1024 * 1024 + 1)
     if change:
         with pytest.raises(AssertionError):
-            case.public_stop_wheel(tmp_path, open_url=open_url)
+            case.verify_built_wheel(path, built)
     else:
-        path = case.public_stop_wheel(tmp_path, open_url=open_url)
-        assert path.read_bytes() == content
-    assert calls == [(case.SOURCE + "/releases/download/v0.141.46/" + case.STOP_BASELINE["wheel"], 60)]
+        assert case.verify_built_wheel(path, built) == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_preparation_observer_waits_for_exact_original_stage_without_requesting_an_update(case, tmp_path):
