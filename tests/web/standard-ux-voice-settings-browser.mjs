@@ -1,4 +1,4 @@
-import {openSettingsSection} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
 import './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -32,7 +32,7 @@ for(const variant of variants){
   const section=async id=>{
    await page.waitForFunction(()=>window.amplifier?.getState()?.selectedSessionId);
    await expect(page.locator('#amp-one')).toBeVisible();
-   await openSettingsSection(page,id,{activate:act});
+   await openSettingsPage(page,id,{activate:act});
   };
   const probe=async(id,workflows,run)=>{const record=await evidence.probe(variant.id+'.'+id,workflows,async()=>{await run();return {variant,...await evidence.snapshot(page,variant.id+'.'+id,'#amp-one')}});if(record.status!=='passed')throw Error('Dependent preference checks stopped after '+id)};
   const inspect=async()=>await(await page.request.get(url+'/fixture/voice')).json();

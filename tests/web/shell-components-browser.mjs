@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 import {chromium,expect} from '@playwright/test';
-import {openSettingsSection} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const fixture=spawn(fixturePython(root+'.venv/bin/python'),[root+'tests/fixtures/empty_host_ui_server.py'],{stdio:['ignore','pipe','inherit']});
 const stopFixture=ownFixture(fixture,{label:'Shell components fixture'});
@@ -24,7 +24,7 @@ try{
  const action=(name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
  const inspect=()=>action('shell.inspect',{clientId}).then(row=>row.result);
  const openPreferences=async()=>{
-  await openSettingsSection(page,'advanced',{activate:(_label,control,options)=>control.click(options)});
+  await openSettingsPage(page,'advanced',{activate:(_label,control,options)=>control.click(options)});
   await page.locator('[data-settings-destination="shell:preferences"]').click();
   await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','shell:preferences');
  };
@@ -207,7 +207,7 @@ try{
  await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft('Draft survives contribution changes');
  await action('shell.recover',{clientId:reloaded,expectedRevision:current.revision+1,target:'default'});
  await expect(page.locator('[data-shell-component]')).toHaveCount(0);
- await openSettingsSection(page,'advanced',{activate:(_label,control,options)=>control.click(options)});
+ await openSettingsPage(page,'advanced',{activate:(_label,control,options)=>control.click(options)});
  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','advanced');
  assert.deepEqual(errors,[]);
  console.log('Component slots passed: independent hot loading, host validation, user actions, agent preview/apply, bounded summaries, dirty deferral, stale callbacks, persistent module state/draft, unchanged viewer/composer and default recovery.');

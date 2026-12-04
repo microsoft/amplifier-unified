@@ -25,6 +25,15 @@ try{
  // behind every earlier write. This returns when the host has confirmed them all.
  const settled=async()=>{let timer;try{const receipt=await Promise.race([page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{}})),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Earlier Settings writes were not confirmed within 60 seconds')),60000)})]);assert.equal(receipt.accepted,true)}finally{clearTimeout(timer)}};
  const back=async()=>{const before=await root.getAttribute('data-settings-route');await page.locator('.a-settings-mobile-head button').first().click();await page.waitForFunction(previous=>document.querySelector('.a-settings-experience')?.dataset.settingsRoute!==previous,before);};
+ // Chat & input offers "Suggested messages · Advanced settings" through its
+ // "Advanced settings" button. That button names no destination, so the client's
+ // openSettingsPage finds no control for it there. Take the button a person takes.
+ const openDestination=async destination=>{
+  if(destination!=='suggestion-advanced')return openSettingsPage(page,destination);
+  await openSettingsPage(page,'chat-input');
+  await page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Advanced settings',exact:true}).click();
+  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','suggestion-advanced');
+ };
  await page.goto(base);await page.waitForSelector('#amp-one');await openSettingsDialog(page);await route('index');
  assert.equal(await page.locator('.a-dialog-head').isVisible(),false);assert.equal(await root.locator('.a-settings-sidebar>button').count(),settingsSections.length);
  await expect(page.getByRole('button',{name:'Close settings',exact:true})).toBeVisible();await page.screenshot({animations:'disabled',path:join(evidence,'settings-mobile-index.png')});
@@ -90,7 +99,7 @@ try{
  await page.locator('.a-routing-candidates [data-collection-id="5"]>button').click();await page.getByRole('button',{name:'Remove general candidate 6',exact:true}).click();await back();
  await page.getByRole('button',{name:'Preference order',exact:true}).click();await expect(page.locator('[data-order-id]')).toHaveCount(5);await expect(page.getByText('The choices changed. Review the current order before saving.',{exact:true})).toBeVisible();
  await footer.getByRole('button',{name:'Save order',exact:true}).click();await route('routing/role/general');assert.equal((await state()).view.routingEditor.matrix.roles.general.candidates.length,5);assert.equal((await state()).setup.matrix.roles.general.candidates.length,6);
- await openSettingsPage(page,'notifications');await openPhoneNotificationSettings(page);await page.getByLabel(/^Topic/).fill('mobile-private-topic');await page.getByLabel(/^Access token/).fill('mobile-private-token');await back();await root.locator('[data-settings-section=appearance]').click();await back();await root.locator('[data-settings-section=notifications]').click();assert.equal(await page.getByLabel(/^Topic/).inputValue(),'mobile-private-topic');assert.equal(await page.getByLabel(/^Access token/).inputValue(),'mobile-private-token');
+ await openSettingsPage(page,'notifications');await openPhoneNotificationSettings(page);await page.getByLabel(/^Topic/).fill('mobile-private-topic');await page.getByLabel(/^Access token/).fill('mobile-private-token');await back();await route('index');await root.locator('[data-settings-section=general]').click();await route('chat-input');await back();await route('index');await root.locator('[data-settings-section=appearance]').click();await route('appearance');await page.getByRole('combobox',{name:'Settings page',exact:true}).selectOption('notifications');await route('notifications');assert.equal(await page.getByLabel(/^Topic/).inputValue(),'mobile-private-topic');assert.equal(await page.getByLabel(/^Access token/).inputValue(),'mobile-private-token');
  await openSettingsPage(page,'tool-connections');await page.getByRole('button',{name:'Tool catalog',exact:true}).click();await route('tools/catalog');
  await page.getByRole('checkbox',{name:'Select Tool 00',exact:true}).check();await page.getByRole('checkbox',{name:'Select Tool 02',exact:true}).check();await page.getByRole('button',{name:'Next',exact:true}).click();await page.getByRole('checkbox',{name:'Select Tool 50',exact:true}).check();await page.locator('#filter-smart-tool-catalog').fill('Research');
  await expect(footer.getByRole('button',{name:'Review & install',exact:true})).toBeVisible();await expect(footer.getByText('1 outside this view',{exact:true})).toBeVisible();
@@ -135,7 +144,7 @@ try{
  for(const width of [320,390,736,960,1280]){
   await page.setViewportSize({width,height:844});await expect(root).toHaveAttribute('data-compact',String(width<960));
   for(const section of settingsSections)for(const [destination]of section.pages){
-   await openSettingsPage(page,destination);
+   await openDestination(destination);
    assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Horizontal overflow: '+width+' '+destination);
   }
  }
