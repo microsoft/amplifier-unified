@@ -15,6 +15,10 @@ on:
         description: Run only deterministic native event-publication sharing controls; no cold worker or full trial
         type: boolean
         default: false
+      reset_adapters_only:
+        description: Run only the fourteen native Reset adapter cases; consumer Reset remains disabled
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'components/web-client.source.json'
@@ -146,7 +150,7 @@ permissions:
   contents: read
 jobs:
   shell-tool-containment:
-    if: ${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
+    if: ${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -164,7 +168,7 @@ jobs:
       - name: Check normal imports and worker construction without app dependencies
         run: python -m pytest -q -p no:cacheprovider tests/test_shell_tool_containment.py
   instance-branding-storage:
-    if: ${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
+    if: ${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -198,7 +202,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   passive-process-check:
-    if: ${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
+    if: ${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
     strategy:
       fail-fast: false
       matrix:
@@ -251,13 +255,17 @@ jobs:
           print('native replaced-while-read cases:', count, 'run:', result.testsRun, 'skipped:', len(result.skipped));
           sys.exit(not (result.wasSuccessful() and count and count == result.testsRun and not result.skipped))"
   windows-private-config-tls:
-    if: ${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
+    if: ${{ inputs.reset_adapters_only || (!inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only) }}
     runs-on: windows-latest
     timeout-minutes: 5
     env:
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
+      - name: Reject conflicting Reset adapter selections
+        if: ${{ inputs.reset_adapters_only && (inputs.bootstrap_only || inputs.foreground_only || inputs.storage_only) }}
+        shell: pwsh
+        run: throw 'reset_adapters_only cannot be combined with bootstrap_only, foreground_only or storage_only.'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -278,6 +286,7 @@ jobs:
           .\.native-test-venv\Scripts\python.exe -I -B -c "import importlib.metadata as m; print({name:m.version(name) for name in ('pytest','cryptography','PyYAML','filelock','aiohttp')})"
           if ($LASTEXITCODE -ne 0) { throw 'Dependency readback failed.' }
       - name: Check private configuration, TLS and service policy without task registration
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_deployment.py tests/test_windows_tls.py tests/test_windows_service.py tests/test_windows_task_runtime.py -k "not native_synthetic_task_create_run_stop_remove and not stop_reads_the_receipt_while_the_host_writes_its_phases"
@@ -295,11 +304,32 @@ jobs:
           .\.native-test-venv\Scripts\python.exe -m pip install --no-deps "amplifier-foundation @ git+https://github.com/microsoft/amplifier-foundation@$foundationRevision"
           if ($LASTEXITCODE -ne 0) { throw 'Exact Foundation settings owner installation failed.' }
       - name: Require all six native Reset prerequisite discriminators without skips
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml tests/test_windows_clean_start_reset.py -k native_discriminator | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'Native Reset prerequisites remain unqualified; retain the original statuses.' }
           if (-not (($report -join "`n") -match '\b6 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native discriminator must actually run.' }
+      - name: Require all fourteen native Reset adapter cases without skips
+        if: ${{ inputs.reset_adapters_only }}
+        shell: pwsh
+        run: |
+          $cases = @(
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_ntfs_directory_namespace_flush',
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_flush_requires_write_access',
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_private_temporary_and_publication',
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_same_lock_across_processes',
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_foundation_sharing_refusal_keeps_original',
+            'tests/test_windows_clean_start_reset.py::test_native_discriminator_reset_revalidates_global_settings_before_mutation',
+            'tests/test_windows_clean_start_reset.py::test_native_retention_flush_overlaps_unchanged_private_pins',
+            'tests/test_windows_clean_start_reset.py::test_native_retention_archive_lease_order_and_exact_pruning',
+            'tests/test_windows_clean_start_reset.py::test_access_participant_signs_out_without_replacing_installation_identity',
+            'tests/test_windows_clean_start_reset.py::test_links_participant_revokes_access_but_keeps_original_results',
+            'tests/test_windows_clean_start_reset.py::test_tools_participant_forgets_only_selected_inactive_oauth_copies'
+          )
+          .\.native-test-venv\Scripts\python.exe -B -m pytest -v -ra -s -p no:cacheprovider -o junit_family=legacy --junitxml=windows-reset-prerequisites.xml @cases | Tee-Object -Variable report
+          if ($LASTEXITCODE -ne 0) { throw 'Native Reset adapters remain unqualified; retain the original statuses.' }
+          if (-not (($report -join "`n") -match '\b14 passed\b') -or (($report -join "`n") -match '\bskipped\b')) { throw 'Every native Reset adapter case must actually run.' }
       - name: Retain native token, flush and canonical settings publication facts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -309,6 +339,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Require native current-account process observation and exact pointer repair
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_application_retention_native.py | Tee-Object -Variable report
@@ -318,6 +349,7 @@ jobs:
       # real read-only question to this account's root store. A skipped
       # native case would hide the answer; on this lane it fails.
       - name: Require the native replaced-root record cases with no skip
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_windows_tls.py -k "test_native_keyless_identity_has_no_signing_key_file_and_serves_tls or test_native_full_record_asks_the_real_store_read_only_and_a_stop_changes_nothing" | Tee-Object -Variable report
@@ -328,17 +360,20 @@ jobs:
       # replaces the file without a pause. No task and no app. A skipped
       # native case would hide the answer; on this lane it fails.
       - name: Require the stop command's reads against a writing host with no skip
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -s -p no:cacheprovider "tests/test_windows_task_runtime.py::test_stop_reads_the_receipt_while_the_host_writes_its_phases" | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'A stop-command read failed while the host replaced its receipt.' }
           if (-not ($report -match '1 passed') -or ($report -match 'skipped')) { throw 'The native stop-reader case did not run; on this lane it must run.' }
       - name: Check native Proactor socket cleanup backport without app state
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_windows_proactor.py -k "not app_factory"
           if ($LASTEXITCODE -ne 0) { throw 'Windows Proactor cleanup checks failed.' }
       - name: Check actual CLI service root binding without tasks or health HTTP
+        if: ${{ !inputs.reset_adapters_only }}
         shell: pwsh
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_cli_deployment.py::test_service_cli_binds_every_operation_to_selected_data_root tests/test_cli_deployment.py::test_background_launcher_uses_platform_neutral_owned_service_check tests/test_cli_deployment.py::test_windows_service_cli_real_chain_root_boundary tests/test_cli_deployment.py::test_windows_default_launcher_refuses_before_setup_or_browser
@@ -358,7 +393,7 @@ jobs:
     # disposable runner's MACHINE store, because a hosted runner cannot answer
     # the question Windows asks for a person's own store. The product never uses
     # the machine store. The test removes the root in every case.
-    if: ${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
+    if: ${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}
     runs-on: windows-latest
     timeout-minutes: 12
     env:
@@ -555,7 +590,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows uninstall delete-choice checks failed.' }
           if (($log -join "`n") -match '\d+ skipped') { throw 'A native uninstall case was skipped on this lane.' }
   windows-user-trial:
-    if: ${{ inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only) }}
+    if: ${{ !inputs.reset_adapters_only && (inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only)) }}
     # Candidate-only combined boundary, not a universal suite/release gate.
     # The existing 5-minute stdlib/PowerShell and private-config lanes are unchanged.
     runs-on: windows-latest
@@ -654,7 +689,7 @@ jobs:
     # Public dependency setup is intentional ONLY here. Do not relax the
     # separate offline qualifier or supply a preinstalled replacement command.
     needs: windows-user-trial
-    if: ${{ !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}
+    if: ${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}
     runs-on: windows-latest
     # 6-minute setup + 2-minute metadata check + unchanged 21-minute cold check
     # + 4-minute CLI cell + overhead. The step budgets stay below this budget.
@@ -859,7 +894,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-bootstrap-offline:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_only }}
+    if: ${{ !inputs.reset_adapters_only && github.event_name == 'workflow_dispatch' && inputs.bootstrap_only }}
     runs-on: windows-latest
     timeout-minutes: 12
     env:

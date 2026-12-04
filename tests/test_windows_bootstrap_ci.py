@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
@@ -20,10 +21,11 @@ SPEC.loader.exec_module(CI)
 # storage_only (#1815) selects the user-trial job alone, for its sharing controls.
 OLD_JOBS = ("shell-tool-containment", "instance-branding-storage", "passive-process-check", "windows-private-config-tls",
             "windows-local-connection", "windows-user-trial", "windows-default-runtime")
-OLD_GUARD = "${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}"
-TRIAL_GUARD = "${{ inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only) }}"
-DEFAULT_GUARD = "${{ !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}"
-NEW_GUARD = "${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_only }}"
+OLD_GUARD = "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}"
+RESET_GUARD = "${{ inputs.reset_adapters_only || (!inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only) }}"
+TRIAL_GUARD = "${{ !inputs.reset_adapters_only && (inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only)) }}"
+DEFAULT_GUARD = "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}"
+NEW_GUARD = "${{ !inputs.reset_adapters_only && github.event_name == 'workflow_dispatch' && inputs.bootstrap_only }}"
 
 
 class RouteTests(unittest.TestCase):
@@ -35,7 +37,8 @@ class RouteTests(unittest.TestCase):
         for name, body in jobs:
             expected = (NEW_GUARD if name == "windows-bootstrap-offline" else
                         DEFAULT_GUARD if name == "windows-default-runtime" else
-                        TRIAL_GUARD if name == "windows-user-trial" else OLD_GUARD)
+                        TRIAL_GUARD if name == "windows-user-trial" else
+                        RESET_GUARD if name == "windows-private-config-tls" else OLD_GUARD)
             self.assertEqual(re.search(r"^    if: (.*)$", body, re.M).group(1), expected)
         for event, bootstrap, foreground, storage, selected in (
             ("workflow_dispatch", True, False, False, ["windows-bootstrap-offline"]),
@@ -68,6 +71,30 @@ class RouteTests(unittest.TestCase):
             dict(jobs)["windows-user-trial"])
         self.assertRegex(source, r"(?s)workflow_dispatch:\n    inputs:\n      bootstrap_only:.*?type: boolean.*?default: false")
         self.assertRegex(source, r"\n      storage_only:\n(?:        .+\n)*?        type: boolean\n(?:        .+\n)*?        default: false\n")
+
+    def test_reset_adapter_opt_in_admits_only_its_owner_and_rejects_mixed_inputs(self):
+        source = WORKFLOW.read_text()
+        jobs = dict(re.findall(r"^  ([a-z][a-z0-9-]+):\n(.*?)(?=^  [a-z][a-z0-9-]+:|\Z)",
+                               source.split("\njobs:\n", 1)[1], re.M | re.S))
+        self.assertRegex(source, r"\n      reset_adapters_only:\n(?:        .+\n)*?        type: boolean\n(?:        .+\n)*?        default: false\n")
+        condition = "${{ inputs.reset_adapters_only && (inputs.bootstrap_only || inputs.foreground_only || inputs.storage_only) }}"
+        body = jobs["windows-private-config-tls"]
+        self.assertIn("    steps:\n      - name: Reject conflicting Reset adapter selections\n        if: " + condition, body)
+        self.assertIn("run: throw 'reset_adapters_only cannot be combined with bootstrap_only, foreground_only or storage_only.'", body)
+        self.assertLess(body.index("Reject conflicting Reset"), body.index("uses: actions/checkout"))
+        def evaluate(expression, bootstrap, foreground, storage):
+            expression = expression.removeprefix("${{ ").removesuffix(" }}")
+            for name, value in (("reset_adapters_only", True), ("bootstrap_only", bootstrap),
+                                ("foreground_only", foreground), ("storage_only", storage)):
+                expression = expression.replace("inputs." + name, str(value))
+            expression = expression.replace("github.event_name", "'workflow_dispatch'")
+            expression = expression.replace("needs.windows-user-trial.result", "'success'").replace("cancelled()", "False")
+            return eval(expression.replace("&&", " and ").replace("||", " or ").replace("!", " not "), {"__builtins__": {}})
+        for inputs in itertools.product((False, True), repeat=3):
+            selected = [name for name, content in jobs.items()
+                        if evaluate(re.search(r"^    if: (.*)$", content, re.M).group(1), *inputs)]
+            self.assertEqual(selected, ["windows-private-config-tls"])
+            self.assertEqual(evaluate(condition, *inputs), any(inputs))
 
     def test_custom_shells_no_installs_and_pinned_action_allowlist(self):
         body = WORKFLOW.read_text().split("  windows-bootstrap-offline:\n", 1)[1]
