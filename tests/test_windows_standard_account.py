@@ -19,6 +19,7 @@ import re
 import string
 import subprocess
 import sys
+import threading
 import time
 import tokenize
 from types import SimpleNamespace
@@ -199,6 +200,144 @@ def diagnostic_prepared(case):
             "builtAs": {key: baseline[key] for key in ("version", "revision")},
             "stopDuringPreparation": {"kind": "disposable-candidate", "baseline": baseline.copy(),
                                       "target": dict(case.STOP_TARGET)}}
+
+
+ARM_PLATFORM = {"nativeMachine": 0xAA64, "processMachine": 0, "build": 26100, "productType": 1}
+
+
+def foreground_prepared():
+    return {"foregroundOnly": {"target": "windows-aarch64", "source": "a" * 40,
+                              "fixtureSha256": hashlib.sha256(FIXTURE.read_bytes()).hexdigest()}}
+
+
+def test_foreground_staging_copies_only_the_fixture_without_build_or_version_mutation(case, tmp_path, monkeypatch):
+    root, git = version_source(tmp_path)
+    script = root / case.FILES[0]
+    script.parent.mkdir(parents=True)
+    script.write_bytes(FIXTURE.read_bytes())
+    git("add", ".")
+    git("-c", "user.name=fixture test", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture")
+    source = git("rev-parse", "HEAD")
+    stage, exchange = tmp_path / "stage", tmp_path / "exchange"
+    saved = {}
+    monkeypatch.setattr(case, "ROOT", root)
+    monkeypatch.setattr(case, "folders", lambda: (stage, exchange))
+    monkeypatch.setattr(case, "foreground_platform", lambda: ARM_PLATFORM)
+    monkeypatch.setattr(case, "save", lambda name, value: saved.__setitem__(name, value.copy()))
+    monkeypatch.setattr(case, "execute", lambda *a, **kw: pytest.fail("Foreground admission builds no package"))
+    assert case.prepare(foreground_only=True)
+    prepared = saved["prepared.json"]
+    assert case.foreground_diagnostic(prepared)
+    assert prepared["foregroundOnly"] == {**foreground_prepared()["foregroundOnly"], "source": source}
+    assert "wheel" not in prepared and "builtAs" not in prepared
+    assert sorted(str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()) == [
+        "prepared.json", case.FILES[0]]
+    assert (stage / case.FILES[0]).read_bytes() == script.read_bytes()
+    assert git("rev-parse", "HEAD") == source and git("status", "--porcelain") == ""
+    with pytest.raises(AssertionError, match="exactly one"):
+        case.prepare(stop_during_preparation=True, foreground_only=True)
+
+
+@pytest.mark.parametrize("change", [{"nativeMachine": 0x8664}, {"processMachine": 0x8664},
+                                   {"build": 21999}, {"productType": 3}, {"processMachine": False}])
+def test_foreground_platform_refuses_server_emulation_or_wrong_architecture(case, change):
+    assert case.foreground_platform(ARM_PLATFORM) == ARM_PLATFORM
+    with pytest.raises(AssertionError, match="native ARM64 Windows 11"):
+        case.foreground_platform({**ARM_PLATFORM, **change})
+
+
+@pytest.mark.parametrize("change", ["target", "source", "fixtureSha256", "mixed", "wheel"])
+def test_foreground_input_refuses_other_source_or_operation(case, change):
+    prepared = foreground_prepared()
+    if change in {"mixed", "wheel"}:
+        prepared["stopDuringPreparation" if change == "mixed" else "wheel"] = "unexpected"
+    else:
+        prepared["foregroundOnly"][change] = "changed"
+    with pytest.raises(AssertionError, match="foreground-only inputs"):
+        case.foreground_diagnostic(prepared)
+
+
+def foreground_facts():
+    process = {"pid": 9, "created": 42}
+    token = {"sid": "S-1-5-21-1-2-3-1003", "desktopSession": 2}
+    return {"window": 100, "foreground": 100, "pid": 9, "process": process, "token": token,
+            "visible": True, "enabled": True, "button": 101, "buttonVisible": True,
+            "buttonEnabled": True, "buttonOwned": True}
+
+
+@pytest.mark.parametrize("change", [{"foreground": 0}, {"foreground": 99}, {"pid": 10},
+                                   {"process": {"pid": 9, "created": 43}},
+                                   {"token": {"sid": "other", "desktopSession": 2}},
+                                   {"visible": False}, {"enabled": False}, {"button": 0},
+                                   {"buttonVisible": False}, {"buttonEnabled": False}, {"buttonOwned": False}])
+def test_foreground_admission_requires_actual_owned_window_control_and_process(case, change):
+    value = foreground_facts()
+    assert case.foreground_admitted(value, value["process"], value["token"])
+    assert not case.foreground_admitted({**value, **change}, value["process"], value["token"])
+    assert not case.foreground_admitted(None, value["process"], value["token"])
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_foreground_probe_requires_observed_foreground_before_normal_ok(case, tmp_path, monkeypatch, background):
+    stage, exchange = tmp_path / "stage", tmp_path / "exchange"
+    stage.mkdir(); exchange.mkdir()
+    (stage / "prepared.json").write_text(json.dumps(foreground_prepared()))
+    value = foreground_facts()
+    if background:
+        value["foreground"] = 99
+    close = threading.Event()
+    messages = []
+    def box(*args):
+        assert args[-1] == 0x10000  # A request only; it does not decide admission.
+        assert not threading.current_thread().daemon  # A failed close must not end silently at process exit.
+        assert close.wait(2)
+        return 1
+    def post(window, message, word, control):
+        messages.append((window, message, word, control)); close.set(); return 1
+    user = SimpleNamespace(GetForegroundWindow=lambda: None, IsWindowVisible=lambda hwnd: 1,
+                           IsWindowEnabled=lambda hwnd: 1, IsChild=lambda *a: 1,
+                           MessageBoxW=box, PostMessageW=post)
+    monkeypatch.setattr(case, "_user", user)
+    monkeypatch.setattr(case, "foreground_snapshot", lambda *a: value)
+    monkeypatch.setattr(case, "foreground_platform", lambda: ARM_PLATFORM)
+    monkeypatch.setattr(case, "standard_token", lambda *a: True)
+    monkeypatch.setattr(case, "process_record", lambda *a: value["process"])
+    times = iter((0, 31))
+    monkeypatch.setattr(case.time, "monotonic", lambda: next(times))
+    assert case.foreground(stage, exchange, {}, value["token"]) is not background
+    report = json.loads((exchange / "foreground.json").read_text())
+    assert report["finished"] and report["ok"] is not background
+    if background:
+        assert not report["closed"] and "proof" not in report
+        assert messages == [(100, 0x10, 0, 0)]  # Only owned failure cleanup; no OK admission.
+    else:
+        assert report["closed"] and report["proof"] == value
+        assert messages == [(100, 0x111, 1, 101)]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "live", "failed-probe", "signout-failed"])
+def test_foreground_case_uses_one_phase_and_confirms_exit_before_signout(case, monkeypatch, outcome):
+    prepared = {**foreground_prepared(), "stage": "stage", "exchange": "exchange", "python": "python"}
+    process = foreground_facts()["process"]
+    phase = {"ok": outcome != "failed-probe", "closed": outcome != "failed-probe", "process": process}
+    saved = {"prepared.json": prepared, "ownership.json": {"user": "owned"}}
+    calls = []
+    monkeypatch.setattr(case, "saved", saved.get)
+    monkeypatch.setattr(case, "save", lambda key, value: saved.__setitem__(key, value))
+    monkeypatch.setattr(case, "foreground_platform", lambda: ARM_PLATFORM)
+    monkeypatch.setattr(case, "create_signed_in_account", lambda *a: ("owned", "unused-password", "sid", "viewer", 1))
+    def in_session(sid, python, name, *args, timeout):
+        calls.append(("phase", sid, name, timeout)); return phase
+    def exit_read(record, seconds):
+        calls.append(("exit", record, seconds)); return {"exited": outcome != "live"}
+    monkeypatch.setattr(case, "in_session", in_session)
+    monkeypatch.setattr(case, "natural_host_exit", exit_read)
+    monkeypatch.setattr(case, "sign_out", lambda *a: calls.append(("signout",)) or outcome != "signout-failed")
+    monkeypatch.setattr(case, "task", lambda *a, **k: pytest.fail("No later task operation"))
+    assert case.run() is (outcome == "complete")
+    assert calls[:2] == [("phase", "sid", "foreground", 180), ("exit", process, 10)]
+    assert calls[2:] == ([] if outcome == "live" else [("signout",)])
+    assert saved["result.json"]["foregroundExitConfirmed"] is (outcome != "live")
 
 
 def diagnostic_state(case, *, phase="staging", status="started", revision=None):
@@ -412,9 +551,12 @@ def test_manual_stop_case_ends_after_first_phase_without_another_start_or_uninst
     assert len(saved["result.json"]["steps"]) == 10
 
 
-def test_unconfirmed_diagnostic_host_exit_preserves_account_tasks_and_profile(case, monkeypatch):
-    saved = {"prepared.json": diagnostic_prepared(case), "ownership.json": {"user": "owned"},
-             "result.json": {"hostExitConfirmed": False}}
+@pytest.mark.parametrize("foreground_only", [False, True])
+def test_unconfirmed_diagnostic_host_exit_preserves_account_tasks_and_profile(case, monkeypatch, foreground_only):
+    prepared = foreground_prepared() if foreground_only else diagnostic_prepared(case)
+    confirmation = "foregroundExitConfirmed" if foreground_only else "hostExitConfirmed"
+    saved = {"prepared.json": prepared, "ownership.json": {"user": "owned"},
+             "result.json": {confirmation: False}}
     monkeypatch.setattr(case, "saved", saved.get)
     monkeypatch.setattr(case, "save", lambda key, value: saved.__setitem__(key, value))
     monkeypatch.setattr(case, "forget", lambda: "absent")
@@ -2449,6 +2591,8 @@ def test_the_password_is_never_written_printed_or_put_on_a_command_line():
         'remember(computer + "\\\\" + name, password)',
         "password = new_password(name)", "sid = create_user(name, password, mark)",
         "viewer, session = sign_in(name, password)", "return name, password, sid, viewer, session",
+        # The foreground-only case uses one sign-in and immediately drops its local reference.
+        "name, password, sid, viewer, session = create_signed_in_account(prepared, report)", "del password",
         "name, password, sid, viewer, session = create_signed_in_account(prepared, report)",
         "viewer, session = sign_in(name, password)", "del password"]
     sign_in = source[source.index("def sign_in(name, password):"):source.index("def sign_out(name, viewer):")]
@@ -2498,20 +2642,25 @@ def test_the_workflow_cannot_skip_and_always_attempts_owned_cleanup():
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
     assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest"
-    assert job["if"] == "${{ !inputs.online_installer || inputs.stop_during_preparation }}"
+    assert job["runs-on"] == "${{ inputs.foreground_only && 'windows-11-arm' || 'windows-latest' }}"
+    assert job["if"] == "${{ !inputs.online_installer || inputs.stop_during_preparation || inputs.foreground_only }}"
     opt_in = workflow["on"]["workflow_dispatch"]["inputs"]["stop_during_preparation"]
     assert opt_in["type"] == "boolean" and opt_in["default"] == "false"
+    foreground = workflow["on"]["workflow_dispatch"]["inputs"]["foreground_only"]
+    assert foreground["type"] == "boolean" and foreground["default"] == "false"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
+    assert steps[1]["with"]["architecture"] == "${{ inputs.foreground_only && 'arm64' || 'x64' }}"
     assert all("continue-on-error" not in step for step in steps)
     command = "python -I -B tests/fixtures/windows_standard_account_native.py "
     prepare, run, cleanup, retain = steps[-4:]
     assert prepare["env"]["STOP_DURING_PREPARATION"] == "${{ github.event_name == 'workflow_dispatch' && inputs.stop_during_preparation }}"
+    assert prepare["env"]["FOREGROUND_ONLY"] == "${{ github.event_name == 'workflow_dispatch' && inputs.foreground_only }}"
     assert "throw 'Choose exactly one manual case.'" in prepare["run"].splitlines()[0]
     assert "$diagnostic = @()" in prepare["run"]
     assert "@('--stop-during-preparation')" in prepare["run"]
+    assert "@('--foreground-only')" in prepare["run"]
     assert prepare["run"].splitlines()[-2] == command + "prepare @diagnostic"
     assert prepare["run"].splitlines()[-1].startswith("if ($LASTEXITCODE -ne 0) { throw ")
     for step, operation in ((run, "run"), (cleanup, "cleanup")):

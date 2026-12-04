@@ -199,6 +199,67 @@ def verify_built_wheel(path, built_as):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def foreground_diagnostic(prepared):
+    value = prepared.get("foregroundOnly")
+    if value is None:
+        return False
+    need(isinstance(value, dict) and set(value) == {"target", "source", "fixtureSha256"}
+         and value["target"] == "windows-aarch64"
+         and isinstance(value["source"], str) and re.fullmatch(r"[a-f0-9]{40}", value["source"])
+         and isinstance(value["fixtureSha256"], str) and re.fullmatch(r"[a-f0-9]{64}", value["fixtureSha256"])
+         and "stopDuringPreparation" not in prepared and "wheel" not in prepared,
+         "The foreground-only inputs changed")
+    return True
+
+
+def foreground_platform(facts=None):
+    """Require native ARM64 CPython on a Windows 11 workstation, not emulation."""
+    if facts is None:
+        native, process = W.WORD(), W.WORD()
+        _kernel.GetCurrentProcess.restype = W.HANDLE
+        _kernel.IsWow64Process2.argtypes = [W.HANDLE, C.POINTER(W.WORD), C.POINTER(W.WORD)]
+        if not _kernel.IsWow64Process2(_kernel.GetCurrentProcess(), C.byref(process), C.byref(native)):
+            raise _failed()
+        version = sys.getwindowsversion()
+        facts = {"nativeMachine": native.value, "processMachine": process.value,
+                 "build": version.build, "productType": version.product_type}
+    need(set(facts) == {"nativeMachine", "processMachine", "build", "productType"}
+         and all(type(value) is int for value in facts.values())
+         and facts["nativeMachine"] == 0xAA64 and facts["processMachine"] == 0
+         and facts["build"] >= 22000 and facts["productType"] == 1,
+         "Foreground admission requires native ARM64 Windows 11", facts)
+    return facts
+
+
+def prepare_foreground():
+    """Stage only this existing account fixture; no application or installer build."""
+    report = {"status": "FAIL", "scope": "Native ARM64 owned foreground admission only"}
+    try:
+        report["platform"] = foreground_platform()
+        need(not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip(),
+             "The foreground fixture checkout must be clean")
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        stage, exchange = folders()
+        need(not stage.exists() and not exchange.exists(), "This runner already has this case's folders")
+        stage.mkdir(parents=True)
+        exchange.mkdir(parents=True)
+        destination = stage / FILES[0]
+        destination.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / FILES[0], destination)
+        prepared = {"stage": str(stage), "exchange": str(exchange), "python": sys.executable,
+                    "foregroundOnly": {"target": "windows-aarch64", "source": source,
+                                       "fixtureSha256": hashlib.sha256(destination.read_bytes()).hexdigest()}}
+        foreground_diagnostic(prepared)
+        (stage / "prepared.json").write_text(json.dumps(prepared), encoding="utf-8")
+        save("prepared.json", prepared)
+        report.update(status="PASS", inputs=prepared["foregroundOnly"])
+    except BaseException as error:
+        report.update(errorType=type(error).__name__, error=str(error)[-2000:])
+    save("preparation.json", report)
+    print(json.dumps(report), flush=True)
+    return report["status"] == "PASS"
+
+
 def require_disposable_runner(environ=None, platform=None, interpreter=None):
     """Refuse before any effect unless this is the hosted workflow, with its opt-in.
 
@@ -1089,8 +1150,11 @@ def prepare_version(root, candidate, release, *, stop_during_preparation=False):
     return {"version": version, "revision": revision}
 
 
-def prepare(*, stop_during_preparation=False):
+def prepare(*, stop_during_preparation=False, foreground_only=False):
     """Build what the standard user installs and runs. Preparation is not the subject."""
+    need(not (stop_during_preparation and foreground_only), "Choose exactly one manual case")
+    if foreground_only:
+        return prepare_foreground()
     report = {"status": "FAIL", "stage": "candidate"}
     try:
         git = lambda *args: subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
@@ -1366,8 +1430,47 @@ def create_signed_in_account(prepared, report):
     return name, password, sid, viewer, session
 
 
+def run_foreground(prepared):
+    """Reuse the account/session owner for one harmless native foreground probe."""
+    report = {"status": "FAIL", "scope": "Native ARM64 owned foreground admission only",
+              "inputs": prepared["foregroundOnly"], "foregroundExitConfirmed": False}
+    viewer = None
+    try:
+        report["platform"] = foreground_platform()
+        stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
+        name, password, sid, viewer, session = create_signed_in_account(prepared, report)
+        del password
+        report["foreground"] = in_session(sid, prepared["python"], "foreground", stage, exchange, timeout=180)
+        phase = report["foreground"]
+        if isinstance(phase.get("process"), dict):
+            report["processExit"] = natural_host_exit(phase["process"], seconds=10)
+            report["foregroundExitConfirmed"] = report["processExit"].get("exited") is True
+        need(phase.get("ok") is True and phase.get("closed") is True and report["foregroundExitConfirmed"],
+             "The actual owned foreground admission did not complete")
+        report["status"] = "PASS"
+    except BaseException as error:
+        report.update(errorType=type(error).__name__, error=str(error)[-2000:])
+    finally:
+        try:
+            owned = saved("ownership.json")
+            if owned and report["foregroundExitConfirmed"]:
+                report["signedOutAtEnd"] = sign_out(owned["user"], viewer)
+                if report["signedOutAtEnd"] is not True:
+                    report["status"] = "FAIL"
+            elif owned:
+                report["signedOutAtEnd"] = "deferred: probe process exit unconfirmed"
+        except Exception as error:
+            report["status"] = "FAIL"
+            report["signedOutAtEnd"] = "failed: " + type(error).__name__
+        save("result.json", report)
+    print(json.dumps(report), flush=True)
+    return report["status"] == "PASS"
+
+
 def run():
     prepared = saved("prepared.json") or {}
+    if foreground_diagnostic(prepared):
+        return run_foreground(prepared)
     diagnostic = stop_diagnostic(prepared)
     names = STOP_FIRST if diagnostic else FIRST + SECOND + THIRD
     report = {"status": "FAIL", "stage": "the account",
@@ -1710,21 +1813,23 @@ def cleanup():
 
     def reports():
         # The user's own reports, beside the evidence of the runner's account.
-        for name in ("first.json", "journey.json", "certificate.json", "second.json", "third.json"):
+        for name in ("first.json", "journey.json", "certificate.json", "second.json", "third.json", "foreground.json"):
             report = read_json(folders()[1] / name)
             if report is not None:
                 save("user-" + name, report)
         return "saved"
 
-    diagnostic = stop_diagnostic(saved("prepared.json") or {})
-    if diagnostic and owned and (saved("result.json") or {}).get("hostExitConfirmed") is not True:
+    prepared = saved("prepared.json") or {}
+    diagnostic, foreground_only = stop_diagnostic(prepared), foreground_diagnostic(prepared)
+    confirmation = "foregroundExitConfirmed" if foreground_only else "hostExitConfirmed"
+    if (diagnostic or foreground_only) and owned and (saved("result.json") or {}).get(confirmation) is not True:
         # Never force a preparation to stop merely to clean a disposable test.
         # Keep its account/task/profile intact for the hosted guest's disposal.
         part("credential", forget)
         part("viewers", lambda: end_viewers(saved("viewers.json") or []))
         part("viewerSetting", setting)
         part("reports", reports)
-        result["accountResources"] = "retained: normal host exit unconfirmed; delegated to hosted guest disposal"
+        result["accountResources"] = "retained: normal process exit unconfirmed; delegated to hosted guest disposal"
         part("saved", lambda: save("cleanup.json", result) or "yes")
         print(json.dumps(result), flush=True)
         return False
@@ -1759,7 +1864,9 @@ def cleanup():
 
             if state in ("this run's", "absent"):
                 part("signedOut", lambda: sign_out(name, None))
-                if diagnostic:
+                if foreground_only:
+                    result["programs"] = "no force request: exact foreground probe exit confirmed before normal sign-out"
+                elif diagnostic:
                     result["programs"] = "no force request: exact host exit confirmed before normal sign-out"
                 else:
                     part("programs", lambda: ask_to_end_programs(name) if state == "this run's"
@@ -3250,6 +3357,95 @@ def third(stage, exchange, account, token):
     return steps.finish()
 
 
+def foreground_admitted(value, process, token):
+    """An activation request or an enumerated background window is not proof."""
+    return (isinstance(value, dict) and value.get("process") == process and value.get("token") == token
+            and type(value.get("window")) is int and value["window"] > 0
+            and value.get("foreground") == value["window"] and value.get("pid") == process["pid"]
+            and value.get("visible") is True and value.get("enabled") is True
+            and type(value.get("button")) is int and value["button"] > 0
+            and value.get("buttonVisible") is True and value.get("buttonEnabled") is True
+            and value.get("buttonOwned") is True)
+
+
+def foreground_snapshot(title, text):
+    windows = [item for item in dialogs() if item["title"] == title and item["text"] == text]
+    need(len(windows) <= 1, "More than one owned foreground probe dialog appeared")
+    if not windows:
+        return None
+    item = windows[0]
+    window, button = item["window"], item["buttons"].get(1, (0, ""))[0]
+    owner = W.DWORD()
+    _user.GetWindowThreadProcessId(window, C.byref(owner))
+    return {"window": window, "foreground": _user.GetForegroundWindow() or 0, "pid": owner.value,
+            "process": process_record(os.getpid()), "token": token_facts(),
+            "visible": bool(_user.IsWindowVisible(window)), "enabled": bool(_user.IsWindowEnabled(window)),
+            "button": button, "buttonVisible": bool(_user.IsWindowVisible(button)),
+            "buttonEnabled": bool(_user.IsWindowEnabled(button)), "buttonOwned": bool(_user.IsChild(window, button))}
+
+
+def foreground(stage, exchange, account, token):
+    """One visible probe in the admitted standard-user session; no product action."""
+    report = {"finished": False, "ok": False, "closed": False}
+    thread, title, text, returned = None, "Amplifier foreground admission", "Owned probe. No installation is performed.", []
+    try:
+        prepared = json.loads((stage / "prepared.json").read_text(encoding="utf-8"))
+        need(foreground_diagnostic(prepared), "The foreground input is absent")
+        need(hashlib.sha256(Path(__file__).read_bytes()).hexdigest() == prepared["foregroundOnly"]["fixtureSha256"],
+             "The admitted foreground fixture changed")
+        need(standard_token(token, account), "The foreground probe needs its own standard desktop session")
+        report.update(platform=foreground_platform(), process=process_record(os.getpid()), token=token)
+        _user.GetForegroundWindow.restype = W.HWND
+        for name in ("IsWindowVisible", "IsWindowEnabled"):
+            getattr(_user, name).argtypes = [W.HWND]
+        _user.IsChild.argtypes = [W.HWND, W.HWND]
+        _user.MessageBoxW.argtypes = [W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT]
+        _user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+        # MB_SETFOREGROUND is only a normal request. The observed HWND below
+        # decides admission. Keep this thread non-daemon: if normal close
+        # fails, the process remains owned and cleanup must retain the account.
+        thread = threading.Thread(target=lambda: returned.append(_user.MessageBoxW(None, text, title, 0x10000)),
+                                  daemon=False)
+        thread.start()
+        deadline = time.monotonic() + 30
+        while True:
+            value = foreground_snapshot(title, text)
+            report["lastObservation"] = value
+            if foreground_admitted(value, report["process"], token):
+                need(foreground_snapshot(title, text) == value, "Foreground identity changed before normal close")
+                report["proof"] = value
+                need(_user.PostMessageW(value["window"], 0x111, 1, value["button"]),
+                     "The exact owned dialog did not accept its normal OK command")
+                thread.join(5)
+                report["closed"] = not thread.is_alive() and returned == [1]
+                need(report["closed"], "The owned dialog did not confirm normal close")
+                report["ok"] = True
+                break
+            need(thread.is_alive() and time.monotonic() < deadline, "The owned dialog never held actual foreground")
+            time.sleep(0.1)
+    except BaseException as error:
+        report.update(errorType=type(error).__name__, error=str(error)[-2000:])
+    finally:
+        if thread is not None and thread.is_alive():
+            # Close only our unchanged process's exact harmless probe dialog.
+            try:
+                value = foreground_snapshot(title, text)
+                if (value and value["process"] == report.get("process")
+                        and value["pid"] == report["process"]["pid"] and value["token"] == token):
+                    _user.PostMessageW(value["window"], 0x10, 0, 0)
+                    thread.join(5)
+                report["failureDialogClosed"] = not thread.is_alive()
+            except Exception as error:
+                report["failureDialogClosed"] = False
+                report["closeErrorType"] = type(error).__name__
+        report["finished"] = True
+        path = exchange / "foreground.json"
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        replace_report(partial, path)
+    return report["ok"]
+
+
 def standard(stage, exchange, phase):
     stage, exchange = Path(stage), Path(exchange)
     # In the stage folder, which this user cannot change. Not in the exchange folder.
@@ -3265,7 +3461,8 @@ def standard(stage, exchange, phase):
             marker.write(str(os.getpid()))
     except FileExistsError:
         raise SystemExit("Refused: this phase already ran.") from None
-    return {"first": first, "journey": journey, "certificate": certificate, "second": second, "third": third}[phase](
+    return {"first": first, "journey": journey, "certificate": certificate, "second": second, "third": third,
+            "foreground": foreground}[phase](
         stage, exchange, account, token)
 
 
@@ -3274,14 +3471,19 @@ if __name__ == "__main__":
     parser.add_argument("operation", choices=("prepare", "run", "cleanup", "standard"))
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
-    parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third"))
-    parser.add_argument("--stop-during-preparation", action="store_true")
+    parser.add_argument("--phase", choices=("first", "journey", "certificate", "second", "third", "foreground"))
+    manual = parser.add_mutually_exclusive_group()
+    manual.add_argument("--stop-during-preparation", action="store_true")
+    manual.add_argument("--foreground-only", action="store_true")
     args = parser.parse_args()
     if args.stop_during_preparation and args.operation != "prepare":
         parser.error("--stop-during-preparation belongs only to preparation of the guarded manual diagnostic")
+    if args.foreground_only and args.operation != "prepare":
+        parser.error("--foreground-only belongs only to preparation of the guarded foreground case")
     if args.operation == "standard":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
     require_disposable_runner()
     if args.operation == "prepare":
-        raise SystemExit(0 if prepare(stop_during_preparation=args.stop_during_preparation) else 1)
+        raise SystemExit(0 if prepare(stop_during_preparation=args.stop_during_preparation,
+                                     foreground_only=args.foreground_only) else 1)
     raise SystemExit(0 if globals()[args.operation]() else 1)

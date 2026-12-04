@@ -34,6 +34,10 @@ on:
         description: One disposable corrected-source build to public .47 automatic-preparation Stop; no later journey
         type: boolean
         default: false
+      foreground_only:
+        description: Owned foreground admission on native Windows 11 ARM; no installation or model
+        type: boolean
+        default: false
       target:
         description: Native platform for the online installer
         type: choice
@@ -80,9 +84,9 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer || inputs.stop_during_preparation }}
+    if: ${{ !inputs.online_installer || inputs.stop_during_preparation || inputs.foreground_only }}
     name: Consumer journey as a standard user
-    runs-on: windows-latest
+    runs-on: ${{ inputs.foreground_only && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 115
     env:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -102,7 +106,7 @@ jobs:
         timeout-minutes: 3
         with:
           python-version: '3.13'
-          architecture: x64
+          architecture: ${{ inputs.foreground_only && 'arm64' || 'x64' }}
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         timeout-minutes: 2
       # Preparation is not the subject.
@@ -112,10 +116,12 @@ jobs:
         env:
           STOP_DURING_PREPARATION: ${{ github.event_name == 'workflow_dispatch' && inputs.stop_during_preparation }}
           ONLINE_INSTALLER: ${{ inputs.online_installer }}
+          FOREGROUND_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.foreground_only }}
         run: |
-          if ($env:STOP_DURING_PREPARATION -eq 'true' -and $env:ONLINE_INSTALLER -eq 'true') { throw 'Choose exactly one manual case.' }
+          if (@($env:STOP_DURING_PREPARATION, $env:ONLINE_INSTALLER, $env:FOREGROUND_ONLY).Where({ $_ -eq 'true' }).Count -gt 1) { throw 'Choose exactly one manual case.' }
           $diagnostic = @()
           if ($env:STOP_DURING_PREPARATION -eq 'true') { $diagnostic = @('--stop-during-preparation') }
+          if ($env:FOREGROUND_ONLY -eq 'true') { $diagnostic = @('--foreground-only') }
           python -I -B tests/fixtures/windows_standard_account_native.py prepare @diagnostic
           if ($LASTEXITCODE -ne 0) { throw 'Preparation failed; inspect preparation.json.' }
       # A failed step fails the job. Nothing here can skip.
@@ -177,7 +183,7 @@ jobs:
           uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer && !inputs.stop_during_preparation }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer && !inputs.stop_during_preparation && !inputs.foreground_only }}
     name: Actual Inno install and repair (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110
