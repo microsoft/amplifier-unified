@@ -340,6 +340,190 @@ class RenameTests(unittest.TestCase):
                 self.assertEqual(calls, ["rename"])
 
 
+class SnapshotTests(unittest.TestCase):
+    """Native identity/ACL policy models, not Windows kernel qualification."""
+
+    class API:
+        def __init__(self):
+            self.parent = {"id": 1, "acl": ("owner", "private")}
+            self.file = {"id": 2, "acl": ("owner", "private"), "data": b"secret", "write": 5}
+            self.handles = {1: self.parent}
+            self.events = []
+            self.after_read = lambda: None
+            self.after_open = lambda: None
+
+        def open(self, path, **options):
+            self.events.append(("open", path.name, options))
+            node = self.parent if options.get("directory") else self.file
+            if node is None:
+                raise FileNotFoundError(path)
+            handle = max(self.handles, default=1) + 1
+            self.handles[handle] = node
+            self.after_open()
+            return handle
+
+        def info(self, handle, path, *, directory):
+            node = self.handles[handle]
+            return wf.FILE_INFO(volume=1, links=1, index_low=node["id"],
+                                attributes=0x10 if directory else 0,
+                                size_low=len(node.get("data", b"")),
+                                write=wf.FILETIME(low=node.get("write", 0)))
+
+        def validate_acl(self, handle, *, private):
+            return self.handles[handle]["acl"]
+
+        def read(self, handle, *, limit):
+            self.events.append(("read", handle, limit))
+            data = self.handles[handle]["data"]
+            if len(data) > limit:
+                raise ValueError("bounded read refused")
+            self.after_read()
+            return data
+
+        def close(self, handle):
+            self.events.append(("close", handle))
+            self.handles.pop(handle)
+
+        def discard(self, handle, path, identity):
+            self.events.append(("discard", handle))
+            self.file = None
+
+    def pinned(self, api):
+        pinned = wf.PinnedDirectory.__new__(wf.PinnedDirectory)
+        pinned.path, pinned._api, pinned._missing = Path("private"), api, None
+        pinned._pins = [(Path("private"), 1, (1, 0, 1), True)]
+        return pinned
+
+    def test_snapshot_keeps_exact_object_acl_and_bounded_bytes(self):
+        api = self.API()
+        pinned = self.pinned(api)
+        snapshot = pinned.snapshot_private("key", limit=64)
+        self.assertEqual(snapshot["content"], b"secret")
+        self.assertEqual(snapshot["identity"][0], (1, 0, 2))
+        self.assertEqual(snapshot["identity"][-1], api.file["acl"])
+        self.assertEqual(snapshot["parents"], [("private", (1, 0, 1), api.parent["acl"])])
+        self.assertEqual(list(api.handles), [1])
+        with self.assertRaisesRegex(ValueError, "bounded"):
+            pinned.snapshot_private("key", limit=2)
+        self.assertEqual(list(api.handles), [1])
+
+    def test_equal_bytes_replacement_or_acl_or_parent_change_refuses(self):
+        for change in ("file", "file-acl", "parent", "parent-acl", "write"):
+            with self.subTest(change=change):
+                api = self.API()
+                def mutate():
+                    if change == "file":
+                        api.file = {**api.file, "id": 3}
+                    elif change == "file-acl":
+                        api.file["acl"] = ("owner", "other-safe-acl")
+                    elif change == "parent":
+                        api.parent["id"] = 9
+                    elif change == "parent-acl":
+                        api.parent["acl"] = ("owner", "other-safe-acl")
+                    else:
+                        api.file["write"] += 1
+                api.after_read = mutate
+                with self.assertRaises(PermissionError):
+                    self.pinned(api).snapshot_private("key", limit=64)
+                self.assertEqual(list(api.handles), [1])
+
+    def test_absent_file_creates_nothing_and_appearance_refuses(self):
+        api = self.API()
+        api.file = None
+        pinned = self.pinned(api)
+        self.assertIsNone(pinned.snapshot_private("key", limit=64)["content"])
+        self.assertEqual([e[0] for e in api.events], ["open", "open"])
+        original = api.open
+        def appears(path, **options):
+            try:
+                return original(path, **options)
+            except FileNotFoundError:
+                api.file = {"id": 3, "acl": ("owner",), "data": b"new"}
+                raise
+        api.open = appears
+        with self.assertRaisesRegex(PermissionError, "appeared"):
+            pinned.snapshot_private("key", limit=64)
+        self.assertEqual(list(api.handles), [1])
+
+    def test_absent_directory_is_rechecked_without_opening_a_child_file(self):
+        api = self.API()
+        pinned = self.pinned(api)
+        pinned._missing = Path("private/absent")
+        original = api.open
+        absent = [True]
+        def directory(path, **options):
+            self.assertEqual(path, pinned._missing)
+            self.assertEqual(options, {"directory": True})
+            if absent[0]:
+                raise FileNotFoundError(path)
+            return original(path, **options)
+        api.open = directory
+        value = pinned.snapshot_private("key", limit=64)
+        self.assertEqual(value["parents"][-1], ("private/absent", None, None))
+        self.assertIsNone(value["content"])
+        self.assertFalse(api.events)
+        absent[0] = False
+        with self.assertRaisesRegex(PermissionError, "appeared"):
+            pinned._check()
+        self.assertEqual(list(api.handles), [1])
+
+    def test_metadata_identity_never_reads_live_sqlite_bytes(self):
+        api = self.API()
+        result = self.pinned(api).file_identity("app.sqlite3")
+        self.assertEqual(result, ((1, 0, 2), api.file["acl"]))
+        self.assertEqual(api.events[0], ("open", "app.sqlite3", {"metadata": True}))
+        self.assertFalse(any(e[0] == "read" for e in api.events))
+        self.assertEqual(list(api.handles), [1])
+
+    def test_removal_refuses_equal_content_different_object_and_late_acl(self):
+        import hashlib
+        api = self.API()
+        pinned = self.pinned(api)
+        before = pinned.snapshot_private("key", limit=64)
+        checksum = hashlib.sha256(before["content"]).hexdigest()
+        api.file = {**api.file, "id": 3}
+        with self.assertRaisesRegex(PermissionError, "identity"):
+            with pinned.removal_private("key", checksum, expected_identity=before["identity"]):
+                self.fail("equal bytes do not authorize a replacement")
+        api.file["id"] = 2
+        with pinned.removal_private("key", checksum, expected_identity=before["identity"]) as remove:
+            api.file["acl"] = ("owner", "changed-safe-acl")
+            with self.assertRaisesRegex(PermissionError, "ACL"):
+                remove()
+        self.assertFalse(any(e[0] == "discard" for e in api.events))
+        self.assertEqual(list(api.handles), [1])
+
+    def test_lock_pin_preserves_existing_metadata_without_reading_it(self):
+        api = self.API()
+        pinned = self.pinned(api)
+        with pinned.lock_file("keys.env.lock"):
+            self.assertGreater(len(api.handles), 1)
+            self.assertTrue(any(e == ("open", "keys.env.lock", {"lock_pin": True}) for e in api.events))
+        self.assertEqual(api.file["data"], b"secret")
+        self.assertFalse(any(e[0] in {"read", "discard"} for e in api.events))
+        self.assertEqual(list(api.handles), [1])
+
+    def test_metadata_and_lock_pin_access_keep_bytes_and_mutation_closed(self):
+        api = wf._API.__new__(wf._API)
+        calls = []
+        @contextmanager
+        def security(*, directory=False):
+            yield wf.SECURITY_ATTRIBUTES()
+        api.private_security = security
+        api.CreateFileW = lambda *args: calls.append(args) or 10
+        api.info = lambda *args, **kwargs: None
+        for option, share in (("metadata", 7), ("lock_pin", 3)):
+            with self.subTest(option=option):
+                api.open(wf.PureWindowsPath(r"C:\private\file"), **{option: True})
+                self.assertEqual(calls[-1][1:3], (0x20080, share))
+                self.assertEqual(calls[-1][4], 3)  # OPEN_EXISTING
+                for incompatible in ("directory", "create", "cleanup", "exclusive"):
+                    with self.assertRaises(ValueError):
+                        api.open(wf.PureWindowsPath(r"C:\private\file"), **{option: True, incompatible: True})
+        with self.assertRaises(ValueError):
+            api.open(wf.PureWindowsPath(r"C:\private\file"), metadata=True, lock_pin=True)
+
+
 class PublicationTests(unittest.TestCase):
     """Injected handles prove control flow, not NTFS semantics."""
 
@@ -890,6 +1074,76 @@ class NativeTests(unittest.TestCase):
     def cleanup(self):
         import shutil
         shutil.rmtree(self.root)
+
+    def test_reset_preview_missing_parents_creates_nothing_and_refuses_appearance(self):
+        absent = self.root / "not-created" / "nested" / "key"
+        with wf.private_snapshot(absent, owned_root=self.root) as (snapshot, _):
+            self.assertIsNone(snapshot["content"])
+            self.assertFalse(absent.parent.parent.exists())
+        self.assertFalse(absent.parent.parent.exists())
+        with self.assertRaisesRegex(PermissionError, "appeared"):
+            with wf.private_snapshot(absent, owned_root=self.root):
+                with wf.directory(absent.parent, owned_root=self.root, create=True):
+                    pass
+
+    def test_reset_equal_bytes_replacement_and_safe_acl_change_invalidate_preview(self):
+        import hashlib
+        name, content = "reset-secret", b"same bytes"
+        with wf.directory(self.path, owned_root=self.root) as pinned:
+            pinned.publish_private(name, content)
+            before = pinned.snapshot_private(name, limit=64)
+            pinned.publish_private(name, content, replace=True)
+            after = pinned.snapshot_private(name, limit=64)
+            self.assertEqual(before["content"], after["content"])
+            self.assertNotEqual(before["identity"], after["identity"])
+            with self.assertRaisesRegex(PermissionError, "identity"):
+                with pinned.removal_private(name, hashlib.sha256(content).hexdigest(),
+                                            expected_identity=before["identity"]):
+                    self.fail("replacement cannot consume the previous preview")
+            self.set_dacl(self.path / name, "(A;;FR;;;BA)")
+            changed_acl = pinned.snapshot_private(name, limit=64)
+            self.assertEqual(changed_acl["content"], content)
+            self.assertNotEqual(changed_acl["identity"], after["identity"])
+            with self.assertRaisesRegex(PermissionError, "ACL"):
+                with pinned.removal_private(name, hashlib.sha256(content).hexdigest(),
+                                            expected_identity=after["identity"]):
+                    self.fail("safe ACL changes still invalidate the preview")
+            with pinned.removal_private(name, hashlib.sha256(content).hexdigest(),
+                                        expected_identity=changed_acl["identity"]) as remove:
+                remove()
+        self.assertFalse((self.path / name).exists())
+
+    def test_reset_snapshot_refuses_held_writer_and_preserves_its_file(self):
+        name = "held-secret"
+        with wf.directory(self.path, owned_root=self.root) as pinned:
+            pinned.publish_private(name, b"unchanged")
+            api = wf._API()
+            handle = api.CreateFileW(str(self.path / name), 0x40000000, 3, None, 3, 0x200000, None)
+            self.assertNotEqual(handle, wf._INVALID)
+            try:
+                with self.assertRaises(OSError):
+                    pinned.snapshot_private(name, limit=64)
+            finally:
+                api.close(handle)
+            self.assertEqual(pinned.read_private(name, limit=64), b"unchanged")
+
+    def test_reset_database_identity_observes_live_sqlite_without_reading_or_blocking_it(self):
+        import sqlite3
+        path = self.root / "app.sqlite3"
+        with wf.directory(self.root, owned_root=self.root) as pinned:
+            pinned.publish_private(path.name, b"")
+            database = sqlite3.connect(path)
+            try:
+                database.execute("CREATE TABLE witness(value)")
+                database.execute("INSERT INTO witness VALUES (1)")
+                database.commit()
+                before = pinned.file_identity(path.name)
+                database.execute("INSERT INTO witness VALUES (2)")
+                database.commit()
+                self.assertEqual(pinned.file_identity(path.name), before)
+                self.assertEqual(database.execute("SELECT SUM(value) FROM witness").fetchone(), (3,))
+            finally:
+                database.close()
 
     def test_native_desktop_ten_megabyte_asset_copy_verify_and_private_acl(self):
         import hashlib
