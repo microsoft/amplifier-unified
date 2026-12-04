@@ -459,7 +459,7 @@ class SnapshotTests(unittest.TestCase):
             return original(path, **options)
         api.open = directory
         value = pinned.snapshot_private("key", limit=64)
-        self.assertEqual(value["parents"][-1], ("private/absent", None, None))
+        self.assertEqual(value["parents"][-1], (str(pinned._missing), None, None))
         self.assertIsNone(value["content"])
         self.assertFalse(api.events)
         absent[0] = False
