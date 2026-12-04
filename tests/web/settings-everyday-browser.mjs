@@ -1,5 +1,5 @@
 import './composer-test-helpers.mjs';
-import {openSettingsPage,openSettingsDialog} from '../../.build/web-client/tests/browser-settings.mjs';
+import {openSettingsPage,openSettingsDialog,openPhoneNotificationSettings} from '../../.build/web-client/tests/browser-settings.mjs';
 import {settingsSections} from '../../.build/web-client/src/settings-navigation.js';
 import {spawn} from 'node:child_process';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -48,7 +48,9 @@ try{
  await composer.fill('Keep this while I connect AI');await savedDraft;
  await openSettingsPage(page,'ai-connections');
  assert.equal(await page.locator('.a-settings-sidebar>button').count(),settingsSections.length);
- await expect(page.locator('.a-settings-sidebar').getByRole('button',{name:'Workspaces',exact:true})).toBeVisible();
+ // The sidebar lists the six destinations. Workspaces is a page of General; the
+ // all-pages loop below opens it from there.
+ await expect(page.locator('.a-settings-sidebar').getByRole('button',{name:'General',exact:true})).toBeVisible();
  assert.equal(await page.locator('.a-settings-sidebar').getByText('Bundles & modules',{exact:true}).count(),0);
  const preferred=page.locator('.a-settings-page-content:not([hidden])').getByLabel('Preferred chat connection',{exact:true});
  await expect(preferred).toBeVisible();
@@ -127,12 +129,23 @@ try{
  assert.equal(await notification.locator('..').getAttribute('open'),null);await notification.click();
  await page.getByRole('checkbox',{name:'Include a response preview'}).check();await page.waitForFunction(()=>window.amplifier.getState().notificationSettings.preview===true);
  await page.getByText('Server & account',{exact:true}).click();await page.getByLabel(/^Access token/).fill('notification-private-fixture');await openSettingsPage(page,'privacy');await openSettingsPage(page,'notifications');
- await page.getByText('Set up phone notifications',{exact:true}).click();await page.getByText('Server & account',{exact:true}).click();assert.equal(await page.getByLabel(/^Access token/).inputValue(),'notification-private-fixture');assert.ok(!JSON.stringify(await state()).includes('notification-private-fixture'));
+ // Settings keeps an unfinished page as it was left, so both disclosures may still
+ // be open on return. The client's helper opens only what is closed.
+ await openPhoneNotificationSettings(page);assert.equal(await page.getByLabel(/^Access token/).inputValue(),'notification-private-fixture');assert.ok(!JSON.stringify(await state()).includes('notification-private-fixture'));
  let layouts=0;
+ // Chat & input offers "Suggested messages · Advanced settings" through its
+ // "Advanced settings" button. That button names no destination, so the client's
+ // openSettingsPage finds no control for it there. Take the button a person takes.
+ const openDestination=async destination=>{
+  if(destination!=='suggestion-advanced')return openSettingsPage(page,destination);
+  await openSettingsPage(page,'chat-input');
+  await page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Advanced settings',exact:true}).click();
+  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','suggestion-advanced');
+ };
  for(const width of [320,390,736,1280]){
   await page.setViewportSize({width,height:920});
   for(const section of settingsSections)for(const [id] of section.pages){
-   await openSettingsPage(page,id);
+   await openDestination(id);
    await expect(page.locator('.a-settings-page-content:not([hidden])')).toBeVisible();
    assert.ok(await page.locator('.a-settings-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} overflow at ${width}`);
    assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} dialog overflow at ${width}`);layouts++;
