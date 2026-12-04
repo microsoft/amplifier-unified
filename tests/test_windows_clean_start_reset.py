@@ -362,7 +362,7 @@ def native_discriminator(record_property):
     assert sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 13)
     api = windows_files._API()
     root = windows_files.address(Path.home() / ('.unified-reset-discriminator-' + uuid.uuid4().hex))
-    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-created',
+    report = {'powerCutQualified': False, 'resetEnabled': False, 'cleanup': 'not-attempted',
               'python': sys.version, 'windows': tuple(sys.getwindowsversion())}
     try:
         with _ordinary_token(api) as token:
