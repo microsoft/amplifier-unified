@@ -48,6 +48,25 @@ async def settled_thread(function, *args, **kwargs):
     return result
 
 
+def unfinished(app, identity):
+    # A finished task stays registered until the loop runs its done callback,
+    # one turn after the task ends. Only an unfinished task is a running
+    # operation; the key alone is not.
+    task = getattr(app, '_test_setup_tasks', {}).get(identity)
+    return task is not None and not task.done()
+
+
+def track(app, identity, task):
+    tasks = getattr(app, '_test_setup_tasks', None)
+    if tasks is None:
+        tasks = app._test_setup_tasks = {}
+    tasks[identity] = task
+    # Setup and its cleanup share one operation ID. A finished task's callback
+    # can run after the next task registered under that ID, so it releases
+    # only its own registration.
+    task.add_done_callback(lambda done: tasks.pop(identity, None) if tasks.get(identity) is done else None)
+
+
 def definitions(schema, string):
     fields = {'workspaceId': string(100), 'sessionId': string(200),
               'requestId': {**string(200), 'minLength': 1},
@@ -288,7 +307,7 @@ async def read(app):
             pass
         else:
             try:
-                if record['id'] not in getattr(app, '_test_setup_tasks', {}):
+                if not unfinished(app, record['id']):
                     record.update(state='outcome_unknown', detail='Setup was interrupted. Its retained resources were not replayed. Inspect the saved setup result before starting again.', updatedAt=time.time())
                     # Passive observation reports uncertainty without rewriting the original receipt.
             finally:
@@ -319,7 +338,7 @@ async def request(app, args, actor, guard=None, *, authority=None, origin=None):
     if existing:
         if existing['intent'] != intent or not same_owner(existing, args, actor, authority, origin):
             raise ValueError('This setup request identity already belongs to another intent.')
-        if existing['state'] in {'outcome_unknown', 'failed'} and not existing.get('cleanup') and existing.get('candidateConfiguration') and prepared(existing) and identity not in getattr(app, '_test_setup_tasks', {}):
+        if existing['state'] in {'outcome_unknown', 'failed'} and not existing.get('cleanup') and existing.get('candidateConfiguration') and prepared(existing) and not unfinished(app, identity):
             existing = await complete_retained(app, path, existing, guard, actor=actor, authority=authority, origin=origin)
         observed = await readiness(app, force=True)
         if authority is not None and guard:
@@ -350,12 +369,7 @@ async def request(app, args, actor, guard=None, *, authority=None, origin=None):
             record['authority'] = authority
         write_json(path, record)
         write_json(folder / 'latest.json', {'id': identity})
-        tasks = getattr(app, '_test_setup_tasks', None)
-        if tasks is None:
-            tasks = app._test_setup_tasks = {}
-        task = asyncio.create_task(_run(app, record, lock, guard), name='test-runner-setup-' + identity)
-        tasks[identity] = task
-        task.add_done_callback(lambda _: tasks.pop(identity, None))
+        track(app, identity, asyncio.create_task(_run(app, record, lock, guard), name='test-runner-setup-' + identity))
         return {'operation': public(record), 'duplicate': False}
     except BaseException:
         lock.release()
@@ -782,8 +796,7 @@ async def reconcile(app, args, actor, guard=None, *, authority=None, origin=None
     path, record = original(app, args, actor, authority=authority, origin=origin)
     if guard:
         await guard()
-    tasks = getattr(app, '_test_setup_tasks', {})
-    if record['id'] in tasks:
+    if unfinished(app, record['id']):
         return {'operation': public(record), 'active': True}
     observed = await readiness(app, force=True)
     if record.get('candidateConfiguration') and prepared(record) and read_json(Path(app.data_dir) / 'test-environments.json') == record['candidateConfiguration'] and observed['status'] == 'ready':
@@ -823,12 +836,7 @@ async def cleanup(app, args, actor, guard=None, *, authority=None, origin=None):
         if authority is not None or origin in {'ui', 'user'}:
             record['cleanup'].update(actor={**actor, **({'origin': origin} if origin else {})}, authority=authority)
         write_json(path, record)
-        tasks = getattr(app, '_test_setup_tasks', None)
-        if tasks is None:
-            tasks = app._test_setup_tasks = {}
-        task = asyncio.create_task(_cleanup(app, record, path, lock, guard))
-        tasks[record['id']] = task
-        task.add_done_callback(lambda _: tasks.pop(record['id'], None))
+        track(app, record['id'], asyncio.create_task(_cleanup(app, record, path, lock, guard)))
         return {'operation': public(record)}
     except BaseException:
         lock.release()

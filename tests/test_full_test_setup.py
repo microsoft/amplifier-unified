@@ -175,6 +175,95 @@ async def test_later_full_child_observes_and_cleans_original_unknown_setup(mount
     assert len(effects) == 2 and backend.calls == ['probe']
 
 
+async def unknown_system_setup(app, backend):
+    source = app.state['sessions'][0]
+    await save(app)
+    source['collaborationGeneration']['terminal'] = True
+    backend.unknown = True
+    args = arguments(app, source)
+    await app.dispatch('workspace.environments.setup', args, origin='system', caller_session_id=source['id'])
+    args.pop('backend')
+    return source, args, {'origin': 'system', 'caller_session_id': source['id']}
+
+
+def held_cleanup(monkeypatch):
+    """Keep the cleanup task at its last observation until the test releases it."""
+    reached, release, effects = threading.Event(), threading.Event(), []
+
+    def observe(app, row):
+        if effects:
+            reached.set()
+            assert release.wait(5)
+        return {'backend': 'docker', 'absent': bool(effects), 'prefix': ['controlled-docker'],
+                'probe': {'name': 'owned-probe'}, 'observedResources': ['probe']}
+
+    monkeypatch.setattr(setup, 'observe_partial', observe)
+    monkeypatch.setattr(setup, 'command', lambda argv, **kw: effects.append(argv) or '')
+    return SimpleNamespace(reached=reached, release=release, effects=effects)
+
+
+async def ended(task):
+    # Resume in the loop turn in which the task ends. Its done callbacks are
+    # queued for the following turn, so none of them has run yet.
+    while not task.done():
+        await asyncio.sleep(0)
+
+
+async def test_reconcile_waits_for_an_unfinished_cleanup_task_not_for_its_registration(app, backend, monkeypatch):
+    source, args, system = await unknown_system_setup(app, backend)
+    original = await settle(app)
+    assert original['state'] == 'outcome_unknown'
+    held = held_cleanup(monkeypatch)
+    await app.dispatch('workspace.environments.setup.cleanup', args, **system)
+    task = app._test_setup_tasks[original['id']]
+    assert await asyncio.to_thread(held.reached.wait, 5)
+    # While cleanup runs, an observation is refused and records nothing.
+    busy = await app.dispatch('workspace.environments.setup.reconcile', args, **system)
+    assert busy['result']['active'] is True and 'readiness' not in busy['result']
+    assert not task.done() and 'reconciliation' not in record(app)
+    held.release.set()
+    await ended(task)
+    # Cleanup has ended and its owner has not released it yet: the registry
+    # still lists the finished task.
+    assert app._test_setup_tasks.get(original['id']) is task
+    observed = await app.dispatch('workspace.environments.setup.reconcile', args, **system)
+    latest = record(app)
+    assert 'active' not in observed['result'] and observed['result']['operation']['state'] == 'recovered'
+    assert latest['reconciliation']['actor'] == {'sessionId': source['id'], 'principal': None,
+                                                'origin': 'system', 'generationId': None}
+    assert latest['state'] == 'recovered' and latest['originalState'] == 'outcome_unknown'
+    assert latest['actor'] == original['actor'] and latest['authority'] == original['authority']
+    assert latest['cleanup']['state'] == 'completed' and latest['cleanup']['resourcesAbsent']
+    assert [command[-2:] for command in held.effects] == [['stop', 'owned-probe'], ['rm', 'owned-probe']]
+    assert backend.calls == ['probe']
+    backend.installed.assert_awaited_once()
+
+
+async def test_finished_setup_task_releases_only_its_own_registration(app, backend, monkeypatch):
+    source, args, system = await unknown_system_setup(app, backend)
+    identity, first = next(iter(app._test_setup_tasks.items()))
+    callbacks = []
+    first.add_done_callback(callbacks.append)  # queued behind the owner's release of the first task
+    held = held_cleanup(monkeypatch)
+    await ended(first)
+    assert record(app)['state'] == 'outcome_unknown'
+    # Cleanup takes the same operation ID before the loop has run the
+    # callbacks of the finished setup task.
+    await app.dispatch('workspace.environments.setup.cleanup', args, **system)
+    second = app._test_setup_tasks[identity]
+    assert second is not first and not callbacks
+    assert await asyncio.to_thread(held.reached.wait, 5)
+    assert callbacks == [first]
+    assert app._test_setup_tasks.get(identity) is second and not second.done()
+    busy = await app.dispatch('workspace.environments.setup.reconcile', args, **system)
+    assert busy['result']['active'] is True
+    held.release.set()
+    retained = await settle(app)
+    assert retained['state'] == 'recovered' and retained['cleanup']['state'] == 'completed'
+    assert [command[-2:] for command in held.effects] == [['stop', 'owned-probe'], ['rm', 'owned-probe']]
+    assert not app._test_setup_tasks and backend.calls == ['probe']
+
+
 @pytest.mark.parametrize('initiator', ['root', 'child'])
 @pytest.mark.parametrize('revoked', [False, True])
 async def test_ui_recovers_same_conversation_full_setup_after_actor_or_mode_changes(
