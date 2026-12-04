@@ -24,7 +24,7 @@ from . import update_diagnostics as diagnostics
 
 
 FAILURE_PHASES = {"validate", "resolve", "prepare", "discover", "plan", "confirm", "install", "result-write",
-                  "remove-plan", "remove", "remove-observe", "observe"}
+                  "remove-plan", "remove", "remove-observe", "observe", "start"}
 REMOVE_ACTIONS = {"remove-plan", "remove", "remove-observe", "observe"}
 
 
@@ -62,14 +62,20 @@ def _write_new(path, value, *, directory=None):
         output.write("\n")
 
 
-def _backend(python, request, request_path):
+def _backend(python, request, request_path, *, operation_mode=False):
+    if operation_mode:
+        _operation_request_value(request)
     _write_new(request_path, request)
     # -I ignores source/Python environment injection; -B leaves sealed bytes
     # untouched. The selected runtime's site-packages supplies all dependencies.
     # The backend owns phase deadlines and recovery. An outer deadline can kill
     # that owner between valid phases while its installation child keeps running.
     command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_online_setup"]
-    if request.get("action") in REMOVE_ACTIONS:
+    if operation_mode:
+        # Old selected code must refuse this mode before interpreting observe
+        # as removal or an explicit Start as another installation request.
+        command.append("--operation-mode")
+    elif request.get("action") in REMOVE_ACTIONS:
         # An older downloaded backend must reject removal before it can enter
         # its ordinary installation flow or reinterpret a saved operation.
         command.append("--remove-mode")
@@ -197,19 +203,45 @@ def _remove_request_value(value, *, observe_only=False):
     return value
 
 
-@contextmanager
+def _operation_request_value(value):
+    """Only the original Setup handle can be observed or explicitly started."""
+    if (not isinstance(value, dict) or set(value) != {"schemaVersion", "action", "operation"}
+            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+            or not isinstance(value.get("action"), str) or value["action"] not in {"observe", "start"}):
+        raise ValueError("Choose observation or Start for the original saved setup operation.")
+    operation = value["operation"]
+    if (not isinstance(operation, dict) or set(operation) != {"id", "root"}
+            or not isinstance(operation.get("id"), str)
+            or not re.fullmatch("[a-f0-9]{32}", operation["id"])):
+        raise ValueError("Choose the original saved setup operation.")
+    root = operation["root"]
+    if not isinstance(root, str) or not Path(root).is_absolute() or any(ord(c) < 32 or ord(c) == 127 for c in root):
+        raise ValueError("Choose the original absolute Amplifier installation folder.")
+    return value
+
+
 def _remove_request_file(path):
+    return _private_request_file(path)
+
+
+def _operation_request_file(path):
+    return _private_request_file(path, operation_mode=True)
+
+
+@contextmanager
+def _private_request_file(path, *, operation_mode=False):
     """Pin one bounded private request through runtime acquisition and dispatch."""
+    purpose = "operation" if operation_mode else "removal"
     if os.name != "posix" or sys.platform not in {"linux", "darwin"}:
-        raise ValueError("Use this computer's native Amplifier removal entry.")
+        raise ValueError(f"Use this computer's native Amplifier {purpose} entry.")
     path = Path(path)
     if not path.is_absolute():
-        raise ValueError("Choose an absolute private removal request file.")
+        raise ValueError(f"Choose an absolute private {purpose} request file.")
     path = path.parent.resolve(strict=True) / path.name
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size > 128 * 1024):
-        raise ValueError("The removal request must be one private file owned by this account.")
+        raise ValueError(f"The {purpose} request must be one private file owned by this account.")
     def stamp(item):
         return (item.st_dev, item.st_ino, item.st_mode, item.st_uid, item.st_nlink,
                 item.st_size, item.st_mtime_ns, item.st_ctime_ns)
@@ -218,19 +250,51 @@ def _remove_request_file(path):
     with os.fdopen(fd, "rb") as stream:
         def read():
             if stamp(os.fstat(stream.fileno())) != witness:
-                raise ValueError("The removal request changed. Keep the original result for inspection.")
+                raise ValueError(f"The {purpose} request changed. Keep the original result for inspection.")
             stream.seek(0)
             raw = stream.read(128 * 1024 + 1)
             if (len(raw) > 128 * 1024 or stamp(os.fstat(stream.fileno())) != witness
                     or stamp(path.lstat()) != witness or path.resolve(strict=True) != path):
-                raise ValueError("The removal request changed. Keep the original result for inspection.")
+                raise ValueError(f"The {purpose} request changed. Keep the original result for inspection.")
             return raw
         raw = read()
-        value = _remove_request_value(channels.decode(raw))
+        value = channels.decode(raw)
+        (_operation_request_value if operation_mode else _remove_request_value)(value)
         def check():
             if read() != raw:
-                raise ValueError("The removal request changed. Keep the original result for inspection.")
+                raise ValueError(f"The {purpose} request changed. Keep the original result for inspection.")
         yield value, check
+
+
+def operation(args):
+    """Observe or explicitly start through the same verified Setup owner."""
+    if (os.name != "posix" or sys.platform not in {"linux", "darwin"}
+            or os.getuid() == 0):
+        raise ValueError("Use Amplifier setup as the account that owns this installation.")
+    if (args.yes or args.repair or args.adopt_existing or args.make_shared_private
+            or args.no_start or args.no_open or args.native_client or args.windows_desktop
+            or args.windows_desktop_sha256 or args._expected_home is not None
+            or args.destination is not None or args.confirm_pipe or not args.json):
+        raise ValueError("Use the original operation request and JSON result without installation or removal options.")
+    if args.result_file is None or os.path.lexists(args.result_file):
+        raise ValueError("Choose a new setup result file; earlier results are kept.")
+    with _operation_request_file(args.operation_request) as (request, check):
+        return _operation(args, request, check)
+
+
+def _operation(args, request, check):
+    args._phase = "resolve"
+    selection = channels.resolve(args.channel or channels.DEFAULT)
+    args._phase = "prepare"
+    temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
+        folder = Path(temporary)
+        candidate = folder / "candidate-0"
+        candidate.mkdir(mode=0o700)
+        _, prepared = _prepare(selection, candidate)
+        check()
+        args._phase = request["action"]
+        return _backend(prepared["python"], request, folder / "request.json", operation_mode=True)
 
 
 def _remove_decision(token, planned):
@@ -570,6 +634,7 @@ def main(argv=None, *, expected_home=None):
     removal = parser.add_mutually_exclusive_group()
     removal.add_argument("--remove", action="store_true", help=argparse.SUPPRESS)
     removal.add_argument("--remove-request", type=Path, help=argparse.SUPPRESS)
+    removal.add_argument("--operation-request", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if expected_home is not None and args.existing_home is not None:
         parser.error("Choose one existing installation to repair.")
@@ -588,7 +653,10 @@ def _complete(args):
         if args.result_file and not args.result_file.is_absolute():
             raise ValueError("The setup result file must be an absolute path.")
         args._pipe_result_directory = _pipe_mode(args)
-        result = remove(args) if args.remove or args.remove_request is not None else install(args)
+        if args.operation_request is not None:
+            result = operation(args)
+        else:
+            result = remove(args) if args.remove or args.remove_request is not None else install(args)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         result = {"schemaVersion": 1, "ok": False, "status": "failed",
                   "failurePhase": args._phase, **diagnostics.exception_facts(error),
