@@ -43,7 +43,10 @@ def test_release_workflow_requires_and_retains_native_evidence():
     assert commands[1][0][1:] == ['scripts/check_goal_peer_junit.py', str(output / 'results.xml')]
     upload = next(step for step in steps if step.get("with", {}).get("name") == "goal-peer-regression")
     assert upload["if"] == "always()" and upload["with"]["if-no-files-found"] == "error"
-    assert upload['with']['path'] == '${{ runner.temp }}/runtime-checks/goal-peer'
+    assert upload['with']['path'].splitlines() == [
+        '${{ runner.temp }}/runtime-checks/goal-peer/results.xml',
+        '${{ runner.temp }}/runtime-checks/goal-peer/traces',
+    ]
     graph = next(step for step in steps if step.get('name') == 'Record the unchanged runtime graph and selected candidate')
     assert steps.index(gate) < steps.index(graph) and 'if' not in graph
 
