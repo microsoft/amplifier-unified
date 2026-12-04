@@ -782,9 +782,156 @@ def session_of(name, tries=3):
     raise AssertionError("Windows did not list the desktop sessions: " + json.dumps(listing[-500:]))
 
 
+def rdp_session_facts(listing):
+    """Keep session ID/state/kind only; no user or machine names from qwinsta."""
+    need(isinstance(listing, str) and len(listing) <= 8192, "The RDP session listing exceeded its bound")
+    lines = listing.splitlines()
+    header = next((line for line in lines if "USERNAME" in line and "STATE" in line), None)
+    need(header is not None and len(lines) <= 34, "The RDP session listing is unavailable or too large")
+    user, state = header.index("USERNAME"), header.index("STATE")
+    rows = []
+    for line in lines[lines.index(header) + 1:]:
+        if not line.strip():
+            continue
+        fields, status = line[user:state].split(), line[state:].split()
+        need(fields and fields[-1].isdigit() and status, "The RDP session row is malformed")
+        kind = line[:user].strip(" >")
+        rows.append({"id": int(fields[-1]),
+                     "kind": "console" if kind == "console" else "rdp" if kind.startswith("rdp-tcp") else "other",
+                     "state": status[0] if status[0] in {"Active", "Disc", "Listen", "Idle", "Conn", "Down", "Init"}
+                     else "other"})
+    return rows
+
+
+def rdp_preflight():
+    """Observe the current listener/policy/session facts without configuring RDP."""
+    result = powershell(r"""
+$ErrorActionPreference = 'Stop'
+$server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+function Number($path, $name) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    $key = Get-Item -LiteralPath $path
+    if ($key.GetValueNames() -notcontains $name) { return $null }
+    if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { throw 'Unexpected RDP value type.' }
+    return [long]$key.GetValue($name)
+}
+$service = Get-CimInstance Win32_Service -Filter "Name='TermService'"
+if ($null -eq $service) { throw 'RDP service identity unavailable.' }
+$port = Number "$server\WinStations\RDP-Tcp" 'PortNumber'
+$listeners = @()
+if ($null -ne $port) {
+    $listeners = @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $port |
+        Select-Object -First 9 | ForEach-Object {
+            $address = if ($_.LocalAddress -in @('0.0.0.0', '::', '127.0.0.1', '127.0.0.2', '::1')) { $_.LocalAddress } else { 'other' }
+            @{address=$address; port=[int]$_.LocalPort; pid=[int]$_.OwningProcess}
+        })
+}
+@{denyConnections=(Number $server 'fDenyTSConnections'); policyDenyConnections=(Number $policy 'fDenyTSConnections');
+  nlaRequired=(Number "$server\WinStations\RDP-Tcp" 'UserAuthentication'); port=$port;
+  service=@{running=($service.State -eq 'Running'); pid=[int]$service.ProcessId}; listeners=$listeners} |
+    ConvertTo-Json -Depth 5 -Compress
+""", {}, timeout=20)
+    value = result.get("json")
+    fields = {"denyConnections", "policyDenyConnections", "nlaRequired", "port", "service", "listeners"}
+    need(result.get("exitCode") == 0 and isinstance(value, dict) and set(value) == fields,
+         "The bounded RDP service/policy read failed")
+    need(all(value[name] is None or type(value[name]) is int for name in
+             ("denyConnections", "policyDenyConnections", "nlaRequired", "port")), "Invalid RDP policy facts")
+    service, listeners = value["service"], value["listeners"]
+    need(isinstance(service, dict) and set(service) == {"running", "pid"}
+         and type(service["running"]) is bool and type(service["pid"]) is int,
+         "Invalid RDP service identity")
+    need(isinstance(listeners, list) and len(listeners) <= 8 and all(
+        isinstance(row, dict) and set(row) == {"address", "port", "pid"}
+        and row["address"] in {"0.0.0.0", "::", "127.0.0.1", "127.0.0.2", "::1", "other"}
+        and type(row["port"]) is int and type(row["pid"]) is int for row in listeners), "Invalid RDP listener facts")
+    listing = execute([system("qwinsta.exe")], timeout=10)
+    need(listing["exitCode"] == 0, "The current RDP session read failed")
+    value["sessions"] = rdp_session_facts(listing["stdout"])
+    value["runnerToken"] = token_facts()
+    return value
+
+
+def rdp_preflight_admitted(value):
+    # The fixture uses the default IPv4 loopback port. A configured value alone
+    # is not evidence of a live listener; these facts still do not prove login.
+    return (value["denyConnections"] == 0 and value["policyDenyConnections"] in (None, 0)
+            and value["port"] == 3389 and value["service"]["running"] is True
+            and value["service"]["pid"] > 0 and any(
+                row["address"] in {"0.0.0.0", "127.0.0.2"} and row["port"] == 3389
+                and row["pid"] == value["service"]["pid"] for row in value["listeners"]))
+
+
+RDP_EVENT_CHANNELS = ("Microsoft-Windows-TerminalServices-ClientActiveXCore/Operational",
+                      "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational",
+                      "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational")
+RDP_EVENT_NUMBERS = {"Reason", "ReasonCode", "ErrorCode", "Status", "StatusCode", "SessionID", "SessionId",
+                     "DisconnectReason", "ExtendedDisconnectReason"}
+
+
+def rdp_failure_events(began, ended):
+    """Fixed channels and numeric outcomes only; no message, account or credential data."""
+    need(type(began) is int and type(ended) is int and 0 <= ended - began <= 300000,
+         "The original RDP event interval is invalid")
+    result = powershell(r"""
+$ErrorActionPreference = 'Stop'
+$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$channels = @('Microsoft-Windows-TerminalServices-ClientActiveXCore/Operational',
+              'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational',
+              'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational')
+$names = @('Reason', 'ReasonCode', 'ErrorCode', 'Status', 'StatusCode', 'SessionID', 'SessionId',
+           'DisconnectReason', 'ExtendedDisconnectReason')
+$rows = foreach ($channel in $channels) {
+    $status = 'read'; $entries = @(); $more = $false
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName=$channel;
+            StartTime=[DateTimeOffset]::FromUnixTimeMilliseconds($p.began).UtcDateTime;
+            EndTime=[DateTimeOffset]::FromUnixTimeMilliseconds($p.ended).UtcDateTime} -MaxEvents 17)
+        $more = $events.Count -gt 16
+        $entries = @($events | Select-Object -First 16 | ForEach-Object {
+            $event = $_; $numbers = @{}; [xml]$xml = $event.ToXml()
+            foreach ($data in @($xml.Event.EventData.Data)) {
+                $name = [string]$data.Name; $raw = [string]$data.'#text'
+                if ($name -cin $names -and $raw -cmatch '^(0x[0-9a-fA-F]{1,8}|[0-9]{1,10})$') {
+                    $number = if ($raw.StartsWith('0x')) { [Convert]::ToUInt32($raw.Substring(2), 16) } else { [uint32]$raw }
+                    $numbers[$name] = [long]$number
+                }
+            }
+            @{id=[int]$event.Id; record=[long]$event.RecordId; level=[int]$event.Level;
+              atUnixMs=([DateTimeOffset]$event.TimeCreated).ToUnixTimeMilliseconds(); numbers=$numbers}
+        })
+    } catch {
+        $status = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'empty' } else { 'unavailable' }
+    }
+    @{channel=$channel; status=$status; truncated=$more; entries=$entries}
+}
+ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress
+""", {"began": began, "ended": ended}, timeout=20)
+    rows = result.get("json")
+    need(result.get("exitCode") == 0 and isinstance(rows, list) and len(rows) == 3,
+         "The bounded RDP event read failed")
+    need(len(json.dumps(rows)) <= 32768, "RDP event facts exceeded their byte bound")
+    for row, channel in zip(rows, RDP_EVENT_CHANNELS, strict=True):
+        need(isinstance(row, dict) and set(row) == {"channel", "status", "truncated", "entries"}
+             and row["channel"] == channel and row["status"] in {"read", "empty", "unavailable"}
+             and type(row["truncated"]) is bool and isinstance(row["entries"], list)
+             and len(row["entries"]) <= 16, "Invalid RDP event channel facts")
+        for event in row["entries"]:
+            need(isinstance(event, dict) and set(event) == {"id", "record", "level", "atUnixMs", "numbers"}
+                 and all(type(event[k]) is int and event[k] >= 0 for k in ("id", "record", "level", "atUnixMs"))
+                 and began <= event["atUnixMs"] <= ended and isinstance(event["numbers"], dict)
+                 and set(event["numbers"]) <= RDP_EVENT_NUMBERS
+                 and all(type(n) is int and 0 <= n < 2 ** 32 for n in event["numbers"].values()),
+                 "Invalid RDP numeric event facts")
+    return rows
+
+
 def sign_in(name, password):
     """A Remote Desktop sign-in of the user to this same computer. Returns the viewer and the session number."""
     import winreg
+    diagnostic = foreground_diagnostic(saved("prepared.json") or {})
+    began, viewer, record = time.time(), None, None
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Terminal Server Client") as key:
         # The viewer of the runner's own account must not ask about this
         # computer's own certificate: no person answers there.
@@ -801,7 +948,8 @@ def sign_in(name, password):
         viewer = subprocess.Popen([str(system("mstsc.exe")), "/v:" + DESKTOP, "/w:1024", "/h:768"])
         try:
             # While `viewer` is held here, Windows gives its number to no other process.
-            save("viewers.json", (saved("viewers.json") or []) + [process_record(viewer.pid)])
+            record = process_record(viewer.pid)
+            save("viewers.json", (saved("viewers.json") or []) + [record])
         except BaseException:
             viewer.kill()  # The cleanup step ends recorded viewers only.
             raise
@@ -815,6 +963,21 @@ def sign_in(name, password):
                 break
         raise RuntimeError("The Remote Desktop sign-in did not give the user a desktop session. Session: "
                            + json.dumps(session) + ". The viewer's windows: " + json.dumps(windows_of(viewer.pid)))
+    except BaseException:
+        if diagnostic:
+            # Read only this original interval. Diagnostic failure never changes
+            # the original sign-in outcome or makes another connection attempt.
+            try:
+                facts = {"process": record, "exitCode": viewer.poll() if viewer is not None else None,
+                         "beganUnixMs": int(began * 1000), "endedUnixMs": int(time.time() * 1000)}
+                try:
+                    facts["events"] = rdp_failure_events(facts["beganUnixMs"], facts["endedUnixMs"])
+                except Exception as error:
+                    facts["eventReadErrorType"] = type(error).__name__
+                save("rdp-admission-failure.json", facts)
+            except Exception:
+                pass
+        raise
     finally:
         forget()
 
@@ -1438,6 +1601,10 @@ def run_foreground(prepared):
     try:
         report["platform"] = foreground_platform()
         stage, exchange = Path(prepared["stage"]), Path(prepared["exchange"])
+        report["rdpPreflight"] = rdp_preflight()
+        save("rdp-preflight.json", report["rdpPreflight"])
+        need(rdp_preflight_admitted(report["rdpPreflight"]),
+             "The read-only RDP preflight does not admit an account or connection attempt")
         name, password, sid, viewer, session = create_signed_in_account(prepared, report)
         del password
         report["foreground"] = in_session(sid, prepared["python"], "foreground", stage, exchange, timeout=180)

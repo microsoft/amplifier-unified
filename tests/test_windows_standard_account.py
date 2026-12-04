@@ -325,6 +325,7 @@ def test_foreground_case_uses_one_phase_and_confirms_exit_before_signout(case, m
     monkeypatch.setattr(case, "saved", saved.get)
     monkeypatch.setattr(case, "save", lambda key, value: saved.__setitem__(key, value))
     monkeypatch.setattr(case, "foreground_platform", lambda: ARM_PLATFORM)
+    monkeypatch.setattr(case, "rdp_preflight", rdp_facts)
     monkeypatch.setattr(case, "create_signed_in_account", lambda *a: ("owned", "unused-password", "sid", "viewer", 1))
     def in_session(sid, python, name, *args, timeout):
         calls.append(("phase", sid, name, timeout)); return phase
@@ -724,6 +725,149 @@ SESSIONS = """ SESSIONNAME               USERNAME                 ID  STATE   TY
  31c5ce94259d4006a9e4                            65536  Listen
  rdp-tcp                                         65537  Listen
 """
+
+
+def rdp_facts():
+    return {"denyConnections": 0, "policyDenyConnections": None, "nlaRequired": 1, "port": 3389,
+            "service": {"running": True, "pid": 789},
+            "listeners": [{"address": "0.0.0.0", "port": 3389, "pid": 789}]}
+
+
+@pytest.mark.parametrize("change", [
+    {"denyConnections": 1}, {"denyConnections": None}, {"policyDenyConnections": 1}, {"port": 3390},
+    {"service": {"running": False, "pid": 789}}, {"service": {"running": True, "pid": 0}},
+    {"listeners": []}, {"listeners": [{"address": "127.0.0.1", "port": 3389, "pid": 789}]},
+    {"listeners": [{"address": "::", "port": 3389, "pid": 789}]},
+    {"listeners": [{"address": "0.0.0.0", "port": 3390, "pid": 789}]},
+    {"listeners": [{"address": "0.0.0.0", "port": 3389, "pid": 999}]},
+])
+def test_rdp_preflight_requires_enabled_server_and_exact_live_loopback_listener(case, change):
+    assert case.rdp_preflight_admitted(rdp_facts())
+    assert not case.rdp_preflight_admitted({**rdp_facts(), **change})
+    explicit = rdp_facts()
+    explicit["listeners"][0]["address"] = "127.0.0.2"
+    explicit["policyDenyConnections"] = 0
+    assert case.rdp_preflight_admitted(explicit)
+
+
+def test_rdp_preflight_reads_only_existing_listener_policy_sessions_and_runner_token(case, monkeypatch):
+    scripts, commands = [], []
+    def read(script, data, timeout):
+        scripts.append(script)
+        assert data == {} and timeout == 20
+        return {"exitCode": 0, "json": rdp_facts()}
+    monkeypatch.setattr(case, "powershell", read)
+    monkeypatch.setattr(case, "system", lambda name: name)
+    monkeypatch.setattr(case, "execute", lambda argv, timeout: commands.append((argv, timeout)) or
+                        {"exitCode": 0, "stdout": SESSIONS})
+    monkeypatch.setattr(case, "token_facts", lambda: {"desktopSession": 2})
+    result = case.rdp_preflight()
+    assert result["sessions"] == [{"id": 0, "kind": "other", "state": "Disc"},
+                                  {"id": 1, "kind": "rdp", "state": "Active"},
+                                  {"id": 2, "kind": "console", "state": "Active"},
+                                  {"id": 65536, "kind": "other", "state": "Listen"},
+                                  {"id": 65537, "kind": "rdp", "state": "Listen"}]
+    assert result["runnerToken"] == {"desktopSession": 2}
+    assert "runneradmin" not in json.dumps(result) and "amp-std" not in json.dumps(result)
+    assert commands == [(["qwinsta.exe"], 10)]
+    assert len(scripts) == 1 and "Select-Object -First 9" in scripts[0]
+    for mutation in ("Set-", "New-", "Enable-", "Start-Service", "Stop-Service", "Remove-", "Invoke-"):
+        assert mutation not in scripts[0]
+
+
+@pytest.mark.parametrize("change", [
+    {"account": "private-name"}, {"denyConnections": "0"}, {"nlaRequired": True},
+    {"service": {"running": True, "pid": 1, "name": "private-name"}},
+    {"listeners": [{"address": "10.0.0.1", "port": 3389, "pid": 789}]},
+    {"listeners": rdp_facts()["listeners"] * 9},
+])
+def test_rdp_preflight_refuses_unexpected_facts_before_any_later_read(case, monkeypatch, change):
+    monkeypatch.setattr(case, "powershell", lambda *a, **k: {"exitCode": 0, "json": {**rdp_facts(), **change}})
+    monkeypatch.setattr(case, "execute", lambda *a, **k: pytest.fail("No later read"))
+    with pytest.raises(AssertionError):
+        case.rdp_preflight()
+
+
+@pytest.mark.parametrize("listing", ["no heading", SESSIONS * 7, "x" * 8193,
+                                     SESSIONS.replace("1  Active", "x  Active")])
+def test_rdp_session_diagnostics_refuse_unavailable_malformed_or_excessive_lists(case, listing):
+    with pytest.raises(AssertionError):
+        case.rdp_session_facts(listing)
+
+
+def test_foreground_refuses_before_account_or_connection_when_rdp_preflight_fails(case, monkeypatch):
+    prepared = {**foreground_prepared(), "stage": "stage", "exchange": "exchange", "python": "python"}
+    files = {}
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", lambda key, value: files.__setitem__(key, value))
+    monkeypatch.setattr(case, "foreground_platform", lambda: ARM_PLATFORM)
+    monkeypatch.setattr(case, "rdp_preflight", lambda: {**rdp_facts(), "listeners": []})
+    monkeypatch.setattr(case, "create_signed_in_account", lambda *a: pytest.fail("No account or sign-in"))
+    monkeypatch.setattr(case, "sign_out", lambda *a: pytest.fail("No account was admitted"))
+    assert case.run_foreground(prepared) is False
+    assert files["rdp-preflight.json"]["listeners"] == []
+    assert files["result.json"]["status"] == "FAIL" and "account" not in files["result.json"]
+
+
+def rdp_events(case):
+    event = {"id": 1024, "record": 17, "level": 4, "atUnixMs": 1500, "numbers": {"ReasonCode": 5}}
+    return [{"channel": channel, "status": "read", "truncated": False, "entries": [dict(event)]}
+            for channel in case.RDP_EVENT_CHANNELS]
+
+
+def test_rdp_failure_events_are_fixed_interval_numeric_only_and_read_only(case, monkeypatch):
+    scripts = []
+    def read(script, data, timeout):
+        scripts.append(script)
+        assert data == {"began": 1000, "ended": 2000} and timeout == 20
+        return {"exitCode": 0, "json": rdp_events(case)}
+    monkeypatch.setattr(case, "powershell", read)
+    assert case.rdp_failure_events(1000, 2000) == rdp_events(case)
+    assert len(scripts) == 1 and "-MaxEvents 17" in scripts[0] and "Select-Object -First 16" in scripts[0]
+    assert "-cin $names" in scripts[0] and "[uint32]$raw" in scripts[0]
+    assert ".Message" not in scripts[0] and "wevtutil" not in scripts[0]
+    for mutation in ("Set-", "New-", "Enable-", "Start-Service", "Stop-Service", "Remove-", "Invoke-"):
+        assert mutation not in scripts[0]
+
+
+@pytest.mark.parametrize("change", ["extra-channel", "extra-row-field", "extra-event-field", "private-number",
+                                    "nonnumeric", "too-large-number", "bool", "outside-interval", "too-many",
+                                    "bytes", "wrong-channel"])
+def test_rdp_events_refuse_unbounded_private_or_unexpected_facts(case, monkeypatch, change):
+    rows = rdp_events(case)
+    event = rows[0]["entries"][0]
+    if change == "extra-channel":
+        rows.append(rows[0])
+    elif change == "extra-row-field":
+        rows[0]["user"] = "private"
+    elif change == "extra-event-field":
+        event["message"] = "private"
+    elif change == "private-number":
+        event["numbers"] = {"Password": 12}
+    elif change == "nonnumeric":
+        event["numbers"] = {"Reason": "private"}
+    elif change == "too-large-number":
+        event["numbers"] = {"Reason": 2 ** 32}
+    elif change == "bool":
+        event["numbers"] = {"Reason": True}
+    elif change == "outside-interval":
+        event["atUnixMs"] = 999
+    elif change == "too-many":
+        rows[0]["entries"] *= 17
+    elif change == "bytes":
+        event["message"] = "x" * 32769
+    else:
+        rows[0]["channel"] = "Security"
+    monkeypatch.setattr(case, "powershell", lambda *a, **k: {"exitCode": 0, "json": rows})
+    with pytest.raises(AssertionError):
+        case.rdp_failure_events(1000, 2000)
+
+
+@pytest.mark.parametrize("began,ended", [(1000, 999), (1000, 301001), (1.5, 2000), (True, 2000)])
+def test_rdp_events_refuse_an_unbounded_interval_before_query(case, monkeypatch, began, ended):
+    monkeypatch.setattr(case, "powershell", lambda *a, **k: pytest.fail("No event query"))
+    with pytest.raises(AssertionError):
+        case.rdp_failure_events(began, ended)
 
 
 def test_the_users_desktop_session_is_read_from_the_list_of_windows(case):
@@ -3220,6 +3364,57 @@ def test_a_viewer_whose_record_fails_is_ended_by_its_starter(case, monkeypatch, 
     assert forgotten == [True]  # The saved sign-in is deleted in every case.
 
 
+@pytest.mark.parametrize("diagnostic_failure", [None, "events", "save", "poll"])
+def test_original_rdp_failure_keeps_viewer_identity_and_outcome_even_if_diagnostics_fail(
+        case, monkeypatch, diagnostic_failure):
+    files = {"prepared.json": foreground_prepared()}
+    forgotten, launched = [], []
+    viewer = Viewer()
+    polls = 0
+    def poll():
+        nonlocal polls
+        polls += 1
+        if diagnostic_failure == "poll" and polls > 1:
+            raise OSError("optional poll failure")
+        return 7
+    viewer.poll = poll
+    def save(name, value):
+        if name == "rdp-admission-failure.json" and diagnostic_failure == "save":
+            raise OSError("optional diagnostic write failure")
+        files[name] = value
+    def events(began, ended):
+        assert (began, ended) == (100000, 102000)
+        if diagnostic_failure == "events":
+            raise OSError("private error text must not enter diagnostics")
+        return []
+    monkeypatch.setitem(sys.modules, "winreg", Registry())
+    monkeypatch.setenv("COMPUTERNAME", "RUNNER")
+    monkeypatch.setattr(case, "system", lambda name: name)
+    monkeypatch.setattr(case, "remember", lambda user, secret: None)
+    monkeypatch.setattr(case, "forget", lambda: forgotten.append(True) or "absent")
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", save)
+    monkeypatch.setattr(case, "process_record", lambda pid: {"pid": pid, "created": 10})
+    monkeypatch.setattr(case, "session_of", lambda name: None)
+    monkeypatch.setattr(case, "windows_of", lambda pid: [])
+    monkeypatch.setattr(case, "rdp_failure_events", events)
+    monkeypatch.setattr(case.subprocess, "Popen", lambda argv: launched.append(argv) or viewer)
+    monkeypatch.setattr(case.time, "sleep", lambda seconds: None)
+    times = iter((100, 102))
+    monkeypatch.setattr(case.time, "time", lambda: next(times))
+    with pytest.raises(RuntimeError, match="did not give the user a desktop session"):
+        case.sign_in("amp-std-000000", "x")
+    assert len(launched) == 1 and forgotten == [True] and viewer.killed == 0
+    assert files["viewers.json"] == [{"pid": 4321, "created": 10}]
+    if diagnostic_failure in {"save", "poll"}:
+        assert "rdp-admission-failure.json" not in files
+    else:
+        expected = {"process": files["viewers.json"][0], "exitCode": 7,
+                    "beganUnixMs": 100000, "endedUnixMs": 102000}
+        expected.update({"eventReadErrorType": "OSError"} if diagnostic_failure == "events" else {"events": []})
+        assert files["rdp-admission-failure.json"] == expected
+
+
 def test_a_process_is_recorded_with_its_number_and_its_creation_time(case):
     windows = Windows({4321: {"created": VIEWER["created"], "runs": True}})
     assert case.process_record(4321, windows) == VIEWER
@@ -3265,7 +3460,8 @@ def test_a_viewer_is_recorded_while_its_starter_holds_it_and_ended_when_the_reco
     sign_in = source[source.index("def sign_in(name, password):"):source.index("def sign_out(name, viewer):")]
     assert ('        try:\n'
             '            # While `viewer` is held here, Windows gives its number to no other process.\n'
-            '            save("viewers.json", (saved("viewers.json") or []) + [process_record(viewer.pid)])\n'
+            '            record = process_record(viewer.pid)\n'
+            '            save("viewers.json", (saved("viewers.json") or []) + [record])\n'
             '        except BaseException:\n'
             '            viewer.kill()  # The cleanup step ends recorded viewers only.\n'
             '            raise\n') in sign_in
