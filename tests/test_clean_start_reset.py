@@ -242,12 +242,13 @@ async def test_idle_worker_retirement_uses_existing_owner_and_rechecks_before_cr
             self.pending = True
             assert guard() is False
             ledger = json.loads((app.data_dir / 'reset-recovery/state.json').read_text())
-            assert ledger['operations'][shown['operationId']]['cleanStartEffect'] == 'started'
+            assert ledger['operations'][shown['operationId']]['cleanStartEffect'] == 'none'
             assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one',
                 active_operation=app.management.clean_start_active)['phase'] == 'accepted'
             assert 'RESET_TEST_KEY' in os.environ
             self.pending = False
             if result == 'unknown':
+                self.pending = True  # The original retirement still awaits its reply.
                 return False
             self.workers.clear()
             if result == 'new-work':
@@ -260,12 +261,90 @@ async def test_idle_worker_retirement_uses_existing_owner_and_rechecks_before_cr
         assert 'RESET_TEST_KEY' not in os.environ
         assert session == before_chat
     else:
-        with pytest.raises(ValueError, match='saved outcome'):
+        with pytest.raises(ValueError, match='active work' if result == 'new-work' else 'saved outcome'):
             await apply(app, shown)
         assert 'RESET_TEST_KEY' in os.environ
         assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unknown'
+        original = Retention(app.data_dir).load()['operations'][shown['operationId']]
+        assert original['state'] == 'unresolved' and original['cleanStartEffect'] == 'none'
+        if result == 'unknown':
+            refused = await preview(app)
+            assert not refused['allowed'] and 'pending runtime' in refused['message']
     assert app.runtime.retirements == [(session['id'], 'exact-owner')]
     assert app.runtime.stopped == [] and app.runtime.sent == []
+
+
+@pytest.mark.parametrize('change', ['settings', 'new-work'])
+async def test_retired_then_changed_before_participant_allows_fresh_reset_after_settlement(app, monkeypatch, change):
+    setup_values(app, monkeypatch)
+    await app.dispatch('session.create', {})
+    session = app._session()
+    session.update(status='idle', stopRequested=True, inputQueue=[{'text': 'held'}])
+    preserved = copy.deepcopy(session)
+    settings = app.management.settings.shared_home / 'settings.yaml'
+    keys = app.management.settings.shared_home / 'keys.env'
+    credentials = keys.read_bytes()
+    notification = app.management.notifications.path.read_bytes()
+
+    class Warm(Runtime):
+        def __init__(self):
+            super().__init__()
+            self.workers = {session['id']: {'runtimeOwnerId': 'original-owner'}}
+            self.retirements = []
+        async def retire_idle(self, identity, owner, *, guard):
+            assert guard() is False
+            self.retirements.append((identity, owner))
+            self.workers.clear()  # Acknowledged retirement, then a real competing intent.
+            if change == 'settings':
+                settings.write_bytes(settings.read_bytes() + b'\n# New owner setting\n')
+            else:
+                session['status'] = 'working'
+            return True
+
+    app.runtime = Warm()
+    shown = await preview(app)
+    with pytest.raises(ValueError):
+        await apply(app, shown)
+    original = Retention(app.data_dir).load()['operations'][shown['operationId']]
+    assert original['state'] == 'unresolved' and original['cleanStartEffect'] == 'none'
+    assert keys.read_bytes() == credentials
+    assert app.management.notifications.path.read_bytes() == notification
+    assert 'RESET_TEST_KEY' in os.environ
+    assert session['stopRequested'] and session['inputQueue'] == preserved['inputQueue']
+    assert app.runtime.retirements == [(session['id'], 'original-owner')]
+    if change == 'new-work':
+        assert not (await preview(app))['allowed']
+        session['status'] = 'idle'  # The runtime owner settles the competing work.
+    fresh = await preview(app)
+    assert fresh['allowed'] and fresh['operationId'] != shown['operationId']
+    assert await apply(app, fresh) is True
+    assert Retention(app.data_dir).load()['operations'][shown['operationId']] == original
+    assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unknown'
+    assert reset.observation(app.data_dir, fresh['operationId'], fresh['confirmationToken'], 'one')['phase'] == 'ready'
+    assert session == preserved
+    assert app.runtime.sent == [] and app.runtime.stopped == []
+
+
+@pytest.mark.parametrize('phase', ['started', 'committed'])
+async def test_interrupted_participant_journal_still_fences_a_new_reset(app, monkeypatch, phase):
+    setup_values(app, monkeypatch)
+    interrupted = await preview(app)
+    owner = Retention(app.data_dir).acquire()
+    try:
+        operation = owner.begin('in-app', coverage='cleanStart', operation=interrupted['operationId'],
+            receipt={'clientId': 'one', 'tokenHash': hashlib.sha256(interrupted['confirmationToken'].encode()).hexdigest()})
+        owner.clean_start_effect(operation, 'started')
+        if phase == 'committed':
+            owner.clean_start_effect(operation, 'committed')
+        original = copy.deepcopy(owner.state['operations'][operation])
+    finally:
+        owner.close()  # A dead process left no caught-failure/terminal receipt.
+    fresh = await preview(app)
+    with pytest.raises(reset.CleanStartUnchanged, match='unverified'):
+        await apply(app, fresh)
+    assert Retention(app.data_dir).load()['operations'][operation] == original
+    assert reset.observation(app.data_dir, operation, interrupted['confirmationToken'], 'one')['phase'] == 'unknown'
+    assert 'RESET_TEST_KEY' in os.environ
 
 
 async def test_inactive_tool_credentials_removed_and_active_tools_refused(app):
