@@ -482,7 +482,7 @@ def test_a_pull_request_runs_every_launcher_case_file():
     # And the other way: the step runs every test file that the path filter names. A name below
     # `paths:` that nothing runs is the gap that this workflow closes. The only others are test
     # files that a run file imports. An import runs none of their cases, so each has a line that
-    # starts pytest with it, in a step with no condition and no folder of its own whose failure
+    # starts pytest with it, in a step enabled on PRs and no folder of its own whose failure
     # fails its job, in another workflow that starts for a pull request (a step in another
     # folder runs another file of that name). Not read here: the condition of that step's job,
     # whether that workflow starts for a change of the file alone, and what the step's other
@@ -496,8 +496,17 @@ def test_a_pull_request_runs_every_launcher_case_file():
         assert name in reached, name
         other = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))
         assert "pull_request" in other[True], workflow
+        def enabled_on_pr(step):
+            if "if" not in step:
+                return True
+            # Only this exact manual-only exclusion is known to leave PRs on
+            # the unchanged ordinary route. No other conditional is accepted.
+            if workflow != "platform-mechanisms.yml" or step["if"] != "${{ !inputs.reset_adapters_only }}":
+                return False
+            selection = other[True]["workflow_dispatch"]["inputs"]["reset_adapters_only"]
+            return selection["type"] == "boolean" and selection["default"] is False
         assert [job for job, body in other["jobs"].items() for step in body.get("steps", [])
-                if "if" not in step and not step.get("continue-on-error") and not body.get("continue-on-error")
+                if enabled_on_pr(step) and not step.get("continue-on-error") and not body.get("continue-on-error")
                 and "working-directory" not in step and "defaults" not in body and "defaults" not in other
                 and any(starts_pytest(line, name) for line in command_lines(step.get("run", "")))
                 ], (name, workflow)

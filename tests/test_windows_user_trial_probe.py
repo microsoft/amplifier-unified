@@ -2239,6 +2239,14 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
                  "Require the native replaced-while-read cases with no skip":
                      "1752535296af4fd5375953cfd22c4b232a5a5ff8a6d5becc5a386459e64942c5"},
              "windows-private-config-tls": {
+                 # Present at 7d2829edc but missing from the older freeze; removing
+                 # exactly these three recovers the original golden below.
+                 "Prepare the exact selected Foundation settings owner in the existing test environment":
+                     "1f336126418487abd96e3bc61a6dd769d4f29a4689635d0c1ff263232c09f3da",
+                 "Require all six native Reset prerequisite discriminators without skips":
+                     "c97d01313176a7528c43f9a56c89f22f1e30a72f2acadf2acf5ed048165a77f8",
+                 "Retain native token, flush and canonical settings publication facts":
+                     "8bd23c2d85c77058370c5b082822c319618e77e72f6177d5337c0bd0fda1048e",
                  "Require native current-account process observation and exact pointer repair":
                      "7db2f85d57aaea0edc6f2e1a04fc86948d0bcc6f889a05198fbf14c5cc0770b0",
                  "Require the native replaced-root record cases with no skip":
@@ -2248,7 +2256,26 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
     left_out = " and not stop_reads_the_receipt_while_the_host_writes_its_phases"
     for name, expected in golden.items():
         job = copy.deepcopy(workflow["jobs"][name])
-        assert job.pop("if") == "${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}"
+        assert job.pop("if") == (
+            "${{ inputs.reset_adapters_only || (!inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only) }}"
+            if name == "windows-private-config-tls" else
+            "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}")
+        if name == "windows-private-config-tls":
+            excluded = {
+                "Check private configuration, TLS and service policy without task registration",
+                "Require all six native Reset prerequisite discriminators without skips",
+                "Require native current-account process observation and exact pointer repair",
+                "Require the native replaced-root record cases with no skip",
+                "Require the stop command's reads against a writing host with no skip",
+                "Check native Proactor socket cleanup backport without app state",
+                "Check actual CLI service root binding without tasks or health HTTP",
+            }
+            for step in job["steps"]:
+                if step.get("name") in excluded:
+                    assert step.pop("if") == "${{ !inputs.reset_adapters_only }}"
+            new = {"Reject conflicting Reset adapter selections", "Require all fourteen native Reset adapter cases without skips"}
+            assert len([step for step in job["steps"] if step.get("name") in new]) == 2
+            job["steps"] = [step for step in job["steps"] if step.get("name") not in new]
         accepted = [step for step in job["steps"] if step.get("name") in added[name]]
         assert [step["name"] for step in accepted] == list(added[name])
         for step in accepted:
@@ -2288,6 +2315,56 @@ def cold_ci_runner():
     return workflow, job, ast.parse(code)
 
 
+def test_reset_adapter_only_collects_exact_fourteen_cases_and_keeps_evidence_owner():
+    import os
+    import re
+    workflow = yaml.safe_load((ROOT / '.github/workflows/platform-mechanisms.yml').read_text())
+    job = workflow['jobs']['windows-private-config-tls']
+    assert job['runs-on'] == 'windows-latest' and job['timeout-minutes'] == 5
+    event = workflow.get('on', workflow.get(True))
+    assert event['workflow_dispatch']['inputs']['reset_adapters_only'] == {
+        'description': 'Run only the fourteen native Reset adapter cases; consumer Reset remains disabled',
+        'type': 'boolean', 'default': False}
+    step = next(step for step in job['steps']
+                if step.get('name') == 'Require all fourteen native Reset adapter cases without skips')
+    assert step['if'] == '${{ inputs.reset_adapters_only }}' and step['shell'] == 'pwsh'
+    cases = re.findall(r"'([^']+)'", step['run'].split('$cases = @(\n', 1)[1].split('\n)', 1)[0])
+    path = 'tests/test_windows_clean_start_reset.py'
+    participants = {'test_access_participant_signs_out_without_replacing_installation_identity',
+                    'test_links_participant_revokes_access_but_keeps_original_results',
+                    'test_tools_participant_forgets_only_selected_inactive_oauth_copies'}
+    tree = ast.parse((ROOT / path).read_text())
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and (node.name.startswith(('test_native_discriminator_', 'test_native_retention_'))
+                      or node.name in participants)}
+    assert len(functions) == 11 and len(cases) == 11
+    assert set(cases) == {path + '::' + name for name in functions}
+    assert '--junitxml=windows-reset-prerequisites.xml @cases' in step['run']
+    assert '$LASTEXITCODE -ne 0' in step['run']
+    assert "-match '\\b14 passed\\b'" in step['run'] and "-match '\\bskipped\\b'" in step['run']
+    assert 'continue-on-error' not in step
+    upload = next(step for step in job['steps'] if step.get('name') ==
+                  'Retain native token, flush and canonical settings publication facts')
+    assert upload['if'] == 'always()' and upload['with']['name'] == 'windows-reset-prerequisites'
+    assert upload['with']['path'] == 'windows-reset-prerequisites.xml'
+    old = next(step for step in job['steps'] if step.get('name') ==
+               'Require all six native Reset prerequisite discriminators without skips')
+    assert old['if'] == '${{ !inputs.reset_adapters_only }}'
+    assert '-k native_discriminator' in old['run'] and "-match '\\b6 passed\\b'" in old['run']
+    # Collection alone must expose all parameter instances. This launches no
+    # native case, account/process fixture, Reset or private-file operation.
+    collected = subprocess.run([sys.executable, '-B', '-m', 'pytest', '--collect-only', '-q',
+                                '-p', 'no:cacheprovider', *cases], cwd=ROOT,
+                               env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1',
+                                    'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'},
+                               capture_output=True, text=True, timeout=30)
+    assert collected.returncode == 0, collected.stdout + collected.stderr
+    observed = {line for line in collected.stdout.splitlines() if line.startswith(path + '::')}
+    expected = {path + '::' + name + suffix for name in functions
+                for suffix in (('[False]', '[True]') if name in participants else ('',))}
+    assert len(observed) == 14 and observed == expected
+
+
 def test_default_command_job_is_separate_finite_and_requires_real_native_node():
     workflow, job, runner = cold_ci_runner()
     assert job["needs"] == "windows-user-trial" and job["runs-on"] == "windows-latest"
@@ -2295,7 +2372,7 @@ def test_default_command_job_is_separate_finite_and_requires_real_native_node():
     assert sum(step.get("timeout-minutes", 0) for step in job["steps"]) < job["timeout-minutes"]
     offline = workflow["jobs"]["windows-user-trial"]
     preserved_offline = copy.deepcopy(offline)
-    assert preserved_offline.pop("if") == "${{ inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only) }}"
+    assert preserved_offline.pop("if") == "${{ !inputs.reset_adapters_only && (inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only)) }}"
     # Remove only the new opt-in diagnostic steps/conditions before comparing
     # every default-path byte to the frozen accepted candidate.
     added = {
@@ -2786,10 +2863,13 @@ def test_foreground_cli_only_dispatch_preserves_accepted_cells_and_normal_admiss
         "description": "Run only installed foreground CLI diagnosis; reuses accepted public/cold evidence, does not requalify it",
         "type": "boolean", "default": False}
     for name in ("passive-process-check", "windows-private-config-tls"):
-        assert workflow["jobs"][name]["if"] == "${{ !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}"
-    assert workflow["jobs"]["windows-user-trial"]["if"] == "${{ inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only) }}"
+        assert workflow["jobs"][name]["if"] == (
+            "${{ inputs.reset_adapters_only || (!inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only) }}"
+            if name == "windows-private-config-tls" else
+            "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.foreground_only && !inputs.storage_only }}")
+    assert workflow["jobs"]["windows-user-trial"]["if"] == "${{ !inputs.reset_adapters_only && (inputs.storage_only || (!inputs.bootstrap_only && !inputs.foreground_only)) }}"
     assert job["needs"] == "windows-user-trial"
-    assert job["if"] == "${{ !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}"
+    assert job["if"] == "${{ !inputs.reset_adapters_only && !inputs.bootstrap_only && !inputs.storage_only && !cancelled() && (inputs.foreground_only || needs.windows-user-trial.result == 'success') }}"
     cold = next(s for s in job["steps"] if s.get("name", "").startswith("Require one native cold"))
     assert cold["if"] == "${{ !inputs.foreground_only }}" and cold["timeout-minutes"] == 21
     cli = next(s for s in job["steps"] if s.get("name", "").startswith("Require installed foreground"))
