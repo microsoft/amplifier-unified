@@ -117,6 +117,10 @@ def test_native_snapshot_and_removal_keep_the_same_exact_owner_until_effect(tmp_
         def identity(self):
             return expected['parents']
 
+        def flush(self):
+            assert active
+            calls.append('parent-flush')
+
         @contextmanager
         def removal_private(self, name, checksum, *, expected_identity):
             import hashlib
@@ -140,8 +144,36 @@ def test_native_snapshot_and_removal_keep_the_same_exact_owner_until_effect(tmp_
         reset.forget_file(path, tmp_path, {**expected, 'identity': ('replacement',)})
     assert 'exact-handle-removal' not in calls
     reset.forget_file(path, tmp_path, expected)
-    assert calls[-2:] == ['exact-handle-removal', 'pins-closed']
+    assert calls[-3:] == ['exact-handle-removal', 'parent-flush', 'pins-closed']
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('present', [False, True])
+def test_native_forget_reports_post_removal_flush_failure_but_never_flushes_absence(tmp_path, monkeypatch, present):
+    monkeypatch.setattr(reset, 'os', SimpleNamespace(name='nt'))
+    expected = {'parents': 'exact-parent', 'identity': 'exact-file',
+                'content': b'synthetic' if present else None}
+    events = []
+    class Pinned:
+        def identity(self):
+            return expected['parents']
+        @contextmanager
+        def removal_private(self, *args, **kwargs):
+            yield lambda: events.append('removed')
+        def flush(self):
+            events.append('flush-refused')
+            raise OSError('flush refused after removal')
+    @contextmanager
+    def snapshot(*args, **kwargs):
+        yield expected, Pinned()
+    monkeypatch.setattr(windows_files, 'private_snapshot', snapshot)
+    if present:
+        with pytest.raises(OSError, match='after removal'):
+            reset.forget_file(tmp_path / 'credential', tmp_path, expected)
+        assert events == ['removed', 'flush-refused']
+    else:
+        reset.forget_file(tmp_path / 'credential', tmp_path, expected)
+        assert not events
 
 
 @pytest.mark.parametrize('owner', [notifications, terminal_devices])
@@ -576,6 +608,89 @@ def test_native_discriminator_flush_requires_write_access(native_discriminator):
     with _flush_directory(case, case.root, writable=False) as (handle, _):
         row = _flush_status(case, handle, 'read-only-directory-refusal')
     assert row['ntStatus'] == 'c0000022', row  # STATUS_ACCESS_DENIED, no write/append access.
+
+
+def test_native_retention_flush_overlaps_unchanged_private_pins(native_discriminator):
+    case = native_discriminator
+    # The earlier discriminator used only a share3 write handle. This exercises
+    # the actual metadata-only share1 pins without weakening their access or
+    # sharing. A real refusal fails; it must never become a no-op barrier.
+    with windows_files.directory(case.root, owned_root=case.root) as pinned:
+        before = pinned.identity()
+        pinned.flush()
+        pinned.create_directory('member')
+        with pytest.raises(FileExistsError):
+            pinned.create_directory('member')
+        with pinned.publish_stream('large-ledger.json') as stream:
+            stream.write(json.dumps({'entries': 'x' * (1024 * 1024 + 1)}).encode())
+        pinned.flush('large-ledger.json')
+        pinned.flush()
+        assert pinned.identity() == before
+        with pinned.open_payload('large-ledger.json') as stream:
+            assert len(json.load(stream)['entries']) == 1024 * 1024 + 1
+        with pytest.raises(ValueError):
+            pinned.read_private('large-ledger.json', limit=1024 * 1024)
+    case.report['productionFlush'] = {'metadataPinsUnchanged': True,
+                                      'directoryAndFileFlush': True, 'resetEnabled': False}
+
+
+def test_native_retention_archive_lease_order_and_exact_pruning(native_discriminator, monkeypatch):
+    import io
+    import tarfile
+    from amplifier_web import reset_retention as policy
+    case = native_discriminator
+    transitions = []
+    write = policy._write
+    def recorded(path, value):
+        write(path, value)
+        if path.name == 'state.json':
+            transitions.append(copy.deepcopy(value))
+    monkeypatch.setattr(policy, '_write', recorded)
+    with policy.lease(case.root) as owner:
+        # The real kernel lease excludes a second open owner. No FileLock
+        # simulation, process death, directory policy change or other account.
+        with pytest.raises(BlockingIOError):
+            with policy.lease(case.root):
+                pytest.fail('retention lease overlapped')
+        operations = []
+        for _ in range(2):
+            operation = owner.begin('in-app', coverage='cleanStart', operation=uuid.uuid4().hex,
+                                    receipt={'clientId': 'native-check', 'tokenHash': 'a' * 64})
+            operations.append(operation)
+            archive = case.root / 'backups' / operation / 'private-state.tar.gz'
+            content = b'synthetic retained recovery' * 100000
+            with recovery._private_backup_archive(archive) as output:
+                item = tarfile.TarInfo('synthetic')
+                item.size, item.mode = len(content), 0o600
+                output.addfile(item, io.BytesIO(content))
+            with windows_files.directory(archive.parent, owned_root=case.root) as pinned:
+                with pinned.open_payload(archive.name) as stream:
+                    with tarfile.open(fileobj=stream, mode='r:gz') as saved:
+                        assert saved.extractfile('synthetic').read() == content
+            owner.clean_start_effect(operation, 'started')
+            owner.clean_start_effect(operation, 'committed')
+            owner.succeed(operation)
+        before_cleanup = copy.deepcopy(owner.state)
+        report = owner.cleanup()
+        assert report['cleanupComplete'] and report['retainedByCoverage'] == {'cleanStart': operations[-1]}
+        assert owner.state['operations'][operations[0]]['cleanup'] == 'removed'
+        assert all(not Path(row['path']).exists()
+                   for row in owner.state['operations'][operations[0]]['members'])
+        assert all(Path(row['path']).is_dir()
+                   for row in owner.state['operations'][operations[-1]]['members'])
+        assert before_cleanup in transitions
+        first_deleting = next(i for i, state in enumerate(transitions)
+                              if any(member.get('deleting') for row in state['operations'].values()
+                                     for member in row['members']))
+        assert transitions.index(before_cleanup) < first_deleting
+    with policy.lease(case.root) as owner:
+        assert owner.state['sequence'] == 2
+        owner.intact(operations[-1], owner.state['operations'][operations[-1]])
+        with pytest.raises(ValueError, match='separate CLI'):
+            owner.begin('cli', tool_root=case.root / 'other')
+    case.report['retentionAdapter'] = {'archiveVerified': True, 'kernelLockContention': True,
+                                      'successBeforePruning': True, 'reopenedIntact': True,
+                                      'resetEnabled': False, 'powerCutQualified': False}
 
 
 def _settings_owner(case):

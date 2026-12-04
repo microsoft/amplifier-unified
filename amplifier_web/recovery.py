@@ -213,6 +213,14 @@ def bulk_sessions(service, *, include_native=False, for_cleanup=False):
 @contextmanager
 def _private_backup_archive(path):
     """Expose the completed archive name only after the compressed stream closes."""
+    if os.name == 'nt':
+        from .windows_files import directory
+        with directory(path.parent, owned_root=path.parent) as pinned:
+            with pinned.publish_stream(path.name, replace=True) as stream:
+                with tarfile.open(mode='w:gz', fileobj=stream) as output:
+                    yield output
+            pinned.flush()
+        return
     staging = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".private-state-", delete=False)
     try:
         with staging, tarfile.open(path, "w:gz", fileobj=staging) as output:
@@ -448,9 +456,8 @@ def _preference_archive(owner, operation, snapshot):
         entry.size, entry.mode = len(content), 0o600
         archive.addfile(entry, io.BytesIO(content))
     # The private preimage must be durable before the first preference effect.
-    with path.open('rb') as stream:
-        os.fsync(stream.fileno())
-    from .reset_retention import _sync_directory
+    from .reset_retention import _sync_directory, _sync_file
+    _sync_file(path)
     _sync_directory(path.parent)
 
 

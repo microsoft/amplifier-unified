@@ -619,6 +619,24 @@ class Folder:
         finally:
             self._api.close(handle)
 
+    @contextmanager
+    def child(self, name, *, expected):
+        """Hold the exact private child while its owner removes named contents."""
+        from .windows_files import _component
+        _component(name)
+        if (not isinstance(expected, list) or len(expected) != 5
+                or any(type(part) is not int or part < 0 for part in expected)):
+            raise ValueError("The child needs its exact native directory identity")
+        handle = self._api.open(self._handle, name, enter=True, delete=False, private=True)
+        try:
+            if self._api.folder_identity(handle) != expected:
+                raise ValueError("The retained child directory changed")
+            yield Folder(self._api, handle)
+            if self._api.folder_identity(handle) != expected:
+                raise ValueError("The retained child directory changed")
+        finally:
+            self._api.close(handle)
+
     def holding(self, names):
         """Which of these entries of the folder still hold something.
 
