@@ -303,7 +303,8 @@ class SetupManager:
             if _WINDOWS:
                 from .windows_files import directory
                 with directory(root, owned_root=root, create=False) as pinned:
-                    with pinned.lock_file(path.name + '.lock'), FileLock(str(path) + '.lock', timeout=0):
+                    with pinned.lock_file(path.name + '.lock'), FileLock(
+                            str(path) + '.lock', timeout=0, preserve_lock_file=True):
                         require_snapshot(path, root, expected['keys'])
                         pinned.publish_private(path.name, b'', replace=True)
             else:

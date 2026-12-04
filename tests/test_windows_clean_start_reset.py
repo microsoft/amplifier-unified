@@ -204,7 +204,7 @@ def test_native_participant_keeps_ordinary_lock_policy_inside_private_pins(tmp_p
     assert names[-1] == 'close-directory' and not private.pins
     options = next(event[2] for event in private.events if event[0] == 'lock')
     assert options == ({'timeout': 0, 'mode': 0o600, 'preserve_lock_file': True}
-                       if owner is linked_instances else {})
+                       if owner is linked_instances else {'preserve_lock_file': True})
     assert next(event[2] for event in private.events if event[0] == 'write') == tmp_path
 
 
@@ -297,6 +297,129 @@ def participant_home(request, tmp_path):
     home = tmp_path / 'participant'
     home.mkdir(mode=0o700)
     return home
+
+
+@contextmanager
+def _participant_lock_witness(home, owner, lock_path, options, monkeypatch, record_property,
+                              *, after_acquire=lambda: None):
+    """Observe the real participant lease and leave all mutation to its owner."""
+    from amplifier_web.deployment import write_private
+    write_private(lock_path, 'synthetic participant lock', owned_root=home)
+    before = reset.private_snapshot(lock_path, home)
+    observed = []
+
+    @contextmanager
+    def locked(path, **actual):
+        assert Path(path) == lock_path and actual == options
+        with FileLock(path, **actual) as lock:
+            assert lock.is_locked
+            contender = subprocess.run([sys.executable, '-I', '-B', '-c',
+                'import sys; from filelock import FileLock, Timeout\n'
+                'try:\n with FileLock(sys.argv[1], timeout=0, preserve_lock_file=True): pass\n'
+                'except Timeout: sys.exit(9)\n', str(lock_path)], capture_output=True, timeout=10,
+                **({'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}))
+            assert contender.returncode == 9, {'returncode': contender.returncode,
+                'stdoutBytes': len(contender.stdout), 'stderrBytes': len(contender.stderr)}
+            observed.append(True)
+            after_acquire()
+            yield lock
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, 'FileLock', locked)
+        yield
+    assert observed == [True]
+    if os.name == 'nt':
+        assert reset.private_snapshot(lock_path, home) == before
+        record_property('native_reset_participant_lock', json.dumps({
+            'owner': owner.__name__, 'sameIdentityAndAcl': True, 'sameContent': True,
+            'contenderReturncode': 9, 'sameAccountProcess': True, 'newUserLogon': False}, sort_keys=True))
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_keys_participant_clears_only_current_private_copy_inside_stable_lock(
+        participant_home, changed, monkeypatch, record_property):
+    from amplifier_web import setup
+    from amplifier_web.host import config
+    from amplifier_web.deployment import write_private
+    from amplifier_web.preferences import SettingsStore
+    home = participant_home
+    manager = setup.SetupManager(home, store=SettingsStore(home, shared_home=home))
+    keys = home / 'keys.env'
+    old = 'RESET_PARTICIPANT_KEY=synthetic-private\nRESET_PARTICIPANT_EXTERNAL=saved-value\n'
+    current = old + 'RESET_PARTICIPANT_LATER=new-private-value\n'
+    write_private(keys, old, owned_root=home)
+    monkeypatch.setattr(config, '_KEY_FILE_VALUES', {})
+    monkeypatch.delenv('RESET_PARTICIPANT_KEY', raising=False)
+    monkeypatch.delenv('RESET_PARTICIPANT_LATER', raising=False)
+    monkeypatch.setenv('RESET_PARTICIPANT_EXTERNAL', 'explicit-external-value')
+    config._load_keys(keys)
+    assert os.environ['RESET_PARTICIPANT_KEY'] == 'synthetic-private'
+    assert os.environ['RESET_PARTICIPANT_EXTERNAL'] == 'explicit-external-value'
+    before = manager.clean_start_snapshot()
+    mutated = []
+
+    def change():
+        if changed:
+            write_private(keys, current, owned_root=home)
+            mutated.append(manager.clean_start_snapshot())
+
+    options = {'timeout': 0, **({'preserve_lock_file': True} if os.name == 'nt' else {})}
+    with _participant_lock_witness(home, setup, home / 'keys.env.lock', options,
+                                  monkeypatch, record_property, after_acquire=change):
+        if changed:
+            with pytest.raises(ValueError, match='changed'):
+                manager.clean_start(before)
+        else:
+            manager.clean_start(before)
+    if changed:
+        assert manager.clean_start_snapshot() == mutated[0]
+        assert keys.read_bytes() == current.encode()
+        assert os.environ['RESET_PARTICIPANT_KEY'] == 'synthetic-private'
+    else:
+        assert keys.read_bytes() == b''
+        assert 'RESET_PARTICIPANT_KEY' not in os.environ
+    assert os.environ['RESET_PARTICIPANT_EXTERNAL'] == 'explicit-external-value'
+    assert not (home / 'reset-recovery').exists()
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_devices_participant_revokes_current_grants_and_credentials_inside_stable_lock(
+        participant_home, changed, monkeypatch, record_property):
+    from amplifier_web.deployment import write_private
+    home = participant_home
+    devices = terminal_devices.TerminalDevices(home)
+    grant, _ = devices.grant('synthetic device', uuid.uuid4().hex)
+    credential = devices.redeem(grant)
+    pending_id = uuid.uuid4().hex
+    devices.grant('synthetic pending', pending_id)
+    assert devices.identify(credential['token']) == credential['id']
+    assert pending_id in devices.read()['grants']
+    before = devices.clean_start_snapshot()
+    current = devices.read()
+    current['unrelated'] = {'retained': True}
+    mutated = []
+
+    def change():
+        if changed:
+            write_private(devices.path, json.dumps(current), owned_root=home)
+            mutated.append(devices.clean_start_snapshot())
+
+    options = {'preserve_lock_file': True} if os.name == 'nt' else {}
+    with _participant_lock_witness(home, terminal_devices, devices.path.with_name(devices.path.name + '.lock'),
+                                  options, monkeypatch, record_property, after_acquire=change):
+        if changed:
+            with pytest.raises(ValueError, match='changed'):
+                devices.clean_start(before)
+        else:
+            devices.clean_start(before)
+    if changed:
+        assert devices.clean_start_snapshot() == mutated[0]
+        assert devices.read() == current
+        assert devices.identify(credential['token']) == credential['id']
+    else:
+        assert devices.read() == {'grants': {}, 'devices': {}}
+        assert devices.identify(credential['token']) is None
+    assert not (home / 'reset-recovery').exists()
 
 
 @pytest.mark.parametrize('changed', [False, True])
