@@ -130,6 +130,104 @@ async def test_full_reset_keeps_chats_identity_unknown_settings_and_external_key
     assert shown['confirmationToken'] not in ledger and 'private-api-value' not in ledger
 
 
+@pytest.mark.parametrize('workspace_override,release_default', [
+    (False, None), (True, None), (False, 'amplifier-development')])
+async def test_reset_clears_durable_global_voice_and_bundle_defaults(app, workspace_override, release_default):
+    store = app.management.settings
+    workspace = Path(app.state['settings']['workspace'])
+    retained = {'voice': {'extension': {'keep': True}},
+        'bundle': {'added': {'custom': 'retained-source'}, 'app': ['retained-behavior']},
+        'module_sources': {'custom': 'retained-source'}, 'policies': {'keep': True}}
+    if release_default:
+        retained['bundle']['releaseDefault'] = release_default
+    store.update(workspace, 'global', lambda value: value.update(copy.deepcopy(retained)))
+    await app.dispatch('settings.update', {'patch': {
+        'preferredVoice': 'gpt-realtime-2.1', 'fallbackVoice': '',
+        'voiceName': 'sage', 'fallbackVoiceName': '', 'voiceInterruptions': False,
+        'bundle': 'foundation'}})
+    await app.dispatch('bundle.default', {'scope': 'shared', 'bundle': 'amplifier-dev'})
+    configured = store.read(workspace)
+    assert configured['voice']['preferred_model'] == 'gpt-realtime-2.1'
+    assert configured['voice']['fallback_model'] == ''
+    assert configured['bundle']['active'] == 'amplifier-dev'
+    expected = {'preferredVoice': 'gpt-live-1', 'fallbackVoice': 'gpt-realtime-2.1',
+        'voiceName': 'marin', 'fallbackVoiceName': '', 'voiceInterruptions': True,
+        'bundle': 'work-amp-dev' if release_default else 'work'}
+    scoped_files = {}
+    if workspace_override:
+        store.update(workspace, 'project', lambda value: value.update(
+            voice={'preferred_model': 'gpt-live-1', 'extension': 'project'},
+            bundle={'active': 'foundation'}, policies={'project': True}))
+        store.update(workspace, 'local', lambda value: value.update(
+            voice={'preferred_model': 'gpt-realtime-2.1', 'fallback_model': 'gpt-live-1',
+                   'voice': 'sage', 'fallback_voice': 'willow', 'interruptions': False}))
+        await app.dispatch('bundle.default', {'scope': 'workspace', 'bundle': 'anchors'})
+        scoped_files = {store.path(workspace, scope): store.path(workspace, scope).read_bytes()
+                        for scope in ('project', 'local')}
+        expected = {'preferredVoice': 'gpt-realtime-2.1', 'fallbackVoice': 'gpt-live-1',
+            'voiceName': 'sage', 'fallbackVoiceName': 'willow', 'voiceInterruptions': False,
+            'bundle': 'anchors'}
+    shown = await preview(app)
+    assert await apply(app, shown) is True
+    assert store.read(workspace) == retained
+    assert all(path.read_bytes() == content for path, content in scoped_files.items())
+    persisted = json.loads(app.db.execute(
+        "SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()[0])['value']
+    assert {key: persisted[key] for key in expected} == expected
+    app._refresh_shared_preferences()
+    refreshed = app.get_state()['settings']
+    assert {key: refreshed[key] for key in expected} == expected
+    await app.close()
+    reopened = AppService(app.data_dir, Runtime(), workspace=workspace)
+    try:
+        reloaded = reopened.get_state()['settings']
+        assert {key: reloaded[key] for key in expected} == expected
+        await reopened.dispatch('session.create', {'workspace': str(workspace)})
+        assert reopened._session()['bundle'] == expected['bundle']
+        assert store.read(workspace) == retained
+        assert all(path.read_bytes() == content for path, content in scoped_files.items())
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.parametrize('after_commit', [False, True])
+async def test_reset_shared_preference_projection_tracks_sqlite_commit(app, monkeypatch, after_commit):
+    await app.dispatch('settings.update', {'patch': {
+        'preferredVoice': 'gpt-realtime-2.1', 'voiceName': 'sage', 'voiceInterruptions': False}})
+    await app.dispatch('bundle.default', {'scope': 'shared', 'bundle': 'foundation'})
+    before = {key: copy.deepcopy(app.state[key]) for key in ('settings', 'bundleDefaults')}
+    shown = await preview(app)
+    publish = app._publish_changes
+
+    def fail(*args, **kwargs):
+        if (app.state.get('maintenance', {}).get('scope') == 'cleanStart'
+                and app.state['maintenance']['phase'] == 'ready'):
+            if after_commit:
+                publish(*args, **kwargs)
+            raise OSError('synthetic SQLite publication failure')
+        return publish(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app, '_publish_changes', fail)
+        if after_commit:
+            assert await apply(app, shown) is True
+        else:
+            with pytest.raises(ValueError, match='saved outcome'):
+                await apply(app, shown)
+    outcome = reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')
+    assert outcome['phase'] == ('ready' if after_commit else 'unknown')
+    if not after_commit:
+        assert {key: app.state[key] for key in before} == before
+        assert app._shared_preferences_stamp is None
+        with pytest.raises(reset.CleanStartUnchanged, match='unverified'):
+            await apply(app, await preview(app))
+    settings = app.get_state()['settings']
+    assert settings['preferredVoice'] == 'gpt-live-1'
+    assert settings['voiceName'] == 'marin' and settings['voiceInterruptions'] is True
+    assert settings['bundle'] == 'work'
+    assert app.state['bundleDefaults']['shared'] is None
+
+
 @pytest.mark.parametrize('change', ['client', 'source', 'shared-consent', 'settings', 'keys', 'identity', 'active'])
 async def test_changed_owner_preimage_or_admission_refuses_before_effect(app, monkeypatch, change):
     setup_values(app, monkeypatch)
