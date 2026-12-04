@@ -32,19 +32,25 @@ async def test_export_drains_shielded_journal_write_before_capturing_evidence(tm
         # Keep the real, unchanged fixture Git snapshot but remove unrelated Git
         # latency from the journal race. No provider/runtime admission is mocked.
         monkeypatch.setattr(portability, 'capture_workspace', lambda *_: copy.deepcopy(saved_workspace))
-        ingest = app.operations.journal.ingest
+        to_thread = asyncio.to_thread
         loop = asyncio.get_running_loop()
 
-        def delayed_ingest(*args):
-            # Block before the actual journal lock, as a queued executor job can.
+        def delayed_ingest(function, *args, **kwargs):
+            # Block before the observer's journal lock, as a queued executor job can.
             loop.call_soon_threadsafe(entered_write.set)
             if not release_write.wait(10):
                 raise TimeoutError('Fixture journal write was not released')
             if write_fails:
                 raise OSError('Fixture journal persistence failure')
-            return ingest(*args)
+            return function(*args, **kwargs)
 
-        monkeypatch.setattr(app.operations.journal, 'ingest', delayed_ingest)
+        def queued_to_thread(function, /, *args, **kwargs):
+            # Select the submitting observer before its executor task is created.
+            if asyncio.current_task() is observer:
+                return to_thread(delayed_ingest, function, *args, **kwargs)
+            return to_thread(function, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, 'to_thread', queued_to_thread)
         observer = asyncio.create_task(app.operations.observe(sid, sid, final(sequence=2, total_output_bytes=0)))
         await asyncio.wait_for(entered_write.wait(), 2)
         # Worker shutdown cancels the bridge caller, but its shielded durable
