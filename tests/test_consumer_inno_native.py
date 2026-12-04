@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 from copy import deepcopy
 import asyncio
-from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
@@ -11,6 +10,7 @@ from types import SimpleNamespace
 import sqlite3
 import ssl
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
@@ -394,35 +394,22 @@ def test_start_fresh_workflow_reuses_the_bound_original_without_a_key_or_new_job
     assert legacy["with"]["name"] == "online-bootstrap"
 
 
-def _local_tls(tmp_path):
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    now = datetime.now(timezone.utc)
-    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-        .public_key(key.public_key()).serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
-        .sign(key, hashes.SHA256()))
-    cert_file, key_file = tmp_path / "local-test.crt", tmp_path / "local-test.key"
-    cert_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
-    key_file.write_bytes(key.private_bytes(serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server.load_cert_chain(cert_file, key_file)
-    client = ssl.create_default_context(cafile=str(cert_file))
-    return server, client, hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+def _local_tls(home, config):
+    from amplifier_web import tls
+    config = tls.setup_local_ca(home, config)
+    directory = tls.tls_dir(home)
+    client = ssl.create_default_context(cafile=str(directory / "ca.crt"))
+    leaf = case.api.digest(ssl.PEM_cert_to_DER_cert((directory / "leaf.crt").read_text()))
+    return tls.ssl_context(home, config), client, leaf, config
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Portable HTTPS protocol proof; native ownership has its own hosted cases")
-def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_original_outcome(tmp_path, monkeypatch):
+@pytest.mark.parametrize("hostname", ["127.0.0.1", "localhost"])
+def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_original_outcome(tmp_path, monkeypatch, hostname):
     """Real application handlers, TLS, signed cookie and Reset; no fabricated UI source."""
-    from aiohttp import ClientSession
-    from aiohttp.test_utils import TestServer
-    from amplifier_web import auth, browser_entry
+    from aiohttp import Fingerprint
+    from aiohttp.test_utils import TestServer, unused_port
+    from amplifier_web import auth, browser_entry, deployment
     from amplifier_web.host import config
     from amplifier_web.server import create_app
     from test_service import Runtime
@@ -436,22 +423,27 @@ def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_origina
     monkeypatch.setenv("USERPROFILE", str(account))
     monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
     monkeypatch.setattr(config, "_KEY_FILE_VALUES", {})
-    server_tls, client_tls, leaf = _local_tls(tmp_path)
+    port = unused_port()
+    origin = f"https://{hostname}:{port}"
+    server_tls, client_tls, leaf, server_config = _local_tls(home, deployment.load_server_config(
+        home, overrides={"port": port, "bind": ["127.0.0.1"], "public_origins": [origin]}))
 
     async def exercise():
         app = await create_app(home, workspace=workspace, runtime=Runtime(), voice=False,
-                               preload_providers=False, background_updates=False, background_work=False)
-        # Only native identity lookup is substituted on this portable test.
-        # Ticket/CSRF/session generation and every admission/effect handler run.
+                               preload_providers=False, background_updates=False, background_work=False,
+                               server_config=server_config)
+        # Substitute only native identity/private-reader boundaries on Linux.
+        # Canonical origin selection, owner admission, real pinned TLS, grant,
+        # CSRF/session generation and every admission/effect handler run.
         app["browser_entry"] = browser_entry.GrantStore()
         monkeypatch.setattr(browser_entry, "is_windows", lambda: True)
         monkeypatch.setattr(browser_entry, "current_owner_sid", lambda: "S-owned-protocol-test")
         monkeypatch.setattr(browser_entry, "_control_token", lambda *_: app["control_token"])
-        server = TestServer(app, scheme="https", host="127.0.0.1")
+        monkeypatch.setattr(browser_entry, "_owner_probe_targets", lambda *_:
+                            ([f"https://127.0.0.1:{port}/api/health"], Fingerprint(bytes.fromhex(leaf))))
+        server = TestServer(app, scheme="https", host="127.0.0.1", port=port)
         try:
             await server.start_server(ssl=server_tls)
-            origin = f"https://localhost:{server.port}"
-            app["allowed_origins"] = frozenset({origin})
             host = SimpleNamespace(home=home, port=server.port, context=client_tls, leaf=leaf,
                                    database=lambda: sqlite3.connect(home / "app.sqlite3"))
 
@@ -462,16 +454,16 @@ def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_origina
 
             host.command = command
             browser = case.ResetBrowser(host, "owned-http-reset")
-            running = app["service"].update_manager.running_identity
-            body = {"instanceId": running["instanceId"], "dataIdentity": auth.data_identity(home),
-                    "version": running["version"], "revision": running["revision"],
-                    "ownerSid": "S-owned-protocol-test"}
-            async with ClientSession() as issuer:
-                response = await issuer.post(origin + browser_entry.ISSUE_PATH, ssl=client_tls,
-                    headers={"Authorization": "Bearer " + app["control_token"], "Origin": origin}, json=body)
-                assert response.status == 200
-                issued = await response.json()
-            await asyncio.to_thread(browser.signin, origin + "/login#ticket=" + issued["ticket"])
+            wrong_host = "localhost" if hostname == "127.0.0.1" else "127.0.0.2"
+            with monkeypatch.context() as refusal:
+                refusal.setattr(browser_entry, "current_owner_sid", lambda:
+                                pytest.fail("Wrong browser origin reached credential lookup"))
+                with pytest.raises(browser_entry.BrowserEntryUnavailable, match="HTTPS loopback origin"):
+                    await browser_entry.owner_browser_url(home, server_config,
+                                                          browser_origin=f"https://{wrong_host}:{port}")
+            ticket = await browser_entry.owner_browser_url(home, server_config, browser_origin=browser.origin)
+            assert browser.origin == origin and ticket.startswith(origin + "/login#ticket=")
+            await asyncio.to_thread(browser.signin, ticket)
             assert auth.valid_session(app, browser.cookies[auth.SESSION_COOKIE].value)
             attached = await asyncio.to_thread(browser.attach)
             assert attached["clientId"] == browser.client_id
@@ -508,7 +500,8 @@ def test_real_cookie_http_reset_requires_shared_consent_and_returns_only_origina
                 assert (await asyncio.to_thread(browser.request, "GET", result_path, headers=changed, use_cookie=False))[0] == 404
             assert auth.data_identity(home) == identity
             assert app["service"].clients.records.keys() == {browser.client_id}
-            assert token not in path.read_text() and issued["ticket"] not in path.read_text()
+            assert token not in path.read_text() and ticket not in path.read_text()
+            assert parse_qs(urlsplit(ticket).fragment)["ticket"][0] not in path.read_text()
             assert auth.SESSION_COOKIE not in path.read_text()
         finally:
             await server.close()
@@ -548,6 +541,48 @@ def test_reset_action_never_reissues_an_existing_owner_record(tmp_path, receipt)
     assert not (tmp_path / "ledger").exists()
 
 
+@pytest.mark.parametrize("origin,hostname,authority", [
+    ("https://127.0.0.1:8941", "127.0.0.1", "127.0.0.1:8941"),
+    ("https://localhost:8941", "localhost", "localhost:8941"),
+    ("https://[::1]:8941", "::1", "[::1]:8941"),
+])
+def test_reset_uses_one_saved_origin_for_connection_headers_and_ticket(tmp_path, monkeypatch, origin, hostname, authority):
+    selected, sent = [], []
+    certificate = b"original pinned leaf"
+    monkeypatch.setattr("amplifier_web.consumer_network.existing_network", lambda home:
+                        selected.append(home) or {"origin": origin})
+
+    def connection(host, port, **kwargs):
+        assert (host, port) == (hostname, 8941)
+        return SimpleNamespace(connect=lambda: None,
+            sock=SimpleNamespace(getpeercert=lambda **_: certificate),
+            request=lambda *args, **kwargs: sent.append((args, kwargs)), close=lambda: None,
+            getresponse=lambda: SimpleNamespace(status=200, read=lambda _: b"{}", getheaders=lambda: []))
+
+    monkeypatch.setattr(case.http.client, "HTTPSConnection", connection)
+    host = SimpleNamespace(home=tmp_path, port=8941, context=object(), leaf=case.api.digest(certificate))
+    browser = case.ResetBrowser(host, "owned-browser")
+    assert browser.json("GET", "/api/state") == {}
+    assert selected == [tmp_path] and browser.origin == origin
+    assert sent[0][1]["headers"]["Host"] == authority
+    assert sent[0][1]["headers"]["Origin"] == origin
+    with pytest.raises(AssertionError, match="original installed owner browser ticket"):
+        browser.signin("https://127.0.0.1:8942/login#ticket=" + "t" * 43)
+    assert len(sent) == 1  # A foreign ticket never starts sign-in.
+
+
+@pytest.mark.parametrize("origin", [
+    "http://127.0.0.1:8941", "https://elsewhere.invalid:8941", "https://127.0.0.2:8941",
+    "https://localhost:8942", "https://localhost:8941/", "https://owner@localhost:8941",
+    "https://localhost:8941?another-origin=true",
+])
+def test_reset_refuses_a_nonlocal_or_mismatched_saved_origin_before_connecting(tmp_path, monkeypatch, origin):
+    monkeypatch.setattr("amplifier_web.consumer_network.existing_network", lambda _: {"origin": origin})
+    monkeypatch.setattr(case.http.client, "HTTPSConnection", lambda *a, **k: pytest.fail("Invalid origin connected"))
+    with pytest.raises((AssertionError, ValueError)):
+        case.ResetBrowser(SimpleNamespace(home=tmp_path, port=8941), "owned-browser")
+
+
 @pytest.mark.parametrize("path,headers", [
     ("https://elsewhere.invalid/api/state", {}), ("//elsewhere.invalid/api/state", {}),
     ("/api/state#fragment", {}), ("/api/state\r\nInjected: value", {}),
@@ -556,15 +591,17 @@ def test_reset_action_never_reissues_an_existing_owner_record(tmp_path, receipt)
     ("/api/state", {"Host": "elsewhere.invalid"}),
     ("/api/state", {"Origin": "https://elsewhere.invalid"}),
 ])
-def test_reset_transport_refuses_foreign_routes_and_credentials_before_connecting(monkeypatch, path, headers):
+def test_reset_transport_refuses_foreign_routes_and_credentials_before_connecting(tmp_path, monkeypatch, path, headers):
     monkeypatch.setattr(case.http.client, "HTTPSConnection", lambda *a, **k: pytest.fail("Connected before admission"))
-    browser = case.ResetBrowser(SimpleNamespace(port=8941), "owned-browser")
+    monkeypatch.setattr("amplifier_web.consumer_network.existing_network", lambda _:
+                        {"origin": "https://localhost:8941"})
+    browser = case.ResetBrowser(SimpleNamespace(home=tmp_path, port=8941), "owned-browser")
     with pytest.raises(AssertionError):
         browser.request("GET", path, headers=headers)
 
 
 @pytest.mark.parametrize("fault", ["leaf", "oversize", "redirect", "status", "non-object"])
-def test_reset_transport_refusals_close_once_without_redirect_or_retry(monkeypatch, fault):
+def test_reset_transport_refusals_close_once_without_redirect_or_retry(tmp_path, monkeypatch, fault):
     events = []
     certificate = b"test-only leaf"
     response = SimpleNamespace(
@@ -581,7 +618,10 @@ def test_reset_transport_refusals_close_once_without_redirect_or_retry(monkeypat
             close=lambda: events.append("close"))
 
     monkeypatch.setattr(case.http.client, "HTTPSConnection", connection)
-    host = SimpleNamespace(port=8941, context=object(), leaf="wrong" if fault == "leaf" else case.api.digest(certificate))
+    monkeypatch.setattr("amplifier_web.consumer_network.existing_network", lambda _:
+                        {"origin": "https://localhost:8941"})
+    host = SimpleNamespace(home=tmp_path, port=8941, context=object(),
+                           leaf="wrong" if fault == "leaf" else case.api.digest(certificate))
     browser = case.ResetBrowser(host, "owned-browser")
     with pytest.raises(AssertionError):
         browser.json("GET", "/api/state")

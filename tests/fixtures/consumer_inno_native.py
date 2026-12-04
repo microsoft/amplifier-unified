@@ -407,10 +407,19 @@ class ResetBrowser:
     LIMIT = 64 * 1024
 
     def __init__(self, host, client_id):
+        from amplifier_web.consumer_network import existing_network
+        from amplifier_web.deployment import validate_origin
         account.need(not getattr(host, "plain_loopback", False), "Reset requires the installed HTTPS listener")
         account.need(re.fullmatch(r"[A-Za-z0-9_-]{1,100}", client_id), "Invalid owned browser identity")
+        # Use the same saved origin as native browser entry. A fresh Windows
+        # installation normally names numeric loopback, not localhost.
+        origin = existing_network(host.home)["origin"]
+        address = urlsplit(origin)
+        account.need(validate_origin(origin) == origin and address.scheme == "https"
+                     and address.hostname in {"localhost", "127.0.0.1", "::1"} and address.port == host.port,
+                     "Reset requires this installation's existing local HTTPS origin")
         self.host, self.client_id = host, client_id
-        self.origin = f"https://localhost:{host.port}"
+        self.origin, self.connection_host, self.authority = origin, address.hostname, address.netloc
         self.cookies = SimpleCookie()
         self.attached = False
 
@@ -423,13 +432,13 @@ class ResetBrowser:
         supplied = dict(headers or {})
         account.need(not {key.lower() for key in supplied} & {"authorization", "cookie", "host", "origin"},
                      "Browser credentials and origin belong to the normal sign-in")
-        outgoing = {"Host": f"localhost:{self.host.port}", "Origin": self.origin,
+        outgoing = {"Host": self.authority, "Origin": self.origin,
                     "X-Amplifier-State-Transport": "delta-v1", **supplied}
         if use_cookie and self.cookies:
             outgoing["Cookie"] = self.cookies.output(header="", sep=";").strip()
         if use_cookie and self.attached:
             outgoing["X-Amplifier-Client"] = self.client_id
-        connection = http.client.HTTPSConnection("localhost", self.host.port,
+        connection = http.client.HTTPSConnection(self.connection_host, self.host.port,
                                                 context=self.host.context, timeout=30)
         try:
             connection.connect()
