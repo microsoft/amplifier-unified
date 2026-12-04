@@ -323,6 +323,37 @@ def _leaf_fingerprint(root, config):
 
 
 class LinkedInstances:
+    def clean_start_snapshot(self):
+        from .clean_start_reset import private_snapshot, CleanStartUnchanged
+        snapshot = private_snapshot(self.store.path, self.store.root)
+        if snapshot['content'] is not None:
+            state = json.loads(snapshot['content'])
+            if (type(state) is not dict or state.get('version') != 1
+                    or not isinstance(state.get('links'), dict) or not isinstance(state.get('commands'), dict)
+                    or any('pending' in row for row in state['commands'].values())):
+                raise CleanStartUnchanged('Resolve the pending installation-link operation before Start fresh.')
+        return snapshot
+
+    def clean_start(self, expected):
+        from .clean_start_reset import require_snapshot
+        if self.clean_start_snapshot() != expected:
+            raise ValueError('Installation links changed. Preview Start fresh again.')
+        if expected['content'] is None:
+            return
+        with self.store.transaction() as state:
+            require_snapshot(self.store.path, self.store.root, expected)
+            for row in state['links'].values():
+                row['revoked'] = True
+                row.pop('credential', None)
+                row.pop('credentialDigest', None)
+            for row in state['commands'].values():
+                # Keep command identity and original results, but retire the
+                # invitation's secret and prevent its command from issuing anew.
+                if 'offer' in row:
+                    row['offer'].pop('secret', None)
+                    row['resetRevoked'] = True
+                    row['expiresAt'] = 0
+
     def __init__(self, root, config, *, transport=None, clock=time.time):
         self.config = config
         self.origins = tuple(origin for origin in config["public_origins"] if origin.startswith("https://"))
@@ -351,6 +382,8 @@ class LinkedInstances:
             raise failure("link_unsupported")
         with self.store.transaction() as state:
             saved = _command(state, "offer", args, create=True)
+            if saved.get('resetRevoked'):
+                raise failure('link_revoked')
             if "offer" not in saved:
                 saved["offer"] = {"origin": origin, "instanceId": state["instanceId"],
                                   "fingerprint": _leaf_fingerprint(self.store.root, self.config),
@@ -447,7 +480,7 @@ class LinkedInstances:
             if args["instanceId"] != state["instanceId"]:
                 raise failure("link_verification_failed")
             proof = args["proof"].encode()
-            saved = next((row for row in state["commands"].values() if "offer" in row
+            saved = next((row for row in state["commands"].values() if "offer" in row and not row.get('resetRevoked')
                           and hmac.compare_digest(row["offer"]["secret"].encode(), proof)), None)
             if not saved or saved["offer"]["origin"] != origin:
                 raise failure("link_offer_expired")

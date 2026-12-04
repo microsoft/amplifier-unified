@@ -233,6 +233,76 @@ class SetupManager:
         self.runtime_operation=runtime_operation
         self.progress=progress; self.auth_command=auth_command; self.probe_command=probe_command; self.logins={}
 
+    def clean_start_snapshot(self):
+        """Only declared global connection owners; never traverse workspace settings."""
+        from .clean_start_reset import private_snapshot
+        root = self.store.shared_home
+        settings = private_snapshot(root / 'settings.yaml', root)
+        keys = private_snapshot(root / 'keys.env', root)
+        value = yaml.safe_load(settings['content']) if settings['content'] is not None else {}
+        if value is None:
+            value = {}
+        if not isinstance(value, dict):
+            raise ValueError('Global settings must be an object before Start fresh.')
+        from .provider_environment import iter_provider_rows
+        from .decision_namespace import connections
+        tokens, external = {}, []
+        rows = list(iter_provider_rows(value.get('config', {}))) + list(connections(value).values())
+        if len(rows) > 100:
+            raise ValueError('Review the global connections before Start fresh.')
+        for row in rows:
+            if row.get('module') != 'provider-openai-chatgpt':
+                continue
+            raw = chatgpt_token_path(row.get('config', {}))
+            if not isinstance(raw, str) or not raw:
+                continue
+            path = Path(raw).expanduser()
+            local = self.home / 'config' / 'chatgpt-sign-in'
+            allowed = (path.is_relative_to(local) and len(path.relative_to(local).parts) == 2
+                and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', path.parent.name)
+                and re.fullmatch(r'[a-f0-9]{32}\.json', path.name))
+            shared = ((path.parent == root and re.fullmatch(r'openai-chatgpt(?:-[A-Za-z0-9_.-]+)?-oauth\.json', path.name))
+                      or path == root / 'chatgpt-plan' / 'default.json')
+            if allowed or shared:
+                owner = self.home if allowed else root
+                tokens[str(path)] = {'root': str(owner), 'snapshot': private_snapshot(path, owner)}
+            else:
+                external.append('A custom or externally owned provider sign-in remains with its credential owner.')
+        return {'root': str(root), 'settings': settings, 'keys': keys, 'tokens': tokens,
+                'externalCredentials': sorted(set(external))}
+
+    def clean_start(self, expected):
+        """Forget selected local copies; never call an account revocation API."""
+        from .clean_start_reset import require_snapshot, forget_file
+        if self.clean_start_snapshot() != expected:
+            raise ValueError('Global settings or credentials changed. Preview Start fresh again.')
+        root = self.store.shared_home
+        if expected['settings']['content'] is not None:
+            def clear(value):
+                require_snapshot(root / 'settings.yaml', root, expected['settings'])
+                config = value.get('config', {})
+                if not isinstance(config, dict):
+                    raise ValueError('Global provider settings are invalid.')
+                config.pop('providers', None)
+                for name in ('decision_models', 'image_generation'):
+                    value.pop(name, None)
+                # Other shared settings, sources, policies and extension keys
+                # belong to their owners and remain byte-value equivalent.
+                return value
+            self.store.update(self.home, 'global', clear)
+        if expected['keys']['content'] is not None:
+            path = root / 'keys.env'
+            with FileLock(str(path) + '.lock', timeout=0):
+                require_snapshot(path, root, expected['keys'])
+                atomic_write(path, '', private=True)
+            from .host.config import _load_keys
+            _load_keys(path)  # Drops only values this key-file loader supplied.
+        for name, token in expected['tokens'].items():
+            forget_file(Path(name), Path(token['root']), token['snapshot'])
+        from .reset_retention import _sync_directory
+        if root.exists():
+            _sync_directory(root)
+
     def config(self,workspace):
         snapshot=getattr(self,'_config_snapshot',None)
         if snapshot and snapshot[0]==workspace:return snapshot[1]

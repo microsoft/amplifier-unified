@@ -130,6 +130,35 @@ from .smart_tool_updates import ManagedUpdates
 
 
 class SmartToolsManager(Lifecycle, ManagedUpdates):
+    def clean_start_snapshot(self):
+        """Only inactive registrations and their exact local OAuth copies."""
+        from .clean_start_reset import private_snapshot, CleanStartUnchanged
+        if (self.connections or self.install_lock.locked() or self.batch_lock.locked()
+                or any(lock.locked() for lock in self.connection_locks.values())
+                or any(row.get('task') and not row['task'].done() for row in self.oauth.sessions.values())
+                or self.service.db.execute("SELECT 1 FROM smart_tool_operations WHERE json_extract(value,'$.status') IN ('running','queued') LIMIT 1").fetchone()):
+            raise CleanStartUnchanged('Disconnect active tools and finish their operations before Start fresh.')
+        rows = copy.deepcopy(self.state['servers'])
+        if len(rows) > 100:
+            raise ValueError('Review the tool connections before Start fresh.')
+        credentials = {}
+        for row in rows:
+            if row.get('auth') == 'oauth':
+                name = configuration_key(row) + '.json'
+                credentials[name] = private_snapshot(self.root / 'credentials' / name, self.service.data_dir)
+        return {'servers': rows, 'credentials': credentials}
+
+    def clean_start(self, expected):
+        from .clean_start_reset import forget_file
+        if self.clean_start_snapshot() != expected:
+            raise ValueError('Tool connections changed. Preview Start fresh again.')
+        for name, snapshot in expected['credentials'].items():
+            forget_file(self.root / 'credentials' / name, self.service.data_dir, snapshot)
+        # Installed tools, retained results and history have separate owners.
+        self.state['servers'] = []
+        self.schemas.clear()
+        self.oauth.sessions.clear()
+
     def __init__(self, service):
         self.service = service
         self.root = Path(service.data_dir) / "smart-tools"

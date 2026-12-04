@@ -542,6 +542,9 @@ async def _reset_preferences(manager, args, command_id, source):
 async def reset(manager,args,command_id=None,*,source=None):
     from .reset_retention import Retention
     service = manager.service
+    if 'cleanStart' in args.get('parts', []):
+        from .clean_start_reset import reset as clean_start
+        return await clean_start(manager, args, command_id, source)
     if 'preferences' in args.get('parts', []):
         return await _reset_preferences(manager, args, command_id, source)
     if not args.get('apply'):
