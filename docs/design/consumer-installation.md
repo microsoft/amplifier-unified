@@ -155,6 +155,20 @@ Windows, macOS, Linux and WSL need their own evidence. WSL uses the matching Lin
 payload inside the selected distribution; it never adopts a Windows-native task
 or moves history between operating systems.
 
+## Stop during candidate preparation
+
+Consumer candidate preparation now asks its current file owner to stop between archive
+members and bounded 1 MiB reads/writes. The existing settled-thread owner still joins
+all started reads, writes and owned-stage cleanup before cancellation returns; parallel
+validation retains its two-reader limit and ordered errors. Successful preparation still
+verifies every required byte before qualification. Cancelled preparation publishes no
+validated receipt or active pointer, and no thread or cleanup is detached. An in-flight
+OS operation or synchronous cleanup can still delay shutdown; this is not a hard Stop
+deadline. Focused real-archive cases cover repeated cancellation, both readers,
+composition cleanup and final inventory. A local 1,026-file/17.8 MB complete-inventory
+comparison measured 75.0 ms baseline and 81.8 ms with checks; native Windows timing
+remains separate.
+
 ## Find the existing owner before changing anything
 
 `consumer_setup_discovery` reads only the current account's canonical generated
