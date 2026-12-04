@@ -406,5 +406,12 @@ def observation(home, operation, token, client, *, active_operation=None):
     if (row.get('coverage') != 'cleanStart' or receipt.get('clientId') != client
             or not hmac.compare_digest(receipt.get('tokenHash', ''), hashlib.sha256(token.encode()).hexdigest())):
         raise ValueError('Reset outcome is unavailable.')
-    phase = 'ready' if row['state'] == 'successful' else ('accepted' if row['state'] == 'pending' and active_operation == operation else 'unknown')
+    if row['state'] == 'successful':
+        phase = 'ready'
+    elif row['state'] == 'pending' and active_operation == operation:
+        phase = 'accepted'
+    else:
+        # This says only that no settings/access participant began. Runtime
+        # retirement and current admission remain with their existing owners.
+        phase = 'unchanged' if row['cleanStartEffect'] == 'none' else 'unknown'
     return {'operationId': operation, 'scope': 'cleanStart', 'phase': phase}

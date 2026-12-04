@@ -264,7 +264,7 @@ async def test_idle_worker_retirement_uses_existing_owner_and_rechecks_before_cr
         with pytest.raises(ValueError, match='active work' if result == 'new-work' else 'saved outcome'):
             await apply(app, shown)
         assert 'RESET_TEST_KEY' in os.environ
-        assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unknown'
+        assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unchanged'
         original = Retention(app.data_dir).load()['operations'][shown['operationId']]
         assert original['state'] == 'unresolved' and original['cleanStartEffect'] == 'none'
         if result == 'unknown':
@@ -319,7 +319,7 @@ async def test_retired_then_changed_before_participant_allows_fresh_reset_after_
     assert fresh['allowed'] and fresh['operationId'] != shown['operationId']
     assert await apply(app, fresh) is True
     assert Retention(app.data_dir).load()['operations'][shown['operationId']] == original
-    assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unknown'
+    assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'unchanged'
     assert reset.observation(app.data_dir, fresh['operationId'], fresh['confirmationToken'], 'one')['phase'] == 'ready'
     assert session == preserved
     assert app.runtime.sent == [] and app.runtime.stopped == []
@@ -525,3 +525,51 @@ async def test_result_after_signout_is_proof_bound_observation_not_authenticatio
     assert (await client.post(path, headers=headers)).status in {401, 403}
     assert (await client.get('/api/state', headers=headers)).status == 401
     assert service.clients.records == before
+
+
+async def test_http_phase_keeps_active_and_uncertain_operations_distinct_from_unchanged(app, aiohttp_client, tmp_path):
+    from amplifier_web.server import create_app
+    served = await create_app(tmp_path / 'served', workspace=tmp_path, runtime=Runtime(),
+        voice=False, preload_providers=False, background_updates=False, background_work=False)
+    service = served['service']
+    client = await aiohttp_client(served)
+    token = 'b' * 32
+    clients = copy.deepcopy(service.clients.records)
+    for effect, state, active, phase in [
+            ('none', 'pending', True, 'accepted'),
+            ('none', 'pending', False, 'unchanged'),
+            ('none', 'unresolved', False, 'unchanged'),
+            ('started', 'pending', True, 'accepted'),
+            ('started', 'pending', False, 'unknown'),
+            ('started', 'unresolved', False, 'unknown'),
+            ('committed', 'pending', False, 'unknown')]:
+        owner = Retention(service.data_dir).acquire()
+        try:
+            operation = owner.begin('in-app', coverage='cleanStart',
+                receipt={'clientId': 'one', 'tokenHash': hashlib.sha256(token.encode()).hexdigest()})
+            if effect != 'none':
+                owner.clean_start_effect(operation, 'started')
+            if effect == 'committed':
+                owner.clean_start_effect(operation, 'committed')
+            if state == 'unresolved':
+                owner.fail(operation)
+        finally:
+            owner.close()
+        service.management.clean_start_active = operation if active else None
+        before = (service.data_dir / 'reset-recovery/state.json').read_bytes()
+        headers = {'X-Amplifier-Client': 'one', 'X-Amplifier-Reset-Token': token}
+        response = await client.get(reset.RESULT_PATH + operation, headers=headers)
+        assert response.status == 200
+        assert await response.json() == {'operationId': operation, 'scope': 'cleanStart', 'phase': phase}
+        assert (service.data_dir / 'reset-recovery/state.json').read_bytes() == before
+        assert (await client.get('/api/state', headers=headers)).status == 401
+        assert service.clients.records == clients
+    # Malformed/unverifiable evidence cannot become the no-participant result.
+    owner = Retention(service.data_dir).acquire()
+    try:
+        owner.state['operations'][operation].pop('cleanStartEffect')
+        owner.save()
+    finally:
+        owner.close()
+    response = await client.get(reset.RESULT_PATH + operation, headers=headers)
+    assert response.status == 404
