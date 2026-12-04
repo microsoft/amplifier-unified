@@ -5,7 +5,7 @@ snapshots/ordinary participant transactions. The test-only flush discriminator
 records API behavior; it cannot prove archive or journal power-loss durability.
 """
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import copy
 import ctypes as C
 import hashlib
@@ -253,6 +253,113 @@ def test_native_lock_pin_uses_existing_filelock_contention_and_preserves_metadat
             with FileLock(path, timeout=0):
                 pass
         assert path.read_bytes() == b'owner metadata'
+
+
+@pytest.fixture
+def participant_home(request, tmp_path):
+    """Use real file owners on each OS; a POSIX result is not native evidence."""
+    if os.name == 'nt':
+        return request.getfixturevalue('native_home')
+    home = tmp_path / 'participant'
+    home.mkdir(mode=0o700)
+    return home
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_access_participant_signs_out_without_replacing_installation_identity(participant_home, changed):
+    from amplifier_web import auth
+    home = participant_home
+    identity = (auth.control_token(home), auth.session_secret(home), auth.data_identity(home))
+    auth.write_sign_in_key(home, (1, 'a' * 64))
+    auth._write_epoch(home, 1)
+    before = auth.clean_start_snapshot(home)
+    if changed:
+        auth.write_sign_in_key(home, (2, 'b' * 64))
+        current = auth.clean_start_snapshot(home)
+        with pytest.raises(ValueError, match='Local access changed'):
+            auth.clean_start(home, before)
+        assert auth.clean_start_snapshot(home) == current
+    else:
+        auth.clean_start(home, before)
+        assert auth.read_sign_in_key(home) is None
+        assert auth.sign_in_key_bytes(home) == auth._NO_SIGN_IN_KEY
+        assert auth._read_epoch(home) > 1
+        after = auth.clean_start_snapshot(home)
+        assert after['key']['identity'] != before['key']['identity']
+        assert after['epoch']['identity'] != before['epoch']['identity']
+    assert identity == (auth.control_token(home), auth.session_secret(home), auth.data_identity(home))
+    # This direct participant test does not commit a Reset ledger or prove
+    # namespace persistence. The native Reset entry remains independently shut.
+    assert not (home / 'reset-recovery').exists()
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_links_participant_revokes_access_but_keeps_original_results(participant_home, changed):
+    links = linked_instances.LinkedInstances(participant_home,
+        {'public_origins': [], 'linked_instances': False, 'tls': {}})
+    with links.store.transaction() as state:
+        state['links']['one'] = {'revoked': False, 'credential': 'synthetic-private',
+                                'credentialDigest': 'synthetic-digest', 'direction': 'outgoing'}
+        state['commands']['one'] = {'offer': {'secret': 'synthetic-offer', 'scope': 'link'},
+                                   'expiresAt': 123, 'result': {'completed': True}}
+        state['unrelated'] = {'retained': True}
+        original = copy.deepcopy(state)
+    before = links.clean_start_snapshot()
+    if changed:
+        with links.store.transaction() as state:
+            state['commands']['later'] = {'result': {'completed': True}}
+        current = links.clean_start_snapshot()
+        with pytest.raises(ValueError, match='Installation links changed'):
+            links.clean_start(before)
+        assert links.clean_start_snapshot() == current
+    else:
+        links.clean_start(before)
+        expected = copy.deepcopy(original)
+        expected['links']['one'] = {'revoked': True, 'direction': 'outgoing'}
+        expected['commands']['one'].update(offer={'scope': 'link'}, expiresAt=0, resetRevoked=True)
+        with links.store.transaction() as state:
+            assert state == expected
+        assert links.clean_start_snapshot()['content'] is not None
+    assert not (participant_home / 'reset-recovery').exists()
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_tools_participant_forgets_only_selected_inactive_oauth_copies(participant_home, changed):
+    import sqlite3
+    from amplifier_web.deployment import write_private
+    from amplifier_web.smart_tools import SmartToolsManager, configuration_key
+    home = participant_home
+    row = {'id': 'one', 'transport': 'http', 'url': 'https://example.invalid/mcp', 'auth': 'oauth'}
+    credential = home / 'smart-tools' / 'credentials' / (configuration_key(row) + '.json')
+    unrelated = credential.with_name('unselected.json')
+    write_private(credential, '{"tokens":{"access_token":"synthetic"}}', owned_root=home)
+    write_private(unrelated, '{"retained":true}', owned_root=home)
+    retained = reset.private_snapshot(unrelated, home)
+    with closing(sqlite3.connect(':memory:')) as database:
+        service = SimpleNamespace(data_dir=home, db=database, lock=asyncio.Lock(), state={})
+        manager = SmartToolsManager(service)
+        manager.state['servers'] = [row]
+        manager.state['installations'] = [{'id': 'installed', 'retained': True}]
+        manager.schemas['one'] = {'synthetic': True}
+        result = json.dumps({'status': 'completed', 'result': {'retained': True}})
+        database.execute('INSERT INTO smart_tool_operations VALUES (?, ?)', ('original-result', result))
+        before = manager.clean_start_snapshot()
+        if changed:
+            write_private(credential, '{"tokens":{"access_token":"new-synthetic"}}', owned_root=home)
+            current = manager.clean_start_snapshot()
+            with pytest.raises(ValueError, match='Tool connections changed'):
+                manager.clean_start(before)
+            assert manager.clean_start_snapshot() == current
+            assert manager.schemas == {'one': {'synthetic': True}}
+        else:
+            manager.clean_start(before)
+            assert not credential.exists() and not manager.state['servers'] and not manager.schemas
+        assert manager.state['installations'] == [{'id': 'installed', 'retained': True}]
+        assert database.execute('SELECT value FROM smart_tool_operations WHERE id=?',
+                                ('original-result',)).fetchone() == (result,)
+        assert reset.private_snapshot(unrelated, home) == retained
+        assert not manager.connections and not manager.oauth.sessions
+    assert not (home / 'reset-recovery').exists()
 
 
 # These are discriminators, not a durable-storage implementation. In particular,
