@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -8,6 +9,48 @@ from amplifier_web import release_channel_settings as settings
 from amplifier_web import consumer_setup_operations as operations, consumer_installation as installation
 from test_consumer_setup_operations import selected  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
+
+
+@pytest.mark.parametrize("schema,raw,expected,error", [
+    ("state_records", '{"present":true,"value":{"updates":{"channel":"preview"}}}',
+     {"updates": {"channel": "preview"}}, None),
+    ("state", '{"settings":{"updates":{"channel":"experimental"}}}',
+     {"updates": {"channel": "experimental"}}, None),
+    ("state_records", "not-json", None, json.JSONDecodeError),
+    (None, None, None, sqlite3.OperationalError),
+], ids=["overlay", "legacy", "json-error", "schema-error"])
+def test_saved_settings_closes_actual_read_only_connection(tmp_path, monkeypatch, schema, raw, expected, error):
+    path = tmp_path / "app.sqlite3"
+    connect, opened = sqlite3.connect, []
+    def retained_connection(database, **kwargs):
+        assert database == path.as_uri() + "?mode=ro" and kwargs == {"uri": True}
+        db = connect(database, **kwargs)
+        opened.append(db)  # GC must not hide an unclosed connection.
+        return db
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        if schema == "state_records":
+            writer.execute("CREATE TABLE state_records(kind TEXT,id TEXT,value TEXT)")
+            writer.execute("INSERT INTO state_records VALUES('global','settings',?)", (raw,))
+        elif schema == "state":
+            writer.execute("CREATE TABLE state(id INTEGER PRIMARY KEY,value TEXT)")
+            writer.execute("INSERT INTO state VALUES(1,?)", (raw,))
+        else:
+            writer.execute("CREATE TABLE unrelated(id INTEGER)")
+        writer.commit()
+        before = {p: p.read_bytes() for p in (path, path.with_name("app.sqlite3-wal"))}
+        monkeypatch.setattr(settings.sqlite3, "connect", retained_connection)
+        if error is None:
+            assert settings._saved_settings(path) == expected
+        else:
+            with pytest.raises(error):
+                settings._saved_settings(path)
+        assert len(opened) == 1 and {p: p.read_bytes() for p in before} == before
+        try:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+                opened[0].execute("SELECT 1")
+        finally:
+            opened[0].close()
 
 
 def test_installer_reads_only_settings_overlay(tmp_path):
