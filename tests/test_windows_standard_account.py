@@ -854,6 +854,173 @@ class NativeCall:
         return self.call(*args)
 
 
+@pytest.mark.parametrize("machine", [0xAA64, 0x8664, 0xA641])
+def test_rdp_image_records_actual_pe_machine_and_bytes(case, tmp_path, machine):
+    data = bytearray(256)
+    data[:2], data[60:64], data[128:134], data[152:154] = (
+        b"MZ", (128).to_bytes(4, "little"), b"PE\0\0" + machine.to_bytes(2, "little"), b"\x0b\x02")
+    path = tmp_path / "mstsc.exe"
+    path.write_bytes(data)
+    assert case.rdp_image(path) == {"path": str(path), "bytes": 256,
+                                    "sha256": hashlib.sha256(data).hexdigest(),
+                                    "peMachine": machine, "peMagic": 0x20B}
+
+
+@pytest.mark.parametrize("kind", ["short", "large", "dos", "offset", "pe"])
+def test_rdp_image_refuses_invalid_or_unbounded_file(case, tmp_path, kind):
+    data = bytearray(256)
+    data[:2], data[60:64], data[128:132] = b"MZ", (128).to_bytes(4, "little"), b"PE\0\0"
+    if kind == "short": data = data[:63]
+    if kind == "dos": data[:2] = b"XX"
+    if kind == "offset": data[60:64] = (65537).to_bytes(4, "little")
+    if kind == "pe": data[128:132] = b"NONE"
+    path = tmp_path / "mstsc.exe"
+    path.write_bytes(data)
+    if kind == "large":
+        with path.open("r+b") as stream: stream.truncate(32 * 1024 * 1024 + 1)
+    with pytest.raises(AssertionError): case.rdp_image(path)
+
+
+@pytest.mark.parametrize("state", ["alive", "ended", "absent", "changed", "query-failed", "other-image"])
+def test_rdp_process_facts_are_birth_bound_query_only_and_close_handle(case, monkeypatch, state):
+    record = {"pid": 55, "created": 100}
+    windows = Windows({} if state == "absent" else {55: {"created": 101 if state == "changed" else 100,
+                                                        "runs": state != "ended"}})
+    monkeypatch.setattr(case, "_Processes", lambda: windows)
+    monkeypatch.setattr(case, "system", lambda name: Path("/system") / name)
+    def image(handle, flags, buffer, size):
+        assert flags == 0
+        buffer.value = "/private/account/app.exe" if state == "other-image" else "/system/mstsc.exe"
+        return state != "query-failed"
+    def session(pid, value):
+        assert pid == 55
+        case.C.cast(value, case.C.POINTER(case.W.DWORD))[0] = 2
+        return True
+    def machine(handle, process, native):
+        case.C.cast(process, case.C.POINTER(case.W.WORD))[0] = 0
+        case.C.cast(native, case.C.POINTER(case.W.WORD))[0] = 0xAA64
+        return True
+    monkeypatch.setattr(case, "_kernel", SimpleNamespace(QueryFullProcessImageNameW=NativeCall(image),
+        ProcessIdToSessionId=NativeCall(session), IsWow64Process2=NativeCall(machine)))
+    monkeypatch.setattr(case, "_failed", lambda: OSError("private native failure"))
+    if state in {"changed", "query-failed"}:
+        with pytest.raises((AssertionError, OSError)): case.rdp_process_context(record)
+    else:
+        value = case.rdp_process_context(record)
+        assert value["state"] == (state if state in {"absent", "ended"} else "alive")
+        if value["state"] == "alive":
+            assert value["image"] == ("other" if state == "other-image" else "/system/mstsc.exe")
+            assert (value["session"], value["processMachine"], value["nativeMachine"]) == (2, 0, 0xAA64)
+        assert "/private" not in json.dumps(value)
+    expected = [("open", 55, False)]
+    if state not in {"absent", "changed"}: expected.append(("ended?", 55, 0))
+    assert windows.calls == expected and windows.open_now == 0
+
+
+@pytest.mark.parametrize("failure", [None, "count", "children", "query", "end-status"])
+def test_rdp_successors_are_only_live_same_session_direct_children(case, monkeypatch, failure):
+    rows = [(20, 10), (21, 10), (22, 10), (23, 10), (24, 99)]
+    if failure == "count": rows = [(24, 99)] * 4097
+    if failure == "children": rows = [(20, 10)] * 5
+    iterator, read, closed = iter(rows), [], []
+    def next_row(handle, pointer):
+        assert handle == 100
+        row = next(iterator, None)
+        if row is None: return False
+        entry = case.C.cast(pointer, case.C.POINTER(case._RdpProcessEntry)).contents
+        assert entry.size == case.C.sizeof(entry)
+        entry.pid, entry.parent = row
+        return True
+    def snapshot(flags, pid):
+        assert (flags, pid) == (2, 0)
+        return 100
+    monkeypatch.setattr(case, "_kernel", SimpleNamespace(CreateToolhelp32Snapshot=NativeCall(snapshot),
+        Process32FirstW=NativeCall(next_row), Process32NextW=NativeCall(next_row),
+        CloseHandle=NativeCall(closed.append)))
+    monkeypatch.setattr(case.C, "get_last_error", lambda: 5 if failure == "end-status" else 18, raising=False)
+    monkeypatch.setattr(case, "process_record", lambda pid: {"pid": pid, "created": 99 if pid == 21 else 101})
+    def context(record):
+        read.append(record["pid"])
+        if failure == "query": raise OSError("not adopted")
+        return {**record, "state": "ended" if record["pid"] == 23 else "alive",
+                "session": 3 if record["pid"] == 22 else 2, "image": "other"}
+    monkeypatch.setattr(case, "rdp_process_context", context)
+    if failure:
+        with pytest.raises((AssertionError, OSError)): case.rdp_direct_children({"pid": 10, "created": 100}, 2)
+    else:
+        assert case.rdp_direct_children({"pid": 10, "created": 100}, 2) == [
+            {"pid": 20, "created": 101, "state": "alive", "session": 2, "image": "other", "parentPid": 10}]
+        assert read == [20, 22, 23]
+    assert closed == [100]
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_rdp_windows_are_exact_pids_allowlisted_classes_and_never_text(case, monkeypatch, overflow):
+    windows = {1: (10, "TscShellContainerClass", True), 2: (20, "secret window text", True),
+               3: (99, "#32770", True), 4: (10, "#32770", False)}
+    if overflow: windows = {i: (10, "#32770", True) for i in range(33)}
+    def owner(handle, pointer):
+        case.C.cast(pointer, case.C.POINTER(case.W.DWORD))[0] = windows[handle][0]
+        return 1
+    def name(handle, buffer, size):
+        assert size == 128
+        buffer.value = windows[handle][1]
+        return len(buffer.value)
+    def enum(callback, arg):
+        for handle in windows:
+            if not callback(handle, arg): return False
+        return True
+    api = SimpleNamespace(GetWindowThreadProcessId=NativeCall(owner), GetClassNameW=NativeCall(name),
+                          IsWindowVisible=NativeCall(lambda h: windows[h][2]), EnumWindows=NativeCall(enum))
+    monkeypatch.setattr(case.C, "WinDLL", lambda *a, **k: api, raising=False)
+    monkeypatch.setattr(case.C, "WINFUNCTYPE", lambda *a: lambda fn: fn, raising=False)
+    if overflow:
+        with pytest.raises(AssertionError): case.rdp_window_facts({10, 20})
+    else:
+        assert case.rdp_window_facts({10, 20}) == {"count": 3, "windows": [
+            {"pid": 10, "class": "TscShellContainerClass", "visible": True},
+            {"pid": 20, "class": "other", "visible": True}, {"pid": 10, "class": "#32770", "visible": False}]}
+
+
+@pytest.mark.parametrize("failure", [None, "children", "session", "save"])
+def test_rdp_optional_observer_keeps_live_and_successor_facts_without_changing_custody(case, monkeypatch, failure):
+    files, calls = {}, []
+    record = {"pid": 10, "created": 100}
+    def save(name, value):
+        if failure == "save": raise OSError("private path")
+        files[name] = json.loads(json.dumps(value))
+    def children(original, session):
+        if failure == "children": raise OSError("private child path or credential")
+        return [{"pid": 20, "created": 101, "state": "alive", "session": session, "parentPid": 10}]
+    monkeypatch.setattr(case, "saved", files.get)
+    monkeypatch.setattr(case, "save", save)
+    monkeypatch.setattr(case, "system", lambda name: name)
+    monkeypatch.setattr(case, "rdp_image", lambda p: calls.append("image") or {"peMachine": 0xAA64})
+    monkeypatch.setattr(case, "token_facts", lambda: calls.append("token") or {"desktopSession": 2})
+    monkeypatch.setattr(case, "rdp_process_context", lambda r: {**r, "state": "alive", "session": 3 if failure == "session" else 2})
+    monkeypatch.setattr(case, "rdp_direct_children", children)
+    monkeypatch.setattr(case, "rdp_window_facts", lambda pids: {"count": len(pids), "pids": sorted(pids)})
+    case.record_rdp_observation(record, "started")
+    monkeypatch.setattr(case, "rdp_process_context", lambda r: {**r, "state": "ended"})
+    case.record_rdp_observation(record, "waiting")
+    if failure == "save": assert files == {}; return
+    value = files["rdp-observation.json"]
+    assert value["original"] == record and calls == ["image", "token"]
+    assert set(files) == {"rdp-observation.json"}  # No successor becomes a cleanup-owned viewer.
+    assert "private" not in json.dumps(value)
+    if failure == "children":
+        assert all(s["errorType"] == "OSError" and s["windows"]["count"] == 1 for s in value["observations"])
+    elif failure == "session":
+        assert value["observations"][0]["errorType"] == "AssertionError"
+        assert all("children" not in s and "windows" not in s for s in value["observations"])
+    else:
+        assert value["observations"][0]["original"]["state"] == "alive"
+        assert value["observations"][1]["original"]["state"] == "ended"
+        assert all(s["children"][0]["pid"] == 20 and s["childWindows"]["count"] == 1 for s in value["observations"])
+    for _ in range(70): case.record_rdp_observation(record, "waiting")
+    assert len(files["rdp-observation.json"]["observations"]) == 64
+
+
 @pytest.mark.parametrize("failure", [None,"manager","service","query"])
 def test_rdp_service_query_uses_only_read_access_and_closes_owned_handles(case,monkeypatch,failure):
     calls=[]
@@ -3484,12 +3651,13 @@ def test_a_viewer_whose_record_fails_is_ended_by_its_starter(case, monkeypatch, 
 def test_original_rdp_failure_keeps_viewer_identity_and_outcome_even_if_diagnostics_fail(
         case, monkeypatch, diagnostic_failure):
     files = {"prepared.json": foreground_prepared()}
-    forgotten, launched = [], []
+    forgotten, launched, observed = [], [], []
     viewer = Viewer()
     polls = 0
     def poll():
         nonlocal polls
         polls += 1
+        assert observed == ["started", "waiting"]  # Live observations precede the original exit query.
         if diagnostic_failure == "poll" and polls > 1:
             raise OSError("optional poll failure")
         return 7
@@ -3514,6 +3682,7 @@ def test_original_rdp_failure_keeps_viewer_identity_and_outcome_even_if_diagnost
     monkeypatch.setattr(case, "session_of", lambda name: None)
     monkeypatch.setattr(case, "windows_of", lambda pid: [])
     monkeypatch.setattr(case, "rdp_failure_events", events)
+    monkeypatch.setattr(case, "record_rdp_observation", lambda record, phase: observed.append(phase))
     monkeypatch.setattr(case.subprocess, "Popen", lambda argv: launched.append(argv) or viewer)
     monkeypatch.setattr(case.time, "sleep", lambda seconds: None)
     times = iter((100, 102))

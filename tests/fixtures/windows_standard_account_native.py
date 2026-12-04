@@ -1007,6 +1007,154 @@ ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress
     return rows
 
 
+def rdp_image(path):
+    """The fixed system executable's bytes, not an assumption from Python's architecture."""
+    with Path(path).open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        need(64 <= before.st_size <= 32 * 1024 * 1024, "RDP image size is outside its bound")
+        header = stream.read(64)
+        offset = int.from_bytes(header[60:64], "little")
+        need(header[:2] == b"MZ" and 64 <= offset <= min(before.st_size - 26, 65536), "Invalid RDP image header")
+        stream.seek(offset)
+        pe = stream.read(26)
+        need(pe[:4] == b"PE\0\0", "Invalid RDP PE signature")
+        stream.seek(0)
+        data = stream.read(32 * 1024 * 1024 + 1)
+        need(len(data) == before.st_size, "RDP image size changed while read")
+        digest = hashlib.sha256(data).hexdigest()
+        after = os.fstat(stream.fileno())
+        need((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) ==
+             (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns), "RDP image changed while read")
+    return {"path": str(path), "bytes": before.st_size, "sha256": digest,
+            "peMachine": int.from_bytes(pe[4:6], "little"), "peMagic": int.from_bytes(pe[24:26], "little")}
+
+
+def rdp_process_context(record):
+    """Query only one birth-bound process; never open it for termination."""
+    processes = _Processes()
+    handle = processes.open(record["pid"], end=False)
+    if handle is None:
+        return {**record, "state": "absent"}
+    try:
+        need(processes.created(handle) == record["created"], "RDP process identity changed")
+        if processes.ended(handle, 0):
+            return {**record, "state": "ended"}
+        _kernel.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
+        _kernel.ProcessIdToSessionId.argtypes = [W.DWORD, C.POINTER(W.DWORD)]
+        _kernel.IsWow64Process2.argtypes = [W.HANDLE, C.POINTER(W.WORD), C.POINTER(W.WORD)]
+        size, image = W.DWORD(1024), C.create_unicode_buffer(1024)
+        session, process, native = W.DWORD(), W.WORD(), W.WORD()
+        if not (_kernel.QueryFullProcessImageNameW(handle, 0, image, C.byref(size))
+                and _kernel.ProcessIdToSessionId(record["pid"], C.byref(session))
+                and _kernel.IsWow64Process2(handle, C.byref(process), C.byref(native))):
+            raise _failed()
+        # Do not export other account paths or arbitrary command lines.
+        exact = os.path.normcase(image.value) == os.path.normcase(str(system("mstsc.exe")))
+        return {**record, "state": "alive", "session": session.value,
+                "image": str(system("mstsc.exe")) if exact else "other",
+                "processMachine": process.value, "nativeMachine": native.value}
+    finally:
+        processes.close(handle)
+
+
+class _RdpProcessEntry(C.Structure):
+    _fields_ = [("size", C.c_uint32), ("usage", C.c_uint32), ("pid", C.c_uint32),
+                ("heap", C.c_size_t), ("module", C.c_uint32), ("threads", C.c_uint32),
+                ("parent", C.c_uint32), ("priority", C.c_int32), ("flags", C.c_uint32),
+                ("exe", C.c_wchar * 260)]
+
+
+def rdp_direct_children(record, session):
+    """One bounded process snapshot; only live, same-session direct children are evidence."""
+    _kernel.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+    _kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
+    _kernel.Process32FirstW.argtypes = [W.HANDLE, C.POINTER(_RdpProcessEntry)]
+    _kernel.Process32NextW.argtypes = [W.HANDLE, C.POINTER(_RdpProcessEntry)]
+    snapshot = _kernel.CreateToolhelp32Snapshot(2, 0)
+    if snapshot in (None, W.HANDLE(-1).value):
+        raise _failed()
+    children = []
+    try:
+        entry = _RdpProcessEntry()
+        entry.size = C.sizeof(entry)
+        more, count = _kernel.Process32FirstW(snapshot, C.byref(entry)), 0
+        while more:
+            count += 1
+            need(count <= 4096, "RDP process snapshot exceeded its bound")
+            if entry.parent == record["pid"] and entry.pid != record["pid"]:
+                child = process_record(entry.pid)
+                if child["created"] >= record["created"]:
+                    facts = rdp_process_context(child)
+                    if facts.get("state") == "alive" and facts["session"] == session:
+                        children.append({**facts, "parentPid": record["pid"]})
+                        need(len(children) <= 4, "RDP direct-child snapshot exceeded its bound")
+            more = _kernel.Process32NextW(snapshot, C.byref(entry))
+        need(C.get_last_error() == 18, "RDP process snapshot did not reach its end")
+    finally:
+        _kernel.CloseHandle(snapshot)
+    return children
+
+
+def rdp_window_facts(pids):
+    """Current caller desktop, exact observed PIDs, fixed classes/counts; never window text."""
+    user = C.WinDLL("user32", use_last_error=True)
+    callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    user.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+    user.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, C.c_int]
+    user.IsWindowVisible.argtypes = [W.HWND]
+    rows, overflow = [], []
+    def top(handle, _):
+        pid = W.DWORD()
+        user.GetWindowThreadProcessId(handle, C.byref(pid))
+        if pid.value in pids:
+            if len(rows) == 32:
+                overflow.append(True)
+                return False
+            name = C.create_unicode_buffer(128)
+            user.GetClassNameW(handle, name, 128)
+            known = {"TscShellContainerClass", "TscShellAxHostClass", "#32770",
+                     "Credential Dialog Xaml Host", "Windows.UI.Core.CoreWindow", "ApplicationFrameWindow"}
+            rows.append({"pid": pid.value, "class": name.value if name.value in known else "other",
+                         "visible": bool(user.IsWindowVisible(handle))})
+        return True
+    complete = user.EnumWindows(callback(top), 0)
+    need(complete and not overflow, "RDP window snapshot exceeded its bound or failed")
+    return {"count": len(rows), "windows": rows}
+
+
+def record_rdp_observation(record, phase):
+    """Optional fixed facts never change the sign-in result, bound or cleanup ownership."""
+    try:
+        value = saved("rdp-observation.json") or {"original": record, "observations": []}
+        need(value["original"] == record and len(value["observations"]) < 64, "RDP observation bound changed")
+        sample = {"phase": phase}
+        value["observations"].append(sample)
+        try:
+            if "requestedImage" not in value:
+                value["requestedImage"] = rdp_image(system("mstsc.exe"))
+            original = rdp_process_context(record)
+            sample["original"] = original
+            if original.get("state") == "alive":
+                if "callerSession" not in value:
+                    value["callerSession"] = token_facts()["desktopSession"]
+                need(original["session"] == value["callerSession"], "RDP process left the caller session")
+                value["sameSessionConfirmed"] = True
+            # The starter still holds its original process handle even after exit.
+            if value.get("sameSessionConfirmed") is True and original.get("state") in {"alive", "ended"}:
+                sample["windows"] = rdp_window_facts({record["pid"]})
+                sample["children"] = rdp_direct_children(record, value["callerSession"])
+                if sample["children"]:
+                    sample["childWindows"] = rdp_window_facts({x["pid"] for x in sample["children"]})
+        except Exception as error:
+            sample["errorType"] = type(error).__name__ if type(error).__name__ in {
+                "OSError", "AssertionError", "PermissionError", "FileNotFoundError"} else "OtherError"
+            if type(getattr(error, "winerror", None)) is int:
+                sample["winError"] = error.winerror
+        save("rdp-observation.json", value)
+    except Exception:
+        pass  # An optional observation cannot replace the original sign-in outcome.
+
+
 def sign_in(name, password):
     """A Remote Desktop sign-in of the user to this same computer. Returns the viewer and the session number."""
     import winreg
@@ -1034,8 +1182,12 @@ def sign_in(name, password):
             viewer.kill()  # The cleanup step ends recorded viewers only.
             raise
         deadline, session = time.monotonic() + 180, None
+        if diagnostic:
+            record_rdp_observation(record, "started")
         while time.monotonic() < deadline:
             time.sleep(3)
+            if diagnostic:
+                record_rdp_observation(record, "waiting")
             session = session_of(name)
             if session and session[1] == "Active":
                 return viewer, session[0]
