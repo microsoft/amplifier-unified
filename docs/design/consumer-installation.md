@@ -70,6 +70,14 @@ the existing exact-owner retirement operation. Reset never cancels a conversatio
 to make itself admissible. A changed owner or an uncertain issued effect is not
 permission to try the operation again.
 
+The shared-settings participant clears the named global voice preferences and
+`bundle.active` through the existing settings writer, so a refresh or restart
+cannot restore the cleared choices. It keeps workspace overrides, bundle source
+and release-default policies, and unknown nested settings; effective defaults
+continue to follow their ordinary owners. The existing SQLite outcome commit
+captures that refreshed projection, including preserved scoped defaults, before
+reporting success.
+
 The existing reset journal keeps secret-free progress and the hash of a narrow
 result token. It does not keep cleared credentials in a recovery archive. Reset
 signs out browser sessions; the original browser may use that token to read only
