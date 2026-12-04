@@ -81,7 +81,8 @@ contain older credentials.
 If the result is unknown, use **Check result**, or **Check Start fresh result** on
 the sign-in page. That checks the original request without sending it again.
 Keep the browser's saved receipt until the result is known. Start fresh is not
-yet available on native Windows.
+yet available on native Windows. If the result confirms that settings and access
+were not changed, you can review a new Reset after current work finishes.
 
 ## Remove the per-user host
 

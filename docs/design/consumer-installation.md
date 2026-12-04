@@ -76,7 +76,12 @@ signs out browser sessions; the original browser may use that token to read only
 its fixed operation result, including from the normal sign-in page. This does
 not grant sign-in, a new client, state access or another action. An unavailable
 or unknown result remains unknown. The caller never repeats Apply on reconnect.
-The existing preference-only Reset remains distinct and retains its original
+When the same journal proves that no settings or access participant began, the
+original client may clear its pending browser receipt and explicitly review a
+new Reset after current work settles. That does not rewrite the original failure
+or imply that idle-runtime retirement completed. Once any participant might have
+acted, the result stays unknown. The existing preference-only Reset remains
+distinct and retains its original
 scope and recovery rules.
 
 A native Reset entry opens the same selected local installation's signed-in Reset
@@ -122,6 +127,9 @@ installation remains stopped unless Start/Open is explicitly chosen. Unknown or
 changed removal evidence does not authorize reinstall or replay. Native callers
 may retire only their stale removal marker after observing the distinct completed
 installation at the same root; unrelated access-setup uncertainty remains.
+The verified online backend also accepts the exact saved installation operation
+for passive observation or an explicit Start. It delegates both to the existing
+Setup operation owner; reopening never repeats a previously admitted Start.
 
 Linux uses the canonical systemd owner. WSL additionally removes only the exact
 account/distribution-bound sign-in keepalive registration, without terminating the
