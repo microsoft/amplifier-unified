@@ -289,6 +289,7 @@ async def test_public_queue_captures_client_and_duplicate_does_not_repeat(app):
             break
         await asyncio.sleep(.01)
     assert receipt['accepted']
+    assert receipt['operationId'] == 'preview-reset'
     args = {'parts': ['preferences'], 'apply': True, 'confirmation': 'RESET',
             'confirmationToken': app.state['maintenance']['resetPreview']['confirmationToken']}
     with app.clients.bind('one'):
@@ -301,7 +302,47 @@ async def test_public_queue_captures_client_and_duplicate_does_not_repeat(app):
     with app.clients.bind('one'):
         duplicate = await app.dispatch('maintenance.reset', args, command_id='apply-reset')
     assert first['accepted'] and duplicate['duplicate']
+    assert first['operationId'] == duplicate['operationId'] == 'apply-reset'
     assert len(ledger(app)['operations']) == 1
+
+
+@pytest.mark.parametrize('scope', ['preferences', 'cleanStart'])
+async def test_http_reset_preview_receipt_binds_the_original_command(
+        authenticated_client, tmp_path, monkeypatch, scope):
+    from amplifier_web.server import create_app
+    account = tmp_path / 'account'
+    account.mkdir(mode=0o700)
+    monkeypatch.setenv('HOME', str(account))
+    monkeypatch.setenv('USERPROFILE', str(account))
+    served = await create_app(tmp_path / 'served', workspace=tmp_path, runtime=Runtime(),
+        voice=False, preload_providers=False, background_updates=False, background_work=False)
+    service = served['service']
+    service.clients.attach('one')
+    client = await authenticated_client(served)
+    headers = {'X-Amplifier-Client': 'one', 'X-Amplifier-State-Transport': 'delta-v1'}
+    command = 'review-' + scope
+    request = {'action': 'maintenance.reset', 'id': command,
+               'args': {'parts': [scope], **({'sharedHome': True} if scope == 'cleanStart' else {})}}
+    before = recovery._preference_snapshot(service.management)
+    response = await client.post('/api/actions', headers=headers, json=request)
+    assert response.status == 200
+    receipt = await response.json()
+    assert receipt['accepted'] is True and receipt['operationId'] == command
+    assert 'state' not in receipt
+    assert receipt['hostInstanceId'] == service.instance_id
+    assert type(receipt['stateRevision']) is int
+    saved = json.loads(service.db.execute('SELECT receipt FROM commands WHERE id=?', (command,)).fetchone()[0])
+    assert saved['accepted'] is True and saved['operationId'] == command
+    assert (await original_result(service, command))['phase'] == 'ready'
+    shown = deepcopy(service.state['maintenance']['resetPreview'])
+    assert shown['parts'] == [scope] and len(shown['confirmationToken']) == 32
+    repeated = await (await client.post('/api/actions', headers=headers, json=request)).json()
+    assert repeated['accepted'] is True and repeated['duplicate'] is True
+    assert repeated['operationId'] == command
+    assert service.state['maintenance']['resetPreview'] == shown
+    assert recovery._preference_snapshot(service.management) == before
+    assert not (service.data_dir / 'backups').exists()
+    assert not (service.data_dir / 'reset-recovery').exists()
 
 
 async def original_result(app, command):

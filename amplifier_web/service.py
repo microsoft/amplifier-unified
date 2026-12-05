@@ -4567,7 +4567,7 @@ class AppService:
             if action in {'configuration.operation.reconcile', 'configuration.operation.resume', 'configuration.operation.cancel'}:
                 receipt['configurationRecovery'] = {'action': action, 'sessionId': args['sessionId'],
                     'operationId': args['operationId'], 'expectedRevision': args['expectedRevision']}
-            if action in {"locations.create", "notifications.save", "history.cleanup"} or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
+            if action in {"locations.create", "notifications.save", "history.cleanup", "maintenance.reset"} or action.startswith("providers.") or action.startswith("smartTools.") and action != "smartTools.context" or action.startswith('permissions.') and args.get('scope') == 'session':
                 receipt["operationId"] = command_id
             if action in {"feedback.submit", "feedback.get", "feedback.comment", "feedback.reconcile", "feedback.update", "feedback.close", "feedback.reopen",
                           "feedback.attachments.review", "feedback.attachments.add", "feedback.attachments.reconcile"}:
