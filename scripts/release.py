@@ -718,7 +718,10 @@ def main():
     parser.add_argument("--fetch-tag", action="store_true", help="Fetch only the exact remote version tag before planning")
     parser.add_argument("--repository", help="Selected GitHub owner/repo (stage-source, verify, publish)")
     parser.add_argument("--recipe-receipt", type=Path, help="Original package_consumer_composition release result (publish-composition)")
-    parser.add_argument("--native-original", type=Path, help="Original qualified native artifact directory, required for a new runtime")
+    runtime_proof = parser.add_mutually_exclusive_group()
+    runtime_proof.add_argument("--native-original", type=Path, help="Original qualified native artifact directory for a new runtime")
+    runtime_proof.add_argument("--runtime-origin-recipe", type=Path,
+        help="Earlier public composition recipe beside its original app/runtime/manifest, for a metadata-only runtime re-split")
     parser.add_argument("--bootstrap-receipt", type=Path, help="Original package_consumer_bootstrap build result (publish-composition)")
     parser.add_argument("--installer-receipt", type=Path, action="append", default=[], help="Original online installer result; repeat per target (publish-composition)")
     parser.add_argument("--output", type=Path)
@@ -765,6 +768,7 @@ def main():
         from platform_release import publish_composition
         print(json.dumps(publish_composition(root, args.repository, args.tag, args.revision, args.dist,
             owner=sys.modules[__name__], recipe_receipt=args.recipe_receipt, native_original=args.native_original,
+            runtime_origin_recipe=args.runtime_origin_recipe,
             bootstrap_receipt=args.bootstrap_receipt, installer_receipts=args.installer_receipt)))
     elif args.command == 'advertise':
         print(json.dumps(advertise(root, args.repository, args.tag, args.revision, args.dist)))

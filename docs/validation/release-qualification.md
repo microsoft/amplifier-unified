@@ -111,7 +111,14 @@ python scripts/release.py publish-composition \
 
 The recipe result comes from `package_consumer_composition.py release`. A newly
 split runtime needs its original native qualification; reuse of an older runtime
-instead verifies its existing public bytes. To append an online installer, add
+instead verifies its existing public bytes. When only the split metadata changes,
+replace `--native-original` with `--runtime-origin-recipe /owned/original-assets/amplifier-release-X.Y.Z-TARGET.json`.
+Keep that earlier public recipe and its original application, runtime and composed
+manifest together. Before uploading, the publisher confirms all four against
+their official public assets, reconstructs that exact payload and verifies the new
+split against it. Runtime files and signing facts stay unchanged; the new asset
+does not claim a new native build. The two proof options are mutually exclusive.
+To append an online installer, add
 `--bootstrap-receipt` and one `--installer-receipt` per original build result.
 Keep these private build receipts in Actions or local evidence. The publisher
 uploads only the selected consumer files, checks public bytes before exposing the

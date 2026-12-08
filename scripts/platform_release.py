@@ -233,7 +233,39 @@ def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner
     return _original_file(dist, value, name=name)
 
 
-def _composition_assets(dist, receipt, native_original, *, version, revision, owner):
+def _verify_runtime_origin(runtime, origin_recipe, *, version, target, confirmed):
+    """Bind a new split to unchanged bytes of an already public composition."""
+    from amplifier_web import consumer_composition as composition
+    origin_recipe = Path(origin_recipe)
+    composition.bundles._regular(origin_recipe)
+    original_digest = sha(origin_recipe)
+    origin = composition.validate_recipe(load(origin_recipe), target=target)
+    tag = 'v' + origin['version']
+    if (origin['version'] == version
+            or origin_recipe.name != f'amplifier-release-{origin["version"]}-{target}.json'):
+        raise ValueError('Runtime origin must be an earlier public composition recipe')
+    confirmed(origin_recipe, tag, required=True)
+    if sha(origin_recipe) != original_digest:
+        raise ValueError('Runtime origin recipe changed during verification')
+    paths = {}
+    for key in ('application', 'runtime', 'manifest'):
+        selected_tag, name = origin[key]['url'][len(composition.RELEASE_URL):].split('/')
+        if selected_tag == 'v' + version or (key != 'runtime' and selected_tag != tag):
+            raise ValueError('Runtime origin inputs must belong to their original public release')
+        paths[key] = _original_file(origin_recipe.parent, origin[key], name=name)
+        confirmed(paths[key], selected_tag, required=True)
+    # Reuse the canonical composition and split validators. They bind the old
+    # application/source, every runtime file and final native signing facts;
+    # the new asset name does not claim a new native build or signing operation.
+    with tempfile.TemporaryDirectory(prefix='composition-origin-') as temporary:
+        host = Path(temporary) / 'host'
+        composition.compose(paths['application'], paths['runtime'], paths['manifest'], host, recipe=origin)
+        composition.verify_runtime(host, paths['application'], runtime,
+            expected_manifest_sha256=origin['manifest']['sha256'], target=target)
+
+
+def _composition_assets(dist, receipt, native_original, *, version, revision, owner,
+                        runtime_origin_recipe=None, confirmed=None):
     from amplifier_web import consumer_composition as composition
     value = load(receipt)
     if (value.get('status') != 'prepared' or value.get('version') != version
@@ -260,7 +292,12 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
         if (runtime['target'] != recipe['target']
                 or manifest.read_bytes() != composition._json(composition.composed_manifest(app, runtime))):
             raise ValueError('Composition manifest differs from its exact application/runtime')
-    if tags['runtime'] == 'v' + version:
+    if runtime_origin_recipe is not None:
+        if tags['runtime'] != 'v' + version:
+            raise ValueError('Runtime origin proof is only for a newly split runtime')
+        _verify_runtime_origin(paths['runtime'], runtime_origin_recipe, version=version,
+                               target=recipe['target'], confirmed=confirmed)
+    elif tags['runtime'] == 'v' + version:
         if native_original is None:
             raise ValueError('A new runtime needs its original qualified native producer')
         from consumer_release_handoff import qualify_native, selected_signed_host, validate_run
@@ -300,7 +337,8 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
 
 
 def publish_composition(root, repository, tag, revision, dist, *, owner,
-                        recipe_receipt=None, native_original=None, bootstrap_receipt=None, installer_receipts=()):
+                        recipe_receipt=None, native_original=None, runtime_origin_recipe=None,
+                        bootstrap_receipt=None, installer_receipts=()):
     """Append named original composition/installer assets; never select a channel.
 
     Uses the same sole publication owner as publish-platform. Recipes become
@@ -308,6 +346,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
     are inspected on reentry; immutable public names are never overwritten.
     """
     from amplifier_web import consumer_composition as composition
+    if runtime_origin_recipe is not None and (native_original is not None or recipe_receipt is None):
+        raise ValueError('Select a composition receipt and exactly one runtime provenance source')
     if (repository != 'microsoft/amplifier-unified' or not re.fullmatch(r'[a-f0-9]{40}', revision or '')
             or tag != 'v' + owner.version_at(root)
             or owner.run('git', 'rev-parse', 'HEAD', cwd=root) != revision):
@@ -355,7 +395,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
     payloads, recipes = [], []
     if recipe_receipt:
         selected, recipe, paths, tags = _composition_assets(dist, recipe_receipt, native_original,
-                                                            version=version, revision=revision, owner=owner)
+            version=version, revision=revision, owner=owner,
+            runtime_origin_recipe=runtime_origin_recipe, confirmed=confirmed)
         if paths['application'] != app:
             raise ValueError('Recipe must use the original public common application')
         confirmed(paths['runtime'], tags['runtime'], required=tags['runtime'] != tag)
