@@ -152,9 +152,30 @@ def test_bound_configuration_reaches_contained_worker_and_requires_separate_proo
         return
     result = s.module.run(s.payload, s.digest, s.output, **kwargs)
     worker = next(call for call in s.calls if call[0] == 'worker')
+    stage = next(call for call in s.calls if call[0] == 'stage')
     assert worker[1][-4:] == ['--configuration', str(path), '--configuration-sha256', digest]
+    assert worker[2]['timeout'] == 720 and stage[2]['timeout'] == 480
+    assert worker[2]['diagnostics'] is True
     assert result['configurationSha256'] == digest
     assert 'configuration-closure-result.json' in result['retainedReceipts']
+
+
+def test_configured_worker_deadline_still_fails_and_settles_owned_effects(subject, tmp_path):
+    s = subject
+    s.mode['value'] = 'timeout'
+    path = tmp_path / 'configuration.json'; path.write_text('{"schema_version":1}')
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(TimeoutError):
+        s.module.run(s.payload, s.digest, s.output,
+            archive=s.payload / 'original.zip', archive_sha256='c' * 64,
+            configuration=path, configuration_sha256=digest)
+    worker = next(call for call in s.calls if call[0] == 'worker')
+    assert worker[2]['timeout'] == 720
+    result = json.loads((s.control / 'result.json').read_text())
+    assert result['status'] == 'FAIL' and result['errorType'] == 'TimeoutError'
+    assert result['jobsSettled'] is True and result['rulesRemoved'] is True
+    assert 'firstChatPassed' not in result
+    assert s.calls[-1] == ('remove', s.calls[0][1], [])
 
 
 @pytest.mark.parametrize('mode', ['partial-firewall', 'stage', 'worker', 'timeout', 'partial-proof', 'wrong-source'])

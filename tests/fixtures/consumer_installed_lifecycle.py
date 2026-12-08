@@ -24,7 +24,10 @@ parser.add_argument('--output', type=Path, required=True)
 parser.add_argument('--phase', choices=('setup', 'lifecycle'), default='setup')
 parser.add_argument('--linux-host-network-namespace', help='Original namespace observed by the owner before entering isolation')
 parser.add_argument('--stage-service-update', action='store_true', help='After rollback, stage a distinct real update for the owned service owner')
+parser.add_argument('--upgrade-closure-only', action='store_true', help='Keep rollback and managed-upgrade staging; omit separate direct-launch and observation timing checks')
 args = parser.parse_args()
+if args.upgrade_closure_only and not args.stage_service_update:
+    parser.error('--upgrade-closure-only requires --stage-service-update')
 ROOT = args.output.resolve()
 ARCHIVE = args.archive.resolve()
 SOURCE = args.source
@@ -96,21 +99,36 @@ async def lifecycle():
         assert not work_paused(service.state)
         assert state['phase']=='error' and 'restored' in state['detail'].lower()
         result['ordinaryUpdaterRollback']='verified original payload restored; work gate reopened'
-        # The same unmodified qualified generation can be selected by the
-        # existing launch-target owner and reached through the stable launcher.
-        promoted=generations.promote(home,validated,Path(owned[3]['installation']))
-        generations.verify_candidate(promoted)
-        launch=subprocess.run([owned[1],'--version'],capture_output=True,text=True,timeout=45,check=True)
-        result['stableLauncherAfterPromotion']=launch.stdout.strip()
-        assert launch.stdout.strip()=='amplifier-unified '+VERSION
-        generations.restore(home,promoted,None,Path(owned[3]['installation']),expected_bootstrap=promoted['bootstrap'])
+        # Keep this independent result even if a later launch or update fails.
+        (ROOT/'rollback-result.json').write_text(json.dumps({**result,
+            'source':SOURCE,'archiveSha256':DELIVERY['sha256'],
+            'manifestSha256':DELIVERY['manifestSha256'],
+            'baselineVersion':BASELINE_VERSION,'candidateVersion':VERSION,
+            'finalActiveGeneration':None},indent=2)+'\n')
+        if args.upgrade_closure_only:
+            # The actual managed update below still starts through the ordinary
+            # stable launcher and must settle the authenticated successor.
+            result.update(upgradeClosureOnly=True,
+                stableLauncherAfterPromotion={'status':'not-run','reason':'upgrade-closure-only'},
+                runtimeObservationSeconds={'status':'not-run','reason':'upgrade-closure-only'})
+        else:
+            # The full lifecycle also checks a separate direct promotion before
+            # restoring the baseline for the later managed service update.
+            promoted=generations.promote(home,validated,Path(owned[3]['installation']))
+            generations.verify_candidate(promoted)
+            launch=subprocess.run([owned[1],'--version'],capture_output=True,text=True,timeout=45,check=True)
+            result['stableLauncherAfterPromotion']=launch.stdout.strip()
+            assert launch.stdout.strip()=='amplifier-unified '+VERSION
+            generations.restore(home,promoted,None,Path(owned[3]['installation']),expected_bootstrap=promoted['bootstrap'])
         result['finalActiveGeneration']=generations.active(home)
-        # Count/hash evidence for repeated serving observations.
-        consumer_updates._observed_runtime.cache_clear()
-        start=time.monotonic(); first=consumer_updates.running_runtime(home); cold=time.monotonic()-start
-        start=time.monotonic(); second=consumer_updates.running_runtime(home); warm=time.monotonic()-start
-        assert first is second
-        result['runtimeObservationSeconds']={'cold':round(cold,4),'warm':round(warm,4)}
+        assert result['finalActiveGeneration'] is None
+        if not args.upgrade_closure_only:
+            # Count/hash evidence for repeated serving observations.
+            consumer_updates._observed_runtime.cache_clear()
+            start=time.monotonic(); first=consumer_updates.running_runtime(home); cold=time.monotonic()-start
+            start=time.monotonic(); second=consumer_updates.running_runtime(home); warm=time.monotonic()-start
+            assert first is second
+            result['runtimeObservationSeconds']={'cold':round(cold,4),'warm':round(warm,4)}
         (ROOT/'lifecycle-result.json').write_text(json.dumps(result,indent=2)+'\n')
         if args.stage_service_update:
             # Preserve the completed rollback above. This separately identified
