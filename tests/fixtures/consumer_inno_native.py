@@ -140,18 +140,26 @@ def failure(error):
             attempts = diagnostics.command_attempts(detail.get("commandAttempts", [detail]))
             if attempts:
                 result.setdefault("commandFailures", []).append({"causeDepth": depth, "attempts": attempts})
-        certificate = getattr(current, "certificate_query", None)
-        if isinstance(certificate, dict) and certificate.get("category") in {
-                "timeout", "execution-failed", "process-exit", "non-object-json", "invalid-count"}:
-            safe = {"category": certificate["category"], "causeDepth": depth}
-            for key in ("exitCode", "elapsedMs", "retainedStdoutBytes", "retainedStderrBytes"):
-                value = certificate.get(key)
-                if type(value) in (int, float) and math.isfinite(value) and (
-                        -(2**31) if key == "exitCode" else 0) <= value < 10**15:
-                    safe[key] = value
-            result.setdefault("certificateQueries", []).append(safe)
+        certificate = account.certificate_query_facts(getattr(current, "certificate_query", None))
+        if certificate is not None:
+            result.setdefault("certificateQueries", []).append({**certificate, "causeDepth": depth})
         current = current.__cause__ or current.__context__
     return result
+
+
+def retained_start_failure(value):
+    """Project a later status record, not a conclusion about the failed start."""
+    if value is None:
+        return None
+    value = value if isinstance(value, dict) else {}
+    source, kind = value.get("source"), value.get("errorType")
+    safe = {"source": source if isinstance(source, str) and source in {"host", "launcher"} else "unknown",
+            "errorType": kind if isinstance(kind, str) and kind in (
+                diagnostics.ERROR_TYPES | {"SystemExit", "TypeError", "KeyError", "AttributeError"}) else "unknown"}
+    at = value.get("at")
+    if type(at) in (int, float) and math.isfinite(at) and 0 < at < 2**32:
+        safe["at"] = at
+    return safe
 
 
 def later_start_observation(root, paths):
@@ -172,6 +180,8 @@ def later_start_observation(root, paths):
         value = answer.get("json")
         safe = {key: value[key] for key in ("ok", "processVerified", "responding", "probeAttempted")
                 if isinstance(value, dict) and type(value.get(key)) is bool}
+        if isinstance(value, dict) and "lastFailure" in value:
+            safe["lastFailure"] = retained_start_failure(value["lastFailure"])
         detail = value.get("diagnostics") if isinstance(value, dict) else None
         if isinstance(detail, dict) and detail.get("stage") in phases and detail.get("code") in codes:
             safe_detail = {"stage": detail["stage"], "code": detail["code"]}

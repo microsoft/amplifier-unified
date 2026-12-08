@@ -88,6 +88,21 @@ def test_failure_limits_command_attempts_cause_depth_and_certificate_fields():
     assert "PRIVATE" not in json.dumps(result)
 
 
+def test_failure_keeps_only_closed_certificate_query_diagnostics():
+    error = AssertionError("PRIVATE")
+    error.certificate_query = {"category": "process-exit", "exitCode": 1,
+        "diagnostic": {"stage": "enumerate", "category": "object-not-found", "code": "drive-not-found",
+                       "message": "PRIVATE", "target": "PRIVATE"}, "stderr": "PRIVATE"}
+    result = case.failure(error)
+    assert result["certificateQueries"] == [{"category": "process-exit", "causeDepth": 0, "exitCode": 1,
+        "diagnostic": {"stage": "enumerate", "category": "object-not-found", "code": "drive-not-found"}}]
+    error.certificate_query["diagnostic"] = {"stage": "PRIVATE", "category": ["PRIVATE"], "code": "PRIVATE"}
+    error.certificate_query["elapsedMs"] = float("nan")
+    result = case.failure(error)
+    assert result["certificateQueries"][0]["diagnostic"] == dict.fromkeys(("stage", "category", "code"), "unknown")
+    assert "PRIVATE" not in json.dumps(result) and "NaN" not in json.dumps(result)
+
+
 @pytest.fixture
 def later_start(tmp_path, monkeypatch):
     from amplifier_web import windows_service, windows_task_runtime
@@ -137,6 +152,39 @@ def test_later_start_observation_never_collects_performance_from_replacement(lat
     assert result["sameOwner"] is False and result["code"] == "owner-unconfirmed"
     assert result["performance"] == {"status": "unavailable", "code": "owner_unverified"}
     assert c.performance == [] and len(c.calls) == 1
+
+
+@pytest.mark.parametrize("source,kind", [("host", "ModuleNotFoundError"), ("launcher", "SystemExit")])
+def test_later_start_retains_existing_failure_without_message_or_new_read(later_start, source, kind):
+    c = later_start
+    c.answer["json"]["lastFailure"] = {"source": source, "errorType": kind, "at": 1796778000.5,
+        "message": "PRIVATE", "registration": "PRIVATE", "path": "PRIVATE"}
+    c.changed = True  # The record is later status evidence, never same-run proof.
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["serviceStatus"]["json"]["lastFailure"] == {
+        "source": source, "errorType": kind, "at": 1796778000.5}
+    assert result["scope"] == "later observation after failed start; original outcome unchanged"
+    assert result["serviceStatus"]["exitCode"] == 1 and result["serviceStatus"]["json"]["ok"] is False
+    assert not result["sameOwner"] and c.performance == []
+    assert c.reads == 2 and len(c.calls) == 1 and "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("at", [None, True, 0, -1, 2**32, float("nan"), float("inf"), "PRIVATE"])
+def test_later_failure_projection_refuses_arbitrary_types_and_invalid_times(later_start, at):
+    c = later_start
+    c.answer["json"]["lastFailure"] = {"source": ["PRIVATE"], "errorType": "PRIVATE", "at": at, "message": "PRIVATE"}
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["serviceStatus"]["json"]["lastFailure"] == {"source": "unknown", "errorType": "unknown"}
+    assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result) and "NaN" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("value,expected", [(None, None), ("PRIVATE", {"source": "unknown", "errorType": "unknown"})])
+def test_later_failure_absence_or_malformed_record_is_explicit(later_start, value, expected):
+    c = later_start
+    c.answer["json"]["lastFailure"] = value
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["serviceStatus"]["json"]["lastFailure"] == expected
+    assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("change", [{"stage": "PRIVATE"}, {"code": "PRIVATE"},

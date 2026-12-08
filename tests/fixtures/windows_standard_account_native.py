@@ -1044,11 +1044,70 @@ def certificate_marks(home):
 
 ROOTS = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$found = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root' | Where-Object { $_.Thumbprint -eq $p.thumbprint })
-@{found=$found.Count} | ConvertTo-Json -Compress
+$stage = 'initialize'
+try {
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  $stage = 'input'
+  $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $stage = 'enumerate'
+  $found = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root' | Where-Object { $_.Thumbprint -eq $p.thumbprint })
+  $stage = 'serialize'
+  @{found=$found.Count} | ConvertTo-Json -Compress
+} catch {
+  $category = switch ($_.CategoryInfo.Category.ToString()) {
+    'ObjectNotFound' {'object-not-found'}
+    'PermissionDenied' {'permission-denied'}
+    'SecurityError' {'security'}
+    'InvalidArgument' {'invalid-argument'}
+    'InvalidData' {'invalid-data'}
+    'InvalidOperation' {'invalid-operation'}
+    'ParserError' {'parser'}
+    'ReadError' {'read'}
+    'ResourceUnavailable' {'resource-unavailable'}
+    default {'unknown'}
+  }
+  $code = switch ($_.Exception.GetType().FullName) {
+    'System.Management.Automation.ItemNotFoundException' {'item-not-found'}
+    'System.Management.Automation.DriveNotFoundException' {'drive-not-found'}
+    'System.Management.Automation.ProviderNotFoundException' {'provider-not-found'}
+    'System.Management.Automation.ProviderInvocationException' {'provider-invocation'}
+    'System.Management.Automation.PSArgumentException' {'argument'}
+    'System.Management.Automation.RuntimeException' {'runtime'}
+    'System.UnauthorizedAccessException' {'access-denied'}
+    'System.Security.SecurityException' {'security'}
+    'System.IO.IOException' {'io'}
+    default {'unknown'}
+  }
+  @{diagnostic=@{stage=$stage; category=$category; code=$code}} | ConvertTo-Json -Compress
+  exit 1
+}
 """
+
+
+def certificate_query_facts(value):
+    """One closed projection for the query owner and the outer Inno receipt."""
+    if (not isinstance(value, dict) or not isinstance(value.get("category"), str)
+            or value["category"] not in {
+                "timeout", "execution-failed", "process-exit", "non-object-json", "invalid-count"}):
+        return None
+    safe = {"category": value["category"]}
+    for key in ("exitCode", "elapsedMs", "retainedStdoutBytes", "retainedStderrBytes"):
+        number = value.get(key)
+        if type(number) in (int, float) and math.isfinite(number) and (
+                -(2**31) if key == "exitCode" else 0) <= number < 10**15:
+            safe[key] = number
+    detail = value.get("diagnostic")
+    if isinstance(detail, dict):
+        fields = {
+            "stage": {"initialize", "input", "enumerate", "serialize"},
+            "category": {"object-not-found", "permission-denied", "security", "invalid-argument",
+                         "invalid-data", "invalid-operation", "parser", "read", "resource-unavailable"},
+            "code": {"item-not-found", "drive-not-found", "provider-not-found", "provider-invocation",
+                     "argument", "runtime", "access-denied", "security", "io"},
+        }
+        safe["diagnostic"] = {key: detail[key] if isinstance(detail.get(key), str)
+                             and detail[key] in allowed else "unknown" for key, allowed in fields.items()}
+    return safe
 
 
 def windows_root_has(thumbprint):
@@ -1076,8 +1135,10 @@ def windows_root_has(thumbprint):
         for source, field in (("stdout", "retainedStdoutBytes"), ("stderr", "retainedStderrBytes")):
             if isinstance(listed.get(source), str):
                 facts[field] = len(listed[source].encode("utf-8"))
+        if isinstance(listed.get("json"), dict):
+            facts["diagnostic"] = listed["json"].get("diagnostic")
         error = AssertionError("Windows did not list this user's root certificates")
-        error.certificate_query = facts
+        error.certificate_query = certificate_query_facts(facts)
         raise error
     return listed["json"]["found"] > 0
 

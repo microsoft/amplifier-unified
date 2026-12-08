@@ -3307,6 +3307,53 @@ def test_certificate_query_refusal_retains_only_fixed_category_and_numeric_facts
     assert len(calls) == 1 and "PRIVATE" not in str(raised.value) + json.dumps(facts)
 
 
+@pytest.mark.parametrize("stage,category,code", [
+    ("input", "invalid-argument", "argument"), ("enumerate", "object-not-found", "drive-not-found"),
+    ("enumerate", "permission-denied", "access-denied"), ("serialize", "invalid-operation", "runtime"),
+])
+def test_certificate_query_diagnostic_cannot_turn_a_failed_process_into_absence(case, monkeypatch, stage, category, code):
+    calls = []
+    detail = {"stage": stage, "category": category, "code": code, "message": "PRIVATE", "target": "PRIVATE"}
+    answer = {"exitCode": 1, "json": {"found": 0, "diagnostic": detail}, "stdout": "PRIVATE", "stderr": "PRIVATE"}
+    monkeypatch.setattr(case, "powershell", lambda *args: calls.append(args) or answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    assert raised.value.certificate_query == {"category": "process-exit", "exitCode": 1,
+        "retainedStdoutBytes": 7, "retainedStderrBytes": 7,
+        "diagnostic": {"stage": stage, "category": category, "code": code}}
+    assert len(calls) == 1 and "PRIVATE" not in str(raised.value) + json.dumps(raised.value.certificate_query)
+
+
+@pytest.mark.parametrize("detail,expected", [
+    ({"stage": "PRIVATE", "category": "PRIVATE", "code": "PRIVATE"},
+     {"stage": "unknown", "category": "unknown", "code": "unknown"}),
+    ({"stage": ["PRIVATE"], "category": None, "code": 1},
+     {"stage": "unknown", "category": "unknown", "code": "unknown"}),
+    (None, None), ("PRIVATE", None),
+])
+def test_certificate_query_diagnostic_rejects_unlisted_or_malformed_fields(case, monkeypatch, detail, expected):
+    answer = {"exitCode": 1, "json": {"diagnostic": detail, "message": "PRIVATE"}}
+    monkeypatch.setattr(case, "powershell", lambda *args: answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    facts = raised.value.certificate_query
+    assert facts == {"category": "process-exit", "exitCode": 1, **({"diagnostic": expected} if expected else {})}
+    assert "PRIVATE" not in json.dumps(facts)
+
+
+def test_certificate_query_catch_keeps_one_query_nonzero_and_no_private_error_fields(case):
+    # Native PowerShell execution stays with the existing hosted trial. This
+    # checks the privacy and effect boundary of the exact script sent there.
+    source = case.ROOTS
+    assert source.count("Get-ChildItem") == 1
+    assert source.index("$stage = 'enumerate'") < source.index("Get-ChildItem") < source.index("} catch {")
+    caught = source.split("} catch {", 1)[1]
+    assert "exit 1" in caught and "exit 0" not in source
+    assert "@{diagnostic=@{stage=$stage; category=$category; code=$code}}" in caught
+    assert all(field not in caught for field in (
+        ".Message", ".TargetObject", ".ScriptStackTrace", ".InvocationInfo", ".FullyQualifiedErrorId", "$p."))
+
+
 @pytest.mark.parametrize("timeout", [False, True])
 def test_certificate_query_execution_failure_keeps_original_without_raw_text(case, monkeypatch, timeout):
     error = case.subprocess.TimeoutExpired("PRIVATE command", 120, output="PRIVATE certificate") if timeout else OSError("PRIVATE")
