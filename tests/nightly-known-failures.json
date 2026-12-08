@@ -31,7 +31,6 @@
   "python": {
     "fails": {},
     "unstable": {
-      "tests.test_failed_payload_cleanup::test_failed_save_then_restart_and_delete_cleans_unindexed_payloads": "Failed in 1 of 3 hosted trial runs of 2026-12-01 on unchanged source. Cause not examined. Diagnosed 2026-12-08 on current source: the test closed only publishing and opened a second AppService on the same database while the original owner remained alive. The unchanged test failed with database is locked in the owned Linux DTU; holding the original writer reproduced the same initialization failure. The test now exits a child process after the failed save and reopens only after that process has ended, retaining rollback, orphan cleanup and deletion assertions. Disabling orphan cleanup still fails the corrected test. The original historical failure trace was not identified; fresh hosted confirmation remains pending.",
       "tests.test_interim_acceptance_boundaries::test_144_resident_calls_complete_through_registered_web[one-group-live]": "Fails on some runs with \"The requested conversation changed. Open it again.\" (1 of 3 hosted trial runs). May be a real race in the product."
     }
   }
