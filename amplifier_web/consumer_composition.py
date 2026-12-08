@@ -506,8 +506,12 @@ def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, t
                 metadata = BytesParser().parsebytes((host / name).read_bytes())
                 # Bootstrap does not resolve dependencies. A reverse dependency
                 # retains its already-qualified exact application version.
-                reverse_application_dependency |= any(re.match(r"(?i)^amplifier[-_.]unified(?:\b|\[)", item)
-                                                      for item in metadata.get_all("Requires-Dist", []))
+                # Match the entire normalized distribution name: the separate
+                # amplifier-unified-llm-client dependency does not name this app.
+                for item in metadata.get_all("Requires-Dist", []):
+                    dependency = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", item)
+                    if dependency and re.sub(r"[-_.]+", "-", dependency[1]).lower() == "amplifier-unified":
+                        reverse_application_dependency = True
         wheels = original.get("build_inputs", {}).get("wheels", [])
         app_rows = [row for row in wheels if row.get("name") == "amplifier-unified"]
         if app_rows != [{"name": "amplifier-unified", "version": application["version"], "sha256": application["wheel"]["sha256"]}]:

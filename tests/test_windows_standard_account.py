@@ -2163,9 +2163,9 @@ def test_startup_log_projection_bounds_content_without_raw_fallback(case):
 
 @pytest.fixture
 def startup_logs(tmp_path, monkeypatch, services):
-    from amplifier_web import windows_service
+    from amplifier_web import windows_service, windows_task_runtime
     state = SimpleNamespace(home=tmp_path / "app", reads=[], xml="exact original task",
-                            changed=None, folder=services)
+                            changed=None, folder=services, saved=None, saved_reads=[])
     state.spec = SimpleNamespace(data_dir=state.home)
     services.files = {"task-launcher-output.log": b'Traceback (most recent call last):\nModuleNotFoundError: PRIVATE\n',
                       "task-output.log": b''}
@@ -2186,6 +2186,12 @@ def startup_logs(tmp_path, monkeypatch, services):
 
     monkeypatch.setattr(windows_service, "_read", registration)
     monkeypatch.setattr(services, "read_private", read)
+    def failure(spec):
+        state.saved_reads.append(spec)
+        if isinstance(state.saved, Exception):
+            raise state.saved
+        return state.saved
+    monkeypatch.setattr(windows_task_runtime, "last_failure", failure)
     return state
 
 
@@ -2199,6 +2205,9 @@ def test_projected_host_output_reuses_private_reader_and_requires_same_registrat
     assert state.folder.asked == [("directory", state.home / "config/services", state.home, False),
         ("read", "task-launcher-output.log", 128 * 1024), ("read", "task-output.log", 128 * 1024)]
     assert state.reads == [state.home, state.home] and "PRIVATE" not in json.dumps(result)
+    assert state.saved_reads == [state.spec]
+    assert result["savedFailure"]["status"] == "unconfirmed"
+    assert result["savedFailure"]["code"] == "no-current-record"
 
 
 @pytest.mark.parametrize("change", ["xml", "spec"])
@@ -2207,7 +2216,7 @@ def test_projected_host_output_discards_logs_after_registration_change(case, sta
     state.changed = ({"xml": "changed" if change == "xml" else state.xml},
                      state.spec if change == "xml" else SimpleNamespace(data_dir=state.home, changed=True))
     result = case.host_output(state.home, projected=True)
-    assert result["code"] == "registration-changed" and "logs" not in result
+    assert result["code"] == "registration-changed" and "logs" not in result and "savedFailure" not in result
     assert len(state.reads) == 2
 
 
@@ -2222,7 +2231,7 @@ def test_projected_host_output_refuses_unverified_registration_before_log_read(c
         state.xml = None
     result = case.host_output(state.home, projected=True)
     assert result["code"] == "registration-unverified" and "logs" not in result
-    assert state.folder.asked == [] and state.reads == [state.home]
+    assert state.folder.asked == [] and state.reads == [state.home] and state.saved_reads == []
 
 
 def test_projected_host_output_distinguishes_absence_from_private_refusal(case, startup_logs):
@@ -2244,6 +2253,49 @@ def test_projected_host_output_directory_refusal_is_not_empty_logs(case, startup
     monkeypatch.setattr(windows_files, "directory", directory)
     result = case.host_output(startup_logs.home, projected=True)
     assert result["code"] == code and result["status"] == "unavailable" and "logs" not in result
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("stage", ["task-state", "environment", "workspace", "desktop", "containment"])
+def test_projected_host_output_keeps_only_closed_saved_failure_fields(case, startup_logs, stage):
+    state = startup_logs
+    state.saved = {"source": "host", "at": 1796784000.5, "errorType": "PermissionError",
+                   "details": {"stage": stage, "errno": 13, "winerror": 5},
+                   "message": "PRIVATE", "path": "PRIVATE", "argv": ["PRIVATE"]}
+    result = case.host_output(state.home, projected=True)
+    assert result["savedFailure"] == {
+        "scope": "later saved evidence; no original-cause attribution", "status": "observed",
+        "source": "host", "at": 1796784000.5, "errorType": "PermissionError",
+        "details": {"stage": stage, "errno": 13, "winerror": 5}}
+    assert state.saved_reads == [state.spec] and state.reads == [state.home, state.home]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("details", [None, {}, {"stage": "PRIVATE"}, {"stage": ["workspace"]},
+    {"stage": "workspace", "path": "PRIVATE"}, {"stage": "workspace", "errno": True},
+    {"stage": "workspace", "errno": -1}, {"stage": "workspace", "winerror": 2**32}])
+def test_saved_start_failure_refuses_nonclosed_details(case, details):
+    result = case.saved_start_failure({"source": "launcher", "errorType": "OSError", "at": 1,
+                                      "details": details, "message": "PRIVATE"})
+    assert result["status"] == "unconfirmed" and result["code"] == "invalid-record"
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_saved_start_failure_keeps_legacy_fields_without_unbounded_values(case):
+    result = case.saved_start_failure({"source": ["PRIVATE"], "errorType": "PRIVATE", "at": float('nan'),
+                                      "message": "PRIVATE"})
+    assert result == {"scope": "later saved evidence; no original-cause attribution", "status": "observed",
+                      "source": "unknown", "errorType": "unknown"}
+    assert case.saved_start_failure("PRIVATE")["code"] == "invalid-record"
+
+
+def test_saved_failure_read_refusal_keeps_logs_but_never_claims_absence(case, startup_logs):
+    state = startup_logs
+    state.saved = PermissionError("PRIVATE")
+    result = case.host_output(state.home, projected=True)
+    assert result["status"] == "observed" and result["logs"]["host"]["status"] == "empty"
+    assert result["savedFailure"]["status"] == "unconfirmed"
+    assert result["savedFailure"]["code"] == "saved-read-refused"
     assert "PRIVATE" not in json.dumps(result)
 
 
@@ -3226,7 +3278,9 @@ def test_the_delete_choice_runs_only_as_the_user_that_the_run_created():
     # One call, in the phase after the second sign-in. `standard` starts every phase and refuses other accounts.
     assert source.count("delete_everything(") == 2  # Its definition and its one call.
     second = source[source.index("def second(stage, exchange, account, token):"):source.index("def delete_everything(")]
-    assert "removed = delete_everything(again, root, notices)" in second
+    assert "removed = delete_everything(again, root, notices, report=report)" in second
+    assert second.index("steps.evidence = attempt(watch.stop), None") < second.index("prepare_after_exit_report(")
+    assert second.index("prepare_after_exit_report(") < second.index("removed = delete_everything(")
     assert source.count('"second": second') == 1 and "installation_folder()" in second
     standard = source[source.index("def standard(stage, exchange, phase):"):source.index('if __name__ == "__main__":')]
     assert standard.index("admit_standard(") < standard.index('"second": second')
@@ -3234,6 +3288,211 @@ def test_the_delete_choice_runs_only_as_the_user_that_the_run_created():
     folder = source[source.index("def installation_folder():"):source.index("def setup_reads(")]
     assert 'return Path(os.environ["LOCALAPPDATA"]) / "Amplifier"' in folder
     assert "--root" not in source[source.index('parser = argparse.ArgumentParser'):]
+
+
+@pytest.mark.parametrize("reporting, fails", [(False, False), (True, False), (True, True)])
+def test_delete_report_hook_forwards_only_when_requested_and_restores_all_patches(
+        case, monkeypatch, tmp_path, reporting, fails):
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    root, seen, notices = tmp_path / "Local/Amplifier", [], []
+    message, question = windows_installation.owner_notice, windows_uninstall.question
+    report = case.after_exit_report_path() if reporting else None
+    def finish(*args, **options):
+        seen.append((args, options))
+        if fails:
+            raise OSError("owned synthetic failure")
+        return {"ok": True}
+    monkeypatch.setattr(windows_removal, "finish_after_exit", finish)
+    async def maintenance(folder, operation):
+        assert folder == root and operation == "uninstall"
+        assert windows_installation.owner_notice is not message and windows_uninstall.question is not question
+        assert windows_installation.owner_notice("a notice") is True
+        assert windows_uninstall.question("a question") == "yes"
+        return windows_removal.finish_after_exit(folder, "owned-token", keep=[1, 2], seconds=60)
+    monkeypatch.setattr(windows_consumer, "maintenance", maintenance)
+    @contextmanager
+    def no_message_box():
+        yield
+    again = SimpleNamespace(no_message_box=no_message_box)
+    if fails:
+        with pytest.raises(OSError, match="owned synthetic failure"):
+            case.delete_everything(again, root, notices, report=report)
+    else:
+        assert case.delete_everything(again, root, notices, report=report) == {"ok": True}
+    assert seen == [((root, "owned-token"), {"keep": [1, 2], "seconds": 60,
+                                          **({"report": report} if reporting else {})})]
+    assert windows_installation.owner_notice is message and windows_uninstall.question is question
+    assert windows_removal.finish_after_exit is finish
+
+
+def test_delete_report_hook_refuses_other_paths_before_maintenance_and_restores(case, monkeypatch, tmp_path):
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    root, calls = tmp_path / "Local/Amplifier", []
+    original = windows_installation.owner_notice, windows_uninstall.question, windows_removal.finish_after_exit
+    monkeypatch.setattr(windows_consumer, "maintenance", lambda *args: calls.append(args))
+    @contextmanager
+    def no_message_box():
+        yield
+    with pytest.raises(AssertionError, match="outside private file"):
+        case.delete_everything(SimpleNamespace(no_message_box=no_message_box), root, [], report=root / "raw.json")
+    assert calls == []
+    assert (windows_installation.owner_notice, windows_uninstall.question, windows_removal.finish_after_exit) == original
+
+
+def helper_report(**changes):
+    return json.dumps({"passes": 3, "left": ["PRIVATE/path"], "leftCount": 1, "elapsed": 60.2,
+                       "folderRemoved": False, "reason": "PRIVATE exception", **changes}).encode("utf-8-sig")
+
+
+@pytest.fixture
+def after_exit_files(case, monkeypatch, tmp_path):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    state = SimpleNamespace(stage=tmp_path / "stage", raw=helper_report(), calls=[], identity=("exact-file",),
+                            read_error=None, removal_error=None, publish_error=None, directory_error=None)
+    def publish(name, raw, *, replace):
+        state.calls.append(("publish", name, raw, replace))
+        if state.publish_error:
+            raise state.publish_error
+    def snapshot(name, *, limit):
+        state.calls.append(("snapshot", name, limit))
+        if state.read_error:
+            raise state.read_error
+        return {"content": state.raw, "identity": state.identity}
+    @contextmanager
+    def removal(name, digest, *, expected_identity):
+        state.calls.append(("removal", name, digest, expected_identity))
+        if state.removal_error:
+            raise state.removal_error
+        yield lambda: state.calls.append(("removed",))
+    @contextmanager
+    def directory(path, *, owned_root, create):
+        state.calls.append(("directory", path, owned_root, create))
+        assert path == owned_root == case.after_exit_report_path().parent
+        if state.directory_error:
+            raise state.directory_error
+        yield SimpleNamespace(publish_private=publish, snapshot_private=snapshot, removal_private=removal)
+    def load(name, path):
+        assert name == "standard_account_files" and path == state.stage / "amplifier_web/windows_files.py"
+        return SimpleNamespace(directory=directory)
+    monkeypatch.setattr(case, "load", load)
+    return state
+
+
+def test_after_exit_report_is_private_fresh_outside_root_and_its_parent(case, after_exit_files, tmp_path):
+    state = after_exit_files
+    path = case.prepare_after_exit_report(state.stage, tmp_path / "Local/Amplifier")
+    assert path == case.after_exit_report_path()
+    assert state.calls == [("directory", path.parent, path.parent, True), ("publish", path.name, b"", False)]
+    state.publish_error = FileExistsError("PRIVATE old report")
+    with pytest.raises(RuntimeError, match="private after-exit report") as refused:
+        case.prepare_after_exit_report(state.stage, tmp_path / "Local/Amplifier")
+    assert "PRIVATE" not in str(refused.value)
+
+
+@pytest.mark.parametrize("location", ["inside", "same-parent"])
+def test_after_exit_report_path_cannot_hold_up_or_enable_root_removal(
+        case, after_exit_files, tmp_path, monkeypatch, location):
+    state, root = after_exit_files, tmp_path / "Local/Amplifier"
+    monkeypatch.setenv("APPDATA", str(root if location == "inside" else root.parent))
+    with pytest.raises(AssertionError, match="outside the installation and its parent"):
+        case.prepare_after_exit_report(state.stage, root)
+    assert state.calls == []
+
+
+@pytest.mark.parametrize("reason, label", [("", "none"), ("Record refused", "record-refused"),
+    ("Invalid root, token or choice", "input-refused"), ("Not a single folder name", "folder-name-refused"),
+    ("Invalid duration", "duration-refused"), ("Root or token refused", "root-or-token-refused"),
+    ("Kept files refused", "kept-files-refused"), ("PRIVATE exception", "unknown")])
+def test_after_exit_projection_never_exposes_paths_or_exception_text(case, reason, label):
+    result = case.after_exit_projection(helper_report(reason=reason))
+    assert result == {"status": "observed", "passes": 3, "leftCount": 1, "elapsed": 60.2,
+                      "folderRemoved": False, "reason": label}
+    assert "PRIVATE" not in json.dumps(result) and "left" not in result
+
+
+@pytest.mark.parametrize("raw", [b"", b"{", b"\xff", b"{}", b"[]", b"x" * 16385,
+    helper_report(passes=True), helper_report(leftCount=-1), helper_report(passes=2**31),
+    helper_report(elapsed=float('nan')), helper_report(elapsed=float('inf')), helper_report(elapsed=True),
+    helper_report(folderRemoved=1), helper_report(reason={"PRIVATE": 1}), helper_report(extra="PRIVATE"),
+    helper_report(left=["PRIVATE"] * 21), helper_report(left=[{}]), helper_report(leftCount=0)])
+def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case, raw):
+    result = case.after_exit_projection(raw)
+    assert result["status"] == "unconfirmed" and "PRIVATE" not in json.dumps(result)
+    assert "pending" not in json.dumps(result)
+
+
+def test_after_exit_collector_reads_once_and_removes_only_same_private_bytes_identity(case, after_exit_files):
+    import hashlib
+    state = after_exit_files
+    result = case.collect_after_exit_report(state.stage)
+    assert result["status"] == "observed" and result["fileCleanup"] == "removed"
+    assert result["scope"].endswith("process settlement unconfirmed")
+    path = case.after_exit_report_path()
+    assert state.calls == [("directory", path.parent, path.parent, False), ("snapshot", path.name, 16384),
+                           ("removal", path.name, hashlib.sha256(state.raw).hexdigest(), state.identity), ("removed",)]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("problem, code", [("absent", "report-not-observed"), ("partial", "invalid-report"),
+    ("empty", "report-not-complete"), ("read-refused", "private-read-refused"),
+    ("directory-refused", "private-read-refused"), ("directory-missing", "report-not-observed")])
+def test_after_exit_collector_retains_uncertain_writer_for_existing_profile_cleanup(case, after_exit_files, problem, code):
+    state = after_exit_files
+    if problem in {"absent", "partial", "empty"}:
+        state.raw = {"absent": None, "partial": b'{"PRIVATE":', "empty": b''}[problem]
+    elif problem == "read-refused":
+        state.read_error = PermissionError("PRIVATE")
+    else:
+        state.directory_error = FileNotFoundError("PRIVATE") if problem == "directory-missing" else PermissionError("PRIVATE")
+    result = case.collect_after_exit_report(state.stage)
+    assert result["status"] == "unconfirmed" and result["code"] == code and result["fileCleanup"] == "profile-cleanup"
+    assert not any(call[0] in {"removal", "removed"} for call in state.calls)
+    assert "PRIVATE" not in json.dumps(result) and "pending" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("error", [PermissionError("PRIVATE busy"), ValueError("PRIVATE changed")])
+def test_after_exit_collector_refuses_busy_or_replaced_report_without_retry(case, after_exit_files, error):
+    state = after_exit_files
+    state.removal_error = error
+    result = case.collect_after_exit_report(state.stage)
+    assert result["status"] == "observed" and result["fileCleanup"] == "refused-profile-cleanup"
+    assert len([call for call in state.calls if call[0] == "removal"]) == 1
+    assert ("removed",) not in state.calls and "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("root_remains", [True, False])
+@pytest.mark.parametrize("observed", [True, False])
+def test_third_keeps_cleanup_report_even_when_root_remains_and_never_uses_it_as_root_oracle(
+        case, monkeypatch, tmp_path, root_remains, observed):
+    root, reads = tmp_path / "Local/Amplifier", []
+    if root_remains:
+        root.mkdir(parents=True)
+        (root / "left").write_text("synthetic")
+    appdata = tmp_path / "Roaming"
+    (appdata / "Microsoft/Windows/Start Menu/Programs").mkdir(parents=True)
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setattr(case, "installation_folder", lambda: root)
+    moments = iter([0, 241])
+    monkeypatch.setattr(case.time, "monotonic", lambda: next(moments))
+    monkeypatch.setattr(case.time, "sleep", lambda _: pytest.fail("No new report wait"))
+    projection = {"status": "observed", "folderRemoved": True} if observed else {"status": "unconfirmed"}
+    def collect(stage):
+        reads.append(stage)
+        return projection
+    monkeypatch.setattr(case, "collect_after_exit_report", collect)
+    monkeypatch.setattr(case, "setup_reads", lambda *args: {"folder": "absent", "signInTask": "absent"})
+    monkeypatch.setattr(case, "windows_root_has", lambda _: False)
+    def absent(*args):
+        raise FileNotFoundError()
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(OpenKey=absent, HKEY_CURRENT_USER=1))
+    (tmp_path / "second.json").write_text(json.dumps({"thumbprint": "synthetic"}))
+    assert case.third(tmp_path, tmp_path, ACCOUNT, STANDARD) is not root_remains
+    report = json.loads((tmp_path / "third.json").read_text())
+    assert reads == [tmp_path] and report["afterExit"] == projection and report["finished"] is True
+    if root_remains:
+        assert "The installation folder still exists" in report["error"]
 
 
 NAME, THUMBPRINT = "Amplifier Unified (this PC only)", "0A1B2C3D 4E5F6071 8293A4B5 C6D7E8F9 00112233"

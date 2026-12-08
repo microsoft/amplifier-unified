@@ -1972,6 +1972,31 @@ def startup_log_projection(raw):
             "errorTypes": kinds, "limited": limited}
 
 
+def saved_start_failure(value):
+    """Closed saved facts; absence can also mean refusal or a superseding start."""
+    scope = "later saved evidence; no original-cause attribution"
+    if value is None:
+        return {"scope": scope, "status": "unconfirmed", "code": "no-current-record"}
+    if not isinstance(value, dict):
+        return {"scope": scope, "status": "unconfirmed", "code": "invalid-record"}
+    source, kind, at = value.get("source"), value.get("errorType"), value.get("at")
+    result = {"scope": scope, "status": "observed",
+              "source": source if isinstance(source, str) and source in {"host", "launcher"} else "unknown",
+              "errorType": kind if isinstance(kind, str) and kind in START_LOG_ERRORS else "unknown"}
+    if type(at) in (int, float) and math.isfinite(at) and 0 < at < 2**32:
+        result["at"] = at
+    details = value.get("details")
+    if "details" in value:
+        if (not isinstance(details, dict) or not {"stage"} <= set(details) <= {"stage", "errno", "winerror"}
+                or not isinstance(details["stage"], str)
+                or details["stage"] not in {"task-state", "environment", "workspace", "desktop", "containment"}
+                or any(type(code) is not int or not 0 <= code < 2**32
+                       for key, code in details.items() if key != "stage")):
+            return {"scope": scope, "status": "unconfirmed", "code": "invalid-record"}
+        result["details"] = dict(details)
+    return result
+
+
 def host_output(home, *, projected=False):
     """Existing host tail, or fixed startup facts bound to an unchanged registration.
 
@@ -1984,7 +2009,7 @@ def host_output(home, *, projected=False):
     scope = "retained startup logs; no original-attempt or cause attribution"
     try:
         if projected:
-            from amplifier_web import windows_service
+            from amplifier_web import windows_service, windows_task_runtime
             before, spec = windows_service._read(root)
             if (spec is None or address(spec.data_dir) != root
                     or not isinstance(before.get("xml"), str) or not before["xml"]):
@@ -2002,10 +2027,15 @@ def host_output(home, *, projected=False):
                 except Exception as error:
                     kind = type(error).__name__
                     logs[owner] = {"status": "unreadable", "errorType": kind if kind in START_LOG_ERRORS else "unknown"}
+        try:
+            saved_failure = saved_start_failure(windows_task_runtime.last_failure(spec))
+        except Exception:
+            saved_failure = {"scope": "later saved evidence; no original-cause attribution",
+                             "status": "unconfirmed", "code": "saved-read-refused"}
         after, current = windows_service._read(root)
         if current != spec or after.get("xml") != before["xml"]:
             return {"scope": scope, "status": "unavailable", "code": "registration-changed"}
-        return {"scope": scope, "status": "observed", "logs": logs}
+        return {"scope": scope, "status": "observed", "logs": logs, "savedFailure": saved_failure}
     except Exception as error:
         if not projected:
             raise
@@ -3176,8 +3206,9 @@ def second(stage, exchange, account, token):
         # the installation for the record: its folder goes. A thread that still runs then opens no file of it.
         steps.report["listener"], steps.evidence = attempt(watch.stop), None
         notices, asked = [], []
+        report = prepare_after_exit_report(stage, root)
         with answering(steps, asked, "delete", "yes", marks):
-            removed = delete_everything(again, root, notices)
+            removed = delete_everything(again, root, notices, report=report)
         # From here this program starts nothing from the installation: its files are gone.
         need(delete_questions(notices, root), "Uninstall did not ask its two questions of the delete choice", notices)
         need(removed.get("ok") is True and removed.get("userDataRetained") is False and removed.get("kept") == []
@@ -3196,14 +3227,15 @@ def second(stage, exchange, account, token):
     return steps.finish()
 
 
-def delete_everything(again, root, notices):
+def delete_everything(again, root, notices, *, report=None):
     """The product's uninstall with the choice that deletes the folder: Yes, and Yes again.
 
     It deletes %LOCALAPPDATA%\\Amplifier of the account that runs it. `standard`
     lets only the user of this run reach it.
     """
-    from amplifier_web import windows_consumer, windows_installation, windows_uninstall
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
     message, question = windows_installation.owner_notice, windows_uninstall.question
+    finish = windows_removal.finish_after_exit
 
     def note(text, *, confirm=False):
         notices.append({"kind": "message", "confirm": confirm, "message": text})
@@ -3213,12 +3245,105 @@ def delete_everything(again, root, notices):
         notices.append({"kind": "question", "cancel": cancel, "answer": "yes", "message": text})
         return "yes"
 
+    def after_exit(*args, **options):
+        return finish(*args, report=report, **options)
+
     with again.no_message_box():
         windows_installation.owner_notice, windows_uninstall.question = note, yes
         try:
+            if report is not None:
+                need(Path(report) == after_exit_report_path() and root not in Path(report).parents,
+                     "The fixture's after-exit report is not its outside private file")
+                windows_removal.finish_after_exit = after_exit
             return asyncio.run(windows_consumer.maintenance(root, "uninstall"))
         finally:
             windows_installation.owner_notice, windows_uninstall.question = message, question
+            windows_removal.finish_after_exit = finish
+
+
+def after_exit_report_path():
+    # Separate from LOCALAPPDATA/Amplifier, its parent listing, and the uploaded exchange.
+    # Existing disposable-profile cleanup owns this directory and any incomplete report.
+    return Path(os.environ["APPDATA"]) / "AmplifierStandardAccountCheck/after-exit.json"
+
+
+def prepare_after_exit_report(stage, root):
+    path = after_exit_report_path()
+    need(path.is_absolute() and root not in path.parents and path.parent not in root.parents
+         and path.parent.parent != root.parent,
+         "The fixture's after-exit report is not outside the installation and its parent")
+    try:
+        files = load("standard_account_files", stage / "amplifier_web/windows_files.py")
+        with files.directory(path.parent, owned_root=path.parent, create=True) as pinned:
+            # Set-Content later writes this private file. Never overwrite an earlier report.
+            pinned.publish_private(path.name, b"", replace=False)
+    except Exception:
+        raise RuntimeError("The fixture's private after-exit report could not be created") from None
+    return path
+
+
+def after_exit_projection(raw):
+    """Only fixed facts from the existing helper's final report; never paths or error text."""
+    unconfirmed = {"status": "unconfirmed", "code": "invalid-report"}
+    if not isinstance(raw, bytes) or len(raw) > 16384:
+        return unconfirmed
+    if not raw:
+        return {"status": "unconfirmed", "code": "report-not-complete"}
+    try:
+        value = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, UnicodeError, RecursionError):
+        return unconfirmed
+    if (not isinstance(value, dict)
+            or set(value) != {"passes", "left", "leftCount", "elapsed", "folderRemoved", "reason"}
+            or any(type(value[key]) is not int or not 0 <= value[key] < 2**31 for key in ("passes", "leftCount"))
+            or type(value["elapsed"]) not in (int, float) or not 0 <= value["elapsed"] < 2**31
+            or type(value["folderRemoved"]) is not bool or not isinstance(value["reason"], str)
+            or not isinstance(value["left"], list) or len(value["left"]) > 20
+            or not all(isinstance(item, str) for item in value["left"])
+            or value["leftCount"] < len(value["left"])):
+        return unconfirmed
+    reasons = {"": "none", "Record refused": "record-refused",
+               "Invalid root, token or choice": "input-refused", "Not a single folder name": "folder-name-refused",
+               "Invalid duration": "duration-refused", "Root or token refused": "root-or-token-refused",
+               "Kept files refused": "kept-files-refused"}
+    return {"status": "observed", "passes": value["passes"], "leftCount": value["leftCount"],
+            "elapsed": value["elapsed"], "folderRemoved": value["folderRemoved"],
+            "reason": reasons.get(value["reason"], "unknown")}
+
+
+def collect_after_exit_report(stage):
+    """One private read at the existing verifier boundary, without waiting or claiming process exit."""
+    result = {"scope": "after-exit helper report; process settlement unconfirmed",
+              "status": "unconfirmed", "code": "private-read-refused", "fileCleanup": "profile-cleanup"}
+    try:
+        path = after_exit_report_path()
+        files = load("standard_account_files", stage / "amplifier_web/windows_files.py")
+        with files.directory(path.parent, owned_root=path.parent, create=False) as pinned:
+            snapshot = pinned.snapshot_private(path.name, limit=16384)
+            raw = snapshot["content"]
+            if raw is None:
+                result["code"] = "report-not-observed"
+                return result
+            result.pop("code")
+            result.update(after_exit_projection(raw))
+            if result["status"] == "observed":
+                # The helper writes only once, last in its finally. A complete report plus
+                # exclusive exact-file removal cannot race that open writer. This is not
+                # process-settlement proof. Partial/changed/busy files stay for profile cleanup.
+                try:
+                    with pinned.removal_private(path.name, hashlib.sha256(raw).hexdigest(),
+                                                expected_identity=snapshot["identity"]) as remove:
+                        remove()
+                    result["fileCleanup"] = "removed"
+                except Exception:
+                    result["fileCleanup"] = "refused-profile-cleanup"
+    except FileNotFoundError:
+        result = {"scope": result["scope"], "status": "unconfirmed", "code": "report-not-observed",
+                  "fileCleanup": result["fileCleanup"]}
+    except Exception:
+        result = {"scope": result["scope"], "status": "unconfirmed", "code": "private-read-refused",
+                  "fileCleanup": result["fileCleanup"]}
+    return result
 
 
 def delete_questions(notices, root):
@@ -3248,6 +3373,8 @@ def third(stage, exchange, account, token):
         deadline = time.monotonic() + 240
         while root.exists() and time.monotonic() < deadline:
             time.sleep(3)
+        steps.report["afterExit"] = collect_after_exit_report(stage)
+        steps.save()  # Also retained when the existing root-remains oracle fails next.
         left = sorted(child.name for child in root.iterdir())[:40] if root.exists() else None
         need(left is None, "The installation folder still exists. It holds", left)
         reads = setup_reads(stage, exchange)
