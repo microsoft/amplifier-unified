@@ -178,13 +178,16 @@ def retain_update_diagnostics(destination, linux, decoded, output):
         pass  # Diagnostic storage cannot replace the original update failure.
 
 
-def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux, decoded, output):
+def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux, decoded, output,
+            upgrade_closure_only=False):
     older = baseline(baseline_artifact, receipt)
     newer = payload(artifact, source=receipt["revision"])
     if any(newer[key] != receipt["delivery"][key] for key in ("sha256", "manifestSha256")):
         raise ValueError("The installer and selected update payload differ")
     selected_installer = installer(artifact, receipt)
     configuration = declared_configuration(artifact, newer)
+    if upgrade_closure_only and configuration is None:
+        raise ValueError("Upgrade closure only requires the exact producer configuration declaration")
     if (resource.get("home") != home or resource.get("kind") != "owned-consumer-installation-trial"
             or not isinstance(resource.get("uid"), int) or resource["uid"] < 20000
             or not re.fullmatch(r"[a-f0-9]{32}", resource.get("taskId", ""))):
@@ -269,6 +272,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
         raise ValueError("The successful service update differs from the selected originals")
     (Path(output) / "service-update-stage.json").write_text(json.dumps(staged, indent=2) + "\n")
     service_result = destination + "/result/service-update/result.json"
+    scope_args = ["--upgrade-closure-only"] if upgrade_closure_only else []
     observed = None
     try:
         linux(["runuser", "--user", user, "--", "env",
@@ -281,7 +285,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
             destination + "/controller/python/bin/python3.13", "-B", "-I", destination + "/consumer_wsl_service_update.py",
             "--resource", home + "/migration-resource.json", "--stage", destination + "/result/service-update-stage.json",
             "--installer", destination + "/installer.run", "--installer-sha256", receipt["sha256"],
-            "--output", destination + "/result/service-update"], "sealed-service-update", timeout=1200)
+            "--output", destination + "/result/service-update", *scope_args], "sealed-service-update", timeout=1200)
     finally:
         saved = linux(["cat", service_result], "sealed-service-update-result", check=False)
         if saved.returncode == 0:
@@ -290,7 +294,10 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     if (not isinstance(observed, dict) or observed.get("ok") is not True or observed.get("source") != newer["revision"]
             or observed.get("before") != observed.get("after")
             or observed.get("stableSettlement", {}).get("ok") is not True
-            or observed.get("repair", {}).get("ok") is not True
+            or observed.get("upgradeClosureOnly", False) is not upgrade_closure_only
+            or (not upgrade_closure_only and observed.get("repair", {}).get("ok") is not True)
+            or (upgrade_closure_only and any(observed.get(key) != {"status": "not-run", "reason": "upgrade-closure-only"}
+                for key in ("repair", "unusedCopyRetirement")))
             or observed.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}):
         raise RuntimeError("The original service update did not finish and preserve its saved state")
     result["successfulServiceUpdate"] = observed
@@ -313,7 +320,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
                 "--output", destination + "/result/service-update",
                 "--configuration", destination + "/runtime-configuration.json",
                 "--configuration-sha256", configuration["sha256"],
-                "--linux-host-network-namespace", original_namespace], "sealed-upgrade-configuration", timeout=240)
+                "--linux-host-network-namespace", original_namespace, *scope_args], "sealed-upgrade-configuration", timeout=240)
         finally:
             saved = linux(["cat", closure_result], "sealed-upgrade-configuration-result", check=False)
             if saved.returncode == 0:
@@ -322,6 +329,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
         if (not isinstance(closure, dict) or closure.get("ok") is not True
                 or closure.get("source") != newer["revision"]
                 or closure.get("version") != newer["version"]
+                or closure.get("upgradeClosureOnly", False) is not upgrade_closure_only
                 or closure.get("configurationSha256") != configuration["sha256"]
                 or closure.get("manifestSha256") != newer["manifestSha256"]
                 or closure.get("retainedStateEqual") is not True

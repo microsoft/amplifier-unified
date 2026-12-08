@@ -6,6 +6,7 @@ external installer repairs the deliberately stopped test installation, including
 one missing program file. No provider call, public selection or replay is made.
 An optional isolated phase checks the installed candidate's declared dependency
 closure after settlement and cleanup, without touching its retained settings.
+Upgrade-closure-only mode skips repair and unused-copy retirement explicitly.
 """
 from __future__ import annotations
 
@@ -334,11 +335,15 @@ def configuration_closure(args):
             or not re.fullmatch(r"[a-f0-9]{64}", args.configuration_sha256)):
         raise ValueError("Use this fixture's settled installation and exact producer declaration")
     previous = json.loads(read(args.output / "result.json", secret=True))
+    upgrade_closure_only = getattr(args, "upgrade_closure_only", False)
     if (previous.get("ok") is not True or previous.get("source") != stage["source"]
             or previous.get("version") != stage["version"] or previous.get("generation") != stage["generation"]
             or previous.get("before") != previous.get("after")
             or previous.get("stableSettlement", {}).get("ok") is not True
-            or previous.get("repair", {}).get("ok") is not True
+            or previous.get("upgradeClosureOnly", False) is not upgrade_closure_only
+            or (not upgrade_closure_only and previous.get("repair", {}).get("ok") is not True)
+            or (upgrade_closure_only and any(previous.get(key) != {"status": "not-run", "reason": "upgrade-closure-only"}
+                for key in ("repair", "unusedCopyRetirement")))
             or previous.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}
             or (Path(resource["home"]) / ".config/systemd/user/amplifier-unified.service").exists()):
         raise ValueError("The actual service update and its owned cleanup must finish first")
@@ -365,6 +370,7 @@ def configuration_closure(args):
     task = args.output / "configuration-closure"
     task.mkdir(mode=0o700, exist_ok=False)
     report = {"ok": False, "source": stage["source"], "version": stage["version"],
+        "upgradeClosureOnly": upgrade_closure_only,
         "manifestSha256": runtime.sha256, "configurationSha256": args.configuration_sha256,
         "isolation": isolation, "externalNetworkBlocked": True,
         "workerCheckpointContinuityTested": False,
@@ -506,6 +512,12 @@ def main(args):
             stableSettlement={"ok": True, "operation": {"id": operation["id"], "root": str(root)},
                               "originalUpdateAckObserved": original_ack,
                               "selectedPointerAbsent": True, "stablePayloadVerified": True})
+        if getattr(args, "upgrade_closure_only", False):
+            report.update(ok=True, upgradeClosureOnly=True,
+                repair={"status": "not-run", "reason": "upgrade-closure-only"},
+                unusedCopyRetirement={"status": "not-run", "reason": "upgrade-closure-only"},
+                scope="Actual managed upgrade and stable-slot settlement; synthetic retained state; repair and unused-copy retirement not run")
+            return report  # The unchanged finally still stops and unregisters the owned service.
         unused = [generations.directory(home, stage["source"], stage["generation"]) / "payload",
                   install.repair_folder(root, operation["id"]) / "previous"]
         run([launcher, "service", "stop"], "before-repair-stop")
@@ -575,6 +587,7 @@ if __name__ == "__main__":
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--phase", choices=("service", "configuration-closure"), default="service")
+    parser.add_argument("--upgrade-closure-only", action="store_true")
     parser.add_argument("--installer", type=Path)
     parser.add_argument("--installer-sha256")
     parser.add_argument("--configuration", type=Path)

@@ -93,7 +93,10 @@ print(json.dumps(result))
 
 
 def qualify(*, artifact, output, distro, command, linux, python, decoded, legacy_version=None,
-            api_connection=None, legacy_revision=None, baseline_artifact=None):
+            api_connection=None, legacy_revision=None, baseline_artifact=None, upgrade_closure_only=False):
+    if upgrade_closure_only and (baseline_artifact is None or legacy_version or legacy_revision
+                                 or api_connection is not None):
+        raise ValueError("Upgrade closure only requires a baseline without other journey options")
     artifact = Path(artifact).resolve()
     receipt = json.loads((artifact / "linux-setup/linux-installer.json").read_bytes())
     name = receipt["installer"]
@@ -200,7 +203,10 @@ with p.open('w') as stream: c.write(stream)
             from consumer_wsl_update import qualify as qualify_update
             report["sealedUpdate"] = qualify_update(baseline_artifact=baseline_artifact, artifact=artifact,
                 receipt=receipt, home=home, user=user, resource=resource,
-                linux=linux, decoded=decoded, output=output)
+                linux=linux, decoded=decoded, output=output, upgrade_closure_only=upgrade_closure_only)
+            if upgrade_closure_only:
+                report.update(ok=True, upgradeClosureOnly=True)
+                return report
         if api_connection is not None:
             for filename in ("consumer_linux_api_state.py", "consumer_api_model.py", "consumer_script_migration.py"):
                 source = decoded(linux(["wslpath", "-a", str(fixtures / filename)], "api-source-" + filename).stdout)
@@ -325,7 +331,13 @@ with p.open('w') as stream: c.write(stream)
         report["error"] = type(error).__name__ + ": " + str(error)
         raise
     finally:
-        report["limits"] = ["Actual Linux installer and systemd user host inside a hosted WSL2 distro.",
+        report["limits"] = (["Sealed rollback, managed upgrade, stable-slot settlement and declared offline closure only.",
+                            "Exact local payload selection; no public discovery acceptance.",
+                            "Repair and unused-copy retirement were not run.",
+                            "No fresh/repeat installation, Work/model request or public-script migration was run.",
+                            "No Amplifier Windows HTTPS, OS trust, browser, startup or physical-device acceptance."]
+                            if upgrade_closure_only else
+                            ["Actual Linux installer and systemd user host inside a hosted WSL2 distro.",
                             ("Separate sealed rollback and successful managed update use exact local payload selection; public discovery is not claimed."
                              if baseline_artifact is not None else "No older sealed payload was supplied; update activation was not tested."),
                             "Work first chat has real runtime/provider code with synthetic loopback inference and no external network.",
@@ -333,6 +345,6 @@ with p.open('w') as stream: c.write(stream)
                              if api_connection is not None else "No live API model request; no private connection file was supplied."),
                             "Windows HTTPS uses the exact public CA in this process; no OS trust, PWA/companion pairing or browser launch.",
                             "Distro restart is explicit; Windows startup and unattended WSL lifetime are not established.",
-                            "No LAN/mirrored-network/Tailscale or physical Windows device acceptance."]
+                            "No LAN/mirrored-network/Tailscale or physical Windows device acceptance."])
         (output / "host-result.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

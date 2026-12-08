@@ -42,7 +42,7 @@ def hosted(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "manual_app_handoff_native", native_helper)
     args = SimpleNamespace(live_api=True, host_artifact=tmp_path / "artifact", output=tmp_path / "evidence",
         legacy_version="0.137.7", legacy_revision="a" * 40, startup_lifecycle=False, baseline_artifact=None,
-        ownership=ownership)
+        upgrade_closure_only=False, ownership=ownership)
     return args
 
 
@@ -93,7 +93,8 @@ def test_private_key_does_not_reach_guest_environment_and_is_removed_on_failure(
     key = "synthetic-private-key-never-sent"
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", key)
     monkeypatch.setattr(fixture, "native", lambda: fake_native(hosted.ownership))
-    def guest(output, artifact, startup, legacy, connection, revision, baseline):
+    def guest(output, artifact, startup, legacy, connection, revision, baseline, *, upgrade_closure_only):
+        assert upgrade_closure_only is False
         assert hosted.ownership.current == "Administrators"
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
         assert not connection.is_relative_to(output)
@@ -117,7 +118,8 @@ def test_private_creation_uses_account_temp_and_restores_owner_before_guest(host
     marker = runner_temp / "keep.txt"
     marker.write_bytes(b"Existing runner state must not be repaired or used for the key")
     before = marker.read_bytes()
-    def guest(output, artifact, startup, legacy, connection, revision, baseline):
+    def guest(output, artifact, startup, legacy, connection, revision, baseline, *, upgrade_closure_only):
+        assert upgrade_closure_only is False
         assert hosted.ownership.current == "Administrators"
         assert connection.parent.parent == Path(os.environ["TEMP"])
         assert not connection.is_relative_to(runner_temp)
@@ -159,7 +161,8 @@ def test_false_opt_in_never_provisions_or_sends_configured_key(hosted, monkeypat
     hosted.live_api = False
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
     monkeypatch.setattr(fixture, "native", lambda: pytest.fail("No key file without opt-in"))
-    def guest(*args):
+    def guest(*args, upgrade_closure_only):
+        assert upgrade_closure_only is False
         assert args[4] is None
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
         return 0
@@ -167,15 +170,61 @@ def test_false_opt_in_never_provisions_or_sends_configured_key(hosted, monkeypat
     assert fixture.run(hosted) == 0
 
 
+@pytest.mark.parametrize("conflict", ["live_api", "startup_lifecycle", "legacy_version", "legacy_revision"])
+def test_upgrade_closure_conflicts_refuse_before_private_file_or_guest(hosted, monkeypatch, conflict):
+    hosted.upgrade_closure_only = True
+    hosted.live_api = hosted.startup_lifecycle = False
+    hosted.legacy_version = hosted.legacy_revision = None
+    setattr(hosted, conflict, "0.137.7" if conflict == "legacy_version" else
+            "a" * 40 if conflict == "legacy_revision" else True)
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
+    monkeypatch.setattr(fixture, "native", lambda: pytest.fail("No private file for the narrow qualification"))
+    monkeypatch.setitem(sys.modules, "consumer_wsl_boot",
+                        SimpleNamespace(main=lambda *args, **kwargs: pytest.fail("No guest with conflicting cases")))
+    with pytest.raises(ValueError, match="Upgrade closure qualification excludes"):
+        fixture.run(hosted)
+    assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
+    assert hosted.ownership.entries == 0
+    assert not list(hosted.output.parent.iterdir())
+
+
+def test_upgrade_closure_forwards_exact_inputs_without_private_connection(hosted, monkeypatch):
+    hosted.upgrade_closure_only = True
+    hosted.live_api = False
+    hosted.legacy_version = hosted.legacy_revision = None
+    hosted.baseline_artifact = hosted.output.parent / "baseline"
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "synthetic-never-sent")
+    monkeypatch.setattr(fixture, "native", lambda: pytest.fail("No key file for the narrow qualification"))
+    calls = []
+    def guest(output, artifact, startup, legacy, connection, revision, baseline, *, upgrade_closure_only):
+        assert (output, artifact, baseline) == (hosted.output, hosted.host_artifact, hosted.baseline_artifact)
+        assert upgrade_closure_only is True
+        assert not startup and legacy is None and revision is None and connection is None
+        assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ
+        calls.append("exact upgrade closure")
+        return 0
+    monkeypatch.setitem(sys.modules, "consumer_wsl_boot", SimpleNamespace(main=guest))
+    assert fixture.run(hosted) == 0
+    assert calls == ["exact upgrade closure"] and hosted.ownership.entries == 0
+    assert not list(hosted.output.parent.iterdir())
+
+
 def test_workflow_secret_is_step_only_and_default_opt_in_is_false():
     import yaml
     path = Path(__file__).parents[1] / ".github/workflows/consumer-wsl-acceptance.yml"
     value = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     assert value["on"]["workflow_dispatch"]["inputs"]["live_api"]["default"] == "false"
+    inputs = value["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["upgrade_closure_only"]["default"] == "false"
+    assert inputs["legacy_version"]["default"] == "0.137.7"
     assert "env" not in value and "env" not in value["jobs"]["wsl"]
     steps = value["jobs"]["wsl"]["steps"]
     secret = [step for step in steps if "CONSUMER_QUALIFICATION_OPENAI_API_KEY" in step.get("env", {})]
     assert len(secret) == 1 and "--live-api" in secret[0]["run"]
+    assert secret[0]["env"]["UPGRADE_CLOSURE_ONLY"] == "${{ inputs.upgrade_closure_only }}"
+    assert "if ($env:UPGRADE_CLOSURE_ONLY -eq 'true') { $extra += @('--upgrade-closure-only') }" in secret[0]["run"]
+    legacy_forwarding = next(line for line in secret[0]["run"].splitlines() if "@('--legacy-version'" in line)
+    assert "$env:UPGRADE_CLOSURE_ONLY -ne 'true'" in legacy_forwarding
     assert any(step.get("if") == "always()" and "--cleanup" in step.get("run", "") for step in steps)
     upload = next(step for step in steps if "actions/upload-artifact@" in step.get("uses", ""))
     assert "consumer-wsl-private" not in upload["with"]["path"]

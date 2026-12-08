@@ -60,6 +60,9 @@ def run(args):
     # Do not let the original secret reach wsl.exe or any ordinary child process.
     key = os.environ.pop("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "")
     folder, identity, attempt = owner()
+    if args.upgrade_closure_only and (args.live_api or args.startup_lifecycle
+                                     or args.legacy_version or args.legacy_revision):
+        raise ValueError("Upgrade closure qualification excludes live API, startup and legacy migration cases")
     connection = None
     if args.live_api:
         if not key.strip() or len(key) > 16384 or "\0" in key:
@@ -99,7 +102,8 @@ def run(args):
     try:
         from consumer_wsl_boot import main
         return main(args.output, args.host_artifact, args.startup_lifecycle, args.legacy_version,
-                    connection, args.legacy_revision, args.baseline_artifact)
+                    connection, args.legacy_revision, args.baseline_artifact,
+                    upgrade_closure_only=args.upgrade_closure_only)
     finally:
         if connection is not None:
             cleanup()
@@ -111,6 +115,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     parser.add_argument("--host-artifact", type=Path)
     parser.add_argument("--baseline-artifact", type=Path)
+    parser.add_argument("--upgrade-closure-only", action="store_true",
+                        help="Require the baseline and declaration; omit repair and other journeys")
     parser.add_argument("--startup-lifecycle", action="store_true")
     parser.add_argument("--legacy-version")
     parser.add_argument("--legacy-revision")
