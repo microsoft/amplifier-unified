@@ -429,7 +429,16 @@ async def test_legacy_remove_host_journal_preserves_unknown_with_untrusted_files
     started = await start(app)
     assert started['request']['state'] == 'completed', started['request']
     stopped = await act(app, 'stop', started['resource'], 'legacy-stop')
-    assert stopped['request']['state'] == 'completed', stopped['request']
+    setup_trace = json.dumps({
+        'evidence': evidence, 'request': stopped['request'],
+        'startedRevision': started['resource']['revision'],
+        'stoppedRevision': stopped['resource']['revision'],
+        'calls': [{'action': action, 'requestId': args['requestId']}
+                  for action, args in backend]}, sort_keys=True)
+    # Keep the full synthetic setup refusal in XML even when pytest truncates
+    # its assertion display; removal/recovery has not been exercised yet.
+    record_property('legacy_setup_stop_trace', setup_trace)
+    assert stopped['request']['state'] == 'completed', setup_trace
     row = stopped['resource']
     lib, effects = library
     folder = Path(row['retention']['path'])
