@@ -577,9 +577,10 @@ async def test_windows_health_reports_real_pinned_response_stall_with_original_t
     from aiohttp import web
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes
-    from amplifier_web import browser_entry
+    from amplifier_web import browser_entry, deployment
     from amplifier_web.tls import setup_local_ca, ssl_context
     state = windows_health_chain
+    monkeypatch.setattr(deployment, 'load_server_config', state['load_server_config'])
     config = setup_local_ca(tmp_path, state['load_server_config'](tmp_path))
     leaf = x509.load_pem_x509_certificate((tmp_path / config['tls']['cert']).read_bytes())
     pin = aiohttp.Fingerprint(leaf.fingerprint(hashes.SHA256()))

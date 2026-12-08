@@ -2217,7 +2217,8 @@ def performance_after_failure(home, expected):
                     or current != record or not await asyncio.to_thread(
                         windows_task_runtime.listener_owned, record, address.hostname, address.port)):
                 return {"status": "unavailable", "code": "owner_changed"}
-            if not isinstance(value, dict) or value.get("schemaVersion") != 1:
+            if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
+                    or value['schemaVersion'] != 1):
                 return {"status": "unavailable", "code": "invalid_response"}
 
             def rows(name, fields, discriminator=None, allowed=()):
@@ -2274,8 +2275,13 @@ def keep_after_failure(steps, watch, *, wait=time.sleep, seconds=20):
                           "host": attempt(lambda: host_record(home))}
     kept.update(hostLater=attempt(lambda: host_record(home)), updatesLater=attempt(lambda: update_record(home)),
                 hostOutput=attempt(lambda: host_output(home)))
+    failed_read = next((entry for entry in reversed(steps.report.get('reads', []))
+                        if entry.get('asRequired') is False), {})
+    expected = failed_read.get('hostBefore')
+    if expected != failed_read.get('hostAfter'):
+        expected = None
     try:
-        kept['performance'] = performance_after_failure(home, kept['host'])
+        kept['performance'] = performance_after_failure(home, expected)
     except Exception:
         kept['performance'] = {'status': 'unavailable', 'code': 'collection_failed'}
     attempt(steps.save)

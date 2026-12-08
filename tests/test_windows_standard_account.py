@@ -3946,3 +3946,18 @@ def test_failure_performance_error_cannot_replace_original_failed_journey(case, 
     assert steps.report['steps'][0]['reason'] == 'AssertionError: original failure'
     assert steps.report['steps'][1]['reason'] == 'Not reached'
     assert 'PRIVATE' not in json.dumps(steps.report)
+
+
+def test_failure_performance_is_bound_to_failed_read_not_replacement_host(case, tmp_path, installation, monkeypatch):
+    steps = failed_step(case, tmp_path)
+    case.observed(steps, tmp_path / 'app', 'status', lambda: False, lambda value: value is True)
+    steps.failed(AssertionError('original failure'))
+    replacement = {**HOST, 'created': '134394144230336232'}
+    monkeypatch.setattr(case, 'host_record', lambda home: replacement)
+    expected = []
+    monkeypatch.setattr(case, 'performance_after_failure', lambda home, owner:
+                        expected.append(owner) or {'status': 'unavailable', 'code': 'owner_unverified'})
+    case.keep_after_failure(steps, case.ListenerWatch(), wait=lambda seconds: None)
+    assert expected == [HOST]
+    assert steps.report['afterFailure']['hostLater'] == replacement
+    assert steps.finish() is False and steps.report['steps'][0]['reason'] == 'AssertionError: original failure'
