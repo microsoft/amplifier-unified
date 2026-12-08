@@ -495,6 +495,21 @@ is labeled separately: restarting does not reconcile it or clear its chat fence.
 Ordinary automatic updates wait for idle work. An owner can explicitly request Pause
 for supported execution as described below.
 
+An unknown command outcome is not, by itself, work that a later app replacement
+would interrupt. At ordinary update preparation, the operation owner distinguishes
+its recorded runtime ending from a host restart whose detached supervisor may
+still be alive. For an ended owner with disconnected controls, it checks the
+existing native writer boundary for both the conversation's current identity and
+the original operation's runtime identity. Current workers, preparations,
+pending observations and uncertain observation failures keep their holds. The
+same native identities are rechecked and held through final replacement admission.
+Older records without a host-runtime binding require the original host-written
+owner-ended reason; neither their age, a completed chat nor an absent root PID is
+evidence that external command effects finished. Bound records require their own
+runtime's end, never a successor's. The journal, output, unknown outcome and
+unavailable controls remain unchanged during this reconciliation. Ordinary state
+publication reads only the existing activity projection, without history scans.
+
 `updates.activation` describes the prepared app: `waiting` while work blocks it,
 or `starting` when it can continue by itself. When no work runs, the update starts
 by itself and the page offers no interruption. The saved phase stays `app-staged`

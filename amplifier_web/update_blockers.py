@@ -30,8 +30,14 @@ def _hold_binding(session):
 
 def operation_holds(service):
     """Capture held owners, not a second account of their historical effects."""
-    return {row['id']: _hold_binding(row) for row in service.state.get('sessions', [])
-            if _configuration_owner(row)}
+    holds = {row['id']: _hold_binding(row) for row in service.state.get('sessions', [])
+             if _configuration_owner(row)}
+    operations = getattr(service, 'operations', None)
+    if operations is not None:
+        for sid, revisions in operations.app_dependency_holds().items():
+            holds.setdefault(sid, _hold_binding(service._session(sid, hydrate=False)))
+            holds[sid]['endedOperations'] = revisions
+    return holds
 
 
 def _configuration_owner(session):
@@ -45,8 +51,16 @@ def retain_operation_holds(service, expected, stack):
     """Under final activation lock, keep absent native writers absent until handoff."""
     if operation_holds(service) != expected:
         raise ValueError('The held configuration changed during activation.')
-    for sid in expected:
-        stack.enter_context(service.runtime.stopped_boundary(service._session(sid)))
+    held = set()
+    for sid, binding in expected.items():
+        session = service._session(sid, hydrate=False)
+        natives = {binding['nativeSessionId']}
+        natives.update(row['runtimeSessionId'] for row in binding.get('endedOperations', {}).values())
+        for native in sorted(natives):
+            key = (session['workspace'], native)
+            if key not in held:
+                stack.enter_context(service.runtime.stopped_boundary({**session, 'runtimeSessionId': native}))
+                held.add(key)
     # No yield occurred: the service lock still owns these same bindings.
 
 

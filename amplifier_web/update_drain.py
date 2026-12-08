@@ -429,6 +429,10 @@ def hold_message(service, session, message):
 
 async def prepare(manager, release):
     service = manager.service
+    operations = getattr(service, 'operations', None)
+    if operations is not None:
+        async with service.lock:
+            operations.reconcile_app_dependencies()
     prior = service.state['updates'].get('drain') or {}
     if prior.get('phase') == 'draining':
         await finish(manager, 'withdrawn')
