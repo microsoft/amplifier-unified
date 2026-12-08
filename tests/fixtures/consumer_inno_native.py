@@ -646,6 +646,12 @@ def retained_native_inputs(work, compose, *, github=None, native_selection="prod
     return output / "native", origin, selected
 
 
+def retained_workspace_command(command, *, cwd, timeout, observation):
+    # The installed/account fixture does not need or copy this diagnostic helper.
+    observer = load("inno_desktop_observation", Path(__file__).with_name("windows_desktop_observation.py"))
+    return observer.run(command, cwd=cwd, timeout=timeout, observation=observation)
+
+
 def run_retained_native(validator_root, receipt, *, github=None, native_selection="production"):
     """One synthetic ARM workspace check from retained bytes, without Setup."""
     receipt = Path(receipt)
@@ -710,8 +716,13 @@ def run_retained_native(validator_root, receipt, *, github=None, native_selectio
         for argument, limit in (("--webview2-status", 30), ("--workspace-self-test", 180)):
             report["phase"] = argument
             try:
-                result = subprocess.run([str(executable), argument], cwd=native,
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
+                if argument == "--workspace-self-test":
+                    report["desktopObservation"] = {}
+                    result = retained_workspace_command([str(executable), argument], cwd=native,
+                        timeout=limit, observation=report["desktopObservation"])
+                else:
+                    result = subprocess.run([str(executable), argument], cwd=native,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
                 report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
             finally:
                 if argument == "--workspace-self-test":

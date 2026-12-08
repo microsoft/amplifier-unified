@@ -98,6 +98,11 @@ def retained(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0)
     state.run = run
     monkeypatch.setattr(case.subprocess, "run", run)
+    def workspace(command, *, cwd, timeout, observation):
+        observation.update(status="unavailable", ordinaryLaunch=False)
+        return case.subprocess.run(command, cwd=cwd, stdout=case.subprocess.DEVNULL,
+                                   stderr=case.subprocess.DEVNULL, timeout=timeout)
+    monkeypatch.setattr(case, "retained_workspace_command", workspace)
     for name in ("install", "post", "prepare_current", "cleanup_current"):
         monkeypatch.setattr(case, name, lambda *args, **kwargs: pytest.fail("Installer or model flow was entered"))
     return state
@@ -109,6 +114,7 @@ def test_retained_workspace_executes_only_two_original_commands_without_credenti
     assert case.INSTALLERS["windows-aarch64"]["desktop"] == DESKTOP
     result = case.run_retained_native(n.validator, n.receipt, github="selected-reader")
     assert result["ok"] is True and result["setupExecuted"] is False and result["modelCredentialUsed"] is False
+    assert result["desktopObservation"] == {"status": "unavailable", "ordinaryLaunch": False}
     assert result["selection"] == DESKTOP and result["inventoryUnchanged"] is True
     assert result["nativeSelection"] == "production" and result["inventoryBasis"] == "exact production installer selection"
     assert "observedDiagnosticSelection" not in result
@@ -498,6 +504,253 @@ def test_preexisting_profile_is_neither_owned_nor_a_cleanup_failure(retained):
     previous.mkdir()
     assert case.run_retained_native(retained.validator, retained.receipt)["ok"] is True
     assert previous.is_dir()
+
+
+def test_process_visibility_refusal_after_workspace_keeps_original_failure_and_owned_files(retained, monkeypatch):
+    n = retained
+    n.workspace.update(passed=False, failureType="TimeoutException", focusPrecondition=focus_observation())
+    original = case.retained_native_validator
+    def reader(root):
+        desktop, references, compose = original(root)
+        def visibility(paths):
+            if n.calls:
+                raise PermissionError("PRIVATE unrelated process visibility is unknown")
+            return references(paths)
+        return desktop, visibility, compose
+    monkeypatch.setattr(case, "retained_native_validator", reader)
+    report = case.run_retained_native(n.validator, n.receipt)
+    assert report["ok"] is False and report["workspace"]["passed"] is False
+    assert report["cleanup"]["error"]["errorType"] == "PermissionError"
+    assert "nativeProcessesAbsent" not in report["cleanup"]
+    assert n.native.exists() and n.results.exists()
+    assert "PRIVATE" not in n.receipt.read_text()
+
+
+observer = case.load("workspace_desktop_observation", ROOT / "tests/fixtures/windows_desktop_observation.py")
+
+
+class DesktopFacts:
+    """Only passive API methods are available to the observer."""
+    def __init__(self):
+        self.target = 4321
+        self.caller = observer.os.getpid()
+        self.owners = {10: (110, self.target), 20: (120, 9876), 30: (130, 9876), 40: (140, self.caller)}
+        self.foreground_window = 20
+        self.shell_window = 30
+        self.enumerated = [20, 10]
+        self.complete = True
+        self.flag_reads = []
+        self.desktops = {None: "default", 110: "default"}
+
+    def session(self, pid): return 2
+    def station(self): return "winsta0"
+    def desktop(self, thread=None): return self.desktops[thread]
+    def input_desktop(self): return "default"
+    def foreground(self): return self.foreground_window
+    def shell(self): return self.shell_window
+    def windows(self): return self.enumerated, self.complete
+    def owner(self, window): return self.owners[window]
+    def flags(self, window):
+        self.flag_reads.append(window)
+        return {"visible": True, "enabled": False, "minimized": False}
+
+
+def test_desktop_snapshot_binds_only_exact_child_and_keeps_names_distinct_from_identity():
+    api = DesktopFacts()
+    facts = observer.snapshot(api, api.target)
+    assert api.flag_reads == [10]  # No reads of another process's window state/text.
+    assert facts["targetSessionToCaller"] == facts["foreground"]["sessionToCaller"] == "same"
+    assert facts["callerStation"] == "interactive" and facts["callerInteractiveSession"] is True
+    assert facts["callerDesktopToInput"] == "name-match"
+    assert facts["desktopComparison"] == "names-only-not-object-identity"
+    assert facts["enumerationScope"] == "caller-desktop-only"
+    assert facts["windows"] == [{"binding": "exact-child-pid", "visible": True, "enabled": False,
+        "minimized": False, "foreground": False, "desktop": "default",
+        "desktopToCaller": "name-match", "desktopToInput": "name-match"}]
+    encoded = json.dumps(facts)
+    assert all(str(pid) not in encoded for pid in (api.target, 9876))
+
+
+@pytest.mark.parametrize("foreground,category", [(0, "none"), (10, "target"), (20, "shell"), (40, "caller")])
+def test_foreground_has_only_closed_categories_without_a_process_name(foreground, category):
+    api = DesktopFacts()
+    api.foreground_window = foreground
+    assert observer.snapshot(api, api.target)["foreground"]["category"] == category
+
+
+def test_foreign_foreground_and_nonmatching_session_are_observed_without_attribution():
+    api = DesktopFacts()
+    api.shell_window = 0
+    api.session = lambda pid: 2 if pid == api.caller else 3
+    api.input_desktop = lambda: "winlogon"
+    facts = observer.snapshot(api, api.target)
+    assert facts["foreground"] == {"category": "other", "sessionToCaller": "different"}
+    assert facts["targetSessionToCaller"] == "different"
+    assert facts["windows"][0]["desktopToInput"] == "name-different"
+
+
+@pytest.mark.parametrize("operation,field", [("input_desktop", "inputDesktop"), ("desktop", "callerDesktop"),
+                                           ("station", "callerStation")])
+def test_inaccessible_desktop_facts_stay_unknown_without_private_error_text(operation, field):
+    api = DesktopFacts()
+    def refused(*args):
+        error = PermissionError("PRIVATE account, desktop or process path")
+        error.winerror = 5
+        raise error
+    setattr(api, operation, refused)
+    facts = observer.snapshot(api, api.target)
+    assert facts[field] == "unknown" and facts["errors"]
+    assert all(error == {"status": "unavailable", "winerror": 5} for error in facts["errors"].values())
+    assert "PRIVATE" not in json.dumps(facts)
+
+
+def test_missing_session_and_failed_enumeration_are_not_negative_facts():
+    api = DesktopFacts()
+    def missing(*args): raise OSError("PRIVATE missing observation")
+    api.session = api.windows = api.foreground = missing
+    facts = observer.snapshot(api, api.target)
+    assert facts["callerInteractiveSession"] is None
+    assert facts["targetSessionToCaller"] == facts["foreground"]["sessionToCaller"] == "unknown"
+    assert facts["foreground"]["category"] == "unknown"
+    assert facts["targetWindowCount"] is None and facts["enumeration"] == "unknown"
+    assert facts["windows"] == [] and "PRIVATE" not in json.dumps(facts)
+
+
+def test_disappearing_or_reused_window_loses_all_claimed_target_facts():
+    api = DesktopFacts()
+    def flags(window):
+        api.owners[window] = (910, 999)
+        return {"visible": True, "enabled": True, "minimized": False}
+    api.flags = flags
+    item = observer.snapshot(api, api.target)["windows"][0]
+    assert item == {"binding": "changed", "visible": None, "enabled": None, "minimized": None,
+                    "foreground": None, "desktop": "unknown", "desktopToCaller": "unknown", "desktopToInput": "unknown"}
+
+
+def test_window_projection_is_bounded_and_custom_desktop_names_are_never_exported():
+    api = DesktopFacts()
+    api.enumerated = list(range(100, 112))
+    api.owners.update({handle: (110, api.target) for handle in api.enumerated})
+    api.desktops = {None: "PRIVATE-custom-desktop", 110: "PRIVATE-custom-desktop"}
+    api.input_desktop = lambda: "PRIVATE-custom-desktop"
+    api.complete = False
+    facts = observer.snapshot(api, api.target)
+    assert facts["enumeration"] == "limited" and facts["targetWindowCount"] == 12
+    assert len(facts["windows"]) == len(api.flag_reads) == 8
+    assert facts["callerDesktop"] == facts["inputDesktop"] == "other"
+    assert facts["callerDesktopToInput"] == "name-match" and "PRIVATE" not in json.dumps(facts)
+
+
+def test_input_desktop_query_closes_only_owned_handle_even_when_name_read_fails():
+    api = object.__new__(observer.Win32Desktop)
+    calls = []
+    api.user = SimpleNamespace(OpenInputDesktop=lambda *args: calls.append(("open", args)) or 123,
+                               CloseDesktop=lambda handle: calls.append(("close", handle)) or True)
+    def refused(handle):
+        assert handle == 123
+        raise PermissionError("PRIVATE name")
+    api.name = refused
+    with pytest.raises(PermissionError): api.input_desktop()
+    assert calls == [("open", (0, False, 1)), ("close", 123)]
+
+
+@pytest.fixture
+def observed_child(monkeypatch):
+    api = DesktopFacts()
+    state = SimpleNamespace(api=api, calls=[], killed=0, clock=0, exit_code=1, waits=0, exit_after=2)
+    class Child:
+        pid = api.target
+        returncode = None
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def poll(self): return self.returncode
+        def wait(self, timeout=None):
+            state.waits += 1
+            if timeout is None:
+                self.returncode = -1
+                return -1
+            state.clock += timeout
+            if state.waits >= state.exit_after:
+                self.returncode = state.exit_code
+                return self.returncode
+            raise observer.subprocess.TimeoutExpired("PRIVATE command", timeout)
+        def kill(self): state.killed += 1
+    state.child = Child()
+    def popen(command, **options):
+        state.calls.append((command, options))
+        return state.child
+    monkeypatch.setattr(observer.subprocess, "Popen", popen)
+    monkeypatch.setattr(observer, "Win32Desktop", lambda: api)
+    monkeypatch.setattr(observer.time, "monotonic", lambda: state.clock)
+    return state
+
+
+def test_observer_keeps_original_nonzero_child_and_only_four_bounded_samples(observed_child):
+    state = observed_child
+    state.exit_after = 40
+    observation = {}
+    command = ["EXACT-ARM.exe", "--workspace-self-test"]
+    result = observer.run(command, cwd="EXACT-OWNED", timeout=180, observation=observation)
+    assert result.returncode == 1 and result.args == command
+    assert state.calls == [(command, {"cwd": "EXACT-OWNED", "stdout": observer.subprocess.DEVNULL,
+                                      "stderr": observer.subprocess.DEVNULL})]
+    assert state.killed == 0 and observation["sampleCount"] == 40
+    assert observation["status"] == "observed" and observation["childCompletion"] == "exited"
+    assert observation["ordinaryLaunch"] is False
+    assert sum(isinstance(value, dict) for value in observation.values()) == 4
+    assert observation["firstTarget"]["elapsedMs"] == 0
+    assert observation["latestTarget"]["elapsedMs"] == 39000
+
+
+def test_observer_timeout_kills_and_waits_only_the_exact_owned_child(observed_child):
+    state = observed_child
+    state.exit_after = 999
+    observation = {}
+    command = ["EXACT-ARM.exe", "--workspace-self-test"]
+    with pytest.raises(observer.subprocess.TimeoutExpired) as error:
+        observer.run(command, cwd="EXACT-OWNED", timeout=180, observation=observation)
+    assert error.value.cmd == command and error.value.timeout == 180
+    assert len(state.calls) == 1 and state.killed == 1 and state.child.returncode == -1
+    assert observation["sampleCount"] == 180 and observation["childCompletion"] == "timeout"
+    assert "PRIVATE" not in json.dumps(observation)
+
+
+@pytest.mark.parametrize("stage", ["constructor", "snapshot"])
+def test_observer_fault_never_replaces_native_exit_or_retries_the_child(observed_child, monkeypatch, stage):
+    def refused(*args): raise RuntimeError("PRIVATE observer fault")
+    monkeypatch.setattr(observer, "Win32Desktop" if stage == "constructor" else "snapshot", refused)
+    observation = {}
+    result = observer.run(["EXACT-ARM.exe", "--workspace-self-test"], cwd="EXACT-OWNED", timeout=180,
+                          observation=observation)
+    assert result.returncode == 1 and len(observed_child.calls) == 1 and observed_child.killed == 0
+    assert observation["status"] in ("unavailable", "observation-error")
+    assert observation["childCompletion"] == "exited" and "PRIVATE" not in json.dumps(observation)
+
+
+def test_already_exited_child_is_not_observed_through_a_reusable_pid(observed_child):
+    observed_child.child.returncode = 1
+    observation = {}
+    assert observer.run(["EXACT-ARM.exe"], cwd="EXACT-OWNED", timeout=180,
+                        observation=observation).returncode == 1
+    assert observation["status"] == "exited-before-observation" and observation["sampleCount"] == 0
+    assert observation["first"] is observation["firstTarget"] is observation["latestTarget"] is observation["last"] is None
+
+
+def test_desktop_helper_is_local_to_retained_workspace_and_in_ordinary_fixture_checks(monkeypatch):
+    called = []
+    module = SimpleNamespace(run=lambda *args, **kwargs: called.append((args, kwargs)) or "result")
+    def load(name, path):
+        assert path == ROOT / "tests/fixtures/windows_desktop_observation.py"
+        return module
+    monkeypatch.setattr(case, "load", load)
+    observation = {}
+    command = ["EXACT-ARM.exe", "--workspace-self-test"]
+    assert case.retained_workspace_command(command, cwd="exact", timeout=180, observation=observation) == "result"
+    assert called == [((command,), {"cwd": "exact", "timeout": 180, "observation": observation})]
+    workflow = yaml.safe_load((ROOT / ".github/workflows/windows-standard-account.yml").read_text())
+    assert "tests/fixtures/windows_desktop_observation.py" in workflow[True]["pull_request"]["paths"]
+    checks = workflow["jobs"]["portable-checks"]["steps"][-1]["run"]
+    assert "tests/test_consumer_inno_workspace.py" in checks
 
 
 @pytest.fixture

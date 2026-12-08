@@ -71,6 +71,7 @@ on:
       - tests/fixtures/windows_standard_account_native.py
       - tests/test_windows_standard_account.py
       - tests/fixtures/consumer_inno_native.py
+      - tests/fixtures/windows_desktop_observation.py
       - tests/fixtures/consumer_api_model.py
       - tests/test_consumer_inno_native.py
       - tests/test_consumer_inno_workspace.py
