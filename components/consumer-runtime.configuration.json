@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    "work",
+    "anchors",
+    "anchors-amp-dev",
+    "work-amp-dev"
+  ],
+  "providers": [
+    {
+      "module": "provider-openai",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-openai@main"
+    },
+    {
+      "module": "provider-anthropic",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-anthropic@main"
+    },
+    {
+      "module": "provider-github-copilot",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-github-copilot@main"
+    },
+    {
+      "module": "provider-gemini",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-gemini@main"
+    },
+    {
+      "module": "provider-openai-chatgpt",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@main"
+    },
+    {
+      "module": "provider-azure-openai",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-azure-openai@main"
+    }
+  ],
+  "behaviors": [
+    "git+https://github.com/bkrabach/amplifier-bundle-adhd@main#subdirectory=behaviors/always-on.yaml",
+    "git+https://github.com/anderlpz/amplifier-bundle-design-council@main#subdirectory=behaviors/design-council.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-dot-graph@main#subdirectory=behaviors/dot-graph.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=behaviors/context-intelligence.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-digital-twin-universe@main#subdirectory=behaviors/digital-twin-universe.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-amplifier-tester@main#subdirectory=behaviors/amplifier-tester.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-evaluation@main#subdirectory=behaviors/evaluation.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-attractor@main#subdirectory=behaviors/attractor-core.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-team-pulse@main#subdirectory=behaviors/team-pulse.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-amplifier-online@main#subdirectory=behaviors/amplifier-online.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-android-tester@main#subdirectory=behaviors/android-tester.yaml",
+    "git+https://github.com/microsoft/amplifier-browser-bridge@main#subdirectory=behaviors/browser-bridge.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-ios-tester@main#subdirectory=behaviors/ios-tester.yaml",
+    "git+https://github.com/microsoft/amplifier-work-tracker@main#subdirectory=behaviors/work-tracker.yaml",
+    "git+https://github.com/singh2/infographic-builder@main#subdirectory=behaviors/infographic.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-converge@main#subdirectory=behaviors/converge.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-memory@main#subdirectory=behaviors/memory-session.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-terminal-tester@main#subdirectory=behaviors/terminal-tester.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-imagegen@main#subdirectory=behaviors/imagegen.yaml",
+    "git+https://github.com/microsoft/amplifier-bundle-routing-matrix@main#subdirectory=behaviors/routing.yaml"
+  ]
+}

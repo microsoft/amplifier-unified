@@ -206,7 +206,7 @@ def verify_app_selection(manager, rows, *, stage=None):
 
 def packaged_baseline(home, packages, sources):
     observation = _packaged_observation(home, packages, sources)
-    return observation['sources'] if observation is not None else None
+    return observation['sources'] if observation is not None and observation['covered'] else None
 
 
 def _packaged_observation(home, packages, sources):
@@ -217,7 +217,7 @@ def _packaged_observation(home, packages, sources):
     or activation authority and does not supersede a retained update failure.
     """
     from .consumer_updates import running_runtime
-    from .consumer_runtime import channel_configuration, configuration_references
+    from .consumer_runtime import channel_selected, configuration_references
     from .host.config import read_config
     from .runtime_environment import package_name
     from .updates import source_key
@@ -227,15 +227,15 @@ def _packaged_observation(home, packages, sources):
         return None
     config = read_config(home, home=home, global_only=True)
     # A picker's other built-in options are not selected dependencies. Custom
-    # chats keep their per-session preparation; this is the app configuration.
-    if configuration_references(runtime, config, [config.active_bundle]) is None:
-        return None
-    channel = channel_configuration(runtime, config, [config.active_bundle]) is not None
+    # chats keep their exact retained qualification; this is the app configuration.
+    composed = channel_selected(runtime)
+    covered = configuration_references(runtime, config, [config.active_bundle]) is not None
+    channel = composed and covered
     wheels = {package_name(row['name']): row for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
     if not packages <= wheels.keys():
         if channel:
             raise ValueError('The selected release runtime omits required application packages.')
-        return None
+        covered = False
     captured, declarations = {}, {}
     for row in runtime.sources:
         source = git_source(row['uri'])
@@ -247,19 +247,19 @@ def _packaged_observation(home, packages, sources):
     observed = {key: next(iter(revisions)) for key, revisions in captured.items() if len(revisions) == 1}
     if channel and len(observed) != len(captured):
         raise ValueError('The selected release runtime has ambiguous source identities.')
-    if not channel and any(source_key(row['url'], row['ref']) not in observed for row in sources):
-        return None
+    if not composed and any(source_key(row['url'], row['ref']) not in observed for row in sources):
+        covered = False
     return {'sources': observed, 'declarations': list(declarations.values()), 'wheels': wheels,
-            'channel': channel, 'sha256': runtime.sha256,
+            'channel': channel, 'covered': covered, 'sha256': runtime.sha256,
             'runtimeInputSha256': runtime.manifest.get('composition', {}).get('runtimeInputSha256')}
 
 
 def _channel_rows(rows, observed):
-    """Project the active default graph, leaving authored custom choices alone."""
+    """Project the exact captured graph only when configuration selects it."""
     from .updates import source_key
     for row in rows:
-        if (row.get('kind') == 'smart tool' or row.get('override')
-                or row.get('status') in {'local_changes', 'check_failed', 'pinned', 'local'}):
+        if (row.get('kind') == 'smart tool'
+                or row.get('status') in {'local_changes', 'check_failed', 'local'}):
             continue
         try:
             key = source_key(row['url'], row['ref']) if row.get('url') and row.get('ref') else None
@@ -276,11 +276,33 @@ def _channel_rows(rows, observed):
         # This view names the verified default runtime, not an old cache or
         # retained generation. Their files and qualification records are inert
         # here and remain untouched for existing/custom workers.
-        for name in ('path', 'missing', 'policyOrigin', 'cacheManaged', 'sharedSource'):
+        for name in ('path', 'missing', 'policyOrigin', 'cacheManaged', 'sharedSource',
+                     'prebuiltUnavailable', 'prebuiltDetail', 'detail'):
             row.pop(name, None)
         row.update(current=current, latest=current, status='current', eligible=False,
                    channelManaged=True, provenance='verified channel runtime',
                    channelManifestSha256=observed['sha256'])
+    return rows
+
+
+def hold_prebuilt_updates(rows, *, captured=False):
+    """Keep uncaptured component identities visible without offering local builds.
+
+    Smart Tools have an independent installation owner. Existing source failures,
+    local edits and pins retain their outcome; nothing here resolves old work.
+    """
+    from .consumer_runtime import PREBUILT_UNAVAILABLE
+    for row in rows:
+        if row.get('kind') == 'smart tool' or captured and row.get('channelManaged'):
+            continue
+        row.pop('channelManaged', None)
+        row.pop('channelManifestSha256', None)
+        row.update(eligible=False, prebuiltUnavailable=True)
+        if row.get('status') not in {'check_failed', 'local_changes', 'pinned', 'local'}:
+            row.update(status='unavailable', detail=PREBUILT_UNAVAILABLE)
+            row.pop('latest', None)
+        else:
+            row['prebuiltDetail'] = PREBUILT_UNAVAILABLE
     return rows
 
 
@@ -302,7 +324,7 @@ def classify(home, rows, *, selection=None):
         # the selected channel's new default graph.
         sources = channel['declarations']
     required = {source_key(row['url'], row['ref']) for row in sources}
-    packaged = observation['sources'] if observation is not None and (generation is None or channel) else None
+    packaged = observation['sources'] if observation is not None and observation['covered'] and (generation is None or channel) else None
     # With a worker environment and no component generation, a conversation
     # fetches a declared source itself at its first use. Until then the source
     # is absent, and no component update is needed to get it. A generation is
@@ -344,12 +366,14 @@ def classify(home, rows, *, selection=None):
                        'eligible': True, 'missing': True, 'current': None, 'latest': 'required',
                        **({'appSelection': selection['witness']} if selection is not None else {}),
                        'usage': 'configured', 'usageEvidence': ['Included worker components need installation']})
-    return _channel_rows(rows, channel) if channel else rows
+    if channel:
+        rows = _channel_rows(rows, channel)
+    return hold_prebuilt_updates(rows, captured=bool(channel)) if observation is not None else rows
 
 
 def summary(rows, *, checked=True):
     return {'status': 'available' if any(row.get('status') == 'update' for row in rows) else
-            'attention' if any(row.get('status') in {'check_failed', 'local_changes'} for row in rows) else
+            'attention' if any(row.get('prebuiltUnavailable') or row.get('status') in {'check_failed', 'local_changes'} for row in rows) else
             'current' if checked else 'waiting',
             'available': sum(row.get('status') == 'update' for row in rows),
             'missing': sum(row.get('status') == 'update' and row.get('missing', False) for row in rows),

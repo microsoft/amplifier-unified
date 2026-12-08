@@ -35,9 +35,10 @@ def load(name, filename):
 
 
 def retain_receipts(subject, output):
-    """Keep only the three existing public fixture receipts after its Job settles."""
+    """Keep the bounded public fixture receipts after its Job settles."""
     retained = []
     for name, limit in (('first-chat-result.json', 1024 * 1024),
+                        ('configuration-closure-result.json', 1024 * 1024),
                         ('payload-before.json', 64 * 1024 * 1024),
                         ('payload-after.json', 64 * 1024 * 1024)):
         path = subject / name
@@ -96,9 +97,23 @@ def stage_owned_generation(payload, manifest_sha256, archive, archive_sha256, su
     return result
 
 
-def run(payload, manifest_sha256, output, *, archive, archive_sha256):
+def run(payload, manifest_sha256, output, *, archive, archive_sha256,
+        configuration=None, configuration_sha256=None):
     helpers = load('worker_only_helpers', 'manual_app_handoff_native.py')
     helpers.require_ci()  # Refuse kept/non-Windows hosts before any effects.
+    configuration_args = []
+    if (configuration is None) != (configuration_sha256 is None):
+        raise ValueError('Configuration proof requires its producer binding')
+    if configuration is not None:
+        configuration = Path(configuration).absolute()
+        if (configuration.is_symlink() or not configuration.is_file()
+                or configuration.stat().st_size > 1024 * 1024):
+            raise ValueError('Configuration differs from its producer binding')
+        with configuration.open('rb') as stream:
+            raw_configuration = stream.read(1024 * 1024 + 1)
+        if len(raw_configuration) > 1024 * 1024 or hashlib.sha256(raw_configuration).hexdigest() != configuration_sha256:
+            raise ValueError('Configuration differs from its producer binding')
+        configuration_args = ['--configuration', str(configuration), '--configuration-sha256', configuration_sha256]
     payload, output = Path(payload).resolve(strict=True), Path(output).absolute()
     raw = (payload / 'bundle.json').read_bytes()
     manifest = json.loads(raw)
@@ -164,12 +179,20 @@ def run(payload, manifest_sha256, output, *, archive, archive_sha256):
                 '--payload', str(staged_payload), '--manifest-sha256', manifest_sha256,
                 '--output', str(subject / 'work'), '--qualified-home', str(home),
                 '--windows-firewall-group', group,
+                *configuration_args,
             ], payload, env=dict(os.environ), cwd=payload, timeout=420, diagnostics=True))
         result = json.loads((subject / 'work/first-chat-result.json').read_text())
         if (any(result.get(key) is not True for key in
                 ('ok', 'externalNetworkBlocked', 'workersExited', 'payloadUnchanged'))
                 or result.get('source') != manifest['source']):
             raise RuntimeError('The original Work result or payload cleanup did not pass')
+        if configuration is not None:
+            closure = json.loads((subject / 'work/configuration-closure-result.json').read_bytes())
+            if (closure.get('ok') is not True or closure.get('payloadUnchanged') is not True
+                    or closure.get('configurationSha256') != configuration_sha256
+                    or closure.get('manifestSha256') != manifest_sha256 or closure.get('dependencyInstallCount') != 0):
+                raise RuntimeError('The declared configuration did not pass offline closure proof')
+            report['configurationSha256'] = configuration_sha256
         report['firstChatPassed'] = True
     except BaseException as error:
         report['errorType'] = type(error).__name__
@@ -416,10 +439,13 @@ def main():
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--archive-sha256')
     parser.add_argument('--stage-generation')
+    parser.add_argument('--configuration', type=Path)
+    parser.add_argument('--configuration-sha256')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     if args.original_run_id:
-        if any((args.manifest_sha256, args.archive, args.archive_sha256, args.stage_generation)) or not all((
+        if any((args.manifest_sha256, args.archive, args.archive_sha256, args.stage_generation,
+                args.configuration, args.configuration_sha256)) or not all((
                 args.original_attempt, args.original_source, args.artifact_sha256, args.producer_source,
                 args.target, args.application_source, args.application_run_id, args.application_attempt)):
             parser.error('Original qualification requires exact run, attempt, source, digest and producer checkout')
@@ -434,11 +460,14 @@ def main():
                 args.target, args.application_source, args.application_run_id, args.application_attempt)):
             parser.error('Payload qualification requires its manifest, without original-selection arguments')
         if args.stage_generation:
+            if args.configuration or args.configuration_sha256:
+                parser.error('Configuration proof belongs to the contained first-chat phase')
             result = stage_owned_generation(args.payload, args.manifest_sha256, args.archive,
                                             args.archive_sha256, args.output, args.stage_generation)
         else:
             result = run(args.payload, args.manifest_sha256, args.output,
-                         archive=args.archive, archive_sha256=args.archive_sha256)
+                         archive=args.archive, archive_sha256=args.archive_sha256,
+                         configuration=args.configuration, configuration_sha256=args.configuration_sha256)
     print(json.dumps(result))
 
 

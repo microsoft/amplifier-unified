@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import zipfile
@@ -94,6 +95,28 @@ def installer(folder, receipt):
     return path
 
 
+def declared_configuration(folder, candidate):
+    """Use the native producer's exact optional declaration, never saved settings."""
+    folder = Path(folder)
+    path, proof = folder / "runtime-configuration.json", folder / "producer-inputs.json"
+    if not os.path.lexists(proof) and not os.path.lexists(path):
+        return None  # Older originals have no explicit full-configuration claim.
+    if proof.is_symlink():
+        raise ValueError("The producer declaration binding must be an ordinary file")
+    inputs = json.loads(proof.read_bytes())
+    expected = inputs.get("configurationSha256")
+    if expected is None and not os.path.lexists(path):
+        return None
+    if (not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)
+            or inputs.get("source") != candidate["revision"]
+            or inputs.get("applicationSource") != candidate["revision"]
+            or inputs.get("target") != TARGET):
+        raise ValueError("The declared configuration differs from the selected native producer")
+    reader = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/collect_consumer_inputs.py"))
+    reader["read_configuration"](path, expected_sha256=expected)
+    return {"path": path, "sha256": expected}
+
+
 def acquire(output, selection):
     # gh owns authentication. No credential enters an argument or saved proof.
     selected(selection)
@@ -161,6 +184,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     if any(newer[key] != receipt["delivery"][key] for key in ("sha256", "manifestSha256")):
         raise ValueError("The installer and selected update payload differ")
     selected_installer = installer(artifact, receipt)
+    configuration = declared_configuration(artifact, newer)
     if (resource.get("home") != home or resource.get("kind") != "owned-consumer-installation-trial"
             or not isinstance(resource.get("uid"), int) or resource["uid"] < 20000
             or not re.fullmatch(r"[a-f0-9]{32}", resource.get("taskId", ""))):
@@ -175,11 +199,22 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
               "consumer_api_model.py": fixtures / "consumer_api_model.py",
               "consumer_linux_network.py": fixtures / "consumer_linux_network.py",
               "consumer_bundles.py": fixtures.parents[1] / "amplifier_web/consumer_bundles.py"}
+    if configuration is not None:
+        # Keep the helper's existing repository-relative reader; no copied
+        # validator or second declaration format belongs to this fixture.
+        copies.update({"runtime-configuration.json": configuration["path"],
+            "closure-source/tests/fixtures/consumer_first_chat.py": fixtures / "consumer_first_chat.py",
+            "closure-source/scripts/collect_consumer_inputs.py": fixtures.parents[1] / "scripts/collect_consumer_inputs.py"})
     linux(["install", "-d", "-m", "700", "-o", user, "-g", user, destination], "update-owned-directory")
+    if configuration is not None:
+        for relative in ("closure-source/tests/fixtures", "closure-source/scripts"):
+            linux(["install", "-d", "-m", "700", "-o", user, "-g", user, destination + "/" + relative],
+                  "update-closure-source-directory")
     for name, path in copies.items():
-        mapped = decoded(linux(["wslpath", "-a", str(path.resolve())], "update-source-" + name).stdout)
+        label = name.replace("/", "-")
+        mapped = decoded(linux(["wslpath", "-a", str(path.resolve())], "update-source-" + label).stdout)
         linux(["install", "-m", "400", "-o", user, "-g", user, mapped, destination + "/" + name],
-              "update-copy-" + name, timeout=120)
+              "update-copy-" + label, timeout=120)
     # The installed old updater and both exact payloads run offline. Only the
     # source of the selected download and readiness failure are fixture inputs.
     code = ("import sys; sys.path.insert(0,sys.argv[1]); import consumer_bundles as b; "
@@ -259,6 +294,43 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
             or observed.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}):
         raise RuntimeError("The original service update did not finish and preserve its saved state")
     result["successfulServiceUpdate"] = observed
+    if configuration is not None:
+        closure_result = destination + "/result/service-update/configuration-closure/result.json"
+        closure = None
+        try:
+            # The prior command confirmed stable-slot settlement and stopped
+            # its owned service. Reuse the same privileged namespace boundary,
+            # then drop back to the same user before any module import.
+            linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-closure",
+                "runuser", "--user", user, "--", "env",
+                "AMPLIFIER_CONSUMER_SCRIPT_TRIAL=" + resource["taskId"],
+                "AMPLIFIER_WEB_HOME=" + staged["root"] + "/app",
+                "AMPLIFIER_HOME=" + staged["root"] + "/shared",
+                "AMPLIFIER_SESSION_STATE_HOME=" + staged["root"] + "/ownership",
+                staged["root"] + "/bootstrap/python/bin/python3.13", "-B", "-I",
+                destination + "/consumer_wsl_service_update.py", "--phase", "configuration-closure",
+                "--resource", home + "/migration-resource.json", "--stage", destination + "/result/service-update-stage.json",
+                "--output", destination + "/result/service-update",
+                "--configuration", destination + "/runtime-configuration.json",
+                "--configuration-sha256", configuration["sha256"],
+                "--linux-host-network-namespace", original_namespace], "sealed-upgrade-configuration", timeout=240)
+        finally:
+            saved = linux(["cat", closure_result], "sealed-upgrade-configuration-result", check=False)
+            if saved.returncode == 0:
+                closure = json.loads(decoded(saved.stdout))
+                (Path(output) / "sealed-upgrade-configuration-result.json").write_text(json.dumps(closure, indent=2) + "\n")
+        if (not isinstance(closure, dict) or closure.get("ok") is not True
+                or closure.get("source") != newer["revision"]
+                or closure.get("version") != newer["version"]
+                or closure.get("configurationSha256") != configuration["sha256"]
+                or closure.get("manifestSha256") != newer["manifestSha256"]
+                or closure.get("retainedStateEqual") is not True
+                or closure.get("sharedSettingsIdentityUnchanged") is not True
+                or closure.get("externalNetworkBlocked") is not True
+                or closure.get("temporaryStateRemoved") is not True
+                or closure.get("dependencyInstallCount") != 0):
+            raise RuntimeError("The installed candidate did not qualify its declared closure after upgrade")
+        result["configurationClosureAfterUpgrade"] = closure
     return result
 
 

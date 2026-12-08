@@ -52,6 +52,51 @@ def transport(monkeypatch, run, artifact, content):
     monkeypatch.setattr(fixture.subprocess, "run", download)
 
 
+def declare_configuration(folder, source):
+    declaration = {"schema_version": 1, "profiles": ["work"], "providers": [{
+        "module": "provider-openai", "source": "git+https://github.com/microsoft/amplifier-module-provider-openai@main"}],
+        "behaviors": []}
+    path = folder / "runtime-configuration.json"
+    path.write_text(json.dumps(declaration) + "\n")
+    digest = fixture.sha(path)
+    (folder / "producer-inputs.json").write_text(json.dumps({"source": source,
+        "applicationSource": source, "target": fixture.TARGET, "configurationSha256": digest}))
+    return declaration, digest
+
+
+@pytest.mark.parametrize("fault", [None, "source", "application", "target", "digest", "missing", "secret"])
+def test_declared_closure_is_bound_to_the_same_native_producer_before_guest_work(tmp_path, monkeypatch, fault):
+    candidate = {"revision": "b" * 40, "version": "0.142.6"}
+    _, digest = declare_configuration(tmp_path, candidate["revision"])
+    proof = tmp_path / "producer-inputs.json"
+    value = json.loads(proof.read_bytes())
+    if fault == "source": value["source"] = "c" * 40
+    elif fault == "application": value["applicationSource"] = "c" * 40
+    elif fault == "target": value["target"] = "linux-aarch64"
+    elif fault == "digest": value["configurationSha256"] = "d" * 64
+    elif fault == "missing": (tmp_path / "runtime-configuration.json").unlink()
+    elif fault == "secret":
+        path = tmp_path / "runtime-configuration.json"
+        document = json.loads(path.read_bytes())
+        document["providers"][0]["config"] = {"api_key": "must-not-travel"}
+        path.write_text(json.dumps(document))
+        value["configurationSha256"] = fixture.sha(path)
+    proof.write_text(json.dumps(value))
+    if fault:
+        monkeypatch.setattr(fixture, "baseline", lambda *a: {})
+        monkeypatch.setattr(fixture, "payload", lambda *a, **k: candidate)
+        monkeypatch.setattr(fixture, "installer", lambda *a: tmp_path / "unused.run")
+        receipt = {**candidate, "delivery": {"sha256": None, "manifestSha256": None}}
+        candidate.update(sha256=None, manifestSha256=None)
+        with pytest.raises((ValueError, FileNotFoundError)):
+            fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path, receipt=receipt,
+                home="/home/owned", user="owned", resource={}, decoded=lambda value: value,
+                linux=lambda *a, **k: pytest.fail("No guest work before declaration validation"), output=tmp_path)
+    else:
+        assert fixture.declared_configuration(tmp_path, candidate) == {
+            "path": tmp_path / "runtime-configuration.json", "sha256": digest}
+
+
 def test_exact_original_download_binds_inner_payload_and_removes_redundant_zip(tmp_path, monkeypatch):
     selection, run, artifact, content, candidate = originals()
     transport(monkeypatch, run, artifact, content)
@@ -120,11 +165,13 @@ def test_invalid_baseline_cannot_reach_guest(tmp_path, monkeypatch, fault):
 
 
 @pytest.mark.parametrize("lifecycle_fails", [False, True])
-def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch, lifecycle_fails):
+@pytest.mark.parametrize("configured", [False, True])
+def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch, lifecycle_fails, configured):
     older = {"revision": "a" * 40, "version": "0.134.2", "sha256": "1" * 64,
              "manifestSha256": "2" * 64, "archive": str(tmp_path / "older.zip")}
     newer = {"revision": "b" * 40, "version": "0.138.0", "sha256": "3" * 64,
              "manifestSha256": "4" * 64, "archive": str(tmp_path / "newer.zip")}
+    configuration_sha = declare_configuration(tmp_path, newer["revision"])[1] if configured else None
     monkeypatch.setattr(fixture, "baseline", lambda *args: older)
     monkeypatch.setattr(fixture, "payload", lambda *args, **kwargs: newer)
     monkeypatch.setattr(fixture, "installer", lambda *args: tmp_path / "selected.run")
@@ -140,6 +187,11 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     success = {"ok": True, "source": newer["revision"], "before": {"stop": 1}, "after": {"stop": 1},
                "stableSettlement": {"ok": True}, "repair": {"ok": True},
                "cleanup": {"ownedServiceStopped": True, "unitAbsent": True}}
+    closure = {"ok": True, "source": newer["revision"], "version": newer["version"],
+               "configurationSha256": configuration_sha, "sharedSettingsIdentityUnchanged": True,
+               "externalNetworkBlocked": True,
+               "manifestSha256": newer["manifestSha256"], "retainedStateEqual": True,
+               "temporaryStateRemoved": True, "dependencyInstallCount": 0}
     resource = {"kind": "owned-consumer-installation-trial", "home": "/home/owned", "uid": 20071,
                 "taskId": "c" * 32}
     calls = []
@@ -151,7 +203,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
         if label == "sealed-update-diagnostics":
             return SimpleNamespace(returncode=0, stdout='{"phase":"candidate-probe","status":"failed"}\n')
         values = {"sealed-update-result": result, "sealed-rollback-observation": result, "service-update-stage": stage,
-                  "sealed-service-update-result": success}
+                  "sealed-service-update-result": success, "sealed-upgrade-configuration-result": closure}
         return SimpleNamespace(returncode=0, stdout=json.dumps(values[label]) if args[0] == "cat" else
                                "net:[123]" if args[0] == "readlink" else "/mounted/original")
     def qualify():
@@ -166,6 +218,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
         labels = [label for _, label in calls]
         assert labels.index("sealed-update-diagnostics") < labels.index("sealed-rollback-observation")
         assert "sealed-service-update" not in labels
+        assert "sealed-upgrade-configuration" not in labels
         return
     observed = qualify()
     invocation = next(args for args, label in calls if label == "sealed-update-lifecycle")
@@ -191,6 +244,26 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     assert "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/20071/bus" in managed
     assert sum(label == "sealed-service-update" for _, label in calls) == 1
     assert (tmp_path / "sealed-service-update-result.json").is_file()
+    labels = [label for _, label in calls]
+    if configured:
+        probe = next(args for args, label in calls if label == "sealed-upgrade-configuration")
+        assert probe[:4] == ["unshare", "--net", "sh", "-c"]
+        assert probe[4] == 'ip link set lo up; exec "$@"'
+        assert probe[6:10] == ["runuser", "--user", "owned", "--"]
+        assert root + "/bootstrap/python/bin/python3.13" in probe
+        assert stage["python"] not in probe
+        assert probe[probe.index("--configuration-sha256") + 1] == configuration_sha
+        assert probe[probe.index("--linux-host-network-namespace") + 1] == "net:[123]"
+        assert probe[probe.index("--phase") + 1] == "configuration-closure"
+        assert labels.index("sealed-upgrade-configuration") > labels.index("sealed-service-update-result")
+        assert observed["configurationClosureAfterUpgrade"] == closure
+        copied = [args[-1] for args, label in calls if label.startswith("update-copy-")]
+        assert "/home/owned/sealed-update/closure-source/tests/fixtures/consumer_first_chat.py" in copied
+        assert "/home/owned/sealed-update/closure-source/scripts/collect_consumer_inputs.py" in copied
+        assert (tmp_path / "sealed-upgrade-configuration-result.json").is_file()
+    else:
+        assert "sealed-upgrade-configuration" not in labels
+        assert "configurationClosureAfterUpgrade" not in observed
 
 
 def service_fixture():
@@ -199,6 +272,137 @@ def service_fixture():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def closure_case(tmp_path, monkeypatch, fault=None):
+    from amplifier_web import application_generations, consumer_installation
+    module = service_fixture()
+    import consumer_linux_network
+    root = tmp_path / "sealed-update/result/installed"
+    output = root.parent / "service-update"
+    for path in (root / "app", root / "shared", output):
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    settings = root / "shared/settings.yaml"
+    settings.write_text("providers: []\n")
+    settings.chmod(0o600)
+    _, configuration_sha = declare_configuration(root.parent.parent, "a" * 40)
+    args = SimpleNamespace(resource=tmp_path / "resource.json", stage=tmp_path / "stage.json", output=output,
+        configuration=root.parent.parent / "runtime-configuration.json", configuration_sha256=configuration_sha,
+        linux_host_network_namespace="net:[123]")
+    stage = {"root": str(root), "source": "a" * 40, "version": "0.142.6", "generation": "b" * 32,
+        "delivery": {"manifestSha256": "c" * 64, "target": fixture.TARGET},
+        "waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
+    module.write(args.stage, stage)
+    retained = {"session": {"interruptionRevision": 1}, "files": {str(settings): fixture.sha(settings)}}
+    previous = {"ok": True, "source": stage["source"], "version": stage["version"],
+        "generation": stage["generation"], "before": retained, "after": retained,
+        "stableSettlement": {"ok": True}, "repair": {"ok": True},
+        "cleanup": {"ownedServiceStopped": True, "unitAbsent": True}}
+    if fault == "unsettled": previous["stableSettlement"]["ok"] = False
+    module.write(output / "result.json", previous)
+    python = root / "bootstrap/python/bin/python3.13"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"test interpreter identity; never executed")
+    runtime = SimpleNamespace(folder=root / "bootstrap", python=python, sha256="c" * 64,
+        manifest={"source": stage["source"], "version": stage["version"], "target": fixture.TARGET},
+        environment=lambda: {"AMPLIFIER_CONSUMER_BUNDLE": str(root / "bootstrap"),
+            "AMPLIFIER_CONSUMER_BUNDLE_SHA256": "c" * 64, "AMPLIFIER_RUNTIME_IMMUTABLE": "1"})
+    if fault == "payload": runtime.sha256 = "d" * 64
+    current = {"revision": stage["source"], "version": stage["version"]}
+    pointer = [b"another active generation" if fault == "pointer" else None]
+    monkeypatch.setattr(module, "guarded", lambda path: {"home": str(tmp_path)})
+    monkeypatch.setattr(module, "sys", SimpleNamespace(executable=str(python if fault != "interpreter" else tmp_path / "other")))
+    monkeypatch.setattr(module, "Host", lambda home: SimpleNamespace(home=home))
+    monkeypatch.setattr(module, "read", lambda path, **kwargs: Path(path).read_bytes())
+    monkeypatch.setattr(module, "snapshot", lambda *args: {
+        "session": retained["session"], "files": {str(settings): fixture.sha(settings)}})
+    monkeypatch.setattr(consumer_installation, "baseline_runtime", lambda home: runtime)
+    monkeypatch.setattr(consumer_installation, "record", lambda home: dict(current))
+    monkeypatch.setattr(application_generations, "binding_bytes", lambda home: pointer[0])
+    def prove(original):
+        assert original == "net:[123]"
+        if fault == "network":
+            raise RuntimeError("Not in the owned isolated namespace")
+        return "linux-loopback-network-namespace"
+    monkeypatch.setattr(consumer_linux_network, "prove", prove)
+    tools = module.runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/collect_consumer_inputs.py"))
+    calls = []
+    async def qualify(configuration, digest, shared, workspace, task, payload, manifest_sha256):
+        calls.append((configuration, shared, workspace, payload))
+        assert digest == configuration_sha and manifest_sha256 == "c" * 64
+        assert shared != root / "shared" and shared.parent.name.startswith("declarations-")
+        assert shared.parent == workspace.parent
+        assert os.environ["AMPLIFIER_HOME"] == str(shared)
+        assert os.environ["AMPLIFIER_WEB_HOME"] == str(shared.parent / "app")
+        assert os.environ["AMPLIFIER_UNIFIED_IMPORT_HOME"] == str(shared)
+        assert "AMPLIFIER_SOURCE_STORE" not in os.environ
+        (shared / "settings.yaml").write_text("declaration-only synthetic settings")
+        if fault == "helper":
+            raise RuntimeError("Original closure refusal")
+        if fault == "settings":
+            settings.write_text("changed retained settings")
+        if fault == "settings-identity":
+            replacement = settings.with_name("replacement")
+            replacement.write_bytes(settings.read_bytes())
+            replacement.replace(settings)
+        if fault == "late-pointer": pointer[0] = b"new active generation"
+        if fault == "late-installation": current["revision"] = "d" * 40
+        result = {"ok": True, "dependencyInstallCount": 1 if fault == "install" else 0,
+            "payloadUnchanged": True, "providerAuthenticationTested": False, "providerProtocolsTested": False}
+        module.write(task / "configuration-closure-result.json", result)
+        return result
+    def helper(path):
+        assert Path(path) == root.parent.parent / "closure-source/tests/fixtures/consumer_first_chat.py"
+        return {"configuration_tools": lambda: tools, "qualify_configuration": qualify}
+    monkeypatch.setattr(module.runpy, "run_path", helper)
+    if fault == "digest": args.configuration_sha256 = "d" * 64
+    if fault == "retained": settings.write_text("changed since actual upgrade")
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", "must not leak into declaration closure")
+    return module, args, root, settings, calls
+
+
+def test_post_upgrade_closure_uses_stable_payload_and_cleans_only_temporary_declarations(tmp_path, monkeypatch):
+    module, args, root, settings, calls = closure_case(tmp_path, monkeypatch)
+    environment = dict(os.environ)
+    original = settings.read_bytes()
+    result = module.configuration_closure(args)
+    assert len(calls) == 1 and calls[0][3] == root / "bootstrap"
+    assert calls[0][0]["providers"][0]["module"] == "provider-openai"
+    assert settings.read_bytes() == original and dict(os.environ) == environment
+    assert not calls[0][1].parent.exists()
+    assert result["ok"] and result["retainedStateEqual"] and result["sharedSettingsIdentityUnchanged"]
+    assert result["temporaryStateRemoved"] and result["externalNetworkBlocked"]
+    assert result["workerCheckpointContinuityTested"] is False
+    assert result["configurationClosure"]["providerAuthenticationTested"] is False
+    assert result["dependencyInstallCount"] == 0
+    assert json.loads((args.output / "configuration-closure/result.json").read_bytes()) == result
+
+
+@pytest.mark.parametrize("fault", ["unsettled", "payload", "pointer", "interpreter", "network", "digest", "retained"])
+def test_post_upgrade_closure_refuses_unbound_or_changed_inputs_before_import(tmp_path, monkeypatch, fault):
+    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault)
+    with pytest.raises((ValueError, RuntimeError)):
+        module.configuration_closure(args)
+    assert not calls
+    assert not (args.output / "configuration-closure").exists()
+
+
+@pytest.mark.parametrize("fault", ["helper", "settings", "settings-identity", "late-pointer", "late-installation", "install"])
+def test_post_upgrade_closure_preserves_failure_and_checks_state_after_temporary_cleanup(tmp_path, monkeypatch, fault):
+    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault)
+    environment = dict(os.environ)
+    with pytest.raises((ValueError, RuntimeError)) as raised:
+        module.configuration_closure(args)
+    assert len(calls) == 1 and not calls[0][1].parent.exists()
+    assert dict(os.environ) == environment
+    result = json.loads((args.output / "configuration-closure/result.json").read_bytes())
+    assert result["ok"] is False and result["temporaryStateRemoved"] is True
+    if fault == "helper":
+        assert str(raised.value) == "Original closure refusal"
+        assert result["errorType"] == "RuntimeError" and result["retainedStateEqual"]
+    if fault == "settings": assert result["retainedStateEqual"] is False
+    if fault == "settings-identity":
+        assert result["retainedStateEqual"] and result["sharedSettingsIdentityUnchanged"] is False
 
 
 @pytest.mark.parametrize("fault", ["kind", "target", "path", "changed", "symlink"])

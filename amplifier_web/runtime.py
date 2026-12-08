@@ -604,10 +604,10 @@ class RuntimeManager:
         return cached[1]
 
     def _consumer_runtime(self, generation, *, home=None, session=None):
-        """Use the release-selected payload for an unchanged offered profile.
+        """Use the release-selected payload for an exactly captured configuration.
 
-        Explicit custom setup keeps its existing preparation owner. A composed
-        release owns new default starts even when an older component pointer is
+        Uncaptured custom setup may reuse a qualified generation only. A composed
+        release owns captured starts even when an older component pointer is
         retained; existing/suspended workers keep their original binding.
         Payload verification is once per selected immutable
         bundle per manager, rather than a full installation scan for each chat.
@@ -644,7 +644,7 @@ class RuntimeManager:
                     return None
             # A normal AI connection can carry its authored provider source.
             # Use the bundled interpreter when each such source is explicitly
-            # captured in this release; unknown sources keep extension setup.
+            # captured in this release; unknown sources need retained proof.
             from .consumer_runtime import configuration_references
             select = channel_configuration if channel else configuration_references
             references = select(selected, config,
@@ -863,6 +863,13 @@ class RuntimeManager:
                 reservation = acquire(home, generation, os.getpid())
                 if not self.command and packaged_runtime is None and not pending(suspended):
                     from .runtime_profiles import ensure
+                    from .consumer_runtime import PrebuiltRuntimeUnavailable
+                    bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+                    checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+                    # _consumer_runtime above already verified this selection.
+                    # Complete older ZIPs share the no-online-preparation rule;
+                    # only their selection/inventory policy remains distinct.
+                    prebuilt = bool(bundle and checksum)
                     setup_started = time.monotonic()
                     async def preparation_progress(detail):
                         preparation["detail"] = detail
@@ -870,9 +877,12 @@ class RuntimeManager:
                             "phase": "runtime-setup", "detail": detail,
                             "elapsedSeconds": int(time.monotonic() - setup_started),
                             "preparationProgress": True})
-                    preparation["task"] = asyncio.create_task(ensure(home, generation, session, progress=preparation_progress))
+                    preparation["task"] = asyncio.create_task(ensure(home, generation, session,
+                        progress=preparation_progress, **({'allow_prepare': False} if prebuilt else {})))
                     try:
                         source_generation = await asyncio.wait_for(preparation["task"], self.preparation_timeout)
+                    except PrebuiltRuntimeUnavailable as exc:
+                        raise RuntimeStartupError(str(exc)) from None
                     except TimeoutError as exc:
                         raise RuntimeStartupError(f"Runtime qualification exceeded {self.preparation_timeout:g} seconds; no input was sent.") from exc
                     except asyncio.CancelledError:

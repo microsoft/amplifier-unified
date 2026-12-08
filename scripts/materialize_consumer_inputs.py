@@ -30,7 +30,7 @@ from packaging.version import Version
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
-from collect_consumer_inputs import git_spec, sha256, source_parts
+from collect_consumer_inputs import configuration_coverage, git_spec, sha256, source_parts, validate_configuration
 from package_consumer_host import native_target, read_wheel
 
 
@@ -282,6 +282,33 @@ def select_packages(lock, installed, *, app_wheel):
 
 def binding_inputs(collection, receipts, wheels, roots, checkouts):
     bindings, sources = {}, {}
+    if 'configuration' in collection:
+        configuration = validate_configuration(collection['configuration'])
+        if configuration['profiles'] != collection['profiles']:
+            raise ValueError('Collected configuration and profile selection differ')
+        configuration_coverage(configuration, collection['authored_sources'], collection['packages'],
+                               collection['app_behaviors'])
+        observed = {row['uri']: row for row in collection['authored_sources']}
+        for declaration in configuration['providers']:
+            uri = declaration['source']
+            _base, repo, _ref, sub = source_parts(uri)
+            revision = observed[uri]['revision']
+            row = receipts.get(canonicalize_name('amplifier-module-' + declaration['module']), {})
+            if (row.get('revision') != revision or row.get('repository', '').removesuffix('.git') != repo.removesuffix('.git')
+                    or row.get('subdirectory') != sub):
+                raise ValueError('Declared provider has no materialized exact wheel: ' + declaration['module'])
+    observed = {row['uri']: row for row in collection['authored_sources']}
+    for alias in collection.get('provider_aliases', []):
+        uri, name = alias['uri'], canonicalize_name('amplifier-module-' + alias['module'])
+        row = receipts.get(name, {})
+        _base, repo, _ref, sub = source_parts(uri)
+        if (collection['provider_catalog'].get(alias['module']) != uri or alias['package'] != name
+                or alias['repository'] != repo or alias['subdirectory'] != sub
+                or observed.get(uri, {}).get('revision') != alias['revision']
+                or row.get('revision') != alias['revision']
+                or row.get('repository', '').removesuffix('.git') != repo.removesuffix('.git')
+                or row.get('subdirectory') != sub):
+            raise ValueError('Catalog provider alias differs from its collected source and exact wheel')
     by_repo = {}
     for name, row in receipts.items():
         if row.get('revision'):
@@ -398,6 +425,8 @@ print(json.dumps(rows))'''
                'collection_sha256': selection['collection_sha256'], 'lock_sha256': locked_digest,
                'source_overrides': collection['source_overrides'], 'distributions': len(wheels),
                'files': {name: sha256(output / name) for name in ('source-bindings.json', 'runtime-sources.json', 'runtime-roots.txt', 'wheel-receipts.json')}}
+    if 'configuration' in collection:
+        receipt['configuration'] = validate_configuration(collection['configuration'])
     shutil.copyfile(project / 'uv.lock', output / 'uv.lock')
     (output / 'materialization.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt

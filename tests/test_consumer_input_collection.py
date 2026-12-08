@@ -17,12 +17,261 @@ from packaging.tags import Tag
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from collect_consumer_inputs import freeze_sources, git_spec, observe_sources, prepare_project, sha256, validate_overrides
+from collect_consumer_inputs import (collect_provider_aliases, configuration_coverage, configuration_settings,
+                                    freeze_sources, git_spec, observe_sources, prepare_project, read_configuration, sha256,
+                                    validate_configuration, validate_overrides)
 from materialize_consumer_inputs import acquire_checkout, binding_inputs, download_wheel, materialize, native_wheel, select_packages
 
 SHA = 'a' * 40
 URL = 'https://github.com/microsoft/example'
 URI = 'git+' + URL + '@main'
+
+
+def feature_configuration():
+    return {'schema_version': 1, 'profiles': ['work', 'anchors'],
+            'providers': [{'module': 'provider-example', 'source': URI}],
+            'behaviors': [URI + '#subdirectory=behaviors/feature.yaml']}
+
+
+def test_configuration_keeps_exact_pins_paths_order_and_only_feature_inputs():
+    document = feature_configuration()
+    document['providers'][0]['source'] = 'git+' + URL + '@' + SHA + '#subdirectory=modules/provider'
+    document['behaviors'].append('git+https://github.com/example/another@v2#subdirectory=bundle.md')
+    assert validate_configuration(document) == document
+    document['providers'][0]['config'] = {'api_key': 'must-not-be-an-input'}
+    with pytest.raises(ValueError, match='sources only'):
+        validate_configuration(document)
+
+
+def test_configuration_file_is_bounded_unambiguous_and_not_a_link(tmp_path):
+    path = tmp_path / 'configuration.json'
+    path.write_text(json.dumps(feature_configuration()))
+    assert read_configuration(path) == feature_configuration()
+    with pytest.raises(ValueError, match='producer binding'):
+        read_configuration(path, expected_sha256='0' * 64)
+    link = tmp_path / 'alias'; link.symlink_to(path)
+    with pytest.raises(ValueError, match='ordinary'):
+        read_configuration(link)
+    path.write_text('{"schema_version": 1, "schema_version": 1}')
+    with pytest.raises(ValueError, match='repeats'):
+        read_configuration(path)
+    path.write_text(' ' * (1024 * 1024 + 1))
+    with pytest.raises(ValueError, match='large'):
+        read_configuration(path)
+
+
+@pytest.mark.parametrize('change', ['extra', 'duplicate-profile', 'duplicate-provider', 'different-provider-ref',
+                                  'duplicate-behavior', 'different-behavior-ref', 'credential', 'path',
+                                  'too-many', 'control', 'not-git'])
+def test_configuration_refuses_ambiguous_unsafe_and_unbounded_requests(change):
+    document = feature_configuration()
+    if change == 'extra':
+        document['settings'] = {}
+    elif change == 'duplicate-profile':
+        document['profiles'].append('work')
+    elif change in {'duplicate-provider', 'different-provider-ref'}:
+        document['providers'].append({**document['providers'][0], 'source': URI if change == 'duplicate-provider' else URI.replace('@main', '@other')})
+    elif change in {'duplicate-behavior', 'different-behavior-ref'}:
+        document['behaviors'].append(document['behaviors'][0].replace('@main', '@other') if change == 'different-behavior-ref' else document['behaviors'][0])
+    elif change == 'credential':
+        document['providers'][0]['source'] = 'git+https://token@github.com/example/provider@main'
+    elif change == 'path':
+        document['providers'][0]['source'] = URI + '#subdirectory=../private'
+    elif change == 'too-many':
+        document['behaviors'] = ['git+https://github.com/example/repo-' + str(i) for i in range(257)]
+    elif change == 'control':
+        document['providers'][0]['source'] += '\n'
+    elif change == 'not-git':
+        document['providers'][0]['source'] = '/private/local/source'
+    with pytest.raises(ValueError):
+        validate_configuration(document)
+
+
+def test_configuration_settings_preserve_enabled_defaults_pins_and_exclusions():
+    from amplifier_web.builtin_behaviors import DEFAULT_BEHAVIORS, app_behaviors, CONTEXT_INTELLIGENCE_BEHAVIOR_URI
+    document = feature_configuration()
+    document['behaviors'].append(CONTEXT_INTELLIGENCE_BEHAVIOR_URI.replace('@main', '@' + SHA))
+    settings = configuration_settings(validate_configuration(document), DEFAULT_BEHAVIORS)
+    assert app_behaviors(settings) == document['behaviors']
+    assert settings['bundle']['active'] == 'work'
+    assert settings['config']['providers'] == [{**document['providers'][0], 'config': {'api_key': 'build-only-unused-placeholder'}}]
+    document['behaviors'] = ['git+https://github.com/microsoft/amplifier-bundle-computer-use@main#subdirectory=bundle.md']
+    with pytest.raises(ValueError, match='retired'):
+        configuration_settings(document, DEFAULT_BEHAVIORS)
+
+
+def test_configuration_coverage_requires_each_source_and_exact_provider_package():
+    config = feature_configuration()
+    observed = [{'uri': URI, 'revision': SHA}, {'uri': config['behaviors'][0], 'revision': SHA}]
+    packages = [{'name': 'amplifier-module-provider-example', 'uri': URI, 'revision': SHA, 'subdirectory': ''}]
+    configuration_coverage(config, observed, packages, {})
+    with pytest.raises(ValueError, match='behavior'):
+        configuration_coverage(config, observed[:1], packages, {})
+    for change in ({'name': 'wrong-package'}, {'revision': 'b' * 40}, {'subdirectory': 'elsewhere'}):
+        with pytest.raises(ValueError, match='provider'):
+            configuration_coverage(config, observed, [{**packages[0], **change}], {})
+    configuration_coverage(config, observed[:1], packages, {config['behaviors'][0]: {'sha256': '1' * 64}})
+
+
+@pytest.mark.asyncio
+async def test_catalog_alias_requires_actual_frozen_resolution_and_selected_wheel(tmp_path, monkeypatch):
+    import collect_consumer_inputs as module
+    resolver = pytest.importorskip('amplifier_foundation.sources.resolver')
+    calls = []
+    (tmp_path / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': SHA, 'git_url': URL}))
+    async def resolve(self, uri):
+        calls.append(uri)
+        return SimpleNamespace(source_root=tmp_path)
+    monkeypatch.setattr(resolver.SimpleSourceResolver, 'resolve', resolve)
+    def distribution(name):
+        if name != 'amplifier-module-provider-example':
+            raise module.importlib.metadata.PackageNotFoundError(name)
+        return SimpleNamespace(metadata={'Name': name}, read_text=lambda _: json.dumps({
+            'url': URL, 'vcs_info': {'vcs': 'git', 'commit_id': SHA}}))
+    monkeypatch.setattr(module.importlib.metadata, 'distribution', distribution)
+    observed = {}
+    frozen = validate_overrides([{'uri': URI, 'revision': SHA, 'reason': 'Shared selected provider'}])
+    catalog = {'provider-example': URI, 'provider-absent': 'git+https://github.com/example/absent@main'}
+    configuration = feature_configuration()
+    configuration['providers'][0]['module'] = 'provider-declared'
+    with observe_sources(frozen, observed, frozen=True):
+        aliases = await collect_provider_aliases(catalog, configuration, SimpleNamespace(registry_home=tmp_path), observed)
+    assert calls == ['git+' + URL + '@' + SHA]
+    assert aliases == [{'module': 'provider-example', 'uri': URI, 'package': 'amplifier-module-provider-example',
+                        'revision': SHA, 'repository': URL, 'subdirectory': ''}]
+    assert observed[URI]['revision'] == SHA
+    (tmp_path / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': 'b' * 40, 'git_url': URL}))
+    changed = {}
+    with observe_sources({}, changed), pytest.raises(ValueError, match='differs from its selected wheel'):
+        await collect_provider_aliases(catalog, configuration, SimpleNamespace(registry_home=tmp_path), changed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ref', ['main', SHA])
+async def test_explicit_provider_uses_its_new_collected_commit_without_old_wheel_alias(tmp_path, monkeypatch, ref):
+    import collect_consumer_inputs as module
+    config = feature_configuration()
+    uri = config['providers'][0]['source'] = URI.replace('@main', '@' + ref)
+    # Explicit collection can advance a branch beyond the producer's installed
+    # old wheel. The final newly materialized wheel must match that collection.
+    revision = 'b' * 40 if ref == 'main' else SHA
+    observed = [{'uri': uri, 'revision': revision}, {'uri': config['behaviors'][0], 'revision': SHA}]
+    monkeypatch.setattr(module.importlib.metadata, 'distribution', lambda *_: pytest.fail('Explicit collection must not borrow an old wheel'))
+    assert await collect_provider_aliases({'provider-example': URI}, config, SimpleNamespace(registry_home=tmp_path), {row['uri']: row for row in observed}) == []
+    collection = {'profiles': config['profiles'], 'configuration': config, 'app_behaviors': {},
+        'authored_sources': observed,
+        'packages': [{'name': 'amplifier-module-provider-example', 'uri': uri, 'revision': revision, 'subdirectory': ''}]}
+    receipts = {'amplifier-module-provider-example': {'sha256': 'f' * 64, 'revision': revision,
+                'repository': URL, 'subdirectory': ''}}
+    if uri == URI:
+        observed[1]['revision'] = revision
+    bindings, _ = binding_inputs(collection, receipts, [], [], {(URL, revision): tmp_path, (URL, SHA): tmp_path})
+    assert bindings[uri]['resolved_commit'] == revision
+
+
+def test_materializer_refuses_missing_or_different_declared_provider_wheel(tmp_path):
+    config = feature_configuration()
+    collection = {'profiles': config['profiles'], 'configuration': config, 'app_behaviors': {},
+        'authored_sources': [{'uri': URI, 'revision': SHA}, {'uri': config['behaviors'][0], 'revision': SHA}],
+        'packages': [{'name': 'amplifier-module-provider-example', 'uri': URI, 'revision': SHA, 'subdirectory': ''}]}
+    receipt = {'path': 'wheel.whl', 'sha256': 'f' * 64, 'revision': SHA, 'repository': URL,
+               'subdirectory': '', 'checkout': str(tmp_path)}
+    receipts = {'amplifier-module-provider-example': receipt}
+    bindings, sources = binding_inputs(collection, receipts, [], [], {(URL, SHA): tmp_path})
+    assert bindings[URI] == {'wheel_sha256': 'f' * 64, 'resolved_commit': SHA}
+    assert sources['profiles'] == config['profiles']
+    for bad in ({}, {'wrong-name': receipt}, {'amplifier-module-provider-example': {**receipt, 'revision': 'b' * 40}}):
+        with pytest.raises(ValueError, match='no materialized exact wheel'):
+            binding_inputs(collection, bad, [], [], {(URL, SHA): tmp_path})
+
+
+@pytest.mark.parametrize('change', ['catalog', 'revision', 'package', 'subdirectory', 'missing'])
+def test_catalog_alias_binding_cannot_outlive_its_source_or_wheel(tmp_path, change):
+    alias = {'module': 'provider-example', 'uri': URI, 'package': 'amplifier-module-provider-example',
+             'revision': SHA, 'repository': URL, 'subdirectory': ''}
+    collection = {'profiles': ['work'], 'provider_catalog': {'provider-example': URI},
+                  'provider_aliases': [alias], 'authored_sources': [{'uri': URI, 'revision': SHA}]}
+    receipt = {'path': 'wheel.whl', 'sha256': 'f' * 64, 'revision': SHA, 'repository': URL,
+               'subdirectory': '', 'checkout': str(tmp_path)}
+    receipts = {'amplifier-module-provider-example': receipt}
+    bindings, _sources = binding_inputs(collection, receipts, [], [], {(URL, SHA): tmp_path})
+    assert bindings[URI]['resolved_commit'] == SHA
+    if change == 'catalog':
+        collection['provider_catalog']['provider-example'] = URI.replace('@main', '@other')
+    elif change == 'missing':
+        receipts.clear()
+    else:
+        alias[change] = 'b' * 40 if change == 'revision' else 'other'
+    with pytest.raises(ValueError, match='alias differs'):
+        binding_inputs(collection, receipts, [], [], {(URL, SHA): tmp_path})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('problem', [None, 'provider', 'behavior', 'profile'])
+async def test_collect_prepares_every_profile_and_refuses_silent_configuration_omissions(tmp_path, monkeypatch, problem):
+    import amplifier_web
+    import collect_consumer_inputs as module
+    import package_consumer_host as packaging
+    from amplifier_web import app_release_artifacts, runtime_policy_reconciliation
+    from amplifier_web.host import config as host_config, session
+    from amplifier_foundation.modules import batch as batch_module
+    config = feature_configuration()
+    installed = tmp_path / 'installed'; installed.mkdir()
+    (installed / 'runtime_deps').mkdir()
+    (installed / 'runtime_deps/pyproject.toml').write_text('[project]\ndependencies=[]\n')
+    (installed / 'provider_sources.json').write_text(json.dumps({'provider-example': URI}))
+    (installed / 'release-source.json').write_text('{}')
+    source = tmp_path / 'source'; source.mkdir()
+    (source / 'pyproject.toml').write_text('[project]\nname="amplifier-module-provider-example"\nversion="1.0"\n')
+    wheel = tmp_path / 'application.whl'; wheel.write_bytes(b'exact test wheel')
+    monkeypatch.setattr(amplifier_web, '__file__', str(installed / '__init__.py'))
+    monkeypatch.setattr(packaging, 'read_wheel', lambda _: None)
+    monkeypatch.setattr(packaging, 'application_source', lambda *_: {'revision': SHA})
+    monkeypatch.setattr(packaging, 'native_target', lambda: 'test-native')
+    monkeypatch.setattr(app_release_artifacts, 'validate_stamp', lambda *_: {'revision': SHA})
+    monkeypatch.setattr(module.importlib.metadata, 'version', lambda _: '1.0')
+    def absent(name):
+        raise module.importlib.metadata.PackageNotFoundError(name)
+    monkeypatch.setattr(module.importlib.metadata, 'distribution', absent)
+    monkeypatch.setattr(batch_module, 'DependencyBatch', lambda: SimpleNamespace(names={}, installed=False, install_count=0))
+    records, calls = {}, []
+    @contextmanager
+    def observing(_overrides, observed, **_kwargs):
+        records['observed'] = observed
+        yield
+    monkeypatch.setattr(module, 'observe_sources', observing)
+    monkeypatch.setattr(host_config, 'load_config', lambda *_a, **_kw: SimpleNamespace(registry_home=tmp_path))
+    async def report(*_args, **_kwargs):
+        return {'collected': True}
+    monkeypatch.setattr(runtime_policy_reconciliation.Collector, 'report', report)
+    async def prepare(_workspace, *, bundle, dependency_batch, profile_catalog, **kwargs):
+        assert kwargs['global_only'] is True
+        calls.append(bundle)
+        profile_catalog[bundle] = {'complete': problem != 'profile', 'supportedLoop': True}
+        if problem != 'provider':
+            dependency_batch.names['amplifier-module-provider-example'] = source
+            records['observed'][URI] = {'uri': URI, 'revision': SHA, 'checkout': str(source)}
+        if problem != 'behavior':
+            uri = config['behaviors'][0]
+            records['observed'][uri] = {'uri': uri, 'revision': SHA, 'checkout': str(source)}
+    monkeypatch.setattr(session, 'prepare_dependencies', prepare)
+    kwargs = dict(app_wheel=wheel, source=SHA, target='test-native', output=tmp_path / 'collection', configuration=config)
+    if problem:
+        with pytest.raises(ValueError, match=problem):
+            await module._collect(**kwargs)
+        assert not (tmp_path / 'collection/collection.json').exists()
+        return
+    result = await module._collect(**kwargs)
+    assert calls == config['profiles']
+    assert result['configuration'] == config and result['profiles'] == config['profiles']
+    assert set(result['profile_catalog']) == set(config['profiles'])
+    assert result['packages'][0]['name'] == 'amplifier-module-provider-example'
+    assert json.loads((tmp_path / 'collection/shared/settings.yaml').read_text())['bundle']['app'] == config['behaviors']
+    seed = tmp_path / 'uv.lock'
+    seed.write_text('[[package]]\nname="amplifier-module-provider-example"\nversion="1.0"\nsource={git="' + URL + '?rev=main#' + SHA + '"}\n')
+    proof = prepare_project(collection=tmp_path / 'collection/collection.json', seed_lock=seed,
+                            output=tmp_path / 'project', bootstrap=['pip==26.3'])
+    assert proof['configuration'] == config
 
 
 @pytest.mark.asyncio

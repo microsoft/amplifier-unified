@@ -106,6 +106,37 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
+@pytest.mark.parametrize('boundary', ['unavailable', 'failed-operation', 'pending-replacement', 'app-update', 'tool-update'])
+def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(boundary):
+    from amplifier_web.consumer_runtime import PREBUILT_UNAVAILABLE
+    state, proof = acknowledged_app_with_old_component_history()
+    if boundary != 'failed-operation':
+        state['diagnostics']['activeFailures'] = {}
+    state['items'] = [{'id': 'custom', 'kind': 'bundle / module', 'status': 'unavailable',
+                       'current': 'old-qualified', 'prebuiltUnavailable': True}]
+    if boundary == 'pending-replacement':
+        state['pendingReplacement'] = {'unconfirmed': True}
+    elif boundary == 'app-update':
+        state.update(available=1, appAvailable=True)
+        state['application']['status'] = 'update'
+    elif boundary == 'tool-update':
+        state['available'] = 1
+        state['items'].append({'id': 'tool', 'kind': 'smart tool', 'status': 'update'})
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    if boundary == 'unavailable':
+        assert result['status'] == 'protected'
+        assert result['title'] == 'Component update unavailable'
+        assert result['detail'] == PREBUILT_UNAVAILABLE and result['action'] == 'sources'
+    elif boundary == 'failed-operation':
+        assert result.get('selectedFailure') and result['title'] != 'Component update unavailable'
+    elif boundary == 'pending-replacement':
+        assert result['status'] == 'unverified' and result['action'] == 'diagnostics'
+    else:
+        assert result['status'] == 'available' and result['action'] == 'install'
+    assert state == before
+
+
 @pytest.mark.parametrize('phase', ['restart-superseded', 'restart-reconcile'])
 @pytest.mark.parametrize('case', ['verified', 'different-attempt', 'different-target', 'different-result',
     'later-app', 'later-app-without-component-proof',

@@ -70,12 +70,30 @@ consumer installations follow **Recommended** by default. **Preview** receives
 published packages after their declared post-publication checks pass;
 **Experimental** receives each published candidate after required publication
 checks. Promotion changes public selection metadata, never package bytes.
-The selection binds the application and its supported default runtime together.
+The selection binds the application and its supported runtime together.
 Default component improvements may be published independently using the same app;
 they follow the selected channel rather than resolving a newer unqualified branch
 under a recommended app. Explicit custom sources, branches and pins remain user
-choices and are not silently replaced. The moving-source rules below describe
-the existing implementation until this boundary is delivered.
+choices and are not silently replaced.
+
+**December 8 managed-device direction — accepted; delivery and native
+qualification remain separate:** a packaged consumer installation must not need
+a Python package server to install or update its supported components. Its
+selected runtime contains the complete dependencies for its declared profiles,
+providers and enabled behaviors. An explicit source or pin can use that runtime
+only when the exact declaration and selected bytes are captured and verified.
+Changing model settings alone does not require another dependency environment.
+
+When no qualified prebuilt runtime covers the current configuration, keep its
+qualified working environment and report that a compatible component update is
+unavailable. Do not silently resolve or build packages online, replace the
+person's choices with defaults, or call their retained components current merely
+because the app is current. Paused workers keep their recorded environments.
+Application updates may proceed independently only through their existing
+compatibility checks. Arbitrary and private extensions are not implicitly
+included in public packages; an incomplete public subset cannot qualify the
+person's complete configuration. The moving-source preparation rules below
+continue to apply to nonpackaged/script installations.
 
 Setup, updates and external repair share the same anonymous public HTTPS reader.
 A missing or invalid channel is a failed check, never "up to date" or permission

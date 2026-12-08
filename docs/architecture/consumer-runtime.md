@@ -22,12 +22,18 @@ building packages or installing dependencies. Incomplete or changed payloads fai
 closed; they do not trigger a replacement download during worker preparation.
 Manifest coverage alone does not establish that a profile has passed a real chat.
 
-Custom profiles, explicit source choices and module-source edits keep the ordinary
-runtime owner and its existing component generation. Provider model settings alone
-do not require another dependency environment. A composed channel release selects
-the verified packaged environment for new default workers even when an old
-component pointer remains. It neither changes that pointer nor switches an existing
-worker. A paused execution always remounts its recorded generation and receipts;
+The [managed-device direction](../UPDATES.md#independent-application-and-component-updates)
+extends this boundary to explicitly declared supported configurations. Custom
+profiles, source choices and module-source edits are eligible only when the
+verified payload captures their exact declarations and complete dependencies.
+Provider model settings alone do not require another dependency environment.
+A composed channel release selects that verified environment for eligible new
+workers even when an old component pointer remains. It neither changes that
+pointer nor switches an existing worker. An uncovered configuration may reuse
+only its existing matching qualified environment; it cannot silently enter the
+ordinary online preparation path. Missing compatible component delivery is an
+explicit unavailable outcome, not proof that the retained graph is current.
+A paused execution always remounts its recorded generation and receipts;
 missing or changed receipts refuse resumption rather than selecting another graph.
 Optional features come from the selected payload's declaration.
 
@@ -36,10 +42,13 @@ the verified serving payload as the included profiles' existing environment.
 It uses the same profile/configuration eligibility as chat admission and the
 installation-bound, cached payload reader; a manifest's presence or the legacy
 setup health record alone is insufficient. Historical complete payloads keep their
-ordinary branch checks. For composed channel releases, default components report
+recorded source identities without local component preparation. For composed
+channel releases, covered components report
 the captured package/source versions and do not independently query registries or
-moving branches. Custom sources, explicit pins, local changes and Smart Tools
-retain their own update rules. The selected payload digest invalidates the existing
+moving branches. Uncovered packaged choices retain their authored sources, pins
+and local changes without online component preparation. Smart Tools retain their
+separate update rules. Nonpackaged installations retain the ordinary resolver.
+The selected payload digest invalidates the existing
 inventory index even when only the runtime changes. Inventory neither rewrites
 prior failure evidence nor authorizes preparation, and source admission still
 verifies bytes when a chat loads them. Cold payload verification runs outside the
@@ -87,8 +96,10 @@ source snapshots, licenses and native signatures unchanged. Its closure binds
 Python/support inputs, selected packages and sources, optional features, native
 inputs and the app's dependency declarations. A different declaration requires
 another qualified runtime. A retained dependency that refers back to the app
-additionally binds the original app version. Custom source choices keep their
-existing separate preparation owner.
+additionally binds the original app version. Custom source choices retain their
+configuration owner and require exact captured coverage before selecting a
+prebuilt environment. Existing local generation receipts are not portable
+runtime packages and cannot be copied into a release as qualification evidence.
 
 The `manifest` command selects a complete inventory from that app and an exact
 runtime closure. `compose` checks all selected artifacts, refuses overlapping

@@ -199,6 +199,9 @@ def runtime_delivery(runtime, validated):
     if not isinstance(selection, dict):
         raise ValueError("Missing consumer installation qualification")
     delivery = validate_delivery(selection, version=validated['version'], target=selection.get('target'))
+    from .consumer_runtime import channel_selected
+    if delivery.get('kind') == 'composed' and not channel_selected(runtime):
+        raise ValueError("Serving composed runtime is missing its composition record")
     if delivery['manifestSha256'] != runtime.sha256:
         raise ValueError("Serving consumer selection differs from its installation receipt")
     if (runtime.manifest['source'] != validated['revision'] or runtime.manifest['version'] != validated['version']

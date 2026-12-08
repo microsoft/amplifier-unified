@@ -74,49 +74,91 @@ async def test_default_inventory_uses_captured_graph_with_old_generation_retaine
     unchanged(channel)
 
 
-@pytest.mark.parametrize('kind', ['pin', 'local-change', 'override', 'smart-tool', 'custom-source'])
+@pytest.mark.parametrize('kind', ['local-change', 'smart-tool', 'custom-source'])
 async def test_channel_projection_preserves_independent_choices(channel, kind):
     row = {**channel.source, 'id': 'choice', 'kind': 'bundle / module',
            'current': 'e' * 40, 'eligible': True, 'status': 'not_checked'}
-    if kind == 'pin':
-        row.update(status='pinned', eligible=False)
-    elif kind == 'local-change':
+    if kind == 'local-change':
         row.update(status='local_changes', eligible=False)
-    elif kind == 'override':
-        row['override'] = True
     elif kind == 'smart-tool':
         row['kind'] = 'smart tool'
     else:
         row['url'] = 'https://example.invalid/custom'
     expected = copy.deepcopy(row)
     result = classify(channel, [row])[0]
-    assert all(result[key] == value for key, value in expected.items())
+    if kind == 'smart-tool':
+        assert all(result[key] == value for key, value in expected.items())
+    else:
+        assert result['current'] == expected['current'] and not result['eligible']
+        assert result['prebuiltUnavailable']
+        assert result['status'] == ('local_changes' if kind == 'local-change' else 'unavailable')
     assert not result.get('channelManaged')
     unchanged(channel)
 
 
-@pytest.mark.parametrize('choice', ['module-override', 'instance-override', 'source-pin', 'profile', 'behavior'])
-async def test_explicit_custom_configuration_retains_ordinary_generation(channel, choice):
+@pytest.mark.parametrize('choice', ['module-override', 'instance-override', 'provider', 'profile', 'behavior'])
+async def test_exact_captured_custom_configuration_selects_prebuilt(channel, choice):
     uri = channel.runtime.sources[0]['uri']
     if choice == 'module-override':
         channel.config.settings['sources'] = {'modules': {'work': uri}}
     elif choice == 'instance-override':
         channel.config.settings['overrides'] = {'work': {'source': uri}}
-    elif choice == 'source-pin':
-        channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + 'e' * 40
+    elif choice == 'provider':
+        channel.config.settings['config']['providers'][0]['source'] = uri
     elif choice == 'profile':
         channel.config.settings['bundle'] = {'added': {'custom': uri}}
     else:
-        channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+        channel.config.settings['bundle'] = {'app': [uri]}
     manager = RuntimeManager()
     manager.home = channel.home
     assert manager._consumer_runtime(channel.old, home=channel.home,
-        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}) is None
-    assert not any(row.get('channelManaged') for row in classify(channel))
+        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == channel.runtime.sha256
+    assert all(row.get('channelManaged') for row in classify(channel))
     unchanged(channel)
 
 
-async def test_default_check_skips_remote_packages_and_sources_but_checks_custom(channel, monkeypatch):
+@pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior'])
+async def test_uncaptured_configuration_preserves_old_graph_without_false_current(channel, choice):
+    uri = channel.runtime.sources[0]['uri']
+    if choice in {'source-pin', 'missing-alias'}:
+        channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + (
+            'e' * 40 if choice == 'source-pin' else 'uncaptured-branch')
+    elif choice == 'profile':
+        channel.config.settings['bundle'] = {'added': {'custom': 'git+https://example.invalid/custom@main'}}
+    else:
+        channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+    settings = copy.deepcopy(channel.config.settings)
+    manager = RuntimeManager()
+    assert manager._consumer_runtime(channel.old, home=channel.home,
+        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}) is None
+    rows = classify(channel, [{'kind': 'runtime dependency', 'id': 'worker', 'package': 'worker',
+                              'eligible': True, 'status': 'not_checked', 'current': '1.0.0'}])
+    assert rows[0]['current'] == '1.0.0'  # Never substituted with the unrelated 2.0.0 bundle.
+    assert all(not row.get('channelManaged') and not row['eligible'] for row in rows)
+    assert rows[0]['status'] == 'unavailable'
+    assert update_sequence.summary(rows)['status'] == 'attention'
+    assert channel.config.settings == settings
+    unchanged(channel)
+
+
+async def test_new_captured_configuration_clears_only_derived_unavailability(channel):
+    original = copy.deepcopy(channel.config.settings)
+    channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
+    rows = classify(channel)
+    assert rows and all(row.get('prebuiltUnavailable') for row in rows)
+    channel.config.settings = original
+    rows = classify(channel, rows)
+    assert all(row.get('channelManaged') and row['status'] == 'current' for row in rows)
+    assert not any(row.get('prebuiltUnavailable') or row.get('prebuiltDetail') for row in rows)
+    assert update_sequence.summary(rows)['status'] == 'current'
+    channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
+    rows = classify(channel, rows)
+    assert all(row.get('prebuiltUnavailable') and row['status'] == 'unavailable' for row in rows)
+    assert not any(row.get('channelManaged') for row in rows)
+    unchanged(channel)
+
+
+async def test_prebuilt_check_skips_component_resolvers_but_checks_independent_tools(channel, monkeypatch):
     from amplifier_web import app_updates
     from amplifier_web.service import AppService
     async def close(): pass
@@ -129,12 +171,15 @@ async def test_default_check_skips_remote_packages_and_sources_but_checks_custom
         rows = [{'id': 'worker', 'package': 'worker', 'kind': 'runtime dependency',
                  'current': '1.0.0', 'status': 'not_checked', 'eligible': True, 'registryManaged': True},
                 {'id': 'custom', 'kind': 'bundle / module', 'url': 'https://example.invalid/custom',
-                 'ref': 'main', 'current': '1' * 40, 'status': 'not_checked', 'eligible': True}]
+                 'ref': 'main', 'current': '1' * 40, 'status': 'not_checked', 'eligible': True},
+                {'id': 'tool', 'installationId': 'tool', 'kind': 'smart tool',
+                 'url': 'https://example.invalid/tool', 'ref': 'main',
+                 'current': '1' * 40, 'status': 'not_checked', 'eligible': True}]
         return update_sequence.classify(channel.home, rows, selection=update_sequence.app_selection(channel.home))
     queries = []
     async def remote(*args, **kwargs):
         queries.append(args)
-        assert 'https://example.invalid/custom' in args
+        assert 'https://example.invalid/tool' in args
         return '2' * 40 + '\trefs/heads/main'
     async def registry(*args): pytest.fail('Channel packages must not query a registry')
     monkeypatch.setattr(app_updates, 'check', application)
@@ -144,7 +189,9 @@ async def test_default_check_skips_remote_packages_and_sources_but_checks_custom
     try:
         await manager.check()
         assert queries and service.state['updates']['error'] is None, service.state['updates']
-        assert [row['id'] for row in manager.inventory if row['status'] == 'update'] == ['custom']
+        assert [row['id'] for row in manager.inventory if row['status'] == 'update'] == ['tool']
+        assert next(row for row in manager.inventory if row['id'] == 'custom')['status'] == 'unavailable'
+        assert 'No packaged update covers' in service.state['updates']['detail']
         unchanged(channel)
     finally:
         await service.close()
@@ -152,6 +199,7 @@ async def test_default_check_skips_remote_packages_and_sources_but_checks_custom
 
 @pytest.fixture
 async def worker(channel, monkeypatch):
+    from amplifier_web.runtime_profiles import ensure as real_ensure
     manager = RuntimeManager()
     manager.home = channel.home
     manager.retention.wake = lambda: None
@@ -175,7 +223,7 @@ async def worker(channel, monkeypatch):
     async def emit(*args): pass
     session = {'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}
     yield SimpleNamespace(manager=manager, commands=commands, preparations=preparations,
-                          session=session, emit=emit)
+                          session=session, emit=emit, real_ensure=real_ensure)
     await manager.close()
 
 
@@ -199,7 +247,7 @@ async def test_new_default_worker_uses_channel_python_without_leasing_old_genera
     unchanged(channel)
 
 
-async def test_saved_module_edit_prepares_old_generation_then_real_stamp_edit_recreates(channel, worker):
+async def test_saved_captured_module_edit_recreates_from_prebuilt_without_preparation(channel, worker):
     from amplifier_web.shared_state import mounted_configuration_stamp
     await worker.manager.start(worker.session, worker.emit)
     first = worker.manager.workers['chat']
@@ -214,10 +262,156 @@ async def test_saved_module_edit_prepares_old_generation_then_real_stamp_edit_re
     await worker.manager.start(worker.session, worker.emit)
     current = worker.manager.workers['chat']
     assert current is not first and first['process'].returncode == 0
-    assert worker.preparations == [channel.old]
-    assert current['generation'] == current['source_generation'] == channel.old
-    assert 'channel_runtime' not in current
-    assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[-1][1]
+    assert not worker.preparations
+    assert current['generation'] is None and current['source_generation'] is None
+    assert current['channel_runtime'] == channel.runtime.sha256
+    assert worker.commands[-1][1]['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] == channel.runtime.sha256
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('retained', ['none', 'unqualified', 'qualified', 'qualified-profile', 'changed-configuration', 'changed-lock', 'changed-graph', 'missing-interpreter'])
+async def test_uncovered_worker_reuses_only_qualified_matching_generation(channel, worker, monkeypatch, retained):
+    from amplifier_web import runtime_profiles
+    from amplifier_web.runtime_environment import project_path, _WINDOWS
+    channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
+    monkeypatch.setattr(runtime_profiles, 'ensure', worker.real_ensure)
+    async def no_resolution(*args, **kwargs):
+        pytest.fail('An uncovered consumer worker attempted package preparation')
+    monkeypatch.setattr(updates, 'process', no_resolution)
+    selected_generation = channel.old
+    if retained == 'none':
+        (channel.home / 'updates/active.json').write_text('{}')
+    elif retained != 'unqualified':
+        receipt = channel.home / 'updates/releases' / channel.old
+        project = project_path(channel.home, channel.old)
+        # A real local installed-distribution graph; only the subprocess worker
+        # is synthetic. Reuse must not copy, synchronize or resolve this graph.
+        site = project / ('.venv/Lib/site-packages' if _WINDOWS else '.venv/lib/python3.13/site-packages') / 'retained_worker-1.0.dist-info'
+        site.mkdir(parents=True)
+        (site / 'METADATA').write_text('Metadata-Version: 2.1\nName: retained-worker\nVersion: 1.0\n')
+        python = project / ('.venv/Scripts/python.exe' if _WINDOWS else '.venv/bin/python')
+        python.parent.mkdir()
+        python.write_text('retained interpreter fixture')
+        (receipt / 'runtime-installed.json').write_text(json.dumps([{'name': 'retained-worker', 'version': '1.0'}]))
+        (project / 'uv.lock').write_bytes((receipt / 'runtime.lock').read_bytes())
+        (receipt / 'profiles-qualified.json').write_text(json.dumps({
+            'profiles': ['work'], 'configuration': runtime_profiles.configuration_key(channel.config.settings, channel.home, receipt)}))
+        if retained == 'qualified-profile':
+            import hashlib
+            import shutil
+            selected_generation = 'd'*32
+            target = receipt.parent / selected_generation
+            shutil.copytree(receipt, target)
+            copied = project.parent / ('q-' + selected_generation)
+            shutil.copytree(project, copied)
+            (target / 'runtime-project.json').write_text(json.dumps({'project': copied.name}))
+            key = runtime_profiles.configuration_key(channel.config.settings, channel.home, receipt)
+            index = channel.home / 'updates/profiles' / (hashlib.sha256(
+                json.dumps([channel.old, 'work', key]).encode()).hexdigest() + '.json')
+            index.parent.mkdir()
+            index.write_text(json.dumps({'generation': selected_generation}))
+            (receipt / 'profiles-qualified.json').write_text(json.dumps({'profiles': ['other'], 'configuration': key}))
+        elif retained == 'changed-configuration':
+            channel.config.settings['sources']['modules']['custom'] += '-changed'
+        elif retained == 'changed-lock':
+            (project / 'uv.lock').write_text('different lock')
+        elif retained == 'changed-graph':
+            (site / 'METADATA').write_text('Metadata-Version: 2.1\nName: retained-worker\nVersion: 2.0\n')
+        elif retained == 'missing-interpreter':
+            python.unlink()
+    before = {path: path.read_bytes() for path in (channel.home / 'updates').rglob('*') if path.is_file()}
+    if retained in {'qualified', 'qualified-profile'}:
+        await worker.manager.start(worker.session, worker.emit)
+        row = worker.manager.workers['chat']
+        assert row['generation'] == channel.old and row['source_generation'] == selected_generation
+        assert not row.get('channel_runtime') and not worker.preparations
+        assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[0][1]
+        monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: '/owned/uv')
+        command = RuntimeManager._command(worker.manager, selected_generation, home=channel.home, packaged=None)
+        assert '--locked' in command and '--no-sync' in command
+    else:
+        with pytest.raises((RuntimeStartupError, ValueError)):
+            await worker.manager.start(worker.session, worker.emit)
+        assert not worker.commands and not worker.preparations
+    assert all(path.read_bytes() == value for path, value in before.items())
+    if retained != 'qualified-profile':
+        assert not (channel.home / 'updates/profiles').exists()
+
+
+@pytest.mark.parametrize('operation', ['install', 'validate', 'application'])
+async def test_composed_install_refuses_stale_component_candidate_before_effects(channel, monkeypatch, operation):
+    from amplifier_web import runtime_environment
+    from amplifier_web.consumer_runtime import PrebuiltRuntimeUnavailable
+    from amplifier_web.service import AppService
+    async def close(): pass
+    service = AppService(channel.home, SimpleNamespace(close=close), workspace=channel.home)
+    manager = updates.UpdateManager(service)
+    service.update_manager = manager
+    manager.inventory = [{**channel.source, 'id': 'stale-source', 'kind': 'bundle / module',
+                          'current': 'e'*40, 'latest': 'f'*40, 'status': 'update', 'eligible': True}]
+    calls = []
+    async def application(): calls.append('application')
+    async def forbidden(*args, **kwargs): pytest.fail('Consumer component candidate was prepared')
+    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
+    monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr(manager, 'app', application)
+    try:
+        if operation == 'validate':
+            with pytest.raises(PrebuiltRuntimeUnavailable):
+                await manager._validate(channel.home / 'not-created', 'b'*32)
+        else:
+            service.state['updates'].update(phase='available', available=1,
+                appAvailable=operation == 'application')
+            await manager.install()
+            if operation == 'application':
+                assert calls == ['application']
+            else:
+                assert not calls and manager.inventory[0]['status'] == 'unavailable'
+                assert not manager.inventory[0]['eligible']
+                assert 'No packaged update covers' in service.state['updates']['detail']
+        assert set(path.name for path in (channel.home / 'updates/releases').iterdir()) == {channel.old}
+        assert not (channel.home / 'not-created').exists()
+        assert manager.diagnostics.state.get('batch', {}).get('kind') != 'ecosystem'
+        unchanged(channel)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('fault', ['checksum', 'immutable', 'interpreter', 'missing-qualification', 'qualification', 'manifest'])
+async def test_invalid_claimed_consumer_evidence_never_authorizes_online_preparation(channel, monkeypatch, fault):
+    from amplifier_web import consumer_runtime, runtime_environment
+    if fault == 'checksum':
+        monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+    elif fault == 'immutable':
+        monkeypatch.delenv('AMPLIFIER_RUNTIME_IMMUTABLE')
+    elif fault == 'interpreter':
+        monkeypatch.setattr(consumer_updates.sys, 'prefix', '/different/interpreter')
+    elif fault == 'missing-qualification':
+        (channel.candidate['folder'] / 'validated.json').unlink()
+    elif fault == 'qualification':
+        (channel.candidate['folder'] / 'validated.json').write_text('{}')
+    else:
+        (channel.runtime.folder / 'bundle.json').write_text('{}')
+    async def forbidden(*args, **kwargs): pytest.fail('An invalid serving claim reached package preparation')
+    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
+    manager = SimpleNamespace(home=channel.home)
+    with pytest.raises((ValueError, KeyError, OSError)):
+        consumer_runtime.prebuilt_required(channel.home)
+    with pytest.raises((ValueError, KeyError, OSError)):
+        await updates.UpdateManager._validate(manager, channel.home / 'not-created', 'b'*32)
+    assert not (channel.home / 'not-created').exists()
+
+
+@pytest.mark.parametrize('composition', [None, {}, {'schemaVersion': 1}, 'unverified'])
+async def test_composed_delivery_cannot_fall_back_to_legacy_when_marker_is_missing_or_invalid(channel, composition):
+    runtime = copy.copy(channel.runtime)
+    runtime.manifest = copy.deepcopy(runtime.manifest)
+    if composition is None:
+        runtime.manifest.pop('composition')
+    else:
+        runtime.manifest['composition'] = composition
+    with pytest.raises(ValueError, match='composition record'):
+        consumer_updates.runtime_delivery(runtime, channel.candidate)
     unchanged(channel)
 
 
@@ -338,6 +532,8 @@ async def test_repeated_channel_inventory_verifies_payload_once_but_custom_edits
     assert all(classify(channel)[0]['channelManaged'] for _ in range(4))
     assert len(calls) == 1
     channel.config.settings['sources'] = {'modules': {'work': channel.runtime.sources[0]['uri']}}
+    assert all(row.get('channelManaged') for row in classify(channel))
+    channel.config.settings['sources']['modules']['work'] = 'git+https://example.invalid/custom@main'
     assert not any(row.get('channelManaged') for row in classify(channel))
     assert len(calls) == 1
     unchanged(channel)

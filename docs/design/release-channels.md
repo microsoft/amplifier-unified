@@ -32,9 +32,13 @@ it for an unchanged dependency set. A failed lookup is explicit; neither GitHub'
 Latest marker nor another channel is a fallback. End users need no GitHub account,
 CLI, API access or package-registry connection.
 
-The recipe binds the supported default runtime as well as the application. A new
+The recipe binds the declared supported runtime as well as the application. A new
 runtime can retain the same application. Custom sources and authored pins keep
-their existing owners. A newer app, runtime or installer is never selected
+their exact declarations and existing configuration owner. The
+[managed-device update boundary](../UPDATES.md#independent-application-and-component-updates)
+requires a verified prebuilt closure for packaged component changes; an uncovered
+configuration retains its qualified environment without online package resolution.
+A newer app, runtime or installer is never selected
 independently in the middle of an operation. Withdrawal stops new selections;
 installed users still need a corrective release or compatible repair.
 
@@ -44,6 +48,32 @@ The common application package contains the server, paired built web client and
 application content. A platform runtime contains private Python, native libraries,
 dependencies and captured sources. Reuse requires the same compatibility inputs,
 including host and worker dependencies. Native signed files remain unchanged.
+
+The producer takes a credential-free declaration of supported profiles, provider
+sources and enabled behaviors, collects their complete dependency closure and
+freezes its source and package identities. Already included provider wheels do
+not authorize guessed source aliases: the producer must bind the authored
+declaration to the same selected revision and package. Secrets and user settings
+are not producer inputs. Private sources require a separately authorized delivery
+boundary and cannot enter public assets by virtue of being installed on a test
+machine. The public catalog still selects one recipe per target, not a private
+per-person variant.
+
+The existing native producer reads the optional committed
+`components/consumer-runtime.configuration.json` from its exact selected source.
+The same collector accepts an explicit `--configuration` file for an owned build.
+Both use the bounded `{schema_version, profiles, providers, behaviors}` declaration;
+provider rows contain only `module` and `source`. The source-freeze receipt binds
+its normalized digest and the native builders reuse that retained declaration.
+Changing or dropping it between targets refuses the build. No personal settings
+file or credentials are copied into the declaration.
+
+Including a provider or behavior in this build declaration does not enable it in
+an installation or change any saved choices. It establishes which exact sources
+the producer must collect and qualify. The current declaration covers public
+sources only; a retained extension outside that declaration still requires its
+own complete, authorized package before its configuration can select the new
+runtime. Source declarations and portable tests alone do not qualify that package.
 
 Compose both into the existing complete payload layout, verify its full selected
 inventory, then use the ordinary preparation, activation and recovery owners.
