@@ -7,9 +7,18 @@ import copy
 import hashlib
 import json
 import time
+from contextlib import ExitStack
 
 from amplifier_operations import OperationJournal
 from amplifier_operations.journal import ACTIVE, SETTLED
+
+from .errors import AppError
+
+
+# These are the existing host-owned interruption records, including an observer
+# that finished writing after its runtime ended. A host restart alone is not one.
+RUNTIME_ENDED = "The owning runtime ended; outcome was not observed and work was not replayed."
+RUNTIME_ENDED_REASONS = {RUNTIME_ENDED, "The owning runtime ended; work was not replayed."}
 
 
 def definitions():
@@ -95,9 +104,82 @@ class Operations:
 
     def active_session_ids(self):
         """Current event projection; no journal/history reads on publication."""
-        return ({row['sessionId'] for row in self._activity.values() if not self._released(row)}
+        historical = self.app_dependency_holds()
+        return ({row['sessionId'] for (sid, identity), row in self._activity.items()
+                 if not self._released(row) and identity not in historical.get(sid, {})}
                 | {row['sessionId'] for row in self.pending.values() if row['current']}
                 | {key[0] for key in self._activity_unknown})
+
+    def _current_dependency(self, sid):
+        runtime = getattr(self.service, 'runtime', None)
+        workers = getattr(runtime, 'workers', None)
+        preparations = getattr(runtime, '_preparations', None)
+        return (not isinstance(workers, dict) or not isinstance(preparations, dict)
+                or not callable(getattr(runtime, 'stopped_boundary', None))
+                or sid in workers or sid in preparations
+                or any(row['current'] and row['sessionId'] == sid for row in self.pending.values())
+                or any(key[0] == sid for key in self._activity_unknown))
+
+    def app_dependency_holds(self):
+        """Only app replacement can use this observed absence; final admission holds it."""
+        if not self.service.state.get('updates', {}).get('pendingApp'):
+            return {}
+        result = {}
+        current = {}
+        for (sid, identity), row in self._activity.items():
+            if not row.get('endedOwnerObserved'):
+                continue
+            if sid not in current:
+                current[sid] = self._current_dependency(sid)
+            if not current[sid]:
+                result.setdefault(sid, {})[identity] = {
+                    'revision': row['revision'], 'runtimeSessionId': row['runtimeSessionId']}
+        return result
+
+    def reconcile_app_dependencies(self):
+        """Observe current native writers, never settle historical command effects.
+
+        Called under the service lock at ordinary app-update preparation. The
+        original owner-ended record is necessary: a journal reopen alone can
+        leave a detached supervisor alive. Native ownership is reacquired and
+        held at final activation, across the asynchronous candidate checks.
+        """
+        if not self.service.state.get('updates', {}).get('pendingApp'):
+            return
+        candidates = {}
+        for (sid, identity), row in self._activity.items():
+            owner = row.get('hostRuntimeOwnerId')
+            ended = (row.get('hostLifecycleRelease') == {
+                'runtimeOwnerId': owner, 'kind': 'runtime-observer-ended'}) if isinstance(owner, str) and owner else (
+                owner is None and row.get('interruptionReason') in RUNTIME_ENDED_REASONS)
+            if (not row.get('endedOwnerObserved') and row['state'] == 'outcome_unknown'
+                    and row.get('controlAvailable') is False and ended):
+                candidates.setdefault(sid, []).append(row)
+        # A maintenance pass is bounded; publications use only this projection.
+        for sid, rows in list(candidates.items())[:128]:
+            if self._current_dependency(sid):
+                continue
+            try:
+                session = self.service._session(sid, hydrate=False)
+                if session['id'] != sid:
+                    continue
+                # Child runtime identities come from the authenticated bridge,
+                # not tool metadata. Observe both those and today's native ID.
+                native_ids = {row['runtimeSessionId'] for row in rows}
+                native_ids.add(session.get('runtimeSessionId') or session.get('nativeIdentity') or sid)
+                if len(native_ids) > 128:
+                    continue
+                from .session_files import validate_id
+                for native_id in native_ids:
+                    validate_id(native_id)
+                with ExitStack() as holds:
+                    for native_id in sorted(native_ids):
+                        holds.enter_context(self.service.runtime.stopped_boundary(
+                            {**session, 'runtimeSessionId': native_id}))
+                    for row in rows:
+                        row['endedOwnerObserved'] = True
+            except (AppError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+                continue  # Uncertain native ownership remains a current hold.
 
     @staticmethod
     def _released(value):
@@ -110,7 +192,8 @@ class Operations:
     @staticmethod
     def _activity_row(value):
         return {name: value.get(name) for name in (
-            'sessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease')}
+            'sessionId', 'runtimeSessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease',
+            'controlAvailable', 'interruptionReason')}
 
     def _restore_activity(self, session_id=None):
         """Bounded metadata pages at startup or authenticated owner settlement."""
@@ -119,15 +202,19 @@ class Operations:
                 self._activity = {key: row for key, row in self._activity.items() if key[0] != session_id}
             rows = self.journal.db.execute(
                 "SELECT id, session_id, json_extract(value,'$.revision'), json_extract(value,'$.state'), "
-                "json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.hostLifecycleRelease') "
+                "json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.hostLifecycleRelease'), "
+                "json_extract(value,'$.controlAvailable'), json_extract(value,'$.interruptionReason'), "
+                "json_extract(value,'$.runtimeSessionId') "
                 "FROM operations WHERE json_extract(value,'$.state') NOT IN ('completed','failed','cancelled')"
                 + (' AND session_id=?' if session_id is not None else ''),
                 (session_id,) if session_id is not None else ())
             while page := rows.fetchmany(128):
-                for identity, sid, revision, state, owner, release in page:
-                    value = {'sessionId': sid, 'revision': revision, 'state': state,
+                for identity, sid, revision, state, owner, release, controls, reason, native in page:
+                    value = {'sessionId': sid, 'runtimeSessionId': native, 'revision': revision, 'state': state,
                              'hostRuntimeOwnerId': owner,
-                             'hostLifecycleRelease': json.loads(release) if release else None}
+                             'hostLifecycleRelease': json.loads(release) if release else None,
+                             'controlAvailable': bool(controls) if controls is not None else None,
+                             'interruptionReason': reason}
                     if not self._released(value):
                         self._activity[(sid, identity)] = value
             if session_id is not None:
@@ -210,6 +297,9 @@ class Operations:
                             value.update(state='outcome_unknown', revision=value['revision'] + 1,
                                          interruptionReason='The owning runtime ended; work was not replayed.',
                                          updatedAt=time.time(), outputComplete=False, controlAvailable=False)
+                            if runtime_owner_id:
+                                value['hostLifecycleRelease'] = {
+                                    'runtimeOwnerId': runtime_owner_id, 'kind': 'runtime-observer-ended'}
                         self.journal._save(value)
                 return value, changed
         task = asyncio.create_task(asyncio.to_thread(ingest))
@@ -637,11 +727,12 @@ class Operations:
                         observation['current'] = False
             self.journal.recover(
                 session_id,
-                "The owning runtime ended; outcome was not observed and work was not replayed.",
+                RUNTIME_ENDED,
             )
-            if released:
-                # This fact releases maintenance, not the operation's unknown
-                # outcome. Never invent a final event or release another run.
+            if runtime_owner_id:
+                # Root exit ends its observer/control dependency, not detached
+                # effects. Only containment proves all owned work settled.
+                # Neither fact invents a final event or belongs to another run.
                 with self.journal.db:
                     after = ''
                     while page := self.journal.db.execute(
@@ -651,14 +742,16 @@ class Operations:
                             "ORDER BY id LIMIT 128", (session_id, after, runtime_owner_id)).fetchall():
                         for identity, encoded in page:
                             value = json.loads(encoded)
-                            if not self._released(value):
-                                value['hostLifecycleRelease'] = {
-                                    'runtimeOwnerId': runtime_owner_id, 'kind': 'windows-job-settled'}
+                            evidence = {'runtimeOwnerId': runtime_owner_id,
+                                        'kind': 'windows-job-settled' if released else 'runtime-observer-ended'}
+                            if not self._released(value) and value.get('hostLifecycleRelease') != evidence:
+                                value['hostLifecycleRelease'] = evidence
                                 value['revision'] += 1
                                 self.journal._save(value)
                             after = identity
-                self._activity_unknown = {key for key in self._activity_unknown
-                                          if key[0] != session_id or key[2] != runtime_owner_id}
+                if released:
+                    self._activity_unknown = {key for key in self._activity_unknown
+                                              if key[0] != session_id or key[2] != runtime_owner_id}
             self._restore_activity(session_id)
         self._wake_update()
         self.notify()
