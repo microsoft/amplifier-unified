@@ -1455,7 +1455,7 @@ def _settings_owner(case):
                     if row['name'] == 'amplifier-foundation')
     distribution = metadata.distribution('amplifier-foundation')
     original = json.loads(distribution.read_text('direct_url.json'))
-    assert selected == original['vcs_info']['commit_id'] == 'f67e7093b240b3fb715b9602664ad604177ab80d'
+    assert selected == original['vcs_info']['commit_id'] == '471378ae5c49fe67e2d7422456e656e9acd5f954'
     # Git on native runners may materialize CRLF. Compare the immutable Python
     # source's Git line endings, not an incidental checkout setting.
     digest = hashlib.sha256(Path(settings.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest()
