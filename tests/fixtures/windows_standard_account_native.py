@@ -58,6 +58,7 @@ from ctypes import wintypes as W
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1055,9 +1056,29 @@ def windows_root_has(thumbprint):
 
     Windows PowerShell lists the store. No code of the product takes part.
     """
-    listed = powershell(ROOTS, {"thumbprint": "".join(thumbprint.split()).upper()})
-    need(listed["exitCode"] == 0 and isinstance(listed["json"], dict),
-         "Windows did not list this user's root certificates", listed)
+    try:
+        listed = powershell(ROOTS, {"thumbprint": "".join(thumbprint.split()).upper()})
+    except Exception as error:
+        error.certificate_query = {"category": "timeout" if isinstance(error, subprocess.TimeoutExpired)
+                                   else "execution-failed"}
+        raise
+    category = ("process-exit" if listed.get("exitCode") != 0 else
+                "non-object-json" if not isinstance(listed.get("json"), dict) else
+                "invalid-count" if type(listed["json"].get("found")) is not int
+                    or listed["json"]["found"] < 0 else None)
+    if category is not None:
+        facts = {"category": category}
+        code, seconds = listed.get("exitCode"), listed.get("seconds")
+        if type(code) is int and -(2**31) <= code <= 2**32 - 1:
+            facts["exitCode"] = code
+        if type(seconds) in (int, float) and math.isfinite(seconds) and 0 <= seconds < 10**9:
+            facts["elapsedMs"] = round(seconds * 1000, 2)
+        for source, field in (("stdout", "retainedStdoutBytes"), ("stderr", "retainedStderrBytes")):
+            if isinstance(listed.get(source), str):
+                facts[field] = len(listed[source].encode("utf-8"))
+        error = AssertionError("Windows did not list this user's root certificates")
+        error.certificate_query = facts
+        raise error
     return listed["json"]["found"] > 0
 
 
@@ -2144,6 +2165,94 @@ def note_updates(steps, home, when):
         {"when": when, "at": round(time.time(), 3), "host": attempt(lambda: host_record(home)),
          "updates": attempt(lambda: update_record(home))})
     attempt(steps.save)
+
+
+def performance_after_failure(home, expected):
+    """One private read from the same host; keep only bounded timing scalars.
+
+    No new capture, retry or readiness decision. The existing host heartbeat
+    and request/state measurements can explain a gap after the host responds.
+    """
+    import asyncio
+    import math
+    from urllib.parse import urlsplit
+    import aiohttp
+    from amplifier_web import browser_entry, deployment, windows_service, windows_task_runtime
+
+    unavailable = {"status": "unavailable", "code": "owner_unverified"}
+    if (not isinstance(expected, dict) or expected.get("phase") != "listening"
+            or type(expected.get("pid")) is not int or expected["pid"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{32}", str(expected.get("run", "")))
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", str(expected.get("created", "")))
+            or not isinstance(expected.get("created"), str)):
+        return unavailable
+
+    async def read():
+        task, spec = await asyncio.to_thread(windows_service._read, home)
+        if not spec or task.get("state") != 4 or task.get("instances") != 1:
+            return unavailable
+        record = await asyncio.to_thread(windows_task_runtime.observe, spec)
+        if not record or any(record.get(key) != expected[key] for key in ("run", "pid", "created", "phase")):
+            return unavailable
+        config = deployment.load_server_config(home)
+        urls, pin = browser_entry._owner_probe_targets(home, config)
+        if not isinstance(pin, aiohttp.Fingerprint):
+            return unavailable
+        for url in urls:
+            address = urlsplit(url)
+            if address.scheme != "https" or not await asyncio.to_thread(
+                    windows_task_runtime.listener_owned, record, address.hostname, address.port):
+                continue
+            token = browser_entry._control_token(home, spec.sid)
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False) as client:
+                async with client.get(url.removesuffix('/health') + '/diagnostics/performance', ssl=pin,
+                        headers={"Authorization": "Bearer " + token, "Host": address.netloc},
+                        allow_redirects=False) as response:
+                    if response.status != 200:
+                        return {"status": "unavailable", "code": "http_status"}
+                    try:
+                        await response.content.readexactly(262145)
+                    except asyncio.IncompleteReadError as ended:
+                        value = json.loads(ended.partial)
+                    else:
+                        return {"status": "unavailable", "code": "response_too_large"}
+            current_task, current_spec = await asyncio.to_thread(windows_service._read, home)
+            current = await asyncio.to_thread(windows_task_runtime.observe, spec)
+            if (current_spec != spec or current_task.get("state") != 4 or current_task.get("instances") != 1
+                    or current != record or not await asyncio.to_thread(
+                        windows_task_runtime.listener_owned, record, address.hostname, address.port)):
+                return {"status": "unavailable", "code": "owner_changed"}
+            if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
+                    or value['schemaVersion'] != 1):
+                return {"status": "unavailable", "code": "invalid_response"}
+
+            def rows(name, fields, discriminator=None, allowed=()):
+                items = value.get(name, [])
+                if not isinstance(items, list):
+                    return []
+                kept = []
+                for row in items[-60:]:
+                    if not isinstance(row, dict) or discriminator and row.get(discriminator) not in allowed:
+                        continue
+                    kept.append({**({discriminator: row[discriminator]} if discriminator else {}),
+                        **{key: row[key] for key in fields if type(row.get(key)) in (int, float)
+                           and math.isfinite(row[key]) and 0 <= row[key] < 10**15}})
+                return kept
+
+            return {"status": "collected", "host": {key: expected[key] for key in ("run", "pid", "created")},
+                "eventLoopDelays": rows('eventLoopDelays', ('at', 'delayMs')),
+                "slowOperations": rows('slowOperations', ('at', 'elapsedMs', 'threadCpuMs'),
+                                       'operation', ('state.save', 'state.publish', 'state.serialize')),
+                "recentHealthRequests": rows('recentRequests', ('at', 'startedAt', 'elapsedMs', 'status'),
+                                              'route', ('/api/health',))}
+        return unavailable
+
+    try:
+        return asyncio.run(read())
+    except Exception as error:
+        # Collection must not replace the failed journey or leak exception text.
+        return {"status": "unavailable", "code": "timeout" if isinstance(error, TimeoutError) else "read_failed"}
+
 
 
 def keep_after_failure(steps, watch, *, wait=time.sleep, seconds=20):

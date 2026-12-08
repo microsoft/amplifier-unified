@@ -25,6 +25,7 @@ import hashlib
 from importlib import metadata
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -126,9 +127,80 @@ def sha(path):
 
 def failure(error):
     # No arbitrary response body, exception message, credential or source line.
-    return {"errorType": type(error).__name__, "frames": [
+    result = {"errorType": type(error).__name__, "frames": [
         {"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
         for frame in traceback.extract_tb(error.__traceback__)[-10:]]}
+    current, seen = error, set()
+    for depth in range(4):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        detail = getattr(current, "diagnostic_facts", None)
+        if type(current).__name__ == "CommandFailure" and isinstance(detail, dict):
+            attempts = diagnostics.command_attempts(detail.get("commandAttempts", [detail]))
+            if attempts:
+                result.setdefault("commandFailures", []).append({"causeDepth": depth, "attempts": attempts})
+        certificate = getattr(current, "certificate_query", None)
+        if isinstance(certificate, dict) and certificate.get("category") in {
+                "timeout", "execution-failed", "process-exit", "non-object-json", "invalid-count"}:
+            safe = {"category": certificate["category"], "causeDepth": depth}
+            for key in ("exitCode", "elapsedMs", "retainedStdoutBytes", "retainedStderrBytes"):
+                value = certificate.get(key)
+                if type(value) in (int, float) and math.isfinite(value) and (
+                        -(2**31) if key == "exitCode" else 0) <= value < 10**15:
+                    safe[key] = value
+            result.setdefault("certificateQueries", []).append(safe)
+        current = current.__cause__ or current.__context__
+    return result
+
+
+def later_start_observation(root, paths):
+    """One later status observation; never a replay or the failed start's answer."""
+    from amplifier_web import windows_service, windows_task_runtime
+    home = paths["home"]
+    result = {"scope": "later observation after failed start; original outcome unchanged",
+              "status": "unavailable", "code": "inspection-failed"}
+    phases = {"task", "process", "target", "listener", "credential", "request", "response", "identity"}
+    codes = {"ready", "task_not_running", "process_not_listening", "pin_unverified", "no_owned_listener",
+             "http_status", "health_mismatch", "owner_changed", "timeout", "tls_failed", "invalid_response",
+             "connection_failed", "inspection_failed"}
+    try:
+        before_task, spec = windows_service._read(home)
+        before = windows_task_runtime.observe(spec) if spec else None
+        answer = account.execute([root / "bin/amplifier-unified.exe", "--data-dir", home,
+            "--workspace", paths["workspace"], "service", "status", "--json"], cwd=root, timeout=30)
+        value = answer.get("json")
+        safe = {key: value[key] for key in ("ok", "processVerified", "responding", "probeAttempted")
+                if isinstance(value, dict) and type(value.get(key)) is bool}
+        detail = value.get("diagnostics") if isinstance(value, dict) else None
+        if isinstance(detail, dict) and detail.get("stage") in phases and detail.get("code") in codes:
+            safe_detail = {"stage": detail["stage"], "code": detail["code"]}
+            elapsed = detail.get("elapsedMs")
+            if type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 <= elapsed < 10**15:
+                safe_detail["elapsedMs"] = elapsed
+            times = detail.get("phaseMs")
+            if isinstance(times, dict):
+                safe_detail["phaseMs"] = {key: value for key, value in times.items() if key in phases
+                    and type(value) in (int, float) and math.isfinite(value) and 0 <= value < 10**15}
+            safe["diagnostics"] = safe_detail
+        result["serviceStatus"] = {"json": safe}
+        code = answer.get("exitCode")
+        if type(code) is int and -(2**31) <= code <= 2**32 - 1:
+            result["serviceStatus"]["exitCode"] = code
+        after_task, after_spec = windows_service._read(home)
+        after = windows_task_runtime.observe(after_spec) if after_spec else None
+        same = bool(spec and after_spec == spec and before is not None and before == after
+                    and before_task.get("xml") == after_task.get("xml")
+                    and all(before_task.get(key) == after_task.get(key) for key in ("state", "instances")))
+        result.update(status="observed", code="same-owner" if same else "owner-unconfirmed", sameOwner=same)
+        result["task"] = {key: after_task[key] for key in ("state", "instances", "lastResult")
+                          if type(after_task.get(key)) is int and 0 <= after_task[key] < 2**32}
+        result["performance"] = (account.performance_after_failure(home, before) if same else
+                                 {"status": "unavailable", "code": "owner_unverified"})
+    except Exception:
+        # This optional read must not mask the failed start or expose raw errors.
+        result["collectionFailed"] = True
+    return result
 
 
 def selected(value):
@@ -1173,7 +1245,15 @@ def ordinary_entry(stage, exchange, prepared, steps):
     root, paths = bound_host(prepared)
     selected_desktop = native_selection(root, prepared, evidence=exchange / "ordinary-entry-selection.json")
     native_absent(root)
-    asyncio.run(consumer.launch(root, open_browser=False))
+    try:
+        asyncio.run(consumer.launch(root, open_browser=False))
+    except Exception:
+        try:
+            steps.report["afterFailedStart"] = later_start_observation(root, paths)
+            steps.save()
+        except Exception:
+            pass  # Preserve the original start error even if its optional record fails.
+        raise
     host = api.Host(paths["home"])
     health = healthy(host, prepared)
     prepare_trust(root, host.home, steps)

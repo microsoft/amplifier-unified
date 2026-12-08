@@ -59,6 +59,105 @@ def test_failure_retains_location_without_arbitrary_private_message():
     assert "secret" not in json.dumps(value) and "provider response" not in json.dumps(value)
 
 
+def test_failure_keeps_bounded_original_command_cause_without_private_output():
+    inner = case.diagnostics.CommandFailure({"exitCode": 1, "durationMs": 12, "stdoutBytes": 41,
+        "stderrBytes": 42, "stdout": "PRIVATE", "stderr": "PRIVATE", "probe": {"secret": "PRIVATE"}})
+    outer = RuntimeError("PRIVATE")
+    outer.__cause__ = inner
+    inner.__context__ = outer  # A malformed cycle is bounded too.
+    result = case.failure(outer)
+    assert result["errorType"] == "RuntimeError"
+    assert result["commandFailures"] == [{"causeDepth": 1, "attempts": [
+        {"exitCode": 1, "durationMs": 12, "stdoutBytes": 41, "stderrBytes": 42}]}]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_failure_limits_command_attempts_cause_depth_and_certificate_fields():
+    error = case.diagnostics.CommandFailure({"commandAttempts": [{"exitCode": 1}] * 20})
+    error.certificate_query = {"category": "process-exit", "exitCode": 1, "elapsedMs": 3,
+        "retainedStdoutBytes": 10, "retainedStderrBytes": 11, "certificate": "PRIVATE", "stdout": "PRIVATE"}
+    result = case.failure(error)
+    assert len(result["commandFailures"][0]["attempts"]) == 2
+    assert result["certificateQueries"] == [{"category": "process-exit", "causeDepth": 0,
+        "exitCode": 1, "elapsedMs": 3, "retainedStdoutBytes": 10, "retainedStderrBytes": 11}]
+    for _ in range(4):
+        outer = RuntimeError("PRIVATE")
+        outer.__cause__ = error
+        error = outer
+    assert "commandFailures" not in case.failure(error)
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.fixture
+def later_start(tmp_path, monkeypatch):
+    from amplifier_web import windows_service, windows_task_runtime
+    task = {"state": 4, "instances": 1, "lastResult": 0, "xml": "PRIVATE"}
+    spec = SimpleNamespace(sid="PRIVATE")
+    record = {"run": "a" * 32, "pid": 123, "created": "134000000000000001", "phase": "listening"}
+    c = SimpleNamespace(root=tmp_path, paths={"home": tmp_path / "app", "workspace": tmp_path / "workspace"},
+        task=task, spec=spec, record=record, reads=0, calls=[], performance=[], changed=False,
+        answer={"exitCode": 1, "json": {"ok": False, "processVerified": False, "responding": False,
+            "probeAttempted": True, "message": "PRIVATE", "diagnostics": {"stage": "request", "code": "timeout",
+                "elapsedMs": 2001, "phaseMs": {"request": 2000, "PRIVATE": 1}, "error": "PRIVATE"}},
+            "stdout": "PRIVATE", "stderr": "PRIVATE"})
+    def read(home):
+        assert home == c.paths["home"]
+        c.reads += 1
+        return task, SimpleNamespace(sid="replacement") if c.changed and c.reads == 2 else spec
+    monkeypatch.setattr(windows_service, "_read", read)
+    monkeypatch.setattr(windows_task_runtime, "observe", lambda current: record)
+    def execute(argv, **kwargs):
+        c.calls.append((argv, kwargs))
+        return c.answer
+    monkeypatch.setattr(case.account, "execute", execute)
+    monkeypatch.setattr(case.account, "performance_after_failure", lambda home, expected:
+        c.performance.append((home, expected)) or {"status": "collected"})
+    return c
+
+
+def test_later_start_observation_is_one_bounded_read_with_fixed_health_fields(later_start):
+    c = later_start
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["scope"] == "later observation after failed start; original outcome unchanged"
+    assert result["sameOwner"] is True and result["status"] == "observed"
+    assert result["serviceStatus"]["json"]["diagnostics"] == {
+        "stage": "request", "code": "timeout", "elapsedMs": 2001, "phaseMs": {"request": 2000}}
+    assert c.calls == [([c.root / "bin/amplifier-unified.exe", "--data-dir", c.paths["home"],
+        "--workspace", c.paths["workspace"], "service", "status", "--json"], {"cwd": c.root, "timeout": 30})]
+    assert c.performance == [(c.paths["home"], c.record)]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_later_start_observation_never_collects_performance_from_replacement(later_start):
+    c = later_start
+    c.changed = True
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["sameOwner"] is False and result["code"] == "owner-unconfirmed"
+    assert result["performance"] == {"status": "unavailable", "code": "owner_unverified"}
+    assert c.performance == [] and len(c.calls) == 1
+
+
+@pytest.mark.parametrize("change", [{"stage": "PRIVATE"}, {"code": "PRIVATE"},
+                                    {"elapsedMs": float("nan"), "phaseMs": {"request": True}}])
+def test_later_health_projection_rejects_unknown_or_nonfinite_values(later_start, change):
+    c = later_start
+    c.answer["json"]["diagnostics"].update(change)
+    result = case.later_start_observation(c.root, c.paths)
+    assert "PRIVATE" not in json.dumps(result) and "NaN" not in json.dumps(result)
+    assert len(c.calls) == 1
+
+
+def test_later_read_error_is_fixed_and_does_not_repeat(later_start, monkeypatch):
+    c = later_start
+    def refused(*args, **kwargs):
+        c.calls.append("refused")
+        raise TimeoutError("PRIVATE")
+    monkeypatch.setattr(case.account, "execute", refused)
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["collectionFailed"] is True and c.calls == ["refused"] and c.performance == []
+    assert "PRIVATE" not in json.dumps(result)
+
+
 def test_uncertain_action_has_one_saved_id_and_is_never_replayed(tmp_path, monkeypatch):
     calls = []
     def request(*args):
@@ -1769,6 +1868,29 @@ def test_ordinary_input_follows_binding_health_trust_and_never_runs_selftests(or
                         'exact-trust', 'save-prepared', 'absent', 'shortcut', 'ordinary-input',
                         'absent', 'inventory', 'shortcut', 'binding']
     assert c.steps.report['preparedTrust'] is True
+
+
+@pytest.mark.parametrize("collection_fails", [False, True])
+def test_failed_ordinary_start_keeps_original_and_never_proceeds_to_input(ordinary_installed, monkeypatch, collection_fails):
+    from amplifier_web import windows_consumer
+    c, original, calls = ordinary_installed, RuntimeError("PRIVATE original"), []
+    async def fail(*args, **kwargs):
+        calls.append("start")
+        raise original
+    monkeypatch.setattr(windows_consumer, "launch", fail)
+    def observation(*args):
+        calls.append("later")
+        if collection_fails:
+            raise OSError("PRIVATE collection")
+        return {"scope": "later", "serviceStatus": {"json": {"ok": True}}}
+    monkeypatch.setattr(case, "later_start_observation", observation)
+    with pytest.raises(RuntimeError) as raised:
+        case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
+    assert raised.value is original and calls == ["start", "later"]
+    assert "exact-trust" not in c.events and "ordinary-input" not in c.events
+    if not collection_fails:
+        assert c.steps.report["afterFailedStart"]["serviceStatus"]["json"]["ok"] is True
+    assert "PRIVATE" not in json.dumps(c.steps.report)
 
 
 def test_unconfirmed_ui_result_stops_before_acceptance_without_replay(ordinary_installed, monkeypatch):

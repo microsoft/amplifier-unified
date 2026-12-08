@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from test_installation_health import windows_health_chain
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/windows_standard_account_native.py"
@@ -3287,6 +3288,37 @@ def test_a_list_that_windows_does_not_give_is_not_read_as_no_certificate(case, m
     assert "Windows did not list this user's root certificates" in str(failed.value)
 
 
+@pytest.mark.parametrize("answer,category", [
+    ({"exitCode": 1, "json": None}, "process-exit"),
+    ({"exitCode": 0, "json": None}, "non-object-json"),
+    ({"exitCode": 0, "json": []}, "non-object-json"),
+    ({"exitCode": 0, "json": {"found": True}}, "invalid-count"),
+    ({"exitCode": 0, "json": {"found": -1}}, "invalid-count"),
+])
+def test_certificate_query_refusal_retains_only_fixed_category_and_numeric_facts(case, monkeypatch, answer, category):
+    calls = []
+    answer.update(stdout="PRIVATE certificate", stderr="PRIVATE process error", seconds=0.25)
+    monkeypatch.setattr(case, "powershell", lambda *args: calls.append(args) or answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    facts = raised.value.certificate_query
+    assert facts == {"category": category, "exitCode": answer["exitCode"], "elapsedMs": 250,
+        "retainedStdoutBytes": len(answer["stdout"]), "retainedStderrBytes": len(answer["stderr"])}
+    assert len(calls) == 1 and "PRIVATE" not in str(raised.value) + json.dumps(facts)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_certificate_query_execution_failure_keeps_original_without_raw_text(case, monkeypatch, timeout):
+    error = case.subprocess.TimeoutExpired("PRIVATE command", 120, output="PRIVATE certificate") if timeout else OSError("PRIVATE")
+    def refused(*args):
+        raise error
+    monkeypatch.setattr(case, "powershell", refused)
+    with pytest.raises(type(error)) as raised:
+        case.windows_root_has(THUMBPRINT)
+    assert raised.value is error
+    assert error.certificate_query == {"category": "timeout" if timeout else "execution-failed"}
+
+
 @pytest.fixture
 def sign_in_probe(case, monkeypatch, tmp_path):
     """The real settling loop and public predicates, with every Windows read replaced."""
@@ -3724,3 +3756,120 @@ def test_second_sign_in_log_snapshot_accepts_the_real_public_helpers_plain_text_
         {"tailLine": 0, "marker": "Started server process"},
         {"tailLine": 1, "marker": "Application startup complete."}]
     assert "PRIVATE-SENTINEL" not in json.dumps(facts)
+
+
+@pytest.fixture
+def performance_chain(windows_health_chain, monkeypatch):
+    import asyncio
+    import aiohttp
+    state = windows_health_chain
+    state['expected'] = dict(state['record'])
+    state['body'] = {'schemaVersion': 1, 'eventLoopDelays': [{'at': 10, 'delayMs': 2100}],
+                     'slowOperations': [{'operation': 'state.save', 'at': 10, 'elapsedMs': 2200}],
+                     'recentRequests': [{'route': '/api/health', 'at': 12, 'elapsedMs': 1, 'status': 200}]}
+
+    class Response:
+        @property
+        def status(self):
+            return state.get('status', 200)
+        @property
+        def content(self):
+            return self
+        async def readexactly(self, limit):
+            assert limit == 262145
+            if state.get('oversized'):
+                return b'x' * limit
+            if state.get('body_error'):
+                raise state['body_error']
+            raise asyncio.IncompleteReadError(json.dumps(state['body']).encode(), limit)
+        async def __aenter__(self):
+            if state.get('request_error'):
+                raise state['request_error']
+            return self
+        async def __aexit__(self, *args):
+            pass
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs['timeout'].total == 2 and kwargs['trust_env'] is False
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        def get(self, url, **kwargs):
+            assert url == 'https://127.0.0.1:8942/api/diagnostics/performance'
+            assert kwargs['ssl'] is state['pin'] and kwargs['allow_redirects'] is False
+            state['requests'].append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(aiohttp, 'ClientSession', Client)
+    return state
+
+
+
+def test_failure_performance_collects_only_same_owner_bounded_timing_scalars(case, performance_chain):
+    state = performance_chain
+    state['body']['runtimeTimings'] = [{'userContent': 'PRIVATE'}]
+    state['body']['eventLoopDelays'] *= 100
+    state['body']['eventLoopDelays'].append({'at': float('nan'), 'delayMs': True, 'secret': 'PRIVATE'})
+    state['body']['slowOperations'] += [{'operation': 'PRIVATE', 'at': 1},
+        {'operation': 'state.publish', 'elapsedMs': 4, 'sessionId': 'PRIVATE'}]
+    state['body']['recentRequests'] += [{'route': '/api/PRIVATE', 'elapsedMs': 2}]
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result['status'] == 'collected'
+    assert result['host'] == {key: state['expected'][key] for key in ('run', 'pid', 'created')}
+    assert len(result['eventLoopDelays']) == 60
+    assert result['slowOperations'][-1] == {'operation': 'state.publish', 'elapsedMs': 4}
+    assert len(result['recentHealthRequests']) == 1
+    assert 'PRIVATE' not in json.dumps(result) and 'synthetic-control' not in json.dumps(result)
+    assert len(state['requests']) == state['credentialReads'] == 1
+
+
+
+@pytest.mark.parametrize('fault,code', [
+    ('timeout', 'timeout'), ('pin', 'read_failed'), ('body', 'read_failed'),
+    ('status', 'http_status'), ('oversized', 'response_too_large'),
+    ('schema', 'invalid_response'), ('owner-changed', 'owner_changed'),
+])
+def test_failure_performance_refusal_never_retries_or_retains_raw_content(case, performance_chain, monkeypatch, fault, code):
+    import aiohttp
+    from amplifier_web import windows_task_runtime
+    state = performance_chain
+    if fault == 'timeout':
+        state['request_error'] = TimeoutError('PRIVATE')
+    elif fault == 'pin':
+        state['request_error'] = aiohttp.ServerFingerprintMismatch(b'PRIVATE', b'other', 'PRIVATE', 443)
+    elif fault == 'body':
+        state['body_error'] = ValueError('PRIVATE')
+    elif fault == 'status':
+        state['status'] = 503
+    elif fault == 'oversized':
+        state['oversized'] = True
+    elif fault == 'schema':
+        state['body']['schemaVersion'] = 2
+    else:
+        calls = []
+        def observe(spec):
+            calls.append(None)
+            return state['record'] if len(calls) == 1 else {**state['record'], 'created': '134000000000000002'}
+        monkeypatch.setattr(windows_task_runtime, 'observe', observe)
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result == {'status': 'unavailable', 'code': code}
+    assert len(state['requests']) == 1
+
+
+
+@pytest.mark.parametrize('fault', ['prior-run', 'listener', 'pin', 'invalid-owner'])
+def test_failure_performance_never_reads_credentials_before_owner_proof(case, performance_chain, fault):
+    state = performance_chain
+    if fault == 'prior-run':
+        state['expected']['run'] = 'b' * 32
+    elif fault == 'listener':
+        state['listener'] = False
+    elif fault == 'pin':
+        state['pin'] = None
+    else:
+        state['expected']['created'] = 'PRIVATE'
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result == {'status': 'unavailable', 'code': 'owner_unverified'}
+    assert state['credentialReads'] == 0 and state['requests'] == []
