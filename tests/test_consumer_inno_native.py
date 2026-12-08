@@ -187,6 +187,113 @@ def test_later_failure_absence_or_malformed_record_is_explicit(later_start, valu
     assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result)
 
 
+def test_startup_log_projection_keeps_only_fixed_traceback_class_and_locations():
+    raw = (b'PRIVATE output before traceback\nTraceback (most recent call last):\n'
+        b'  File "C:\\PRIVATE\\amplifier_web\\windows_service.py", line 793, in _run\n'
+        b'    PRIVATE source line\n'
+        b'  File "C:\\PRIVATE\\amplifier_web\\windows_files.py", line 27, in PRIVATE_function\n'
+        b'    PRIVATE source line\n'
+        b'  File "C:\\PRIVATE\\unowned.py", line 9, in _run\n'
+        b'amplifier_web.PRIVATE_module.WindowsServiceError: PRIVATE argument and message\n')
+    value = case.startup_log_projection(raw)
+    assert value == {"status": "read", "bytes": len(raw), "frames": [
+        {"file": "windows_service.py", "function": "_run", "line": 793},
+        {"file": "windows_files.py", "function": None, "line": 27}],
+        "errorTypes": ["WindowsServiceError"], "limited": False}
+    assert "PRIVATE" not in json.dumps(value)
+
+
+def test_startup_log_projection_bounds_frames_and_classes_without_raw_fallback():
+    trace = (b'Traceback (most recent call last):\n'
+             b'  File "C:/PRIVATE/amplifier_web/windows_service.py", line 20, in _run\n'
+             b'PRIVATE_exception: PRIVATE message\n')
+    value = case.startup_log_projection(trace * 30)
+    assert len(value["frames"]) == 24 and value["errorTypes"] == ["unknown"] * 8 and value["limited"]
+    assert "PRIVATE" not in json.dumps(value)
+    assert case.startup_log_projection(b'PRIVATE no traceback')['frames'] == []
+    assert case.startup_log_projection(b'')['status'] == 'empty'
+    with pytest.raises(ValueError):
+        case.startup_log_projection(b'x' * (case.START_LOG_LIMIT + 1))
+
+
+@pytest.fixture
+def startup_logs(tmp_path, monkeypatch):
+    from amplifier_web import windows_files
+    home = tmp_path / 'app'
+    state = SimpleNamespace(home=home, spec=SimpleNamespace(data_dir=home), calls=[],
+        entries={'task-launcher-output.log': FileNotFoundError('PRIVATE'),
+                 'task-output.log': PermissionError('PRIVATE')}, directory_error=None)
+    def read(name, *, limit):
+        state.calls.append(('read', name, limit))
+        value = state.entries[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
+    @contextmanager
+    def directory(path, *, owned_root, create):
+        state.calls.append(('directory', path, owned_root, create))
+        if state.directory_error:
+            raise state.directory_error
+        yield SimpleNamespace(read_private=read)
+    monkeypatch.setattr(windows_files, 'address', Path)
+    monkeypatch.setattr(windows_files, 'directory', directory)
+    return state
+
+
+def test_startup_logs_distinguish_absent_and_unreadable_through_existing_private_owner(startup_logs):
+    c = startup_logs
+    value = case.retained_start_logs(c.home, c.spec)
+    assert value['status'] == 'observed'
+    assert value['logs'] == {'launcher-child': {'status': 'absent'},
+                             'host': {'status': 'unreadable', 'errorType': 'PermissionError'}}
+    assert c.calls == [('directory', c.home / 'config/services', c.home, False),
+                       ('read', 'task-launcher-output.log', 128 * 1024), ('read', 'task-output.log', 128 * 1024)]
+    assert 'PRIVATE' not in json.dumps(value)
+
+
+def test_startup_logs_project_read_tails_in_memory_without_retaining_text(startup_logs):
+    c = startup_logs
+    c.entries = {'task-launcher-output.log': b'Traceback (most recent call last):\nModuleNotFoundError: PRIVATE\n',
+                 'task-output.log': b''}
+    value = case.retained_start_logs(c.home, c.spec)
+    assert value['logs']['launcher-child']['status'] == 'read'
+    assert value['logs']['launcher-child']['errorTypes'] == ['ModuleNotFoundError']
+    assert value['logs']['host']['status'] == 'empty'
+    assert len(c.calls) == 3 and 'PRIVATE' not in json.dumps(value) and 'Traceback' not in json.dumps(value)
+
+
+@pytest.mark.parametrize('error,code', [(FileNotFoundError('PRIVATE'), 'directory-missing'),
+                                       (PermissionError('PRIVATE'), 'private-read-refused')])
+def test_startup_log_directory_refusal_does_not_become_empty_logs(startup_logs, error, code):
+    c = startup_logs
+    c.directory_error = error
+    value = case.retained_start_logs(c.home, c.spec)
+    assert value['status'] == 'unavailable' and value['code'] == code and 'logs' not in value
+    assert len(c.calls) == 1 and 'PRIVATE' not in json.dumps(value)
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_startup_logs_refuse_unconfirmed_data_root_before_private_read(startup_logs, missing):
+    c = startup_logs
+    spec = None if missing else SimpleNamespace(data_dir=c.home.parent / 'other')
+    assert case.retained_start_logs(c.home, spec)['code'] == 'registration-unverified'
+    assert c.calls == []
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_later_start_log_projection_requires_unchanged_task_registration(later_start, monkeypatch, changed):
+    from amplifier_web import windows_task_runtime
+    c, calls = later_start, []
+    c.changed = changed
+    monkeypatch.setattr(windows_task_runtime, 'observe', lambda spec: None)
+    retained = {'status': 'observed', 'scope': 'retained evidence only', 'logs': {'host': {'status': 'absent'}}}
+    monkeypatch.setattr(case, 'retained_start_logs', lambda home, spec: calls.append((home, spec)) or retained)
+    value = case.later_start_observation(c.root, c.paths)
+    assert value['retainedStartupLogs'] == ({'status': 'unavailable', 'code': 'registration-changed'} if changed else retained)
+    assert calls == [(c.paths['home'], c.spec)] and c.reads == 2 and len(c.calls) == 1
+    assert not value['sameOwner'] and c.performance == []
+
+
 @pytest.mark.parametrize("change", [{"stage": "PRIVATE"}, {"code": "PRIVATE"},
                                     {"elapsedMs": float("nan"), "phaseMs": {"request": True}}])
 def test_later_health_projection_rejects_unknown_or_nonfinite_values(later_start, change):
@@ -1975,3 +2082,45 @@ def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkey
     assert saved['inno-entry-preflight.json']['ok'] is False
     assert saved['inno-entry-preflight.json']['errorType'] == 'RuntimeError'
     assert 'private compiler message' not in json.dumps(saved)
+
+
+@pytest.mark.parametrize('membership', [False, True])
+def test_entry_certificate_preflight_checks_read_capability_not_membership(monkeypatch, membership):
+    events, saved = [], {}
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
+    monkeypatch.setattr(case.account, 'windows_root_has', lambda thumbprint: events.append(('certificate', thumbprint)) or membership)
+    monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
+    def folders():
+        events.append(('folders',))
+        raise RuntimeError('after preflight')
+    monkeypatch.setattr(case.account, 'folders', folders)
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.7', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(RuntimeError, match='after preflight'):
+        case.prepare(args)
+    assert events == [('certificate', '0' * 40), ('folders',)]
+    assert saved['inno-entry-preflight.json'] == {'ok': True, 'certificateStoreReadable': True}
+
+
+def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch):
+    calls, saved = [], {}
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
+    original = AssertionError('PRIVATE')
+    original.certificate_query = {'category': 'process-exit', 'exitCode': 1,
+        'diagnostic': {'stage': 'load-provider', 'category': 'object-not-found', 'code': 'drive-not-found'}}
+    def query(thumbprint):
+        calls.append(thumbprint)
+        raise original
+    monkeypatch.setattr(case.account, 'windows_root_has', query)
+    monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage may be created'))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.7', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(AssertionError) as raised:
+        case.prepare(args)
+    assert raised.value is original and calls == ['0' * 40]
+    result = saved['inno-entry-preflight.json']
+    assert result['ok'] is False and result['certificateQueries'][0]['diagnostic']['stage'] == 'load-provider'
+    assert 'PRIVATE' not in json.dumps(result)

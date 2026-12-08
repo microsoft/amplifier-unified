@@ -118,6 +118,20 @@ def load(name, path):
 account = load("inno_standard_account", Path(__file__).with_name("windows_standard_account_native.py"))
 api = load("inno_api_model", Path(__file__).with_name("consumer_api_model.py"))
 diagnostics = load("inno_failure_facts", ROOT / "amplifier_web/update_diagnostics.py")
+START_FAILURE_TYPES = diagnostics.ERROR_TYPES | {
+    "SystemExit", "TypeError", "KeyError", "AttributeError", "WindowsServiceError",
+    "TaskNotConfirmed", "HiddenConsoleError", "MissingHostDependency", "PrivateFileUnlinked", "PrivateFileUnsettled"}
+# Only fixed product locations. A log's arbitrary function/path text is never
+# exported, and a recognized traceback is retained evidence, not cause proof.
+START_LOG_FILES = {"windows_service.py", "windows_task_runtime.py", "windows_files.py", "windows_jobs.py",
+                   "windows_hidden_console.py", "host_dependencies.py", "windows_consumer_desktop.py"}
+START_LOG_FUNCTIONS = {"<module>", "__init__", "__post_init__", "_owner", "_read", "owned_spec", "decode",
+    "_require_python", "_run", "_supervise", "_supervise_owned", "_launch_python", "_launch_selection",
+    "_launch_owned_host", "_host", "_serve_host", "read", "publish", "validate", "phase", "flush",
+    "address", "directory", "_check", "_existing", "read_private", "publish_private", "_publication",
+    "_publish", "validate_acl", "open", "info", "_local", "contain_current_host", "start", "verify_member",
+    "close", "ensure_hidden_console", "prepare_environment", "launch"}
+START_LOG_LIMIT = 128 * 1024  # Both canonical owners retain at most this many bytes.
 
 
 def sha(path):
@@ -154,12 +168,75 @@ def retained_start_failure(value):
     value = value if isinstance(value, dict) else {}
     source, kind = value.get("source"), value.get("errorType")
     safe = {"source": source if isinstance(source, str) and source in {"host", "launcher"} else "unknown",
-            "errorType": kind if isinstance(kind, str) and kind in (
-                diagnostics.ERROR_TYPES | {"SystemExit", "TypeError", "KeyError", "AttributeError"}) else "unknown"}
+            "errorType": kind if isinstance(kind, str) and kind in START_FAILURE_TYPES else "unknown"}
     at = value.get("at")
     if type(at) in (int, float) and math.isfinite(at) and 0 < at < 2**32:
         safe["at"] = at
     return safe
+
+
+def startup_log_projection(raw):
+    """Classify Python traceback tails without retaining any original text."""
+    if not isinstance(raw, bytes) or len(raw) > START_LOG_LIMIT:
+        raise ValueError("Expected one bounded private startup log")
+    frames, kinds, active, limited = [], [], False, False
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line == "Traceback (most recent call last):":
+            active = True
+            continue
+        if not active:
+            continue
+        frame = re.fullmatch(r'  File "([^"\r\n]{1,32768})", line ([1-9][0-9]{0,5}), in ([A-Za-z_][A-Za-z_0-9]{0,79}|<module>)', line)
+        if frame:
+            path, number, function = frame.groups()
+            path = path.replace("\\", "/")
+            filename = path.rsplit("/", 1)[-1]
+            if filename in START_LOG_FILES and path.endswith("/amplifier_web/" + filename):
+                if len(frames) < 24:
+                    frames.append({"file": filename, "function": function if function in START_LOG_FUNCTIONS else None,
+                                   "line": int(number)})
+                else:
+                    limited = True
+        elif line and not line[0].isspace():
+            # Qualified class prefixes and message text are discarded together.
+            error = re.fullmatch(r'(?:[A-Za-z_][A-Za-z_0-9]*\.)*([A-Za-z_][A-Za-z_0-9]{0,79})(?::.*)?', line)
+            if error:
+                if len(kinds) < 8:
+                    kind = error.group(1)
+                    kinds.append(kind if kind in START_FAILURE_TYPES else "unknown")
+                else:
+                    limited = True
+            active = False
+    return {"status": "read" if raw else "empty", "bytes": len(raw), "frames": frames,
+            "errorTypes": kinds, "limited": limited}
+
+
+def retained_start_logs(home, spec):
+    """Read two existing private tails; never start a process or write a log."""
+    from amplifier_web import windows_files
+    scope = "retained startup logs; no original-attempt or cause attribution"
+    if spec is None:
+        return {"scope": scope, "status": "unavailable", "code": "registration-unverified"}
+    try:
+        if windows_files.address(spec.data_dir) != windows_files.address(home):
+            return {"scope": scope, "status": "unavailable", "code": "registration-unverified"}
+        with windows_files.directory(home / "config/services", owned_root=home, create=False) as pinned:
+            logs = {}
+            for owner, name in (("launcher-child", "task-launcher-output.log"), ("host", "task-output.log")):
+                try:
+                    logs[owner] = startup_log_projection(pinned.read_private(name, limit=START_LOG_LIMIT))
+                except FileNotFoundError:
+                    logs[owner] = {"status": "absent"}
+                except Exception as error:
+                    kind = type(error).__name__
+                    logs[owner] = {"status": "unreadable", "errorType": kind if kind in START_FAILURE_TYPES else "unknown"}
+        return {"scope": scope, "status": "observed", "logs": logs}
+    except FileNotFoundError:
+        return {"scope": scope, "status": "unavailable", "code": "directory-missing"}
+    except Exception as error:
+        kind = type(error).__name__
+        return {"scope": scope, "status": "unavailable", "code": "private-read-refused",
+                "errorType": kind if kind in START_FAILURE_TYPES else "unknown"}
 
 
 def later_start_observation(root, paths):
@@ -197,8 +274,12 @@ def later_start_observation(root, paths):
         code = answer.get("exitCode")
         if type(code) is int and -(2**31) <= code <= 2**32 - 1:
             result["serviceStatus"]["exitCode"] = code
+        logs = retained_start_logs(home, spec)
         after_task, after_spec = windows_service._read(home)
         after = windows_task_runtime.observe(after_spec) if after_spec else None
+        registration_same = bool(spec and after_spec == spec and before_task.get("xml") == after_task.get("xml"))
+        result["retainedStartupLogs"] = (logs if registration_same else
+            {"status": "unavailable", "code": "registration-changed"})
         same = bool(spec and after_spec == spec and before is not None and before == after
                     and before_task.get("xml") == after_task.get("xml")
                     and all(before_task.get(key) == after_task.get(key) for key in ("state", "instances")))
@@ -235,6 +316,8 @@ def prepare(args):
         chosen["ordinaryEntryOnly"] = True
         try:
             preflight = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py").preflight()
+            account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
+            preflight["certificateStoreReadable"] = True
         except BaseException as error:
             account.save("inno-entry-preflight.json", {"ok": False, **failure(error)})
             raise

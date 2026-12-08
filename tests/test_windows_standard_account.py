@@ -3278,6 +3278,21 @@ def test_windows_own_list_holds_the_certificate_only_when_windows_finds_it(case,
     assert asked == [(case.ROOTS, {"thumbprint": "0A1B2C3D4E5F60718293A4B5C6D7E8F900112233"})]
 
 
+def test_certificate_reader_uses_fixed_powershell_without_profile_or_input_in_command(case, monkeypatch, tmp_path):
+    windows = tmp_path / "Windows"
+    monkeypatch.setenv("SystemRoot", str(windows))
+    calls = []
+    monkeypatch.setattr(case, "execute", lambda argv, **kwargs: calls.append((argv, kwargs))
+                        or {"exitCode": 0, "json": {"found": 0}})
+    assert case.windows_root_has(THUMBPRINT) is False
+    argv, options = calls[0]
+    assert len(calls) == 1
+    assert argv[:-1] == [windows / "System32/WindowsPowerShell/v1.0/powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert case.base64.b64decode(argv[-1]).decode("utf-16-le") == case.ROOTS
+    assert options == {"stdin": json.dumps({"thumbprint": "".join(THUMBPRINT.split()).upper()}), "timeout": 120}
+
+
 @pytest.mark.parametrize("answer", [
     {"exitCode": 1, "json": None, "stdout": "", "stderr": "Cannot find path"},
     {"exitCode": 0, "json": None, "stdout": "", "stderr": ""}])
@@ -3308,7 +3323,8 @@ def test_certificate_query_refusal_retains_only_fixed_category_and_numeric_facts
 
 
 @pytest.mark.parametrize("stage,category,code", [
-    ("input", "invalid-argument", "argument"), ("enumerate", "object-not-found", "drive-not-found"),
+    ("input", "invalid-argument", "argument"), ("load-provider", "object-not-found", "unknown"),
+    ("enumerate", "object-not-found", "drive-not-found"),
     ("enumerate", "permission-denied", "access-denied"), ("serialize", "invalid-operation", "runtime"),
 ])
 def test_certificate_query_diagnostic_cannot_turn_a_failed_process_into_absence(case, monkeypatch, stage, category, code):
@@ -3345,6 +3361,12 @@ def test_certificate_query_catch_keeps_one_query_nonzero_and_no_private_error_fi
     # Native PowerShell execution stays with the existing hosted trial. This
     # checks the privacy and effect boundary of the exact script sent there.
     source = case.ROOTS
+    module = ('Import-Module -Name "$PSHOME\\Modules\\Microsoft.PowerShell.Security\\'
+              'Microsoft.PowerShell.Security.psd1" -ErrorAction Stop')
+    assert source.count("Import-Module") == 1
+    assert source.index("$stage = 'input'") < source.index("$stage = 'load-provider'") \
+        < source.index(module) < source.index("$stage = 'enumerate'")
+    assert all(lookup not in source for lookup in ("PSModulePath", "Install-Module", "New-PSDrive", "$PROFILE"))
     assert source.count("Get-ChildItem") == 1
     assert source.index("$stage = 'enumerate'") < source.index("Get-ChildItem") < source.index("} catch {")
     caught = source.split("} catch {", 1)[1]

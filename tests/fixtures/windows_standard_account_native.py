@@ -1049,6 +1049,10 @@ try {
   [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
   $stage = 'input'
   $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $stage = 'load-provider'
+  # Provider-qualified paths do not automatically import their module. Load
+  # Windows PowerShell's own provider, without a profile or module-path lookup.
+  Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -ErrorAction Stop
   $stage = 'enumerate'
   $found = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root' | Where-Object { $_.Thumbprint -eq $p.thumbprint })
   $stage = 'serialize'
@@ -1099,7 +1103,7 @@ def certificate_query_facts(value):
     detail = value.get("diagnostic")
     if isinstance(detail, dict):
         fields = {
-            "stage": {"initialize", "input", "enumerate", "serialize"},
+            "stage": {"initialize", "input", "load-provider", "enumerate", "serialize"},
             "category": {"object-not-found", "permission-denied", "security", "invalid-argument",
                          "invalid-data", "invalid-operation", "parser", "read", "resource-unavailable"},
             "code": {"item-not-found", "drive-not-found", "provider-not-found", "provider-invocation",
