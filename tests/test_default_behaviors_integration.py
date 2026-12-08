@@ -138,6 +138,25 @@ class DecisionCatalogPreparation:
         return self.evidence
 
 
+def offline_source_resolver(admitted, calls):
+    """Replace source transport while retaining Foundation's scoped admission."""
+    from amplifier_foundation.paths.resolution import ResolvedSource
+    from amplifier_foundation.sources.policy import admitted_source
+
+    async def resolve(self, uri, **kwargs):
+        scoped = admitted_source(uri, base_path=self.base_path, **kwargs)
+        if scoped is not None:
+            return scoped
+        if uri not in admitted:
+            pytest.fail(f"Unmapped source (network/cache fallback forbidden): {uri}")
+        active, root = admitted[uri]
+        assert active.exists(), active
+        calls.append(active)
+        return ResolvedSource(active_path=active, source_root=root)
+
+    return resolve
+
+
 @pytest.fixture
 def offline_defaults(tmp_path, monkeypatch):
     location = os.environ.get("UNIFIED_BEHAVIOR_REPOS")
@@ -194,7 +213,6 @@ def offline_defaults(tmp_path, monkeypatch):
 
     web = _installed("amplifier_web", "amplifier-unified")
     _installed("amplifier_foundation", "amplifier-foundation")
-    from amplifier_foundation.paths.resolution import ResolvedSource
     from amplifier_foundation.sources import SimpleSourceResolver
     from amplifier_web import builtin_behaviors
     from amplifier_web.host.config import HostConfig, merge
@@ -244,15 +262,7 @@ def offline_defaults(tmp_path, monkeypatch):
 
     calls = []
 
-    async def resolve(self, uri):
-        if uri not in admitted:
-            pytest.fail(f"Unmapped source (network/cache fallback forbidden): {uri}")
-        active, root = admitted[uri]
-        assert active.exists(), active
-        calls.append(active)
-        return ResolvedSource(active_path=active, source_root=root)
-
-    monkeypatch.setattr(SimpleSourceResolver, "resolve", resolve)
+    monkeypatch.setattr(SimpleSourceResolver, "resolve", offline_source_resolver(admitted, calls))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sequence = 0
@@ -290,6 +300,85 @@ def offline_defaults(tmp_path, monkeypatch):
         compose=compose, roots=roots, sources=sources, calls=calls,
         defaults=builtin_behaviors, workspace=workspace,
     )
+
+
+@pytest.fixture(params=["composition", "mount-binding", "mount-fallthrough"])
+def offline_resolver_case(tmp_path, monkeypatch, request):
+    """Exercise the real fixture wrappers without prepared external repositories."""
+    from amplifier_foundation.sources import SimpleSourceResolver
+
+    root = tmp_path / "module"
+    root.mkdir()
+    uri = "git+https://github.com/example/fixture@main"
+    mapped = root.as_uri()
+    calls = []
+    monkeypatch.setattr(SimpleSourceResolver, "resolve", offline_source_resolver(
+        {uri if request.param == "composition" else mapped: (root, root)}, calls))
+    if request.param != "composition":
+        path = Path(__file__).parent / "fixtures/default_mount_probe.py"
+        spec = importlib.util.spec_from_file_location("_offline_mount_wrapper", path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _settings, bindings = module.offline_sources(SimpleNamespace(sources={uri: mapped}), monkeypatch)
+        if request.param == "mount-binding":
+            bindings[uri] = (root, root)
+    return SimpleNamespace(uri=uri, root=root, calls=calls, kind=request.param,
+                           resolver=SimpleSourceResolver(cache_dir=tmp_path / "cache", base_path=tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_offline_resolver_keeps_unscoped_whitelist_and_argument_refusals(offline_resolver_case):
+    case = offline_resolver_case
+    resolved = await case.resolver.resolve(case.uri)
+    assert (resolved.active_path, resolved.source_root) == (case.root, case.root)
+    assert case.calls == ([] if case.kind == "mount-binding" else [case.root])
+    with pytest.raises(pytest.fail.Exception, match="Unmapped source"):
+        await case.resolver.resolve(case.uri.replace("@main", "@unmapped"))
+    with pytest.raises(ValueError, match="Unknown source admission purpose"):
+        await case.resolver.resolve(case.uri, purpose="unsupported")
+    with pytest.raises(TypeError):
+        await case.resolver.resolve(case.uri, unexpected_keyword=True)
+
+
+@pytest.mark.asyncio
+async def test_offline_resolver_retains_actual_package_admission_and_cached_refusal(
+    offline_resolver_case, tmp_path, monkeypatch,
+):
+    from amplifier_foundation.modules.activator import ModuleActivator
+    from amplifier_foundation.paths.resolution import ResolvedSource
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+
+    case = offline_resolver_case
+    attempts = []
+    allow_package = True
+
+    def admit(uri, *, base_path, purpose):
+        attempts.append((uri, base_path, purpose))
+        assert uri == case.uri
+        if purpose == "package" and not allow_package:
+            raise SourceResolutionDenied("Fixture package no longer admitted")
+        return ResolvedSource(active_path=case.root, source_root=case.root)
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    activator = ModuleActivator(cache_dir=tmp_path / "cache", base_path=tmp_path, install_deps=False)
+
+    async def no_install(*args, **kwargs):
+        pytest.fail("Offline fixture must not install dependencies")
+
+    monkeypatch.setattr(activator, "_install_dependencies", no_install)
+    with source_resolution_policy(admit):
+        assert (await case.resolver.resolve(case.uri)).active_path == case.root
+        assert await activator.activate("fixture", case.uri) == case.root
+        activated = set(activator._activated)
+        paths = list(sys.path)
+        allow_package = False
+        with pytest.raises(SourceResolutionDenied, match="no longer admitted"):
+            await activator.activate("fixture", case.uri)
+        assert activator._activated == activated
+        assert sys.path == paths
+    assert attempts == [(case.uri, tmp_path, purpose) for purpose in ("source", "package", "package")]
+    assert case.calls == []  # Scoped admission never falls through to offline transport.
 
 
 @pytest.mark.asyncio

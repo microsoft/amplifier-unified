@@ -359,6 +359,50 @@ async def test_collection_observes_exact_authored_selector_and_restores_resolver
     assert resolver.SimpleSourceResolver.resolve is ordinary
 
 
+@pytest.mark.asyncio
+async def test_collection_preserves_real_package_admission_and_cached_refusal(tmp_path, monkeypatch):
+    from amplifier_foundation.modules.activator import ModuleActivator
+    from amplifier_foundation.paths.resolution import ResolvedSource
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    from amplifier_foundation.sources.resolver import SimpleSourceResolver
+
+    root = tmp_path / 'source'; root.mkdir()
+    module = root / 'modules/example'; module.mkdir(parents=True)
+    (root / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': SHA, 'git_url': URL}))
+    authored = URI + '#subdirectory=modules/example'
+    selected = 'git+' + URL + '@' + SHA + '#subdirectory=modules/example'
+    overrides = validate_overrides([{'uri': URI, 'revision': SHA, 'reason': 'Exact build input'}])
+    records, calls = {}, []
+    package_allowed = False
+
+    def admit(uri, *, base_path, purpose):
+        calls.append((uri, base_path, purpose))
+        if purpose == 'package' and not package_allowed:
+            raise SourceResolutionDenied('No selected package wheel')
+        return ResolvedSource(active_path=module, source_root=root)
+
+    # Real activation adds its admitted path; keep that test-only change local.
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    resolver = SimpleSourceResolver(cache_dir=tmp_path / 'cache', base_path=tmp_path)
+    activator = ModuleActivator(cache_dir=tmp_path / 'cache', base_path=tmp_path, install_deps=False)
+    original = SimpleSourceResolver.resolve
+    with source_resolution_policy(admit), observe_sources(overrides, records, frozen=True):
+        assert (await resolver.resolve(authored)).active_path == module
+        with pytest.raises(SourceResolutionDenied, match='No selected package wheel'):
+            await activator.activate('tool-example', authored)
+        assert str(module) not in sys.path
+        package_allowed = True
+        assert await activator.activate('tool-example', authored) == module
+        package_allowed = False
+        with pytest.raises(SourceResolutionDenied, match='No selected package wheel'):
+            await activator.activate('tool-example', authored)  # Cached activation still admits.
+        with pytest.raises(ValueError, match='Unknown source admission purpose'):
+            await resolver.resolve(authored, purpose='unclassified')
+    assert SimpleSourceResolver.resolve is original
+    assert calls == [(selected, tmp_path, purpose) for purpose in ('source', 'package', 'package', 'package')]
+    assert records == {authored: {'uri': authored, 'revision': SHA, 'checkout': str(root)}}
+
+
 def wheel_row(name='demo', tag='py3-none-any', digest='1' * 64):
     filename = f'{name}-1.0-{tag}.whl'
     return {'name': name, 'version': '1.0', 'source': {'registry': 'https://pypi.org/simple'},

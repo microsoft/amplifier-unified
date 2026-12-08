@@ -234,17 +234,21 @@ def offline_sources(env, monkeypatch):
     """Preserve remote registry identity; extend only exact prepared bindings."""
     from amplifier_foundation.paths.resolution import ResolvedSource
     from amplifier_foundation.sources import SimpleSourceResolver
+    from amplifier_foundation.sources.policy import admitted_source
 
     original = SimpleSourceResolver.resolve  # The existing fixture's whitelist.
     manifests = {key: value for key, value in env.sources.items() if key.startswith("git+")}
     bindings = {}
 
-    async def resolve(resolver, uri):
+    async def resolve(resolver, uri, **kwargs):
+        scoped = admitted_source(uri, base_path=resolver.base_path, **kwargs)
+        if scoped is not None:
+            return scoped
         if uri in bindings:
             path, root = bindings[uri]
             assert path.exists() and path.resolve().is_relative_to(root.resolve()), uri
             return ResolvedSource(active_path=path, source_root=root)
-        return await original(resolver, manifests.get(uri, uri))
+        return await original(resolver, manifests.get(uri, uri), **kwargs)
 
     monkeypatch.setattr(SimpleSourceResolver, "resolve", resolve)
     sources = {key: key for key in manifests}
