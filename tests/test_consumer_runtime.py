@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from amplifier_web.consumer_bundles import manifest_digest
-from amplifier_web.consumer_runtime import load_runtime, source_identity
+from amplifier_web.consumer_runtime import load_runtime, source_identity, source_scope
 from amplifier_web.runtime_preparation import preparation_scope
 
 
@@ -53,6 +53,86 @@ def bundle(tmp_path, *, unversioned=False):
                 "build_inputs": {"wheels": [wheel]}}
     (payload / "bundle.json").write_text(json.dumps(manifest))
     return payload, uri
+
+
+def reseal(payload):
+    """Capture the fixture's changed source bytes as a new immutable selection."""
+    manifest = json.loads((payload / "bundle.json").read_text())
+    manifest["files"] = []
+    for path in sorted(payload.rglob("*")):
+        if path.is_file() and path != payload / "bundle.json":
+            mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+            path.chmod(mode)
+            manifest["files"].append({"path": path.relative_to(payload).as_posix(),
+                "size": path.stat().st_size, "mode": mode,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    (payload / "bundle.json").write_text(json.dumps(manifest))
+
+
+@pytest.fixture
+def no_source_preparation(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Bundled preparation attempted a subprocess or installer")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "check_output", forbidden)
+    for name, kind in (("file", "File"), ("git", "Git"), ("http", "Http"), ("zip", "Zip")):
+        module = __import__("amplifier_foundation.sources." + name, fromlist=["x"])
+        monkeypatch.setattr(getattr(module, kind + "SourceHandler"), "resolve", forbidden)
+
+
+@pytest.mark.parametrize("external_module", [False, True])
+async def test_behavior_from_a_cli_project_prepares_without_its_cli_wheel(
+        tmp_path, monkeypatch, no_source_preparation, external_module):
+    """DTU/Evaluation shapes: real CLI project, content or external modules only."""
+    from amplifier_foundation import BundleRegistry
+
+    payload, uri = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    sources["sources"][0]["packages"] = []
+    root = payload / sources["sources"][0]["root"]
+    (root / "pyproject.toml").write_text(
+        '[project]\nname="packaged-example"\nversion="1.0.0"\n'
+        'dependencies=["unrelated-cli-dependency"]\n'
+        '[project.scripts]\nunrelated-cli="packaged_example:main"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n')
+    if external_module:
+        module_uri = "git+https://github.com/example/external-tool@main"
+        module_root = payload / ("runtime/sources/" + "d" * 24)
+        module_root.mkdir()
+        (module_root / "pyproject.toml").write_text(
+            '[project]\nname="packaged-tool"\nversion="1.0.0"\ndependencies=[]\n')
+        (module_root / "tool.py").write_text("# Prepared module fixture; not imported\n")
+        (root / "bundle.md").write_text(
+            '---\nbundle:\n  name: packaged-example\ntools:\n'
+            f'  - module: tool-example\n    source: {module_uri}\n---\nIncluded context.\n')
+        wheel = {"name": "packaged-tool", "version": "1.0.0", "sha256": "e" * 64}
+        sources["sources"].append({"uri": module_uri, "revision": "d" * 40,
+            "root": module_root.relative_to(payload).as_posix(), "packages": [{
+                "path": ".", "name": wheel["name"], "version": wheel["version"],
+                "wheel_sha256": wheel["sha256"]}]})
+        manifest = json.loads((payload / "bundle.json").read_text())
+        manifest["build_inputs"]["wheels"].append(wheel)
+        (payload / "bundle.json").write_text(json.dumps(manifest))
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    previous_path = sys.path[:]
+    try:
+        with preparation_scope():
+            registry = BundleRegistry(home=tmp_path / "registry", strict=True,
+                                      persist=False, read_persisted=False)
+            loaded = await registry.load(uri)
+            prepared = await loaded.prepare(install_deps=False, strict=True,
+                                            cache_dir=tmp_path / "absent-cache")
+            assert prepared.bundle.name == "packaged-example"
+            assert str(root) not in sys.path and str(root / "src") not in sys.path
+            if external_module:
+                assert prepared.resolver.resolve("tool-example", module_uri).resolve() == module_root
+    finally:
+        sys.path[:] = previous_path
 
 
 
@@ -169,12 +249,103 @@ def test_consumer_launch_requires_both_selected_identity_and_immutable_policy(tm
             pytest.fail("Incomplete selection entered the worker")
 
 
-def test_source_package_without_a_prebuilt_wheel_is_rejected_before_handler_fallback(tmp_path):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_actual_package_without_a_prebuilt_wheel_refuses_even_without_installation(
+        tmp_path, no_source_preparation, cached):
+    from amplifier_foundation.modules import ModuleActivator
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+
     payload, uri = bundle(tmp_path)
     runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
     root = payload / runtime.sources[0]["root"]
-    # Changing the in-memory receipt alone must not admit an unbuilt package.
-    runtime.sources[0]["packages"] = []
-    from amplifier_foundation.sources.policy import SourceResolutionDenied
-    with pytest.raises(SourceResolutionDenied, match="selected wheel"):
-        runtime.admit(uri, base_path=root)
+    activator = ModuleActivator(cache_dir=tmp_path / "absent-cache", strict=True, install_deps=False)
+    previous_path = sys.path[:]
+    try:
+        with source_resolution_policy(runtime.admit):
+            if cached:
+                assert await activator.activate("tool-example", uri) == root
+            runtime.sources[0]["packages"] = []
+            # Content remains readable; an actual package cannot reuse that admission.
+            assert runtime.admit(uri, base_path=root).active_path == root
+            before_refusal = sys.path[:]
+            with pytest.raises(SourceResolutionDenied, match="selected wheel"):
+                await activator.activate("tool-example", uri)
+            assert sys.path == before_refusal
+    finally:
+        sys.path[:] = previous_path
+
+
+@pytest.mark.parametrize("field,value", [("wheel_sha256", "f" * 64), ("version", "2.0.0")])
+def test_mismatched_package_wheel_binding_refuses_before_preparation(tmp_path, field, value):
+    payload, _ = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    sources["sources"][0]["packages"][0][field] = value
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    reseal(payload)
+    with pytest.raises(ValueError, match="differs from installed wheel selection"):
+        load_runtime(payload, expected_sha256=manifest_digest(payload))
+
+
+@pytest.mark.parametrize("source_form", ["relative", "git"])
+@pytest.mark.parametrize("root_wheel", [False, True])
+async def test_contained_module_requires_its_root_package_in_packaged_snapshots(
+        tmp_path, no_source_preparation, source_form, root_wheel):
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+
+    payload, uri = bundle(tmp_path)
+    sources = json.loads((payload / "runtime/sources.json").read_text())
+    source = sources["sources"][0]
+    root = payload / source["root"]
+    module = root / "modules/tool"
+    module.mkdir(parents=True)
+    (module / "pyproject.toml").write_text(
+        '[project]\nname="nested-tool"\nversion="1.0.0"\ndependencies=[]\n')
+    (module / "tool.py").write_text("# Module relies on its bundle's root package\n")
+    module_uri = "./modules/tool" if source_form == "relative" else uri + "#subdirectory=modules/tool"
+    (root / "bundle.md").write_text(
+        f'---\nbundle:\n  name: packaged-example\ntools:\n'
+        f'  - module: tool-example\n    source: {module_uri}\n---\n')
+    wheel = {"name": "nested-tool", "version": "1.0.0", "sha256": "e" * 64}
+    if not root_wheel:
+        source["packages"] = []
+    source["packages"].append({"path": "modules/tool", "name": wheel["name"],
+                               "version": wheel["version"], "wheel_sha256": wheel["sha256"]})
+    (payload / "runtime/sources.json").write_text(json.dumps(sources))
+    manifest = json.loads((payload / "bundle.json").read_text())
+    manifest["build_inputs"]["wheels"].append(wheel)
+    (payload / "bundle.json").write_text(json.dumps(manifest))
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    original_path = sys.path[:]
+    try:
+        with source_resolution_policy(runtime.admit):
+            loaded = await BundleRegistry(home=tmp_path / "registry", strict=True,
+                persist=False, read_persisted=False).load(uri)
+            if root_wheel:
+                prepared = await loaded.prepare(install_deps=False, strict=True,
+                                                cache_dir=tmp_path / "absent-cache")
+                assert prepared.resolver.get_module_source("tool-example") == str(module)
+            else:
+                with pytest.raises(SourceResolutionDenied, match="selected wheel"):
+                    await loaded.prepare(install_deps=False, strict=True,
+                                         cache_dir=tmp_path / "absent-cache")
+                assert sys.path == original_path
+    finally:
+        sys.path[:] = original_path
+
+
+@pytest.mark.parametrize("version", [1, 3])
+def test_packaged_worker_requires_purpose_aware_foundation_policy(tmp_path, monkeypatch, version):
+    from amplifier_foundation.sources import policy
+
+    payload, _ = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(policy, "SOURCE_RESOLUTION_POLICY_VERSION", version)
+    monkeypatch.setattr(policy, "source_resolution_policy",
+                        lambda *args: pytest.fail("Incompatible policy entered"))
+    with pytest.raises(RuntimeError, match="compatible Foundation source policy"):
+        with source_scope():
+            pytest.fail("Incompatible packaged worker started")

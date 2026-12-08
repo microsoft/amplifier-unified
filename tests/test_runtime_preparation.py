@@ -63,6 +63,29 @@ asyncio.run(main())
                                "policy": "foundation-dependency-installation"}}}
 
 
+def test_qualified_private_runtime_needs_no_packaged_source_policy(monkeypatch):
+    """Older qualified environments keep install denial without new bundle APIs."""
+    from amplifier_web.consumer_runtime import source_scope
+    from amplifier_foundation.modules import DependencyInstallationDenied
+    from amplifier_foundation.modules.install_policy import assert_installation_allowed
+
+    monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
+    original = builtins.__import__
+    def imported(name, *args, **kwargs):
+        if name == "amplifier_foundation.sources.policy":
+            pytest.fail("Private qualified reuse consulted a packaged policy API")
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", imported)
+    with preparation_scope() as report, source_scope() as packaged:
+        assert packaged is None
+        assert report["runtimePreparation"]["dependencyInstallation"] is False
+        assert "sourceResolution" not in report["runtimePreparation"]
+        with pytest.raises(DependencyInstallationDenied):
+            assert_installation_allowed(sys.executable)
+
+
 @pytest.mark.parametrize("value", ["", "0"])
 def test_default_preparation_does_not_require_policy_support(monkeypatch, value):
     monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", value)

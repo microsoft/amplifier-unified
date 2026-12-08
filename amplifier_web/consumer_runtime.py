@@ -170,12 +170,14 @@ class PackagedRuntime:
         if actual != set(wanted):
             raise ValueError("Packaged runtime source is incomplete")
 
-    def admit(self, uri: str, *, base_path: Path):
-        """Foundation's context-local source admission callback; never fallback."""
+    def admit(self, uri: str, *, base_path: Path, purpose: str = "source"):
+        """Verify content, and require its selected wheel for package activation."""
         from amplifier_foundation.paths.resolution import ResolvedSource, parse_uri, strip_uri_drive_prefix
         from amplifier_foundation.sources.policy import SourceResolutionDenied
 
         try:
+            if purpose not in ("source", "package"):
+                raise ValueError("Unknown packaged source admission purpose")
             selected = None
             if uri.startswith("git+"):
                 base, suffix = source_identity(uri)
@@ -227,9 +229,11 @@ class PackagedRuntime:
             active = active.resolve(strict=True)
             if not active.is_relative_to(root) or not source_root.is_relative_to(root):
                 raise ValueError("Source escaped its packaged root")
-            # Snapshot modules must have a matching prebuilt distribution. A
-            # source tree alone must never become an implicit build request.
-            if selected:
+            # Reading bundle metadata from an application repository does not
+            # activate that application's Python package. Foundation requests
+            # package admission only for actual modules and their needed roots,
+            # including cached/prepared paths and install_deps=False.
+            if selected and purpose == "package":
                 for parent in (active if active.is_dir() else active.parent, *active.parents):
                     if not parent.is_relative_to(root):
                         break
@@ -245,6 +249,7 @@ class PackagedRuntime:
                             if not any(p["path"] == relative for p in selected["packages"]):
                                 raise ValueError("Source package has no selected wheel")
                         break
+            if selected:
                 self._verify_tree(root)
             else:
                 # Host-selected components come from installed wheels. Check
@@ -335,7 +340,7 @@ def source_scope():
     if not folder or not digest or os.environ.get("AMPLIFIER_RUNTIME_IMMUTABLE") != "1":
         raise ValueError("Incomplete trusted consumer-runtime launch selection")
     from amplifier_foundation.sources.policy import SOURCE_RESOLUTION_POLICY_VERSION, source_resolution_policy
-    if SOURCE_RESOLUTION_POLICY_VERSION != 1:
+    if SOURCE_RESOLUTION_POLICY_VERSION != 2:
         raise RuntimeError("Packaged runtime requires compatible Foundation source policy")
     runtime = load_runtime(Path(folder), expected_sha256=digest)
     with source_resolution_policy(runtime.admit):

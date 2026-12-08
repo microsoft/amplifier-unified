@@ -355,7 +355,7 @@ async def prepare_cli(root, inputs, digest):
             raise ValueError('CLI resource is outside prepared inputs: '+str(path))
         return path, max(matches, key=lambda base: len(base.parts))
 
-    def admit(uri, *, base_path):
+    def admit(uri, *, base_path, purpose="source"):
         try:
             parsed = parse_uri(uri)
             if parsed.is_git:
