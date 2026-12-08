@@ -165,8 +165,9 @@ def test_invalid_baseline_cannot_reach_guest(tmp_path, monkeypatch, fault):
 
 
 @pytest.mark.parametrize("lifecycle_fails", [False, True])
-@pytest.mark.parametrize("configured", [False, True])
-def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(tmp_path, monkeypatch, lifecycle_fails, configured):
+@pytest.mark.parametrize("configured,upgrade_closure_only", [(False, False), (True, False), (True, True), (False, True)])
+def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(
+        tmp_path, monkeypatch, lifecycle_fails, configured, upgrade_closure_only):
     older = {"revision": "a" * 40, "version": "0.134.2", "sha256": "1" * 64,
              "manifestSha256": "2" * 64, "archive": str(tmp_path / "older.zip")}
     newer = {"revision": "b" * 40, "version": "0.138.0", "sha256": "3" * 64,
@@ -192,6 +193,11 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
                "externalNetworkBlocked": True,
                "manifestSha256": newer["manifestSha256"], "retainedStateEqual": True,
                "temporaryStateRemoved": True, "dependencyInstallCount": 0}
+    if upgrade_closure_only:
+        success.update(upgradeClosureOnly=True,
+            repair={"status": "not-run", "reason": "upgrade-closure-only"},
+            unusedCopyRetirement={"status": "not-run", "reason": "upgrade-closure-only"})
+        closure["upgradeClosureOnly"] = True
     resource = {"kind": "owned-consumer-installation-trial", "home": "/home/owned", "uid": 20071,
                 "taskId": "c" * 32}
     calls = []
@@ -209,7 +215,13 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     def qualify():
         return fixture.qualify(baseline_artifact=tmp_path, artifact=tmp_path,
             receipt={**newer, "delivery": newer}, home="/home/owned", user="owned",
-            resource=resource, linux=linux, decoded=lambda value: value, output=tmp_path)
+            resource=resource, linux=linux, decoded=lambda value: value, output=tmp_path,
+            upgrade_closure_only=upgrade_closure_only)
+    if upgrade_closure_only and not configured:
+        with pytest.raises(ValueError, match="exact producer configuration"):
+            qualify()
+        assert not calls
+        return
     if lifecycle_fails:
         with pytest.raises(RuntimeError) as raised:
             qualify()
@@ -233,6 +245,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
     assert observed["successfulServiceUpdate"] == success
     managed = next(args for args, label in calls if label == "sealed-service-update")
     assert managed[:5] == ["runuser", "--user", "owned", "--", "env"]
+    assert ("--upgrade-closure-only" in managed) is upgrade_closure_only
     assert stage["python"] not in " ".join(managed)
     assert root + "/app/updates/" not in " ".join(managed)
     assert "/home/owned/sealed-update/controller/python/bin/python3.13" in managed
@@ -255,6 +268,7 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(t
         assert probe[probe.index("--configuration-sha256") + 1] == configuration_sha
         assert probe[probe.index("--linux-host-network-namespace") + 1] == "net:[123]"
         assert probe[probe.index("--phase") + 1] == "configuration-closure"
+        assert ("--upgrade-closure-only" in probe) is upgrade_closure_only
         assert labels.index("sealed-upgrade-configuration") > labels.index("sealed-service-update-result")
         assert observed["configurationClosureAfterUpgrade"] == closure
         copied = [args[-1] for args, label in calls if label.startswith("update-copy-")]
@@ -274,7 +288,7 @@ def service_fixture():
     return module
 
 
-def closure_case(tmp_path, monkeypatch, fault=None):
+def closure_case(tmp_path, monkeypatch, fault=None, upgrade_closure_only=False):
     from amplifier_web import application_generations, consumer_installation
     module = service_fixture()
     import consumer_linux_network
@@ -288,7 +302,7 @@ def closure_case(tmp_path, monkeypatch, fault=None):
     _, configuration_sha = declare_configuration(root.parent.parent, "a" * 40)
     args = SimpleNamespace(resource=tmp_path / "resource.json", stage=tmp_path / "stage.json", output=output,
         configuration=root.parent.parent / "runtime-configuration.json", configuration_sha256=configuration_sha,
-        linux_host_network_namespace="net:[123]")
+        linux_host_network_namespace="net:[123]", upgrade_closure_only=upgrade_closure_only)
     stage = {"root": str(root), "source": "a" * 40, "version": "0.142.6", "generation": "b" * 32,
         "delivery": {"manifestSha256": "c" * 64, "target": fixture.TARGET},
         "waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
@@ -298,6 +312,14 @@ def closure_case(tmp_path, monkeypatch, fault=None):
         "generation": stage["generation"], "before": retained, "after": retained,
         "stableSettlement": {"ok": True}, "repair": {"ok": True},
         "cleanup": {"ownedServiceStopped": True, "unitAbsent": True}}
+    if upgrade_closure_only:
+        previous.update(upgradeClosureOnly=True,
+            repair={"status": "not-run", "reason": "upgrade-closure-only"},
+            unusedCopyRetirement={"status": "not-run", "reason": "upgrade-closure-only"})
+    if fault == "scope": previous["upgradeClosureOnly"] = not upgrade_closure_only
+    if fault == "repair": previous["repair"] = {}
+    if fault == "retirement" and upgrade_closure_only: previous["unusedCopyRetirement"] = {"ok": True}
+    if fault == "cleanup": previous["cleanup"]["ownedServiceStopped"] = False
     if fault == "unsettled": previous["stableSettlement"]["ok"] = False
     module.write(output / "result.json", previous)
     python = root / "bootstrap/python/bin/python3.13"
@@ -361,8 +383,9 @@ def closure_case(tmp_path, monkeypatch, fault=None):
     return module, args, root, settings, calls
 
 
-def test_post_upgrade_closure_uses_stable_payload_and_cleans_only_temporary_declarations(tmp_path, monkeypatch):
-    module, args, root, settings, calls = closure_case(tmp_path, monkeypatch)
+@pytest.mark.parametrize("upgrade_closure_only", [False, True])
+def test_post_upgrade_closure_uses_stable_payload_and_cleans_only_temporary_declarations(tmp_path, monkeypatch, upgrade_closure_only):
+    module, args, root, settings, calls = closure_case(tmp_path, monkeypatch, upgrade_closure_only=upgrade_closure_only)
     environment = dict(os.environ)
     original = settings.read_bytes()
     result = module.configuration_closure(args)
@@ -375,21 +398,25 @@ def test_post_upgrade_closure_uses_stable_payload_and_cleans_only_temporary_decl
     assert result["workerCheckpointContinuityTested"] is False
     assert result["configurationClosure"]["providerAuthenticationTested"] is False
     assert result["dependencyInstallCount"] == 0
+    assert result["upgradeClosureOnly"] is upgrade_closure_only
     assert json.loads((args.output / "configuration-closure/result.json").read_bytes()) == result
 
 
-@pytest.mark.parametrize("fault", ["unsettled", "payload", "pointer", "interpreter", "network", "digest", "retained"])
-def test_post_upgrade_closure_refuses_unbound_or_changed_inputs_before_import(tmp_path, monkeypatch, fault):
-    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault)
+@pytest.mark.parametrize("upgrade_closure_only", [False, True])
+@pytest.mark.parametrize("fault", ["unsettled", "payload", "pointer", "interpreter", "network", "digest", "retained",
+                                   "scope", "repair", "cleanup"])
+def test_post_upgrade_closure_refuses_unbound_or_changed_inputs_before_import(tmp_path, monkeypatch, fault, upgrade_closure_only):
+    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault, upgrade_closure_only)
     with pytest.raises((ValueError, RuntimeError)):
         module.configuration_closure(args)
     assert not calls
     assert not (args.output / "configuration-closure").exists()
 
 
+@pytest.mark.parametrize("upgrade_closure_only", [False, True])
 @pytest.mark.parametrize("fault", ["helper", "settings", "settings-identity", "late-pointer", "late-installation", "install"])
-def test_post_upgrade_closure_preserves_failure_and_checks_state_after_temporary_cleanup(tmp_path, monkeypatch, fault):
-    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault)
+def test_post_upgrade_closure_preserves_failure_and_checks_state_after_temporary_cleanup(tmp_path, monkeypatch, fault, upgrade_closure_only):
+    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, fault, upgrade_closure_only)
     environment = dict(os.environ)
     with pytest.raises((ValueError, RuntimeError)) as raised:
         module.configuration_closure(args)
@@ -879,3 +906,108 @@ def test_baseline_is_checked_before_creating_or_starting_any_distro(tmp_path, mo
         boot.main(tmp_path / "output", host_artifact=tmp_path / "missing-candidate",
                   baseline_artifact=tmp_path / "missing-baseline")
     assert not (tmp_path / "output").exists()
+
+
+def test_upgrade_only_closure_refuses_a_claimed_retirement_pass(tmp_path, monkeypatch):
+    module, args, _, _, calls = closure_case(tmp_path, monkeypatch, "retirement", True)
+    with pytest.raises(ValueError, match="actual service update"):
+        module.configuration_closure(args)
+    assert not calls
+
+
+@pytest.mark.parametrize("fault", [None, "unmanaged", "retained", "inactive", "cleanup", "full-mode"])
+def test_upgrade_only_service_keeps_settlement_and_cleanup_without_repair_or_restart(tmp_path, monkeypatch, fault):
+    from amplifier_web import application_generations, consumer_installation, consumer_runtime, deployment_service
+    module = service_fixture()
+    root = tmp_path / "sealed-update/result/installed"
+    root.mkdir(parents=True)
+    controller = root.parent.parent / "controller"
+    installer = root.parent.parent / "installer.run"
+    installer.write_bytes(b"original fixture installer, never executed")
+    installer.chmod(0o400)
+    # This is orchestration of the Linux guest, including when collected on
+    # Windows; real guest ownership remains the unchanged native boundary.
+    monkeypatch.setattr(module.os, "getuid", lambda: installer.stat().st_uid, raising=False)
+    args = SimpleNamespace(resource=tmp_path / "resource.json", stage=tmp_path / "stage.json",
+        installer=installer, installer_sha256=fixture.sha(installer), output=root.parent / "service-update",
+        upgrade_closure_only=fault != "full-mode")
+    stage = {"root": str(root), "source": "a" * 40, "version": "0.142.6", "generation": "b" * 32,
+        "baselineSource": "c" * 40, "baselineVersion": "0.138.12",
+        "delivery": {"manifestSha256": "d" * 64, "target": fixture.TARGET},
+        "waitingQueue": {"support": "absent-in-baseline", "preservation": "absence"}}
+    module.write(args.stage, stage)
+    before = {"session": {"interruptionRevision": 1}, "dataIdentity": "retained-identity"}
+    record = {"version": stage["baselineVersion"], "revision": stage["baselineSource"],
+        "launcher": str(root / "bin/amplifier-unified")}
+    unit = tmp_path / ".config/systemd/user/amplifier-unified.service"
+    monkeypatch.setattr(module, "guarded", lambda path: {"home": str(tmp_path)})
+    monkeypatch.setattr(module.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(module, "sys", SimpleNamespace(executable=str(controller / "python/bin/python3.13")))
+    monkeypatch.setattr(module, "read", lambda path, **kwargs: Path(path).read_bytes())
+    monkeypatch.setattr(module, "Host", lambda home: SimpleNamespace(home=home))
+    snapshots = iter([before, {**before, "changed": True} if fault == "retained" else before])
+    monkeypatch.setattr(module, "snapshot", lambda *a: next(snapshots))
+    monkeypatch.setattr(consumer_runtime, "load_runtime", lambda *a, **k: SimpleNamespace(
+        manifest={"target": fixture.TARGET, "source": stage["source"], "version": stage["version"]}))
+    monkeypatch.setattr(consumer_installation, "record", lambda home: record)
+    verified = []
+    monkeypatch.setattr(consumer_installation, "baseline_runtime", lambda home: verified.append(home))
+    monkeypatch.setattr(application_generations, "active", lambda home: None)
+    managed_reads = []
+    def managed(home):
+        managed_reads.append(home)
+        return fault != "unmanaged" or len(managed_reads) > 1
+    monkeypatch.setattr(deployment_service, "managed", managed)
+    monkeypatch.setattr(module, "failure_diagnostics", lambda *a: None)
+    def settled(*a):
+        return ({"version": stage["version"], "revision": stage["source"], "dataIdentity": "retained-identity"},
+                {"applicationResult": {"phase": "restart-ack"}}, {"id": "e" * 32}, True)
+    monkeypatch.setattr(module, "wait_for_settlement", settled)
+    def full_path(*a):
+        assert fault == "full-mode", "Narrow mode must not enter repair or unused-copy handling"
+        raise RuntimeError("full repair path reached")
+    monkeypatch.setattr(application_generations, "directory", full_path)
+    monkeypatch.setattr(consumer_installation, "repair_folder", full_path)
+    monkeypatch.setattr(module, "damage_owned_program", lambda *a: pytest.fail("No deliberate damage"))
+    monkeypatch.setattr(module, "wait_for_retirement", lambda *a: pytest.fail("No retirement wait"))
+    commands = []
+    def run(arguments, **kwargs):
+        commands.append(arguments)
+        stdout = ""
+        if arguments[-3:] == ["service", "install", "--json"]:
+            unit.parent.mkdir(parents=True)
+            unit.write_text("owned fixture unit")
+        elif arguments[-2:] == ["service", "stop"]:
+            pass
+        elif arguments[-2:] == ["service", "uninstall"]:
+            unit.unlink()
+        elif arguments[:3] == ["systemctl", "--user", "show"]:
+            if arguments[-1] == "--property=ActiveState,MainPID,InvocationID":
+                stdout = ("ActiveState=inactive\nMainPID=0\n" if fault == "inactive" else
+                          "ActiveState=active\nMainPID=321\nInvocationID=owned\n")
+            else:
+                stdout = ("ActiveState=active\nMainPID=321\n" if fault == "cleanup" else
+                          "ActiveState=inactive\nMainPID=0\n")
+        else:
+            pytest.fail("No other service action or installer run is allowed")
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+    monkeypatch.setattr(module.subprocess, "run", run)
+    if fault:
+        with pytest.raises((ValueError, RuntimeError)):
+            module.main(args)
+        result = json.loads((args.output / "result.json").read_bytes())
+        assert result["ok"] is False
+    else:
+        result = module.main(args)
+        assert result["ok"] and result["upgradeClosureOnly"]
+        assert result["before"] == result["after"] == before
+        assert result["stableSettlement"]["ok"] and verified == [root / "app"]
+        for name in ("repair", "unusedCopyRetirement"):
+            assert result[name] == {"status": "not-run", "reason": "upgrade-closure-only"}
+        assert [args[-2:] for args in commands if args[-2:] == ["service", "stop"]] == [["service", "stop"]]
+    assert not any("start" in args or "--repair" in args for args in commands)
+    assert unit.exists() is (fault == "cleanup")
+    if fault != "cleanup":
+        assert result["cleanup"] == {"ownedServiceStopped": True, "unitAbsent": True}
+    else:
+        assert "cleanupError" in result
