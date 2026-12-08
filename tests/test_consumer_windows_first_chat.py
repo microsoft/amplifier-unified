@@ -89,6 +89,11 @@ def subject(tmp_path, monkeypatch, request):
         if mode['value'] == 'wrong-source':
             result['source'] = 'b' * 40
         save(subject / 'first-chat-result.json', result)
+        if '--configuration' in argv:
+            save(subject / 'configuration-closure-result.json', {
+                'ok': mode['value'] != 'closure', 'payloadUnchanged': True, 'dependencyInstallCount': 0,
+                'configurationSha256': argv[argv.index('--configuration-sha256') + 1],
+                'manifestSha256': hashlib.sha256(raw).hexdigest()})
 
     helpers.owned_command = owned_command
     native = SimpleNamespace(firewall=firewall)
@@ -129,6 +134,27 @@ def test_worker_refuses_cross_architecture_before_any_owned_effect(subject, monk
     with pytest.raises(ValueError, match='exact sealed Windows payload'):
         s.module.run(s.payload, s.digest, s.output, archive=s.payload / 'original.zip', archive_sha256='c' * 64)
     assert not s.calls and not s.control.exists() and not s.output.exists()
+
+
+@pytest.mark.parametrize('problem', [None, 'digest', 'closure'])
+def test_bound_configuration_reaches_contained_worker_and_requires_separate_proof(subject, tmp_path, problem):
+    s = subject
+    path = tmp_path / 'configuration.json'; path.write_text('{"schema_version":1}')
+    digest = '0' * 64 if problem == 'digest' else hashlib.sha256(path.read_bytes()).hexdigest()
+    if problem == 'closure': s.mode['value'] = 'closure'
+    kwargs = dict(archive=s.payload / 'original.zip', archive_sha256='c' * 64,
+                  configuration=path, configuration_sha256=digest)
+    if problem:
+        with pytest.raises((ValueError, RuntimeError)):
+            s.module.run(s.payload, s.digest, s.output, **kwargs)
+        if problem == 'digest': assert not s.calls and not s.control.exists()
+        else: assert json.loads((s.control / 'result.json').read_text())['rulesRemoved'] is True
+        return
+    result = s.module.run(s.payload, s.digest, s.output, **kwargs)
+    worker = next(call for call in s.calls if call[0] == 'worker')
+    assert worker[1][-4:] == ['--configuration', str(path), '--configuration-sha256', digest]
+    assert result['configurationSha256'] == digest
+    assert 'configuration-closure-result.json' in result['retainedReceipts']
 
 
 @pytest.mark.parametrize('mode', ['partial-firewall', 'stage', 'worker', 'timeout', 'partial-proof', 'wrong-source'])

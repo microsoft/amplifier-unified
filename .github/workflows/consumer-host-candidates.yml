@@ -218,14 +218,31 @@ jobs:
           selected = validate_application_run(json.loads(Path('application-run-api.json').read_text()), source=os.environ['APPLICATION_SOURCE'], attempt=os.environ['APPLICATION_ATTEMPT'])
           Path('application-run.json').write_text(json.dumps(selected, indent=2) + '\n')
           PY
-      - name: Collect and freeze real Work source choices once
+      - name: Collect and freeze declared source choices once
         env:
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
         run: |
           uv pip install --system 'packaging==25.0'
+          configuration=()
+          python - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          name = 'components/consumer-runtime.configuration.json'
+          source = os.environ['GITHUB_SHA']
+          entries = subprocess.check_output(['git', 'ls-tree', '-z', source, '--', name]).split(b'\0')
+          entries = [entry for entry in entries if entry]
+          if entries:
+              if len(entries) != 1 or entries[0].split()[0:2] != [b'100644', b'blob']:
+                  raise SystemExit('Runtime configuration must be an ordinary committed JSON file')
+              raw = subprocess.check_output(['git', 'show', source + ':' + name])
+              Path(os.environ['RUNNER_TEMP'], 'runtime-configuration.json').write_bytes(raw)
+          PY
+          if [[ -f "$RUNNER_TEMP/runtime-configuration.json" ]]; then
+            configuration=(--configuration "$RUNNER_TEMP/runtime-configuration.json")
+          fi
           application=()
           if [[ -n "$APPLICATION_RUN" ]]; then test -f application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
           if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -234,6 +251,7 @@ jobs:
             ${{ runner.temp }}/frozen-consumer/frozen-sources.json
             ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
             ${{ runner.temp }}/frozen-consumer/producer-inputs.json
+            ${{ runner.temp }}/frozen-consumer/runtime-configuration.json
             ${{ runner.temp }}/frozen-consumer/application-run.json
             ${{ runner.temp }}/frozen-consumer/collection/collection.json
           if-no-files-found: error
@@ -385,12 +403,14 @@ jobs:
           if [[ "$EXPECTED_TARGET" == windows-aarch64 ]]; then native=(--native-prerequisites "$RUNNER_TEMP/consumer-native-prerequisites/native-prerequisites.json"); fi
           application=()
           if [[ -n "$APPLICATION_RUN" ]]; then test -f frozen-consumer/application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
+          configuration=()
+          if [[ -f frozen-consumer/runtime-configuration.json ]]; then configuration=(--configuration frozen-consumer/runtime-configuration.json); fi
           cache=()
           if [[ "$EXPECTED_TARGET" == windows-x86_64 && -n "$WINDOWS_WHEEL_CACHE_RUN" ]]; then
             cache_path=$(python -c 'from pathlib import Path; import os; rows=list((Path(os.environ["RUNNER_TEMP"])/"windows-wheel-cache").rglob("delivery")); assert len(rows)==1 and rows[0].is_dir(); print(rows[0])')
             cache=(--wheel-cache "$cache_path")
           fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
+          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
           if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
@@ -398,9 +418,14 @@ jobs:
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          configuration=()
+          configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","producer-inputs.json"))).get("configurationSha256") or "")')"
+          if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/native-consumer/runtime-configuration.json" ]]; then
+            configuration=(--configuration "$RUNNER_TEMP/native-consumer/runtime-configuration.json" --configuration-sha256 "$configuration_sha")
+          fi
           # Namespace lifetime is this child process only. The hosted runner and
           # its job transport keep their original network configuration.
-          sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
+          sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
       - name: Record selected Windows acceptance scope
         if: matrix.target == 'windows-x86_64'
         env:
@@ -421,14 +446,20 @@ jobs:
                          'publicAcceptance': False}, stream, indent=2)
           PY
       - name: Check the sealed Windows Work worker without installing a service
-        if: matrix.target == 'windows-aarch64' || (matrix.target == 'windows-x86_64' && !inputs.windows_installed_acceptance)
+        if: matrix.target == 'windows-aarch64' || matrix.target == 'windows-x86_64'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
           $candidate = Get-Content -LiteralPath (Join-Path $root 'candidate.json') -Raw | ConvertFrom-Json
           $payload = Join-Path $root 'host'
-          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --archive $candidate.archive --archive-sha256 $candidate.sha256 --output (Join-Path $root 'first-chat')
+          $configuration = @()
+          $configurationPath = Join-Path $root 'runtime-configuration.json'
+          $inputs = Get-Content -LiteralPath (Join-Path $root 'producer-inputs.json') -Raw | ConvertFrom-Json
+          if ($inputs.configurationSha256 -or (Test-Path -LiteralPath $configurationPath)) {
+            $configuration = @('--configuration', $configurationPath, '--configuration-sha256', $inputs.configurationSha256)
+          }
+          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --archive $candidate.archive --archive-sha256 $candidate.sha256 --output (Join-Path $root 'first-chat') @configuration
           if ($LASTEXITCODE -ne 0) { throw 'Sealed Windows worker or owned firewall cleanup failed; inspect original evidence.' }
       - name: Exercise native Windows installation and owned scheduled host
         if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance
@@ -482,8 +513,13 @@ jobs:
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          configuration=()
+          configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","producer-inputs.json"))).get("configurationSha256") or "")')"
+          if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/native-consumer/runtime-configuration.json" ]]; then
+            configuration=(--configuration "$RUNNER_TEMP/native-consumer/runtime-configuration.json" --configuration-sha256 "$configuration_sha")
+          fi
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
-          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
       - name: Retain original hosted definition readiness
         if: always() && matrix.target == 'windows-x86_64'
         shell: pwsh
@@ -511,6 +547,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/windows-acceptance-scope.json
             ${{ runner.temp }}/native-consumer/first-chat-control
             ${{ runner.temp }}/native-consumer/producer-inputs.json
+            ${{ runner.temp }}/native-consumer/runtime-configuration.json
             ${{ runner.temp }}/native-consumer/application-run.json
             ${{ runner.temp }}/native-consumer/collector-project/pyproject.toml
             ${{ runner.temp }}/native-consumer/collector-project/uv.lock
@@ -522,6 +559,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/inputs/wheel-receipts.json
             ${{ runner.temp }}/native-consumer/inputs/uv.lock
             ${{ runner.temp }}/native-consumer/first-chat/first-chat-result.json
+            ${{ runner.temp }}/native-consumer/first-chat/configuration-closure-result.json
             ${{ runner.temp }}/native-consumer/first-chat/local-browser-trust-result.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-before.json
             ${{ runner.temp }}/native-consumer/first-chat/payload-after.json

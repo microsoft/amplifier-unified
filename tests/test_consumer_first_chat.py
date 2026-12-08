@@ -1,5 +1,6 @@
 """Fixture protocol checks; real packaged-worker acceptance stays in its guest."""
 import asyncio
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
@@ -100,6 +101,87 @@ def test_packaged_cli_is_default_and_lifecycle_is_linux_only(probe, monkeypatch)
     monkeypatch.setattr('sys.platform', 'darwin')
     with pytest.raises(SystemExit):
         probe['arguments'](qualified)
+
+
+def test_declaration_requires_original_digest_before_fixture_effects(probe, tmp_path):
+    base = ['--payload', str(tmp_path / 'payload'), '--manifest-sha256', 'a' * 64, '--output', str(tmp_path / 'output')]
+    configuration = tmp_path / 'configuration.json'
+    configuration.write_text('{}')
+    with pytest.raises(SystemExit):
+        probe['arguments']([*base, '--configuration', str(configuration)])
+    args = probe['arguments']([*base, '--configuration', str(configuration), '--configuration-sha256', '0' * 64])
+    with pytest.raises(ValueError, match='producer binding'):
+        probe['packaged_main'](args)
+    assert not args.output.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('problem', [None, 'coverage', 'profile', 'installation', 'missing-wheel',
+                                  'foreign-package', 'missing-provider', 'missing-import'])
+async def test_declared_closure_collects_all_profiles_and_imports_without_provider_calls(probe, tmp_path, monkeypatch, problem):
+    import importlib.metadata
+    from amplifier_foundation.modules import batch as batch_module
+    from amplifier_foundation.modules.install_policy import installation_allowed
+    from amplifier_web import consumer_bundles, consumer_runtime
+    from amplifier_web.host import config as host_config, session
+    payload, shared, workspace, task = (tmp_path / name for name in ('payload', 'shared', 'workspace', 'task'))
+    for path in (payload, shared, workspace, task): path.mkdir()
+    package = 'amplifier-module-provider-example'
+    uri = 'git+https://github.com/example/provider@main'
+    configuration = {'schema_version': 1, 'profiles': ['work', 'anchors'],
+                     'providers': [{'module': 'provider-example', 'source': uri}],
+                     'behaviors': ['git+https://github.com/example/behavior@main#subdirectory=bundle.md']}
+    digest = 'a' * 64
+    runtime = SimpleNamespace(folder=payload, sha256=digest, local_roots=(),
+        manifest={'build_inputs': {'wheels': [] if problem == 'missing-wheel' else [
+            {'name': package, 'version': '1.0', 'sha256': 'b' * 64}]}},
+        sources=({'root': 'runtime/source', 'packages': [{'path': '.', 'name': package, 'wheel_sha256': 'b' * 64}]},))
+    selected, prepared, imported, validated = [], [], [], []
+    @contextmanager
+    def source_scope():
+        selected.append(True)
+        try: yield runtime
+        finally: selected.pop()
+    monkeypatch.setattr(consumer_runtime, 'source_scope', source_scope)
+    monkeypatch.setattr(host_config, 'load_config', lambda *_a, **_kw: SimpleNamespace())
+    def covered(current, config, profiles):
+        assert selected and current is runtime and profiles == configuration['profiles']
+        return None if problem == 'coverage' else [uri]
+    monkeypatch.setattr(consumer_runtime, 'configuration_references', covered)
+    monkeypatch.setattr(batch_module, 'DependencyBatch', lambda: SimpleNamespace(names={}, installed=False, install_count=0))
+    async def prepare(where, *, bundle, dependency_batch, profile_catalog, **kwargs):
+        assert where == workspace and selected and kwargs['global_only'] is True
+        assert installation_allowed() is False
+        assert json.loads((shared / 'settings.yaml').read_text())['config']['providers'] == configuration['providers']
+        assert not imported  # Composition finishes before any module import.
+        prepared.append(bundle)
+        profile_catalog[bundle] = {'complete': problem != 'profile', 'supportedLoop': True}
+        if problem != 'missing-provider': dependency_batch.names[package] = payload / 'runtime/source'
+        if problem == 'installation': dependency_batch.install_count = 1
+    monkeypatch.setattr(session, 'prepare_dependencies', prepare)
+    def imported_entry():
+        assert selected and prepared == configuration['profiles']
+        assert installation_allowed() is False
+        imported.append('provider-example')
+        def mount(*_args): pytest.fail('Provider authentication/mount must not run')
+        return mount
+    distribution = SimpleNamespace(metadata={'Name': package}, version='1.0',
+        locate_file=lambda _: tmp_path if problem == 'foreign-package' else payload / 'python/site-packages',
+        entry_points=[] if problem == 'missing-import' else [SimpleNamespace(group='amplifier.modules', name='provider-example', load=imported_entry)])
+    monkeypatch.setattr(importlib.metadata, 'distribution', lambda name: distribution)
+    monkeypatch.setattr(consumer_bundles, 'validate_bundle', lambda *_args, **_kwargs: validated.append(True))
+    call = probe['qualify_configuration'](configuration, 'c' * 64, shared, workspace, task, payload, digest)
+    if problem:
+        with pytest.raises(RuntimeError): await call
+    else:
+        report = await call
+        assert prepared == ['work', 'anchors'] and imported == ['provider-example']
+        assert report['packages'] == [{'name': package, 'version': '1.0'}]
+        assert report['dependencyInstallCount'] == 0 and report['behaviorCount'] == 1
+        assert report['providerAuthenticationTested'] is False and report['providerProtocolsTested'] is False
+    saved = json.loads((task / 'configuration-closure-result.json').read_text())
+    assert saved['ok'] is (problem is None) and saved['payloadUnchanged'] is True
+    assert saved['manifestSha256'] == digest and not selected and validated == [True]
 
 
 @pytest.fixture

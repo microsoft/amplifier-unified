@@ -84,6 +84,83 @@ def qualified_home(home, payload, digest, task, *, lifecycle=False):
 MARKER='Packaged Work completed this synthetic offline turn.'
 
 
+def configuration_tools():
+    import runpy
+    return runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/collect_consumer_inputs.py'))
+
+
+async def qualify_configuration(configuration, digest, shared, workspace, task, payload, manifest_sha256):
+    """Offline composition/import proof; no provider authentication or model call."""
+    import importlib.metadata
+    from packaging.utils import canonicalize_name
+    from amplifier_foundation.modules.batch import DependencyBatch
+    from amplifier_foundation.modules.install_policy import dependency_installation_policy
+    from amplifier_web.builtin_behaviors import DEFAULT_BEHAVIORS
+    from amplifier_web.consumer_bundles import validate_bundle
+    from amplifier_web.consumer_runtime import configuration_references, source_scope
+    from amplifier_web.host.config import load_config
+    from amplifier_web.host.session import prepare_dependencies
+    report = {'schemaVersion': 1, 'ok': False, 'configurationSha256': digest,
+              'manifestSha256': manifest_sha256, 'profiles': {}, 'packages': [], 'moduleImports': [],
+              'providerAuthenticationTested': False, 'providerProtocolsTested': False,
+              'scope': 'offline declared-source composition, dependency closure and module imports'}
+    try:
+        settings = configuration_tools()['configuration_settings'](configuration, DEFAULT_BEHAVIORS)
+        settings['config']['providers'] = [dict(row) for row in configuration['providers']]
+        (shared / 'settings.yaml').write_text(json.dumps(settings) + '\n')
+        with source_scope() as runtime, dependency_installation_policy(False):
+            if runtime is None or runtime.folder != payload or runtime.sha256 != manifest_sha256:
+                raise RuntimeError('Configuration proof requires the exact sealed source scope')
+            config = load_config(workspace, global_only=True)
+            if configuration_references(runtime, config, configuration['profiles']) is None:
+                raise RuntimeError('The sealed runtime does not cover the declared configuration')
+            batch = DependencyBatch()
+            for profile in configuration['profiles']:
+                await prepare_dependencies(workspace, bundle=profile, dependency_batch=batch,
+                    global_only=True, profile_catalog=report['profiles'])
+                facts = report['profiles'].get(profile, {})
+                if not facts.get('complete') or not facts.get('supportedLoop'):
+                    raise RuntimeError('A declared profile did not complete offline preparation')
+            if batch.installed or batch.install_count:
+                raise RuntimeError('Configuration proof attempted dependency installation')
+            selected = {row['name']: row for row in runtime.manifest['build_inputs']['wheels']}
+            for name, source in sorted(batch.names.items()):
+                name, source = canonicalize_name(name), Path(source).resolve()
+                wheel = selected.get(name)
+                captured = any(source == runtime.folder / row['root'] / package['path'] and package['name'] == name
+                               and package['wheel_sha256'] == (wheel or {}).get('sha256')
+                               for row in runtime.sources for package in row['packages'])
+                if not wheel or not (captured or any(source.is_relative_to(root) for root in runtime.local_roots)):
+                    raise RuntimeError('A required source package lacks its sealed wheel')
+                distribution = importlib.metadata.distribution(name)
+                if (canonicalize_name(distribution.metadata['Name']) != name
+                        or distribution.version != wheel['version']
+                        or not Path(distribution.locate_file('')).resolve().is_relative_to(payload / 'python')):
+                    raise RuntimeError('A required installed package differs from its sealed wheel')
+                report['packages'].append({'name': name, 'version': distribution.version})
+                for entry in distribution.entry_points:
+                    if entry.group == 'amplifier.modules':
+                        entry.load()  # Import the module; never call its mount/provider.
+                        report['moduleImports'].append(entry.name)
+            if any('amplifier-module-' + row['module'] not in batch.names
+                   or row['module'] not in report['moduleImports'] for row in configuration['providers']):
+                raise RuntimeError('A declared provider was not prepared and imported')
+        report.update(ok=True, dependencyInstallCount=0, behaviorCount=len(configuration['behaviors']))
+        return report
+    except BaseException as error:
+        report.update(errorType=type(error).__name__, error=str(error))
+        raise
+    finally:
+        try:
+            validate_bundle(payload, expected_sha256=manifest_sha256)
+            report['payloadUnchanged'] = True
+        except BaseException:
+            report['ok'] = False
+            raise
+        finally:
+            (task / 'configuration-closure-result.json').write_text(json.dumps(report, indent=2) + '\n')
+
+
 def write_synthetic_settings(shared, port):
     """Keep the original Work/OpenAI configuration independent of code indent."""
     import yaml
@@ -384,11 +461,15 @@ def arguments(argv=None):
     parser.add_argument('--payload',type=Path,required=True)
     parser.add_argument('--manifest-sha256',required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--configuration',type=Path,help='Exact producer feature declaration for additional offline closure proof')
+    parser.add_argument('--configuration-sha256',help='Original producer declaration digest')
     parser.add_argument('--qualified-home',type=Path,help='Existing canonical staged generation owner (Windows or Linux lifecycle)')
     parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
     parser.add_argument('--linux-host-network-namespace',help='Original namespace observed before unshare by the owning fixture')
     parser.add_argument('--lifecycle-wait',action='store_true',help='Linux HTTP wait/cancel proof with a controlled target; never installation or replacement')
     args=parser.parse_args(argv)
+    if bool(args.configuration) != bool(args.configuration_sha256):
+        parser.error('Configuration proof requires its exact producer digest')
     if args.lifecycle_wait and (sys.platform!='linux' or not args.qualified_home):
         parser.error('Lifecycle action proof requires an owned, qualified Linux generation')
     return args
@@ -396,6 +477,8 @@ def arguments(argv=None):
 
 def packaged_main(args):
     payload=args.payload.resolve(); digest=args.manifest_sha256; task=args.output.resolve()
+    configuration = (configuration_tools()['read_configuration'](args.configuration,
+                     expected_sha256=args.configuration_sha256) if getattr(args, 'configuration', None) else None)
     if args.lifecycle_wait and (args.payload.absolute()!=payload or args.output.absolute()!=task):
         raise ValueError('Lifecycle payload and output paths must not contain links or aliases')
     # Prove the maintained platform boundary, not just one failed website request.
@@ -456,6 +539,8 @@ def packaged_main(args):
         with socket.create_connection(('1.1.1.1',443),timeout=1): pass
     except OSError: network_blocked=True
     if not network_blocked: raise RuntimeError('Run only in the isolated network namespace')
+    closure = (asyncio.run(qualify_configuration(configuration, args.configuration_sha256,
+               shared, workspace, task, payload, digest)) if configuration is not None else None)
     inference=InferenceFixture(held=args.lifecycle_wait).start()
     requests=inference.requests
     server=inference.server
@@ -470,6 +555,9 @@ def packaged_main(args):
         await app.dispatch('session.create',{'workspace':str(workspace),'bundle':'work'})
         session=app._session()
         events=[];done=asyncio.Event();start=time.monotonic(); result={}
+        if closure is not None:
+            result['configurationClosure'] = {'ok': closure['ok'], 'configurationSha256': args.configuration_sha256,
+                                               'scope': closure['scope']}
         async def emit(kind,data):
             events.append({'type':kind,**data})
             await app.on_runtime_event(kind,data)

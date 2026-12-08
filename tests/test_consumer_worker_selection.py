@@ -78,9 +78,14 @@ def test_standard_profile_allows_provider_settings_without_installation(selectio
 
 
 @pytest.mark.parametrize('placement', ['provider', 'override'])
-def test_included_connection_source_does_not_trigger_package_resolution(selection, placement):
+@pytest.mark.parametrize('composed', [False, True])
+def test_included_connection_source_does_not_trigger_package_resolution(selection, placement, composed):
     manager, selected, _, config = selection
     uri = 'git+https://example.invalid/provider-openai@main'
+    if composed:
+        uri = 'git+https://example.invalid/provider-openai@' + 'b'*40
+        selected.manifest = {'composition': {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                                            'runtimeInputSha256': 'c'*64}}
     selected.sources = [{'uri': uri}]
     admitted = []
     selected.admit = lambda reference, **kw: admitted.append(reference)
@@ -113,14 +118,14 @@ def test_damaged_included_connection_source_cannot_fall_back_to_network(selectio
     {'overrides': {'openai': {'source': 'git+https://example.invalid/custom@main'}}},
     {'bundle': {'app': ['/custom/behavior.yaml']}},
 ])
-def test_extension_sources_keep_the_ordinary_preparation_owner(selection, settings):
+def test_uncaptured_sources_do_not_select_the_packaged_worker(selection, settings):
     manager, _, _, config = selection
     config.settings = settings
     session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
     assert manager._consumer_runtime(None, home=manager.home, session=session) is None
 
 
-def test_edited_session_keeps_its_ordinary_preparation(selection):
+def test_uncaptured_session_edit_does_not_select_the_packaged_worker(selection):
     manager, _, _, _ = selection
     folder = manager.home / 'sessions/chat'
     folder.mkdir(parents=True)

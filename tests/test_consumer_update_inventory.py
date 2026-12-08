@@ -1,4 +1,4 @@
-"""Sealed inventory uses verified installed commits without hiding new versions.
+"""Older sealed consumers keep their identities without online component builds.
 
 The real archive validation, generation receipt and serving-runtime reader run
 here. Process qualification uses the existing synthetic candidate runner; this
@@ -47,19 +47,22 @@ async def test_four_included_sources_have_their_installed_commits_and_no_missing
     rows = classify(packaged)
     assert len(rows) == 4
     assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
-    assert all(row['kind'] == 'included source' and row['eligible']
-               and row['status'] == 'not_checked' and not row.get('missing') for row in rows)
+    assert all(row['kind'] == 'included source' and not row['eligible']
+               and row['status'] == 'unavailable' and not row.get('missing') for row in rows)
+    assert all(row['prebuiltUnavailable'] and not row.get('channelManaged') for row in rows)
     assert all(row['appSelection'] == 'f' * 64 and row['updateTier'] == 'included' for row in rows)
     assert not (packaged.home / 'runtime').exists()
     assert updates.active_release(packaged.home) == {}
 
 
-@pytest.mark.parametrize('newer', [False, True])
-async def test_normal_update_check_still_compares_captured_commit_to_current_branch(packaged, monkeypatch, newer):
+@pytest.mark.parametrize('custom', [False, True])
+async def test_legacy_sealed_check_does_not_query_component_branches_or_registries(packaged, monkeypatch, custom):
     from amplifier_web import app_updates
     from amplifier_web.service import AppService
-    # The existing manager executes its real branch policy/check loop. All
-    # remote observations are deterministic; no installer or resolver runs.
+    # The older full-ZIP format does not become channel-current, but shares
+    # the packaged installation's no-online-component-preparation promise.
+    if custom:
+        packaged.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     async def close():
         pass
     service = AppService(packaged.home, SimpleNamespace(close=close), workspace=packaged.home)
@@ -70,33 +73,25 @@ async def test_normal_update_check_still_compares_captured_commit_to_current_bra
     async def inventory(**kwargs):
         return update_sequence.classify(packaged.home, [], selection={
             'sources': copy.deepcopy(SOURCES), 'witness': update_sequence.app_selection(packaged.home)['witness']})
-    queries = []
-    async def process(*args, **kwargs):
-        url = next(arg for arg in args if arg.startswith('https://'))
-        queries.append(url)
-        current = next(revision for uri, revision in BINDINGS if uri == 'git+' + url + '@main')
-        return ('a' * 40 if newer and url.endswith('/skills') else current) + '\trefs/heads/main'
+    async def forbidden(*args, **kwargs): pytest.fail('Packaged component check contacted a remote source')
     monkeypatch.setattr(app_updates, 'check', application)
     monkeypatch.setattr(manager, 'inventory_sources', inventory)
-    monkeypatch.setattr(updates, 'process', process)
+    monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', forbidden)
     try:
         await manager.check()
-        assert len(queries) == 4, service.state['updates'].get('error')
         assert service.state['updates']['error'] is None
-        changed = [row for row in manager.inventory if row['status'] == 'update']
-        assert len(changed) == int(newer), manager.inventory
-        if newer:
-            assert changed[0]['current'] == '1' * 40 and changed[0]['latest'] == 'a' * 40
-            assert not changed[0].get('missing')
-        assert service.state['updates']['available'] == int(newer)
+        assert all(row['status'] == 'unavailable' and not row['eligible'] for row in manager.inventory)
+        assert service.state['updates']['available'] == 0
         assert not service.state['updates'].get('pendingRelease')
+        assert 'No packaged update covers' in service.state['updates']['detail']
     finally:
         await service.close()
 
 
 @pytest.mark.parametrize('change', ['extension', 'provider-source', 'module-override', 'instance-override',
                                   'local-behavior', 'local-profile', 'custom-selected-profile'])
-async def test_custom_configuration_keeps_ordinary_preparation(packaged, monkeypatch, change):
+async def test_custom_configuration_requires_prebuilt_coverage(packaged, monkeypatch, change):
     if change == 'extension':
         packaged.config.settings['bundle'] = {'added': {'custom': 'git+https://example.invalid/custom@main'}}
     elif change == 'provider-source':
@@ -116,6 +111,7 @@ async def test_custom_configuration_keeps_ordinary_preparation(packaged, monkeyp
     rows = classify(packaged)
     assert len(rows) == 5 and all(row.get('missing') for row in rows)
     assert rows[0]['id'] == 'runtime:environment'
+    assert all(row['status'] == 'unavailable' and not row['eligible'] for row in rows)
 
 
 async def test_selected_component_generation_is_not_reclassified_by_the_serving_payload(packaged, monkeypatch):
@@ -150,7 +146,7 @@ async def test_unproven_or_damaged_payload_never_becomes_inventory_authority(pac
 
 
 @pytest.mark.parametrize('missing', ['source', 'package'])
-async def test_unrepresented_declarations_still_need_preparation(packaged, monkeypatch, missing):
+async def test_unrepresented_declarations_refuse_online_preparation(packaged, monkeypatch, missing):
     sources = copy.deepcopy(SOURCES)
     if missing == 'source':
         sources[0]['ref'] = 'another-branch'
@@ -159,6 +155,30 @@ async def test_unrepresented_declarations_still_need_preparation(packaged, monke
     rows = update_sequence.classify(packaged.home, [])
     assert rows[0]['id'] == 'runtime:environment'
     assert len(rows) == 5 and all(row.get('missing') for row in rows)
+    assert all(row['prebuiltUnavailable'] and not row['eligible'] for row in rows)
+
+
+async def test_legacy_packaged_custom_start_and_update_refuse_before_resolver(packaged, monkeypatch):
+    from amplifier_web.consumer_runtime import prebuilt_required, PrebuiltRuntimeUnavailable
+    from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+    from amplifier_web import runtime_environment
+    packaged.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
+    assert prebuilt_required(packaged.home)
+    async def forbidden(*args, **kwargs): pytest.fail('Packaged runtime attempted preparation or a worker spawn')
+    monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr(runtime_environment, 'stage', forbidden)
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', forbidden)
+    with pytest.raises(PrebuiltRuntimeUnavailable):
+        await updates.UpdateManager._validate(SimpleNamespace(home=packaged.home), packaged.home/'absent', 'b'*32)
+    manager = RuntimeManager()
+    manager.home = packaged.home
+    async def emit(*args): pass
+    try:
+        with pytest.raises(RuntimeStartupError, match='No packaged update covers'):
+            await manager.start({'id': 'custom', 'workspace': str(packaged.home), 'bundle': 'work'}, emit)
+        assert not manager.workers and not (packaged.home/'runtime').exists()
+    finally:
+        await manager.close()
 
 
 async def test_existing_source_row_keeps_its_newer_revision_and_policy(packaged):

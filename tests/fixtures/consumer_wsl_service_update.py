@@ -4,10 +4,13 @@ Run with the same candidate's external verified Python in the owned WSL account.
 The service owns activation, stable-slot settlement and restart. Then the exact
 external installer repairs the deliberately stopped test installation, including
 one missing program file. No provider call, public selection or replay is made.
+An optional isolated phase checks the installed candidate's declared dependency
+closure after settlement and cleanup, without touching its retained settings.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import copy
 import hashlib
 import importlib.util
@@ -15,9 +18,11 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -315,6 +320,108 @@ def snapshot(host, stage):
         "browserHistoryScope": auth.history_scope(auth.session_secret(host.home), "synthetic-browser", host.home)}
 
 
+def configuration_closure(args):
+    """Read the settled installed payload offline; never activate or mount a worker."""
+    resource = guarded(args.resource)
+    from consumer_linux_network import prove
+    isolation = prove(args.linux_host_network_namespace)
+    stage = json.loads(read(args.stage, secret=True))
+    root = Path(stage["root"])
+    expected = Path(resource["home"]) / "sealed-update/result/installed"
+    if (root != expected or root.resolve() != root or args.output != root.parent / "service-update"
+            or args.configuration != root.parent.parent / "runtime-configuration.json"
+            or not isinstance(args.configuration_sha256, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", args.configuration_sha256)):
+        raise ValueError("Use this fixture's settled installation and exact producer declaration")
+    previous = json.loads(read(args.output / "result.json", secret=True))
+    if (previous.get("ok") is not True or previous.get("source") != stage["source"]
+            or previous.get("version") != stage["version"] or previous.get("generation") != stage["generation"]
+            or previous.get("before") != previous.get("after")
+            or previous.get("stableSettlement", {}).get("ok") is not True
+            or previous.get("repair", {}).get("ok") is not True
+            or previous.get("cleanup") != {"ownedServiceStopped": True, "unitAbsent": True}
+            or (Path(resource["home"]) / ".config/systemd/user/amplifier-unified.service").exists()):
+        raise ValueError("The actual service update and its owned cleanup must finish first")
+    from amplifier_web import application_generations as generations, consumer_installation as install
+    home = root / "app"
+    runtime = install.baseline_runtime(home)
+    if (runtime.folder != root / "bootstrap" or runtime.sha256 != stage["delivery"]["manifestSha256"]
+            or runtime.manifest["source"] != stage["source"] or runtime.manifest["version"] != stage["version"]
+            or runtime.manifest["target"] != stage["delivery"]["target"]
+            or Path(sys.executable).resolve() != runtime.python.resolve()
+            or generations.binding_bytes(home) is not None):
+        raise ValueError("Run with the exact confirmed stable candidate interpreter")
+    installed = install.record(home)
+    host = Host(home)
+    before = snapshot(host, stage)
+    settings = root / "shared/settings.yaml"
+    settings_identity = settings.stat()
+    if before != previous["before"] or not retained_baseline(before["session"], stage):
+        raise ValueError("The saved configuration and controls changed after service settlement")
+    source = root.parent.parent / "closure-source/tests/fixtures/consumer_first_chat.py"
+    helper = runpy.run_path(str(source))
+    configuration = helper["configuration_tools"]()["read_configuration"](
+        args.configuration, expected_sha256=args.configuration_sha256)
+    task = args.output / "configuration-closure"
+    task.mkdir(mode=0o700, exist_ok=False)
+    report = {"ok": False, "source": stage["source"], "version": stage["version"],
+        "manifestSha256": runtime.sha256, "configurationSha256": args.configuration_sha256,
+        "isolation": isolation, "externalNetworkBlocked": True,
+        "workerCheckpointContinuityTested": False,
+        "scope": "Declared dependency closure and module imports after actual service upgrade; no worker or provider call"}
+    temporary = None
+    original_error = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="declarations-", dir=task) as folder:
+            temporary = Path(folder)
+            paths = {name: temporary / name for name in ("home", "app", "shared", "workspace", "ownership", "cache")}
+            for path in paths.values():
+                path.mkdir(mode=0o700)
+            environment = dict(os.environ)
+            try:
+                os.environ.pop("AMPLIFIER_SOURCE_STORE", None)
+                os.environ.update(runtime.environment(), HOME=str(paths["home"]),
+                    AMPLIFIER_WEB_HOME=str(paths["app"]), AMPLIFIER_HOME=str(paths["shared"]),
+                    AMPLIFIER_UNIFIED_IMPORT_HOME=str(paths["shared"]),
+                    AMPLIFIER_SESSION_STATE_HOME=str(paths["ownership"]),
+                    XDG_CACHE_HOME=str(paths["cache"]), UV_CACHE_DIR=str(paths["cache"] / "uv"))
+                closure = asyncio.run(helper["qualify_configuration"](configuration,
+                    args.configuration_sha256, paths["shared"], paths["workspace"], task,
+                    runtime.folder, runtime.sha256))
+                if (closure.get("ok") is not True or closure.get("dependencyInstallCount") != 0
+                        or closure.get("payloadUnchanged") is not True):
+                    raise RuntimeError("The declared closure did not qualify without dependency installation")
+                report.update(ok=True, dependencyInstallCount=0, configurationClosure=closure)
+            finally:
+                os.environ.clear()
+                os.environ.update(environment)
+    except BaseException as error:
+        original_error = error
+        report.update(ok=False, errorType=type(error).__name__)
+        raise
+    finally:
+        report["temporaryStateRemoved"] = temporary is None or not temporary.exists()
+        try:
+            after = snapshot(host, stage)
+            current_settings = settings.stat()
+            report["retainedStateEqual"] = after == before
+            report["sharedSettingsIdentityUnchanged"] = all(
+                getattr(settings_identity, key) == getattr(current_settings, key)
+                for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"))
+            if (not report["retainedStateEqual"] or not report["sharedSettingsIdentityUnchanged"]
+                    or not report["temporaryStateRemoved"] or install.record(home) != installed
+                    or generations.binding_bytes(home) is not None):
+                raise ValueError("The closure check changed retained state or the installed selection")
+            install.baseline_runtime(home)  # Recheck the same installed payload after imports.
+        except BaseException as error:
+            report.update(ok=False, preservationErrorType=type(error).__name__)
+            if original_error is None:
+                raise
+        finally:
+            write(task / "result.json", report)
+    return report
+
+
 def main(args):
     resource = guarded(args.resource)
     stage = json.loads(read(args.stage, secret=True))
@@ -467,6 +574,16 @@ if __name__ == "__main__":
     parser.add_argument("--resource", type=Path, required=True)
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--installer", type=Path, required=True)
-    parser.add_argument("--installer-sha256", required=True)
-    print(json.dumps(main(parser.parse_args())))
+    parser.add_argument("--phase", choices=("service", "configuration-closure"), default="service")
+    parser.add_argument("--installer", type=Path)
+    parser.add_argument("--installer-sha256")
+    parser.add_argument("--configuration", type=Path)
+    parser.add_argument("--configuration-sha256")
+    parser.add_argument("--linux-host-network-namespace")
+    args = parser.parse_args()
+    if args.phase == "service" and (not args.installer or not args.installer_sha256):
+        parser.error("The service phase requires the original installer and its digest")
+    if args.phase == "configuration-closure" and (not args.configuration or not args.configuration_sha256
+                                                 or not args.linux_host_network_namespace):
+        parser.error("The closure phase requires the producer declaration, digest and original network namespace")
+    print(json.dumps(configuration_closure(args) if args.phase == "configuration-closure" else main(args)))

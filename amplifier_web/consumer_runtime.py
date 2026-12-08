@@ -19,6 +19,19 @@ from urllib.parse import unquote, urlsplit
 from .consumer_bundles import _object, _path, _regular, validate_bundle
 
 
+PREBUILT_UNAVAILABLE = (
+    "No packaged update covers your configured components yet. "
+    "Your existing setup is unchanged."
+)
+
+
+class PrebuiltRuntimeUnavailable(RuntimeError):
+    """The consumer installation cannot prepare another dependency graph locally."""
+
+    def __init__(self):
+        super().__init__(PREBUILT_UNAVAILABLE)
+
+
 def source_identity(uri: str) -> tuple[str, str]:
     """Preserve authored repository/ref identity; only separate its subpath."""
     if not isinstance(uri, str) or not uri.startswith("git+https://"):
@@ -43,7 +56,7 @@ def source_identity(uri: str) -> tuple[str, str]:
 
 
 def configuration_references(runtime, config, profiles, *, edited=None):
-    """Return captured source declarations, or None for ordinary extension setup.
+    """Return exact captured declarations, or None for an uncovered configuration.
 
     This is shared by chat admission and component inventory. It only selects
     identities: chat admission still verifies source bytes before loading them.
@@ -57,9 +70,11 @@ def configuration_references(runtime, config, profiles, *, edited=None):
         reference = canonical_bundle_reference(config, profile)
         if reference not in runtime.profiles or local_bundle_path(config, reference) is not None:
             return None
-    if config.settings.get('bundle', {}).get('added'):
-        return None
+    added = config.settings.get('bundle', {}).get('added', {})
     references = list(module_source_references(config.settings.get('config', {})))
+    if not isinstance(added, dict):
+        return None
+    references.extend(added.values())
     references.extend(module_source_references(edited))
     references.extend(row['source'] for row in config.settings.get('overrides', {}).values()
                       if isinstance(row, dict) and 'source' in row)
@@ -81,25 +96,30 @@ def configuration_references(runtime, config, profiles, *, edited=None):
 
 def channel_selected(runtime):
     """A property of already verified payload bytes, never standalone authority."""
-    marker = getattr(runtime, "manifest", {}).get("composition")
-    return bool(isinstance(marker, dict) and set(marker) == {"schemaVersion", "kind", "runtimeInputSha256"}
+    manifest = getattr(runtime, "manifest", {})
+    if "composition" not in manifest:
+        return False
+    marker = manifest["composition"]
+    if not (isinstance(marker, dict) and set(marker) == {"schemaVersion", "kind", "runtimeInputSha256"}
                 and type(marker["schemaVersion"]) is int and marker["schemaVersion"] == 1
                 and marker["kind"] == "amplifier-composed-payload"
                 and isinstance(marker["runtimeInputSha256"], str)
-                and re.fullmatch(r"[a-f0-9]{64}", marker["runtimeInputSha256"]))
+                and re.fullmatch(r"[a-f0-9]{64}", marker["runtimeInputSha256"])):
+        raise ValueError("The selected consumer runtime has an invalid composition record.")
+    return True
 
 
 def channel_configuration(runtime, config, profiles, *, edited=None):
-    """Default captured configuration only; authored source choices stay separate."""
-    from .runtime_profiles import module_source_references
+    """Admit only exact captured declarations, including authored source choices."""
     if not channel_selected(runtime):
         return None
-    if (any(value for value in config.settings.get("sources", {}).values())
-            or any(isinstance(row, dict) and "source" in row
-                   for row in config.settings.get("overrides", {}).values())
-            or any(module_source_references(edited))):
-        return None
     return configuration_references(runtime, config, profiles, edited=edited)
+
+
+def prebuilt_required(home):
+    """Use installation-bound verification, not an environment flag, for updates."""
+    from .consumer_updates import running_runtime
+    return running_runtime(home) is not None
 
 
 @dataclass

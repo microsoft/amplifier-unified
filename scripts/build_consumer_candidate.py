@@ -23,7 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(1, str(ROOT))
-from collect_consumer_inputs import freeze_sources, git_spec, prepare_project
+from collect_consumer_inputs import freeze_sources, git_spec, prepare_project, read_configuration
 from materialize_consumer_inputs import build_environment, materialize
 from package_consumer_archive import seal
 from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration
@@ -163,15 +163,24 @@ def application_manifest(wheel, source, checkout=None):
     return text
 
 
+def configuration_bytes(path):
+    """Capture a bounded feature declaration before any build-side resolution."""
+    if path is None:
+        return None
+    value = read_configuration(path)
+    return (json.dumps(value, indent=2) + '\n').encode('utf-8')
+
+
 def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_manifest, producer, host_graph_sha256,
-                         common=None):
+                         common=None, configuration=None):
     receipt = json.loads((Path(runtime_lock).parent / 'producer-inputs.json').read_bytes())
     expected = {'source': source, 'applicationSource': source, 'producerSource': producer,
                 'appWheelSha256': wheel.sha256,
                 'hostGraphSha256': host_graph_sha256,
                 'workerDeclarationSha256': hashlib.sha256(worker_manifest.encode('utf-8')).hexdigest(),
                 'runtimeLockSha256': digest(runtime_lock),
-                'collectedFrozenSourcesSha256': digest(frozen_sources)}
+                'collectedFrozenSourcesSha256': digest(frozen_sources),
+                'configurationSha256': hashlib.sha256(configuration).hexdigest() if configuration is not None else None}
     if common is not None:
         expected['commonApplication'] = {'name': common.name, 'sha256': digest(common), 'size': common.stat().st_size}
     if any(receipt.get(key) != value for key, value in expected.items()):
@@ -179,28 +188,31 @@ def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_
 
 
 def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None,
-                       runtime_lock=None, uv='uv', application_checkout=None):
+                       runtime_lock=None, uv='uv', application_checkout=None, configuration=None):
     if sys.version_info[:2] != (3, 13):
         raise ValueError('Native candidate builders require Python 3.13')
     output = Path(output).resolve()
     if output.exists():
         raise ValueError('Use a new candidate build directory')
+    declared = configuration_bytes(configuration)
     wheel = application_wheel(distributions, source)
     common = common_application(distributions, wheel, source)
     runtime_manifest = application_manifest(wheel, source, application_checkout)
     producer = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     graph = qualified_host_inputs(host_resolution)
     graph_sha256 = json.loads((Path(host_resolution) / 'resolution.json').read_bytes())['graphSha256']
-    if application_checkout is not None and frozen_sources is not None:
+    if frozen_sources is not None:
         if runtime_lock is None:
             raise ValueError('Separated application builds require the original frozen runtime lock')
         verify_frozen_inputs(frozen_sources, runtime_lock, wheel=wheel, source=source,
                              worker_manifest=runtime_manifest, producer=producer, host_graph_sha256=graph_sha256,
-                             common=common)
+                             common=common, configuration=declared)
     uv = shutil.which(uv)
     if uv is None:
         raise ValueError('Native candidate preparation requires uv')
     output.mkdir(parents=True)
+    if declared is not None:
+        (output / 'runtime-configuration.json').write_bytes(declared)
     env = build_environment()
     collector = output / 'collector-project'
     collector.mkdir()
@@ -215,7 +227,11 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     python = collector / ('.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python')
     command = [python, '-B', '-I', ROOT / 'scripts/collect_consumer_inputs.py', 'collect',
                '--app-wheel', wheel.path, '--source', source, '--target', native_target(),
-               '--profile', 'work', '--output', output / 'collection']
+               '--output', output / 'collection']
+    if declared is not None:
+        command.extend(['--configuration', output / 'runtime-configuration.json'])
+    else:
+        command.extend(['--profile', 'work'])
     if frozen_sources:
         command.extend(['--source-overrides', Path(frozen_sources).resolve(), '--frozen'])
     run(command, cwd=output, env=env)
@@ -225,6 +241,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
                'appWheelSha256': wheel.sha256,
                'hostGraphSha256': graph_sha256,
                'workerDeclarationSha256': hashlib.sha256(runtime_manifest.encode('utf-8')).hexdigest(),
+               'configurationSha256': hashlib.sha256(declared).hexdigest() if declared is not None else None,
                'runtimeLockSha256': digest(collector / 'uv.lock'),
                'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
                'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
@@ -236,13 +253,13 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
-              native_prerequisites=None, application_checkout=None, wheel_cache=None):
+              native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
         distributions=distributions, host_resolution=host_resolution, source=source,
         output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv,
-        application_checkout=application_checkout)
+        application_checkout=application_checkout, configuration=configuration)
     collection = output / 'collection/collection.json'
     if freeze_only:
         frozen = freeze_sources(json.loads(collection.read_bytes()))
@@ -312,6 +329,7 @@ def main():
     parser.add_argument('--application-checkout', type=Path)
     parser.add_argument('--frozen-sources', type=Path)
     parser.add_argument('--runtime-lock', type=Path)
+    parser.add_argument('--configuration', type=Path, help='Explicit credential-free supported feature/source declaration')
     parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')

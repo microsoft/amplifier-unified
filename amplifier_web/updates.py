@@ -1276,13 +1276,16 @@ class UpdateManager:
                     sequence['install'] = False
                 from .update_health import refresh as refresh_health
                 await refresh_health(self)
+                from .consumer_runtime import PREBUILT_UNAVAILABLE
+                prebuilt_unavailable = any(row.get('prebuiltUnavailable') for row in checked)
                 await self.publish(phase='error' if blocked and failed_check else 'checked' if blocked else 'available' if available else 'checked',
                     sequence=sequence, items=public+[application], application=application,
                     appAvailable=state.get('appAvailable', False) if manual else False,
                     includedCanProceed=bool(available and not blocked),
                     available=available + int(manual and state.get('appAvailable', False)), lastCheck=time.time(),
                     error='An included component could not be checked. Review its details before continuing.' if blocked and failed_check else None,
-                    detail='Included components will be installed before checking the remaining sources.' if sequence['stage']=='included' and available else 'Component check complete.')
+                    detail=PREBUILT_UNAVAILABLE if prebuilt_unavailable else
+                        'Included components will be installed before checking the remaining sources.' if sequence['stage']=='included' and available else 'Component check complete.')
             except Exception:
                 await self.publish(phase='error', error='Update check failed. Your installed sources are unchanged.')
 
@@ -1458,6 +1461,20 @@ class UpdateManager:
                     raise ValueError('The interrupted component preparation must be reconciled before another installation.')
             if not candidates:
                 await self.publish(detail='Check for updates before installing. No eligible updates are available.')
+                return
+            from .consumer_runtime import prebuilt_required, PREBUILT_UNAVAILABLE
+            if await asyncio.to_thread(prebuilt_required, self.home):
+                # Recheck serving authority even for saved/stale inventory. A
+                # consumer update may select a prebuilt release, never create a
+                # component candidate and fall back to the package registries.
+                from .update_sequence import hold_prebuilt_updates
+                hold_prebuilt_updates(self.inventory)
+                write_private(self.directory/'inventory.json', json.dumps(self.inventory))
+                public = group_sources(self.inventory)
+                await self.publish(phase='checked', detail=PREBUILT_UNAVAILABLE,
+                    items=public+[state.get('application', {})],
+                    available=sum(row.get('status') == 'update' and row.get('kind') == 'smart tool'
+                                  for row in public))
                 return
             from .update_health import read_connection
             waiting = await asyncio.to_thread(read_connection, self)
@@ -1658,6 +1675,9 @@ class UpdateManager:
             return await UpdateManager._validate(self,stage,release)
 
     async def _validate(self,stage,release):
+        from .consumer_runtime import prebuilt_required, PrebuiltRuntimeUnavailable
+        if await asyncio.to_thread(prebuilt_required, self.home):
+            raise PrebuiltRuntimeUnavailable()
         from .runtime_environment import stage as stage_runtime, receipt_directory
         from .runtime_qualification import freeze, prepare_overrides, verify_recorded
         receipt=receipt_directory(self.home,release)

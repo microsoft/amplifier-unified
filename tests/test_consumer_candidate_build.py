@@ -193,6 +193,119 @@ def test_separate_application_never_inherits_producer_runtime_or_source_override
     assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
 
 
+def declared_configuration():
+    return {'schema_version': 1, 'profiles': ['work'],
+            'providers': [{'module': 'provider-example',
+                           'source': 'git+https://github.com/example/provider@' + 'e' * 40}],
+            'behaviors': ['git+https://github.com/example/behavior@' + 'f' * 40]}
+
+
+def test_collection_captures_declared_features_before_invoking_collector(tmp_path, monkeypatch):
+    checkout, source, wheel, _ = application_fixture(tmp_path)
+    host = tmp_path / 'host'; host.mkdir(); host_receipt(host)
+    path = tmp_path / 'configuration.json'
+    path.write_text(json.dumps(declared_configuration()))
+    original = candidate.configuration_bytes(path)
+    output = tmp_path / 'output'; commands = []
+    monkeypatch.setattr(candidate, 'application_wheel', lambda *a: wheel)
+    monkeypatch.setattr(candidate.shutil, 'which', lambda *a: sys.executable)
+    def run(command, **kwargs):
+        commands.append([str(x) for x in command])
+        if 'lock' in command:
+            (output / 'collector-project/uv.lock').write_text('version=1\n')
+            # A caller changing its input mid-build cannot change the admitted declaration.
+            path.write_text('{}')
+    monkeypatch.setattr(candidate, 'run', run)
+    candidate.prepare_collection(distributions=tmp_path, host_resolution=host, source=source,
+                                 output=output, application_checkout=checkout, configuration=path)
+    snapshot = output / 'runtime-configuration.json'
+    assert snapshot.read_bytes() == original
+    assert commands[-1][commands[-1].index('--configuration') + 1] == str(snapshot)
+    assert '--profile' not in commands[-1]
+    receipt = json.loads((output / 'producer-inputs.json').read_bytes())
+    assert receipt['configurationSha256'] == hashlib.sha256(original).hexdigest()
+
+
+@pytest.mark.parametrize('change', ['none', 'omitted', 'provider', 'behavior'])
+def test_frozen_configuration_cannot_change_between_native_targets(tmp_path, change):
+    lock = tmp_path / 'runtime-seed.lock'; lock.write_bytes(b'lock')
+    frozen = tmp_path / 'frozen-sources.json'; frozen.write_bytes(b'[]')
+    path = tmp_path / 'configuration.json'
+    declaration = declared_configuration()
+    path.write_text(json.dumps(declaration))
+    selected = candidate.configuration_bytes(path)
+    wheel = SimpleNamespace(sha256='c' * 64)
+    receipt = {'source': 'a' * 40, 'applicationSource': 'a' * 40, 'producerSource': 'b' * 40,
+               'appWheelSha256': wheel.sha256, 'hostGraphSha256': 'd' * 64,
+               'workerDeclarationSha256': hashlib.sha256(b'worker').hexdigest(),
+               'runtimeLockSha256': candidate.digest(lock), 'collectedFrozenSourcesSha256': candidate.digest(frozen),
+               'configurationSha256': hashlib.sha256(selected).hexdigest()}
+    (tmp_path / 'producer-inputs.json').write_text(json.dumps(receipt))
+    if change == 'provider':
+        declaration['providers'][0]['source'] = 'git+https://github.com/example/provider@main'
+    if change == 'behavior':
+        declaration['behaviors'] = []
+    path.write_text(json.dumps(declaration))
+    actual = None if change == 'omitted' else candidate.configuration_bytes(path)
+    def verify():
+        candidate.verify_frozen_inputs(frozen, lock, wheel=wheel, source='a' * 40,
+                                       producer='b' * 40, host_graph_sha256='d' * 64,
+                                       worker_manifest='worker', configuration=actual)
+    if change == 'none':
+        verify()
+    else:
+        with pytest.raises(ValueError, match='Frozen producer inputs'):
+            verify()
+
+
+def test_configuration_refuses_settings_before_build_resolution(tmp_path, monkeypatch):
+    path = tmp_path / 'settings.json'
+    path.write_text(json.dumps({**declared_configuration(), 'api_key': 'synthetic-not-a-key'}))
+    def unexpected(*a, **k):
+        pytest.fail('Invalid feature input reached application/build preparation')
+    monkeypatch.setattr(candidate, 'application_wheel', unexpected)
+    with pytest.raises(ValueError, match='Configuration needs only'):
+        candidate.prepare_collection(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40,
+                                     output=tmp_path / 'output', configuration=path)
+    assert not (tmp_path / 'output').exists()
+
+
+@pytest.mark.parametrize('selection', ['committed', 'untracked', 'symlink'])
+def test_workflow_reads_configuration_from_selected_commit_not_working_file(tmp_path, selection):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    step = next(s for s in workflow['jobs']['freeze']['steps'] if 'consumer-runtime.configuration.json' in s.get('run', ''))
+    script = step['run'].split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+    repo = tmp_path / 'repo'; repo.mkdir()
+    path = repo / 'components/consumer-runtime.configuration.json'
+    path.parent.mkdir()
+    original = json.dumps(declared_configuration()).encode()
+    if selection == 'symlink':
+        path.symlink_to('another-file.json')
+    else:
+        path.write_bytes(original)
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    (repo / 'source.txt').write_text('producer')
+    subprocess.run(['git', '-C', str(repo), 'add', 'source.txt' if selection == 'untracked' else '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    'commit', '-qm', 'Declared features'], check=True)
+    source = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    if selection != 'symlink':
+        path.write_text('{"not": "the selected configuration"}')
+    result = subprocess.run([sys.executable, '-c', script], cwd=repo, capture_output=True,
+                            env=dict(os.environ, GITHUB_SHA=source, RUNNER_TEMP=str(tmp_path)))
+    captured = tmp_path / 'runtime-configuration.json'
+    if selection == 'committed':
+        assert result.returncode == 0
+        assert captured.read_bytes() == original
+    elif selection == 'untracked':
+        assert result.returncode == 0
+        assert not captured.exists()
+    else:
+        assert result.returncode != 0
+        assert not captured.exists()
+
+
 @pytest.mark.parametrize('changed', [None, 'source', 'applicationSource', 'producerSource', 'appWheelSha256',
                                    'hostGraphSha256', 'workerDeclarationSha256', 'runtimeLockSha256', 'collectedFrozenSourcesSha256'])
 def test_frozen_inputs_bind_distinct_app_producer_and_original_bytes(tmp_path, changed):
@@ -260,12 +373,16 @@ def test_windows_package_only_selection_preserves_package_gates_and_worker_cover
                  'Read the retained baseline compiler source'):
         assert enabled(named[name]) == (target == 'windows-x86_64' and installed)
     worker = named['Check the sealed Windows Work worker without installing a service']
-    assert enabled(worker) == (target == 'windows-aarch64' or target == 'windows-x86_64' and not installed)
+    # Installed acceptance exercises its normal account setup, not every
+    # declared provider/profile. The sealed offline closure remains required.
+    assert enabled(worker) == (target in {'windows-aarch64', 'windows-x86_64'})
     assert 'consumer_windows_first_chat.py' in worker['run'] and '$LASTEXITCODE -ne 0' in worker['run']
+    assert '--configuration-sha256' in worker['run'] and '@configuration' in worker['run']
     artifact = named['Retain exact candidate assets and finite producer evidence']
     assert artifact['if'] == 'always()'
     assert 'first-chat-control' in artifact['with']['path']
     assert 'windows-acceptance-scope.json' in artifact['with']['path']
+    assert 'first-chat/configuration-closure-result.json' in artifact['with']['path']
 
 
 @pytest.mark.parametrize('installed', [True, False])

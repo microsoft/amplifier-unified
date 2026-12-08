@@ -3,6 +3,8 @@
 Offered profiles share the qualified app environment. A workspace override gets
 its own immutable candidate; it must never pip-install into that shared runtime.
 Identical effective configurations share the same prepared environment afterward.
+Packaged consumers use only that existing qualification; they never prepare a
+new custom graph on the device.
 """
 
 from __future__ import annotations
@@ -310,17 +312,45 @@ async def _profile_attempt(home, generation, selected, stage, index):
         raise
 
 
-async def ensure(home, generation, session, *, progress=None):
+async def ensure(home, generation, session, *, progress=None, allow_prepare=True):
     started = time.monotonic()
     from .host.config import read_config, write_private
     from .runtime_environment import project_path, receipt_directory
     from .updates import process
+    from .consumer_runtime import PrebuiltRuntimeUnavailable
+
+    async def reuse(selected):
+        if not allow_prepare:
+            # Reuse needs positive, still-present immutable installation proof.
+            # An absent legacy receipt must never become uv's first-use sync.
+            def verify():
+                from .runtime_qualification import verify_recorded
+                from .runtime_environment import _WINDOWS
+                recorded = receipt_directory(home, selected)
+                project = project_path(home, selected)
+                if not all((recorded / name).is_file() for name in (
+                        'profiles-qualified.json', 'runtime-project.json',
+                        'runtime.toml', 'runtime.lock', 'runtime-installed.json')):
+                    raise PrebuiltRuntimeUnavailable()
+                expected = json.loads((recorded / 'runtime-installed.json').read_text())
+                python = project / ('.venv/Scripts/python.exe' if _WINDOWS else '.venv/bin/python')
+                if not isinstance(expected, list) or not expected or not python.is_file():
+                    raise PrebuiltRuntimeUnavailable()
+                if (project / 'uv.lock').read_bytes() != (recorded / 'runtime.lock').read_bytes():
+                    raise ValueError('The retained worker lock changed; its qualification was preserved.')
+                verify_recorded(project, recorded, expected=expected)
+            await asyncio.to_thread(verify)
+        return selected
 
     if not generation:
+        if not allow_prepare:
+            raise PrebuiltRuntimeUnavailable()
         return generation  # Legacy first-start setup keeps its existing contract.
     receipt = receipt_directory(home, generation)
     descriptor = receipt / "profiles-qualified.json"
     if not descriptor.exists():
+        if not allow_prepare:
+            raise PrebuiltRuntimeUnavailable()
         return generation  # A pre-migration generation has not opted into immutability.
     async def report(detail):
         if progress is not None:
@@ -381,7 +411,7 @@ async def ensure(home, generation, session, *, progress=None):
         and bundle in offered["profiles"]
         and key == offered["configuration"]
     ):
-        return generation
+        return await reuse(generation)
     # The profile key contains no prompts, histories or credentials in plaintext.
     identity = hashlib.sha256(
         json.dumps([generation, bundle, key]).encode()
@@ -389,6 +419,8 @@ async def ensure(home, generation, session, *, progress=None):
     index = Path(home) / "updates/profiles" / (identity + ".json")
     from filelock import AsyncFileLock
 
+    if not allow_prepare and not index.exists():
+        raise PrebuiltRuntimeUnavailable()
     index.parent.mkdir(parents=True, exist_ok=True)
     await report("Waiting for this chat’s setup to finish…")
     waiting = time.monotonic()
@@ -405,7 +437,9 @@ async def ensure(home, generation, session, *, progress=None):
             if completed and (target / "validated.json").exists() and project_path(
                 home, selected
             ).exists():
-                return selected
+                return await reuse(selected)
+        if not allow_prepare:
+            raise PrebuiltRuntimeUnavailable()
         selected = uuid.uuid4().hex
         stage = receipt_directory(home, selected)
         stage.mkdir(parents=True, mode=0o700)

@@ -950,6 +950,9 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         return result('action-required', 'Application check needs attention',
                       app.get('detail') or 'The application release could not be checked. Component results remain separate; check for updates again.',
                       action='check', component='Amplifier Unified')
+    if any(row.get('prebuiltUnavailable') for row in state.get('items', [])):
+        from .consumer_runtime import PREBUILT_UNAVAILABLE
+        return result('protected', 'Component update unavailable', PREBUILT_UNAVAILABLE, action='sources')
     if local_changes or desired_current:
         if evidence.get('configurationChanged'):
             # Nothing failed, and nothing is required of the person: a saved AI
