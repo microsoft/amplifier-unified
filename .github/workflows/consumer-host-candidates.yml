@@ -94,6 +94,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}
+      configurations: ${{ steps.select.outputs.configurations }}
     steps:
       - id: select
         env:
@@ -113,8 +114,12 @@ jobs:
           rows = [row for row in rows if selected == 'all' or row['target'] == selected]
           if not rows:
               raise SystemExit('Select a supported native target')
+          for row in rows:
+              row['configurationGroup'] = 'windows' if row['target'].startswith('windows-') else 'default'
+          groups = [{'configurationGroup': group} for group in sorted({row['configurationGroup'] for row in rows})]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
               stream.write('matrix=' + json.dumps({'include': rows}) + '\n')
+              stream.write('configurations=' + json.dumps({'include': groups}) + '\n')
           PY
   prepare-candidate:
     if: inputs.application_run_id == ''
@@ -163,8 +168,12 @@ jobs:
           if-no-files-found: error
 
   freeze:
-    needs: prepare-candidate
-    if: always() && (needs.prepare-candidate.result == 'success' || needs.prepare-candidate.result == 'skipped')
+    name: ${{ matrix.configurationGroup == 'windows' && 'freeze-windows' || 'freeze' }}
+    needs: [prepare-candidate, select-targets]
+    if: always() && needs.select-targets.result == 'success' && (needs.prepare-candidate.result == 'success' || needs.prepare-candidate.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-targets.outputs.configurations) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -218,8 +227,9 @@ jobs:
           selected = validate_application_run(json.loads(Path('application-run-api.json').read_text()), source=os.environ['APPLICATION_SOURCE'], attempt=os.environ['APPLICATION_ATTEMPT'])
           Path('application-run.json').write_text(json.dumps(selected, indent=2) + '\n')
           PY
-      - name: Collect and freeze declared source choices once
+      - name: Collect and freeze declared source choices once per supported configuration
         env:
+          CONFIGURATION_GROUP: ${{ matrix.configurationGroup }}
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
         run: |
           uv pip install --system 'packaging==25.0'
@@ -227,7 +237,10 @@ jobs:
           python - <<'PY'
           import os, subprocess
           from pathlib import Path
-          name = 'components/consumer-runtime.configuration.json'
+          names = {'default': 'components/consumer-runtime.configuration.json',
+                   'windows': 'components/consumer-runtime.windows.configuration.json'}
+          group = os.environ['CONFIGURATION_GROUP']
+          name = names[group]
           source = os.environ['GITHUB_SHA']
           entries = subprocess.check_output(['git', 'ls-tree', '-z', source, '--', name]).split(b'\0')
           entries = [entry for entry in entries if entry]
@@ -236,6 +249,8 @@ jobs:
                   raise SystemExit('Runtime configuration must be an ordinary committed JSON file')
               raw = subprocess.check_output(['git', 'show', source + ':' + name])
               Path(os.environ['RUNNER_TEMP'], 'runtime-configuration.json').write_bytes(raw)
+          elif group == 'windows':
+              raise SystemExit('Windows runtime configuration must be committed in the producer source')
           PY
           if [[ -f "$RUNNER_TEMP/runtime-configuration.json" ]]; then
             configuration=(--configuration "$RUNNER_TEMP/runtime-configuration.json")
@@ -246,7 +261,7 @@ jobs:
           if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: consumer-frozen-sources
+          name: ${{ matrix.configurationGroup == 'windows' && 'consumer-frozen-sources-windows' || 'consumer-frozen-sources' }}
           path: |
             ${{ runner.temp }}/frozen-consumer/frozen-sources.json
             ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
@@ -257,6 +272,8 @@ jobs:
           if-no-files-found: error
 
   native:
+    # Preserve the original job identity used by native signers.
+    name: native (${{ matrix.target }}, ${{ matrix.runner }}, ${{ matrix.architecture }})
     needs: [freeze, select-targets]
     # Reusing an original application deliberately skips prepare-candidate.
     # Override the inherited success() check, but preserve cancellation/failure.
@@ -307,7 +324,7 @@ jobs:
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: consumer-frozen-sources
+          name: ${{ matrix.configurationGroup == 'windows' && 'consumer-frozen-sources-windows' || 'consumer-frozen-sources' }}
           path: frozen-consumer
       - name: Build exact static ARM64 crypto prerequisites on the release runner
         if: matrix.target == 'windows-aarch64'
@@ -412,6 +429,30 @@ jobs:
           fi
           python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
           if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
+      - name: Confirm Windows runtime coverage excludes unsupported platform tools
+        if: matrix.target == 'windows-aarch64' || matrix.target == 'windows-x86_64'
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          python - <<'PYCODE'
+          import json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from collect_consumer_inputs import source_parts
+          payload = Path(os.environ['RUNNER_TEMP']) / 'native-consumer/host'
+          manifest = json.loads((payload / 'bundle.json').read_bytes())
+          if manifest['target'] != os.environ['EXPECTED_TARGET'] or manifest['runtime']['sources'] != 'runtime/sources.json':
+              raise SystemExit('Windows runtime coverage differs from the selected payload')
+          # The ordinary builder already verified the sealed inventory. Check
+          # its emitted coverage too, not just the producer declaration.
+          sources = json.loads((payload / 'runtime/sources.json').read_bytes())
+          repositories = {source_parts(row['uri'])[1].removesuffix('.git') for row in sources['sources']}
+          excluded = {'https://github.com/microsoft/amplifier-bundle-' + name + '-tester'
+                      for name in ('android', 'ios', 'terminal')}
+          modules = {'amplifier-module-tool-' + name + '-inspector' for name in ('android', 'ios', 'terminal')}
+          if repositories & excluded or {row['name'] for row in manifest['build_inputs']['wheels']} & modules:
+              raise SystemExit('Windows runtime claims an unsupported platform source or module')
+          PYCODE
       - name: Run actual Work first chat with all external networking disabled
         if: runner.os == 'Linux'
         run: |

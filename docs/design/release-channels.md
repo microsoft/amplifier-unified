@@ -59,14 +59,28 @@ boundary and cannot enter public assets by virtue of being installed on a test
 machine. The public catalog still selects one recipe per target, not a private
 per-person variant.
 
-The existing native producer reads the optional committed
-`components/consumer-runtime.configuration.json` from its exact selected source.
+The existing native producer reads committed declarations from its exact selected
+source: `components/consumer-runtime.configuration.json` for Mac and Linux, and
+`components/consumer-runtime.windows.configuration.json` for both Windows
+architectures. Windows retains the same profiles and providers; its public
+behavior closure excludes Android and terminal inspectors (POSIX-only imports)
+and iOS testing (requires macOS/Xcode). Their repositories and modules are absent
+from Windows runtime coverage, not imports skipped during qualification. The
+complete target matrix freezes each required configuration group once; a single
+target freezes only its own group.
+
 The same collector accepts an explicit `--configuration` file for an owned build.
-Both use the bounded `{schema_version, profiles, providers, behaviors}` declaration;
-provider rows contain only `module` and `source`. The source-freeze receipt binds
-its normalized digest and the native builders reuse that retained declaration.
-Changing or dropping it between targets refuses the build. No personal settings
-file or credentials are copied into the declaration.
+Both declarations use the bounded `{schema_version, profiles, providers, behaviors}`
+shape; provider rows contain only `module` and `source`. Each source-freeze receipt
+binds its normalized digest and that group's native builders reuse the exact
+retained declaration, lock and source choices. Changing or dropping the declaration
+after freezing refuses the build. No personal settings or credentials are copied,
+filtered or changed, and an uncovered configuration never gains an online fallback.
+The publisher selects `consumer-frozen-sources-windows` for new Windows builds and
+`consumer-frozen-sources` for Mac/Linux. An immutable historical Windows original
+must explicitly name `frozenArtifact: consumer-frozen-sources` in its host selection;
+there is no fallback when the selected artifact is missing. Both original receipts
+and captured declarations must agree on their configuration digest.
 
 Including a provider or behavior in this build declaration does not enable it in
 an installation or change any saved choices. It establishes which exact sources

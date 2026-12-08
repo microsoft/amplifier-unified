@@ -43,7 +43,10 @@ def validate_host_run(run: dict, jobs: list[dict], *, source: str, target: str) 
         raise ValueError("The selected host build was not completed normally.")
     validate_run({**run, "conclusion": "success"}, repository="microsoft/amplifier-unified", source=source)
     selected = [job for job in jobs if job.get("name", "").startswith(f"native ({target},")]
-    freezes = [job for job in jobs if job.get("name") == "freeze"]
+    freeze_name = "freeze"
+    if target.startswith("windows-") and any(job.get("name") == "freeze-windows" for job in jobs):
+        freeze_name = "freeze-windows"
+    freezes = [job for job in jobs if job.get("name") == freeze_name]
     if (len(selected) != 1 or len(freezes) != 1
             or any(job.get("status") != "completed" or job.get("conclusion") != "success"
                    for job in [*selected, *freezes])):
