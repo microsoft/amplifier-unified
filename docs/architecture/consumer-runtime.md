@@ -16,7 +16,14 @@ history, queued input and Stop state remain with their current owners.
 The selected release binds the archive and manifest digests, application version,
 source revision and platform. [`consumer_bundles`](../../amplifier_web/consumer_bundles.py)
 checks the full inventory before staging. [`consumer_runtime`](../../amplifier_web/consumer_runtime.py)
-binds each packaged source to its exact commit and selected wheel. The private
+binds each packaged source to its exact commit and its selected Python packages.
+Foundation's version-2 source policy distinguishes verified content from package
+activation. Reading a behavior from a repository that also ships a CLI does not
+require that unrelated CLI's wheel. Actual modules and bundle roots containing
+declared modules still require their selected wheels before activation, including
+cached and prepared paths with dependency installation disabled. Both purposes
+verify the same source identity, containment and immutable file inventory; neither
+admits an unshipped source or falls back to fetching or building it. The private
 interpreter and source policy prepare included profiles without fetching sources,
 building packages or installing dependencies. Incomplete or changed payloads fail
 closed; they do not trigger a replacement download during worker preparation.
@@ -33,6 +40,10 @@ pointer nor switches an existing worker. An uncovered configuration may reuse
 only its existing matching qualified environment; it cannot silently enter the
 ordinary online preparation path. Missing compatible component delivery is an
 explicit unavailable outcome, not proof that the retained graph is current.
+That qualified private reuse keeps its original interpreter, lock and installed
+graph and runs with dependency installation disabled and without packaged-source
+flags. The packaged policy-version requirement applies only to a selected complete
+payload; it does not require rebuilding an otherwise qualified private environment.
 A paused execution always remounts its recorded generation and receipts;
 missing or changed receipts refuse resumption rather than selecting another graph.
 Optional features come from the selected payload's declaration.
