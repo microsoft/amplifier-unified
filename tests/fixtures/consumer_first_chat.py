@@ -132,6 +132,30 @@ def prepare_posix_installation(args, payload, digest, task):
 MARKER='Packaged Work completed this synthetic offline turn.'
 
 
+WORK_PHASES = frozenset({
+    'payload-validation', 'payload-snapshot', 'local-browser-boundary', 'home-validation',
+    'network-check', 'configuration-closure', 'inference-setup', 'initialization',
+    'session-create', 'worker-selection', 'send', 'worker-ready', 'generation-wait',
+    'result-validation', 'cleanup-diagnostics', 'app-close', 'payload-after',
+    'payload-revalidation', 'inference-close', 'complete',
+})
+
+
+def record_work_phase(task, result, started, phase):
+    """One fixed, monotonic boundary per phase in the existing finite receipt."""
+    if phase not in WORK_PHASES:
+        raise ValueError('Use a fixed Work diagnostic phase')
+    progress = result.setdefault('progress', {'phase': phase, 'startedSeconds': {}})
+    if phase in progress['startedSeconds']:
+        return
+    progress['phase'] = phase
+    progress['startedSeconds'][phase] = round(time.monotonic() - started, 3)
+    # A killed child leaves the last complete receipt, never a partial overwrite.
+    temporary = task / 'first-chat-result.tmp'
+    temporary.write_text(json.dumps(result, indent=2, default=str))
+    temporary.replace(task / 'first-chat-result.json')
+
+
 def configuration_tools():
     import runpy
     return runpy.run_path(str(Path(__file__).resolve().parents[2] / 'scripts/collect_consumer_inputs.py'))
@@ -573,18 +597,26 @@ def packaged_main(args):
         with directory(task,owned_root=task,create=True): pass
     else:
         task.mkdir(parents=True,exist_ok=False)
+    diagnostic_started=time.monotonic(); result={'ok':False,'manifestSha256':digest}
+    def phase(name):
+        if not args.lifecycle_wait:
+            record_work_phase(task,result,diagnostic_started,name)
+    phase('payload-validation')
     from amplifier_web.consumer_bundles import validate_bundle
     initial=validate_bundle(payload,expected_sha256=digest)
     import runpy
     fixture_diagnostics=runpy.run_path(str(Path(__file__).with_name('consumer_fixture_diagnostics.py')))
+    phase('payload-snapshot')
     payload_before=fixture_diagnostics['payload_snapshot'](payload)
     (task/'payload-before.json').write_text(json.dumps(payload_before,indent=2))
     if Path(sys.executable).resolve()!=(payload/initial['python']).resolve():
         raise RuntimeError('Run using this payload private interpreter')
     if sys.platform=='darwin':
+        phase('local-browser-boundary')
         local_browser_boundary(payload,digest,task)
     for key in list(os.environ):
         if key.lower() in {'http_proxy','https_proxy','all_proxy'}: os.environ.pop(key)
+    phase('home-validation')
     state=(qualified_home(args.qualified_home,payload,digest,task,lifecycle=args.lifecycle_wait)
            if args.qualified_home else task/'first-chat-home')
     shared=task/'first-chat-shared'; workspace=task/'first-chat-workspace'
@@ -593,43 +625,52 @@ def packaged_main(args):
             with directory(path,owned_root=task,create=True): pass
         else: path.mkdir(parents=True,exist_ok=True)
     os.environ.update(AMPLIFIER_WEB_HOME=str(state),AMPLIFIER_HOME=str(shared),AMPLIFIER_CONSUMER_BUNDLE=str(payload),AMPLIFIER_CONSUMER_BUNDLE_SHA256=digest,AMPLIFIER_RUNTIME_IMMUTABLE='1',PYTHONDONTWRITEBYTECODE='1',NO_PROXY='127.0.0.1,localhost')
-    network_blocked=False
+    phase('network-check'); network_blocked=False
     try:
         with socket.create_connection(('1.1.1.1',443),timeout=1): pass
     except OSError: network_blocked=True
     if not network_blocked: raise RuntimeError('Run only in the isolated network namespace')
+    phase('configuration-closure')
     closure = (asyncio.run(qualify_configuration(configuration, args.configuration_sha256,
                shared, workspace, task, payload, digest)) if configuration is not None else None)
+    phase('inference-setup')
     inference=InferenceFixture(held=args.lifecycle_wait).start()
     requests=inference.requests
     server=inference.server
     write_synthetic_settings(shared, server.server_port)
     async def main():
+        phase('initialization')
         from amplifier_web.runtime import RuntimeManager
         from amplifier_web.service import AppService
         from amplifier_web.management import Management
         manager=RuntimeManager(startup_timeout=120,preparation_timeout=120)
         app=AppService(state,manager,workspace=workspace); app.management=Management(app)
         manager.app_bridge=app.app_bridge
+        phase('session-create')
         await app.dispatch('session.create',{'workspace':str(workspace),'bundle':'work'})
         session=app._session()
-        events=[];done=asyncio.Event();start=time.monotonic(); result={}
+        events=[];done=asyncio.Event();start=time.monotonic()
         if closure is not None:
             result['configurationClosure'] = {'ok': closure['ok'], 'configurationSha256': args.configuration_sha256,
                                                'scope': closure['scope']}
         async def emit(kind,data):
             events.append({'type':kind,**data})
             await app.on_runtime_event(kind,data)
+            if kind=='runtime.status' and data.get('status')=='ready': phase('worker-ready')
             if kind=='runtime.generation' and data.get('event') in {'generation.finished','generation.failed'}: done.set()
         try:
+            phase('worker-selection')
             selected=manager._consumer_runtime(None,home=state,session=session)
             if selected is None: raise RuntimeError('Ordinary Work/OpenAI settings did not select packaged runtime')
             result['command']=manager._command(None,home=state,packaged=selected)
             if result['command'][0]!=str(selected.python): raise RuntimeError('Worker did not select packaged Python')
             result['initialSessionConfigurationExists']=(state/'sessions'/session['id']/'configuration.json').exists()
             input_id='packaged-first-chat-'+uuid.uuid4().hex
+            phase('send')
             result['ack']=await asyncio.wait_for(manager.send(session,'Reply briefly to verify the installed Work chat.',input_id,emit),150)
+            phase('generation-wait')
             await asyncio.wait_for(done.wait(),90)
+            phase('result-validation')
             finished=[e for e in events if e['type']=='runtime.generation' and e.get('event')=='generation.finished']
             replies=[e for e in events if e['type']=='assistant.message']
             if not finished or not any(MARKER in e.get('text','') for e in replies): raise RuntimeError('Worker did not report the synthetic response and completed generation')
@@ -638,6 +679,7 @@ def packaged_main(args):
             result.update(ok=False,errorType=type(exc).__name__,error=str(exc),requests=requests)
             raise
         finally:
+            phase('cleanup-diagnostics')
             result['events']=events
             result['workerStderr']={sid:row.get('stderr',[]) for sid,row in manager.workers.items()}
             import runpy
@@ -646,12 +688,15 @@ def packaged_main(args):
             # Keep startup evidence even if later cleanup or inventory validation
             # itself fails. This fixture has only synthetic state and credentials.
             (task/'first-chat-result.json').write_text(json.dumps(result,indent=2,default=str))
+            phase('app-close')
             await asyncio.wait_for(app.close(),45)
             result['workersExited']=all(row['process'].returncode is not None for row in manager.workers.values())
+            phase('payload-after')
             payload_after=fixture_diagnostics['payload_snapshot'](payload)
             (task/'payload-after.json').write_text(json.dumps(payload_after,indent=2))
             result['payloadChanges']=fixture_diagnostics['payload_changes'](payload_before,payload_after)
             (task/'first-chat-result.json').write_text(json.dumps(result,indent=2,default=str))
+            phase('payload-revalidation')
             validate_bundle(payload,expected_sha256=digest)
             result['payloadUnchanged']=True
             if not result['workersExited']: raise RuntimeError('Owned worker did not exit')
@@ -664,7 +709,9 @@ def packaged_main(args):
         else:
             asyncio.run(main())
     finally:
+        phase('inference-close')
         inference.close()
+    phase('complete')
 
 
 if __name__ == "__main__":

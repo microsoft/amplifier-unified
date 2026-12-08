@@ -283,6 +283,9 @@ def original_cleanup(folder, candidate, source, *, application_source=None, targ
     ownership = read('first-chat-control/ownership.json')
     command = read('first-chat-control/preparation-command.json')
     inputs = read('producer-inputs.json')
+    failed_exit = type(command.get('exitCode')) is int and command['exitCode'] != 0
+    timed_out = ('exitCode' in command and command['exitCode'] is None
+                 and result.get('errorType') == 'TimeoutError')
     if (inputs.get('producerSource') != source or inputs.get('applicationSource') != application_source
             or candidate.get('source') != application_source
             or (target == 'windows-aarch64' and
@@ -295,10 +298,24 @@ def original_cleanup(folder, candidate, source, *, application_source=None, targ
             or result.get('installedAcceptance') != 'not-run' or result.get('publicAcceptance') is not False
             or any(result.get(key) is not True for key in ('jobsSettled', 'rulesRemoved'))
             or result.get('cleanupErrorType') or ownership.get('jobsSettled') is not True
-            or command.get('settled') is not True or type(command.get('exitCode')) is not int
-            or command['exitCode'] == 0):
+            or command.get('settled') is not True or not (failed_exit or timed_out)):
         raise ValueError('Original worker scope and completed cleanup must remain intact')
     return result
+
+
+def original_configuration(folder):
+    """Carry the original declaration; never substitute the diagnostic checkout's."""
+    from collect_consumer_inputs import read_configuration
+    inputs = json.loads((folder / 'producer-inputs.json').read_bytes())
+    collection = json.loads((folder / 'collection/collection.json').read_bytes())
+    digest = inputs.get('configurationSha256')
+    if not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+        raise ValueError('Original configuration needs its producer digest')
+    path = folder / 'runtime-configuration.json'
+    configuration = read_configuration(path, expected_sha256=digest)
+    if collection.get('configuration') != configuration:
+        raise ValueError('Original collection and configuration differ')
+    return path, digest
 
 
 def original_application(record, original, *, run_id, attempt, source):
@@ -386,6 +403,7 @@ def prepare_original(*, run_id, attempt, source, artifact_digest, producer, outp
     extract_artifact(transport, folder)
     candidate = json.loads((folder / 'candidate.json').read_bytes())
     cleanup = original_cleanup(folder, candidate, source, application_source=application_source, target=target)
+    configuration, configuration_digest = original_configuration(folder)
     application = original_application(json.loads((folder / 'application-run.json').read_bytes()),
         github.json(f'{base}/runs/{application_run_id}/attempts/{application_attempt}'),
         run_id=application_run_id, attempt=application_attempt, source=application_source)
@@ -401,6 +419,7 @@ def prepare_original(*, run_id, attempt, source, artifact_digest, producer, outp
                   expected_sha256=candidate['manifestSha256'], target=target)
     evidence = output / 'evidence'; evidence.mkdir()
     names = ['candidate.json', 'producer-inputs.json', 'application-run.json',
+             'runtime-configuration.json', 'collection/collection.json',
              'inputs/materialization.json', 'inputs/wheel-receipts.json', 'inputs/uv.lock',
              f'archive/amplifier-unified-{candidate["version"]}-{target}.manifest.json',
                  'first-chat-control/result.json', 'first-chat-control/preparation-command.json',
@@ -408,6 +427,8 @@ def prepare_original(*, run_id, attempt, source, artifact_digest, producer, outp
     if target == 'windows-x86_64':
         names += ['windows-acceptance-scope.json', 'windows-setup/windows-defender-scan.json',
                   'windows-setup/windows-consumer-release.json']
+    if (folder / 'first-chat/configuration-closure-result.json').is_file():
+        names.append('first-chat/configuration-closure-result.json')
     for name in names:
         destination = evidence / name; destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(folder / name, destination)
@@ -415,6 +436,7 @@ def prepare_original(*, run_id, attempt, source, artifact_digest, producer, outp
               'version': candidate['version'], 'source': candidate['source'], 'target': target,
               'application': application, 'archive': str(archive),
               'archiveSha256': candidate['sha256'], 'manifestSha256': candidate['manifestSha256'],
+              'configuration': str(configuration), 'configurationSha256': configuration_digest,
               'componentGraphSha256': graph_digest(graph), 'originalCleanup': cleanup,
               'installedAcceptance': 'not-run', 'publicAcceptance': False,
               'limits': 'Unchanged original payload; original workflow failure is retained. New worker result is separate.'}

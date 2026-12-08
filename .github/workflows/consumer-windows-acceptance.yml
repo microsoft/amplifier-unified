@@ -107,7 +107,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'worker-requalification'
           $selection = Get-Content -Raw (Join-Path $root 'selection.json') | ConvertFrom-Json
           $payload = Join-Path $root 'payload'
-          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $selection.manifestSha256 --archive $selection.archive --archive-sha256 $selection.archiveSha256 --output (Join-Path $root 'first-chat')
+          & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $selection.manifestSha256 --archive $selection.archive --archive-sha256 $selection.archiveSha256 --configuration $selection.configuration --configuration-sha256 $selection.configurationSha256 --output (Join-Path $root 'first-chat')
           if ($LASTEXITCODE -ne 0) { throw 'The original payload worker remains unqualified; inspect its retained diagnostics and cleanup.' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
@@ -118,6 +118,7 @@ jobs:
             ${{ runner.temp }}/worker-requalification/evidence
             ${{ runner.temp }}/worker-requalification/first-chat-control
             ${{ runner.temp }}/worker-requalification/first-chat/first-chat-result.json
+            ${{ runner.temp }}/worker-requalification/first-chat/configuration-closure-result.json
             ${{ runner.temp }}/worker-requalification/first-chat/payload-before.json
             ${{ runner.temp }}/worker-requalification/first-chat/payload-after.json
           if-no-files-found: warn

@@ -284,7 +284,9 @@ def test_original_selection_refuses_different_or_broader_failures(original_case,
 
 
 @pytest.mark.parametrize('change', [None, 'unsettled', 'rules-remain', 'wrong-manifest',
-                                  'wrong-source', 'wrong-scope', 'cleanup-error', 'child-succeeded'])
+                                  'wrong-source', 'wrong-scope', 'cleanup-error', 'child-succeeded',
+                                  'timeout', 'null-exit', 'missing-exit', 'timeout-unsettled',
+                                  'timeout-rules', 'timeout-command', 'timeout-stage'])
 def test_original_cleanup_is_required_before_any_worker(subject, change):
     folder = subject.output; folder.mkdir()
     candidate = {'source': 'a' * 40, 'manifestSha256': 'b' * 64}
@@ -305,9 +307,19 @@ def test_original_cleanup_is_required_before_any_worker(subject, change):
     elif change == 'wrong-scope': records['windows-acceptance-scope.json']['installedAcceptance'] = 'requested'
     elif change == 'cleanup-error': result['cleanupErrorType'] = 'RuntimeError'
     elif change == 'child-succeeded': records['first-chat-control/preparation-command.json']['exitCode'] = 0
+    if change in {'timeout', 'null-exit', 'missing-exit', 'timeout-unsettled',
+                  'timeout-rules', 'timeout-command', 'timeout-stage'}:
+        command = records['first-chat-control/preparation-command.json']
+        command['exitCode'] = None
+        if change != 'null-exit': result['errorType'] = 'TimeoutError'
+        if change == 'missing-exit': del command['exitCode']
+        elif change == 'timeout-unsettled': records['first-chat-control/ownership.json']['jobsSettled'] = False
+        elif change == 'timeout-rules': result['rulesRemoved'] = False
+        elif change == 'timeout-command': command['settled'] = False
+        elif change == 'timeout-stage': result['stage'] = 'stage-owned-generation'
     for name, value in records.items():
         path = folder / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(value))
-    if change:
+    if change not in {None, 'timeout'}:
         with pytest.raises(ValueError): subject.module.original_cleanup(folder, candidate, 'a' * 40)
     else:
         assert subject.module.original_cleanup(folder, candidate, 'a' * 40) == result
@@ -398,7 +410,7 @@ def test_original_application_is_independent_and_exact(subject, fault):
         assert record == before
 
 
-@pytest.mark.parametrize('fault', [None, 'producer', 'application', 'target', 'scope', 'rules'])
+@pytest.mark.parametrize('fault', [None, 'producer', 'application', 'target', 'scope', 'rules', 'timeout'])
 def test_original_arm_cleanup_binds_distinct_producer_and_application(subject, fault):
     folder = subject.output; folder.mkdir()
     producer, source, digest = 'a' * 40, 'c' * 40, 'b' * 64
@@ -416,14 +428,44 @@ def test_original_arm_cleanup_binds_distinct_producer_and_application(subject, f
     elif fault == 'target': records['first-chat-control/result.json']['target'] = 'windows-x86_64'
     elif fault == 'scope': records['windows-acceptance-scope.json'] = {}
     elif fault == 'rules': records['first-chat-control/result.json']['rulesRemoved'] = False
+    elif fault == 'timeout':
+        records['first-chat-control/result.json']['errorType'] = 'TimeoutError'
+        records['first-chat-control/preparation-command.json']['exitCode'] = None
     for name, row in records.items():
         path = folder / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(json.dumps(row))
-    if fault:
+    if fault not in {None, 'timeout'}:
         with pytest.raises(ValueError):
             subject.module.original_cleanup(folder, candidate, producer, application_source=source, target='windows-aarch64')
     else:
         assert subject.module.original_cleanup(folder, candidate, producer, application_source=source,
                                               target='windows-aarch64') == records['first-chat-control/result.json']
+
+
+@pytest.mark.parametrize('fault', [None, 'unbound', 'changed', 'collection', 'missing'])
+def test_original_configuration_binds_retained_declaration_not_diagnostic_source(subject, monkeypatch, fault):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / 'scripts'))
+    folder = subject.output; folder.mkdir()
+    (folder / 'collection').mkdir()
+    # Deliberately distinct from the checkout's declaration: the original owns it.
+    configuration = {'schema_version': 1, 'profiles': ['work'], 'behaviors': [],
+                     'providers': [{'module': 'provider-openai',
+                                    'source': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main'}]}
+    path = folder / 'runtime-configuration.json'; path.write_text(json.dumps(configuration))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    inputs = {'configurationSha256': None if fault == 'unbound' else digest}
+    collection = {'configuration': copy.deepcopy(configuration)}
+    if fault == 'collection': collection['configuration']['profiles'] = ['anchors']
+    (folder / 'producer-inputs.json').write_text(json.dumps(inputs))
+    (folder / 'collection/collection.json').write_text(json.dumps(collection))
+    if fault == 'changed': path.write_text('{}')
+    elif fault == 'missing': path.unlink()
+    if fault:
+        with pytest.raises((ValueError, OSError)):
+            subject.module.original_configuration(folder)
+    else:
+        assert subject.module.original_configuration(folder) == (path, digest)
+        assert json.loads(path.read_text()) == configuration
 
 
 def test_staging_uses_real_owner_proof_without_activation_or_receipt_fabrication(subject, tmp_path, monkeypatch):
@@ -481,4 +523,9 @@ def test_retained_workflow_selects_native_architecture_and_never_rebuilds():
         assert option in stage['run']
     worker = next(row for row in job['steps'] if row.get('name') == 'Observe the isolated worker with bounded sanitized diagnostics')
     assert '--archive $selection.archive' in worker['run']
+    assert '--configuration $selection.configuration' in worker['run']
+    assert '--configuration-sha256 $selection.configurationSha256' in worker['run']
+    upload = next(row for row in job['steps'] if str(row.get('uses', '')).startswith('actions/upload-artifact@'))
+    assert 'first-chat/configuration-closure-result.json' in upload['with']['path']
+    assert 'first-chat/first-chat-result.json' in upload['with']['path']
     assert 'build_consumer_candidate' not in str(workflow) and 'uv sync' not in str(workflow)
