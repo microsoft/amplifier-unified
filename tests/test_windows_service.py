@@ -1520,6 +1520,193 @@ def test_launcher_saves_a_reason_when_the_host_or_the_launch_fails(monkeypatch, 
         (text, source, options), = saved
         assert (text, source) == ("The scheduled launch definition changed.", "launcher")
         assert abs(options["unless_since"] - time.time()) < 60
+    assert all(set(options) == {"unless_since"} for _text, _source, options in saved)
+
+
+@pytest.fixture
+def launcher_entry(monkeypatch):
+    from amplifier_web import windows_consumer_desktop, windows_consumer_paths, windows_jobs, windows_task_runtime
+    value, calls, saved = spec(supervised=True), [], []
+    record_failure = windows_task_runtime.record_failure
+    monkeypatch.setattr(service, "_require_python", lambda: None)
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_read", lambda home: ({"state": 4, "instances": 1}, value))
+    monkeypatch.setattr(service, "os", SimpleNamespace(
+        environ={"PATH": "synthetic prior path"}, chdir=lambda path: calls.append("workspace")))
+    monkeypatch.setattr(windows_consumer_paths, "from_home", lambda home: PureWindowsPath(value.data_dir).parent)
+    monkeypatch.setattr(windows_consumer_desktop, "launch",
+                        lambda root, *, background: calls.append("desktop"))
+    monkeypatch.setattr(windows_jobs, "contain_current_host", lambda: calls.append("containment"))
+    monkeypatch.setattr(service, "_supervise", lambda value: calls.append("supervisor") or 0)
+    monkeypatch.setattr(service, "_host", lambda value: calls.append("host") or 19)
+    monkeypatch.setattr(windows_task_runtime, "record_failure",
+                        lambda value, error, source, **options: saved.append((value, error, source, options)))
+    return SimpleNamespace(value=value, calls=calls, saved=saved, record_failure=record_failure)
+
+
+@pytest.mark.parametrize("boundary", ["python", "decode", "sid", "owner-error", "read", "definition"])
+def test_launcher_never_records_before_exact_registration_admission(launcher_entry, monkeypatch, boundary):
+    launch = launcher_entry
+    before = dict(service.os.environ)
+    problem = service.WindowsServiceError("synthetic admission refusal")
+    encoded = launch.value.encoded()
+
+    def refuse(*args):
+        raise problem
+
+    if boundary == "python":
+        monkeypatch.setattr(service, "_require_python", refuse)
+    elif boundary == "decode":
+        encoded = "!"
+    elif boundary == "sid":
+        monkeypatch.setattr(service, "_owner", lambda: SID + "0")
+    elif boundary == "owner-error":
+        monkeypatch.setattr(service, "_owner", refuse)
+    elif boundary == "read":
+        monkeypatch.setattr(service, "_read", refuse)
+    else:
+        other = replace(launch.value, registration_id="b" * 32)
+        monkeypatch.setattr(service, "_read", lambda home: ({"state": 4, "instances": 1}, other))
+    with pytest.raises((service.WindowsServiceError, ValueError)) as caught:
+        service._run(encoded)
+    if boundary in {"python", "owner-error", "read"}:
+        assert caught.value is problem
+    assert launch.saved == [] and launch.calls == [] and dict(service.os.environ) == before
+
+
+def test_launcher_records_owned_task_state_refusal_before_environment_changes(launcher_entry, monkeypatch):
+    launch = launcher_entry
+    before = dict(service.os.environ)
+    monkeypatch.setattr(service, "_read", lambda home: ({"state": 3, "instances": 0}, launch.value))
+    started = time.time()
+    with pytest.raises(service.WindowsServiceError, match="running task definition does not match") as caught:
+        service._run(launch.value.encoded())
+    (value, problem, source, options), = launch.saved
+    assert (value, problem, source) == (launch.value, caught.value, "launcher")
+    assert options["stage"] == "task-state" and started <= options["unless_since"] <= time.time()
+    assert set(options) == {"stage", "unless_since"}
+    assert launch.calls == [] and dict(service.os.environ) == before
+
+
+@pytest.mark.parametrize("stage,kind,preceding", [
+    ("environment", OSError, []),
+    ("desktop", TypeError, ["workspace"]),
+    ("containment", RuntimeError, ["workspace", "desktop"]),
+])
+def test_launcher_records_admitted_preparation_failure_once(launcher_entry, monkeypatch, stage, kind, preceding):
+    from amplifier_web import windows_consumer_desktop, windows_jobs
+    launch = launcher_entry
+    problem = kind("synthetic preparation failure")
+
+    def refuse(*args, **kwargs):
+        raise problem
+
+    if stage == "environment":
+        class RefusedEnvironment(dict):
+            def __setitem__(self, key, value):
+                if key == "PATH":
+                    raise problem
+                return super().__setitem__(key, value)
+        monkeypatch.setattr(service.os, "environ", RefusedEnvironment(service.os.environ))
+    elif stage == "desktop":
+        monkeypatch.setattr(windows_consumer_desktop, "launch", refuse)
+    else:
+        monkeypatch.setattr(windows_jobs, "contain_current_host", refuse)
+    started = time.time()
+    with pytest.raises(kind) as caught:
+        service._run(launch.value.encoded())
+    assert caught.value is problem and launch.calls == preceding
+    (value, saved_problem, source, options), = launch.saved
+    assert value == launch.value and saved_problem is problem and source == "launcher"
+    assert options["stage"] == stage and started <= options["unless_since"] <= time.time()
+    assert set(options) == {"stage", "unless_since"}
+
+
+def test_launcher_records_admitted_workspace_failure_without_replacing_exception(monkeypatch):
+    from amplifier_web import windows_task_runtime
+    value = spec(supervised=True)
+    problem = PermissionError("synthetic workspace refused")
+    saved = []
+    monkeypatch.setattr(service, "_require_python", lambda: None)
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_read", lambda home: ({"state": 4, "instances": 1}, value))
+
+    def refused(path):
+        assert path == value.workspace
+        raise problem
+
+    monkeypatch.setattr(service, "os", SimpleNamespace(environ={"PATH": "synthetic prior path"}, chdir=refused))
+    monkeypatch.setattr(service, "_supervise", lambda value: pytest.fail("no supervision after failed preparation"))
+    monkeypatch.setattr(windows_task_runtime, "record_failure",
+                        lambda value, error, source, **options: saved.append((value, error, source, options)))
+    started = time.time()
+    with pytest.raises(PermissionError) as refused:
+        service._run(value.encoded())
+    assert refused.value is problem
+    (recorded, saved_problem, source, options), = saved
+    assert recorded == value and saved_problem is problem and source == "launcher"
+    assert options["stage"] == "workspace" and started <= options["unless_since"] <= time.time()
+    assert set(options) == {"stage", "unless_since"}
+
+
+def test_launcher_keeps_startup_exception_when_private_failure_record_is_refused(launcher_entry, monkeypatch):
+    from amplifier_web import windows_files, windows_task_runtime
+    launch = launcher_entry
+    problem = PermissionError("synthetic workspace failure")
+    attempted = []
+
+    def refuse_workspace(path):
+        raise problem
+
+    @contextmanager
+    def refuse_record(path, **kwargs):
+        attempted.append((path, kwargs))
+        raise OSError("synthetic private record refusal")
+        yield  # Make the refusal occur at the existing private context boundary.
+
+    monkeypatch.setattr(service.os, "chdir", refuse_workspace)
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+    monkeypatch.setattr(windows_files, "directory", refuse_record)
+    # The production recorder is best effort; exercise its refusal instead of
+    # substituting a callback that violates its never-raises contract.
+    monkeypatch.setattr(windows_task_runtime, "record_failure", launch.record_failure)
+    with pytest.raises(PermissionError) as caught:
+        service._run(launch.value.encoded())
+    assert caught.value is problem and launch.calls == []
+    assert attempted == [(PureWindowsPath(launch.value.data_dir) / "config/services",
+                          {"owned_root": PureWindowsPath(launch.value.data_dir), "create": True})]
+
+
+@pytest.mark.parametrize("kind", [OSError, ValueError, RuntimeError, KeyError])
+def test_launcher_tolerates_existing_desktop_failures_without_recording(launcher_entry, monkeypatch, kind):
+    from amplifier_web import windows_consumer_desktop
+    launch = launcher_entry
+
+    def unavailable(*args, **kwargs):
+        launch.calls.append("desktop")
+        raise kind("synthetic desktop unavailable")
+
+    monkeypatch.setattr(windows_consumer_desktop, "launch", unavailable)
+    with pytest.raises(SystemExit) as ended:
+        service._run(launch.value.encoded())
+    assert ended.value.code == 0 and launch.saved == []
+    assert launch.calls == ["workspace", "desktop", "containment", "supervisor"]
+
+
+@pytest.mark.parametrize("supervised", [False, True])
+def test_launcher_success_keeps_legacy_and_supervised_owners(launcher_entry, monkeypatch, supervised):
+    launch = launcher_entry
+    value = replace(launch.value, supervised=supervised)
+    monkeypatch.setattr(service, "_read", lambda home: ({"state": 4, "instances": 1}, value))
+    if supervised:
+        with pytest.raises(SystemExit) as ended:
+            service._run(value.encoded())
+        assert ended.value.code == 0
+        assert launch.calls == ["workspace", "desktop", "containment", "supervisor"]
+    else:
+        assert service._run(value.encoded()) == 19
+        assert launch.calls == ["workspace", "host"]
+    assert launch.saved == []
 
 
 def test_host_attaches_the_windowless_console_before_any_other_step(monkeypatch):

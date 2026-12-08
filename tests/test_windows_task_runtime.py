@@ -632,6 +632,68 @@ def test_failure_record_is_not_shown_after_a_later_host_start(private_files):
     assert runtime.last_failure(spec()) is None
 
 
+@pytest.mark.parametrize("stage", ["task-state", "environment", "workspace", "desktop", "containment"])
+def test_early_failure_details_keep_only_stage_and_numeric_codes(private_files, stage):
+    error = PermissionError(13, "private reason with credential=secret", r"C:\Users\person\private.txt")
+    error.winerror = 5
+    runtime.record_failure(spec(), error, "launcher", stage=stage)
+    saved = runtime.last_failure(spec())
+    assert saved["errorType"] == "PermissionError" and saved["message"] is None
+    assert saved["details"] == {"stage": stage, "errno": 13, "winerror": 5}
+    assert set(saved) == {"source", "at", "errorType", "message", "details"}
+    raw = private_files[runtime.FAILURE]
+    for private in (b"secret", b"person", b"private.txt", b"credential"):
+        assert private not in raw
+
+
+@pytest.mark.parametrize("code", [True, -1, 2**32, 5.0, "private-value"])
+def test_early_failure_omits_non_numeric_or_unbounded_error_codes(private_files, code):
+    error = OSError("private error")
+    error.errno = error.winerror = code
+    runtime.record_failure(spec(), error, "launcher", stage="containment")
+    assert runtime.last_failure(spec())["details"] == {"stage": "containment"}
+    assert b"private" not in private_files[runtime.FAILURE]
+
+
+@pytest.mark.parametrize("stage", ["private-stage", [], 1, True])
+def test_unknown_early_failure_stage_is_not_saved(private_files, stage):
+    runtime.record_failure(spec(), OSError("private error"), "launcher", stage=stage)
+    saved = runtime.last_failure(spec())
+    assert set(saved) == {"source", "at", "errorType", "message"}
+    assert b"private" not in private_files[runtime.FAILURE]
+
+
+@pytest.mark.parametrize("details", [
+    None, [], {}, {"stage": []}, {"stage": "private-stage"},
+    {"stage": "workspace", "path": "private"}, {"stage": "workspace", "errno": True},
+    {"stage": "workspace", "errno": -1}, {"stage": "workspace", "winerror": 2**32},
+    {"stage": "workspace", "winerror": "private"},
+])
+def test_malformed_early_failure_details_are_not_exposed(private_files, details):
+    private_files[runtime.FAILURE] = json.dumps({
+        "schema": 1, "registration": "a" * 32, "source": "launcher", "at": 1794670000.0,
+        "errorType": "OSError", "message": None, "details": details}).encode()
+    assert runtime.last_failure(spec()) is None
+
+
+def test_early_failure_details_preserve_newer_host_reason_and_start_precedence(private_files, monkeypatch):
+    from amplifier_web.windows_service import WindowsServiceError
+    now = [1794670000.0]
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(time=lambda: now[0]))
+    runtime.record_failure(spec(), WindowsServiceError("The host's own reason."), "host")
+    original = private_files[runtime.FAILURE]
+    runtime.record_failure(spec(), OSError(13, "private"), "launcher",
+                           unless_since=now[0], stage="workspace")
+    assert private_files[runtime.FAILURE] == original
+    now[0] += 1
+    runtime.record_failure(spec(), OSError(13, "private"), "launcher",
+                           unless_since=now[0], stage="workspace")
+    assert runtime.last_failure(spec())["details"] == {"stage": "workspace", "errno": 13}
+    later = int((now[0] + 1) * 10_000_000) + 116444736000000000
+    private_files[runtime.RECEIPT] = json.dumps(record(created=str(later))).encode()
+    assert runtime.last_failure(spec()) is None
+
+
 @pytest.mark.parametrize("change", [
     {"registration": "f" * 32}, {"schema": 2}, {"source": "other"}, {"at": "now"}, {"at": True},
     {"errorType": "Bad Name"}, {"message": "line one\nline two"}, {"message": ""}, {"extra": 1}])

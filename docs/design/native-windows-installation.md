@@ -399,6 +399,14 @@ other error keeps its class name alone, so no path, address or argument text
 is copied. The CLI's own exit text is not saved, because it names the data
 folder, the address and the port. A busy address gets one fixed sentence.
 
+After the launcher verifies its interpreter, decoded specification, owner SID
+and exact registered task, an early refusal can also record a fixed stage
+(task state, environment, workspace, desktop or containment) and bounded numeric
+OS error codes. The running-state check still refuses, and setup errors leave
+with the original exception. Tolerated desktop errors stay tolerated; these
+details neither change ownership nor replace the supervisor's or host's reason.
+Failures before that identity boundary cannot save this record.
+
 `service status`, and the Start-menu status entry, add the record to the
 not-ready message in one sentence when the task is not running, for example:
 "Amplifier's background app stopped on November 14 at 9:05 AM: Another program
