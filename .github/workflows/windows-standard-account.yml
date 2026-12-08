@@ -38,6 +38,10 @@ on:
         description: Use the existing signed-in hosted ARM account; not standard-user acceptance
         type: boolean
         default: false
+      ordinary_entry_only:
+        description: With current_account, install then test one Explorer entry and reopen; no model key
+        type: boolean
+        default: false
       retained_native_only:
         description: Check the retained ARM native workspace only; no Setup or model credential
         type: boolean
@@ -72,6 +76,8 @@ on:
       - tests/test_windows_standard_account.py
       - tests/fixtures/consumer_inno_native.py
       - tests/fixtures/windows_desktop_observation.py
+      - tests/fixtures/windows_native_entry.py
+      - tests/test_windows_native_entry.py
       - tests/fixtures/consumer_api_model.py
       - tests/test_consumer_inno_native.py
       - tests/test_consumer_inno_workspace.py
@@ -102,7 +108,7 @@ permissions:
   actions: read
 jobs:
   windows-standard-account:
-    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') }}
+    if: ${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.ordinary_entry_only && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -190,7 +196,7 @@ jobs:
         timeout-minutes: 8
         shell: bash
         run: |
-          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py | tee "$RUNNER_TEMP/portable-checks.log"
+          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py tests/test_windows_native_entry.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   retained-native-workspace:
     if: ${{ github.event_name == 'workflow_dispatch' && (inputs.retained_native_only || (inputs.retained_native_selection && inputs.retained_native_selection != 'production')) }}
@@ -205,7 +211,7 @@ jobs:
         timeout-minutes: 1
         shell: pwsh
         env:
-          OTHER_MODE: ${{ inputs.online_installer || inputs.account_only || inputs.current_account }}
+          OTHER_MODE: ${{ inputs.online_installer || inputs.account_only || inputs.current_account || inputs.ordinary_entry_only }}
           TARGET: ${{ inputs.target }}
           NATIVE_ONLY: ${{ inputs.retained_native_only }}
           NATIVE_SELECTION: ${{ inputs.retained_native_selection || 'production' }}
@@ -246,8 +252,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account) }}
-    name: ${{ inputs.account_only && 'Owned account sign-in only' || inputs.current_account && 'Current hosted account install and repair' || 'Actual Inno install and repair' }} (${{ inputs.target }})
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account || inputs.ordinary_entry_only) }}
+    name: ${{ inputs.ordinary_entry_only && 'Current hosted account ordinary native entry' || inputs.account_only && 'Owned account sign-in only' || inputs.current_account && 'Current hosted account install and repair' || 'Actual Inno install and repair' }} (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 110
     env:
@@ -296,12 +302,15 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           ACCOUNT_ONLY: ${{ inputs.account_only }}
           CURRENT_ACCOUNT: ${{ inputs.current_account }}
+          ENTRY_ONLY: ${{ inputs.ordinary_entry_only }}
+          ONLINE_INSTALLER: ${{ inputs.online_installer }}
         run: |
           if ($env:ACCOUNT_ONLY -eq 'true' -and $env:CURRENT_ACCOUNT -eq 'true') { throw 'Choose only one account mode.' }
-          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --channel "$env:CHANNEL" --original "$env:RUNNER_TEMP/inno-original" ${{ inputs.current_account && '--current-account' || '' }}
+          if ($env:ENTRY_ONLY -eq 'true' -and ($env:CURRENT_ACCOUNT -ne 'true' -or $env:ACCOUNT_ONLY -eq 'true' -or $env:ONLINE_INSTALLER -eq 'true' -or $env:TARGET -ne 'windows-aarch64')) { throw 'Ordinary entry uses only the current hosted ARM account.' }
+          python -I -B tests/fixtures/consumer_inno_native.py prepare --target "$env:TARGET" --version "$env:EXPECTED_VERSION" --revision "$env:EXPECTED_REVISION" --channel "$env:CHANNEL" --original "$env:RUNNER_TEMP/inno-original" ${{ inputs.current_account && '--current-account' || '' }} ${{ inputs.ordinary_entry_only && '--ordinary-entry-only' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'The selected online installer preparation failed.' }
       - name: Actual fresh install, real chat, repair and same-chat response
-        if: ${{ !inputs.account_only }}
+        if: ${{ !inputs.account_only && !inputs.ordinary_entry_only }}
         timeout-minutes: 70
         shell: pwsh
         env:
@@ -309,6 +318,13 @@ jobs:
         run: |
           python -I -B tests/fixtures/consumer_inno_native.py run ${{ inputs.current_account && '--current-account' || '' }}
           if ($LASTEXITCODE -ne 0) { throw 'An actual installer phase failed; inspect the finite original result.' }
+      - name: Ordinary native entry and one warm reopen without model credentials
+        if: ${{ inputs.ordinary_entry_only && inputs.current_account && !inputs.account_only && !inputs.online_installer }}
+        timeout-minutes: 50
+        shell: pwsh
+        run: |
+          python -I -B tests/fixtures/consumer_inno_native.py run --current-account --ordinary-entry-only
+          if ($LASTEXITCODE -ne 0) { throw 'The ordinary entry did not complete; inspect its original result without replay.' }
       - name: Diagnose only the owned account and sign-in without a model credential
         if: ${{ inputs.account_only }}
         timeout-minutes: 6

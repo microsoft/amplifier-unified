@@ -11,6 +11,9 @@ The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
 pages. It needs no installation, service, account change or model credential.
+The ordinary-entry-only scope uses the current hosted account and a prepared,
+trusted installed host. It checks a real Explorer launch and one warm reopen,
+not document lifetime, drafts, standard-user behavior or model acceptance.
 """
 from __future__ import annotations
 
@@ -141,11 +144,24 @@ def prepare(args):
     """Use the selected original shell; never rebuild the installer under test."""
     chosen = selected({"target": args.target, "version": args.version, "revision": args.revision,
                        "channel": args.channel})
+    if getattr(args, "ordinary_entry_only", False):
+        account.need(getattr(args, "current_account", False) and args.target == "windows-aarch64",
+                     "Ordinary entry requires the existing signed-in hosted ARM account")
+        account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
+                     "Ordinary entry must not receive a model credential")
+        chosen["ordinaryEntryOnly"] = True
+        try:
+            preflight = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py").preflight()
+        except BaseException as error:
+            account.save("inno-entry-preflight.json", {"ok": False, **failure(error)})
+            raise
+        account.save("inno-entry-preflight.json", preflight)
     expected = INSTALLERS[args.target]
     stage, exchange = account.folders()
     stage.mkdir(exist_ok=False)
     exchange.mkdir(exist_ok=False)
-    for name in (SELF, *account.FILES, "tests/fixtures/consumer_api_model.py", "amplifier_web/update_diagnostics.py"):
+    for name in (SELF, *account.FILES, "tests/fixtures/consumer_api_model.py", "amplifier_web/update_diagnostics.py",
+                 "tests/fixtures/windows_native_entry.py"):
         destination = stage / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, destination)
@@ -232,6 +248,10 @@ def current_empty(prepared):
     account.need(not any(account.task("state", name)["exists"] for name in current_tasks(token["sid"])),
                  "The hosted account already has an Amplifier task")
     account.need(account.saved("ownership.json") is None, "Never mix current and created account custody")
+    if prepared.get("ordinaryEntryOnly") is True:
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        account.need(local.is_absolute() and not os.path.lexists(local / "Microsoft/Amplifier for Windows"),
+                     "Ordinary entry must not adopt an existing native app profile")
     return token, root
 
 
@@ -242,7 +262,7 @@ def current_fresh(prepared):
     account.need(not os.path.lexists(current_folder()), "Never replay current-account admission")
     identity = {"schemaVersion": 1, "token": token, "root": str(root), "fresh": True,
                 "privateRoot": str(current_folder()),
-                "selection": {key: prepared[key] for key in ("target", "version", "revision", "channel")}}
+                "selection": current_selection(prepared)}
     with current_private(stage, create=True) as private:
         private.publish_private("identity.json", json.dumps(identity).encode())
         probe = b'current-account-private-admission\n'
@@ -273,9 +293,17 @@ def current_identity(stage, prepared):
     account.need(identity == {"schemaVersion": 1, "token": current_token(),
                  "root": str(account.installation_folder()), "fresh": True,
                  "privateRoot": str(current_folder()),
-                 "selection": {key: prepared[key] for key in ("target", "version", "revision", "channel")}},
+                 "selection": current_selection(prepared)},
                  "The admitted hosted account, session or selection changed")
     return identity
+
+
+def current_selection(prepared):
+    value = {key: prepared[key] for key in ("target", "version", "revision", "channel")}
+    if "ordinaryEntryOnly" in prepared:
+        account.need(prepared["ordinaryEntryOnly"] is True, "Invalid ordinary-entry scope")
+        value["ordinaryEntryOnly"] = True
+    return value
 
 
 def remove_current_secret(stage):
@@ -302,8 +330,10 @@ def current_child(prepared, program, phase, *, timeout):
         if value is not None:
             name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
             account.save(name, value)
-        if phase == "native":
-            for name in ("native-checks", "native-selection"):
+        if phase in {"native", "ordinary-entry"}:
+            names = (("native-checks", "native-selection") if phase == "native" else
+                     ("ordinary-entry-ui", "ordinary-entry-selection"))
+            for name in names:
                 native = account.read_json(exchange / (name + ".json"))
                 if native is not None:
                     account.save("inno-" + name + ".json", native)
@@ -316,10 +346,17 @@ def current_child(prepared, program, phase, *, timeout):
     return value
 
 
-def run_current():
-    key = os.environ.pop("CONSUMER_QUALIFICATION_OPENAI_API_KEY", None)
-    account.need(bool(key), "The scoped real-model credential is required")
+def run_current(*, ordinary_entry_only=False):
+    if ordinary_entry_only:
+        account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
+                     "Ordinary entry must not receive a model credential")
+        key = None
+    else:
+        key = os.environ.pop("CONSUMER_QUALIFICATION_OPENAI_API_KEY", None)
+        account.need(bool(key), "The scoped real-model credential is required")
     prepared = selected(account.saved("prepared.json"))
+    account.need(prepared.get("ordinaryEntryOnly", False) is ordinary_entry_only,
+                 "The prepared current-account scope changed")
     stage = Path(prepared["stage"])
     report = {"schemaVersion": 1, "ok": False, "selection": prepared,
               "scope": "existing signed-in hosted account; not standard-user acceptance",
@@ -327,21 +364,34 @@ def run_current():
               "browserScope": "not opened; installed ARM native self-tests use synthetic pages",
               "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
+    if ordinary_entry_only:
+        report.update(browserScope="visible installed native workspace; UI authentication unmeasured",
+                      nativeScope="prepared trusted host, ordinary Explorer cold native launch and one warm reopen",
+                      modelScope="not run; no model credential", documentLifetimeMeasured=False,
+                      draftContinuityTested=False, standardUserQualified=False)
     try:
         report["identity"] = current_identity(stage, prepared)
+        if ordinary_entry_only:
+            account.need(not os.path.lexists(current_folder() / "connection.json"),
+                         "Ordinary entry must not adopt a saved model credential")
         current_empty(prepared)
         report["platform"] = {"build": sys.getwindowsversion().build,
                               "productType": sys.getwindowsversion().product_type}
-        with current_private(stage) as private:
-            private.publish_private("connection.json", json.dumps(
-                {"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}).encode())
+        if not ordinary_entry_only:
+            with current_private(stage) as private:
+                private.publish_private("connection.json", json.dumps(
+                    {"apiKey": key, "baseUrl": api.ENDPOINT, "model": api.MODEL}).encode())
         del key
         for phase in phases(prepared):
             report["phase"] = phase
             account.save("inno-result.json", report)
             program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
+            # Entry includes host start/health/trust before the finite ordinary
+            # UI sequence. Its bounds follow the installed owners, not the
+            # independent synthetic workspace check's 180-second deadline.
             report[phase] = current_child(prepared, program, phase,
-                timeout=20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native" else 10 * 60)
+                timeout=20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native"
+                else 25 * 60 if phase == "ordinary-entry" else 10 * 60)
             if phase == "seed":
                 remove_current_secret(stage)
         report["ok"] = True
@@ -351,7 +401,8 @@ def run_current():
         try:
             if "identity" in report:
                 current_identity(stage, prepared)
-                remove_current_secret(stage)
+                if not ordinary_entry_only:
+                    remove_current_secret(stage)
         except BaseException as error:
             report.update(ok=False, credentialCleanup=failure(error))
         report["privateCredentialRemoved"] = not os.path.lexists(current_folder() / "connection.json")
@@ -429,6 +480,8 @@ def admit(stage, exchange, phase):
 
 
 def phases(prepared):
+    if prepared.get("ordinaryEntryOnly") is True:
+        return ("fresh", "ordinary-entry")
     return (("fresh", "native", "seed", "repair", "retained")
             if INSTALLERS[prepared["target"]].get("desktop") else ("fresh", "seed", "repair", "retained"))
 
@@ -1071,33 +1124,89 @@ def snapshot(host, paths, session):
         "sessionSecret": api.digest(api.read(secret, secret=True)) if secret.exists() else None}
 
 
+def prepare_trust(root, home, steps):
+    """Existing exact certificate-question owner; no native UI or model input."""
+    from amplifier_web import windows_installation
+    marks, notices, asked = account.certificate_marks(home), [], []
+    urls, pin = account.trust_targets(home)
+    original_notice = windows_installation.owner_notice
+    def notice(message, *, confirm=False):
+        account.need(not confirm, "Unexpected extra installation confirmation")
+        notices.append({"confirm": confirm, "message": message})
+        return True
+    try:
+        windows_installation.owner_notice = notice
+        with account.answering(steps, asked, "install", "yes", marks):
+            trusted = windows_installation.review_browser_trust(root, urls, pin)
+    finally:
+        windows_installation.owner_notice = original_notice
+    account.need(trusted and account.one_question(asked, "yes")
+                 and account.windows_root_has(marks[1]), "The exact native trust consent did not complete")
+    steps.report["trust"] = {"asked": asked, "notices": notices,
+                             "scope": "real Windows question; app preamble recorded by fixture"}
+
+
+def ordinary_shortcut(root):
+    from amplifier_web import windows_consumer_shell as shell
+    from amplifier_web.windows_files import directory
+    row = shell._entry_record(root)
+    account.need(row["status"] == "installed", "The Start-menu installation is incomplete")
+    folder, name = Path(row["folder"]), "Amplifier Unified.lnk"
+    python, entries = shell.entries(root)
+    with directory(folder, owned_root=folder, create=False) as owned:
+        account.need(api.digest(owned.read_private(name, limit=65536)) == row["links"][name],
+                     "The installed Start-menu shortcut bytes changed")
+        with shell.shell_link() as link:
+            account.need(link.read(folder / name) == (str(python), entries[name]),
+                         "The Start-menu shortcut no longer opens this installation")
+    return folder / name, row["links"][name]
+
+
+def ordinary_entry(stage, exchange, prepared, steps):
+    """One real native entry/reopen; prepared host, no credential or model."""
+    account.need(prepared.get("ordinaryEntryOnly") is True and sysconfig.get_platform() == "win-arm64",
+                 "Use the admitted current-account ordinary ARM entry scope")
+    account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
+                 "Ordinary entry must not receive a model credential")
+    identity = current_identity(stage, prepared)
+    from amplifier_web import windows_consumer as consumer
+    root, paths = bound_host(prepared)
+    selected_desktop = native_selection(root, prepared, evidence=exchange / "ordinary-entry-selection.json")
+    native_absent(root)
+    asyncio.run(consumer.launch(root, open_browser=False))
+    host = api.Host(paths["home"])
+    health = healthy(host, prepared)
+    prepare_trust(root, host.home, steps)
+    steps.report.update(preparedHost={key: health[key] for key in ("app", "version", "revision")},
+                        preparedTrust=True)
+    steps.save()
+    native_absent(root)
+    shortcut = ordinary_shortcut(root)
+    entry = load("inno_ordinary_entry", Path(stage) / "tests/fixtures/windows_native_entry.py")
+    result = entry.run(shortcut[0], root / "bin/desktop/Amplifier.exe", identity["token"]["desktopSession"],
+                       exchange / "ordinary-entry-ui.json")
+    account.need(result.get("ok") is True, "The original ordinary native entry did not complete; no replay")
+    native_absent(root)
+    account.need(native_selection(root, prepared) == selected_desktop and ordinary_shortcut(root) == shortcut,
+                 "The installed native app or shortcut changed during entry")
+    bound_host(prepared)
+    return {"ok": True, "desktop": selected_desktop, "ordinaryEntry": result,
+            "nativeProcessesAbsent": True, "modelCredentialUsed": False,
+            "scope": "prepared trusted host; existing hosted account; visible/window continuity only",
+            "documentLifetimeMeasured": False, "draftContinuityTested": False, "standardUserQualified": False}
+
+
 def model(stage, exchange, phase, prepared, steps, *, current_account=False):
     python_platform = sysconfig.get_platform()
     account.need(python_platform == {"windows-x86_64": "win-amd64", "windows-aarch64": "win-arm64"}[prepared["target"]],
                  "The installed test interpreter must be native to the selected Windows target")
-    from amplifier_web import windows_consumer as consumer, windows_installation
+    from amplifier_web import windows_consumer as consumer
     root, paths = bound_host(prepared)
     asyncio.run(consumer.launch(root, open_browser=False))
     host = api.Host(paths["home"])
     healthy(host, prepared)
     if phase == "seed":
-        marks, notices, asked = account.certificate_marks(host.home), [], []
-        urls, pin = account.trust_targets(host.home)
-        original_notice = windows_installation.owner_notice
-        def notice(message, *, confirm=False):
-            account.need(not confirm, "Unexpected extra installation confirmation")
-            notices.append({"confirm": confirm, "message": message})
-            return True
-        try:
-            windows_installation.owner_notice = notice
-            with account.answering(steps, asked, "install", "yes", marks):
-                trusted = windows_installation.review_browser_trust(root, urls, pin)
-        finally:
-            windows_installation.owner_notice = original_notice
-        account.need(trusted and account.one_question(asked, "yes")
-                     and account.windows_root_has(marks[1]), "The exact native trust consent did not complete")
-        steps.report["trust"] = {"asked": asked, "notices": notices,
-                                  "scope": "real Windows question; app preamble recorded by fixture"}
+        prepare_trust(root, host.home, steps)
     combined = bool(INSTALLERS[prepared["target"]].get("desktop"))
     if combined:
         native_selection(root, prepared)
@@ -1240,6 +1349,7 @@ def phase_result(stage, exchange, phase, *, current_account=False):
         result = (current_uninstall(stage, prepared, steps) if phase == "cleanup" else
                   install(stage, exchange, phase, prepared, current_account=current_account) if phase in {"fresh", "repair"}
                   else native_checks(bound_host(prepared)[0], prepared, exchange) if phase == "native"
+                  else ordinary_entry(stage, exchange, prepared, steps) if phase == "ordinary-entry" and current_account
                   else model(stage, exchange, phase, prepared, steps, current_account=current_account))
         steps.report.update(result)
         steps.passed(phase)
@@ -1260,7 +1370,7 @@ def current_uninstall(stage, prepared, steps):
         native_absent(root)
     again = account.load("inno_cleanup_owner", stage / "tests/fixtures/windows_start_again_native.py")
     never_started = not any((Path(prepared["exchange"]) / (phase + ".started")).exists()
-                            for phase in ("seed", "retained"))
+                            for phase in ("seed", "retained", "ordinary-entry"))
     marks, notices, asked = certificate_for_cleanup(paths["home"], never_started=never_started), [], []
     was_trusted = marks is not None and account.windows_root_has(marks[1])
     with (account.answering(steps, asked, "delete", "yes", marks) if marks is not None else nullcontext()):
@@ -1430,13 +1540,14 @@ if __name__ == "__main__":
     parser.add_argument("--original")
     parser.add_argument("--stage")
     parser.add_argument("--exchange")
-    parser.add_argument("--phase", choices=("fresh", "native", "seed", "repair", "retained", "cleanup"))
+    parser.add_argument("--phase", choices=("fresh", "native", "ordinary-entry", "seed", "repair", "retained", "cleanup"))
+    parser.add_argument("--ordinary-entry-only", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--account-only", action="store_true")
     mode.add_argument("--current-account", action="store_true")
     args = parser.parse_args()
     if args.operation == "retained-native":
-        if (not args.validator_root or not args.receipt or args.account_only or args.current_account
+        if (not args.validator_root or not args.receipt or args.account_only or args.current_account or args.ordinary_entry_only
                 or any(value is not None for value in (args.target, args.version, args.revision, args.channel,
                                                        args.original, args.stage, args.exchange, args.phase))):
             parser.error("The retained-native check requires its exact reader source and a new receipt")
@@ -1444,6 +1555,10 @@ if __name__ == "__main__":
             native_selection=args.native_selection or "production")["ok"] else 1)
     if args.native_selection is not None:
         parser.error("--native-selection applies only to retained-native")
+    if args.ordinary_entry_only and (not args.current_account or args.operation not in {"prepare", "run"}):
+        parser.error("--ordinary-entry-only requires --current-account and prepare/run")
+    if args.phase == "ordinary-entry" and args.operation != "current":
+        parser.error("The ordinary-entry phase requires the admitted current account")
     if args.account_only and args.operation != "run":
         parser.error("--account-only applies only to run")
     if args.current_account and args.operation not in {"prepare", "run", "cleanup", "verify-cleanup"}:
@@ -1458,7 +1573,7 @@ if __name__ == "__main__":
         raise SystemExit(0 if standard(args.stage, args.exchange, args.phase) else 1)
     account.require_disposable_runner()
     result = (current(args.stage, args.exchange, args.phase) if args.operation == "current" else
-              run_current() if args.operation == "run" and args.current_account else
+              run_current(ordinary_entry_only=args.ordinary_entry_only) if args.operation == "run" and args.current_account else
               cleanup_current() if args.operation == "cleanup" and args.current_account else
               verify_current_cleanup() if args.operation == "verify-cleanup" else
               prepare(args) if args.operation == "prepare" else run(account_only=args.account_only)

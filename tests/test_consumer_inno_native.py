@@ -896,16 +896,18 @@ def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(instal
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
     workflow = yaml.load((ROOT / ".github/workflows/windows-standard-account.yml").read_text(), Loader=yaml.BaseLoader)
     job = workflow["jobs"]["online-installer"]
-    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account) }}"
+    assert job["if"] == "${{ github.event_name == 'workflow_dispatch' && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') && (inputs.online_installer || inputs.account_only || inputs.current_account || inputs.ordinary_entry_only) }}"
     assert job["runs-on"] == "${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}"
     assert job["env"][case.account.OPT_IN] == "1"
     keys = [(index, step) for index, step in enumerate(job["steps"])
             if "CONSUMER_QUALIFICATION_OPENAI_API_KEY" in step.get("env", {})]
     assert len(keys) == 1
     index, step = keys[0]
-    assert step["if"] == "${{ !inputs.account_only }}"
+    assert step["if"] == "${{ !inputs.account_only && !inputs.ordinary_entry_only }}"
     assert step["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run ${{ inputs.current_account && '--current-account' || '' }}"
-    diagnostic, cleanup, upload = job["steps"][index + 1:]
+    entry, diagnostic, cleanup, upload = job["steps"][index + 1:]
+    assert entry["if"] == "${{ inputs.ordinary_entry_only && inputs.current_account && !inputs.account_only && !inputs.online_installer }}"
+    assert not entry.get("env") and "--ordinary-entry-only" in entry["run"]
     assert diagnostic["if"] == "${{ inputs.account_only }}" and not diagnostic.get("env")
     assert diagnostic["run"].splitlines()[0] == "python -I -B tests/fixtures/consumer_inno_native.py run --account-only"
     assert cleanup["if"] == upload["if"] == "always()"
@@ -1632,3 +1634,172 @@ def test_current_private_directory_uses_canonical_token_user_boundary(tmp_path, 
     assert case.current_private(tmp_path, create=True) == "native-private-context"
     private = tmp_path / "local/Temp/amplifier-inno-12345-1"
     assert calls == [(private, {"owned_root": private, "create": True})]
+
+
+@pytest.fixture
+def ordinary_case(current_case, monkeypatch):
+    c = current_case
+    c.prepared['ordinaryEntryOnly'] = True
+    monkeypatch.setenv('LOCALAPPDATA', str(c.home))
+    return c
+
+
+def test_ordinary_scope_admission_cannot_change_to_or_from_model_journey(ordinary_case):
+    c = ordinary_case
+    assert case.prepare_current(c.prepared)
+    del c.prepared['ordinaryEntryOnly']
+    with pytest.raises(AssertionError, match='selection changed'):
+        case.current_identity(c.stage, c.prepared)
+
+
+def test_ordinary_entry_scope_runs_one_fresh_and_one_entry_without_secret_or_repair(ordinary_case, monkeypatch):
+    c, calls = ordinary_case, []
+    assert case.prepare_current(c.prepared)
+    def child(prepared, program, phase, **kwargs):
+        assert 'connection.json' not in c.private
+        assert 'CONSUMER_QUALIFICATION_OPENAI_API_KEY' not in case.os.environ
+        calls.append((phase, program))
+        return {'ok': True, 'python': 'installed-python'}
+    monkeypatch.setattr(case, 'current_child', child)
+    monkeypatch.setattr(case, 'remove_current_secret', lambda *a: pytest.fail('No credential is owned'))
+    assert case.run_current(ordinary_entry_only=True)
+    assert calls == [('fresh', 'runner-python'), ('ordinary-entry', 'installed-python')]
+    result = c.saved['inno-result.json']
+    assert result['documentLifetimeMeasured'] is result['draftContinuityTested'] is result['standardUserQualified'] is False
+    assert result['modelScope'] == 'not run; no model credential'
+    assert not any(name in result for name in ('native', 'seed', 'repair', 'retained'))
+
+
+@pytest.mark.parametrize('secret', ['', 'private-key'])
+def test_ordinary_scope_refuses_any_model_environment_before_effects(ordinary_case, monkeypatch, secret):
+    monkeypatch.setenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', secret)
+    monkeypatch.setattr(case, 'current_child', lambda *a, **k: pytest.fail('No phase may start'))
+    with pytest.raises(AssertionError, match='must not receive'):
+        case.run_current(ordinary_entry_only=True)
+    assert not ordinary_case.private
+
+
+def test_ordinary_scope_never_adopts_or_deletes_a_saved_model_key(ordinary_case, monkeypatch):
+    c = ordinary_case
+    assert case.prepare_current(c.prepared)
+    with case.current_private(c.stage) as private:
+        private.publish_private('connection.json', b'not-owned-by-entry')
+    monkeypatch.setattr(case, 'current_child', lambda *a, **k: pytest.fail('No phase may start'))
+    assert not case.run_current(ordinary_entry_only=True)
+    assert c.private['connection.json'] == b'not-owned-by-entry'
+    assert not c.saved['inno-result.json']['privateCredentialRemoved']
+
+
+def test_ordinary_scope_refuses_existing_native_preferences_before_admission(ordinary_case):
+    c = ordinary_case
+    (c.home / 'Microsoft/Amplifier for Windows').mkdir(parents=True)
+    assert not case.prepare_current(c.prepared)
+    assert not c.private
+
+
+def test_ordinary_failure_keeps_one_original_phase_and_does_not_replay(ordinary_case, monkeypatch):
+    c, calls = ordinary_case, []
+    assert case.prepare_current(c.prepared)
+    def child(prepared, program, phase, **kwargs):
+        calls.append(phase)
+        if phase == 'ordinary-entry':
+            raise TimeoutError('private UI output')
+        return {'ok': True, 'python': 'installed-python'}
+    monkeypatch.setattr(case, 'current_child', child)
+    assert not case.run_current(ordinary_entry_only=True)
+    assert calls == ['fresh', 'ordinary-entry']
+    assert c.saved['inno-result.json']['phase'] == 'ordinary-entry'
+    assert 'private UI output' not in json.dumps(c.saved)
+
+
+def test_partial_ordinary_ui_receipt_survives_child_timeout(current_case, monkeypatch):
+    c = current_case
+    case.current_fresh(c.prepared)
+    partial = {'ok': False, 'stage': 'cold-input-issued'}
+    (c.exchange / 'ordinary-entry-ui.json').write_text(json.dumps(partial))
+    monkeypatch.setattr(case.subprocess, 'run', lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(TimeoutError):
+        case.current_child(c.prepared, 'installed-python', 'ordinary-entry', timeout=600)
+    assert c.saved['inno-ordinary-entry-ui.json'] == partial
+
+
+@pytest.mark.parametrize('mode', [[], ['--account-only'], ['--current-account', '--phase', 'native']])
+def test_entry_only_cli_refuses_wrong_mode_without_host_access(mode):
+    operation = 'standard' if '--phase' in mode else 'run'
+    result = case.subprocess.run([sys.executable, '-I', '-B', str(case.__file__), operation,
+                             '--ordinary-entry-only', *mode], capture_output=True, timeout=10)
+    assert result.returncode == 2 and b'--ordinary-entry-only requires' in result.stderr
+
+
+@pytest.fixture
+def ordinary_installed(ordinary_case, monkeypatch):
+    from amplifier_web import windows_consumer
+    c, events = ordinary_case, []
+    assert case.prepare_current(c.prepared)
+    c.root.mkdir()
+    host = SimpleNamespace(home=c.home)
+    monkeypatch.setattr(case, 'bound_host', lambda prepared: (events.append('binding') or (c.root, {'home': c.home})))
+    monkeypatch.setattr(case, 'native_selection', lambda *a, **k: (events.append('inventory') or ARM_DESKTOP))
+    monkeypatch.setattr(case, 'native_absent', lambda root: events.append('absent'))
+    async def launch(root, *, open_browser):
+        assert root == c.root and open_browser is False
+        events.append('start-prepared-host')
+    monkeypatch.setattr(windows_consumer, 'launch', launch)
+    monkeypatch.setattr(case.api, 'Host', lambda home: host)
+    monkeypatch.setattr(case, 'healthy', lambda *a: (events.append('pinned-health') or
+        {'app': 'amplifier-unified', 'version': c.prepared['version'], 'revision': c.prepared['revision']}))
+    monkeypatch.setattr(case, 'prepare_trust', lambda *a: events.append('exact-trust'))
+    shortcut = (c.stage / 'Amplifier Unified.lnk', 'f' * 64)
+    monkeypatch.setattr(case, 'ordinary_shortcut', lambda root: (events.append('shortcut') or shortcut))
+    def entry(link, executable, session, receipt):
+        assert link == shortcut[0] and executable == c.root / 'bin/desktop/Amplifier.exe'
+        assert session == CURRENT['desktopSession'] and receipt == c.exchange / 'ordinary-entry-ui.json'
+        events.append('ordinary-input')
+        return {'ok': True}
+    monkeypatch.setattr(case, 'load', lambda name, path: SimpleNamespace(run=entry))
+    c.events, c.steps = events, SimpleNamespace(report={}, save=lambda: events.append('save-prepared'))
+    return c
+
+
+def test_ordinary_input_follows_binding_health_trust_and_never_runs_selftests(ordinary_installed):
+    c = ordinary_installed
+    result = case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
+    assert result['ok'] and result['modelCredentialUsed'] is False
+    assert c.events == ['binding', 'inventory', 'absent', 'start-prepared-host', 'pinned-health',
+                        'exact-trust', 'save-prepared', 'absent', 'shortcut', 'ordinary-input',
+                        'absent', 'inventory', 'shortcut', 'binding']
+    assert c.steps.report['preparedTrust'] is True
+
+
+def test_unconfirmed_ui_result_stops_before_acceptance_without_replay(ordinary_installed, monkeypatch):
+    c, calls = ordinary_installed, []
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(run=lambda *a: (calls.append(1) or {'ok': False})))
+    with pytest.raises(AssertionError, match='no replay'):
+        case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
+    assert calls == [1] and c.events.count('inventory') == 1
+
+
+def test_changed_shortcut_after_reopen_cannot_pass(ordinary_installed, monkeypatch):
+    c = ordinary_installed
+    reads = iter([(c.stage / 'entry.lnk', 'a' * 64), (c.stage / 'entry.lnk', 'b' * 64)])
+    monkeypatch.setattr(case, 'ordinary_shortcut', lambda *a: next(reads))
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(run=lambda *a: {'ok': True}))
+    with pytest.raises(AssertionError, match='shortcut changed'):
+        case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
+
+
+def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch):
+    saved = {}
+    def refused():
+        raise RuntimeError('private compiler message')
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=refused))
+    monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage may be created'))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.5', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(RuntimeError):
+        case.prepare(args)
+    assert saved['inno-entry-preflight.json']['ok'] is False
+    assert saved['inno-entry-preflight.json']['errorType'] == 'RuntimeError'
+    assert 'private compiler message' not in json.dumps(saved)

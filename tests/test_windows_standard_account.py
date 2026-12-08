@@ -2055,7 +2055,7 @@ def test_the_workflow_cannot_skip_and_always_removes_the_account():
     assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer", "retained-native-workspace"}
     job = workflow["jobs"]["windows-standard-account"]
     assert job["runs-on"] == "windows-latest"
-    assert job["if"] == "${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') }}"
+    assert job["if"] == "${{ !inputs.online_installer && !inputs.account_only && !inputs.current_account && !inputs.ordinary_entry_only && !inputs.retained_native_only && (!inputs.retained_native_selection || inputs.retained_native_selection == 'production') }}"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
@@ -2111,7 +2111,7 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     first, last = run["run"].splitlines()
     log = '"$RUNNER_TEMP/portable-checks.log"'
     # The whole file, with no selection of cases.
-    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py | tee {log}"
+    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py tests/test_consumer_inno_workspace.py tests/test_windows_native_entry.py | tee {log}"
     start = f"tail -n 1 {log} | grep -E '"
     assert last.startswith(start) and last.endswith("'") and "'" not in last[len(start):-1]
     wanted = last[len(start):-1]
@@ -2129,8 +2129,19 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
 
 def test_the_jobs_time_limit_holds_every_step_and_the_run_step_holds_its_phases():
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    for job in workflow["jobs"].values():
+    for name, job in workflow["jobs"].items():
         limits = [int(step["timeout-minutes"]) for step in job["steps"]]
+        if name == "online-installer":
+            # These three explicit scopes cannot execute together. Preserve
+            # cleanup's budget without summing mutually exclusive journeys.
+            conditions = {"${{ !inputs.account_only && !inputs.ordinary_entry_only }}",
+                          "${{ inputs.ordinary_entry_only && inputs.current_account && !inputs.account_only && !inputs.online_installer }}",
+                          "${{ inputs.account_only }}"}
+            alternatives = [int(step["timeout-minutes"]) for step in job["steps"]
+                            if step.get("if") in conditions]
+            assert len(alternatives) == 3
+            limits = [limit for limit, step in zip(limits, job["steps"])
+                      if step.get("if") not in conditions] + [max(alternatives)]
         # The limit of each job is at least the sum of the limits of its steps plus 5 minutes. So a step's own limit
         # ends it before the job's limit does, when GitHub needs no more than those 5 minutes between the steps. In
         # the Windows job that is for the cleanup step.
