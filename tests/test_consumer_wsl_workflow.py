@@ -209,6 +209,20 @@ def test_upgrade_closure_forwards_exact_inputs_without_private_connection(hosted
     assert not list(hosted.output.parent.iterdir())
 
 
+def test_workflow_installs_declaration_reader_prerequisite_before_trials():
+    import yaml
+    path = Path(__file__).parents[1] / ".github/workflows/consumer-wsl-acceptance.yml"
+    steps = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["jobs"]["wsl"]["steps"]
+    setup = next(i for i, step in enumerate(steps) if "actions/setup-python@" in step.get("uses", ""))
+    prerequisite = next(i for i, step in enumerate(steps)
+                        if step.get("run") == "python -m pip install 'packaging==25.0'")
+    baseline = next(i for i, step in enumerate(steps) if "consumer_wsl_update.py" in step.get("run", ""))
+    trial = next(i for i, step in enumerate(steps) if "--output" in step.get("run", "")
+                 and "consumer_wsl_workflow.py" in step["run"])
+    assert setup < prerequisite < baseline < trial
+    assert "if" not in steps[prerequisite] and "env" not in steps[prerequisite]
+
+
 def test_workflow_secret_is_step_only_and_default_opt_in_is_false():
     import yaml
     path = Path(__file__).parents[1] / ".github/workflows/consumer-wsl-acceptance.yml"

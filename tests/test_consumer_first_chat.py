@@ -25,6 +25,71 @@ def probe():
     return runpy.run_path(str(FIXTURE))
 
 
+def test_work_progress_is_fixed_bounded_monotonic_and_written_once_per_boundary(probe, tmp_path, monkeypatch):
+    now = iter(range(100, 200))
+    monkeypatch.setitem(probe['record_work_phase'].__globals__, 'time',
+                        SimpleNamespace(monotonic=lambda: next(now)))
+    result = {'ok': False}
+    record = probe['record_work_phase']
+    for phase in ('configuration-closure', 'initialization', 'send', 'worker-ready', 'app-close'):
+        record(tmp_path, result, 100, phase)
+        saved = json.loads((tmp_path / 'first-chat-result.json').read_text())
+        assert saved['ok'] is False and saved['progress']['phase'] == phase
+    before = (tmp_path / 'first-chat-result.json').read_bytes()
+    record(tmp_path, result, 100, 'worker-ready')  # repeated runtime status is not a log stream
+    assert (tmp_path / 'first-chat-result.json').read_bytes() == before
+    assert list(saved['progress']['startedSeconds'].values()) == [0, 1, 2, 3, 4]
+    assert set(saved['progress']) == {'phase', 'startedSeconds'}
+    assert all(isinstance(value, (int, float)) for value in saved['progress']['startedSeconds'].values())
+    with pytest.raises(ValueError, match='fixed Work'):
+        record(tmp_path, result, 100, 'private exception text or arbitrary path')
+    assert (tmp_path / 'first-chat-result.json').read_bytes() == before
+    assert not (tmp_path / 'first-chat-result.tmp').exists()
+
+
+def test_interrupted_progress_publication_retains_previous_complete_receipt(probe, tmp_path, monkeypatch):
+    record = probe['record_work_phase']; result = {'ok': False}
+    record(tmp_path, result, probe['time'].monotonic(), 'initialization')
+    before = (tmp_path / 'first-chat-result.json').read_bytes()
+    def interrupted(_path, _target):
+        raise OSError('synthetic interruption before replacement')
+    monkeypatch.setattr(Path, 'replace', interrupted)
+    with pytest.raises(OSError): record(tmp_path, result, probe['time'].monotonic(), 'session-create')
+    assert (tmp_path / 'first-chat-result.json').read_bytes() == before
+    assert json.loads(before)['progress']['phase'] == 'initialization'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['initialization', 'session-create'])
+async def test_work_progress_precedes_initialization_and_session_wait(probe, tmp_path, monkeypatch, boundary):
+    import ast
+    from amplifier_web import management, runtime, service
+    class Interrupted(Exception): pass
+    result = {'ok': False}
+    started = probe['time'].monotonic()
+    phase = lambda name: probe['record_work_phase'](tmp_path, result, started, name)
+    def stop_at_boundary():
+        saved = json.loads((tmp_path / 'first-chat-result.json').read_text())
+        assert saved['progress']['phase'] == boundary and saved['ok'] is False
+        raise Interrupted
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            if boundary == 'initialization': stop_at_boundary()
+            self.app_bridge = object()
+        async def dispatch(self, *_args): stop_at_boundary()
+    monkeypatch.setattr(runtime, 'RuntimeManager', lambda **_kw: SimpleNamespace())
+    monkeypatch.setattr(service, 'AppService', App)
+    monkeypatch.setattr(management, 'Management', lambda _app: object())
+    # Execute the actual contained Work body without native setup or a provider.
+    packaged = next(node for node in ast.parse(FIXTURE.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'packaged_main')
+    body = next(node for node in packaged.body if isinstance(node, ast.AsyncFunctionDef) and node.name == 'main')
+    scope = {**probe['packaged_main'].__globals__, 'phase': phase, 'state': tmp_path, 'workspace': tmp_path}
+    exec(compile(ast.Module(body=[body], type_ignores=[]), str(FIXTURE), 'exec'), scope)
+    with pytest.raises(Interrupted): await scope['main']()
+    assert json.loads((tmp_path / 'first-chat-result.json').read_text())['progress']['phase'] == boundary
+
+
 def response(fixture, path='/v1/responses', method='POST'):
     connection = http.client.HTTPConnection('127.0.0.1', fixture.server.server_port, timeout=5)
     try:
