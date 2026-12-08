@@ -163,15 +163,27 @@ def failure(error):
 
 def retained_start_failure(value):
     """Project a later status record, not a conclusion about the failed start."""
+    scope = "later saved evidence; no original-cause attribution"
     if value is None:
-        return None
-    value = value if isinstance(value, dict) else {}
+        return {"scope": scope, "status": "unconfirmed", "code": "no-current-record"}
+    if not isinstance(value, dict):
+        return {"scope": scope, "status": "unconfirmed", "code": "invalid-record"}
     source, kind = value.get("source"), value.get("errorType")
-    safe = {"source": source if isinstance(source, str) and source in {"host", "launcher"} else "unknown",
+    safe = {"scope": scope, "status": "observed",
+            "source": source if isinstance(source, str) and source in {"host", "launcher"} else "unknown",
             "errorType": kind if isinstance(kind, str) and kind in START_FAILURE_TYPES else "unknown"}
     at = value.get("at")
     if type(at) in (int, float) and math.isfinite(at) and 0 < at < 2**32:
         safe["at"] = at
+    details = value.get("details")
+    if "details" in value:
+        if (not isinstance(details, dict) or not {"stage"} <= set(details) <= {"stage", "errno", "winerror"}
+                or not isinstance(details["stage"], str)
+                or details["stage"] not in {"task-state", "environment", "workspace", "desktop", "containment"}
+                or any(type(code) is not int or not 0 <= code < 2**32
+                       for key, code in details.items() if key != "stage")):
+            return {"scope": scope, "status": "unconfirmed", "code": "invalid-record"}
+        safe["details"] = dict(details)
     return safe
 
 
@@ -1547,8 +1559,12 @@ def current_uninstall(stage, prepared, steps):
                             for phase in ("seed", "retained", "ordinary-entry"))
     marks, notices, asked = certificate_for_cleanup(paths["home"], never_started=never_started), [], []
     was_trusted = marks is not None and account.windows_root_has(marks[1])
+    # Existing exact run/account/selection custody owns this private directory.
+    # Keep the report outside the installation; never replace an earlier attempt.
+    with current_private(stage) as private:
+        private.publish_private("after-exit.json", b"", replace=False)
     with (account.answering(steps, asked, "delete", "yes", marks) if marks is not None else nullcontext()):
-        removed = account.delete_everything(again, root, notices)
+        removed = account.delete_everything(again, root, notices, report=current_folder() / "after-exit.json")
     account.need(account.delete_questions(notices, root), "The exact two delete choices were not recorded")
     account.need(removed.get("ok") is True and removed.get("userDataRetained") is False
                  and removed.get("kept") == [] and removed.get("afterExit") is True
@@ -1605,6 +1621,33 @@ def remove_current_state(stage, prepared):
         api.close(handle)
 
 
+def current_after_exit_report(stage):
+    """One private read at the existing verifier; no new wait or process-settlement claim."""
+    result = {"scope": "after-exit helper report; process settlement unconfirmed",
+              "status": "unconfirmed", "code": "private-read-refused", "fileCleanup": "retained-unconfirmed"}
+    try:
+        with current_private(stage) as private:
+            raw = private.read_private("after-exit.json", limit=16384)
+            result.pop("code")
+            result.update(account.after_exit_projection(raw))
+            if result["status"] == "observed":
+                try:
+                    # Existing removal pins the deletion object, verifies its private
+                    # ACL/bytes and removes through that identity-bound handle.
+                    # An open writer or changed content refuses; never fall back to paths.
+                    private.remove_private("after-exit.json", hashlib.sha256(raw).hexdigest())
+                    result["fileCleanup"] = "removed"
+                except Exception:
+                    result["fileCleanup"] = "refused-retained"
+    except FileNotFoundError:
+        result = {"scope": result["scope"], "status": "unconfirmed", "code": "report-not-observed",
+                  "fileCleanup": result["fileCleanup"]}
+    except Exception:
+        result = {"scope": result["scope"], "status": "unconfirmed", "code": "private-read-refused",
+                  "fileCleanup": result["fileCleanup"]}
+    return result
+
+
 def cleanup_current():
     """Request uninstall, then exit so its after-exit helper can finish."""
     stage, exchange = account.folders()
@@ -1638,7 +1681,8 @@ def cleanup_current():
 def verify_current_cleanup():
     """Run in a later runner-Python process, never the uninstall child's parent."""
     stage, exchange = account.folders()
-    report = {"ok": False, "scope": "owned installation only; current account/profile/session retained"}
+    report = {"ok": False, "scope": "owned installation only; current account/profile/session retained",
+              "privateDirectoryRemoved": False}
     try:
         action = account.saved("inno-cleanup-action.json")
         report["actionOk"] = isinstance(action, dict) and action.get("ok") is True
@@ -1668,10 +1712,15 @@ def verify_current_cleanup():
             deadline = time.monotonic() + 240
             while os.path.lexists(root) and time.monotonic() < deadline:
                 time.sleep(3)
+            if action["uninstallRequired"]:
+                current_identity(stage, prepared)
+                report["afterExit"] = current_after_exit_report(stage)
             account.need(not os.path.lexists(root), "The owned installation remains; no raw deletion is allowed")
             account.need(not any(account.task("state", name)["exists"] for name in current_tasks(identity["token"]["sid"])),
                          "An owned application task remains")
             current_identity(stage, prepared)
+            account.need(not action["uninstallRequired"] or report["afterExit"]["fileCleanup"] == "removed",
+                         "The after-exit report remains unconfirmed; retain its private state")
             remove_current_state(stage, prepared)
             account.need(not os.path.lexists(current_folder()), "The owned temporary folder remains")
             report.update(ok=True, installationAbsent=True, applicationTasksAbsent=True,

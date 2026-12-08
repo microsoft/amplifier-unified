@@ -162,6 +162,7 @@ def test_later_start_retains_existing_failure_without_message_or_new_read(later_
     c.changed = True  # The record is later status evidence, never same-run proof.
     result = case.later_start_observation(c.root, c.paths)
     assert result["serviceStatus"]["json"]["lastFailure"] == {
+        "scope": "later saved evidence; no original-cause attribution", "status": "observed",
         "source": source, "errorType": kind, "at": 1796778000.5}
     assert result["scope"] == "later observation after failed start; original outcome unchanged"
     assert result["serviceStatus"]["exitCode"] == 1 and result["serviceStatus"]["json"]["ok"] is False
@@ -174,16 +175,47 @@ def test_later_failure_projection_refuses_arbitrary_types_and_invalid_times(late
     c = later_start
     c.answer["json"]["lastFailure"] = {"source": ["PRIVATE"], "errorType": "PRIVATE", "at": at, "message": "PRIVATE"}
     result = case.later_start_observation(c.root, c.paths)
-    assert result["serviceStatus"]["json"]["lastFailure"] == {"source": "unknown", "errorType": "unknown"}
+    assert result["serviceStatus"]["json"]["lastFailure"] == {
+        "scope": "later saved evidence; no original-cause attribution", "status": "observed",
+        "source": "unknown", "errorType": "unknown"}
     assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result) and "NaN" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("value,expected", [(None, None), ("PRIVATE", {"source": "unknown", "errorType": "unknown"})])
-def test_later_failure_absence_or_malformed_record_is_explicit(later_start, value, expected):
+@pytest.mark.parametrize("value,code", [(None, "no-current-record"), ("PRIVATE", "invalid-record")])
+def test_later_failure_absence_or_malformed_record_is_explicit(later_start, value, code):
     c = later_start
     c.answer["json"]["lastFailure"] = value
     result = case.later_start_observation(c.root, c.paths)
-    assert result["serviceStatus"]["json"]["lastFailure"] == expected
+    assert result["serviceStatus"]["json"]["lastFailure"] == {
+        "scope": "later saved evidence; no original-cause attribution", "status": "unconfirmed", "code": code}
+    assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("stage", ["task-state", "environment", "workspace", "desktop", "containment"])
+def test_later_failure_keeps_closed_task_details_without_new_read_or_original_cause(later_start, stage):
+    c = later_start
+    c.answer["json"]["lastFailure"] = {"source": "host", "at": 1796784000.5, "errorType": "PermissionError",
+        "details": {"stage": stage, "errno": 13, "winerror": 5}, "message": "PRIVATE", "argv": ["PRIVATE"]}
+    c.changed = True
+    result = case.later_start_observation(c.root, c.paths)
+    saved = result["serviceStatus"]["json"]["lastFailure"]
+    assert saved == {"scope": "later saved evidence; no original-cause attribution", "status": "observed",
+        "source": "host", "at": 1796784000.5, "errorType": "PermissionError",
+        "details": {"stage": stage, "errno": 13, "winerror": 5}}
+    assert result["sameOwner"] is False and len(c.calls) == 1 and c.reads == 2
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("details", [None, {}, {"stage": "PRIVATE"}, {"stage": ["workspace"]},
+    {"stage": "workspace", "path": "PRIVATE"}, {"stage": "workspace", "errno": True},
+    {"stage": "workspace", "errno": -1}, {"stage": "workspace", "winerror": 2**32}])
+def test_later_failure_refuses_nonclosed_task_details(later_start, details):
+    c = later_start
+    c.answer["json"]["lastFailure"] = {"source": "launcher", "errorType": "OSError", "at": 1,
+                                        "details": details, "message": "PRIVATE"}
+    result = case.later_start_observation(c.root, c.paths)
+    assert result["serviceStatus"]["json"]["lastFailure"] == {
+        "scope": "later saved evidence; no original-cause attribution", "status": "unconfirmed", "code": "invalid-record"}
     assert len(c.calls) == 1 and "PRIVATE" not in json.dumps(result)
 
 
@@ -1247,17 +1279,26 @@ def current_case(tmp_path, monkeypatch):
     def directory(selected, *, create=False):
         assert selected == stage
         calls.append(("private", create))
-        def publish(name, raw):
+        def publish(name, raw, *, replace=False):
+            assert replace is False
             assert name not in private
             private[name] = raw
             private_root.mkdir(exist_ok=True)
             (private_root / name).write_bytes(raw)
         def read(name, *, limit):
+            if name == "after-exit.json":
+                calls.append(("report-read", limit))
+                if native.get("reportReadError"):
+                    raise native["reportReadError"]
             if name not in private:
                 raise FileNotFoundError(name)
-            assert limit == 64 * 1024
+            assert limit == (16384 if name == "after-exit.json" else 64 * 1024)
             return private[name]
         def remove(name, digest):
+            if name == "after-exit.json":
+                calls.append(("report-remove", digest))
+                if native.get("reportRemoveError"):
+                    raise native["reportRemoveError"]
             assert case.hashlib.sha256(private[name]).hexdigest() == digest
             del private[name]
             (private_root / name).unlink()
@@ -1487,11 +1528,18 @@ def test_current_cleanup_uses_product_uninstall_and_retains_account(current_case
     def finish_after_exit(seconds):
         assert parent_exited and seconds == 3
         c.root.rmdir()
+        with case.current_private(c.stage) as private:
+            private.publish_private("after-exit.json", after_exit_report())
     monkeypatch.setattr(case.time, "sleep", finish_after_exit)
     monkeypatch.setattr(case, "current_child", lambda *a, **kw: pytest.fail("The verifier must never repeat uninstall"))
     assert case.verify_current_cleanup()
     assert c.saved["inno-cleanup.json"]["runnerAccountRetained"] is True
     assert not c.private_root.exists() and c.saved["inno-cleanup.json"]["privateDirectoryRemoved"] is True
+
+
+def after_exit_report(**changes):
+    return json.dumps({"passes": 3, "left": [], "leftCount": 0, "elapsed": 4.2,
+        "folderRemoved": True, "reason": "", **changes}).encode("utf-8-sig")
 
 
 @pytest.fixture
@@ -1505,6 +1553,8 @@ def current_cleanup_action(current_case, monkeypatch):
     monkeypatch.setattr(case.account, "read_json", lambda path: child if path.name == "cleanup.json" else None)
     monkeypatch.setattr(case.time, "sleep", lambda *a: pytest.fail("An invalid action must not reach final waiting"))
     assert case.cleanup_current()
+    with case.current_private(c.stage) as private:
+        private.publish_private("after-exit.json", after_exit_report())
     monkeypatch.setattr(case.subprocess, "run", lambda *a, **kw: pytest.fail("Uninstall must not be repeated"))
     return c
 
@@ -1542,6 +1592,10 @@ def test_cleanup_verifier_does_not_promote_after_exit_started_to_completion(curr
     assert c.saved["inno-cleanup.json"]["actionOk"] is True
     assert "installationAbsent" not in c.saved["inno-cleanup.json"]
     assert c.root.is_dir() and c.private_root.is_dir()
+    # Even a complete helper report claiming removal never replaces the root oracle.
+    report = c.saved["inno-cleanup.json"]
+    assert report["afterExit"]["folderRemoved"] is True and report["afterExit"]["fileCleanup"] == "removed"
+    assert report["privateDirectoryRemoved"] is False and "identity.json" in c.private
 
 
 def test_cleanup_verifier_keeps_private_identity_when_an_application_task_remains(current_cleanup_action, monkeypatch):
@@ -1550,6 +1604,69 @@ def test_cleanup_verifier_keeps_private_identity_when_an_application_task_remain
     monkeypatch.setattr(case.account, "task", lambda *a: {"exists": True})
     assert not case.verify_current_cleanup()
     assert "identity.json" in c.private and c.private_root.is_dir()
+
+
+def test_current_report_uses_one_private_read_and_existing_exact_bytes_removal(current_cleanup_action):
+    c = current_cleanup_action
+    raw = after_exit_report(left=["PRIVATE/path"], leftCount=1, folderRemoved=False, reason="PRIVATE error")
+    c.private["after-exit.json"] = raw
+    (c.private_root / "after-exit.json").write_bytes(raw)
+    result = case.current_after_exit_report(c.stage)
+    assert result == {"scope": "after-exit helper report; process settlement unconfirmed", "status": "observed",
+        "passes": 3, "leftCount": 1, "elapsed": 4.2, "folderRemoved": False,
+        "reason": "unknown", "fileCleanup": "removed"}
+    assert [event for event in c.calls if event[0].startswith("report-")] == [
+        ("report-read", 16384), ("report-remove", case.hashlib.sha256(raw).hexdigest())]
+    assert "after-exit.json" not in c.private and "identity.json" in c.private
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_current_report_refuses_changed_identity_after_existing_wait(current_cleanup_action, monkeypatch):
+    c = current_cleanup_action
+    def changed(seconds):
+        assert seconds == 3
+        c.root.rmdir()
+        value = json.loads(c.private["identity.json"])
+        value["selection"]["revision"] = "0" * 40
+        c.private["identity.json"] = json.dumps(value).encode()
+        (c.private_root / "identity.json").write_bytes(c.private["identity.json"])
+    monkeypatch.setattr(case.time, "sleep", changed)
+    assert not case.verify_current_cleanup()
+    assert not any(event[0] in {"report-read", "report-remove", "empty-directory-disposition"} for event in c.calls)
+    assert "after-exit.json" in c.private and "identity.json" in c.private and c.private_root.is_dir()
+    assert c.saved["inno-cleanup.json"]["privateDirectoryRemoved"] is False
+
+
+@pytest.mark.parametrize("problem,code,cleanup", [
+    ("missing", "report-not-observed", "retained-unconfirmed"),
+    ("empty", "report-not-complete", "retained-unconfirmed"),
+    ("partial", "invalid-report", "retained-unconfirmed"),
+    ("read-refused", "private-read-refused", "retained-unconfirmed"),
+    ("writer-busy", None, "refused-retained"), ("bytes-changed", None, "refused-retained")])
+def test_current_cleanup_preserves_report_and_identity_when_report_is_unconfirmed(
+        current_cleanup_action, problem, code, cleanup):
+    c = current_cleanup_action
+    c.root.rmdir()  # Root absence alone cannot qualify the scratch cleanup.
+    if problem == "missing":
+        del c.private["after-exit.json"]
+        (c.private_root / "after-exit.json").unlink()
+    elif problem in {"empty", "partial"}:
+        raw = b"" if problem == "empty" else b'{"PRIVATE":'
+        c.private["after-exit.json"] = raw
+        (c.private_root / "after-exit.json").write_bytes(raw)
+    elif problem == "read-refused":
+        c.native["reportReadError"] = PermissionError("PRIVATE")
+    else:
+        c.native["reportRemoveError"] = PermissionError("PRIVATE busy") if problem == "writer-busy" else ValueError("PRIVATE changed")
+    assert not case.verify_current_cleanup()
+    report = c.saved["inno-cleanup.json"]
+    assert report["afterExit"].get("code") == code and report["afterExit"]["fileCleanup"] == cleanup
+    assert report["privateDirectoryRemoved"] is False
+    assert c.private_root.is_dir() and "identity.json" in c.private
+    assert ("after-exit.json" in c.private) is (problem != "missing")
+    assert len([event for event in c.calls if event[0] == "report-read"]) == 1
+    assert not any(event[0] == "empty-directory-disposition" for event in c.calls)
+    assert "PRIVATE" not in json.dumps(report)
 
 
 def test_cleanup_action_cannot_replay_uninstall_or_overwrite_its_original_receipt(current_cleanup_action):
@@ -1709,8 +1826,9 @@ def test_current_uninstall_keeps_normal_delete_owner_with_or_without_tls(current
     monkeypatch.setattr(case.account, "load", lambda *args: again)
     removed = {"ok": True, "userDataRetained": False, "kept": [], "afterExit": True,
                "programLeft": False, "certificate": certificate_result}
-    def delete(owner, root, notices):
+    def delete(owner, root, notices, *, report):
         assert owner is again and root == c.root
+        assert report == c.private_root / "after-exit.json" and c.private[report.name] == b""
         events.append(("delete", root))
         notices.extend([
             {"kind": "question", "answer": "yes", "cancel": True,
@@ -1743,6 +1861,24 @@ def test_current_uninstall_keeps_normal_delete_owner_with_or_without_tls(current
     assert events.count(("delete", c.root)) == 1
     assert (("consent", "delete") in events) is with_certificate
     assert sum(event[0] == "trusted-root" for event in events) == (2 if with_certificate else 0)
+
+
+def test_current_uninstall_never_overwrites_a_prior_report_or_repeats_delete(current_case, monkeypatch):
+    from amplifier_web import windows_consumer_paths
+    c = current_case
+    case.current_fresh(c.prepared)
+    paths = {"home": c.home}
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, paths))
+    monkeypatch.setattr(windows_consumer_paths, "defaults", lambda root: paths)
+    monkeypatch.setattr(case, "native_absent", lambda root: None)
+    monkeypatch.setattr(case, "certificate_for_cleanup", lambda *a, **kw: None)
+    monkeypatch.setattr(case.account, "load", lambda *args: object())
+    monkeypatch.setattr(case.account, "delete_everything", lambda *a, **kw: pytest.fail("Repeated uninstall"))
+    with case.current_private(c.stage) as private:
+        private.publish_private("after-exit.json", b"original")
+    with pytest.raises(AssertionError):
+        case.current_uninstall(c.stage, c.prepared, None)
+    assert c.private["after-exit.json"] == b"original"
 
 
 def test_current_child_retains_failed_phase_without_printing_private_subprocess_output(current_case, monkeypatch):

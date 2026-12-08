@@ -3026,6 +3026,85 @@ def test_the_delete_choice_runs_only_as_the_user_that_the_run_created():
     assert "--root" not in source[source.index('parser = argparse.ArgumentParser'):]
 
 
+@pytest.mark.parametrize("reporting, fails", [(False, False), (True, False), (True, True)])
+def test_delete_report_hook_forwards_only_when_requested_and_restores_all_patches(
+        case, monkeypatch, tmp_path, reporting, fails):
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    root, seen, notices = tmp_path / "Local/Amplifier", [], []
+    message, question = windows_installation.owner_notice, windows_uninstall.question
+    report = (tmp_path / "private/after-exit.json") if reporting else None
+    def finish(*args, **options):
+        seen.append((args, options))
+        if fails:
+            raise OSError("owned synthetic failure")
+        return {"ok": True}
+    monkeypatch.setattr(windows_removal, "finish_after_exit", finish)
+    async def maintenance(folder, operation):
+        assert folder == root and operation == "uninstall"
+        assert windows_installation.owner_notice is not message and windows_uninstall.question is not question
+        assert windows_installation.owner_notice("a notice") is True
+        assert windows_uninstall.question("a question") == "yes"
+        return windows_removal.finish_after_exit(folder, "owned-token", keep=[1, 2], seconds=60)
+    monkeypatch.setattr(windows_consumer, "maintenance", maintenance)
+    @contextmanager
+    def no_message_box():
+        yield
+    again = SimpleNamespace(no_message_box=no_message_box)
+    if fails:
+        with pytest.raises(OSError, match="owned synthetic failure"):
+            case.delete_everything(again, root, notices, report=report)
+    else:
+        assert case.delete_everything(again, root, notices, report=report) == {"ok": True}
+    assert seen == [((root, "owned-token"), {"keep": [1, 2], "seconds": 60,
+                                          **({"report": report} if reporting else {})})]
+    assert windows_installation.owner_notice is message and windows_uninstall.question is question
+    assert windows_removal.finish_after_exit is finish
+
+
+def test_delete_report_hook_refuses_other_paths_before_maintenance_and_restores(case, monkeypatch, tmp_path):
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    root, calls = tmp_path / "Local/Amplifier", []
+    original = windows_installation.owner_notice, windows_uninstall.question, windows_removal.finish_after_exit
+    monkeypatch.setattr(windows_consumer, "maintenance", lambda *args: calls.append(args))
+    @contextmanager
+    def no_message_box():
+        yield
+    with pytest.raises(AssertionError, match="outside private file"):
+        case.delete_everything(SimpleNamespace(no_message_box=no_message_box), root, [], report=root / "raw.json")
+    assert calls == []
+    assert (windows_installation.owner_notice, windows_uninstall.question, windows_removal.finish_after_exit) == original
+
+
+def helper_report(**changes):
+    return json.dumps({"passes": 3, "left": ["PRIVATE/path"], "leftCount": 1, "elapsed": 60.2,
+                       "folderRemoved": False, "reason": "PRIVATE exception", **changes}).encode("utf-8-sig")
+
+
+@pytest.mark.parametrize("reason, label", [("", "none"), ("Record refused", "record-refused"),
+    ("Invalid root, token or choice", "input-refused"), ("Not a single folder name", "folder-name-refused"),
+    ("Invalid duration", "duration-refused"), ("Root or token refused", "root-or-token-refused"),
+    ("Kept files refused", "kept-files-refused"), ("PRIVATE exception", "unknown")])
+def test_after_exit_projection_never_exposes_paths_or_exception_text(case, reason, label):
+    result = case.after_exit_projection(helper_report(reason=reason))
+    assert result == {"status": "observed", "passes": 3, "leftCount": 1, "elapsed": 60.2,
+                      "folderRemoved": False, "reason": label}
+    assert "PRIVATE" not in json.dumps(result) and "left" not in result
+
+
+@pytest.mark.parametrize("raw", [b"", b"{", b"\xff", b"{}", b"[]", b"x" * 16385,
+    helper_report(passes=True), helper_report(leftCount=-1), helper_report(passes=2**31),
+    helper_report(elapsed=float('nan')), helper_report(elapsed=float('inf')), helper_report(elapsed=True),
+    helper_report(folderRemoved=1), helper_report(reason={"PRIVATE": 1}), helper_report(extra="PRIVATE"),
+    helper_report(left=["PRIVATE"] * 21), helper_report(left=[{}]), helper_report(leftCount=0)])
+def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case, raw):
+    result = case.after_exit_projection(raw)
+    assert result["status"] == "unconfirmed" and "PRIVATE" not in json.dumps(result)
+    assert "pending" not in json.dumps(result)
+
+
+
 NAME, THUMBPRINT = "Amplifier Unified (this PC only)", "0A1B2C3D 4E5F6071 8293A4B5 C6D7E8F9 00112233"
 MARKS = [NAME, THUMBPRINT]
 OTHER = "FFFFFFFF 4E5F6071 8293A4B5 C6D7E8F9 00112233"

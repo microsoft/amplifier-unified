@@ -3089,14 +3089,15 @@ def second(stage, exchange, account, token):
     return steps.finish()
 
 
-def delete_everything(again, root, notices):
+def delete_everything(again, root, notices, *, report=None):
     """The product's uninstall with the choice that deletes the folder: Yes, and Yes again.
 
     It deletes %LOCALAPPDATA%\\Amplifier of the account that runs it. `standard`
     lets only the user of this run reach it.
     """
-    from amplifier_web import windows_consumer, windows_installation, windows_uninstall
+    from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
     message, question = windows_installation.owner_notice, windows_uninstall.question
+    finish = windows_removal.finish_after_exit
 
     def note(text, *, confirm=False):
         notices.append({"kind": "message", "confirm": confirm, "message": text})
@@ -3106,12 +3107,53 @@ def delete_everything(again, root, notices):
         notices.append({"kind": "question", "cancel": cancel, "answer": "yes", "message": text})
         return "yes"
 
+    def after_exit(*args, **options):
+        return finish(*args, report=report, **options)
+
     with again.no_message_box():
         windows_installation.owner_notice, windows_uninstall.question = note, yes
         try:
+            if report is not None:
+                # The calling fixture privately creates this file in its existing
+                # owned scratch. This hook owns neither its custody nor deletion.
+                path = Path(report)
+                need(path.is_absolute() and path.name == "after-exit.json"
+                     and root not in path.parents and path.parent not in root.parents,
+                     "The fixture's after-exit report is not its outside private file")
+                windows_removal.finish_after_exit = after_exit
             return asyncio.run(windows_consumer.maintenance(root, "uninstall"))
         finally:
             windows_installation.owner_notice, windows_uninstall.question = message, question
+            windows_removal.finish_after_exit = finish
+
+
+def after_exit_projection(raw):
+    """Only fixed facts from the existing helper's final report; never paths or error text."""
+    unconfirmed = {"status": "unconfirmed", "code": "invalid-report"}
+    if not isinstance(raw, bytes) or len(raw) > 16384:
+        return unconfirmed
+    if not raw:
+        return {"status": "unconfirmed", "code": "report-not-complete"}
+    try:
+        value = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, UnicodeError, RecursionError):
+        return unconfirmed
+    if (not isinstance(value, dict)
+            or set(value) != {"passes", "left", "leftCount", "elapsed", "folderRemoved", "reason"}
+            or any(type(value[key]) is not int or not 0 <= value[key] < 2**31 for key in ("passes", "leftCount"))
+            or type(value["elapsed"]) not in (int, float) or not 0 <= value["elapsed"] < 2**31
+            or type(value["folderRemoved"]) is not bool or not isinstance(value["reason"], str)
+            or not isinstance(value["left"], list) or len(value["left"]) > 20
+            or not all(isinstance(item, str) for item in value["left"])
+            or value["leftCount"] < len(value["left"])):
+        return unconfirmed
+    reasons = {"": "none", "Record refused": "record-refused",
+               "Invalid root, token or choice": "input-refused", "Not a single folder name": "folder-name-refused",
+               "Invalid duration": "duration-refused", "Root or token refused": "root-or-token-refused",
+               "Kept files refused": "kept-files-refused"}
+    return {"status": "observed", "passes": value["passes"], "leftCount": value["leftCount"],
+            "elapsed": value["elapsed"], "folderRemoved": value["folderRemoved"],
+            "reason": reasons.get(value["reason"], "unknown")}
 
 
 def delete_questions(notices, root):
