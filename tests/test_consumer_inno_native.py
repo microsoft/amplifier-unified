@@ -117,11 +117,13 @@ def later_start(tmp_path, monkeypatch):
 
 def test_later_start_observation_is_one_bounded_read_with_fixed_health_fields(later_start):
     c = later_start
+    c.task["lastResult"] = -2147024894
     result = case.later_start_observation(c.root, c.paths)
     assert result["scope"] == "later observation after failed start; original outcome unchanged"
     assert result["sameOwner"] is True and result["status"] == "observed"
     assert result["serviceStatus"]["json"]["diagnostics"] == {
         "stage": "request", "code": "timeout", "elapsedMs": 2001, "phaseMs": {"request": 2000}}
+    assert result["task"] == {"state": 4, "instances": 1, "lastResult": -2147024894}
     assert c.calls == [([c.root / "bin/amplifier-unified.exe", "--data-dir", c.paths["home"],
         "--workspace", c.paths["workspace"], "service", "status", "--json"], {"cwd": c.root, "timeout": 30})]
     assert c.performance == [(c.paths["home"], c.record)]

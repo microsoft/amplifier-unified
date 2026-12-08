@@ -194,7 +194,8 @@ def later_start_observation(root, paths):
                     and all(before_task.get(key) == after_task.get(key) for key in ("state", "instances")))
         result.update(status="observed", code="same-owner" if same else "owner-unconfirmed", sameOwner=same)
         result["task"] = {key: after_task[key] for key in ("state", "instances", "lastResult")
-                          if type(after_task.get(key)) is int and 0 <= after_task[key] < 2**32}
+                          if type(after_task.get(key)) is int
+                          and (-(2**31) if key == "lastResult" else 0) <= after_task[key] < 2**32}
         result["performance"] = (account.performance_after_failure(home, before) if same else
                                  {"status": "unavailable", "code": "owner_unverified"})
     except Exception:
