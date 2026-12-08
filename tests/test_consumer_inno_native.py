@@ -227,6 +227,94 @@ def test_failure_retains_location_without_arbitrary_private_message():
     assert "secret" not in json.dumps(value) and "provider response" not in json.dumps(value)
 
 
+def test_failure_retains_only_closed_certificate_facts_from_bounded_causes():
+    errors = [RuntimeError("PRIVATE") for _ in range(5)]
+    for index, error in enumerate(errors):
+        error.certificate_query = {"category": "process-exit", "exitCode": 1,
+            "diagnostic": {"stage": "load-provider", "category": "object-not-found",
+                           "code": "drive-not-found", "message": "PRIVATE"}, "stderr": "PRIVATE"}
+        error.__cause__ = errors[(index + 1) % len(errors)]
+    value = case.failure(errors[0])
+    assert [row["causeDepth"] for row in value["certificateQueries"]] == list(range(4))
+    assert all(row["diagnostic"] == {"stage": "load-provider", "category": "object-not-found",
+                                     "code": "drive-not-found"} for row in value["certificateQueries"])
+    errors[0].__cause__ = errors[0]
+    assert len(case.failure(errors[0])["certificateQueries"]) == 1
+    assert "PRIVATE" not in json.dumps(value)
+
+
+@pytest.mark.parametrize("route", ["seed", "retained", "reset"])
+@pytest.mark.parametrize("collection_failure", [False, True])
+def test_failed_current_launch_keeps_original_and_never_reaches_journey_effects(
+        tmp_path, monkeypatch, route, collection_failure):
+    from amplifier_web import windows_consumer, windows_consumer_payload
+    root, home = tmp_path / "install", tmp_path / "home"
+    original, events = RuntimeError("PRIVATE original"), []
+    steps = SimpleNamespace(report={}, save=lambda: events.append("save"))
+    prepared = {"journey": "start-fresh", "installerOrigin": case.RESET_INSTALLER,
+                "version": "0.142.0", "revision": "a" * 40, "target": "windows-x86_64"}
+    monkeypatch.delenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(case, "bound_host", lambda _: (root, {"home": home}))
+    monkeypatch.setattr(windows_consumer_payload, "qualification", lambda _: b"qualified original")
+    monkeypatch.setattr(case.api, "Host", lambda _: pytest.fail("A failed start reached health/trust/model/Reset"))
+
+    async def launch(value, *, open_browser):
+        assert value == root and open_browser is False
+        events.append("launch")
+        raise original
+
+    def output(value, *, projected):
+        assert value == home and projected is True
+        events.append("logs")
+        if collection_failure:
+            raise PermissionError("PRIVATE collection")
+        return {"status": "observed", "scope": "retained evidence only", "logs": {"host": {"status": "absent"}}}
+
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    monkeypatch.setattr(case.account, "host_output", output)
+    with pytest.raises(RuntimeError) as raised:
+        if route == "reset":
+            case.reset(tmp_path, tmp_path, prepared, steps)
+        else:
+            case.model(tmp_path, tmp_path, route, prepared, steps)
+    assert raised.value is original
+    assert [event for event in events if event != "save"] == ["launch", "logs"]
+    assert steps.report["afterFailedStart"]["status"] == ("unavailable" if collection_failure else "observed")
+    assert "PRIVATE" not in json.dumps(steps.report)
+
+
+def test_successful_start_collects_no_failure_logs(tmp_path, monkeypatch):
+    from amplifier_web import windows_consumer
+    expected, events = {"ok": True}, []
+
+    async def launch(root, *, open_browser):
+        events.append((root, open_browser))
+        return expected
+
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    monkeypatch.setattr(case.account, "host_output", lambda *a, **k: pytest.fail("Successful start read logs"))
+    steps = SimpleNamespace(report={}, save=lambda: pytest.fail("Successful start wrote failure evidence"))
+    assert case.start(tmp_path, {"home": tmp_path}, steps) is expected
+    assert events == [(tmp_path, False)] and steps.report == {}
+
+
+def test_failure_evidence_save_cannot_replace_original_start_error(tmp_path, monkeypatch):
+    from amplifier_web import windows_consumer
+    original = RuntimeError("PRIVATE original")
+
+    async def launch(*args, **kwargs):
+        raise original
+
+    def save():
+        raise OSError("PRIVATE evidence write")
+
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    monkeypatch.setattr(case.account, "host_output", lambda *a, **k: {"status": "observed"})
+    with pytest.raises(RuntimeError) as raised:
+        case.start(tmp_path, {"home": tmp_path}, SimpleNamespace(report={}, save=save))
+    assert raised.value is original
+
+
 def test_uncertain_action_has_one_saved_id_and_is_never_replayed(tmp_path, monkeypatch):
     calls = []
     def request(*args):
