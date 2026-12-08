@@ -124,7 +124,9 @@ def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path
     assert 'amplifier-unified @ ' + wheel.path.as_uri() in value['project']['dependencies']
 
 
-@pytest.mark.parametrize('target,expected', [('darwin-aarch64', 1), ('all', 6), ('unknown-target', 0)])
+@pytest.mark.parametrize('target,expected', [(target, 1) for target in (
+    'darwin-aarch64', 'darwin-x86_64', 'linux-aarch64', 'linux-x86_64',
+    'windows-aarch64', 'windows-x86_64')] + [('all', 6), ('unknown-target', 0)])
 def test_workflow_selects_only_requested_native_targets(tmp_path, target, expected):
     import yaml
     workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
@@ -137,9 +139,19 @@ def test_workflow_selects_only_requested_native_targets(tmp_path, target, expect
         assert result.returncode != 0 and not output.exists()
     else:
         assert result.returncode == 0
-        rows = json.loads(output.read_text().split('=', 1)[1])['include']
+        values = {name: json.loads(value) for name, value in
+                  (line.split('=', 1) for line in output.read_text().splitlines())}
+        rows = values['matrix']['include']
         assert len(rows) == expected
         assert target == 'all' or rows[0]['target'] == target
+        for row in rows:
+            assert row['configurationGroup'] == ('windows' if row['target'].startswith('windows-') else 'default')
+        groups = {row['configurationGroup'] for row in values['configurations']['include']}
+        assert groups == {row['configurationGroup'] for row in rows}
+        assert len(values['configurations']['include']) == len(groups)
+        # Public signer/retained-worker selectors use this original job identity.
+        assert workflow['jobs']['native']['name'] == 'native (${{ matrix.target }}, ${{ matrix.runner }}, ${{ matrix.architecture }})'
+        assert workflow['jobs']['freeze']['name'] == "${{ matrix.configurationGroup == 'windows' && 'freeze-windows' || 'freeze' }}"
 
 
 def application_fixture(tmp_path):
@@ -271,13 +283,15 @@ def test_configuration_refuses_settings_before_build_resolution(tmp_path, monkey
 
 
 @pytest.mark.parametrize('selection', ['committed', 'untracked', 'symlink'])
-def test_workflow_reads_configuration_from_selected_commit_not_working_file(tmp_path, selection):
+@pytest.mark.parametrize('group', ['default', 'windows'])
+def test_workflow_reads_configuration_from_selected_commit_not_working_file(tmp_path, selection, group):
     import yaml
     workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
     step = next(s for s in workflow['jobs']['freeze']['steps'] if 'consumer-runtime.configuration.json' in s.get('run', ''))
     script = step['run'].split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
     repo = tmp_path / 'repo'; repo.mkdir()
-    path = repo / 'components/consumer-runtime.configuration.json'
+    path = repo / ('components/consumer-runtime.windows.configuration.json' if group == 'windows'
+                   else 'components/consumer-runtime.configuration.json')
     path.parent.mkdir()
     original = json.dumps(declared_configuration()).encode()
     if selection == 'symlink':
@@ -293,12 +307,12 @@ def test_workflow_reads_configuration_from_selected_commit_not_working_file(tmp_
     if selection != 'symlink':
         path.write_text('{"not": "the selected configuration"}')
     result = subprocess.run([sys.executable, '-c', script], cwd=repo, capture_output=True,
-                            env=dict(os.environ, GITHUB_SHA=source, RUNNER_TEMP=str(tmp_path)))
+                            env=dict(os.environ, GITHUB_SHA=source, RUNNER_TEMP=str(tmp_path), CONFIGURATION_GROUP=group))
     captured = tmp_path / 'runtime-configuration.json'
     if selection == 'committed':
         assert result.returncode == 0
         assert captured.read_bytes() == original
-    elif selection == 'untracked':
+    elif selection == 'untracked' and group == 'default':
         assert result.returncode == 0
         assert not captured.exists()
     else:
@@ -450,3 +464,53 @@ def test_native_job_runs_after_reused_application_without_ignoring_failure_or_ca
                   ancestors_failed='failure' in (prepare, freeze, selected))
     allowed = (status_check or ancestors_succeeded) and eval(expression.strip(), {'__builtins__': {}}, values)
     assert bool(allowed) is expected
+
+
+def test_windows_configuration_is_explicit_and_keeps_common_profiles_and_providers():
+    root = Path(__file__).parents[1]
+    full = candidate.read_configuration(root / 'components/consumer-runtime.configuration.json')
+    windows = candidate.read_configuration(root / 'components/consumer-runtime.windows.configuration.json')
+    unsupported = {
+        'git+https://github.com/microsoft/amplifier-bundle-android-tester@main#subdirectory=behaviors/android-tester.yaml',
+        'git+https://github.com/microsoft/amplifier-bundle-ios-tester@main#subdirectory=behaviors/ios-tester.yaml',
+        'git+https://github.com/microsoft/amplifier-bundle-terminal-tester@main#subdirectory=behaviors/terminal-tester.yaml',
+    }
+    assert set(full['behaviors']) - set(windows['behaviors']) == unsupported
+    assert windows == {**full, 'behaviors': [uri for uri in full['behaviors'] if uri not in unsupported]}
+    assert windows['profiles'] and windows['providers']
+
+
+@pytest.mark.parametrize('leak', ['none', 'wrong-target', 'wrong-descriptor',
+    'source-android', 'source-ios', 'source-terminal', 'module-android', 'module-ios', 'module-terminal'])
+def test_workflow_checks_emitted_windows_source_and_wheel_coverage(tmp_path, leak):
+    import yaml
+    root = Path(__file__).parents[1]
+    workflow = yaml.safe_load((root / '.github/workflows/consumer-host-candidates.yml').read_text())
+    step = next(s for s in workflow['jobs']['native']['steps']
+                if s.get('name') == 'Confirm Windows runtime coverage excludes unsupported platform tools')
+    script = step['run'].split("python - <<'PYCODE'\n", 1)[1].rsplit('\nPYCODE', 1)[0]
+    assert step['if'] == "matrix.target == 'windows-aarch64' || matrix.target == 'windows-x86_64'"
+    payload = tmp_path / 'native-consumer/host'
+    (payload / 'runtime').mkdir(parents=True)
+    manifest = {'target': 'windows-x86_64', 'runtime': {'sources': 'runtime/sources.json'},
+                'build_inputs': {'wheels': [{'name': 'amplifier-module-provider-openai'}]}}
+    sources = {'sources': [{'uri': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main'}]}
+    if leak.startswith('source-'):
+        name = leak.removeprefix('source-')
+        # An unrequested transitive source at a fixed revision also refuses;
+        # this test does not merely check which behaviors were declared.
+        sources['sources'].append({'uri': 'git+https://github.com/microsoft/amplifier-bundle-' + name + '-tester.git@' + 'a' * 40})
+    elif leak.startswith('module-'):
+        name = leak.removeprefix('module-')
+        manifest['build_inputs']['wheels'].append({'name': 'amplifier-module-tool-' + name + '-inspector'})
+    elif leak == 'wrong-target':
+        manifest['target'] = 'linux-x86_64'
+    elif leak == 'wrong-descriptor':
+        manifest['runtime']['sources'] = 'other.json'
+    (payload / 'bundle.json').write_text(json.dumps(manifest))
+    (payload / 'runtime/sources.json').write_text(json.dumps(sources))
+    result = subprocess.run([sys.executable, '-c', script], cwd=root, capture_output=True, text=True,
+                            env=dict(os.environ, EXPECTED_TARGET='windows-x86_64', RUNNER_TEMP=str(tmp_path)))
+    assert (result.returncode == 0) == (leak == 'none'), result.stderr
+    if leak.startswith(('source-', 'module-')):
+        assert 'unsupported platform source or module' in result.stderr

@@ -510,3 +510,23 @@ def test_linux_setup_refuses_changed_original_identity_and_embedded_payload(tmp_
     monkeypatch.setattr(handoff.subprocess, 'run', lambda *args, **kwargs: pytest.fail('Installer verification must not execute anything'))
     with pytest.raises(ValueError):
         handoff.verify_linux_setup(paths,host=host,manifest=manifest,source=SOURCE,version=VERSION,target='linux-aarch64')
+
+
+@pytest.mark.parametrize('target', sorted(handoff.DELIVERY_TARGETS))
+def test_frozen_artifact_selection_is_target_bound_and_legacy_is_explicit(target):
+    expected = 'consumer-frozen-sources-windows' if target.startswith('windows-') else 'consumer-frozen-sources'
+    assert handoff.frozen_artifact(target) == expected
+    assert handoff.frozen_artifact(target, 'consumer-frozen-sources') == 'consumer-frozen-sources'
+    wrong = ['consumer-frozen-sources-linux', 'unrelated', '', ['consumer-frozen-sources', expected]]
+    if not target.startswith('windows-'):
+        wrong.append('consumer-frozen-sources-windows')
+    for name in wrong:
+        with pytest.raises(ValueError, match='does not belong'):
+            handoff.frozen_artifact(target, name)
+
+
+def test_selection_rejects_wrong_target_frozen_artifact_before_download(tmp_path):
+    value = selected()
+    value['hosts'][0]['frozenArtifact'] = 'consumer-frozen-sources-windows'
+    with pytest.raises(ValueError, match='does not belong'):
+        handoff.selection(json.dumps(value), root=policy(tmp_path), version=VERSION, source=SOURCE)

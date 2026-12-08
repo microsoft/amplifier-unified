@@ -30,7 +30,8 @@ def retained(tmp_path, built, monkeypatch):
         evidence = tmp_path / 'original-host-resolution'
     selected = {'schemaVersion': 1, 'kind': 'runtime-update', 'version': VERSION, 'source': SOURCE,
                 'application': {'runId': '100', 'source': SOURCE, 'attempt': 1},
-                'hosts': [{'target': 'windows-x86_64', 'host': {'runId': '101', 'source': 'b' * 40, 'attempt': 1}}]}
+                'hosts': [{'target': 'windows-x86_64', 'frozenArtifact': 'consumer-frozen-sources',
+                           'host': {'runId': '101', 'source': 'b' * 40, 'attempt': 1}}]}
     # Bind the synthetic sealed manifest to this fixture's real original wheel.
     with zipfile.ZipFile(archive) as z:
         content = {name: z.read(name) for name in z.namelist()}
@@ -266,3 +267,52 @@ def test_separate_setup_refuses_other_originals_payloads_compilers_or_scans(corr
     with pytest.raises(ValueError):
         assemble(retained, tmp_path)
     assert not (retained[1] / 'complete-hosts.json').exists()
+
+
+@pytest.mark.parametrize('change', ['none', 'host-digest', 'frozen-digest', 'host-bytes',
+                                    'frozen-bytes', 'missing-host', 'missing-digest'])
+def test_windows_group_assembly_binds_actual_declaration_and_original_frozen_inputs(retained, tmp_path, change):
+    root, dist, app, github, selected, *_ = retained
+    chosen = selected['hosts'][0]
+    chosen.pop('frozenArtifact')  # New Windows selection has no legacy fallback.
+    host = github.originals['consumer-host-windows-x86_64']
+    frozen = github.originals.pop('consumer-frozen-sources')
+    github.originals['consumer-frozen-sources-windows'] = frozen
+    declaration = Path(__file__).parents[1] / 'components/consumer-runtime.windows.configuration.json'
+    raw = declaration.read_bytes()
+    checksum = hashlib.sha256(raw).hexdigest()
+    for folder in (host, frozen):
+        (folder / 'runtime-configuration.json').write_bytes(raw)
+        path = folder / 'producer-inputs.json'
+        record = json.loads(path.read_bytes())
+        record['configurationSha256'] = checksum
+        path.write_text(json.dumps(record))
+    if change in {'host-digest', 'frozen-digest', 'missing-digest'}:
+        folders = (host, frozen) if change == 'missing-digest' else (host if change == 'host-digest' else frozen,)
+        for folder in folders:
+            path = folder / 'producer-inputs.json'; record = json.loads(path.read_bytes())
+            record['configurationSha256'] = None if change == 'missing-digest' else '0' * 64
+            path.write_text(json.dumps(record))
+    elif change in {'host-bytes', 'frozen-bytes'}:
+        (host if change == 'host-bytes' else frozen).joinpath('runtime-configuration.json').write_text('{}')
+    elif change == 'missing-host':
+        (host / 'runtime-configuration.json').unlink()
+    if change != 'none':
+        with pytest.raises((ValueError, FileNotFoundError)):
+            assemble(retained, tmp_path)
+        assert not any(p.name.endswith('.zip') for p in dist.iterdir())
+        return
+    result = assemble(retained, tmp_path)
+    proof = result['nativeDelivery']['producers'][0]
+    assert proof['frozenArtifact'] == proof['frozen']['artifact'] == 'consumer-frozen-sources-windows'
+    assert proof['inputs']['configurationSha256'] == proof['collectionInputs']['configurationSha256'] == checksum
+    handoff.verify_delivery(dist, result, root=root)
+    for key in ('inputs', 'collectionInputs'):
+        changed = copy.deepcopy(result)
+        changed['nativeDelivery']['producers'][0][key]['configurationSha256'] = '1' * 64
+        with pytest.raises(ValueError, match='configuration identities differ'):
+            handoff.verify_delivery(dist, changed, root=root)
+    changed = copy.deepcopy(result)
+    changed['nativeDelivery']['producers'][0]['frozen']['artifact'] = 'consumer-frozen-sources'
+    with pytest.raises(ValueError, match='producer identity changed'):
+        handoff.verify_delivery(dist, changed, root=root)

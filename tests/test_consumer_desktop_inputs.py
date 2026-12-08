@@ -104,3 +104,25 @@ def test_signed_host_binds_original_bytes_source_and_both_completed_runs(tmp_pat
     else:
         with pytest.raises(ValueError):
             select()
+
+
+@pytest.mark.parametrize('modern', ['success', 'failure', 'skipped', 'running', 'duplicate', 'absent'])
+def test_windows_group_requires_its_own_freeze_without_failed_group_fallback(modern):
+    run = {'repository': {'full_name': 'microsoft/amplifier-unified'}, 'head_sha': 'a' * 40,
+           'status': 'completed', 'conclusion': 'failure'}
+    jobs = [{'name': 'freeze', 'status': 'completed', 'conclusion': 'success'},
+            {'name': 'native (windows-x86_64, windows-2025, x64)', 'status': 'completed', 'conclusion': 'success'}]
+    if modern != 'absent':
+        job = {'name': 'freeze-windows', 'status': 'in_progress' if modern == 'running' else 'completed',
+               'conclusion': modern if modern in {'success', 'failure', 'skipped'} else 'success'}
+        jobs.append(job)
+        if modern == 'duplicate':
+            jobs.append(dict(job))
+    if modern in {'success', 'absent'}:
+        inputs.validate_host_run(run, jobs, source='a' * 40, target='windows-x86_64')
+    else:
+        with pytest.raises(ValueError, match='source collection have not passed'):
+            inputs.validate_host_run(run, jobs, source='a' * 40, target='windows-x86_64')
+    # A separately failed Windows freeze is not the Mac target's collection.
+    jobs[1]['name'] = 'native (darwin-aarch64, macos-15, arm64)'
+    inputs.validate_host_run(run, jobs, source='a' * 40, target='darwin-aarch64')

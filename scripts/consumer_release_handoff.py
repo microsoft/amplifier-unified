@@ -47,6 +47,33 @@ WINDOWS_SETUP_ARTIFACT = 'consumer-windows-setup'
 WINDOWS_SETUP_RECEIPT = 'windows-setup-candidate.json'
 
 
+def frozen_artifact(target, selected=None):
+    """New Windows producers split coverage; old originals require explicit selection."""
+    expected = 'consumer-frozen-sources-windows' if target.startswith('windows-') else 'consumer-frozen-sources'
+    if selected is None:
+        return expected
+    if not isinstance(selected, str) or selected not in {expected, 'consumer-frozen-sources'}:
+        raise ValueError('Frozen artifact does not belong to this native target')
+    return selected
+
+
+def check_configuration(collection, native, *, required=False, folders=()):
+    """Preserve exact captured coverage independently of the artifact's name."""
+    declared = collection.get('configurationSha256')
+    if (declared != native.get('configurationSha256')
+            or (declared is not None and not SHA.fullmatch(str(declared)))
+            or (required and declared is None)):
+        raise ValueError('Native and frozen configuration identities differ')
+    for folder in folders:
+        path = folder / 'runtime-configuration.json'
+        if declared is None:
+            if path.exists() or path.is_symlink():
+                raise ValueError('Unexpected unbound native configuration')
+        else:
+            from collect_consumer_inputs import read_configuration
+            read_configuration(path, expected_sha256=declared)
+
+
 def windows_names(version):
     return (f'AmplifierUnifiedSetup-{version}-windows-x64.exe', 'AmplifierUnifiedSetup-windows-x64.exe',
             'windows-consumer-plan.json', 'windows-consumer-release.json', 'WINDOWS_SHA256SUMS')
@@ -249,6 +276,7 @@ def selection(text, *, root, version, source):
         # Producer code and packaged app are separate exact identities. The
         # retained producer-inputs receipt below must still name this app source.
         run_selection(row.get('host'))
+        frozen_artifact(row['target'], row.get('frozenArtifact'))
         if row['target'].startswith('darwin-'):
             run_selection(row.get('signedHost'))
             if 'setup' in row:
@@ -612,9 +640,12 @@ def verify_delivery(dist, receipt, *, root):
         if 'linuxSetup' in proof and (not row['target'].startswith('linux-')
                 or proof['linuxSetup'] != linux_setup_names(version, row['target'])):
             raise ValueError('Linux installer original selection changed')
+        # Historical deliveries explicitly retain their original artifact name.
+        selected_frozen = frozen_artifact(row['target'], proof.get('frozenArtifact',
+            proof.get('frozen', {}).get('artifact')))
         owners = [
             ('host', UNIFIED, 'consumer-host-' + row['target'], 'consumer-host-candidates.yml'),
-            ('frozen', UNIFIED, 'consumer-frozen-sources', 'consumer-host-candidates.yml')]
+            ('frozen', UNIFIED, selected_frozen, 'consumer-host-candidates.yml')]
         if row['target'].startswith('darwin-'):
             owners.append(('signedHost', MAC, 'amplifier-unified-signed-host-' + row['target'], 'signed-host-candidate.yml'))
             if 'setup' in proof:
@@ -638,6 +669,8 @@ def verify_delivery(dist, receipt, *, root):
         frozen = proof.get('frozenInputs', {})
         if any(not SHA.fullmatch(str(frozen.get(k, ''))) for k in ('frozenSourcesSha256', 'sharedRuntimeLockSha256')):
             raise ValueError('Original native frozen-source evidence is missing')
+        check_configuration(proof.get('collectionInputs', {}), proof.get('inputs', {}),
+                            required=selected_frozen == 'consumer-frozen-sources-windows')
         check_inputs(proof.get('collectionInputs', {}), application_proof=app, root=root, source=source)
         check_inputs(proof.get('inputs', {}), application_proof=app, root=root,
                      source=source, target=row['target'], frozen=frozen)
@@ -799,12 +832,16 @@ def assemble(value, *, root, dist, work, github, application_proof, evidence=Non
         proof = {'target': target, 'host': github.artifact(UNIFIED, row['host'],
             workflows=['consumer-host-candidates.yml'], name='consumer-host-' + target, destination=folder)}
         frozen = work / (target + '-frozen')
+        proof['frozenArtifact'] = frozen_artifact(target, row.get('frozenArtifact'))
         proof['frozen'] = github.artifact(UNIFIED, row['host'], workflows=['consumer-host-candidates.yml'],
-            name='consumer-frozen-sources', destination=frozen)
+            name=proof['frozenArtifact'], destination=frozen)
         proof['frozenInputs'] = {'frozenSourcesSha256': sha(frozen / 'frozen-sources.json'),
                                 'sharedRuntimeLockSha256': sha(frozen / 'runtime-seed.lock')}
         proof['collectionInputs'] = load(frozen / 'producer-inputs.json')
         proof['inputs'] = load(folder / 'producer-inputs.json')
+        check_configuration(proof['collectionInputs'], proof['inputs'],
+                            required=proof['frozenArtifact'] == 'consumer-frozen-sources-windows',
+                            folders=(folder, frozen))
         check_inputs(proof['collectionInputs'], application_proof=app, root=root, source=value['source'])
         check_inputs(proof['inputs'], application_proof=app, root=root, source=value['source'],
                      target=target, frozen=proof['frozenInputs'])
