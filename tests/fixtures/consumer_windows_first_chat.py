@@ -20,6 +20,9 @@ import uuid
 
 TARGETS = {'windows-x86_64': ('windows-2025', 'x64'),
            'windows-aarch64': ('windows-11-arm', 'arm64')}
+# Offline configuration qualification precedes Work in the same contained child.
+# Give that added check its own allowance without reducing Work's existing time.
+CONFIGURATION_QUALIFICATION_SECONDS = 300
 
 
 def native_target():
@@ -180,7 +183,9 @@ def run(payload, manifest_sha256, output, *, archive, archive_sha256,
                 '--output', str(subject / 'work'), '--qualified-home', str(home),
                 '--windows-firewall-group', group,
                 *configuration_args,
-            ], payload, env=dict(os.environ), cwd=payload, timeout=420, diagnostics=True))
+            ], payload, env=dict(os.environ), cwd=payload,
+                timeout=420 + (CONFIGURATION_QUALIFICATION_SECONDS if configuration is not None else 0),
+                diagnostics=True))
         result = json.loads((subject / 'work/first-chat-result.json').read_text())
         if (any(result.get(key) is not True for key in
                 ('ok', 'externalNetworkBlocked', 'workersExited', 'payloadUnchanged'))

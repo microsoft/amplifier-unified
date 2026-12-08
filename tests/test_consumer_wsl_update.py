@@ -194,6 +194,9 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(
                "manifestSha256": newer["manifestSha256"], "retainedStateEqual": True,
                "temporaryStateRemoved": True, "dependencyInstallCount": 0}
     if upgrade_closure_only:
+        result.update(upgradeClosureOnly=True,
+            stableLauncherAfterPromotion={"status": "not-run", "reason": "upgrade-closure-only"},
+            runtimeObservationSeconds={"status": "not-run", "reason": "upgrade-closure-only"})
         success.update(upgradeClosureOnly=True,
             repair={"status": "not-run", "reason": "upgrade-closure-only"},
             unusedCopyRetirement={"status": "not-run", "reason": "upgrade-closure-only"})
@@ -241,6 +244,9 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(
     assert invocation[invocation.index("--version") + 1] == "0.138.0"
     assert invocation[invocation.index("--linux-host-network-namespace") + 1] == "net:[123]"
     assert "--stage-service-update" in invocation
+    assert ("--upgrade-closure-only" in invocation) is upgrade_closure_only
+    rollback = next(args for args, label in calls if label == "sealed-rollback-observation")
+    assert rollback == ["cat", "/home/owned/sealed-update/result/rollback-result.json"]
     assert observed["finalActiveGeneration"] is None
     assert observed["successfulServiceUpdate"] == success
     managed = next(args for args, label in calls if label == "sealed-service-update")
@@ -278,6 +284,184 @@ def test_lifecycle_reuses_restored_root_for_separate_successful_service_update(
     else:
         assert "sealed-upgrade-configuration" not in labels
         assert "configurationClosureAfterUpgrade" not in observed
+
+
+def installed_lifecycle_fixture(tmp_path, monkeypatch, upgrade_closure_only, *, stage_service_update=True):
+    import asyncio
+
+    path = Path(__file__).parent / "fixtures/consumer_installed_lifecycle.py"
+    spec = importlib.util.spec_from_file_location("installed_lifecycle_scope", path)
+    module = importlib.util.module_from_spec(spec)
+    arguments = [str(path), "--archive", str(tmp_path / "candidate.zip"),
+        "--archive-sha256", "1" * 64, "--manifest-sha256", "2" * 64,
+        "--source", "a" * 40, "--version", "0.142.7", "--target", "linux-x86_64",
+        "--baseline-archive", str(tmp_path / "baseline.zip"), "--baseline-sha256", "3" * 64,
+        "--baseline-manifest-sha256", "4" * 64, "--baseline-source", "b" * 40,
+        "--baseline-version", "0.138.12", "--output", str(tmp_path / "result")]
+    if stage_service_update:
+        arguments.append("--stage-service-update")
+    if upgrade_closure_only:
+        arguments.append("--upgrade-closure-only")
+    with monkeypatch.context() as loading:
+        loading.setattr(sys, "argv", arguments)
+        loading.setattr(sys, "path", sys.path.copy())
+        loading.setattr(sys, "platform", "linux")
+        loading.setitem(sys.modules, "consumer_linux_network", SimpleNamespace(prove=lambda value: None))
+        # Import only; the individual test calls lifecycle with contained fakes.
+        loading.setattr(asyncio, "run", lambda operation: operation.close())
+        spec.loader.exec_module(module)
+    return module
+
+
+def test_upgrade_only_lifecycle_requires_managed_staging_before_fixture_effects(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as refused:
+        installed_lifecycle_fixture(tmp_path, monkeypatch, True, stage_service_update=False)
+    assert refused.value.code == 2
+    assert not (tmp_path / "result").exists()
+
+
+@pytest.mark.parametrize("scope,fault", [(True, None), (False, None), (False, "launch-timeout"),
+    (True, "rollback-pointer"), (True, "rollback-pending"), (True, "rollback-gate"),
+    (True, "wrong-baseline"), (True, "second-stage")])
+def test_lifecycle_scope_keeps_rollback_before_managed_staging(tmp_path, monkeypatch, scope, fault):
+    import asyncio
+    from amplifier_web import app_updates, application_generations as generations, consumer_updates
+    from amplifier_web import service, shared_settings, updates
+
+    module = installed_lifecycle_fixture(tmp_path, monkeypatch, scope)
+    root = module.ROOT / "installed"
+    state, calls = {}, []
+    active, paused, staged = None, False, 0
+    candidate_python = root / "candidate/python"
+
+    class Service:
+        def __init__(self, *args, **kwargs):
+            self.state = {"updates": state}
+
+        async def close(self):
+            calls.append("close")
+
+    class Manager:
+        def __init__(self, host):
+            self.running_identity = {"version": "0.138.12", "revision": "b" * 40}
+            if fault == "wrong-baseline":
+                self.running_identity["revision"] = "c" * 40
+
+        async def publish(self, **values):
+            state.update(values)
+
+    async def installed_target():
+        return None, str(root / "bin/amplifier-unified"), root / "bootstrap/python", {"installation": str(root)}
+
+    async def stage(manager):
+        nonlocal staged
+        staged += 1
+        calls.append("stage")
+        if staged == 2 and fault == "second-stage":
+            raise RuntimeError("second stage failed")
+        candidate = {"generation": str(staged), "attemptId": str(staged)}
+        state["pendingApp"] = candidate
+        folder = root / "stages" / str(staged)
+        folder.mkdir(parents=True)
+        (folder / "validated.json").write_text(json.dumps({**candidate, "componentGraph": [], "probe": {"ok": True}}))
+
+    async def activate(manager):
+        nonlocal active, paused
+        active, paused = state["pendingApp"], True
+        try:
+            await app_updates.process(candidate_python, "-c", app_updates.PROBE)
+        except RuntimeError as error:
+            assert str(error) == "Deliberately injected candidate readiness failure"
+            calls.append("rollback")
+            active, paused = None, False
+            state.update(phase="error", detail="Original installation restored", pendingApp=None)
+            if fault == "rollback-pointer": active = {"generation": "unexpected"}
+            if fault == "rollback-pending": state["pendingRestart"] = {"id": "unsettled"}
+            if fault == "rollback-gate": paused = True
+
+    def promote(*args):
+        nonlocal active
+        assert not scope, "Upgrade-only must leave direct promotion to the actual managed update"
+        calls.append("promote")
+        active = {"bootstrap": "original"}
+        return active
+
+    def restore(*args, **kwargs):
+        nonlocal active
+        calls.append("restore")
+        active = None
+
+    def launch(arguments, **options):
+        assert not scope
+        assert arguments == [str(root / "bin/amplifier-unified"), "--version"]
+        assert options == {"capture_output": True, "text": True, "timeout": 45, "check": True}
+        calls.append("launch")
+        if fault == "launch-timeout":
+            raise module.subprocess.TimeoutExpired(arguments, 45)
+        return SimpleNamespace(stdout="amplifier-unified 0.142.7\n")
+
+    async def seed(host, installed):
+        assert active is None and not paused
+        assert json.loads((module.ROOT / "rollback-result.json").read_bytes())["finalActiveGeneration"] is None
+        calls.append("seed")
+        return {"waitingQueue": {"support": "absent-in-baseline"}}
+
+    def write(path, content, **kwargs):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    runtime = object()
+    def observation(home):
+        assert not scope
+        calls.append("observe")
+        return runtime
+
+    monkeypatch.setattr(service, "AppService", Service)
+    monkeypatch.setattr(updates, "UpdateManager", Manager)
+    monkeypatch.setattr(updates, "work_paused", lambda value: paused)
+    monkeypatch.setattr(app_updates, "installed_target", installed_target)
+    monkeypatch.setattr(app_updates, "stage", stage)
+    monkeypatch.setattr(app_updates, "activate", activate)
+    monkeypatch.setattr(generations, "directory", lambda home, source, generation: root / "stages" / generation)
+    monkeypatch.setattr(generations, "executable", lambda target: candidate_python)
+    monkeypatch.setattr(generations, "active", lambda home: active)
+    monkeypatch.setattr(generations, "promote", promote)
+    monkeypatch.setattr(generations, "restore", restore)
+    monkeypatch.setattr(generations, "verify_candidate", lambda target: calls.append("verify"))
+    monkeypatch.setattr(module.subprocess, "run", launch)
+    monkeypatch.setattr(consumer_updates, "download", None)  # The fixture replaces this; restore at test end.
+    monkeypatch.setattr(consumer_updates, "running_runtime", observation)
+    monkeypatch.setattr(consumer_updates, "_observed_runtime", SimpleNamespace(cache_clear=lambda: calls.append("clear-cache")))
+    monkeypatch.setattr(shared_settings, "atomic_write", write)
+    monkeypatch.setitem(sys.modules, "consumer_wsl_service_update", SimpleNamespace(seed_baseline_state=seed))
+    if fault:
+        with pytest.raises((AssertionError, RuntimeError, module.subprocess.TimeoutExpired)):
+            asyncio.run(module.lifecycle())
+        assert not (module.ROOT / "service-update-stage.json").exists()
+    else:
+        result = asyncio.run(module.lifecycle())
+        assert result["finalActiveGeneration"] is None
+        assert calls.index("rollback") < calls.index("seed") < len(calls) - 1
+        assert calls.count("stage") == 2
+        staged_receipt = json.loads((module.ROOT / "service-update-stage.json").read_bytes())
+        assert staged_receipt["generation"] == "2" and staged_receipt["baselineVersion"] == "0.138.12"
+        if scope:
+            assert result["upgradeClosureOnly"] is True
+            for key in ("stableLauncherAfterPromotion", "runtimeObservationSeconds"):
+                assert result[key] == {"status": "not-run", "reason": "upgrade-closure-only"}
+            assert not {"promote", "verify", "launch", "restore", "clear-cache", "observe"}.intersection(calls)
+        else:
+            assert result["stableLauncherAfterPromotion"] == "amplifier-unified 0.142.7"
+            assert calls.count("promote") == calls.count("launch") == calls.count("restore") == 1
+            assert calls.count("observe") == 2
+    assert calls[-1] == "close"
+    rollback = module.ROOT / "rollback-result.json"
+    assert rollback.exists() is (not fault or not fault.startswith("rollback-"))
+    if rollback.exists():
+        evidence = json.loads(rollback.read_bytes())
+        assert evidence["source"] == "a" * 40 and evidence["archiveSha256"] == "1" * 64
+        assert evidence["ordinaryUpdaterRollback"] == "verified original payload restored; work gate reopened"
+        assert "stableLauncherAfterPromotion" not in evidence and "runtimeObservationSeconds" not in evidence
 
 
 def service_fixture():

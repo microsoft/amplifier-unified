@@ -240,6 +240,8 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
             "--baseline-manifest-sha256", older["manifestSha256"], "--baseline-source", older["revision"],
             "--baseline-version", older["version"], "--output", destination + "/result",
             "--linux-host-network-namespace", original_namespace, "--stage-service-update"]
+    if upgrade_closure_only:
+        args.append("--upgrade-closure-only")
     try:
         linux(["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl-update", *args],
               "sealed-update-lifecycle", timeout=600)
@@ -248,7 +250,7 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
         raise
     finally:
         # A later success-stage failure must not erase the earlier rollback.
-        saved = linux(["cat", destination + "/result/lifecycle-result.json"],
+        saved = linux(["cat", destination + "/result/rollback-result.json"],
                       "sealed-rollback-observation", check=False)
         if saved.returncode == 0:
             (Path(output) / "sealed-rollback-observation.json").write_text(
@@ -257,6 +259,9 @@ def qualify(*, baseline_artifact, artifact, receipt, home, user, resource, linux
     if (result.get("source") != newer["revision"] or result.get("archiveSha256") != newer["sha256"]
             or result.get("baselineVersion") != older["version"] or result.get("candidateVersion") != newer["version"]
             or result.get("finalActiveGeneration") is not None
+            or result.get("upgradeClosureOnly", False) is not upgrade_closure_only
+            or (upgrade_closure_only and any(result.get(key) != {"status": "not-run", "reason": "upgrade-closure-only"}
+                for key in ("stableLauncherAfterPromotion", "runtimeObservationSeconds")))
             or result.get("ordinaryUpdaterRollback") != "verified original payload restored; work gate reopened"):
         raise RuntimeError("The original sealed update and rollback did not complete")
     result["baselineProvenance"] = json.loads((Path(baseline_artifact) / "original-baseline.json").read_bytes())
