@@ -39,6 +39,7 @@ _OWNER_SENTENCES = {"WindowsServiceError", "TaskNotConfirmed", "HiddenConsoleErr
 # The one start failure that a person can cause and repair. A fixed sentence:
 # the address and the port themselves are not saved.
 _ADDRESS_IN_USE = "Another program is using the address or port that Amplifier saved for this app."
+_FAILURE_STAGES = {"task-state", "environment", "workspace", "desktop", "containment"}
 LOG_LIMIT = 128 * 1024
 _FIELDS = {"schema", "registration", "run", "pid", "created", "image", "phase"}
 _PHASES = {"starting", "listening", "stopping", "stopped", "failed"}
@@ -119,12 +120,23 @@ def publish(spec, value, name=RECEIPT):
         pinned.publish_private(name, json.dumps(value).encode("utf-8"), replace=True)
 
 
-def record_failure(spec, error, source, *, unless_since=None):
+def _failure_details(value):
+    if (not isinstance(value, dict) or not {"stage"} <= set(value) <= {"stage", "errno", "winerror"}
+            or not isinstance(value["stage"], str) or value["stage"] not in _FAILURE_STAGES
+            or any(type(code) is not int or not 0 <= code < 2**32
+                   for name, code in value.items() if name != "stage")):
+        raise ValueError("Invalid Windows task failure details.")
+    return dict(value)
+
+
+def record_failure(spec, error, source, *, unless_since=None, stage=None):
     """Save why the launcher or the host stopped, for the owner's status command.
 
     Best effort, never raises: the caller is already ending with this error.
     Only a sentence that this product wrote is saved. Any other error keeps
     its class name alone, so no path, address or argument text is copied.
+    An admitted launch can also name one fixed early stage and numeric OS
+    error codes. These details never confer task or process ownership.
     unless_since keeps a record that is at least that new (the host's own,
     more exact reason) in place of the launcher's. The launcher passes its own
     start time. After an update restart in the same launcher run, an earlier
@@ -141,6 +153,11 @@ def record_failure(spec, error, source, *, unless_since=None):
                 and error.__context__.errno == errno.EADDRINUSE):
             # The CLI reports a failed bind as SystemExit raised from that OSError.
             text = _ADDRESS_IN_USE
+        details = {}
+        if isinstance(stage, str) and stage in _FAILURE_STAGES:
+            details["details"] = _failure_details({"stage": stage, **{
+                key: code for key in ("errno", "winerror")
+                if type(code := getattr(error, key, None)) is int and 0 <= code < 2**32}})
         from .windows_files import directory
         root = _root(spec)
         with directory(root / "config/services", owned_root=root, create=True) as pinned:
@@ -154,7 +171,8 @@ def record_failure(spec, error, source, *, unless_since=None):
                     pass  # No usable earlier record: save this one.
             pinned.publish_private(FAILURE, json.dumps({
                 "schema": 1, "registration": spec.registration_id, "source": source,
-                "at": time.time(), "errorType": name[:80], "message": text}).encode("utf-8"), replace=True)
+                "at": time.time(), "errorType": name[:80], "message": text,
+                **details}).encode("utf-8"), replace=True)
     except Exception:
         pass
 
@@ -171,7 +189,8 @@ def last_failure(spec):
             value = json.loads(pinned.read_private(FAILURE, limit=LIMIT))
         message = value.get("message") if isinstance(value, dict) else None
         if (not isinstance(value, dict)
-                or set(value) != {"schema", "registration", "source", "at", "errorType", "message"}
+                or not {"schema", "registration", "source", "at", "errorType", "message"} <= set(value)
+                <= {"schema", "registration", "source", "at", "errorType", "message", "details"}
                 or type(value["schema"]) is not int or value["schema"] != 1
                 or value["registration"] != spec.registration_id
                 or value["source"] not in ("host", "launcher")
@@ -181,6 +200,7 @@ def last_failure(spec):
                 or not (message is None or isinstance(message, str) and 0 < len(message) <= 400
                         and message.isprintable())):
             return None
+        details = {"details": _failure_details(value["details"])} if "details" in value else {}
         try:
             run = read(spec)
         except (OSError, ValueError):
@@ -188,7 +208,7 @@ def last_failure(spec):
         # A receipt holds the host's creation time (100 ns ticks since 1601).
         if run and (int(run["created"]) - 116444736000000000) / 10_000_000 > value["at"]:
             return None
-        return {key: value[key] for key in ("source", "at", "errorType", "message")}
+        return {**{key: value[key] for key in ("source", "at", "errorType", "message")}, **details}
     except Exception:
         return None
 

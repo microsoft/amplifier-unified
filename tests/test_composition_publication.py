@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 from types import SimpleNamespace
+import zipfile
 
 import pytest
 
@@ -14,7 +15,7 @@ from scripts import package_consumer_bootstrap as bootstrap
 from scripts import package_consumer_composition as packaging
 from scripts.package_consumer_archive import seal
 from amplifier_web import consumer_composition as composition
-from test_consumer_composition import selected, asset
+from test_consumer_composition import selected, asset, application, complete_host
 
 
 @pytest.fixture
@@ -206,6 +207,148 @@ def test_runtime_reuse_requires_existing_official_bytes_and_no_new_native_produc
     assert c.qualification == [] and c.runtime.name not in c.uploads
 
 
+def public_runtime_origin(c, tmp_path):
+    """Retain an older public split with the historical application-version pin."""
+    inputs = tmp_path / 'old-native'; inputs.mkdir()
+    origin = tmp_path / 'old-dist'; origin.mkdir()
+    app, descriptor = application(inputs, version='0.9.0', revision='b' * 40)
+    host, _ = complete_host(inputs, app, descriptor, c.recipe['target'])
+    app.rename(origin / 'amplifier-application-0.9.0.zip')
+    app = origin / 'amplifier-application-0.9.0.zip'
+    split = composition._runtime_from_host(host, app,
+        expected_manifest_sha256=publisher.sha(host / 'bundle.json'), target=c.recipe['target'])
+    split['composition']['applicationVersion'] = '0.9.0'
+    split['composition']['inputSha256'] = composition.runtime_input_digest(
+        split, split['composition']['applicationContract'], application_version='0.9.0')
+    runtime = origin / f'amplifier-runtime-0.9.0-{c.recipe["target"]}.zip'
+    composition._write_zip(runtime, {row['path']: host / row['path'] for row in split['files']}, 'bundle.json', split)
+    result = packaging.release(app, runtime, origin, application_url=asset(app, 'v0.9.0')['url'],
+        runtime_url=asset(runtime, 'v0.9.0')['url'], manifest_url=composition.RELEASE_URL + 'v0.9.0/composed.manifest.json',
+        runtime_input_sha256=split['composition']['inputSha256'], sequence=1)
+    origin_recipe = Path(result['recipe']['path'])
+    recipe = json.loads(origin_recipe.read_bytes())
+    c.public['v0.9.0'] = {p.name: p.read_bytes() for p in origin.iterdir()}
+    reconstructed = inputs / 'composed'
+    composition.compose(app, runtime, origin / 'composed.manifest.json', reconstructed, recipe=recipe)
+    c.runtime.unlink()
+    composition.package_runtime(reconstructed, app, c.runtime,
+        expected_manifest_sha256=recipe['manifest']['sha256'], target=c.recipe['target'])
+    refresh_composition(c)
+    return origin_recipe
+
+
+def refresh_composition(c):
+    c.recipe_path.unlink()
+    Path(c.receipt['manifest']['path']).unlink()
+    _, value = composition._read_runtime_manifest(c.runtime)
+    c.receipt = packaging.release(c.app, c.runtime, c.dist, application_url=asset(c.app)['url'],
+        runtime_url=asset(c.runtime)['url'], manifest_url=composition.RELEASE_URL + 'v1.0.0/composed.manifest.json',
+        runtime_input_sha256=value['composition']['inputSha256'], sequence=2)
+    c.recipe_receipt.write_text(json.dumps(c.receipt))
+    c.recipe = json.loads(c.recipe_path.read_bytes())
+
+
+@pytest.mark.parametrize('publication', sorted(composition.bundles.TARGETS), indirect=True)
+def test_resplit_keeps_original_native_bytes_and_provenance_without_native_archive(publication, tmp_path):
+    c = publication; origin = public_runtime_origin(c, tmp_path)
+    original_public = dict(c.public['v0.9.0'])
+    shutil.rmtree(c.native)  # Original full-payload duplicates need not be retained.
+    _, value = composition._read_runtime_manifest(c.runtime)
+    assert value['version'] == '0.9.0' and value['source'] == 'b' * 40
+    assert value['composition']['applicationVersion'] is None
+    result = publish(c, native_original=None, runtime_origin_recipe=origin)
+    assert result['published'] and not result['installerQualified'] and not result['channelPromoted']
+    assert c.qualification == []
+    assert c.uploads == [c.runtime.name, 'composed.manifest.json', c.recipe_path.name]
+    assert c.public['v0.9.0'] == original_public
+    assert publish(c, native_original=None, runtime_origin_recipe=origin)['uploaded'] == []
+
+
+@pytest.mark.parametrize('asset_key', ['recipe', 'application', 'runtime', 'manifest'])
+@pytest.mark.parametrize('damage', ['missing-public', 'changed-public', 'changed-local'])
+def test_resplit_requires_all_original_public_bytes_before_upload(publication, tmp_path, asset_key, damage):
+    c = publication; origin = public_runtime_origin(c, tmp_path)
+    recipe = json.loads(origin.read_bytes())
+    path = origin if asset_key == 'recipe' else origin.parent / recipe[asset_key]['url'].rsplit('/', 1)[-1]
+    if damage == 'missing-public': del c.public['v0.9.0'][path.name]
+    elif damage == 'changed-public': c.public['v0.9.0'][path.name] += b'changed'
+    else: path.write_bytes(b'{}')
+    with pytest.raises(ValueError):
+        publish(c, native_original=None, runtime_origin_recipe=origin)
+    assert not c.uploads
+
+
+@pytest.mark.parametrize('damage', ['same-tag', 'wrong-target', 'wrong-source', 'new-release-input', 'unpublished-location'])
+def test_resplit_refuses_invalid_origin_selection(publication, tmp_path, damage):
+    c = publication; origin = public_runtime_origin(c, tmp_path)
+    if damage == 'same-tag': origin = c.recipe_path
+    elif damage == 'unpublished-location':
+        original = c.owner.run
+        def changed(*args, **kwargs):
+            value = original(*args, **kwargs)
+            if args[:2] == ('gh', 'api') and '/releases/2/assets?' in args[2]:
+                records = json.loads(value)
+                records[0]['browser_download_url'] = 'https://example.org/untrusted'
+                return json.dumps(records)
+            return value
+        c.owner.run = changed
+    else:
+        value = json.loads(origin.read_bytes())
+        if damage == 'wrong-target': value['target'] = 'windows-aarch64'
+        elif damage == 'wrong-source': value['revision'] = 'c' * 40
+        else: value['runtime']['url'] = value['runtime']['url'].replace('/v0.9.0/', '/v1.0.0/')
+        origin.write_text(json.dumps(value))
+        c.public['v0.9.0'][origin.name] = origin.read_bytes()
+    with pytest.raises(ValueError):
+        publish(c, native_original=None, runtime_origin_recipe=origin)
+    assert not c.uploads
+
+
+@pytest.mark.parametrize('publication', ['darwin-aarch64'], indirect=True)
+@pytest.mark.parametrize('damage', ['payload', 'signing', 'native-source'])
+def test_resplit_refuses_rebound_native_bytes_or_signing(publication, tmp_path, damage):
+    c = publication; origin = public_runtime_origin(c, tmp_path)
+    with zipfile.ZipFile(c.runtime) as archive:
+        value = json.loads(archive.read('bundle.json'))
+        contents = {row['path']: archive.read(row['path']) for row in value['files']}
+    if damage == 'payload':
+        contents[value['python']] += b'changed'
+        value['files'] = [composition._facts(row['path'], contents[row['path']], row['mode']) for row in value['files']]
+    elif damage == 'signing': value['build_inputs']['signing']['identity'] = 'a different identity'
+    else: value['source'] = 'c' * 40
+    value['composition']['inputSha256'] = composition.runtime_input_digest(
+        value, value['composition']['applicationContract'], application_version=None)
+    c.runtime.unlink()
+    composition._write_zip(c.runtime, contents, 'bundle.json', value)
+    refresh_composition(c)  # Self-consistent new declarations cannot replace original proof.
+    with pytest.raises(ValueError, match='final complete host'):
+        publish(c, native_original=None, runtime_origin_recipe=origin)
+    assert not c.uploads
+
+
+def test_resplit_public_proof_digest_fallback_downloads_each_exact_original(publication, tmp_path):
+    c = publication; origin = public_runtime_origin(c, tmp_path); c.digestless[0] = True
+    publish(c, native_original=None, runtime_origin_recipe=origin)
+    downloads = [row for row in c.calls if row[:4] == ('gh', 'release', 'download', 'v0.9.0')]
+    assert {row[row.index('--pattern') + 1] for row in downloads} == set(c.public['v0.9.0'])
+
+
+@pytest.mark.parametrize('invalid', ['both-proofs', 'no-composition', 'unchanged-reuse'])
+def test_runtime_origin_option_cannot_bypass_other_publication_modes(publication, tmp_path, invalid):
+    c = publication; origin = public_runtime_origin(c, tmp_path)
+    kwargs = {'runtime_origin_recipe': origin, 'native_original': None}
+    if invalid == 'both-proofs': kwargs['native_original'] = c.native
+    elif invalid == 'no-composition': kwargs['recipe_receipt'] = None
+    else:
+        c.recipe['runtime']['url'] = c.recipe['runtime']['url'].replace('/v1.0.0/', '/v0.9.0/')
+        c.recipe_path.write_text(json.dumps(c.recipe))
+        c.receipt['recipe'] = packaging.file_receipt(c.recipe_path)
+        c.recipe_receipt.write_text(json.dumps(c.receipt))
+    with pytest.raises(ValueError):
+        publish(c, **kwargs)
+    assert not c.uploads
+
+
 def original_bootstrap(c, tmp_path):
     path = c.dist / 'amplifier-unified-bootstrap.pyz'
     receipt = bootstrap.build(path, version='1.0.0', source='a' * 40, root=c.root)
@@ -345,3 +488,20 @@ def test_cli_routes_only_the_explicit_composition_command(monkeypatch, tmp_path,
     assert kwargs['bootstrap_receipt'] == Path('bootstrap.json')
     assert kwargs['installer_receipts'] == [Path('deb.json'), Path('pkg.json')]
     assert json.loads(capsys.readouterr().out) == {'published': True}
+
+
+def test_cli_selects_public_runtime_origin_instead_of_native_original(monkeypatch, tmp_path, capsys):
+    from scripts import release
+    import platform_release
+    calls = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(platform_release, 'publish_composition', lambda *a, **k: calls.append(k) or {})
+    args = ['release.py', 'publish-composition', '--recipe-receipt', 'new.json',
+            '--runtime-origin-recipe', 'old/amplifier-release-0.9.0-linux-x86_64.json']
+    monkeypatch.setattr(sys, 'argv', args)
+    release.main()
+    assert calls[0]['runtime_origin_recipe'] == Path(args[-1]) and calls[0]['native_original'] is None
+    monkeypatch.setattr(sys, 'argv', [*args, '--native-original', 'native'])
+    with pytest.raises(SystemExit) as refusal:
+        release.main()
+    assert refusal.value.code == 2 and len(calls) == 1

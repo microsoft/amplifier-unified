@@ -793,25 +793,43 @@ def _run(encoded: str) -> None:
     if spec.sid != _owner():
         raise WindowsServiceError("The task owner does not match the process token.")
     value, installed = _read(spec.data_dir)
-    if installed != spec or value.get("state") != 4:
+    if installed != spec:
         raise WindowsServiceError("The running task definition does not match this host launch.")
-    os.environ["PATH"] = spec.tool_path
-    os.environ["AMPLIFIER_SESSION_STATE_HOME"] = spec.state_home
-    os.environ["AMPLIFIER_GITHUB_ACCESS"] = spec.github_access
-    os.environ["AMPLIFIER_WEB_HOME"] = spec.data_dir
-    os.environ.update(spec.launch_roots)
-    os.chdir(spec.workspace)
-    if spec.supervised:
-        # Launch the workspace before this task's service containment begins.
-        # Stopping a host must not terminate remote windows or their drafts.
+    # Only this exact registered task may leave a private startup diagnostic.
+    # In particular, an unknown interpreter, token or task cannot create one.
+    started, stage = time.time(), "task-state"
+    try:
+        if value.get("state") != 4:
+            raise WindowsServiceError("The running task definition does not match this host launch.")
+        stage = "environment"
+        os.environ["PATH"] = spec.tool_path
+        os.environ["AMPLIFIER_SESSION_STATE_HOME"] = spec.state_home
+        os.environ["AMPLIFIER_GITHUB_ACCESS"] = spec.github_access
+        os.environ["AMPLIFIER_WEB_HOME"] = spec.data_dir
+        os.environ.update(spec.launch_roots)
+        stage = "workspace"
+        os.chdir(spec.workspace)
+        if spec.supervised:
+            # Launch the workspace before this task's service containment begins.
+            # Stopping a host must not terminate remote windows or their drafts.
+            stage = "desktop"
+            try:
+                from . import windows_consumer_desktop, windows_consumer_paths
+                root = windows_consumer_paths.from_home(Path(spec.data_dir))
+                windows_consumer_desktop.launch(root, background=True)
+            except (OSError, ValueError, RuntimeError, KeyError):
+                pass  # Desktop availability never prevents the independent service.
+            stage = "containment"
+            from .windows_jobs import contain_current_host
+            contain_current_host()
+    except Exception as error:
         try:
-            from . import windows_consumer_desktop, windows_consumer_paths
-            root = windows_consumer_paths.from_home(Path(spec.data_dir))
-            windows_consumer_desktop.launch(root, background=True)
-        except (OSError, ValueError, RuntimeError, KeyError):
-            pass  # Desktop availability never prevents the independent service.
-        from .windows_jobs import contain_current_host
-        contain_current_host()
+            from .windows_task_runtime import record_failure
+            record_failure(spec, error, "launcher", unless_since=started, stage=stage)
+        except Exception:
+            pass  # Optional diagnostics must not replace the original refusal.
+        raise
+    if spec.supervised:
         started = time.time()
         try:
             code = _supervise(spec)

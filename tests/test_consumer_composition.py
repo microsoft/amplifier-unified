@@ -462,11 +462,18 @@ def test_bootstrap_composes_with_standard_library_only(tmp_path):
     assert json.loads(result.stdout)["manifest_sha256"] == recipe["manifest"]["sha256"]
 
 
-def test_reverse_dependency_does_not_reuse_incompatible_app_version(tmp_path):
+@pytest.mark.parametrize("requirement", [
+    "amplifier-unified==1.0.0",
+    "Amplifier.Unified[server] >= 1.0",
+    "amplifier__UNIFIED @ https://example.test/amplifier_unified.whl",
+    "amplifier-unified ; python_version >= '3.13'",
+    "amplifier-unified",
+])
+def test_reverse_dependency_does_not_reuse_incompatible_app_version(tmp_path, requirement):
     app, descriptor = application(tmp_path)
     host, value = complete_host(tmp_path, app, descriptor, "linux-x86_64")
     name = composition.site_packages(value["target"]) + "/worker-2.0.0.dist-info/METADATA"
-    body = (host / name).read_bytes() + b"Requires-Dist: amplifier-unified==1.0.0\n"
+    body = (host / name).read_bytes() + f"Requires-Dist: {requirement}\n".encode()
     (host / name).write_bytes(body)
     value["files"] = [composition._facts(name, body) if row["path"] == name else row for row in value["files"]]
     (host / "bundle.json").write_bytes(composition._json(value))
@@ -476,3 +483,35 @@ def test_reverse_dependency_does_not_reuse_incompatible_app_version(tmp_path):
     new_app, _ = application(tmp_path, "1.0.1", "e" * 40)
     with pytest.raises(ValueError, match="original application version"):
         composition.write_manifest(new_app, runtime, tmp_path / "new.json")
+
+
+@pytest.mark.parametrize("requirement", [
+    pytest.param("amplifier-unified-llm-client @ git+https://github.com/microsoft/amplifier-bundle-dot-runner@main#subdirectory=modules/unified-llm-client",
+                 id="actual-llm-client"),
+    pytest.param("amplifier_unified_llm_client>=1", id="underscore-name"),
+    pytest.param("amplifier.unified.tools", id="dotted-name"),
+])
+def test_similarly_named_distribution_does_not_pin_application(tmp_path, requirement):
+    app, descriptor = application(tmp_path)
+    host, value = complete_host(tmp_path, app, descriptor, "windows-aarch64")
+    name = composition.site_packages(value["target"]) + "/worker-2.0.0.dist-info/METADATA"
+    body = (host / name).read_bytes() + f"Requires-Dist: {requirement}\n".encode()
+    (host / name).write_bytes(body)
+    value["files"] = [composition._facts(name, body) if row["path"] == name else row for row in value["files"]]
+    (host / "bundle.json").write_bytes(composition._json(value))
+    original = {path: path.read_bytes() for path in host.rglob("*") if path.is_file()}
+    runtime = tmp_path / "runtime.zip"
+    split = composition.package_runtime(host, app, runtime,
+        expected_manifest_sha256=bundles.manifest_digest(host), target=value["target"])
+    assert split["composition"]["applicationVersion"] is None
+    new_app, _ = application(tmp_path, "1.0.1", "e" * 40)
+    manifest = tmp_path / "new.json"
+    composition.write_manifest(new_app, runtime, manifest)
+    recipe = {"schemaVersion": 1, "kind": "amplifier-release", "version": "1.0.1", "revision": "e" * 40,
+              "target": value["target"], "sequence": 2, "application": asset(new_app, "v1.0.1"),
+              "runtime": asset(runtime), "manifest": asset(manifest, "v1.0.1")}
+    destination = tmp_path / "new"
+    composition.compose(new_app, runtime, manifest, destination, recipe=recipe)
+    assert (destination / name).read_bytes() == body
+    assert (destination / composition.site_packages(value["target"]) / "amplifier_web/cli.py").read_text() == "VERSION = '1.0.1'\n"
+    assert {path: path.read_bytes() for path in original} == original
