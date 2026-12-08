@@ -64,9 +64,19 @@ def sha(path):
 
 def failure(error):
     # No arbitrary response body, exception message, credential or source line.
-    return {"errorType": type(error).__name__, "frames": [
+    result = {"errorType": type(error).__name__, "frames": [
         {"file": Path(frame.filename).name, "function": frame.name, "line": frame.lineno}
         for frame in traceback.extract_tb(error.__traceback__)[-10:]]}
+    current, seen = error, set()
+    for depth in range(4):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        certificate = account.certificate_query_facts(getattr(current, "certificate_query", None))
+        if certificate is not None:
+            result.setdefault("certificateQueries", []).append({**certificate, "causeDepth": depth})
+        current = current.__cause__ or current.__context__
+    return result
 
 
 def selected(value):
@@ -315,10 +325,27 @@ def snapshot(host, paths, session):
         "sessionSecret": api.digest(api.read(secret, secret=True)) if secret.exists() else None}
 
 
+def start(root, paths, steps):
+    """Keep optional existing-log facts after a failed ordinary start; never retry it."""
+    from amplifier_web import windows_consumer as consumer
+    try:
+        return asyncio.run(consumer.launch(root, open_browser=False))
+    except Exception:
+        try:
+            steps.report["afterFailedStart"] = account.host_output(paths["home"], projected=True)
+        except Exception:
+            steps.report["afterFailedStart"] = {"status": "unavailable", "code": "collection-failed"}
+        try:
+            steps.save()
+        except Exception:
+            pass  # Optional evidence must not replace the original start failure.
+        raise
+
+
 def model(stage, exchange, phase, prepared, steps):
     from amplifier_web import windows_consumer as consumer, windows_installation
     root, paths = bound_host(prepared)
-    asyncio.run(consumer.launch(root, open_browser=False))
+    start(root, paths, steps)
     host = api.Host(paths["home"])
     healthy(host, prepared)
     if phase == "seed":
@@ -640,7 +667,7 @@ def reset(stage, exchange, prepared, steps):
         "version": prepared["version"], "revision": prepared["revision"], "target": prepared["target"],
         "qualificationSha256": api.digest(qualified)}
     steps.save()
-    asyncio.run(consumer.launch(root, open_browser=False))
+    start(root, paths, steps)
     host = api.Host(paths["home"])
     health = healthy(host, prepared)
     marks, notices, asked = account.certificate_marks(host.home), [], []

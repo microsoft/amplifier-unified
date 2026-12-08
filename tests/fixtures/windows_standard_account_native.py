@@ -58,6 +58,7 @@ from ctypes import wintypes as W
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -976,11 +977,74 @@ def certificate_marks(home):
 
 ROOTS = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$p = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$found = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root' | Where-Object { $_.Thumbprint -eq $p.thumbprint })
-@{found=$found.Count} | ConvertTo-Json -Compress
+$stage = 'initialize'
+try {
+  [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  $stage = 'input'
+  $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+  $stage = 'load-provider'
+  # Provider-qualified paths do not automatically import their module. Load
+  # Windows PowerShell's own provider, without a profile or module-path lookup.
+  Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1" -ErrorAction Stop
+  $stage = 'enumerate'
+  $found = @(Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root' | Where-Object { $_.Thumbprint -eq $p.thumbprint })
+  $stage = 'serialize'
+  @{found=$found.Count} | ConvertTo-Json -Compress
+} catch {
+  $category = switch ($_.CategoryInfo.Category.ToString()) {
+    'ObjectNotFound' {'object-not-found'}
+    'PermissionDenied' {'permission-denied'}
+    'SecurityError' {'security'}
+    'InvalidArgument' {'invalid-argument'}
+    'InvalidData' {'invalid-data'}
+    'InvalidOperation' {'invalid-operation'}
+    'ParserError' {'parser'}
+    'ReadError' {'read'}
+    'ResourceUnavailable' {'resource-unavailable'}
+    default {'unknown'}
+  }
+  $code = switch ($_.Exception.GetType().FullName) {
+    'System.Management.Automation.ItemNotFoundException' {'item-not-found'}
+    'System.Management.Automation.DriveNotFoundException' {'drive-not-found'}
+    'System.Management.Automation.ProviderNotFoundException' {'provider-not-found'}
+    'System.Management.Automation.ProviderInvocationException' {'provider-invocation'}
+    'System.Management.Automation.PSArgumentException' {'argument'}
+    'System.Management.Automation.RuntimeException' {'runtime'}
+    'System.UnauthorizedAccessException' {'access-denied'}
+    'System.Security.SecurityException' {'security'}
+    'System.IO.IOException' {'io'}
+    default {'unknown'}
+  }
+  @{diagnostic=@{stage=$stage; category=$category; code=$code}} | ConvertTo-Json -Compress
+  exit 1
+}
 """
+
+
+def certificate_query_facts(value):
+    """One closed projection for the query owner and the outer Inno receipt."""
+    if (not isinstance(value, dict) or not isinstance(value.get("category"), str)
+            or value["category"] not in {
+                "timeout", "execution-failed", "process-exit", "non-object-json", "invalid-count"}):
+        return None
+    safe = {"category": value["category"]}
+    for key in ("exitCode", "elapsedMs", "retainedStdoutBytes", "retainedStderrBytes"):
+        number = value.get(key)
+        if type(number) in (int, float) and math.isfinite(number) and (
+                -(2**31) if key == "exitCode" else 0) <= number < 10**15:
+            safe[key] = number
+    detail = value.get("diagnostic")
+    if isinstance(detail, dict):
+        fields = {
+            "stage": {"initialize", "input", "load-provider", "enumerate", "serialize"},
+            "category": {"object-not-found", "permission-denied", "security", "invalid-argument",
+                         "invalid-data", "invalid-operation", "parser", "read", "resource-unavailable"},
+            "code": {"item-not-found", "drive-not-found", "provider-not-found", "provider-invocation",
+                     "argument", "runtime", "access-denied", "security", "io"},
+        }
+        safe["diagnostic"] = {key: detail[key] if isinstance(detail.get(key), str)
+                             and detail[key] in allowed else "unknown" for key, allowed in fields.items()}
+    return safe
 
 
 def windows_root_has(thumbprint):
@@ -988,9 +1052,31 @@ def windows_root_has(thumbprint):
 
     Windows PowerShell lists the store. No code of the product takes part.
     """
-    listed = powershell(ROOTS, {"thumbprint": "".join(thumbprint.split()).upper()})
-    need(listed["exitCode"] == 0 and isinstance(listed["json"], dict),
-         "Windows did not list this user's root certificates", listed)
+    try:
+        listed = powershell(ROOTS, {"thumbprint": "".join(thumbprint.split()).upper()})
+    except Exception as error:
+        error.certificate_query = {"category": "timeout" if isinstance(error, subprocess.TimeoutExpired)
+                                   else "execution-failed"}
+        raise
+    category = ("process-exit" if listed.get("exitCode") != 0 else
+                "non-object-json" if not isinstance(listed.get("json"), dict) else
+                "invalid-count" if type(listed["json"].get("found")) is not int
+                    or listed["json"]["found"] < 0 else None)
+    if category is not None:
+        facts = {"category": category}
+        code, seconds = listed.get("exitCode"), listed.get("seconds")
+        if type(code) is int and -(2**31) <= code <= 2**32 - 1:
+            facts["exitCode"] = code
+        if type(seconds) in (int, float) and math.isfinite(seconds) and 0 <= seconds < 10**9:
+            facts["elapsedMs"] = round(seconds * 1000, 2)
+        for source, field in (("stdout", "retainedStdoutBytes"), ("stderr", "retainedStderrBytes")):
+            if isinstance(listed.get(source), str):
+                facts[field] = len(listed[source].encode("utf-8"))
+        if isinstance(listed.get("json"), dict):
+            facts["diagnostic"] = listed["json"].get("diagnostic")
+        error = AssertionError("Windows did not list this user's root certificates")
+        error.certificate_query = certificate_query_facts(facts)
+        raise error
     return listed["json"]["found"] > 0
 
 
@@ -1836,14 +1922,97 @@ def host_record(home):
     return {name: value.get(name) for name in ("run", "pid", "created", "phase")}
 
 
-def host_output(home):
-    """The end of the host's own log: its last 60 lines, at most 8000 characters. Read as `host_record` reads."""
+START_LOG_FILES = {"windows_service.py", "windows_task_runtime.py", "windows_files.py", "windows_jobs.py",
+                   "windows_hidden_console.py", "host_dependencies.py", "windows_consumer_desktop.py"}
+START_LOG_FUNCTIONS = {"<module>", "__init__", "__post_init__", "_owner", "_read", "owned_spec", "decode",
+    "_require_python", "_run", "_supervise", "_supervise_owned", "_launch_python", "_launch_selection",
+    "_launch_owned_host", "_host", "_serve_host", "read", "publish", "validate", "phase", "flush",
+    "address", "directory", "_check", "_existing", "read_private", "publish_private", "_publication",
+    "_publish", "validate_acl", "open", "info", "_local", "contain_current_host", "start", "verify_member",
+    "close", "ensure_hidden_console", "prepare_environment", "launch"}
+START_LOG_ERRORS = {"Exception", "AssertionError", "ImportError", "ModuleNotFoundError", "FileNotFoundError",
+    "PermissionError", "OSError", "RuntimeError", "ValueError", "TimeoutError", "SystemExit", "TypeError",
+    "KeyError", "AttributeError", "WindowsServiceError", "TaskNotConfirmed", "HiddenConsoleError",
+    "MissingHostDependency", "PrivateFileUnlinked", "PrivateFileUnsettled"}
+START_LOG_LIMIT = 128 * 1024
+
+
+def startup_log_projection(raw):
+    """Fixed traceback locations and classes only; never source lines, paths or messages."""
+    if not isinstance(raw, bytes) or len(raw) > START_LOG_LIMIT:
+        raise ValueError("Expected one bounded private startup log")
+    frames, kinds, active, limited = [], [], False, False
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line == "Traceback (most recent call last):":
+            active = True
+            continue
+        if not active:
+            continue
+        frame = re.fullmatch(r'  File "([^"\r\n]{1,32768})", line ([1-9][0-9]{0,5}), in ([A-Za-z_][A-Za-z_0-9]{0,79}|<module>)', line)
+        if frame:
+            path, number, function = frame.groups()
+            path = path.replace("\\", "/")
+            filename = path.rsplit("/", 1)[-1]
+            if filename in START_LOG_FILES and path.endswith("/amplifier_web/" + filename):
+                if len(frames) < 24:
+                    frames.append({"file": filename, "function": function if function in START_LOG_FUNCTIONS else None,
+                                   "line": int(number)})
+                else:
+                    limited = True
+        elif line and not line[0].isspace():
+            error = re.fullmatch(r'(?:[A-Za-z_][A-Za-z_0-9]*\.)*([A-Za-z_][A-Za-z_0-9]{0,79})(?::.*)?', line)
+            if error:
+                if len(kinds) < 8:
+                    kind = error.group(1)
+                    kinds.append(kind if kind in START_LOG_ERRORS else "unknown")
+                else:
+                    limited = True
+            active = False
+    return {"status": "read" if raw else "empty", "bytes": len(raw), "frames": frames,
+            "errorTypes": kinds, "limited": limited}
+
+
+def host_output(home, *, projected=False):
+    """Existing host tail, or fixed startup facts bound to an unchanged registration.
+
+    Projected tails remain retained evidence, not attribution to the failed launch.
+    The ordinary callers keep their existing last60lines/8000characters result.
+    """
     from amplifier_web.windows_files import address, directory
     from amplifier_web.windows_task_runtime import LOG, LOG_LIMIT
     root = address(home)
-    with directory(root / "config/services", owned_root=root, create=False) as pinned:
-        text = pinned.read_private(LOG, limit=LOG_LIMIT).decode("utf-8", errors="replace")
-    return "\n".join(text.splitlines()[-60:])[-8000:]
+    scope = "retained startup logs; no original-attempt or cause attribution"
+    try:
+        if projected:
+            from amplifier_web import windows_service
+            before, spec = windows_service._read(root)
+            if (spec is None or address(spec.data_dir) != root
+                    or not isinstance(before.get("xml"), str) or not before["xml"]):
+                return {"scope": scope, "status": "unavailable", "code": "registration-unverified"}
+        with directory(root / "config/services", owned_root=root, create=False) as pinned:
+            if not projected:
+                text = pinned.read_private(LOG, limit=LOG_LIMIT).decode("utf-8", errors="replace")
+                return "\n".join(text.splitlines()[-60:])[-8000:]
+            logs = {}
+            for owner, name in (("launcher-child", "task-launcher-output.log"), ("host", LOG)):
+                try:
+                    logs[owner] = startup_log_projection(pinned.read_private(name, limit=START_LOG_LIMIT))
+                except FileNotFoundError:
+                    logs[owner] = {"status": "absent"}
+                except Exception as error:
+                    kind = type(error).__name__
+                    logs[owner] = {"status": "unreadable", "errorType": kind if kind in START_LOG_ERRORS else "unknown"}
+        after, current = windows_service._read(root)
+        if current != spec or after.get("xml") != before["xml"]:
+            return {"scope": scope, "status": "unavailable", "code": "registration-changed"}
+        return {"scope": scope, "status": "observed", "logs": logs}
+    except Exception as error:
+        if not projected:
+            raise
+        kind = type(error).__name__
+        return {"scope": scope, "status": "unavailable",
+                "code": "directory-missing" if isinstance(error, FileNotFoundError) else "private-read-refused",
+                "errorType": kind if kind in START_LOG_ERRORS else "unknown"}
 
 
 UPDATE_FACTS = ("phase", "lastCheck", "lastAttempt", "checkTiming", "recentChecks", "available", "appAvailable",

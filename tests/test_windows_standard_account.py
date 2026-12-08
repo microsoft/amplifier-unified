@@ -10,6 +10,7 @@ belongs to, and what the workflow can never do silently.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -2114,20 +2115,136 @@ def test_the_end_of_the_hosts_log_is_read_with_the_products_reader(case, tmp_pat
 
 def test_a_file_of_the_running_installation_is_read_only_with_the_products_reader():
     source = FIXTURE.read_text(encoding="utf-8")
-    for name, following in (("host_record", "def host_output(home):"), ("host_output", "UPDATE_FACTS = ")):
-        reader = source[source.index(f"def {name}(home):"):source.index(following)]
+    functions = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
+    for name in ("host_record", "host_output"):
+        reader = ast.get_source_segment(source, functions[name])
         assert "with directory(root / \"config/services\", owned_root=root, create=False) as pinned:" in reader
         assert "pinned.read_private(" in reader and "read_text(" not in reader and "open(" not in reader
     # The fixture opens the host's log only in `host_output`, and never with an ordinary open: the host replaces
     # that file. (Main's `sign_in_snapshot` asks the product's own command `service logs` for the log.)
     assert source.count("task-output.log") == 0
-    assert source.count("host_output(home)") == 4  # Its definition, the first start, a later start, a failed step.
+    assert source.count("host_output(home)") == 3  # The first start, a later start and a failed step stay unchanged.
     watch = source[source.index("def cpu_seconds("):source.index("def note_updates(")]
     assert "read_text(" not in watch and " open(" not in watch and "directory(" not in watch
     # The read of the processor time opens a process only to ask Windows for its times, and closes it.
     gauge = source[source.index("def cpu_seconds("):source.index("def cpu_between(")]
     assert "kernel.OpenProcess(0x1000, False, number)" in gauge and gauge.count("OpenProcess(") == 1
     assert "finally:\n                kernel.CloseHandle(handle)" in gauge
+
+
+def test_startup_log_projection_keeps_only_fixed_traceback_locations_and_classes(case):
+    raw = (b'PRIVATE output\nTraceback (most recent call last):\n'
+        b'  File "C:\\PRIVATE\\amplifier_web\\windows_service.py", line 793, in _run\n'
+        b'    PRIVATE source line\n'
+        b'  File "C:\\PRIVATE\\amplifier_web\\windows_files.py", line 27, in PRIVATE_function\n'
+        b'  File "C:\\PRIVATE\\unowned.py", line 9, in _run\n'
+        b'amplifier_web.PRIVATE_module.WindowsServiceError: PRIVATE message\n')
+    value = case.startup_log_projection(raw)
+    assert value == {"status": "read", "bytes": len(raw), "frames": [
+        {"file": "windows_service.py", "function": "_run", "line": 793},
+        {"file": "windows_files.py", "function": None, "line": 27}],
+        "errorTypes": ["WindowsServiceError"], "limited": False}
+    assert "PRIVATE" not in json.dumps(value)
+
+
+def test_startup_log_projection_bounds_content_without_raw_fallback(case):
+    trace = (b'Traceback (most recent call last):\n'
+             b'  File "C:/PRIVATE/amplifier_web/windows_service.py", line 20, in _run\n'
+             b'PRIVATE_exception: PRIVATE message\n')
+    value = case.startup_log_projection(trace * 30)
+    assert len(value["frames"]) == 24 and value["errorTypes"] == ["unknown"] * 8 and value["limited"]
+    assert "PRIVATE" not in json.dumps(value)
+    assert case.startup_log_projection(b'PRIVATE no traceback')["frames"] == []
+    assert case.startup_log_projection(b'')["status"] == "empty"
+    for refused in ("PRIVATE", b'x' * (case.START_LOG_LIMIT + 1)):
+        with pytest.raises(ValueError):
+            case.startup_log_projection(refused)
+
+
+@pytest.fixture
+def startup_logs(tmp_path, monkeypatch, services):
+    from amplifier_web import windows_service
+    state = SimpleNamespace(home=tmp_path / "app", reads=[], xml="exact original task",
+                            changed=None, folder=services)
+    state.spec = SimpleNamespace(data_dir=state.home)
+    services.files = {"task-launcher-output.log": b'Traceback (most recent call last):\nModuleNotFoundError: PRIVATE\n',
+                      "task-output.log": b''}
+
+    def registration(home):
+        state.reads.append(home)
+        assert home == state.home
+        if len(state.reads) > 1 and state.changed is not None:
+            return state.changed
+        return {"xml": state.xml}, state.spec
+
+    original = services.read_private
+    def read(name, *, limit):
+        value = original(name, limit=limit)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    monkeypatch.setattr(windows_service, "_read", registration)
+    monkeypatch.setattr(services, "read_private", read)
+    return state
+
+
+def test_projected_host_output_reuses_private_reader_and_requires_same_registration(case, startup_logs):
+    state = startup_logs
+    result = case.host_output(state.home, projected=True)
+    assert result["status"] == "observed"
+    assert result["scope"] == "retained startup logs; no original-attempt or cause attribution"
+    assert result["logs"]["launcher-child"]["errorTypes"] == ["ModuleNotFoundError"]
+    assert result["logs"]["host"]["status"] == "empty"
+    assert state.folder.asked == [("directory", state.home / "config/services", state.home, False),
+        ("read", "task-launcher-output.log", 128 * 1024), ("read", "task-output.log", 128 * 1024)]
+    assert state.reads == [state.home, state.home] and "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", ["xml", "spec"])
+def test_projected_host_output_discards_logs_after_registration_change(case, startup_logs, change):
+    state = startup_logs
+    state.changed = ({"xml": "changed" if change == "xml" else state.xml},
+                     state.spec if change == "xml" else SimpleNamespace(data_dir=state.home, changed=True))
+    result = case.host_output(state.home, projected=True)
+    assert result["code"] == "registration-changed" and "logs" not in result
+    assert len(state.reads) == 2
+
+
+@pytest.mark.parametrize("change", ["missing", "foreign-root", "missing-xml"])
+def test_projected_host_output_refuses_unverified_registration_before_log_read(case, startup_logs, change):
+    state = startup_logs
+    if change == "missing":
+        state.spec = None
+    elif change == "foreign-root":
+        state.spec.data_dir = state.home.parent / "foreign"
+    else:
+        state.xml = None
+    result = case.host_output(state.home, projected=True)
+    assert result["code"] == "registration-unverified" and "logs" not in result
+    assert state.folder.asked == [] and state.reads == [state.home]
+
+
+def test_projected_host_output_distinguishes_absence_from_private_refusal(case, startup_logs):
+    state = startup_logs
+    state.folder.files = {"task-launcher-output.log": FileNotFoundError("PRIVATE"),
+                          "task-output.log": PermissionError("PRIVATE")}
+    result = case.host_output(state.home, projected=True)
+    assert result["logs"] == {"launcher-child": {"status": "absent"},
+                              "host": {"status": "unreadable", "errorType": "PermissionError"}}
+    assert "PRIVATE" not in json.dumps(result) and len(state.reads) == 2
+
+
+@pytest.mark.parametrize("error,code", [(FileNotFoundError("PRIVATE"), "directory-missing"),
+                                       (PermissionError("PRIVATE"), "private-read-refused")])
+def test_projected_host_output_directory_refusal_is_not_empty_logs(case, startup_logs, monkeypatch, error, code):
+    from amplifier_web import windows_files
+    def directory(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(windows_files, "directory", directory)
+    result = case.host_output(startup_logs.home, projected=True)
+    assert result["code"] == code and result["status"] == "unavailable" and "logs" not in result
+    assert "PRIVATE" not in json.dumps(result)
 
 
 def test_the_steps_are_the_consumer_journey_in_setups_order(case):
@@ -3379,6 +3496,106 @@ def test_a_list_that_windows_does_not_give_is_not_read_as_no_certificate(case, m
     with pytest.raises(AssertionError) as failed:
         case.windows_root_has(THUMBPRINT)
     assert "Windows did not list this user's root certificates" in str(failed.value)
+
+
+def test_certificate_reader_uses_fixed_powershell_without_profile_or_input_in_command(case, monkeypatch, tmp_path):
+    windows = tmp_path / "Windows"
+    monkeypatch.setenv("SystemRoot", str(windows))
+    calls = []
+    monkeypatch.setattr(case, "execute", lambda argv, **kwargs: calls.append((argv, kwargs))
+                        or {"exitCode": 0, "json": {"found": 0}})
+    assert case.windows_root_has(THUMBPRINT) is False
+    argv, options = calls[0]
+    assert len(calls) == 1
+    assert argv[:-1] == [windows / "System32/WindowsPowerShell/v1.0/powershell.exe",
+                        "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert case.base64.b64decode(argv[-1]).decode("utf-16-le") == case.ROOTS
+    assert options == {"stdin": json.dumps({"thumbprint": "".join(THUMBPRINT.split()).upper()}), "timeout": 120}
+
+
+@pytest.mark.parametrize("answer,category", [
+    ({"exitCode": 1, "json": None}, "process-exit"),
+    ({"exitCode": 0, "json": None}, "non-object-json"),
+    ({"exitCode": 0, "json": []}, "non-object-json"),
+    ({"exitCode": 0, "json": {"found": True}}, "invalid-count"),
+    ({"exitCode": 0, "json": {"found": -1}}, "invalid-count"),
+])
+def test_certificate_query_refusal_retains_only_fixed_category_and_numeric_facts(case, monkeypatch, answer, category):
+    calls = []
+    answer.update(stdout="PRIVATE certificate", stderr="PRIVATE process error", seconds=0.25)
+    monkeypatch.setattr(case, "powershell", lambda *args: calls.append(args) or answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    facts = raised.value.certificate_query
+    assert facts == {"category": category, "exitCode": answer["exitCode"], "elapsedMs": 250,
+        "retainedStdoutBytes": len(answer["stdout"]), "retainedStderrBytes": len(answer["stderr"])}
+    assert len(calls) == 1 and "PRIVATE" not in str(raised.value) + json.dumps(facts)
+
+
+@pytest.mark.parametrize("stage,category,code", [
+    ("input", "invalid-argument", "argument"), ("load-provider", "object-not-found", "unknown"),
+    ("enumerate", "object-not-found", "drive-not-found"),
+    ("enumerate", "permission-denied", "access-denied"), ("serialize", "invalid-operation", "runtime"),
+])
+def test_certificate_query_diagnostic_cannot_turn_a_failed_process_into_absence(case, monkeypatch, stage, category, code):
+    calls = []
+    detail = {"stage": stage, "category": category, "code": code, "message": "PRIVATE", "target": "PRIVATE"}
+    answer = {"exitCode": 1, "json": {"found": 0, "diagnostic": detail}, "stdout": "PRIVATE", "stderr": "PRIVATE"}
+    monkeypatch.setattr(case, "powershell", lambda *args: calls.append(args) or answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    assert raised.value.certificate_query == {"category": "process-exit", "exitCode": 1,
+        "retainedStdoutBytes": 7, "retainedStderrBytes": 7,
+        "diagnostic": {"stage": stage, "category": category, "code": code}}
+    assert len(calls) == 1 and "PRIVATE" not in str(raised.value) + json.dumps(raised.value.certificate_query)
+
+
+@pytest.mark.parametrize("detail,expected", [
+    ({"stage": "PRIVATE", "category": "PRIVATE", "code": "PRIVATE"},
+     {"stage": "unknown", "category": "unknown", "code": "unknown"}),
+    ({"stage": ["PRIVATE"], "category": None, "code": 1},
+     {"stage": "unknown", "category": "unknown", "code": "unknown"}),
+    (None, None), ("PRIVATE", None),
+])
+def test_certificate_query_diagnostic_rejects_unlisted_or_malformed_fields(case, monkeypatch, detail, expected):
+    answer = {"exitCode": 1, "json": {"diagnostic": detail, "message": "PRIVATE"}}
+    monkeypatch.setattr(case, "powershell", lambda *args: answer)
+    with pytest.raises(AssertionError) as raised:
+        case.windows_root_has(THUMBPRINT)
+    facts = raised.value.certificate_query
+    assert facts == {"category": "process-exit", "exitCode": 1, **({"diagnostic": expected} if expected else {})}
+    assert "PRIVATE" not in json.dumps(facts)
+
+
+def test_certificate_query_catch_keeps_one_query_nonzero_and_no_private_error_fields(case):
+    # Native PowerShell execution stays with the existing hosted trial. This
+    # checks the privacy and effect boundary of the exact script sent there.
+    source = case.ROOTS
+    module = ('Import-Module -Name "$PSHOME\\Modules\\Microsoft.PowerShell.Security\\'
+              'Microsoft.PowerShell.Security.psd1" -ErrorAction Stop')
+    assert source.count("Import-Module") == 1
+    assert source.index("$stage = 'input'") < source.index("$stage = 'load-provider'") \
+        < source.index(module) < source.index("$stage = 'enumerate'")
+    assert all(lookup not in source for lookup in ("PSModulePath", "Install-Module", "New-PSDrive", "$PROFILE"))
+    assert source.count("Get-ChildItem") == 1
+    assert source.index("$stage = 'enumerate'") < source.index("Get-ChildItem") < source.index("} catch {")
+    caught = source.split("} catch {", 1)[1]
+    assert "exit 1" in caught and "exit 0" not in source
+    assert "@{diagnostic=@{stage=$stage; category=$category; code=$code}}" in caught
+    assert all(field not in caught for field in (
+        ".Message", ".TargetObject", ".ScriptStackTrace", ".InvocationInfo", ".FullyQualifiedErrorId", "$p."))
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_certificate_query_execution_failure_keeps_original_without_raw_text(case, monkeypatch, timeout):
+    error = case.subprocess.TimeoutExpired("PRIVATE command", 120, output="PRIVATE certificate") if timeout else OSError("PRIVATE")
+    def refused(*args):
+        raise error
+    monkeypatch.setattr(case, "powershell", refused)
+    with pytest.raises(type(error)) as raised:
+        case.windows_root_has(THUMBPRINT)
+    assert raised.value is error
+    assert error.certificate_query == {"category": "timeout" if timeout else "execution-failed"}
 
 
 @pytest.fixture
