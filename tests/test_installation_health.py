@@ -482,6 +482,7 @@ def windows_health_chain(tmp_path, monkeypatch):
     record = {"pid": 123, "created": "134000000000000001", "phase": "listening", "run": "a" * 32}
     state = {"reads": 0, "listener": True, "record": record, "requests": [],
              "credentialReads": 0, "pin": aiohttp.Fingerprint(b"\x11" * 32), "ready": True}
+    state.update(client_session=aiohttp.ClientSession, load_server_config=deployment.load_server_config)
     monkeypatch.setattr(windows_service, "_read", lambda home: (dict(task), spec))
     monkeypatch.setattr(windows_task_runtime, "observe", lambda value: state["record"])
     monkeypatch.setattr(windows_task_runtime, "listener_owned", lambda *a: state["listener"])
@@ -496,17 +497,24 @@ def windows_health_chain(tmp_path, monkeypatch):
     monkeypatch.setattr(browser_entry, "_control_token", token)
 
     class Response:
-        status = 200
+        @property
+        def status(self):
+            return state.get('status', 200)
         async def json(self):
+            if state.get('body_error'):
+                raise state['body_error']
             return {"ok": state["ready"], "app": "amplifier-unified",
                     "version": "1.2.3", "revision": None, "dataIdentity": "owned-data"}
         async def __aenter__(self):
+            if state.get('request_error'):
+                raise state['request_error']
             return self
         async def __aexit__(self, *args):
             pass
     class Client:
         def __init__(self, **kwargs):
             assert kwargs["trust_env"] is False
+            assert kwargs['timeout'].total == 2
         async def __aenter__(self):
             return self
         async def __aexit__(self, *args):
@@ -527,6 +535,79 @@ def test_windows_health_requires_full_receipt_listener_and_pinned_authenticated_
     assert result["ok"] and result["processVerified"] and result["responding"]
     assert result["pid"] == 123 and result["created"] == "134000000000000001"
     assert state["credentialReads"] == 1 and len(state["requests"]) == 1
+    assert result['diagnostics']['code'] == 'ready'
+    assert result['diagnostics']['stage'] == 'identity'
+    assert set(result['diagnostics']['phaseMs']) == {
+        'task', 'process', 'target', 'listener', 'credential', 'request', 'response', 'identity'}
+
+
+@pytest.mark.parametrize('fault,stage,code', [
+    ('timeout', 'request', 'timeout'), ('tls', 'request', 'tls_failed'),
+    ('connection', 'request', 'connection_failed'), ('body', 'response', 'invalid_response'),
+    ('status', 'identity', 'http_status'), ('mismatch', 'identity', 'health_mismatch'),
+])
+def test_windows_health_keeps_safe_failure_stage_without_retry(windows_health_chain, fault, stage, code):
+    import aiohttp
+    import json
+    state = windows_health_chain
+    errors = {'timeout': TimeoutError('PRIVATE-TOKEN'),
+              'tls': aiohttp.ServerFingerprintMismatch(b'private', b'other', 'PRIVATE-HOST', 443),
+              'connection': aiohttp.ClientConnectionError('PRIVATE-TOKEN')}
+    if fault in errors:
+        state['request_error'] = errors[fault]
+    elif fault == 'body':
+        state['body_error'] = ValueError('PRIVATE-BODY')
+    elif fault == 'status':
+        state['status'] = 503
+    else:
+        state['ready'] = False
+    result = asyncio.run(health._windows_status(state['home'], {'version': '1.2.3', 'revision': None}, 'running'))
+    assert not result['ok'] and not result['responding'] and not result['processVerified']
+    assert result['probeAttempted'] and len(state['requests']) == 1
+    detail = result['diagnostics']
+    assert (detail['stage'], detail['code']) == (stage, code)
+    assert detail['elapsedMs'] >= 0 and all(value >= 0 for value in detail['phaseMs'].values())
+    assert 'PRIVATE' not in json.dumps(result) and 'synthetic-control' not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_windows_health_reports_real_pinned_response_stall_with_original_timeout(
+        windows_health_chain, monkeypatch, tmp_path):
+    import aiohttp
+    from aiohttp import web
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from amplifier_web import browser_entry
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    state = windows_health_chain
+    config = setup_local_ca(tmp_path, state['load_server_config'](tmp_path))
+    leaf = x509.load_pem_x509_certificate((tmp_path / config['tls']['cert']).read_bytes())
+    pin = aiohttp.Fingerprint(leaf.fingerprint(hashes.SHA256()))
+    calls, release = [], asyncio.Event()
+
+    async def stalled(request):
+        calls.append(request.headers.get('Authorization'))
+        await release.wait()
+        return web.json_response({'ok': True})
+
+    app = web.Application()
+    app.router.add_get('/api/health', stalled)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, '127.0.0.1', 0, ssl_context=ssl_context(tmp_path, config)).start()
+        port = runner.addresses[0][1]
+        monkeypatch.setattr(browser_entry, '_owner_probe_targets',
+                            lambda *args: ([f'https://127.0.0.1:{port}/api/health'], pin))
+        monkeypatch.setattr(aiohttp, 'ClientSession', state['client_session'])
+        result = await health._windows_status(tmp_path, {'version': '1.2.3', 'revision': None}, 'running')
+        assert not result['ok'] and not result['processVerified']
+        assert result['diagnostics']['code'] == 'timeout' and result['diagnostics']['stage'] == 'request'
+        assert result['diagnostics']['phaseMs']['request'] >= 1900
+        assert calls == ['Bearer synthetic-control']  # One real TLS request; no retry or larger limit.
+    finally:
+        release.set()
+        await runner.cleanup()
 
 
 def test_windows_status_says_why_the_background_app_stopped(windows_health_chain, monkeypatch):
@@ -597,6 +678,7 @@ def test_windows_health_does_not_accept_success_response_after_run_changes(windo
     result = asyncio.run(health._windows_status(state["home"],
                          {"version": "1.2.3", "revision": None}, "running"))
     assert not result["ok"] and not result["processVerified"]
+    assert result['diagnostics']['code'] == 'owner_changed'
     assert len(state["requests"]) == 1
 
 

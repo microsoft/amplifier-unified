@@ -377,6 +377,24 @@ async def _windows_status(home, expected, state):
               "probeAttempted": False, "processVerified": False,
               "message": "Windows background host is not ready.",
               "nextStep": "Run amplifier-unified service status --verbose; preserve the failed stage before retrying."}
+    started = phase_started = time.monotonic()
+    phase, durations = 'task', {}
+
+    def mark(next_phase):
+        nonlocal phase, phase_started
+        now = time.monotonic()
+        durations[phase] = durations.get(phase, 0) + (now - phase_started) * 1000
+        phase, phase_started = next_phase, now
+
+    def finish(code):
+        mark(phase)
+        # Fixed names and clocks only: never exception text, credentials, URLs
+        # or response bodies. This observes the existing proof, not readiness.
+        result['diagnostics'] = {'stage': phase, 'code': code,
+            'elapsedMs': round((phase_started - started) * 1000, 2),
+            'phaseMs': {name: round(value, 2) for name, value in durations.items()}}
+        return result
+
     async def stopped(spec):
         """The task is not running: add the saved reason, if no later start exists.
 
@@ -386,54 +404,69 @@ async def _windows_status(home, expected, state):
         from .windows_task_runtime import last_failure
         failure = await asyncio.to_thread(last_failure, spec) if spec else None
         if not failure:
-            return result
+            return finish('task_not_running')
         at = datetime.fromtimestamp(failure["at"])  # This computer's local time.
         when = f"{at:%B} {at.day} at {at.hour % 12 or 12}:{at:%M} {'AM' if at.hour < 12 else 'PM'}"
         reason = (": " + failure["message"] if failure["message"]
                   else f" with an unexpected error ({failure['errorType']}).")
-        return {**result, "lastFailure": failure,
+        return {**finish('task_not_running'), "lastFailure": failure,
                 "message": f"{result['message']} Amplifier's background app stopped on {when}{reason}"}
     try:
         task, spec = await asyncio.to_thread(windows_service._read, home)
         if not spec or task.get("state") != 4 or task.get("instances") != 1:
             return await stopped(spec)
+        mark('process')
         record = await asyncio.to_thread(observe, spec)
         if not record or record["phase"] != "listening":
-            return result
+            return finish('process_not_listening')
+        mark('target')
         config = load_server_config(home)
         # This canonical boundary validates private CA-layout/leaf identity
         # before the existing control credential is read.
         urls, pin = browser_entry._owner_probe_targets(home, config)
         if not isinstance(pin, aiohttp.Fingerprint):
-            return result
+            return finish('pin_unverified')
+        code = 'no_owned_listener'
         for url in urls:
+            mark('listener')
             address = urlsplit(url)
             if address.scheme != "https":
                 continue
             if not await asyncio.to_thread(listener_owned, record, address.hostname, address.port):
                 continue
+            mark('credential')
             token = browser_entry._control_token(home, spec.sid)
             result["probeAttempted"] = True
+            mark('request')
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2),
                                              trust_env=False) as client:
                 async with client.get(url, ssl=pin, allow_redirects=False,
                                       headers={"Authorization": "Bearer " + token,
                                                "Host": address.netloc}) as response:
+                    mark('response')
+                    http_status = response.status
                     value = await response.json() if response.status == 200 else None
+            mark('identity')
             current_task, current_spec = await asyncio.to_thread(windows_service._read, home)
             current = await asyncio.to_thread(observe, spec)
             if (current_spec == spec and current_task.get("state") == 4
                     and current_task.get("instances") == 1 and current == record
-                    and await asyncio.to_thread(listener_owned, record, address.hostname, address.port)
-                    and matches_health(value, home, expected)):
-                return {**result, "ok": True, "service": "running", "responding": True,
+                    and await asyncio.to_thread(listener_owned, record, address.hostname, address.port)):
+                if not matches_health(value, home, expected):
+                    code = 'http_status' if http_status != 200 else 'health_mismatch'
+                    continue
+                return {**finish('ready'), "ok": True, "service": "running", "responding": True,
                         "processVerified": True, "pid": record["pid"], "created": record["created"],
                         "url": url.removesuffix("/api/health"),
                         "publicUrls": config["public_origins"], "publicUrlsVerified": False,
                         "message": "Unified's owner-logon host is running and responding on this computer."}
-    except (OSError, ValueError, RuntimeError, aiohttp.ClientError, TimeoutError):
-        pass
-    return result
+            code = 'owner_changed'
+    except (OSError, ValueError, RuntimeError, aiohttp.ClientError, TimeoutError) as error:
+        code = ('timeout' if isinstance(error, TimeoutError) else
+                'tls_failed' if isinstance(error, (aiohttp.ServerFingerprintMismatch, aiohttp.ClientSSLError)) else
+                'invalid_response' if isinstance(error, (ValueError, aiohttp.ContentTypeError)) and phase == 'response' else
+                'connection_failed' if isinstance(error, aiohttp.ClientError) else 'inspection_failed')
+    return finish(code)
 
 
 async def windows_working(home, *, wait=15.0):
