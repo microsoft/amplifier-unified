@@ -21,6 +21,7 @@ import sys
 import time
 import tokenize
 from types import SimpleNamespace
+from test_installation_health import windows_health_chain
 
 import pytest
 import yaml
@@ -869,6 +870,8 @@ def installation(case, monkeypatch):
     monkeypatch.setattr(case, "host_record", there.read("host", lambda: dict(HOST)))
     monkeypatch.setattr(case, "update_record", there.read("updates", lambda: dict(UPDATES)))
     monkeypatch.setattr(case, "host_output", there.read("output", "the end of the log"))
+    monkeypatch.setattr(case, "performance_after_failure", lambda home, expected:
+                        there.read("performance", {"status": "unavailable", "code": "fixture_not_collected"})(home))
     return there
 
 
@@ -1843,7 +1846,8 @@ def test_after_a_failed_step_the_record_keeps_the_next_seconds_and_changes_no_te
     kept = report["afterFailure"]
     assert kept.pop("at") > 0
     assert kept == {"host": HOST, "updates": UPDATES, "hostLater": HOST, "updatesLater": UPDATES,
-                    "hostOutput": "the end of the log"}
+                    "hostOutput": "the end of the log",
+                    "performance": {"status": "unavailable", "code": "fixture_not_collected"}}
     trust, status, task = report["reads"]
     # Each read whose answer was not as required is made once more: the given later read, or the same read.
     assert trust["later"].pop("at") > 0 and task["later"].pop("at") > 0
@@ -1854,7 +1858,7 @@ def test_after_a_failed_step_the_record_keeps_the_next_seconds_and_changes_no_te
     assert report["steps"][0] == {"name": "one", "status": "FAIL", "reason": (
         'AssertionError: Windows does not trust the connection. It read: "unreachable"')}
     assert steps.finish() is False
-    assert [name for name, _ in installation.calls] == ["host", "updates", "host", "host", "host", "updates", "output"]
+    assert [name for name, _ in installation.calls] == ["host", "updates", "host", "host", "host", "updates", "output", "performance"]
 
 
 def test_after_a_failed_step_nothing_of_the_record_can_raise_or_pass_a_step(case, tmp_path, installation):
@@ -1884,7 +1888,8 @@ def test_after_a_failed_step_nothing_of_the_record_can_raise_or_pass_a_step(case
     assert entry["later"]["asRequired"] is True  # Of the later read only. The step stays failed:
     steps.save = real
     assert steps.finish() is False and steps.report["steps"][0]["reason"] == "AssertionError: The start failed"
-    assert {key: value["errorType"] for key, value in steps.report["afterFailure"].items() if key != "at"} == {
+    assert steps.report['afterFailure']['performance'] == {'status': 'unavailable', 'code': 'fixture_not_collected'}
+    assert {key: value["errorType"] for key, value in steps.report["afterFailure"].items() if key not in {"at", "performance"}} == {
         "host": "OSError", "updates": "OSError", "hostLater": "OSError", "updatesLater": "OSError",
         "hostOutput": "OSError"}
 
@@ -3813,3 +3818,146 @@ def test_second_sign_in_log_snapshot_accepts_the_real_public_helpers_plain_text_
         {"tailLine": 0, "marker": "Started server process"},
         {"tailLine": 1, "marker": "Application startup complete."}]
     assert "PRIVATE-SENTINEL" not in json.dumps(facts)
+
+
+@pytest.fixture
+def performance_chain(windows_health_chain, monkeypatch):
+    import asyncio
+    import aiohttp
+    state = windows_health_chain
+    state['expected'] = dict(state['record'])
+    state['body'] = {'schemaVersion': 1, 'eventLoopDelays': [{'at': 10, 'delayMs': 2100}],
+                     'slowOperations': [{'operation': 'state.save', 'at': 10, 'elapsedMs': 2200}],
+                     'recentRequests': [{'route': '/api/health', 'at': 12, 'elapsedMs': 1, 'status': 200}]}
+
+    class Response:
+        @property
+        def status(self):
+            return state.get('status', 200)
+        @property
+        def content(self):
+            return self
+        async def readexactly(self, limit):
+            assert limit == 262145
+            if state.get('oversized'):
+                return b'x' * limit
+            if state.get('body_error'):
+                raise state['body_error']
+            raise asyncio.IncompleteReadError(json.dumps(state['body']).encode(), limit)
+        async def __aenter__(self):
+            if state.get('request_error'):
+                raise state['request_error']
+            return self
+        async def __aexit__(self, *args):
+            pass
+
+    class Client:
+        def __init__(self, **kwargs):
+            assert kwargs['timeout'].total == 2 and kwargs['trust_env'] is False
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        def get(self, url, **kwargs):
+            assert url == 'https://127.0.0.1:8942/api/diagnostics/performance'
+            assert kwargs['ssl'] is state['pin'] and kwargs['allow_redirects'] is False
+            state['requests'].append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(aiohttp, 'ClientSession', Client)
+    return state
+
+
+def test_failure_performance_collects_only_same_owner_bounded_timing_scalars(case, performance_chain):
+    state = performance_chain
+    state['body']['runtimeTimings'] = [{'userContent': 'PRIVATE'}]
+    state['body']['eventLoopDelays'] *= 100
+    state['body']['eventLoopDelays'].append({'at': float('nan'), 'delayMs': True, 'secret': 'PRIVATE'})
+    state['body']['slowOperations'] += [{'operation': 'PRIVATE', 'at': 1},
+        {'operation': 'state.publish', 'elapsedMs': 4, 'sessionId': 'PRIVATE'}]
+    state['body']['recentRequests'] += [{'route': '/api/PRIVATE', 'elapsedMs': 2}]
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result['status'] == 'collected'
+    assert result['host'] == {key: state['expected'][key] for key in ('run', 'pid', 'created')}
+    assert len(result['eventLoopDelays']) == 60
+    assert result['slowOperations'][-1] == {'operation': 'state.publish', 'elapsedMs': 4}
+    assert len(result['recentHealthRequests']) == 1
+    assert 'PRIVATE' not in json.dumps(result) and 'synthetic-control' not in json.dumps(result)
+    assert len(state['requests']) == state['credentialReads'] == 1
+
+
+@pytest.mark.parametrize('fault,code', [
+    ('timeout', 'timeout'), ('pin', 'read_failed'), ('body', 'read_failed'),
+    ('status', 'http_status'), ('oversized', 'response_too_large'),
+    ('schema', 'invalid_response'), ('owner-changed', 'owner_changed'),
+])
+def test_failure_performance_refusal_never_retries_or_retains_raw_content(case, performance_chain, monkeypatch, fault, code):
+    import aiohttp
+    from amplifier_web import windows_task_runtime
+    state = performance_chain
+    if fault == 'timeout':
+        state['request_error'] = TimeoutError('PRIVATE')
+    elif fault == 'pin':
+        state['request_error'] = aiohttp.ServerFingerprintMismatch(b'PRIVATE', b'other', 'PRIVATE', 443)
+    elif fault == 'body':
+        state['body_error'] = ValueError('PRIVATE')
+    elif fault == 'status':
+        state['status'] = 503
+    elif fault == 'oversized':
+        state['oversized'] = True
+    elif fault == 'schema':
+        state['body']['schemaVersion'] = 2
+    else:
+        calls = []
+        def observe(spec):
+            calls.append(None)
+            return state['record'] if len(calls) == 1 else {**state['record'], 'created': '134000000000000002'}
+        monkeypatch.setattr(windows_task_runtime, 'observe', observe)
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result == {'status': 'unavailable', 'code': code}
+    assert len(state['requests']) == 1
+
+
+@pytest.mark.parametrize('fault', ['prior-run', 'listener', 'pin', 'invalid-owner'])
+def test_failure_performance_never_reads_credentials_before_owner_proof(case, performance_chain, fault):
+    state = performance_chain
+    if fault == 'prior-run':
+        state['expected']['run'] = 'b' * 32
+    elif fault == 'listener':
+        state['listener'] = False
+    elif fault == 'pin':
+        state['pin'] = None
+    else:
+        state['expected']['created'] = 'PRIVATE'
+    result = case.performance_after_failure(state['home'], state['expected'])
+    assert result == {'status': 'unavailable', 'code': 'owner_unverified'}
+    assert state['credentialReads'] == 0 and state['requests'] == []
+
+
+def test_failure_performance_error_cannot_replace_original_failed_journey(case, tmp_path, installation, monkeypatch):
+    steps = failed_step(case, tmp_path)
+    steps.failed(AssertionError('original failure'))
+    def fail(*args):
+        raise RuntimeError('PRIVATE')
+    monkeypatch.setattr(case, 'performance_after_failure', fail)
+    case.keep_after_failure(steps, case.ListenerWatch(), wait=lambda seconds: None)
+    assert steps.report['afterFailure']['performance'] == {'status': 'unavailable', 'code': 'collection_failed'}
+    assert steps.finish() is False
+    assert steps.report['steps'][0]['reason'] == 'AssertionError: original failure'
+    assert steps.report['steps'][1]['reason'] == 'Not reached'
+    assert 'PRIVATE' not in json.dumps(steps.report)
+
+
+def test_failure_performance_is_bound_to_failed_read_not_replacement_host(case, tmp_path, installation, monkeypatch):
+    steps = failed_step(case, tmp_path)
+    case.observed(steps, tmp_path / 'app', 'status', lambda: False, lambda value: value is True)
+    steps.failed(AssertionError('original failure'))
+    replacement = {**HOST, 'created': '134394144230336232'}
+    monkeypatch.setattr(case, 'host_record', lambda home: replacement)
+    expected = []
+    monkeypatch.setattr(case, 'performance_after_failure', lambda home, owner:
+                        expected.append(owner) or {'status': 'unavailable', 'code': 'owner_unverified'})
+    case.keep_after_failure(steps, case.ListenerWatch(), wait=lambda seconds: None)
+    assert expected == [HOST]
+    assert steps.report['afterFailure']['hostLater'] == replacement
+    assert steps.finish() is False and steps.report['steps'][0]['reason'] == 'AssertionError: original failure'

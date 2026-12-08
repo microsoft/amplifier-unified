@@ -2162,6 +2162,93 @@ def note_updates(steps, home, when):
     attempt(steps.save)
 
 
+def performance_after_failure(home, expected):
+    """One private read from the same host; keep only bounded timing scalars.
+
+    No new capture, retry or readiness decision. The existing host heartbeat
+    and request/state measurements can explain a gap after the host responds.
+    """
+    import asyncio
+    import math
+    from urllib.parse import urlsplit
+    import aiohttp
+    from amplifier_web import browser_entry, deployment, windows_service, windows_task_runtime
+
+    unavailable = {"status": "unavailable", "code": "owner_unverified"}
+    if (not isinstance(expected, dict) or expected.get("phase") != "listening"
+            or type(expected.get("pid")) is not int or expected["pid"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{32}", str(expected.get("run", "")))
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", str(expected.get("created", "")))
+            or not isinstance(expected.get("created"), str)):
+        return unavailable
+
+    async def read():
+        task, spec = await asyncio.to_thread(windows_service._read, home)
+        if not spec or task.get("state") != 4 or task.get("instances") != 1:
+            return unavailable
+        record = await asyncio.to_thread(windows_task_runtime.observe, spec)
+        if not record or any(record.get(key) != expected[key] for key in ("run", "pid", "created", "phase")):
+            return unavailable
+        config = deployment.load_server_config(home)
+        urls, pin = browser_entry._owner_probe_targets(home, config)
+        if not isinstance(pin, aiohttp.Fingerprint):
+            return unavailable
+        for url in urls:
+            address = urlsplit(url)
+            if address.scheme != "https" or not await asyncio.to_thread(
+                    windows_task_runtime.listener_owned, record, address.hostname, address.port):
+                continue
+            token = browser_entry._control_token(home, spec.sid)
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False) as client:
+                async with client.get(url.removesuffix('/health') + '/diagnostics/performance', ssl=pin,
+                        headers={"Authorization": "Bearer " + token, "Host": address.netloc},
+                        allow_redirects=False) as response:
+                    if response.status != 200:
+                        return {"status": "unavailable", "code": "http_status"}
+                    try:
+                        await response.content.readexactly(262145)
+                    except asyncio.IncompleteReadError as ended:
+                        value = json.loads(ended.partial)
+                    else:
+                        return {"status": "unavailable", "code": "response_too_large"}
+            current_task, current_spec = await asyncio.to_thread(windows_service._read, home)
+            current = await asyncio.to_thread(windows_task_runtime.observe, spec)
+            if (current_spec != spec or current_task.get("state") != 4 or current_task.get("instances") != 1
+                    or current != record or not await asyncio.to_thread(
+                        windows_task_runtime.listener_owned, record, address.hostname, address.port)):
+                return {"status": "unavailable", "code": "owner_changed"}
+            if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
+                    or value['schemaVersion'] != 1):
+                return {"status": "unavailable", "code": "invalid_response"}
+
+            def rows(name, fields, discriminator=None, allowed=()):
+                items = value.get(name, [])
+                if not isinstance(items, list):
+                    return []
+                kept = []
+                for row in items[-60:]:
+                    if not isinstance(row, dict) or discriminator and row.get(discriminator) not in allowed:
+                        continue
+                    kept.append({**({discriminator: row[discriminator]} if discriminator else {}),
+                        **{key: row[key] for key in fields if type(row.get(key)) in (int, float)
+                           and math.isfinite(row[key]) and 0 <= row[key] < 10**15}})
+                return kept
+
+            return {"status": "collected", "host": {key: expected[key] for key in ("run", "pid", "created")},
+                "eventLoopDelays": rows('eventLoopDelays', ('at', 'delayMs')),
+                "slowOperations": rows('slowOperations', ('at', 'elapsedMs', 'threadCpuMs'),
+                                       'operation', ('state.save', 'state.publish', 'state.serialize')),
+                "recentHealthRequests": rows('recentRequests', ('at', 'startedAt', 'elapsedMs', 'status'),
+                                              'route', ('/api/health',))}
+        return unavailable
+
+    try:
+        return asyncio.run(read())
+    except Exception as error:
+        # Collection must not replace the failed journey or leak exception text.
+        return {"status": "unavailable", "code": "timeout" if isinstance(error, TimeoutError) else "read_failed"}
+
+
 def keep_after_failure(steps, watch, *, wait=time.sleep, seconds=20):
     """After a step has failed: what the installation recorded then and 20 seconds later, and the end of the host's log.
 
@@ -2188,6 +2275,15 @@ def keep_after_failure(steps, watch, *, wait=time.sleep, seconds=20):
                           "host": attempt(lambda: host_record(home))}
     kept.update(hostLater=attempt(lambda: host_record(home)), updatesLater=attempt(lambda: update_record(home)),
                 hostOutput=attempt(lambda: host_output(home)))
+    failed_read = next((entry for entry in reversed(steps.report.get('reads', []))
+                        if entry.get('asRequired') is False), {})
+    expected = failed_read.get('hostBefore')
+    if expected != failed_read.get('hostAfter'):
+        expected = None
+    try:
+        kept['performance'] = performance_after_failure(home, expected)
+    except Exception:
+        kept['performance'] = {'status': 'unavailable', 'code': 'collection_failed'}
     attempt(steps.save)
 
 
