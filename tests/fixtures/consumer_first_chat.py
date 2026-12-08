@@ -45,7 +45,7 @@ def local_browser_boundary(payload, digest, task):
         (task/'local-browser-trust-result.json').write_text(json.dumps(result,indent=2))
 
 def qualified_home(home, payload, digest, task, *, lifecycle=False):
-    """Use only a real, unactivated generation belonging to this fixture."""
+    """Use an actual installation, or the existing owned staged-generation case."""
     from amplifier_web.consumer_updates import runtime_qualification, runtime_delivery
     from amplifier_web.consumer_runtime import load_runtime
     home = home.absolute()
@@ -71,6 +71,15 @@ def qualified_home(home, payload, digest, task, *, lifecycle=False):
         # Read the staging owner's actual private proof, not a manufactured
         # baseline. runtime_qualification also binds its canonical directory.
         original_qualification = _read(payload.parent / 'validated.json')
+    elif sys.platform in {'linux', 'darwin'}:
+        from amplifier_web.consumer_installation import record, baseline_runtime
+        installation = record(home)
+        baseline = baseline_runtime(home)
+        if (home.resolve(strict=True) != home or payload.resolve(strict=True) != payload
+                or task.resolve() != task or task.is_relative_to(home)
+                or task.is_relative_to(payload) or Path(installation['home']) != home
+                or baseline.folder != payload or baseline.sha256 != digest):
+            raise ValueError('Use the exact installed POSIX home and separate fixture output')
     elif (sys.platform != 'win32' or home != task.parent / 'app'
             or home.resolve(strict=True) != home or not home.is_dir()):
         raise ValueError('Use the existing owned Windows qualification home')
@@ -80,6 +89,45 @@ def qualified_home(home, payload, digest, task, *, lifecycle=False):
     if original_qualification is not None and qualification != original_qualification:
         raise ValueError('The lifecycle generation qualification changed while being read')
     return home
+
+
+def prepare_posix_installation(args, payload, digest, task):
+    """Let normal offline setup establish the owner before the Work process."""
+    from amplifier_web import consumer_installation as setup
+    from amplifier_web.consumer_runtime import load_runtime
+    if (sys.platform not in {'linux', 'darwin'} or args.qualified_home
+            or args.lifecycle_wait or args.payload.absolute() != payload
+            or args.output.absolute() != task):
+        raise ValueError('Fresh POSIX proof needs direct original paths and no existing home')
+    root = task.with_name(task.name + '-installation')
+    if os.path.lexists(task) or os.path.lexists(root):
+        raise ValueError('Preserve existing first-chat evidence; use a new owned output')
+    runtime = load_runtime(payload, expected_sha256=digest)
+    if Path(sys.executable).resolve() != runtime.python.resolve():
+        raise ValueError('Prepare with the exact original private interpreter')
+    version, target = runtime.manifest['version'], runtime.manifest['target']
+    delivery = {'url': f'https://github.com/microsoft/amplifier-unified/releases/download/v{version}/'
+                       f'amplifier-unified-{version}-{target}.zip',
+                'sha256': args.archive_sha256, 'manifestSha256': digest, 'target': target}
+    installed = asyncio.run(setup.prepare(args.archive.absolute(), root, delivery=delivery,
+        revision=runtime.manifest['source'], version=version, target=target))
+    home = root / 'app'
+    prepared = setup.baseline_runtime(home)
+    if (installed['status'] != 'installed' or prepared.sha256 != digest
+            or installed['startupRegistered'] is not False or installed['browserVerified'] is not False):
+        raise RuntimeError('Fresh setup did not establish the expected inactive installation')
+    qualified_home(home, prepared.folder, digest, task)
+    command = [str(prepared.python), '-B', '-I', str(Path(__file__).resolve()),
+        '--payload', str(prepared.folder), '--manifest-sha256', digest,
+        '--output', str(task), '--qualified-home', str(home)]
+    if args.configuration:
+        command += ['--configuration', str(args.configuration.absolute()),
+                    '--configuration-sha256', args.configuration_sha256]
+    if args.linux_host_network_namespace:
+        command += ['--linux-host-network-namespace', args.linux_host_network_namespace]
+    # POSIX exec keeps the same namespace/Seatbelt policy and supervising process.
+    # The new interpreter, its source scope and the recorded home now agree.
+    os.execve(str(prepared.python), command, {**os.environ, **prepared.environment()})
 
 MARKER='Packaged Work completed this synthetic offline turn.'
 
@@ -461,15 +509,21 @@ def arguments(argv=None):
     parser.add_argument('--payload',type=Path,required=True)
     parser.add_argument('--manifest-sha256',required=True)
     parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--archive',type=Path,help='Exact original POSIX archive for canonical fresh preparation')
+    parser.add_argument('--archive-sha256',help='Original archive digest')
     parser.add_argument('--configuration',type=Path,help='Exact producer feature declaration for additional offline closure proof')
     parser.add_argument('--configuration-sha256',help='Original producer declaration digest')
-    parser.add_argument('--qualified-home',type=Path,help='Existing canonical staged generation owner (Windows or Linux lifecycle)')
+    parser.add_argument('--qualified-home',type=Path,help='Existing canonical POSIX installation or owned staged generation')
     parser.add_argument('--windows-firewall-group',help='Existing exact group owned by the native installation fixture')
     parser.add_argument('--linux-host-network-namespace',help='Original namespace observed before unshare by the owning fixture')
     parser.add_argument('--lifecycle-wait',action='store_true',help='Linux HTTP wait/cancel proof with a controlled target; never installation or replacement')
     args=parser.parse_args(argv)
     if bool(args.configuration) != bool(args.configuration_sha256):
         parser.error('Configuration proof requires its exact producer digest')
+    if bool(args.archive) != bool(args.archive_sha256):
+        parser.error('Fresh POSIX preparation requires the original archive and digest')
+    if args.archive and (sys.platform not in {'linux','darwin'} or args.qualified_home or args.lifecycle_wait):
+        parser.error('Fresh POSIX preparation cannot replace an existing qualification')
     if args.lifecycle_wait and (sys.platform!='linux' or not args.qualified_home):
         parser.error('Lifecycle action proof requires an owned, qualified Linux generation')
     return args
@@ -481,6 +535,8 @@ def packaged_main(args):
                      expected_sha256=args.configuration_sha256) if getattr(args, 'configuration', None) else None)
     if args.lifecycle_wait and (args.payload.absolute()!=payload or args.output.absolute()!=task):
         raise ValueError('Lifecycle payload and output paths must not contain links or aliases')
+    if sys.platform in {'linux','darwin'} and not (args.qualified_home or getattr(args,'archive',None)):
+        raise ValueError('POSIX Work proof requires canonical preparation or an installed qualified home')
     # Prove the maintained platform boundary, not just one failed website request.
     # Linux uses a fresh namespace; Mac uses a process-tree Seatbelt policy.
     # Windows proves active rules for every shipped executable and states that
@@ -508,6 +564,9 @@ def packaged_main(args):
         isolation=proof(payload,args.windows_firewall_group)
     else:
         raise RuntimeError('No qualified process network isolation for this platform')
+    if getattr(args,'archive',None):
+        prepare_posix_installation(args,payload,digest,task)
+        raise RuntimeError('The installed interpreter did not replace the preparation process')
     if sys.platform=='win32':
         from amplifier_web.windows_files import directory
         if task.exists(): raise RuntimeError('Use a new owned first-chat folder')

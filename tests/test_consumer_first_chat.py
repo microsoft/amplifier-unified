@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_service import Runtime
+from test_consumer_installation import delivery
 
 
 FIXTURE = Path(__file__).parent / 'fixtures/consumer_first_chat.py'
@@ -101,6 +102,101 @@ def test_packaged_cli_is_default_and_lifecycle_is_linux_only(probe, monkeypatch)
     monkeypatch.setattr('sys.platform', 'darwin')
     with pytest.raises(SystemExit):
         probe['arguments'](qualified)
+
+
+def test_fresh_posix_cli_requires_bound_archive_and_keeps_qualified_modes_distinct(probe, monkeypatch):
+    monkeypatch.setattr(sys, 'platform', 'linux')
+    base = ['--payload', '/owned/runtime', '--manifest-sha256', 'a' * 64, '--output', '/owned/result']
+    original = ['--archive', '/owned/original.zip', '--archive-sha256', 'b' * 64]
+    assert probe['arguments']([*base, *original]).archive == Path('/owned/original.zip')
+    for extra in (original[:2], original[2:], [*original, '--qualified-home', '/owned/app'],
+                  [*original, '--lifecycle-wait']):
+        with pytest.raises(SystemExit): probe['arguments']([*base, *extra])
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    with pytest.raises(SystemExit): probe['arguments']([*base, *original])
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX canonical installation owner')
+def test_bare_posix_home_refused_before_isolation_or_output(probe, tmp_path):
+    args = probe['arguments'](['--payload', str(tmp_path / 'payload'),
+        '--manifest-sha256', 'a' * 64, '--output', str(tmp_path / 'output')])
+    with pytest.raises(ValueError, match='canonical preparation'):
+        probe['packaged_main'](args)
+    assert not args.output.exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX canonical installation owner')
+@pytest.mark.parametrize('fault', [None, 'missing-binding', 'changed-launcher', 'foreign-payload', 'output-in-home'])
+async def test_posix_qualified_home_uses_actual_setup_owner(probe, tmp_path, delivery, fault):
+    from test_consumer_installation import install
+    from amplifier_web import consumer_installation as setup
+    from amplifier_web.execution_suspension import packaged_binding
+    root, _ = await install(tmp_path, delivery)
+    home, task = root / 'app', tmp_path / 'work-proof'
+    runtime = setup.baseline_runtime(home)
+    payload = runtime.folder
+    if fault == 'missing-binding': (home / setup.BINDING).unlink()
+    elif fault == 'changed-launcher': (root / 'bin/amplifier-unified').write_text('changed')
+    elif fault == 'foreign-payload': payload = tmp_path / 'input'
+    elif fault == 'output-in-home': task = home / 'work-proof'
+    if fault:
+        with pytest.raises((OSError, ValueError)):
+            probe['qualified_home'](home, payload, runtime.sha256, task)
+    else:
+        assert probe['qualified_home'](home, payload, runtime.sha256, task) == home
+        assert packaged_binding(home, runtime)['folder'] == str(payload)
+        assert not (home / 'updates/application-active.json').exists()
+    assert not task.exists()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX canonical installation owner')
+@pytest.mark.parametrize('fault', [None, 'archive-digest', 'existing-installation', 'existing-output'])
+def test_fresh_posix_preparation_reenters_exact_canonical_interpreter(
+        probe, tmp_path, delivery, monkeypatch, fault):
+    from amplifier_web import consumer_installation as setup
+    from amplifier_web.consumer_runtime import load_runtime
+    from test_consumer_updates import fake_runner
+    archive, selected, rows = delivery
+    payload, task = tmp_path / 'input', tmp_path / 'work-proof'
+    root = task.with_name(task.name + '-installation')
+    runtime = load_runtime(payload, expected_sha256=selected['manifestSha256'])
+    runner, calls = fake_runner(rows)
+    prepare = setup.prepare
+    async def with_probe(*args, **kwargs):
+        return await prepare(*args, **kwargs, run=runner)
+    monkeypatch.setattr(setup, 'prepare', with_probe)
+    monkeypatch.setattr(sys, 'executable', str(runtime.python))
+    args = probe['arguments'](['--payload', str(payload), '--manifest-sha256', selected['manifestSha256'],
+        '--output', str(task), '--archive', str(archive), '--archive-sha256', selected['sha256'],
+        '--configuration', str(tmp_path / 'declaration.json'), '--configuration-sha256', 'c' * 64,
+        '--linux-host-network-namespace', 'net:[123]'])
+    if fault == 'archive-digest': args.archive_sha256 = '0' * 64
+    elif fault == 'existing-installation': root.mkdir()
+    elif fault == 'existing-output': task.mkdir()
+    class Reentered(BaseException): pass
+    executed = []
+    def execute(program, argv, env):
+        executed.append((program, argv, env))
+        raise Reentered
+    monkeypatch.setattr(os, 'execve', execute)
+    if fault:
+        with pytest.raises((OSError, ValueError)):
+            probe['prepare_posix_installation'](args, payload, selected['manifestSha256'], task)
+        assert not executed and not calls
+    else:
+        with pytest.raises(Reentered):
+            probe['prepare_posix_installation'](args, payload, selected['manifestSha256'], task)
+        assert len(calls) == 2 and len(executed) == 1
+        prepared = setup.baseline_runtime(root / 'app')
+        program, argv, env = executed[0]
+        assert program == str(prepared.python) and argv[:3] == [program, '-B', '-I']
+        assert argv[argv.index('--qualified-home') + 1] == str(root / 'app')
+        assert argv[argv.index('--payload') + 1] == str(prepared.folder)
+        assert argv[argv.index('--output') + 1] == str(task) and not task.exists()
+        assert argv[argv.index('--configuration-sha256') + 1] == 'c' * 64
+        assert argv[argv.index('--linux-host-network-namespace') + 1] == 'net:[123]'
+        assert '--archive' not in argv and env['AMPLIFIER_CONSUMER_BUNDLE'] == str(prepared.folder)
+        assert setup.record(root / 'app')['startupRegistered'] is False
 
 
 def test_declaration_requires_original_digest_before_fixture_effects(probe, tmp_path):
@@ -214,7 +310,7 @@ async def test_linux_qualified_home_uses_actual_stage_owner(probe, qualified_gen
     runtime = load_runtime(row.payload, expected_sha256=row.digest)
     assert packaged_binding(row.home, runtime)['folder'] == str(row.payload)
     assert active(row.home) is None and not row.task.exists()
-    with pytest.raises(ValueError):
+    with pytest.raises((OSError, ValueError)):
         probe['qualified_home'](row.home, row.payload, row.digest, row.task)
 
 

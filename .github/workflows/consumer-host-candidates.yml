@@ -418,6 +418,8 @@ jobs:
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          archive="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","candidate.json")))["archive"])')"
+          archive_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","candidate.json")))["sha256"])')"
           configuration=()
           configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","producer-inputs.json"))).get("configurationSha256") or "")')"
           if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/native-consumer/runtime-configuration.json" ]]; then
@@ -425,7 +427,7 @@ jobs:
           fi
           # Namespace lifetime is this child process only. The hosted runner and
           # its job transport keep their original network configuration.
-          sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
+          sudo unshare --net -- bash -c 'ip link set lo up; exec "$@"' -- "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --archive "$archive" --archive-sha256 "$archive_sha" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
       - name: Record selected Windows acceptance scope
         if: matrix.target == 'windows-x86_64'
         env:
@@ -513,13 +515,15 @@ jobs:
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
           manifest="$(python -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "$payload/bundle.json")"
+          archive="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","candidate.json")))["archive"])')"
+          archive_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","candidate.json")))["sha256"])')"
           configuration=()
           configuration_sha="$(python -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"native-consumer","producer-inputs.json"))).get("configurationSha256") or "")')"
           if [[ -n "$configuration_sha" || -f "$RUNNER_TEMP/native-consumer/runtime-configuration.json" ]]; then
             configuration=(--configuration "$RUNNER_TEMP/native-consumer/runtime-configuration.json" --configuration-sha256 "$configuration_sha")
           fi
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
-          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
+          /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --archive "$archive" --archive-sha256 "$archive_sha" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
       - name: Retain original hosted definition readiness
         if: always() && matrix.target == 'windows-x86_64'
         shell: pwsh
