@@ -236,7 +236,7 @@ def observe_sources(overrides, records, *, frozen=False):
     from amplifier_foundation.sources.resolver import SimpleSourceResolver
     original = SimpleSourceResolver.resolve
 
-    async def resolve(self, uri):
+    async def resolve(self, uri, **kwargs):
         selected = uri
         if uri.startswith('git+https://'):
             base, repository, _ref, _sub = source_parts(uri)
@@ -246,7 +246,7 @@ def observe_sources(overrides, records, *, frozen=False):
                 selected = 'git+' + repository + '@' + overrides[base]['revision']
                 if '#' in uri:
                     selected += '#' + uri.split('#', 1)[1]
-        result = await original(self, selected)
+        result = await original(self, selected, **kwargs)
         if uri.startswith('git+https://'):
             root = Path(result.source_root).resolve()
             metadata = json.loads((root / '.amplifier_cache_meta.json').read_bytes())
