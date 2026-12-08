@@ -249,15 +249,26 @@ with p.open('w') as stream: c.write(stream)
         if api_connection is not None:
             report["freshApi"] = api("initialize")
 
-        # Run the unchanged maintained Work fixture with all external networking
-        # disabled. The installed user owns it, and its synthetic state is kept
-        # separate from the actual scheduled host's app state.
+        # The canonical home cannot have two AppService owners. Stop through
+        # its existing launcher before direct offline Work; leave the service
+        # enabled for the already-planned distro restart below.
+        selected_user([launcher, "service", "stop", "--json"], "host-offline-service-stop")
+        stopped = selected_user(["systemctl", "--user", "show", "amplifier-unified.service",
+                                "--property=MainPID,ActiveState,UnitFileState"], "host-offline-service-state")
+        state = dict(line.split("=", 1) for line in decoded(stopped.stdout).splitlines() if "=" in line)
+        report["offlineServiceState"] = state
+        if (state.get("MainPID") != "0" or state.get("ActiveState") != "inactive"
+                or state.get("UnitFileState") != "enabled"):
+            raise RuntimeError("Confirm the owned host stopped with startup preserved before offline Work")
+        # The installed user's actual home supplies runtime ownership. Synthetic
+        # provider settings and output remain separate from installed settings.
         for filename in ("consumer_first_chat.py", "consumer_fixture_diagnostics.py", "consumer_linux_network.py"):
             source = decoded(linux(["wslpath", "-a", str(fixtures / filename)], "host-source-" + filename).stdout)
             linux(["cp", source, home + "/" + filename], "host-copy-" + filename)
         original_namespace = decoded(linux(["readlink", "/proc/self/ns/net"], "host-original-network-namespace").stdout)
         chat_args = ["runuser", "--user", user, "--", private_python, "-B", "-I", home + "/consumer_first_chat.py",
                      "--payload", payload, "--manifest-sha256", receipt["delivery"]["manifestSha256"],
+                     "--qualified-home", first["home"],
                      "--linux-host-network-namespace", original_namespace,
                      "--output", home + "/first-chat"]
         # Pass argv separately to the fixed shell prologue; no path is shell code.

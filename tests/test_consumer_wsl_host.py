@@ -1,4 +1,5 @@
 """A WSL trial must reject an unbound installer before starting guest effects."""
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
@@ -225,6 +226,84 @@ def test_upgrade_closure_host_retains_resource_and_result_without_extra_journeys
         assert "No fresh/repeat installation, Work/model request or public-script migration was run." in result["limits"]
         assert "No Amplifier Windows HTTPS, OS trust, browser, startup or physical-device acceptance." in result["limits"]
     if outcome == "narrow-success": assert result["upgradeClosureOnly"] is True
+
+
+@pytest.mark.parametrize('state_fault', [None, 'running', 'process', 'disabled'])
+def test_offline_work_uses_installed_home_with_separate_synthetic_output(tmp_path, monkeypatch, state_fault):
+    artifact, output = (tmp_path / name for name in ("artifact", "evidence"))
+    setup = artifact / "linux-setup"
+    setup.mkdir(parents=True)
+    output.mkdir()
+    installer = setup / "selected.run"
+    installer.write_bytes(b"exact installer; never executed")
+    receipt = {"kind": "linux-user-installer", "target": "linux-x86_64", "installer": installer.name,
+        "sha256": hashlib.sha256(installer.read_bytes()).hexdigest(), "revision": "a" * 40,
+        "version": "0.142.7", "delivery": {"sha256": "b" * 64, "manifestSha256": "c" * 64}}
+    (setup / "linux-installer.json").write_text(json.dumps(receipt))
+    installed_home = "/home/amplifierfixture/Amplifier Host/installed-app"
+    first = {"ok": True, "status": "ready", "operation": "installed-once", "home": installed_home,
+        "service": {"registered": True, "ready": True},
+        "network": {"origin": "https://localhost:18941"}}
+    monkeypatch.setattr(fixture.socket, "socket", lambda: nullcontext(SimpleNamespace(
+        bind=lambda address: None, getsockname=lambda: ("127.0.0.1", 18941))))
+    monkeypatch.setattr(fixture.ssl, "create_default_context", lambda **kwargs: object())
+    monkeypatch.setattr(fixture.urllib.request, "urlopen", lambda *args, **kwargs: nullcontext(
+        SimpleNamespace(status=200, url=first["network"]["origin"], read=lambda count: b"<html>entry</html>")))
+    calls, worker_commands = [], []
+    stop = RuntimeError("Stop the test at the offline worker boundary")
+
+    def linux(arguments, label, **kwargs):
+        calls.append(label)
+        if label == "host-offline-first-chat":
+            worker_commands.append(arguments)
+            raise stop
+        if label in {"host-init-before", "host-init"}: value = "systemd"
+        elif label in {"host-first-setup-result", "host-repeat-setup-result"}: value = json.dumps(first)
+        elif label == "host-first-chat-result": value = json.dumps({"ok": False})
+        elif label == "host-public-certificate":
+            assert arguments == ["cat", installed_home + "/config/tls/ca.crt"]
+            value = "synthetic certificate"
+        elif label == "host-original-network-namespace": value = "net:[100]"
+        elif label == "host-installer-source" or label.startswith("host-source-"): value = arguments[-1]
+        else:
+            assert label in {"host-create-user", "host-user-linger", "host-user-manager"} or label.startswith("host-copy-")
+            value = ""
+        return SimpleNamespace(returncode=0, stdout=value)
+
+    def command(arguments, label, **kwargs):
+        assert label in {"host-first-setup", "host-repeat-setup", "host-authenticated-observation",
+                         "host-offline-service-stop", "host-offline-service-state"}
+        calls.append(label)
+        if label == "host-offline-service-state":
+            assert arguments[-5:] == ['systemctl', '--user', 'show', 'amplifier-unified.service',
+                                      '--property=MainPID,ActiveState,UnitFileState']
+            state = {'MainPID': '0', 'ActiveState': 'inactive', 'UnitFileState': 'enabled'}
+            if state_fault == 'running': state['ActiveState'] = 'active'
+            elif state_fault == 'process': state['MainPID'] = '123'
+            elif state_fault == 'disabled': state['UnitFileState'] = 'disabled'
+            return SimpleNamespace(returncode=0, stdout='\n'.join(f'{key}={value}' for key, value in state.items()))
+        return SimpleNamespace(returncode=0, stdout=json.dumps(first))
+
+    def python(code, label):
+        assert label == "host-copy-installer"
+
+    with pytest.raises(RuntimeError) as raised:
+        fixture.qualify(artifact=artifact, output=output, distro="owned-distro", command=command,
+            linux=linux, python=python, decoded=lambda value: value)
+    assert calls.index("host-authenticated-observation") < calls.index("host-repeat-setup") < calls.index("host-offline-service-stop") < calls.index("host-offline-service-state")
+    if state_fault:
+        assert 'stopped with startup preserved' in str(raised.value)
+        assert not worker_commands
+        return
+    assert raised.value is stop
+    assert calls.index("host-offline-service-state") < calls.index("host-offline-first-chat")
+    payload = "/home/amplifierfixture/Amplifier Host/bootstrap"
+    assert worker_commands == [["unshare", "--net", "sh", "-c", 'ip link set lo up; exec "$@"', "consumer-wsl",
+        "runuser", "--user", "amplifierfixture", "--", payload + "/python/bin/python3.13", "-B", "-I",
+        "/home/amplifierfixture/consumer_first_chat.py", "--payload", payload,
+        "--manifest-sha256", "c" * 64, "--qualified-home", installed_home,
+        "--linux-host-network-namespace", "net:[100]", "--output", "/home/amplifierfixture/first-chat"]]
+    assert json.loads((output / "host-result.json").read_bytes())["firstSetup"] == first
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executes the Linux guest's owned-file reader")
