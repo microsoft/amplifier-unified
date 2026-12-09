@@ -102,9 +102,9 @@ class Operations:
         self._restore_activity()
         self.adapters = {}
 
-    def active_session_ids(self):
+    def active_session_ids(self, *, app_replacement=False):
         """Current event projection; no journal/history reads on publication."""
-        historical = self.app_dependency_holds()
+        historical = self.app_dependency_holds() if app_replacement else {}
         return ({row['sessionId'] for (sid, identity), row in self._activity.items()
                  if not self._released(row) and identity not in historical.get(sid, {})}
                 | {row['sessionId'] for row in self.pending.values() if row['current']}
@@ -122,8 +122,6 @@ class Operations:
 
     def app_dependency_holds(self):
         """Only app replacement can use this observed absence; final admission holds it."""
-        if not self.service.state.get('updates', {}).get('pendingApp'):
-            return {}
         result = {}
         current = {}
         for (sid, identity), row in self._activity.items():
@@ -139,13 +137,11 @@ class Operations:
     def reconcile_app_dependencies(self):
         """Observe current native writers, never settle historical command effects.
 
-        Called under the service lock at ordinary app-update preparation. The
+        Called under the service lock at app replacement or stable settlement. The
         original owner-ended record is necessary: a journal reopen alone can
         leave a detached supervisor alive. Native ownership is reacquired and
         held at final activation, across the asynchronous candidate checks.
         """
-        if not self.service.state.get('updates', {}).get('pendingApp'):
-            return
         candidates = {}
         for (sid, identity), row in self._activity.items():
             owner = row.get('hostRuntimeOwnerId')
@@ -231,7 +227,8 @@ class Operations:
 
     def _wake_update(self):
         manager = getattr(self.service, 'update_manager', None)
-        if manager is not None and self.service.state.get('updates', {}).get('pendingApp'):
+        if manager is not None and (self.service.state.get('updates', {}).get('pendingApp')
+                                    or getattr(manager, '_settlement_due', False)):
             manager.wakeup.set()
 
     def notify(self):

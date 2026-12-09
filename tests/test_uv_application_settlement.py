@@ -23,6 +23,7 @@ from amplifier_web.shared_state import shared_state_home
 from amplifier_web.updates import work_paused
 from test_app_features import managed  # noqa: F401
 from test_update_replacement import stage_replacement, saved_updates
+from test_update_wait_operations import journal_bytes, legacy_ended
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='POSIX uv service fixture')
 
@@ -117,7 +118,7 @@ async def test_preflight_refusal_never_changes_stable_or_pointer(running, monkey
     elif change == 'wrong-version':
         case.manager.running_identity['version'] = '99.9.9'
     elif change == 'busy':
-        monkeypatch.setattr(case.manager, 'blockers', lambda: ['work'])
+        monkeypatch.setattr(case.manager, 'app_blockers', lambda: ['work'])
     elif change == 'consumer':
         from amplifier_web.consumer_installation import BINDING
         (case.manager.home / BINDING).touch()
@@ -165,7 +166,7 @@ async def test_final_admission_defers_when_evidence_changes(running, monkeypatch
         elif change == 'intent':
             case.service.state['updates']['applicationIntent'] = {'changed': True}
         else:
-            monkeypatch.setattr(case.manager, 'blockers', lambda: ['work'])
+            monkeypatch.setattr(case.manager, 'app_blockers', lambda: ['work'])
     case.on_probe = mutate
     assert not await app_updates.settle_uv_running(case.manager)
     assert not case.installs
@@ -241,3 +242,114 @@ async def test_original_host_graph_is_historical_not_reactivation_authority(runn
     assert await app_updates.settle_uv_running(case.manager)
     assert saved_updates(case.service)['pendingRestart']['qualification']['dependencyDigest'] == app_updates.components.digest(
         [row for row in case.receipt['componentGraph'] if row['name'] != 'amplifier-unified'])
+
+
+@pytest.fixture
+async def ended_operation(running, monkeypatch):
+    from amplifier_foundation.session import SharedSessionStore
+    from amplifier_web.runtime import RuntimeManager
+    case = running
+    runtime = RuntimeManager(command=['unused'])
+    runtime.home = case.service.data_dir
+    monkeypatch.setattr(case.service, 'runtime', runtime)
+    sid = await legacy_ended(case.service, 'original-child')
+    session = case.service._session(sid)
+    session.update(status='stopped', interruptionRevision=3,
+        queuedMessages={'revision': 4, 'status': 'held',
+                        'items': [{'id': 'held-input', 'text': 'Do not send this'}]})
+    case.service.state['view']['draft'] = 'Keep this draft'
+    case.service.state['updates'].pop('pendingApp')
+    case.service.state['updates']['application']['waitingForSettlement'] = True
+    assert case.manager.app_busy()
+    async with case.service.lock:
+        case.service.operations.reconcile_app_dependencies()
+    assert not case.manager.app_busy() and case.manager.busy()
+    case.native_stores = [SharedSessionStore(session['workspace'], identity)
+                          for identity in (sid, 'original-child')]
+    case.original_journal = journal_bytes(case.service)
+    case.original_user_state = {key: copy.deepcopy(case.service.state[key])
+                               for key in ('sessions', 'settings', 'view')}
+    yield case
+    runtime.workers.clear()
+    runtime._preparations.clear()
+    runtime._locks.clear()
+
+
+@pytest.mark.parametrize('outcome', ['success', 'cancel', 'unknown'])
+async def test_ended_owner_exclusion_spans_uv_install_probe_and_restart(
+        ended_operation, monkeypatch, outcome):
+    from amplifier_foundation.session import SessionBusyError
+    case = ended_operation
+    phases = []
+
+    async def boundary(phase):
+        assert 'pendingApp' not in case.service.state['updates']
+        for _ in range(2):
+            for store in case.native_stores:
+                try:
+                    acquired = store.acquire(app='competing-native-writer')
+                except SessionBusyError:
+                    pass
+                else:
+                    acquired.release()
+                    pytest.fail('Native ownership was released during settlement')
+            await asyncio.sleep(0)
+        phases.append(phase)
+
+    process = app_updates.process
+    async def observed_process(*args, **kwargs):
+        if 'tool' in args and 'install' in args:
+            await boundary('install')
+        elif Path(args[0]) == case.stable / 'bin/python':
+            await boundary('probe')
+        return await process(*args, **kwargs)
+    monkeypatch.setattr(app_updates, 'process', observed_process)
+
+    async def restart(manager):
+        assert manager is case.manager
+        await boundary('restart')
+        if outcome == 'cancel':
+            raise asyncio.CancelledError()
+        if outcome == 'unknown':
+            raise RuntimeError('Restart result is unknown')
+    case.restart.side_effect = restart
+    if outcome == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            await app_updates.settle_uv_running(case.manager)
+    else:
+        assert await app_updates.settle_uv_running(case.manager)
+    assert phases == ['install', 'probe', 'restart']
+    assert len(case.installs) == 1
+    case.restart.assert_awaited_once_with(case.manager)
+    for store in case.native_stores:
+        store.acquire(app='after-settlement-attempt').release()
+    assert saved_updates(case.service)['pendingRestart']
+    assert work_paused(case.service.state)
+    assert journal_bytes(case.service) == case.original_journal
+    assert {key: case.service.state[key] for key in case.original_user_state} == case.original_user_state
+    assert case.service.operations.active_session_ids() == {case.service._session()['id']}
+    calls = list(case.calls)
+    assert not await app_updates.settle_uv_running(case.manager)
+    assert case.calls == calls  # No second install or replay after any outcome.
+
+
+@pytest.mark.parametrize('identity', ['current', 'original'])
+async def test_late_native_writer_prevents_uv_settlement_without_effects(ended_operation, identity):
+    case = ended_operation
+    held = None
+    def arrive():
+        nonlocal held
+        if held is None:
+            held = case.native_stores[0 if identity == 'current' else 1].acquire(app='late-native-writer')
+    case.on_probe = arrive
+    try:
+        assert not await app_updates.settle_uv_running(case.manager)
+        assert held is not None
+        assert not case.installs and not saved_updates(case.service).get('pendingReplacement')
+        assert generations.binding_bytes(case.manager.home) == case.pointer
+        case.restart.assert_not_awaited()
+    finally:
+        if held:
+            held.release()
+    assert journal_bytes(case.service) == case.original_journal
+    assert {key: case.service.state[key] for key in case.original_user_state} == case.original_user_state

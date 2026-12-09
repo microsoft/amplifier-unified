@@ -7,6 +7,8 @@ import pytest
 
 from amplifier_web import runtime_environment as environments, update_report
 from test_runtime_updates import environment
+from test_update_wait_intent import prepared
+from test_update_wait_operations import journal_bytes, legacy_ended, native_dependency
 
 
 @pytest.fixture
@@ -229,3 +231,47 @@ async def test_failed_gate_observation_is_unavailable_not_clear(tmp_path, monkey
     assert any(row.get('reasonCode') == 'runtime-observer-unavailable' for row in manager.blockers())
     service.runtime.has_pending_operations = lambda: False
     await service.close()
+
+
+@pytest.mark.parametrize('other_pending', [None, 'pendingRelease', 'pendingRollback', 'pendingSmartTools'])
+async def test_stable_settlement_reports_its_gate_without_offering_restart(
+        prepared, native_dependency, monkeypatch, other_pending):
+    import copy
+    app, manager = prepared, prepared.update_manager
+    sid = await legacy_ended(app)
+    saved = journal_bytes(app)
+    state = app.state['updates']
+    state.pop('pendingApp')
+    state.update(phase='installed', application={'waitingForSettlement': True})
+    if other_pending:
+        state[other_pending] = ([{'name': 'fixture-tool'}] if other_pending == 'pendingSmartTools'
+                                else {'generation': 'd' * 32})
+    monkeypatch.setattr(update_report, 'runtime_report', lambda home: {})
+    manager._derive_state()
+    before = copy.deepcopy(state)
+    report = await update_report.collect(manager)
+    assert state == before
+    assert report['activationGate']['requiresIdle'] is True
+    assert report['activationGate']['blocked'] is True
+    assert report['activationGate']['blockerCounts'] == {'operation': 1}
+
+    async with app.lock:
+        app.operations.reconcile_app_dependencies()
+        manager._derive_state()
+    before = copy.deepcopy(state)
+    report = await update_report.collect(manager)
+    assert state == before
+    assert report['activationGate']['requiresIdle'] is True
+    assert report['activationGate']['blocked'] is bool(other_pending)
+    assert report['activationGate']['blockerCounts'] == ({'operation': 1} if other_pending else {})
+    assert [row['kind'] for row in state['blockers']] == (['operation'] if other_pending else [])
+    assert report['pending']['pendingApp'] is False and 'pendingApp' not in state
+    assert state['forceRestartTarget'] is None and state['safeResumeTarget'] is None
+    action = state['updateAction']
+    assert action['target'] is None and action['phase'] == 'unavailable'
+    assert not any(action[key] for key in ('canApply', 'canWait', 'canSuspend', 'canCancelWait'))
+    # A truthful app-settlement display cannot also clear component admission or
+    # turn the historical unknown command into a successful one.
+    assert not manager.app_busy() and manager.busy()
+    assert app.operations.active_session_ids() == {sid}
+    assert journal_bytes(app) == saved

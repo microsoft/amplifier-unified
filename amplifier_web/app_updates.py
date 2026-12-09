@@ -1121,10 +1121,11 @@ async def settle_uv_running(manager):
     from .consumer_setup_operations import _settled_thread
     from .runtime_environment_retention import references_unchanged
     from .shared_state import shared_state_home
+    from .update_blockers import operation_holds, retain_operation_holds
     if (sys.platform not in {'linux', 'darwin'}
             or os.path.lexists(manager.home / consumer_installation.BINDING)
             or not os.path.lexists(manager.home / 'updates/application-active.json')
-            or retention.maintenance_blocked(manager) or manager.blockers()):
+            or retention.maintenance_blocked(manager) or manager.app_blockers()):
         return False
     identity = dict(manager.running_identity)
     state = manager.service.state['updates']
@@ -1134,7 +1135,12 @@ async def settle_uv_running(manager):
             or any(result.get(key) != identity.get(key) for key in ('version', 'revision'))):
         return False
     admitted = False
+    holds = ExitStack()
     try:
+        async with manager.service.lock:
+            if manager.app_blockers():
+                return False
+            held_configuration = operation_holds(manager.service)
         selected = generations.active(manager.home)
         prefix = Path(sys.prefix).resolve()
         if (not selected or selected.get('consumerBundle') or selected['prefix'] != prefix
@@ -1203,13 +1209,13 @@ async def settle_uv_running(manager):
                 'dependencyDigest': components.digest([row for row in graph if row['name'] != 'amplifier-unified'])}}
         async with manager.service.runtime_lifecycle():
             async with manager.lock:
-                if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
+                if retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers():
                     return False
                 if await retention._probe('application-processes', {'paths': [str(stable)]}, timeout=15):
                     return False
                 async with manager.service.lock:
                     state = manager.service.state['updates']
-                    if (retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers()
+                    if (retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers()
                             or manager.running_identity != identity or state.get('applicationResult') != result
                             or state.get('applicationIntent') != intent or installed_extras() != extras
                             or retention.workspace_paths(manager) != workspaces
@@ -1218,6 +1224,10 @@ async def settle_uv_running(manager):
                             or generations.active(manager.home) != selected
                             or generations.bootstrap_identity(stable) != selected['bootstrap']
                             or services.registration(manager.home) != registration):
+                        return False
+                    try:
+                        retain_operation_holds(manager.service, held_configuration, holds)
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
                         return False
                     manager.diagnostics.begin('application', identity['revision'], target['attemptId'],
                         application_extras=extras)
@@ -1269,6 +1279,8 @@ async def settle_uv_running(manager):
         if isinstance(error, asyncio.CancelledError):
             raise
         return admitted
+    finally:
+        holds.close()
 
 
 async def verify_uv_settlement(manager, target):
