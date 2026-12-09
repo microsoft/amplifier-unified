@@ -1248,8 +1248,8 @@ def test_privacy_package_names_bind_one_verified_microsoft_identity(entry, archi
     {'foregroundIdentityVerified': False}, {'foregroundIdentityVerified': 1},
     {'foregroundIdentityRechecked': False}, {'foregroundIdentityRechecked': None},
     {'imageLocation': 'other'}, {'imageLocation': 'PRIVATE path'},
-    {'signature': 'untrusted'}, {'signature': 'PRIVATE error'}, {'signature': []},
-    {'signer': 'other'}, {'signer': 'PRIVATE certificate'}, {'rootOwner': 'other'},
+    {'signature': 'unreadable'}, {'signature': 'PRIVATE error'}, {'signature': []},
+    {'signer': 'PRIVATE certificate'}, {'rootOwner': 'other'},
     {'nodes': 0}, {'nodes': -1}, {'nodes': 129}, {'nodes': True}, {'nodes': '2'},
     {'controls': None}, {'controls': {}}, {'controls': [None]},
     {'controls': [privacy_control()] * 17}, {'controls': [privacy_control()] * 2},
@@ -1280,8 +1280,8 @@ def test_privacy_projection_requires_all_declared_fields(entry, field):
     {'packageFamilyName': 'Microsoft.Another_123456789abcd'},
     {'packageFamilyName': 'Microsoft.Fixture_123456789abce'},
     {'packageFamilyName': None}, {'packageFullName': None},
-    {'status': 'refused', 'signature': 'untrusted'},
-    {'status': 'refused', 'signer': 'other'},
+    {'status': 'refused', 'foregroundIdentityVerified': False},
+    {'status': 'refused', 'rootOwner': 'other'},
     {'status': 'refused', 'imageLocation': 'other'},
 ])
 def test_privacy_package_projection_cannot_export_unbound_or_unverified_names(entry, change):
@@ -1291,6 +1291,30 @@ def test_privacy_package_projection_cannot_export_unbound_or_unverified_names(en
     facts.update(change)
     assert not entry._privacy_facts(facts)
     assert entry._closed_diagnostics({'privacyObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('signature,signer', [
+    ('unknown', 'unknown'), ('unreadable', 'unknown'), ('untrusted', 'other'),
+    ('not-signed', 'unknown'), ('hash-mismatch', 'other'), ('valid', 'other'),
+])
+def test_privacy_signature_observation_never_blocks_bound_metadata_or_admits_input(
+        entry, paths, monkeypatch, signature, signer):
+    facts = privacy_observation(signature=signature, signer=signer, packageStatus='packaged',
+        packageFullName='Microsoft.Fixture_1.2.3.4_arm64__123456789abcd',
+        packageFamilyName='Microsoft.Fixture_123456789abcd')
+    assert entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, privacyObservation=facts))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['privacyObservation'] == facts
+    assert report['privacyObservation']['signature'] == signature
+    assert report['privacyObservation']['signer'] == signer
+    assert report['refusalReason'] == 'privacy-binding-complete'
+    assert 'ok' not in report and 'desktopInputVerified' not in report and 'explorerAdmission' not in report
+    assert len(calls) == 1 and not paths[3].exists()
 
 
 @pytest.mark.parametrize('change', [
@@ -1370,10 +1394,14 @@ def test_privacy_maximum_projection_fits_existing_receipt_bound(entry, tmp_path)
 def test_privacy_binding_source_reads_one_foreground_tree_without_input(entry):
     source = entry.PRIVACY_BINDING
     statements = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
-    assert 'Get-AuthenticodeSignature -LiteralPath $owner.image' in source
+    assert statements.count('Get-AuthenticodeSignature -LiteralPath $owner.image') == 1
     assert "Join-Path $env:WINDIR 'SystemApps'" in source and "Join-Path $env:WINDIR 'System32'" in source
     assert source.index("$facts.status='refused'; return") < source.index('Get-AuthenticodeSignature')
-    assert source.index("$facts.signature -cne 'valid'") < source.index('[EntryInput]::PackageIdentity(')
+    signature_source = source.split('$package=[EntryInput]::PackageIdentity(', 1)[0]
+    local_failure = re.search(r'catch\s*\{([^{}]+)\}', signature_source).group(1)
+    assert "$facts.signature='unreadable'" in local_failure and "$facts.signer='unknown'" in local_failure
+    assert not re.search(r'\b(?:Diagnostic|throw|Refuse|return)\b|\.Message|\.ToString\(', local_failure)
+    assert "$facts.signature -cne 'valid'" not in signature_source
     assert '[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)' in source
     assert '$rootFacts.ProcessId -eq $owner.pid' in source
     assert 'TreeWalker]::ControlViewWalker' in source

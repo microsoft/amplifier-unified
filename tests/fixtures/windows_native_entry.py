@@ -505,23 +505,22 @@ function ObservePrivacyBinding {
     if($owner.image.StartsWith($systemApps,[StringComparison]::OrdinalIgnoreCase)) { $facts.imageLocation='systemapps' }
     elseif($owner.image.StartsWith($system32,[StringComparison]::OrdinalIgnoreCase)) { $facts.imageLocation='system32' }
     else { $facts.status='refused'; return }
-    # Only an OS-path executable is read. No path or unknown signer text leaves
-    # this process; Authenticode performs Windows' ordinary signature validation.
-    $signature=Get-AuthenticodeSignature -LiteralPath $owner.image -ErrorAction Stop
-    $facts.signature=switch ($signature.Status.ToString()) {
-      'Valid' { 'valid' }; 'NotSigned' { 'not-signed' }; 'HashMismatch' { 'hash-mismatch' }
-      'NotTrusted' { 'untrusted' }; default { 'unknown' }
-    }
-    if($null -ne $signature.SignerCertificate) {
-      $signer=$signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
-      $facts.signer=switch -CaseSensitive ($signer) {
-        'Microsoft Windows' { 'microsoft-windows' }; 'Microsoft Corporation' { 'microsoft-corporation' }; default { 'other' }
+    # Signature availability is independent of this read-only snapshot. A
+    # failed read stays unreadable; it never becomes input or trust authority.
+    try {
+      $signature=Get-AuthenticodeSignature -LiteralPath $owner.image -ErrorAction Stop
+      $facts.signature=switch ($signature.Status.ToString()) {
+        'Valid' { 'valid' }; 'NotSigned' { 'not-signed' }; 'HashMismatch' { 'hash-mismatch' }
+        'NotTrusted' { 'untrusted' }; default { 'unknown' }
       }
-    }
+      if($null -ne $signature.SignerCertificate) {
+        $signer=$signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
+        $facts.signer=switch -CaseSensitive ($signer) {
+          'Microsoft Windows' { 'microsoft-windows' }; 'Microsoft Corporation' { 'microsoft-corporation' }; default { 'other' }
+        }
+      }
+    } catch { $facts.signature='unreadable'; $facts.signer='unknown' }
     Save
-    if($facts.signature -cne 'valid' -or $facts.signer -cnotin @('microsoft-windows','microsoft-corporation')) {
-      $facts.status='refused'; return
-    }
     $package=[EntryInput]::PackageIdentity($owner.pid); $facts.packageStatus=$package[0]
     if($package[0] -ceq 'packaged') {
       if($package[1] -cmatch '^Microsoft\.[A-Za-z0-9.-]{1,180}_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_(?:x86|x64|arm|arm64|neutral)_[A-Za-z0-9.-]{0,64}_[a-z0-9]{13}$' -and
@@ -1230,17 +1229,19 @@ def _privacy_facts(value):
             or type(value.get('nodes')) is not int or not 0 <= value['nodes'] <= 128
             or not isinstance(value.get('controls'), list) or len(value['controls']) > min(16, value['nodes'])):
         return False
-    trusted = (value['imageLocation'] in {'systemapps', 'system32'} and value['signature'] == 'valid'
-               and value['signer'] in {'microsoft-windows', 'microsoft-corporation'})
+    # A completed metadata snapshot is not a signature/trust qualification.
+    scoped = value['imageLocation'] in {'systemapps', 'system32'} and value['foregroundIdentityVerified']
+    if value['signature'] == 'unreadable' and value['signer'] != 'unknown':
+        return False
     if value['packageStatus'] == 'packaged':
         full, family = value['packageFullName'], value['packageFamilyName']
-        if (not trusted or not isinstance(full, str) or not isinstance(family, str)
+        if (not scoped or not isinstance(full, str) or not isinstance(family, str)
                 or re.fullmatch(PACKAGE_FULL, full) is None or re.fullmatch(PACKAGE_FAMILY, family) is None
                 or not full.startswith(family.rsplit('_', 1)[0] + '_') or not full.endswith('_' + family.rsplit('_', 1)[1])):
             return False
     elif value['packageFullName'] is not None or value['packageFamilyName'] is not None:
         return False
-    if value['status'] == 'complete' and not (trusted and value['foregroundIdentityVerified']
+    if value['status'] == 'complete' and not (scoped
             and value['foregroundIdentityRechecked'] and value['rootOwner'] == 'foreground' and value['nodes'] > 0):
         return False
     previous = -1
@@ -1262,7 +1263,7 @@ def _privacy_facts(value):
                     {'selected', 'not-selected', 'unreadable'} if row['selectionSupported'] else {'unsupported'})):
             return False
         previous = row['index']
-    return not value['controls'] or trusted and value['foregroundIdentityVerified'] and value['rootOwner'] == 'foreground'
+    return not value['controls'] or scoped and value['rootOwner'] == 'foreground'
 
 
 def _closed_diagnostics(value):
