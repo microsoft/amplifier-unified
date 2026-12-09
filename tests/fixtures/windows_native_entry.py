@@ -1,12 +1,13 @@
-"""One process-cold Explorer launch and warm reopen on an owned Windows desktop.
+"""First visible Explorer entry and warm reopen of the owned background shell.
 
 The caller owns the disposable desktop, verified shortcut/native inventory and a
 trusted running local host. This helper never starts the native exe itself. It
 uses Windows input and reads Windows accessibility; it is not a generic input
 bridge. A failed or interrupted input is never replayed. Native preferences and
 WebView2 data are left for disposal of the guest, not recursively deleted here.
-Normal installation registration may already have created native preferences;
-process-cold entry does not assert an empty WebView2 profile or cache.
+Supervised host startup deliberately starts the native background shell. Its
+exact installed identity is observed before input; neither this admission nor
+first visible entry asserts an empty WebView2 profile or cache.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import stat
 import sys
 import subprocess
 import tempfile
+import time
 
 
 SCOPE = {
@@ -29,17 +31,17 @@ SCOPE = {
     "noReloadQualified": False,
     "modelQualified": False,
     "uiAuthenticationQualified": False,
-    "entryTemperature": "process-cold",
+    "entryTemperature": "background-shell-first-visible",
     "freshWebViewProfileQualified": False,
     "visiblePageWitness": "workspace-and-document-accessible-names",
 }
-ENTRY_INPUTS = tuple(f"{phase}-{step}" for phase in ("cold", "warm") for step in (
+ENTRY_INPUTS = tuple(f"{phase}-{step}" for phase in ("first", "warm") for step in (
     "open-explorer", "address-bar", "folder-text", "open-folder", "select-shortcut", "activate-shortcut"))
 CLEANUP_SCOPE = ["normal-native-quit", "native-process-absence"]
 
 # Fixed program; paths/data are JSON, never interpolated PowerShell. All input
 # passes Act, which saves the proposed action before its last identity check.
-# Cold360/warm240 allow the supported launcher/registration/host entry deadlines;
+# First360/warm240 allow the supported launcher/registration/host entry deadlines;
 # Explorer/folder and queued-input settlement have their own short ceilings.
 # All observations share890s inside the outer900s bound; expiration never
 # permits repeating an input or guessing that its outcome failed.
@@ -129,6 +131,8 @@ public static class EntryInput {
   static extern bool QueryFullProcessImageName(IntPtr handle,uint flags,StringBuilder path,ref uint length);
   [DllImport("kernel32.dll",SetLastError=true)]
   static extern bool GetProcessTimes(IntPtr handle,out long created,out long exited,out long kernel,out long user);
+  [DllImport("advapi32.dll",SetLastError=true)]
+  static extern bool OpenProcessToken(IntPtr handle,uint access,out IntPtr token);
   public static string Name(IntPtr h) {
     var text=new StringBuilder(512); uint needed;
     if(h==IntPtr.Zero || !GetUserObjectInformation(h,2,text,1024,out needed))
@@ -151,7 +155,13 @@ public static class EntryInput {
       var path=new StringBuilder(32768); uint length=32768; long start,end,kernel,user;
       if(!QueryFullProcessImageName(h,0,path,ref length) || !GetProcessTimes(h,out start,out end,out kernel,out user))
         throw new System.ComponentModel.Win32Exception();
-      return new[]{path.ToString(),start.ToString(System.Globalization.CultureInfo.InvariantCulture)};
+      IntPtr token;
+      if(!OpenProcessToken(h,8,out token)) throw new System.ComponentModel.Win32Exception();
+      try {
+        using(var account=new System.Security.Principal.WindowsIdentity(token)) {
+          return new[]{path.ToString(),start.ToString(System.Globalization.CultureInfo.InvariantCulture),account.User.Value};
+        }
+      } finally { CloseHandle(token); }
     } finally { CloseHandle(h); }
   }
   static Input K(ushort vk,ushort scan,uint flags) {
@@ -180,7 +190,7 @@ $script:reason = 'unexpected-observation-error'
 $script:native = $null
 $script:window = $null
 $script:quitAttempted = $false
-$script:coldStarted = 0
+$script:firstStarted = 0
 $script:warmStarted = 0
 $script:explorers = @()
 $script:startupStage='profile-path'
@@ -219,10 +229,11 @@ function Identity([int]$id) {
   Need ($process.SessionId -eq $script:expectedSession) 'process-session-changed'
   $script:startupStage='process-image'
   $identity=[EntryInput]::Identity($id)
-  @{pid=$id; session=$process.SessionId; image=$identity[0]; started=$identity[1]}
+  Need ($identity[2] -ceq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) 'process-account-changed'
+  @{pid=$id; session=$process.SessionId; image=$identity[0]; started=$identity[1]; accountSid=$identity[2]}
 }
 function SameIdentity($a,$b) {
-  $a.pid -eq $b.pid -and $a.session -eq $b.session -and $a.started -ceq $b.started -and (SamePath $a.image $b.image)
+  $a.pid -eq $b.pid -and $a.session -eq $b.session -and $a.started -ceq $b.started -and $a.accountSid -ceq $b.accountSid -and (SamePath $a.image $b.image)
 }
 function Foreground {
   $script:startupStage='foreground-window'
@@ -259,7 +270,7 @@ function BoundFiles {
 }
 '''
 
-ENTRY = r'''
+ENTRY_FUNCTIONS = r'''
 $script:expectedSession=$r.binding.session
 function HashText([string]$value) {
   $sha=[Security.Cryptography.SHA256]::Create()
@@ -269,17 +280,16 @@ function HashText([string]$value) {
 function NativeProcesses {
   $script:startupStage='native-processes'
   foreach($p in @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($r.binding.executable)) -ErrorAction SilentlyContinue)) {
-    if($p.SessionId -eq $r.binding.session) {
-      try { $identity=Identity $p.Id }
-      catch {
-        # The normal registration/forwarder can exit between enumeration and
-        # inspection. Confirm absence; never swallow a live-process refusal.
-        if($null -eq (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { continue }
-        throw
-      }
-      Need (SamePath $identity.image $r.binding.executable) 'another-native-image-in-session'
-      $identity
+    Need ($p.SessionId -eq $r.binding.session) 'native-process-in-another-session'
+    try { $identity=Identity $p.Id }
+    catch {
+      # The normal registration/forwarder can exit between enumeration and
+      # inspection. Confirm absence; never swallow a live-process refusal.
+      if($null -eq (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { continue }
+      throw
     }
+    Need (SamePath $identity.image $r.binding.executable) 'another-native-image-in-session'
+    $identity
   }
 }
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -293,11 +303,10 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
   $now=Foreground
   Need ((SameIdentity $now $expected) -and $now.hwnd -eq $expected.hwnd) 'foreground-changed-before-input'
   foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-became-held' }
-  if($name -in @('cold-open-explorer','cold-activate-shortcut')) {
-    Need (@(NativeProcesses).Count -eq 0) 'native-app-appeared-before-input'
-    [void](Registration $false)
+  if($name -in @('first-open-explorer','first-activate-shortcut')) {
+    Need (SameIdentity (Background) $script:native) 'background-shell-changed-before-input'
   }
-  if($name -ceq 'cold-activate-shortcut') { $script:coldStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
+  if($name -ceq 'first-activate-shortcut') { $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   $sent=[EntryInput]::SendInput($inputs.Length,$inputs,[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input]))
   $event.status=if($sent -eq $inputs.Length){'sent'}else{'unknown'}; Save
@@ -340,7 +349,7 @@ function ExplorerWindow($hwnd) {
 }
 function Launch([string]$phase) {
   BoundFiles
-  if($phase -ceq 'cold') { Need (@(NativeProcesses).Count -eq 0) 'native-app-already-running'; [void](Registration $false) }
+  if($phase -ceq 'first') { Need (SameIdentity (Background) $script:native) 'background-shell-changed' }
   else { Need ((SameIdentity (Foreground) $script:native) -and (Foreground).hwnd -eq $script:window.hwnd) 'warm-native-not-foreground' }
   $before=@(ShellWindows)
   Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
@@ -394,8 +403,8 @@ function Launch([string]$phase) {
 }
 function Registration([bool]$waitForRegistration) {
   $script:startupStage='native-registration'
-  # Supervised host startup may register the exact installed owner before this
-  # process-cold entry. Preserve those settings; this is not a fresh-cache test.
+  # Supervised host startup registers the exact installed background owner.
+  # Preserve those settings; this is not a fresh-cache test.
   $preferences=Join-Path $nativeProfile 'preferences.json'
   if(!(Test-Path -LiteralPath $preferences)) {
     if(!$waitForRegistration) { Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-registration-missing' }
@@ -411,17 +420,29 @@ function Registration([bool]$waitForRegistration) {
   Need (([IO.Path]::GetFileName($desktopDirectory) -ieq 'desktop') -and ([IO.Path]::GetFileName($binDirectory) -ieq 'bin')) 'unexpected-native-install-layout'
   $installedRoot=[IO.Path]::GetDirectoryName($binDirectory)
   Need ((SamePath $prefs.localInstallation.root $installedRoot) -and (SamePath $prefs.localInstallation.launcher (Join-Path $binDirectory 'amplifier-unified.exe'))) 'native-installed-owner-differs'
+  Need ($prefs.localInstallation.registryKey -ceq $r.binding.registryKey -and !$prefs.localInstallation.pendingAction) 'native-installed-registration-differs'
   $origin=[Uri]$prefs.localInstallation.origin
   Need ($origin.IsAbsoluteUri -and $origin.Scheme -ceq 'https' -and !$origin.UserInfo -and $origin.AbsolutePath -ceq '/' -and !$origin.Query -and !$origin.Fragment) 'native-origin-not-https'
   Need ($origin.AbsoluteUri -ceq ([Uri]$services[0].address).AbsoluteUri) 'native-registration-origin-differs'
   $prefs
+}
+function Background {
+  $processes=@(NativeProcesses)
+  Need ($processes.Count -le 1) 'multiple-background-processes'
+  if($processes.Count -eq 0) { return $null }
+  Need ($processes[0].accountSid -ceq $r.binding.accountSid) 'background-account-changed'
+  $prefs=Registration $true
+  if($null -eq $prefs) { return $null }
+  $windows=@($root.FindAll($children,$all) | Where-Object {$_.Current.ProcessId -eq $processes[0].pid -and (Visible $_)})
+  Need ($windows.Count -eq 0) 'background-has-visible-window'
+  $processes[0]
 }
 function Workspace {
   $processes=@(NativeProcesses)
   if($processes.Count -eq 0) { return $null }
   foreach($process in $processes) {
     if($null -ne $script:native -and (SameIdentity $process $script:native)) { continue }
-    $since=if($script:warmStarted -gt 0){$script:warmStarted}else{$script:coldStarted}
+    $since=if($script:warmStarted -gt 0){$script:warmStarted}else{$script:firstStarted}
     Need ([long]$process.started -ge $since) 'native-start-predates-input'
   }
   if($null -ne $script:native) {
@@ -504,20 +525,25 @@ function Quit {
   [void](Wait 'quit-process-absence' 130 { if(@(NativeProcesses).Count -eq 0){return $true}; $null })
   $r.nativeQuitVerified=$true; Save
 }
+'''
+ENTRY = r'''
 try {
   Stage 'preflight'
   Desktop; BoundFiles
-  Need (@(NativeProcesses).Count -eq 0) 'native-app-already-running'
-  [void](Registration $false)
+  Need ($r.backgroundVerified -eq $true -and $null -ne $r.background) 'background-not-admitted'
+  $script:native=$r.background
+  Need (SameIdentity (Background) $script:native) 'background-shell-changed'
   PrepareShell
-  Launch 'cold'
-  $cold=Wait 'cold-workspace' 360 { Workspace }
-  $script:window=$cold
-  $r.native=$script:native; $r.cold=$cold; Save
-  Launch 'warm'
-  $warm=Wait 'warm-workspace' 240 { Workspace }
-  Need ($warm.hwnd -eq $cold.hwnd -and $warm.workspaceNameSha256 -ceq $cold.workspaceNameSha256 -and $warm.documentNameSha256 -ceq $cold.documentNameSha256) 'warm-visible-workspace-changed'
-  $r.warm=$warm; $r.sameWindowAndAccessiblePage=$true; Save
+  Launch 'first'
+  $first=Wait 'first-workspace' 360 { Workspace }
+  $script:window=$first
+  $r.native=$script:native; $r.first=$first; Save
+  if($r.purpose -ceq 'entry') {
+    Launch 'warm'
+    $warm=Wait 'warm-workspace' 240 { Workspace }
+    Need ($warm.hwnd -eq $first.hwnd -and $warm.workspaceNameSha256 -ceq $first.workspaceNameSha256 -and $warm.documentNameSha256 -ceq $first.documentNameSha256) 'warm-visible-workspace-changed'
+    $r.warm=$warm; $r.sameWindowAndAccessiblePage=$true; Save
+  } else { Need ($r.purpose -ceq 'quit') 'unexpected-entry-purpose' }
   Quit
   BoundFiles
   $r.ok=$true; Stage 'complete'
@@ -541,7 +567,24 @@ if(!$r.ok) { exit 1 }
 GUARDED_END = r'''
 } catch { Diagnostic $_ $script:startupStage; exit 1 }
 '''
-SCRIPT = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIONS + ENTRY + GUARDED_END
+COMMON = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIONS + ENTRY_FUNCTIONS
+SCRIPT = COMMON + ENTRY + GUARDED_END
+BACKGROUND_BODY = r'''
+try {
+  Stage 'background-observation'
+  Desktop; BoundFiles
+  $observed=Wait 'background-shell' 45 { Background }
+  $r.background=$observed; $r.native=$observed
+  $r.nativeProfileRetainedForGuestTeardown=Test-Path -LiteralPath $nativeProfile
+  Stage 'background-observed'
+} catch {
+  Diagnostic $_ $script:startupStage
+  $r.failureKind=$script:reason; $r.failureStage=$r.stage
+  $r.failureHResult=$_.Exception.HResult; Save
+  exit 1
+}
+'''
+BACKGROUND_SCRIPT = COMMON + BACKGROUND_BODY + GUARDED_END
 
 
 OUTPUT_LIMIT = 4096
@@ -684,6 +727,8 @@ try {
   $tokens=$null; $errors=$null
   [void][Management.Automation.Language.Parser]::ParseInput($source.script,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
+  [void][Management.Automation.Language.Parser]::ParseInput($source.backgroundScript,[ref]$tokens,[ref]$errors)
+  if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
 ''' + STARTUP + OBSERVATIONS + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
@@ -705,10 +750,12 @@ Stage 'startup-ready'
             path, digest = _file(path, suffix)
             binding[role], binding[role + 'Sha256'] = str(path), digest
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
-                   'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest()}
+                   'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
+                   'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest()}
         receipt.write_text(json.dumps(initial), encoding='utf-8')
         try:
-            code, facts = _invoke(program, receipt, timeout=60, input=json.dumps({'script': SCRIPT}).encode())
+            code, facts = _invoke(program, receipt, timeout=60,
+                                  input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT}).encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PreflightFailure(getattr(error, 'entry_diagnostics', None)) from None
         try:
@@ -720,6 +767,7 @@ Stage 'startup-ready'
         if code != 0 or 'failure' in facts or observed != {**initial, 'stage': 'startup-ready'}:
             raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
+            'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
             "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
             "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
@@ -738,35 +786,59 @@ def _file(path: Path, suffix: str) -> tuple[Path, str]:
         return path, hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def _read(receipt: Path, binding: dict) -> dict:
+def _native(value, binding):
+    return (isinstance(value, dict) and type(value.get('pid')) is int and value['pid'] > 0
+            and value.get('session') == binding['session']
+            and value.get('accountSid') == binding['accountSid']
+            and str(value.get('image', '')).casefold() == binding['executable'].casefold()
+            and isinstance(value.get('started'), str) and value['started'].isdigit()
+            and int(value['started']) > 0)
+
+
+def _same_native(left, right):
+    return (isinstance(left, dict) and isinstance(right, dict)
+            and all(left.get(key) == right.get(key) for key in ('pid', 'session', 'started', 'accountSid'))
+            and str(left.get('image', '')).casefold() == str(right.get('image', '')).casefold())
+
+
+def _read(receipt: Path, binding: dict, purpose: str) -> dict:
     if receipt.stat().st_size > 65536:
         raise RuntimeError("Native entry receipt exceeds its finite bound")
     value = json.loads(receipt.read_text(encoding="utf-8-sig"))
     if (value.get("schema") != 1 or value.get("binding") != binding or value.get("scope") != SCOPE
-            or value.get("cleanupScope") != CLEANUP_SCOPE
-            or value.get("scriptSha256") != hashlib.sha256(SCRIPT.encode()).hexdigest()):
+            or value.get('purpose') != purpose or purpose not in {'entry', 'observe', 'quit'}
+            or value.get("cleanupScope") != ([] if purpose == 'observe' else CLEANUP_SCOPE)
+            or value.get("scriptSha256") != hashlib.sha256(SCRIPT.encode()).hexdigest()
+            or value.get('observationScriptSha256') != hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest()):
         raise RuntimeError("Native entry receipt binding changed")
     if value.get("ok") is True:
-        cold, native, inputs = value.get("cold"), value.get("native"), value.get("inputs")
+        first, native, inputs = value.get("first"), value.get("native"), value.get("inputs")
+        valid = (value.get('backgroundVerified') is True and _native(value.get('background'), binding)
+                 and all(value.get(key) is None for key in ('failureKind', 'failureStage', 'failureHResult', 'cleanupFailureKind'))
+                 and _same_native(value.get('background'), native))
+        if purpose == 'observe':
+            if not (valid and inputs == [] and value.get('stage') == 'complete'
+                    and value.get('nativeQuitVerified') is False and value.get('cleanupQualified') is False
+                    and first is None and value.get('warm') is None):
+                raise RuntimeError('Background observation lacks its exact read-only evidence')
+            return value
         stages = tuple(item.get("stage") for item in inputs) if isinstance(inputs, list) else ()
         normal_quit = ("quit-open-menu", "quit-command")
-        valid = (
+        required_inputs = ENTRY_INPUTS if purpose == 'entry' else ENTRY_INPUTS[:6]
+        valid = valid and (
             value.get("stage") == "complete" and value.get("nativeQuitVerified") is True
-            and value.get("sameWindowAndAccessiblePage") is True
             and value.get("cleanupQualified") is True
             and value.get("nativeProfileRetainedForGuestTeardown") is True
-            and isinstance(cold, dict) and type(cold.get("hwnd")) is int and cold["hwnd"] != 0
-            and all(isinstance(cold.get(key), str) and len(cold[key]) == 64
-                    and all(char in "0123456789abcdef" for char in cold[key])
+            and isinstance(first, dict) and type(first.get("hwnd")) is int and first["hwnd"] != 0
+            and all(isinstance(first.get(key), str) and len(first[key]) == 64
+                    and all(char in "0123456789abcdef" for char in first[key])
                     for key in ("workspaceNameSha256", "documentNameSha256"))
-            and cold == value.get("warm") and isinstance(native, dict)
-            and native.get("session") == binding["session"]
-            and str(native.get("image", "")).casefold() == binding["executable"].casefold()
-            and type(native.get("pid")) is int and native["pid"] > 0
-            and cold.get("pid") == native["pid"]
-            and str(native.get("started", "")).isdigit() and int(native["started"]) > 0
-            and stages[:len(ENTRY_INPUTS)] == ENTRY_INPUTS
-            and stages[len(ENTRY_INPUTS):] in (normal_quit, normal_quit + ("quit-confirm-stop",))
+            and first.get("pid") == native['pid']
+            and (first == value.get('warm') and value.get('sameWindowAndAccessiblePage') is True
+                 if purpose == 'entry' else value.get('warm') is None
+                 and value.get('sameWindowAndAccessiblePage') is False)
+            and stages[:len(required_inputs)] == required_inputs
+            and stages[len(required_inputs):] in (normal_quit, normal_quit + ("quit-confirm-stop",))
             and all(item.get("status") == "sent" for item in inputs)
         )
         if not valid:
@@ -774,12 +846,35 @@ def _read(receipt: Path, binding: dict) -> dict:
     return value
 
 
-def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
-    """Run once; return a finite result, including failure/unknown cleanup facts.
+def _installed_binding(shortcut, executable):
+    """Read the existing installation/shell owner; never infer registration from a URL."""
+    from amplifier_web import windows_consumer_shell as shell
+    from amplifier_web.windows_files import current_process_sid
+    root = executable.parent.parent.parent
+    if executable != root / 'bin/desktop/Amplifier.exe':
+        raise ValueError('Expected the installed native entrypoint')
+    row = shell._entry_record(root)
+    if (row['status'] != 'installed' or shortcut != Path(row['folder']) / 'Amplifier Unified.lnk'
+            or shell.registry(root) != shell._typed_registry(row['registry'])):
+        raise ValueError('The canonical installed shell registration changed')
+    return {'accountSid': current_process_sid(), 'registryKey': 'AmplifierUnified-' + shell.identity(root)}
 
-    The receipt must not already exist. An interrupted run is evidence to inspect,
-    never a reason for this function to repeat any input or kill the native app.
-    """
+
+def _verify_background(binding, native):
+    """Private argv stays inside the canonical retained process reader."""
+    from amplifier_web.windows_task_runtime import process
+    if not _native(native, binding):
+        raise ValueError('The background process identity is incomplete')
+    expected = subprocess.list2cmdline([binding['executable'], '--background-installation', binding['registryKey']])
+    with process(native['pid'], query_only=True, command_line=True) as actual:
+        if (actual is None or actual['created'] != native['started']
+                or actual['image'].casefold() != binding['executable'].casefold()
+                or actual['commandLine'] != expected):
+            raise ValueError('The observed process is not the installed background shell')
+
+
+def _binding(shortcut, executable, session, receipt):
+
     if sys.platform != "win32":
         raise RuntimeError("Ordinary native entry requires a Windows interactive desktop")
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
@@ -793,31 +888,130 @@ def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
         raise ValueError("Expected a separate existing evidence folder")
     binding = {"shortcut": str(shortcut), "shortcutSha256": shortcut_hash,
                "executable": str(executable), "executableSha256": executable_hash,
-               "session": session}
-    result = {"schema": 1, "binding": binding, "scope": SCOPE, "ok": False,
-              "stage": "not-started", "inputs": [], "native": None, "cold": None, "warm": None,
+               "session": session, **_installed_binding(shortcut, executable)}
+    return binding, receipt
+
+
+def _initial(binding, purpose):
+    return {"schema": 1, "binding": binding, "scope": SCOPE, 'purpose': purpose, "ok": False,
+              "stage": "not-started", "inputs": [], "native": None, "first": None, "warm": None,
+              'background': None, 'backgroundVerified': False,
               "nativeQuitVerified": False, "sameWindowAndAccessiblePage": False,
               "failureKind": None, "failureStage": None, "failureHResult": None,
               "cleanupFailureKind": None, "cleanupQualified": False,
-              "cleanupScope": CLEANUP_SCOPE,
+              "cleanupScope": [] if purpose == 'observe' else CLEANUP_SCOPE,
               "nativeProfileRetainedForGuestTeardown": None,
               "explorerWindowsRetainedForGuestTeardown": [],
-              "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest()}
+              "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
+              'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest()}
+
+
+def _save(receipt, result):
+    receipt.write_text(json.dumps(result, indent=2), encoding='utf-8')
+
+
+def _operation(shortcut, executable, session, receipt, purpose, *, observed=None):
+    binding, receipt = _binding(shortcut, executable, session, receipt)
+    prior = None
+    if observed is not None:
+        observed = Path(observed)
+        if observed == receipt:
+            raise ValueError('Keep the read-only observation and action receipts distinct')
+        prior = _read(observed, binding, 'observe')
+        if prior.get('ok') is not True or prior.get('inputs') != []:
+            raise ValueError('Normal Quit requires a completed read-only background observation')
+    result = _initial(binding, purpose)
     with receipt.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2)
+    started = time.monotonic()
     try:
-        code, facts = _invoke(SCRIPT, receipt, timeout=900)
+        code, facts = _invoke(BACKGROUND_SCRIPT, receipt, timeout=60)
+        result = _read(receipt, binding, purpose)
+        result['backgroundDiagnostics'] = facts
+        if code != 0 or 'failure' in facts or result.get('stage') != 'background-observed':
+            result.update(ok=False, helperExitCode=code)
+            _save(receipt, result)
+            return result
+        try:
+            _verify_background(binding, result.get('background'))
+            if _installed_binding(Path(binding['shortcut']), Path(binding['executable'])) != {
+                    key: binding[key] for key in ('accountSid', 'registryKey')}:
+                raise ValueError('The installed registration changed during observation')
+            if prior is not None and not _same_native(prior['native'], result['background']):
+                raise ValueError('The observed background process was replaced')
+        except (OSError, ValueError):
+            result.update(failureKind='background-identity-unconfirmed', failureStage='background-observed')
+            _save(receipt, result)
+            return result
+        result.update(backgroundVerified=True)
+        if purpose == 'observe':
+            result.update(ok=True, stage='complete')
+            _save(receipt, result)
+            return _read(receipt, binding, purpose)
+        if observed is not None:
+            # Fixture evidence only. One exclusive claim fences another caller
+            # using a new output name after this action becomes uncertain.
+            with observed.with_name(observed.name + '.quit-claim').open('x', encoding='utf-8') as claim:
+                json.dump({'schema': 1, 'receipt': str(receipt), 'native': prior['native']}, claim)
+        _save(receipt, result)
+        remaining = 900 - (time.monotonic() - started)
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired('native-entry', 900)
+        code, facts = _invoke(SCRIPT, receipt, timeout=remaining)
     except subprocess.TimeoutExpired as error:
-        result = _read(receipt, binding)
+        result = _read(receipt, binding, purpose)
         result.update(ok=False, helperTimedOut=True, outcome="unknown",
                       nativeQuitVerified=False, cleanupQualified=False,
                       helperDiagnostics=_closed_diagnostics(getattr(error, 'entry_diagnostics', None)))
-        receipt.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        _save(receipt, result)
         return result
-    result = _read(receipt, binding)
+    result = _read(receipt, binding, purpose)
     result['helperDiagnostics'] = facts
     if code != 0 or result.get("stage") == "not-started" or 'failure' in facts:
         result["ok"] = False
         result["helperExitCode"] = code
-    receipt.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    _save(receipt, result)
     return result
+
+
+def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
+    """Background shell → first visible Explorer entry → warm reopen → Quit, once."""
+    return _operation(shortcut, executable, session, receipt, 'entry')
+
+
+def observe_background(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
+    """Read only: exact installed background identity and registration, no input."""
+    return _operation(shortcut, executable, session, receipt, 'observe')
+
+
+def quit_owned(shortcut: Path, executable: Path, session: int, receipt: Path, *, observed: Path) -> dict:
+    """Reveal once through Explorer, then normal Quit; never repeat warm entry."""
+    return _operation(shortcut, executable, session, receipt, 'quit', observed=observed)
+
+
+def cleanup_input_safe(receipts, *, current: dict | None = None) -> bool:
+    """Pure prior-action gate; a completed earlier Quit permits a new process.
+
+    Any existing failed/incomplete/unreadable action is held, even before input.
+    The caller rechecks after its fresh observation with current=record['native']
+    to refuse a process that an earlier receipt claimed had exited.
+    """
+    for path in map(Path, receipts):
+        if not os.path.lexists(path):
+            continue
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+                return False
+            row = json.loads(path.read_text(encoding='utf-8-sig'))
+            if row.get('purpose') not in {'entry', 'quit'}:
+                return False
+            value = _read(path, row['binding'], row['purpose'])
+            if (value.get('ok') is not True or value.get('helperTimedOut') is True
+                    or value.get('outcome') == 'unknown' or value.get('helperExitCode', 0) != 0
+                    or 'failure' in value.get('helperDiagnostics', {})
+                    or current is not None and (not _native(current, row['binding'])
+                                                or _same_native(current, value['native']))):
+                return False
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            return False
+    return True

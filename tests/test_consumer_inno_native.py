@@ -1351,7 +1351,7 @@ def test_repair_probe_does_not_find_itself_in_canonical_process_search(tmp_path,
     assert len(calls) == 1 and searched == [[desktop]]
 
 
-def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(installed_native, monkeypatch):
+def test_arm_model_preparation_observes_background_shell_without_browser_or_input(installed_native, monkeypatch):
     from amplifier_web import windows_consumer
     n, opened = installed_native, []
     async def launch(root, *, open_browser):
@@ -1363,12 +1363,179 @@ def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(instal
         "home": n.root / "app", "workspace": n.root / "workspace"}))
     monkeypatch.setattr(case.api, "Host", lambda home: SimpleNamespace(home=home))
     monkeypatch.setattr(case, "healthy", lambda *args: None)
+    observed = []
+    def background(stage, exchange, phase, root, prepared, **kwargs):
+        assert (stage, exchange, phase, root, prepared) == (n.exchange, n.exchange, "retained", n.root, n.prepared)
+        observed.append("read-only")
+        return {"result": {"ok": True, "backgroundVerified": True}}
+    monkeypatch.setattr(case, "native_background", background)
+    monkeypatch.setattr(case, "native_quit", lambda *a: pytest.fail("No input before model outcome"))
     # Stop at the original retained-chat ledger boundary; no model emulation or request.
     with pytest.raises(FileNotFoundError):
         case.model(n.exchange, n.exchange, "retained", n.prepared, SimpleNamespace(report={}))
     assert opened == [False]
-    assert n.verification == [(n.root, ARM_DESKTOP)]
+    assert observed == ["read-only"]
     assert n.calls == []
+
+
+@pytest.mark.parametrize("current", [False, True])
+@pytest.mark.parametrize("result", [{"ok": True, "backgroundVerified": True},
+                                  {"ok": True}, {"ok": False, "backgroundVerified": True}])
+def test_background_admission_uses_verified_selection_shortcut_and_session(
+        installed_native, monkeypatch, current, result):
+    n, calls = installed_native, []
+    shortcut = (n.exchange / "owned.lnk", "a" * 64)
+    monkeypatch.setattr(case, "ordinary_shortcut", lambda root: shortcut)
+    monkeypatch.setattr(case, "current_identity", lambda *a: {"token": {"desktopSession": 7}})
+    monkeypatch.setattr(case.account, "token_facts", lambda: {"desktopSession": 7})
+    def observe(*args):
+        calls.append(args)
+        return result
+    helper = SimpleNamespace(observe_background=observe)
+    monkeypatch.setattr(case, "load", lambda *a: helper)
+    if result == {"ok": True, "backgroundVerified": True}:
+        observed = case.native_background(n.exchange, n.exchange, "seed", n.root, n.prepared,
+                                          current_account=current)
+        assert observed["result"] is result and observed["helper"] is helper
+    else:
+        with pytest.raises(AssertionError, match="no native input"):
+            case.native_background(n.exchange, n.exchange, "seed", n.root, n.prepared,
+                                   current_account=current)
+    assert n.verification == [(n.root, ARM_DESKTOP)]
+    assert calls == [(shortcut[0], n.executable, 7, n.exchange / "seed-native-background.json")]
+    assert n.calls == []
+
+
+@pytest.mark.parametrize("outcome", ["passed", "failed", "changed-before", "changed-after", "still-running"])
+def test_normal_quit_requires_same_installation_and_strict_exit(installed_native, monkeypatch, outcome):
+    n, calls = installed_native, []
+    shortcut = (n.exchange / "owned.lnk", "a" * 64)
+    reads = iter([shortcut, (shortcut[0], "b" * 64)] if outcome == "changed-after" else
+                 [(shortcut[0], "b" * 64)] if outcome == "changed-before" else [shortcut, shortcut])
+    monkeypatch.setattr(case, "ordinary_shortcut", lambda root: next(reads))
+    def quit_owned(*args, observed):
+        calls.append((args, observed))
+        if outcome == "still-running":
+            n.references.append(str(n.executable))
+        return {"ok": outcome != "failed", "nativeQuitVerified": outcome != "failed"}
+    observed = {"helper": SimpleNamespace(quit_owned=quit_owned), "shortcut": shortcut,
+                "session": 7, "selection": ARM_DESKTOP, "receipt": n.exchange / "seed-native-background.json"}
+    if outcome == "passed":
+        assert case.native_quit(n.root, n.prepared, n.exchange, "seed", observed)["nativeQuitVerified"]
+    else:
+        with pytest.raises(AssertionError):
+            case.native_quit(n.root, n.prepared, n.exchange, "seed", observed)
+    assert len(calls) == (0 if outcome == "changed-before" else 1)
+    if calls:
+        assert calls[0] == ((shortcut[0], n.executable, 7, n.exchange / "seed-native-quit.json"), observed["receipt"])
+    assert n.calls == []  # Never directly launch or kill the installed executable.
+
+
+@pytest.mark.parametrize("outcome", ["absent", "prior-uncertain", "same-exited-identity", "verified", "unreadable"])
+def test_cleanup_native_input_requires_clean_history_and_fresh_identity(installed_native, monkeypatch, outcome):
+    n, events = installed_native, []
+    prepared = {**n.prepared, "exchange": str(n.exchange)}
+    if outcome != "absent":
+        n.references.append(str(n.executable))
+    if outcome == "unreadable":
+        def unreadable(root):
+            raise PermissionError("Cannot enumerate processes")
+        monkeypatch.setattr(case, "native_absent", unreadable)
+    observed = {"result": {"native": {"pid": 44, "started": 101}}}
+    def eligible(receipts, *, current=None):
+        assert [p.name for p in receipts] == ["ordinary-entry-ui.json", "seed-native-quit.json",
+                                             "retained-native-quit.json", "cleanup-native-quit.json"]
+        events.append("prior" if current is None else "current")
+        return outcome != ("prior-uncertain" if current is None else "same-exited-identity")
+    monkeypatch.setattr(case, "load", lambda *a: SimpleNamespace(cleanup_input_safe=eligible))
+    def background(*args, **kwargs):
+        assert args == (n.exchange, n.exchange, "cleanup", n.root, prepared)
+        assert kwargs == {"current_account": True}
+        events.append("observe")
+        return observed
+    monkeypatch.setattr(case, "native_background", background)
+    monkeypatch.setattr(case, "native_quit", lambda *a: events.append("quit"))
+    if outcome in {"absent", "verified"}:
+        case.native_cleanup(n.exchange, n.root, prepared)
+    else:
+        with pytest.raises((AssertionError, PermissionError)):
+            case.native_cleanup(n.exchange, n.root, prepared)
+    assert events == {"absent": [], "unreadable": [], "prior-uncertain": ["prior"],
+                      "same-exited-identity": ["prior", "observe", "current"],
+                      "verified": ["prior", "observe", "current", "quit"]}[outcome]
+
+
+def test_uncertain_prior_ui_holds_cleanup_even_if_native_references_are_now_absent(installed_native, monkeypatch):
+    n = installed_native
+    (n.exchange / "ordinary-entry-ui.json").write_text('{"ok": false, "timedOut": true}')
+    monkeypatch.setattr(case, "load", lambda *a: SimpleNamespace(cleanup_input_safe=lambda *a, **kw: False))
+    monkeypatch.setattr(case, "native_absent", lambda *a: pytest.fail("Uncertain UI cannot authorize cleanup"))
+    with pytest.raises(AssertionError, match="will not replay"):
+        case.native_cleanup(n.exchange, n.root, {**n.prepared, "exchange": str(n.exchange)})
+
+
+@pytest.mark.parametrize("phase", ["seed", "retained"])
+def test_model_saves_action_ledger_and_finishes_chat_before_normal_quit(installed_native, monkeypatch, phase):
+    from amplifier_web import windows_consumer
+    n, events, actions, sends = installed_native, [], {}, []
+    paths = {"home": n.root / "app", "workspace": n.root / "workspace"}
+    baseline = {"stop": 1, "queue": {"status": "held"}, "history": ["saved"], "settings": "unchanged"}
+    path = n.exchange / "model-ledger.json"
+    if phase == "retained":
+        path.write_text(json.dumps({"case": "owned", "session": "same-chat", "provider": "owned-provider",
+                                    "actions": {}, "baseline": baseline}))
+    async def launch(root, *, open_browser):
+        assert root == n.root and open_browser is False
+        events.append("start")
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (n.root, paths))
+    monkeypatch.setattr(case, "healthy", lambda *a: None)
+    monkeypatch.setattr(case, "prepare_trust", lambda *a: events.append("trust"))
+    monkeypatch.setattr(case, "native_background", lambda *a, **kw: {"result": {"backgroundVerified": True}})
+    connection = {"apiKey": "synthetic-key", "baseUrl": case.api.ENDPOINT, "model": case.api.MODEL}
+    monkeypatch.setattr(case.account, "read_protected", lambda *a: (json.dumps(connection), case.account.ADMINISTRATORS, False))
+    def request(method, route, value):
+        assert method == "POST" and route == "/api/actions"
+        saved = json.loads(path.read_text())
+        assert any(row["id"] == value["id"] for row in saved["actions"].values())
+        assert "synthetic-key" not in path.read_text()
+        events.append(value["action"])
+        actions[value["action"]] = value
+        if value["action"] == "conversation.send":
+            sends.append(value["args"])
+        if value["action"] == "session.create":
+            return {"accepted": True, "sessionId": "same-chat"}
+        return {"accepted": True}
+    def session(identifier):
+        assert identifier == "same-chat"
+        sent = actions.get("conversation.send")
+        return {"interruptionRevision": 1, "collaborationGeneration": {
+            "terminal": True, "inputIds": [sent["id"]] if sent else []}}
+    host = SimpleNamespace(home=paths["home"], command=lambda identity: (False, None),
+                           http=request, session=session, archived=lambda identifier: identifier == "same-chat")
+    monkeypatch.setattr(case.api, "Host", lambda home: host)
+    monkeypatch.setattr(case.api, "turn_proof", lambda *a: (events.append("reply-proof") or {"nonce": True}))
+    def snapshot(*args):
+        events.append("snapshot")
+        return baseline
+    monkeypatch.setattr(case, "snapshot", snapshot)
+    def quit_native(*args):
+        ledger = json.loads(path.read_text())
+        assert ledger["session"] == "same-chat" and ledger["baseline"] == baseline
+        assert phase in ledger["actions"]
+        assert events[-1] == ("snapshot" if phase == "seed" else "providers.remove")
+        events.append("normal-quit")
+        return {"ok": True, "nativeQuitVerified": True}
+    monkeypatch.setattr(case, "native_quit", quit_native)
+    result = case.model(n.exchange, n.exchange, phase, n.prepared, SimpleNamespace(report={}))
+    assert result["chat"] == {"nonce": True} and result["nativeProcessesAbsent"] is True
+    assert events[-1] == "normal-quit"
+    assert sum(value.get("deliveryMode") != "after_turn" for value in sends) == 1
+    assert sum(value.get("deliveryMode") == "after_turn" for value in sends) == (phase == "seed")
+    if phase == "retained":
+        assert events.index("snapshot") < events.index("conversation.send") < events.index("session.archive")
+    else:
+        assert events.index("conversation.send") < events.index("conversation.stop") < events.index("snapshot")
 
 
 def test_online_lane_is_opt_in_and_only_one_step_receives_model_key():
@@ -1973,7 +2140,7 @@ def test_current_cleanup_rejects_adopted_data_before_uninstall(current_case, mon
         case.current_uninstall(c.stage, c.prepared, None)
 
 
-def test_current_uninstall_is_held_while_the_installed_native_app_runs(current_case, monkeypatch):
+def test_current_uninstall_refuses_unidentified_native_references_before_input(current_case, monkeypatch):
     from amplifier_web import application_retention, windows_consumer_paths
     c = current_case
     case.current_fresh(c.prepared)
@@ -1984,8 +2151,13 @@ def test_current_uninstall_is_held_while_the_installed_native_app_runs(current_c
         assert folders == [str(c.root / "bin/desktop")]
         return [{"pid": 123, "path": str(c.root / "bin/desktop/Amplifier.exe")}]
     monkeypatch.setattr(application_retention, "process_references", references)
+    monkeypatch.setattr(case, "load", lambda *a: SimpleNamespace(cleanup_input_safe=lambda *a, **k: True))
+    def unknown(*args, **kwargs):
+        raise AssertionError("Exact background identity unavailable")
+    monkeypatch.setattr(case, "native_background", unknown)
+    monkeypatch.setattr(case, "native_quit", lambda *a: pytest.fail("Unknown native identity received input"))
     monkeypatch.setattr(case.account, "delete_everything", lambda *args: pytest.fail("Live native application uninstall"))
-    with pytest.raises(AssertionError, match="native process remains"):
+    with pytest.raises(AssertionError, match="background identity unavailable"):
         case.current_uninstall(c.stage, c.prepared, None)
 
 
@@ -2453,6 +2625,21 @@ def test_partial_ordinary_ui_receipt_survives_child_timeout(current_case, monkey
     assert c.saved['inno-ordinary-entry-ui.json'] == partial
 
 
+@pytest.mark.parametrize("phase", ["seed", "retained", "cleanup"])
+def test_background_observation_and_quit_receipts_survive_child_timeout(current_case, monkeypatch, phase):
+    c = current_case
+    case.current_fresh(c.prepared)
+    observation = {"ok": True, "backgroundVerified": True, "inputs": []}
+    action = {"ok": False, "inputs": [{"stage": "quit-command", "status": "unknown"}]}
+    for suffix, receipt in (("background", observation), ("quit", action)):
+        (c.exchange / (phase + "-native-" + suffix + ".json")).write_text(json.dumps(receipt))
+    monkeypatch.setattr(case.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(TimeoutError):
+        case.current_child(c.prepared, "installed-python", phase, timeout=600)
+    assert c.saved["inno-" + phase + "-native-background.json"] == observation
+    assert c.saved["inno-" + phase + "-native-quit.json"] == action
+
+
 @pytest.mark.parametrize('mode', [[], ['--account-only'], ['--current-account', '--phase', 'native']])
 def test_entry_only_cli_refuses_wrong_mode_without_host_access(mode):
     operation = 'standard' if '--phase' in mode else 'run'
@@ -2497,7 +2684,7 @@ def test_ordinary_input_follows_binding_health_trust_and_never_runs_selftests(or
     result = case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
     assert result['ok'] and result['modelCredentialUsed'] is False
     assert c.events == ['binding', 'inventory', 'absent', 'start-prepared-host', 'pinned-health',
-                        'exact-trust', 'save-prepared', 'absent', 'shortcut', 'ordinary-input',
+                        'exact-trust', 'save-prepared', 'shortcut', 'ordinary-input',
                         'absent', 'inventory', 'shortcut', 'binding']
     assert c.steps.report['preparedTrust'] is True
 

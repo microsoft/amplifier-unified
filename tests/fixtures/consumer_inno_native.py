@@ -7,14 +7,17 @@ and pinned local HTTPS. The test answers the exact native certificate question.
 Combined ARM packages finish the model and same-chat repair phases before their
 installed native self-tests. Every native check remains required; its failure
 fails the run without discarding completed model and repair receipts. Native
-windows, server and private profile must close. No normal tray entry is started.
+windows, server and private profile must close. Normal supervised startup may
+start the installed background shell; the fixture observes it and uses normal
+Quit before repair, synthetic native checks and uninstall.
 Legacy x64 browser acknowledgment is not rendered UI acceptance.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
 pages. It needs no installation, service, account change or model credential.
 The ordinary-entry-only scope uses the current hosted account and a prepared,
-trusted installed host. It checks a real Explorer launch and one warm reopen,
+trusted installed host. It checks background-shell admission, first visible
+Explorer entry and one same-process/window reopen,
 not document lifetime, drafts, standard-user behavior or model acceptance.
 """
 from __future__ import annotations
@@ -593,13 +596,14 @@ def current_child(prepared, program, phase, *, timeout):
         if value is not None:
             name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
             account.save(name, value)
-        if phase in {"native", "ordinary-entry"}:
-            names = (("native-checks", "native-selection") if phase == "native" else
-                     ("ordinary-entry-ui", "ordinary-entry-selection"))
-            for name in names:
-                native = account.read_json(exchange / (name + ".json"))
-                if native is not None:
-                    account.save("inno-" + name + ".json", native)
+        names = (("native-checks", "native-selection") if phase == "native" else
+                 ("ordinary-entry-ui", "ordinary-entry-selection") if phase == "ordinary-entry" else
+                 (phase + "-native-background", phase + "-native-quit")
+                 if phase in {"seed", "retained", "cleanup"} else ())
+        for name in names:
+            native = account.read_json(exchange / (name + ".json"))
+            if native is not None:
+                account.save("inno-" + name + ".json", native)
         if phase in {"fresh", "repair"}:
             diagnostic = account.read_json(exchange / (phase + "-install-diagnostic.json"))
             if diagnostic is not None:
@@ -625,11 +629,11 @@ def run_current(*, ordinary_entry_only=False):
               "scope": "existing signed-in hosted account; not standard-user acceptance",
               "installerMode": "Inno /SILENT, visible progress; wizard interaction not tested",
               "browserScope": "not opened; installed ARM native self-tests use synthetic pages",
-              "nativeScope": "installed ARM/WebView2/header/zoom; no normal tray entry or real-account native sign-in",
+              "nativeScope": "installed ARM/WebView2/header/zoom; exact background shell and normal Quit; native sign-in unmeasured",
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     if ordinary_entry_only:
         report.update(browserScope="visible installed native workspace; UI authentication unmeasured",
-                      nativeScope="prepared trusted host, ordinary Explorer cold native launch and one warm reopen",
+                      nativeScope="prepared trusted host, exact background shell, first visible Explorer entry and one same-process/window reopen",
                       modelScope="not run; no model credential", documentLifetimeMeasured=False,
                       draftContinuityTested=False, standardUserQualified=False)
     try:
@@ -749,10 +753,14 @@ def phases(prepared):
             if INSTALLERS[prepared["target"]].get("desktop") else ("fresh", "seed", "repair", "retained"))
 
 
+class NativeProcessesPresent(AssertionError):
+    """Aggregate references require exact observation before any normal Quit."""
+
+
 def native_absent(root):
     from amplifier_web.application_retention import process_references
-    account.need(not process_references([str(root / "bin/desktop")]),
-                 "An installed native process remains; repair and uninstall are held")
+    if process_references([str(root / "bin/desktop")]):
+        raise NativeProcessesPresent("An installed native process remains; repair and uninstall are held")
 
 
 def native_selection(root, prepared, *, evidence=None):
@@ -1454,7 +1462,6 @@ def ordinary_entry(stage, exchange, prepared, steps):
     steps.report.update(preparedHost={key: health[key] for key in ("app", "version", "revision")},
                         preparedTrust=True)
     steps.save()
-    native_absent(root)
     shortcut = ordinary_shortcut(root)
     entry = load("inno_ordinary_entry", Path(stage) / "tests/fixtures/windows_native_entry.py")
     result = entry.run(shortcut[0], root / "bin/desktop/Amplifier.exe", identity["token"]["desktopSession"],
@@ -1466,8 +1473,62 @@ def ordinary_entry(stage, exchange, prepared, steps):
     bound_host(prepared)
     return {"ok": True, "desktop": selected_desktop, "ordinaryEntry": result,
             "nativeProcessesAbsent": True, "modelCredentialUsed": False,
-            "scope": "prepared trusted host; existing hosted account; visible/window continuity only",
+            "scope": "prepared trusted host; background shell to first visible workspace and same-process/window reopen",
             "documentLifetimeMeasured": False, "draftContinuityTested": False, "standardUserQualified": False}
+
+
+def native_background(stage, exchange, phase, root, prepared, *, current_account=False):
+    """Read the expected supervised shell without foreground or input effects."""
+    selection = native_selection(root, prepared)
+    token = (current_identity(stage, prepared)["token"] if current_account else account.token_facts())
+    shortcut = ordinary_shortcut(root)
+    entry = load("inno_native_entry", Path(stage) / "tests/fixtures/windows_native_entry.py")
+    receipt = exchange / (phase + "-native-background.json")
+    result = entry.observe_background(shortcut[0], root / "bin/desktop/Amplifier.exe",
+                                      token["desktopSession"], receipt)
+    account.need(result.get("ok") is True and result.get("backgroundVerified") is True,
+                 "The expected background shell was not verified; no native input")
+    return {"helper": entry, "selection": selection, "shortcut": shortcut,
+            "session": token["desktopSession"], "receipt": receipt, "result": result}
+
+
+def native_quit(root, prepared, exchange, phase, observed):
+    """Use one normal owned Quit, then retain strict absence before replacement."""
+    account.need(native_selection(root, prepared) == observed["selection"]
+                 and ordinary_shortcut(root) == observed["shortcut"],
+                 "The observed native installation changed before Quit")
+    result = observed["helper"].quit_owned(observed["shortcut"][0], root / "bin/desktop/Amplifier.exe",
+        observed["session"], exchange / (phase + "-native-quit.json"), observed=observed["receipt"])
+    account.need(result.get("ok") is True and result.get("nativeQuitVerified") is True,
+                 "The original normal native Quit did not complete; no replay")
+    native_absent(root)
+    account.need(native_selection(root, prepared) == observed["selection"]
+                 and ordinary_shortcut(root) == observed["shortcut"],
+                 "The installed native app or shortcut changed during Quit")
+    return result
+
+
+def native_cleanup(stage, root, prepared):
+    """Settle only a freshly verified background shell; never replay uncertain UI."""
+    exchange = Path(prepared["exchange"])
+    actions = [exchange / (name + ".json") for name in
+               ("ordinary-entry-ui", "seed-native-quit", "retained-native-quit", "cleanup-native-quit")]
+    entry = None
+    if any(os.path.lexists(path) for path in actions):
+        entry = load("inno_native_cleanup", Path(stage) / "tests/fixtures/windows_native_entry.py")
+        account.need(entry.cleanup_input_safe(actions), "Prior native input is unconfirmed; cleanup will not replay it")
+    try:
+        native_absent(root)
+        return
+    except NativeProcessesPresent:
+        pass  # Aggregate text is not a process identity or input authority.
+    if entry is None:
+        entry = load("inno_native_cleanup", Path(stage) / "tests/fixtures/windows_native_entry.py")
+        account.need(entry.cleanup_input_safe(actions), "Prior native input is unconfirmed; cleanup will not replay it")
+    observed = native_background(stage, exchange, "cleanup", root, prepared, current_account=True)
+    account.need(entry.cleanup_input_safe(actions, current=observed["result"]["native"]),
+                 "The current native identity contradicts its prior Quit; cleanup held")
+    native_quit(root, prepared, exchange, "cleanup", observed)
 
 
 def model(stage, exchange, phase, prepared, steps, *, current_account=False):
@@ -1484,8 +1545,7 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
         prepare_trust(root, host.home, steps)
     combined = bool(INSTALLERS[prepared["target"]].get("desktop"))
     if combined:
-        native_selection(root, prepared)
-        native_absent(root)
+        observed = native_background(stage, exchange, phase, root, prepared, current_account=current_account)
     else:
         opened = asyncio.run(consumer.launch(root, open_browser=True))
         account.need(opened.get("browser", {}).get("opened") is True, "The ordinary browser entry was not acknowledged")
@@ -1547,9 +1607,17 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
         post(host, prepared, ledger, path, "archive", "session.archive", {"id": ledger["session"]})
         post(host, prepared, ledger, path, "provider-remove", "providers.remove", {"id": ledger["provider"], "scope": "global"})
         account.need(host.archived(ledger["session"]), "The owned chat was not archived")
-    return {"ok": True, "pythonPlatform": python_platform, "browserOpenAcknowledged": not combined,
-            "normalNativeEntryTested": False, "chat": proof,
-            "continuity": "preserved" if phase == "retained" else "baseline saved"}
+    result = {"ok": True, "pythonPlatform": python_platform, "browserOpenAcknowledged": not combined,
+              "normalNativeEntryTested": False, "chat": proof,
+              "continuity": "preserved" if phase == "retained" else "baseline saved"}
+    if combined:
+        # Quit stops the local service too. Save the seed's protected baseline
+        # first; the retained phase checks it after ordinary repair/start and
+        # completes its real AFTER reply/archive before this final Quit.
+        result.update(nativeBackground=observed["result"],
+                      nativeQuit=native_quit(root, prepared, exchange, phase, observed),
+                      nativeProcessesAbsent=True)
+    return result
 
 
 def standard(stage, exchange, phase):
@@ -1652,7 +1720,7 @@ def current_uninstall(stage, prepared, steps):
                 os.environ[name] = value
     account.need(paths == defaults(root), "Never delete adopted or foreign data")
     if INSTALLERS[prepared["target"]].get("desktop"):
-        native_absent(root)
+        native_cleanup(stage, root, prepared)
     again = account.load("inno_cleanup_owner", stage / "tests/fixtures/windows_start_again_native.py")
     never_started = not any((Path(prepared["exchange"]) / (phase + ".started")).exists()
                             for phase in ("seed", "retained", "ordinary-entry"))
@@ -1835,7 +1903,8 @@ def verify_current_cleanup():
 def cleanup():
     stage, exchange = account.folders()
     (stage / "connection.json").unlink(missing_ok=True)
-    for phase in ("fresh", "native", "native-checks", "native-selection", "seed", "repair", "retained"):
+    for phase in ("fresh", "native", "native-checks", "native-selection", "seed", "repair", "retained",
+                  "seed-native-background", "seed-native-quit", "retained-native-background", "retained-native-quit"):
         value = account.read_json(exchange / (phase + ".json"))
         if value is not None:
             account.save("inno-" + phase + ".json", value)
