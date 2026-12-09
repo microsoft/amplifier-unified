@@ -417,6 +417,8 @@ async def test_checked_source_failure_retry_disposition_survives_checks_and_rest
     for _ in range(3):
         if wake == 'check':
             await manager.check()
+            if case != 'interrupted':
+                assert manager.service.state['updates']['currentStatus']['failureAttemptId'] == failure['attemptId']
         await manager.tick()
     assert len(calls) == 1
     assert manager.diagnostics.state['lastFailure'] == failure
@@ -592,7 +594,9 @@ async def test_qualification_configuration_repair_rechecks_same_sources(manager,
         assert len(attempts)==1
         host_config.write_private(shared/'keys.env', 'UNIFIED_MISSING_FIXTURE_VALUE=repaired\n')
     save()
-    await manager.check();await manager.tick()
+    await manager.check()
+    assert 'selectedFailure' not in manager.service.state['updates']['currentStatus']
+    await manager.tick()
     assert len(attempts)==2 and len(prepared)==1
     assert prepared[0]==[] if repair=='override-disabled' else prepared[0][0]['config']['value']=='repaired'
     assert manager.diagnostics.state['batch']['retry']['mode']=='changed-inputs'

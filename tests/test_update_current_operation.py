@@ -112,6 +112,41 @@ def test_new_operation_cannot_borrow_a_historical_error(manager):
     assert manager.diagnostics.state['lastFailure'] == original
 
 
+@pytest.mark.parametrize('boundary', ['application', 'tool', 'failed-tool', 'connection',
+                                     'current-error', 'pending', 'working', 'no-candidate'])
+def test_checked_component_retry_hold_does_not_displace_other_current_owners(manager, boundary):
+    original = settled(manager)
+    state = manager.service.state['updates']
+    state.update(available=1, items=[{'id': 'component', 'kind': 'runtime dependency', 'status': 'update'}],
+                 sequence={'stage': 'included'})
+    connection = None
+    expected = {'application': 'available', 'tool': 'available', 'failed-tool': 'action-required',
+                'connection': 'waiting', 'current-error': 'action-required', 'pending': 'unverified',
+                'working': 'working', 'no-candidate': 'current'}[boundary]
+    if boundary == 'application':
+        state.update(appAvailable=True, application={'status': 'update'})
+    elif boundary == 'tool':
+        state['items'].append({'id': 'tool', 'kind': 'smart tool', 'status': 'update'})
+    elif boundary == 'failed-tool':
+        state['pendingSmartTools'] = [{'failure': 'Tool did not qualify'}]
+    elif boundary == 'connection':
+        connection = {'needed': True}
+    elif boundary == 'current-error':
+        state.update(phase='error', error='The current check failed.', lastAttempt=original['at'] + 1)
+    elif boundary == 'pending':
+        state['pendingReplacement'] = {'unconfirmed': True}
+    elif boundary == 'working':
+        state['phase'] = 'checking'
+    else:
+        state.update(available=0, items=[], sequence={'stage': 'complete'})
+    before = copy.deepcopy(state)
+    result = health.current(state, manager._active_update_evidence,
+                            retry_failure=original, connection=connection)
+    assert result['status'] == expected
+    assert 'selectedFailure' not in result
+    assert state == before
+
+
 def test_a_new_failed_check_cannot_reuse_the_last_operations_cause(manager):
     original = settled(manager)
     state = manager.service.state['updates']
