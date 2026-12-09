@@ -26,10 +26,6 @@ name: Windows standard account
 on:
   workflow_dispatch:
     inputs:
-      task_entry_only:
-        description: Compare one console/windowless Scheduler query using the original .142.8 ARM core (no installation)
-        type: boolean
-        default: false
       online_installer:
         description: Run the actual online Inno install and repair (owned hosted account)
         type: boolean
@@ -55,8 +51,6 @@ on:
       - .github/workflows/windows-standard-account.yml
       - tests/fixtures/windows_standard_account_native.py
       - tests/test_windows_standard_account.py
-      - tests/fixtures/windows_logon_host_probe.py
-      - tests/test_windows_logon_host_probe.py
       - tests/fixtures/consumer_inno_native.py
       - tests/fixtures/consumer_api_model.py
       - tests/test_consumer_inno_native.py
@@ -86,61 +80,8 @@ permissions:
   contents: read
   actions: read
 jobs:
-  arm-task-entry:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.task_entry_only }}
-    name: Paired ARM Scheduler queries (original .142.8 core)
-    runs-on: windows-11-arm
-    timeout-minutes: 22
-    env:
-      PYTHONDONTWRITEBYTECODE: '1'
-      PYTHONUTF8: '1'
-      AMPLIFIER_ARM_TASK_ENTRY_ON_THIS_RUNNER: '1'
-    steps:
-      - name: Refuse combined installation modes before any preparation
-        timeout-minutes: 1
-        shell: pwsh
-        env:
-          ONLINE_INSTALLER: ${{ inputs.online_installer }}
-          TARGET: ${{ inputs.target }}
-        run: |
-          if ($env:ONLINE_INSTALLER -eq 'true' -or $env:TARGET -ne 'windows-aarch64') { throw 'Select only the explicit ARM task-entry diagnostic.' }
-      - name: Keep the repository's line ends in the checkout
-        timeout-minutes: 1
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        timeout-minutes: 2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        timeout-minutes: 3
-        with:
-          python-version: '3.13'
-          architecture: arm64
-      - name: Reuse the pinned core and compare two same-account task queries
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          python -I -B tests/fixtures/windows_logon_host_probe.py task-entry
-          if ($LASTEXITCODE -ne 0) { throw 'The Scheduler query diagnostic failed; retain each first result.' }
-      - name: Remove only the exact owned task and settled diagnostic files
-        if: always()
-        timeout-minutes: 3
-        shell: pwsh
-        run: |
-          python -I -B tests/fixtures/windows_logon_host_probe.py task-cleanup
-          if ($LASTEXITCODE -ne 0) { throw 'Task-entry cleanup is incomplete; preserve its evidence and root.' }
-      - name: Retain the finite candidate result and cleanup
-        if: always()
-        timeout-minutes: 2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: arm-task-entry-diagnostic
-          path: ${{ runner.temp }}/arm-task-entry-evidence/
-          if-no-files-found: warn
-          retention-days: 7
   windows-standard-account:
-    if: ${{ !inputs.online_installer && !inputs.task_entry_only }}
+    if: ${{ !inputs.online_installer }}
     name: Consumer journey as a standard user
     runs-on: windows-latest
     timeout-minutes: 115
@@ -202,7 +143,6 @@ jobs:
   # does not start on a pull request: without this job no pull request runs
   # them.
   portable-checks:
-    if: ${{ !inputs.task_entry_only }}
     name: The case's own checks (Linux, Python 3.13)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -229,10 +169,10 @@ jobs:
         timeout-minutes: 8
         shell: bash
         run: |
-          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py tests/test_windows_logon_host_probe.py | tee "$RUNNER_TEMP/portable-checks.log"
+          uv run --no-sync pytest -q -ra -p no:cacheprovider tests/test_windows_standard_account.py tests/test_consumer_inno_native.py | tee "$RUNNER_TEMP/portable-checks.log"
           tail -n 1 "$RUNNER_TEMP/portable-checks.log" | grep -E '^[0-9]+ passed(, [0-9]+ warnings?)? in [0-9.]+s( \([0-9:]+\))?$'
   online-installer:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer && !inputs.task_entry_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.online_installer }}
     name: Actual Inno install and repair (${{ inputs.target }})
     runs-on: ${{ inputs.target == 'windows-aarch64' && 'windows-11-arm' || 'windows-2025' }}
     # Include both mutually exclusive step bounds and the existing cleanup;

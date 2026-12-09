@@ -2387,9 +2387,9 @@ def test_the_workflow_cannot_skip_and_always_removes_the_account():
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch", "pull_request"}
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
-    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer", "arm-task-entry"}
+    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer && !inputs.task_entry_only }}"
+    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer }}"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
@@ -2435,7 +2435,7 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     assert others == []  # When another workflow names the file, change the sentences here and in the workflow.
     job = workflow["jobs"]["portable-checks"]
     assert job["runs-on"] == "ubuntu-latest"
-    assert job["if"] == "${{ !inputs.task_entry_only }}"
+    assert "if" not in job
     assert all(key not in part for part in (job, *job["steps"]) for key in ("continue-on-error", "needs"))
     assert all("if" not in step for step in job["steps"])
     checkout, python, _, install, run = job["steps"]
@@ -2447,7 +2447,7 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     first, last = run["run"].splitlines()
     log = '"$RUNNER_TEMP/portable-checks.log"'
     # The whole file, with no selection of cases.
-    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py tests/test_windows_logon_host_probe.py | tee {log}"
+    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py | tee {log}"
     start = f"tail -n 1 {log} | grep -E '"
     assert last.startswith(start) and last.endswith("'") and "'" not in last[len(start):-1]
     wanted = last[len(start):-1]
