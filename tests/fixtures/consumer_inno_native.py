@@ -4,9 +4,11 @@ Reuses windows_standard_account_native's account, RDP, task and cleanup owner.
 Never run on a kept PC. Inno /SILENT leaves a visible progress window; it does
 not qualify wizard interaction. Model phases use the installed native Python
 and pinned local HTTPS. The test answers the exact native certificate question.
-Combined ARM packages execute their installed native self-tests, whose windows,
-server and private profile must close before repair. No normal tray entry is
-started. Legacy x64 browser acknowledgment is not rendered UI acceptance.
+Combined ARM packages finish the model and same-chat repair phases before their
+installed native self-tests. Every native check remains required; its failure
+fails the run without discarding completed model and repair receipts. Native
+windows, server and private profile must close. No normal tray entry is started.
+Legacy x64 browser acknowledgment is not rendered UI acceptance.
 The opt-in current-account path keeps the already signed-in runner account;
 its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
@@ -734,7 +736,7 @@ def admit(stage, exchange, phase):
 def phases(prepared):
     if prepared.get("ordinaryEntryOnly") is True:
         return ("fresh", "ordinary-entry")
-    return (("fresh", "native", "seed", "repair", "retained")
+    return (("fresh", "seed", "repair", "retained", "native")
             if INSTALLERS[prepared["target"]].get("desktop") else ("fresh", "seed", "repair", "retained"))
 
 
@@ -1279,8 +1281,10 @@ def install(stage, exchange, phase, prepared, *, current_account=False):
     channel = prepared.get("channel")
     account.need(channel in {"experimental", "preview", "recommended"}, "Select an explicit release channel")
     if phase == "repair" and INSTALLERS[prepared["target"]].get("desktop"):
-        checked = account.read_json(exchange / "native.json")
-        account.need(checked and checked.get("finished") and checked.get("ok"), "Native acceptance must finish before repair")
+        for previous in ("fresh", "seed"):
+            checked = account.read_json(exchange / (previous + ".json"))
+            account.need(checked and checked.get("finished") is True and checked.get("ok") is True,
+                         "The same-run fresh and seed phases must finish before repair")
         native_before_repair(root)
     started = time.monotonic()
     # Actual unchanged EXE, downloads and bootstrap. NOSTART isolates install

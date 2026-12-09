@@ -1263,13 +1263,34 @@ def test_repair_is_held_if_a_native_process_remains(installed_native, monkeypatc
     n = installed_native
     installer = n.exchange / "original.exe"
     installer.write_bytes(b"original installer")
-    (n.exchange / "native.json").write_text(json.dumps({"finished": True, "ok": True}))
+    for phase in ("fresh", "seed"):
+        (n.exchange / (phase + ".json")).write_text(json.dumps({"finished": True, "ok": True}))
     monkeypatch.setattr(case.account, "installation_folder", lambda: n.root)
     def held(root):
         assert root == n.root
         raise AssertionError("An installed native process remains")
     monkeypatch.setattr(case, "native_before_repair", held, raising=False)
     with pytest.raises(AssertionError, match="native process remains"):
+        case.install(n.exchange, n.exchange, "repair", {**n.prepared, "installer": str(installer),
+                     "installerSha256": case.sha(installer)})
+    assert n.calls == []
+
+
+@pytest.mark.parametrize("phase", ["fresh", "seed"])
+@pytest.mark.parametrize("receipt", [None, {"finished": False, "ok": True}, {"finished": True, "ok": False}],
+                         ids=["missing", "unfinished", "failed"])
+def test_repair_requires_completed_fresh_and_seed_before_process_probe_or_installer(
+        installed_native, monkeypatch, phase, receipt):
+    n = installed_native
+    installer = n.exchange / "original.exe"
+    installer.write_bytes(b"original installer")
+    for previous in ("fresh", "seed"):
+        value = receipt if previous == phase else {"finished": True, "ok": True}
+        if value is not None:
+            (n.exchange / (previous + ".json")).write_text(json.dumps(value))
+    monkeypatch.setattr(case.account, "installation_folder", lambda: n.root)
+    monkeypatch.setattr(case, "native_before_repair", lambda root: pytest.fail("The process probe was reached"))
+    with pytest.raises(AssertionError, match="same-run fresh and seed phases must finish before repair"):
         case.install(n.exchange, n.exchange, "repair", {**n.prepared, "installer": str(installer),
                      "installerSha256": case.sha(installer)})
     assert n.calls == []
@@ -1579,42 +1600,76 @@ def test_admitted_channel_cannot_change_before_an_installer_phase(current_case):
         case.current_identity(c.stage, c.prepared)
 
 
-def test_current_account_checks_native_before_model_without_account_or_rdp_effects(current_case, monkeypatch):
+def test_current_account_finishes_model_and_repair_before_native_without_account_or_rdp_effects(current_case, monkeypatch):
     c, phases = current_case, []
     assert case.prepare_current(c.prepared)
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
     def child(prepared, program, phase, **kwargs):
         assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in case.os.environ
         phases.append((phase, program))
-        assert ("connection.json" in c.private) is (phase in {"fresh", "native", "seed"})
+        assert ("connection.json" in c.private) is (phase in {"fresh", "seed"})
         return {"ok": True, "python": "installed-python"}
     monkeypatch.setattr(case, "current_child", child)
     assert case.run_current()
-    assert phases == [("fresh", "runner-python"), ("native", "installed-python"), ("seed", "installed-python"),
-                      ("repair", "runner-python"), ("retained", "installed-python")]
+    assert phases == [("fresh", "runner-python"), ("seed", "installed-python"), ("repair", "runner-python"),
+                      ("retained", "installed-python"), ("native", "installed-python")]
     assert "connection.json" not in c.private
     report = c.saved["inno-result.json"]
     assert report["identity"]["token"]["elevated"] is True and "not standard-user" in report["scope"]
     assert "private-test-key" not in json.dumps(c.saved)
 
 
-def test_native_failure_prevents_model_or_repair_and_removes_scoped_key(current_case, monkeypatch):
+def test_late_native_failure_keeps_completed_journey_receipts_and_scoped_key_absent(current_case, monkeypatch):
+    c, phases = current_case, []
+    assert case.prepare_current(c.prepared)
+    monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
+    receipts = {
+        "fresh": {"finished": True, "ok": True, "root": str(c.root), "python": "installed-python"},
+        "seed": {"finished": True, "ok": True, "chat": {"session": "same-chat", "input": "before"},
+                 "continuity": "baseline saved"},
+        "repair": {"finished": True, "ok": True, "root": str(c.root), "python": "installed-python"},
+        "retained": {"finished": True, "ok": True, "chat": {"session": "same-chat", "input": "after"},
+                     "continuity": "preserved"},
+        "native": {"finished": True, "ok": False, "errorType": "AssertionError"},
+    }
+    def run(command, **kwargs):
+        phase = command[command.index("--phase") + 1]
+        assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in case.os.environ
+        assert ("connection.json" in c.private) is (phase in {"fresh", "seed"})
+        phases.append(phase)
+        (c.exchange / (phase + ".json")).write_text(json.dumps(receipts[phase]))
+        return SimpleNamespace(returncode=1 if phase == "native" else 0)
+    monkeypatch.setattr(case.subprocess, "run", run)
+    assert not case.run_current()
+    assert phases == ["fresh", "seed", "repair", "retained", "native"]
+    assert "connection.json" not in c.private
+    report = c.saved["inno-result.json"]
+    assert report["ok"] is False and report["phase"] == "native" and report["errorType"] == "AssertionError"
+    assert report["privateCredentialRemoved"] is True
+    for phase in ("fresh", "seed", "repair", "retained"):
+        assert report[phase] == c.saved["inno-" + phase + ".json"] == receipts[phase]
+        assert json.loads((c.exchange / (phase + ".json")).read_text()) == receipts[phase]
+    assert c.saved["inno-native.json"] == receipts["native"]
+    assert "private-test-key" not in json.dumps(c.saved)
+
+
+def test_seed_failure_still_prevents_repair_or_native_and_removes_scoped_key(current_case, monkeypatch):
     c, phases = current_case, []
     assert case.prepare_current(c.prepared)
     monkeypatch.setenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", "private-test-key")
     def child(prepared, program, phase, **kwargs):
         phases.append(phase)
-        if phase == "native":
-            raise AssertionError("Native private profile still present")
+        if phase == "seed":
+            raise AssertionError("The original model input did not settle")
         return {"ok": True, "python": "installed-python"}
     monkeypatch.setattr(case, "current_child", child)
     assert not case.run_current()
-    assert phases == ["fresh", "native"]
+    assert phases == ["fresh", "seed"]
     assert "connection.json" not in c.private
     report = c.saved["inno-result.json"]
-    assert report["phase"] == "native" and report["errorType"] == "AssertionError"
-    assert report["privateCredentialRemoved"] is True
-    assert not any(phase in report for phase in ("seed", "repair", "retained"))
+    assert report["phase"] == "seed" and report["errorType"] == "AssertionError"
+    assert report["ok"] is False and report["privateCredentialRemoved"] is True
+    assert not any(phase in report for phase in ("seed", "repair", "retained", "native"))
 
 
 def test_refused_current_admission_does_not_remove_preexisting_private_file(current_case, monkeypatch):
