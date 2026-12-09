@@ -1003,10 +1003,25 @@ Stage 'startup-ready'
             path.write_bytes(content)
             path, digest = _file(path, suffix)
             binding[role], binding[role + 'Sha256'] = str(path), digest
-        profile = Path(temporary) / 'uninitialized-profile'
-        profile.mkdir()
+        lexical_profile = Path(temporary) / 'uninitialized-profile'
+        lexical_profile.mkdir()
+        before = lexical_profile.lstat()
+        if (not stat.S_ISDIR(before.st_mode) or getattr(before, 'st_file_attributes', 0) & 0x400
+                or before.st_ino <= 0):
+            raise PreflightFailure({})
+        # tempfile guarantees an absolute name, not the Windows final spelling.
+        # Normalize only this newly-created scratch and retain its exact object;
+        # the real native profile's path comparison remains unchanged.
+        profile = lexical_profile.resolve(strict=True)
+        identity = (lexical_profile.lstat(), profile.lstat())
+        if (any(not stat.S_ISDIR(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400
+                or info.st_ino <= 0 for info in identity)
+                or any(not os.path.samestat(before, info) for info in identity)):
+            raise PreflightFailure({})
+        normalization = {'spellingChanged': str(profile) != str(lexical_profile), 'identityPreserved': True}
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'profileProbePath': str(profile), 'profileObservation': None,
+                   'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
                    'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()}
@@ -1036,6 +1051,7 @@ Stage 'startup-ready'
             'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
             "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
             'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
+            'profileProbeNormalization': normalization,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
             "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
 

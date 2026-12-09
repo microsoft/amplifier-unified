@@ -4,8 +4,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -983,12 +985,15 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
             assert contents[-1] and hashlib.sha256(contents[-1]).hexdigest() == binding[role + "Sha256"]
         assert contents[0] != contents[1]
         profile_probe = Path(initial['profileProbePath'])
-        assert profile_probe.is_absolute() and profile_probe.parent == receipt.parent
+        assert profile_probe.is_absolute() and profile_probe.parent.samefile(receipt.parent)
         assert profile_probe.name == 'uninitialized-profile' and profile_probe.is_dir()
         assert not profile_probe.is_symlink() and list(profile_probe.iterdir()) == []
+        normalization = {'spellingChanged': str(profile_probe) != str(receipt.parent / 'uninitialized-profile'),
+                         'identityPreserved': True}
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
+                           'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                            'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
                            'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest()}
@@ -1048,7 +1053,11 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
 
 
 def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_input(entry, paths, monkeypatch):
-    calls = fake_preflight(entry, paths, monkeypatch, lambda value: {**value, "stage": "startup-ready"})
+    normalized = {}
+    def ready(value):
+        normalized.update(value['profileProbeNormalization'])
+        return {**value, 'stage': 'startup-ready'}
+    calls = fake_preflight(entry, paths, monkeypatch, ready)
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                       'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1057,6 +1066,7 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
                       "fileBindingsVerified": True,
                       'uninitializedProfileReaderVerified': True,
                       'profileProbe': uninitialized_profile(empty=True),
+                      'profileProbeNormalization': normalized,
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
                           "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
                       "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
@@ -1067,6 +1077,112 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
     assert not Path(argv[8]).parent.exists()  # Includes benign files and the owned empty directory.
     assert not paths[3].exists()
     assert paths[0].exists() and paths[1].exists()
+
+
+def preflight_directories(entry, monkeypatch, *, parent=None):
+    original = entry.tempfile.TemporaryDirectory
+    created = []
+    @contextmanager
+    def tracked(**options):
+        is_preflight = options.get('prefix') == 'native-entry-preflight-'
+        if is_preflight and parent is not None:
+            options['dir'] = parent
+        with original(**options) as temporary:
+            if is_preflight:
+                created.append(Path(temporary))
+            yield temporary
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', tracked)
+    return created
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Portable parent-alias fixture uses a POSIX symlink; native spelling proof is separate')
+def test_preflight_canonicalizes_owned_parent_spelling_without_changing_directory(entry, paths, monkeypatch, tmp_path):
+    physical = tmp_path / 'physical-scratch'
+    physical.mkdir()
+    alias = tmp_path / 'scratch-alias'
+    alias.symlink_to(physical, target_is_directory=True)
+    created = preflight_directories(entry, monkeypatch, parent=alias)
+    probes = []
+    def ready(value):
+        probe = Path(value['profileProbePath'])
+        lexical = created[0] / 'uninitialized-profile'
+        assert str(probe) != str(lexical) and probe.samefile(lexical)
+        assert probe.parent.parent == physical
+        assert value['profileProbeNormalization'] == {'spellingChanged': True, 'identityPreserved': True}
+        probes.append(probe)
+        return {**value, 'stage': 'startup-ready'}
+    calls = fake_preflight(entry, paths, monkeypatch, ready)
+    try:
+        result = entry.preflight()
+        assert result['profileProbeNormalization'] == {'spellingChanged': True, 'identityPreserved': True}
+        assert result['uninitializedProfileReaderVerified'] is True
+        assert len(calls) == len(created) == len(probes) == 1
+        assert not created[0].exists() and not probes[0].exists()
+        assert list(physical.iterdir()) == [] and not paths[3].exists()
+    finally:
+        alias.unlink()
+        physical.rmdir()
+
+
+@pytest.mark.parametrize('change', ['resolve-error', 'replacement', 'different-directory'])
+def test_preflight_refuses_resolution_or_identity_changes_before_native_helper(entry, paths, monkeypatch, change):
+    created = preflight_directories(entry, monkeypatch)
+    original_resolve = Path.resolve
+    observed = []
+    original_error = OSError(5, 'owned test resolution refusal')
+    def changed(self, *args, **kwargs):
+        if self.name != 'uninitialized-profile':
+            return original_resolve(self, *args, **kwargs)
+        observed.append(self)
+        assert kwargs == {'strict': True}
+        if change == 'resolve-error':
+            raise original_error
+        resolved = original_resolve(self, *args, **kwargs)
+        if change == 'replacement':
+            self.rename(self.with_name('original-profile'))
+            self.mkdir()
+            return resolved
+        other = self.with_name('different-profile')
+        other.mkdir()
+        return original_resolve(other, strict=True)
+    monkeypatch.setattr(Path, 'resolve', changed)
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('unexpected native helper'))
+    if change == 'resolve-error':
+        with pytest.raises(OSError) as error:
+            entry.preflight()
+        assert error.value is original_error
+    else:
+        with pytest.raises(entry.PreflightFailure) as error:
+            entry.preflight()
+        assert entry.preflight_failure(error.value) == {}
+    assert len(created) == len(observed) == 1 and not created[0].exists()
+    assert not paths[3].exists() and paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('observation', [1, 2, 3])
+@pytest.mark.parametrize('refusal', ['not-directory', 'reparse', 'missing-identity'])
+def test_preflight_requires_plain_identified_directory_at_every_observation(
+        entry, paths, monkeypatch, observation, refusal):
+    created = preflight_directories(entry, monkeypatch)
+    original_lstat = Path.lstat
+    observed = []
+    def changed(self, *args, **kwargs):
+        info = original_lstat(self, *args, **kwargs)
+        if self.name != 'uninitialized-profile':
+            return info
+        observed.append(self)
+        if len(observed) != observation:
+            return info
+        return SimpleNamespace(st_mode=stat.S_IFREG if refusal == 'not-directory' else info.st_mode,
+                               st_ino=0 if refusal == 'missing-identity' else info.st_ino,
+                               st_dev=info.st_dev, st_file_attributes=0x400 if refusal == 'reparse' else 0)
+    monkeypatch.setattr(Path, 'lstat', changed)
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('unexpected native helper'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    assert entry.preflight_failure(error.value) == {}
+    assert len(created) == 1 and not created[0].exists() and len(observed) >= observation
+    assert not paths[3].exists() and paths[0].exists() and paths[1].exists()
 
 
 @pytest.mark.parametrize("field", ["shortcut", "shortcutSha256", "executable", "executableSha256"])
