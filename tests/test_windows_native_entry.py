@@ -1210,6 +1210,23 @@ def start_target_observation(**change):
         'packageFamilyName': family, **change})
 
 
+def start_target_window_candidate(**change):
+    return {'uiaProcessId': 4684, 'controlType': 50030, 'nativeHwnd': 790,
+            'nativeOwnerPid': 2235, 'rootHwnd': 790, 'rootOwnerPid': 2235,
+            'enabled': True, 'offscreen': False, 'positiveArea': True,
+            'uiaTarget': False, 'nativeTarget': True, 'rootTarget': True,
+            'nativeRoot': True, **change}
+
+
+def start_target_windows_observation(**change):
+    return {'state': 'observed', 'failedProperty': None, 'targetPid': 2235, 'rootTotal': 12,
+            'uiaTargetMatches': 0, 'uiaTargetEnabledMatches': 0, 'uiaTargetOnscreenMatches': 0,
+            'uiaTargetPositiveAreaMatches': 0, 'uiaTargetVisibleMatches': 0,
+            'positiveNativeHwndMatches': 1, 'nativeTargetMatches': 1, 'rootTargetMatches': 1,
+            'nativeTargetRootMatches': 1, 'nativeTargetVisibleRootMatches': 1, 'candidateMatches': 1,
+            'candidatesTruncated': False, 'candidates': [start_target_window_candidate()], **change}
+
+
 def start_candidate_observation(**change):
     return {'name': 'File Explorer', 'state': 'observed', 'failedProperty': None,
             'processId': 2235, 'controlType': 50000, 'enabled': True, 'offscreen': False,
@@ -1241,7 +1258,7 @@ def start_entry(**change):
     target_family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
     return {'status': 'verified', 'ownerCheck': 'verified',
             'ownerObservation': start_owner_observation(), 'controlObservation': None,
-            'targetObservation': start_target_observation(),
+            'targetObservation': start_target_observation(), 'targetWindowObservation': None,
             'pointObservation': None,
             'owner': {'pid': 2234, 'session': 3,
                       'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
@@ -1291,6 +1308,124 @@ def test_start_entry_records_observed_uia_properties_without_a_guessed_selector(
     assert facts['control']['processId'] == facts['target']['pid'] != facts['owner']['pid']
     for field in ('runtimeId', 'rectangle', 'point'):
         assert report['startEntry']['control'][field] is not facts['control'][field]
+
+
+def test_start_target_window_diagnostics_keep_provider_and_native_mapping_separate(entry):
+    observation = start_target_windows_observation()
+    facts = start_entry(status='refused', targetWindowObservation=observation,
+                        targetWindowCount=0, target=None, targetObservation=None, targetVerified=False,
+                        matches=None, control=None, controlVerified=False,
+                        pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_target_windows_observation(observation) and entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts})['startEntry']
+    assert retained == facts and retained['targetWindowObservation'] is not observation
+    assert retained['targetWindowObservation']['candidates'] is not observation['candidates']
+    row = retained['targetWindowObservation']['candidates'][0]
+    assert row is not observation['candidates'][0]
+    assert row['uiaProcessId'] != row['nativeOwnerPid'] == row['rootOwnerPid'] == observation['targetPid']
+    assert not row['uiaTarget'] and row['nativeTarget'] and row['rootTarget'] and row['nativeRoot']
+    assert retained['target'] is None and retained['control'] is None and not retained['targetVerified']
+
+
+@pytest.mark.parametrize('provider_pid', [0, 4684])
+def test_start_target_window_diagnostics_allow_unqualified_provider_pid(entry, provider_pid):
+    observation = start_target_windows_observation(candidates=[start_target_window_candidate(uiaProcessId=provider_pid)])
+    assert entry._start_target_windows_observation(observation)
+
+
+def test_start_target_window_diagnostics_do_not_borrow_a_native_handle_for_uia_match(entry):
+    row = start_target_window_candidate(uiaProcessId=2235, nativeHwnd=0, nativeOwnerPid=0,
+        rootHwnd=0, rootOwnerPid=0, uiaTarget=True, nativeTarget=False, rootTarget=False, nativeRoot=False)
+    observation = start_target_windows_observation(candidates=[row], **{
+        key: 1 if key.startswith('uiaTarget') or key == 'candidateMatches' else 0
+        for key in start_target_windows_observation() if key.endswith('Matches')})
+    assert entry._start_target_windows_observation(observation)
+    for field in ('nativeOwnerPid', 'rootHwnd', 'rootOwnerPid'):
+        forged = {**observation, 'candidates': [{**row, field: 2235}]}
+        assert not entry._start_target_windows_observation(forged)
+
+
+def test_start_target_window_diagnostics_keep_eight_rows_and_the_complete_candidate_count(entry):
+    observation = start_target_windows_observation(candidates=[start_target_window_candidate(
+        nativeHwnd=790 + n, rootHwnd=790 + n) for n in range(8)], candidatesTruncated=True, **{
+        key: 0 if key.startswith('uiaTarget') else 9
+        for key in start_target_windows_observation() if key.endswith('Matches')})
+    assert entry._start_target_windows_observation(observation)
+    for change in ({'candidatesTruncated': False}, {'candidateMatches': 8},
+                   {'candidates': observation['candidates'][:7]},
+                   {'candidates': observation['candidates'] + [start_target_window_candidate()]}):
+        assert not entry._start_target_windows_observation({**observation, **change})
+
+
+@pytest.mark.parametrize('root_total,positive_handles', [(0, 0), (12, 3)])
+def test_start_target_window_diagnostics_keep_empty_selection_without_inventing_candidates(
+        entry, root_total, positive_handles):
+    observation = start_target_windows_observation(rootTotal=root_total, candidates=[], **{
+        key: positive_handles if key == 'positiveNativeHwndMatches' else 0
+        for key in start_target_windows_observation() if key.endswith('Matches')})
+    assert entry._start_target_windows_observation(observation)
+
+
+@pytest.mark.parametrize('state,failed_property', [('observing', None)] + [
+    ('unreadable', name) for name in ('provider-process', 'control-type', 'native-window', 'native-owner',
+                                    'root-handle', 'root-owner', 'enabled', 'offscreen', 'rectangle')])
+def test_start_target_window_incomplete_read_keeps_counts_unknown(entry, state, failed_property):
+    observation = start_target_windows_observation(state=state, failedProperty=failed_property,
+        candidates=[], **{key: None for key in start_target_windows_observation() if key.endswith('Matches')})
+    assert entry._start_target_windows_observation(observation)
+    assert not entry._start_target_windows_observation({**observation, 'uiaTargetMatches': 0})
+
+
+@pytest.mark.parametrize('field,value', [
+    ('state', 'PRIVATE'), ('state', []), ('failedProperty', 'PRIVATE'), ('failedProperty', 'native-owner'),
+    ('targetPid', 0), ('targetPid', True), ('targetPid', 2 ** 32),
+    ('rootTotal', -1), ('rootTotal', 4097), ('rootTotal', True),
+    ('candidateMatches', 0), ('candidateMatches', 2), ('candidateMatches', None),
+    ('uiaTargetMatches', True), ('uiaTargetMatches', 13),
+    ('uiaTargetEnabledMatches', 1), ('uiaTargetOnscreenMatches', 1),
+    ('uiaTargetPositiveAreaMatches', 1), ('uiaTargetVisibleMatches', 1),
+    ('positiveNativeHwndMatches', 0), ('nativeTargetMatches', 0), ('rootTargetMatches', 0),
+    ('nativeTargetRootMatches', 0), ('nativeTargetVisibleRootMatches', 2),
+    ('candidatesTruncated', 1), ('candidatesTruncated', True), ('candidates', None),
+    ('title', 'PRIVATE'), ('image', 'PRIVATE'),
+])
+def test_start_target_window_summary_rejects_unknown_unbounded_or_inconsistent_facts(entry, field, value):
+    observation = start_target_windows_observation(**{field: value})
+    facts = start_entry(targetWindowObservation=observation)
+    assert not entry._start_target_windows_observation(observation)
+    assert not entry._start_facts(facts) and entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('field,value', [
+    ('uiaProcessId', -1), ('uiaProcessId', True), ('uiaProcessId', 2 ** 32),
+    ('controlType', 49999), ('controlType', 51000), ('controlType', True),
+    ('nativeHwnd', -1), ('nativeHwnd', 2 ** 64), ('nativeHwnd', True),
+    ('nativeOwnerPid', -1), ('nativeOwnerPid', 2 ** 32),
+    ('rootHwnd', -1), ('rootHwnd', 2 ** 64),
+    ('rootOwnerPid', -1), ('rootOwnerPid', 2 ** 32),
+    ('enabled', 1), ('offscreen', None), ('positiveArea', 'true'),
+    ('uiaTarget', True), ('nativeTarget', False), ('rootTarget', False), ('nativeRoot', False),
+    ('name', 'PRIVATE'), ('image', 'PRIVATE'), ('title', 'PRIVATE'),
+])
+def test_start_target_window_candidate_rejects_private_unbounded_or_forged_mapping(entry, field, value):
+    observation = start_target_windows_observation(candidates=[start_target_window_candidate(**{field: value})])
+    assert not entry._start_target_windows_observation(observation)
+
+
+def test_start_target_window_candidate_requires_a_relation_to_the_exact_target(entry):
+    row = start_target_window_candidate(nativeOwnerPid=999, rootOwnerPid=999,
+                                       nativeTarget=False, rootTarget=False)
+    observation = start_target_windows_observation(candidates=[row], nativeTargetMatches=0,
+        rootTargetMatches=0, nativeTargetRootMatches=0, nativeTargetVisibleRootMatches=0)
+    assert not entry._start_target_windows_observation(observation)
+
+
+@pytest.mark.parametrize('scope,field', [(None, field) for field in start_target_windows_observation()] + [
+    ('candidate', field) for field in start_target_window_candidate()])
+def test_start_target_window_diagnostics_require_the_closed_record(entry, scope, field):
+    observation = start_target_windows_observation()
+    del (observation if scope is None else observation['candidates'][0])[field]
+    assert not entry._start_target_windows_observation(observation)
 
 
 def test_start_point_observation_keeps_a_distinct_target_as_diagnostics_only(entry):
@@ -1691,7 +1826,7 @@ def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refus
 
 
 def test_start_target_is_independently_discovered_and_rechecks_its_native_root(entry):
-    target = entry.START_ENTRY.split('function StartTarget(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    target = entry.START_ENTRY.split('function StartTarget(', 1)[1].split('function ObserveStartTargets(', 1)[0]
     assert '[void](StartOwner $foreground)' in target
     assert target.index('$listed=@(Get-Process -ErrorAction Stop)') < target.index('Where-Object')
     assert "ProcessName -ieq 'StartMenuExperienceHost'" in target
@@ -1723,6 +1858,36 @@ def test_start_target_is_independently_discovered_and_rechecks_its_native_root(e
     assert not re.search(r'FromPoint|WindowFromPoint|750|290|EnumWindows|EnumChildWindows|'
                          r'NativeProcesses|binding\.executable|\b(?:Click|Act|Wait)\b|SendInput|\.Invoke\(|'
                          r'\.SetFocus\(|SetForegroundWindow', target)
+
+
+def test_start_target_window_diagnostic_reuses_the_original_enumeration_without_admission_changes(entry):
+    source = entry.START_ENTRY
+    target = source.split('function StartTarget(', 1)[1].split('function ObserveStartTargets(', 1)[0]
+    observe = source.split('function ObserveStartTargets(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    assert source.count('ObserveStartTargets $windows $target') == 1
+    assert target.count('$root.FindAll($children,$all)') == 1
+    positions = [target.index(statement) for statement in (
+        '$windows=@($root.FindAll($children,$all))', 'Need ($windows.Count -le 4096)',
+        'ObserveStartTargets $windows $target',
+        '$matches=@($windows | Where-Object {$_.Current.ProcessId -eq $target.pid -and (Visible $_)})',
+        '$r.startEntry.targetWindowCount=$matches.Count; Save', 'Need ($matches.Count -eq 1)')]
+    assert positions == sorted(positions)
+    assert 'foreach($node in $windows)' in observe
+    assert 'if($uiaTarget -or $nativeTarget -or $rootTarget)' in observe
+    assert 'if($nativeTarget -and $rootTarget -and $nativeRoot)' in observe
+    assert '$o.candidates.Count -lt 8' in observe and '$o.candidatesTruncated=$true' in observe
+    assert "$o.state='unreadable'; $o.failedProperty=$property" in observe
+    assert 'foreach($key in $counts) { $o.$key=$null }' in observe
+    assert not re.search(r'\.FindAll\(|Get-Process|FromPoint|WindowFromPoint|'
+                         r'TryGetClickablePoint|GetCurrentPattern|\.Invoke\(|\.SetFocus\(|'
+                         r'\b(?:Need|Refuse|Stage|StartCheck|Act|Click|Wait)\b|SendInput|Start-Sleep|'
+                         r'\$c\.Name|AutomationId|GetRuntimeId|PackageIdentity|\bIdentity\b', observe)
+    assert not re.search(r'ownerVerified|targetVerified|controlVerified|pointOwnerVerified|identityRechecked|'
+                         r'\$r\.inputs|\$r\.startEntry\.(?:target|targetWindowCount|matches|control)=', observe)
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    launch = source.split('function StartExplorer {', 1)[1]
+    assert control.index('$r.startEntry.targetWindowObservation=$null') < control.index('$target=StartTarget $owner')
+    assert 'targetWindowObservation=$null' in launch
 
 
 def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_selection(entry):
@@ -3002,6 +3167,52 @@ def test_start_target_refusal_keeps_diagnostics_without_sixth_input_or_readiness
     assert report['startEntry']['ownerVerified'] and not report['startEntry']['targetVerified']
     assert report['startEntry']['target'] is None and report['startEntry']['control'] is None
     assert len(report['privacyInputs']) == 5 and 'explorerAdmission' not in report
+    assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('forged_input', [False, True])
+def test_start_target_window_diagnostics_survive_refusal_but_never_admit_input(
+        entry, paths, monkeypatch, forged_input):
+    observation = start_target_windows_observation()
+    facts = start_entry(status='refused', ownerCheck='target-windows',
+        targetWindowObservation=observation, targetWindowCount=0, target=None,
+        targetObservation=None, targetVerified=False, matches=None, control=None,
+        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    if forged_input:
+        inputs.append(start_input())
+    admission = explorer_admission(inputStatus='sent' if forged_input else 'not-started', priorWindowCount=0,
+        observations=0, explorerForegroundObservations=0, lastForegroundIsExplorer=None,
+        lastForegroundWasPresent=None, lastForegroundRole=None, lastForegroundIntegrity=None,
+        lastShellWindowCount=None, lastMatchingShellWindows=None, newShellWindowCount=None,
+        verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown', admitted=False)
+
+    def outcome(initial):
+        failed = preflight_ready(initial, stage='preflight-open-explorer' if forged_input else
+            'privacy-acceptAfter-image', inputs=inputs, startEntry=facts, explorerAdmission=admission)
+        if forged_input:
+            complete = {**failed, 'startEntry': start_entry(targetWindowObservation=observation)}
+            receipt = SimpleNamespace(open=lambda mode: io.BytesIO(json.dumps(complete).encode()))
+            # The same input/admission envelope is accepted with actual guards;
+            # diagnostic native mappings cannot replace those missing guards.
+            assert entry._preflight_observation(receipt, initial) == complete
+        return failed
+
+    calls = fake_preflight(entry, paths, monkeypatch, outcome, code=1,
+        stdout=diagnostic(stage='process-image', refusalReason='start-target-not-unique'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    if forged_input:
+        assert report['receiptProjection'] == 'binding-or-shape' and 'startEntry' not in report
+        assert 'explorerAdmission' not in report
+    else:
+        assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+        assert report['failure']['refusalReason'] == 'start-target-not-unique'
+        assert len(report['privacyInputs']) == 5
+        assert report['startEntry']['target'] is None and not report['startEntry']['targetVerified']
+        assert report['explorerAdmission'] == admission
     assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
     assert len(calls) == 1 and not paths[3].exists()
 

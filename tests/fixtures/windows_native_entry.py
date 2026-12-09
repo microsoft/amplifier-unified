@@ -1118,6 +1118,7 @@ function StartTarget($foreground) {
   StartCheck 'target-windows'
   $windows=@($root.FindAll($children,$all))
   Need ($windows.Count -le 4096) 'start-target-unverified'
+  ObserveStartTargets $windows $target
   $matches=@($windows | Where-Object {$_.Current.ProcessId -eq $target.pid -and (Visible $_)})
   $r.startEntry.targetWindowCount=$matches.Count; Save
   Need ($matches.Count -eq 1) 'start-target-not-unique'
@@ -1139,6 +1140,77 @@ function StartTarget($foreground) {
           $target.packageFamilyName -ceq $r.startEntry.target.packageFamilyName) 'start-target-changed'
   }
   $target
+}
+function ObserveStartTargets($windows,$target) {
+  # Reuse the selector's one shallow enumeration. These facts never select a
+  # target, substitute a provider identity, or authorize input.
+  $counts=@('uiaTargetMatches','uiaTargetEnabledMatches','uiaTargetOnscreenMatches',
+    'uiaTargetPositiveAreaMatches','uiaTargetVisibleMatches','positiveNativeHwndMatches',
+    'nativeTargetMatches','rootTargetMatches','nativeTargetRootMatches',
+    'nativeTargetVisibleRootMatches','candidateMatches')
+  $o=[pscustomobject]@{state='observing'; failedProperty=$null; targetPid=$target.pid
+    rootTotal=$windows.Count; candidatesTruncated=$false; candidates=@()}
+  foreach($key in $counts) { $o | Add-Member -NotePropertyName $key -NotePropertyValue $null }
+  $r.startEntry.targetWindowObservation=$o; Save
+  $property='provider-process'
+  try {
+    foreach($key in $counts) { $o.$key=0 }
+    foreach($node in $windows) {
+      $property='provider-process'; $c=$node.Current; $provider=$c.ProcessId
+      if($provider -lt 0) { throw [InvalidOperationException]::new() }
+      $property='control-type'; $type=$c.ControlType.Id
+      if($type -lt 50000 -or $type -ge 51000) { throw [InvalidOperationException]::new() }
+      $property='native-window'; $hwnd=[long]$c.NativeWindowHandle
+      if($hwnd -lt 0) { throw [InvalidOperationException]::new() }
+      [uint32]$nativePid=0; [uint32]$rootPid=0; [long]$top=0
+      if($hwnd -gt 0) {
+        $property='native-owner'
+        [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$nativePid)
+        $property='root-handle'; $top=[EntryInput]::GetAncestor([IntPtr]$hwnd,2).ToInt64()
+        if($top -lt 0) { throw [InvalidOperationException]::new() }
+        if($top -gt 0) {
+          $property='root-owner'
+          [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$top,[ref]$rootPid)
+        }
+      }
+      $property='enabled'; $enabled=$c.IsEnabled
+      $property='offscreen'; $offscreen=$c.IsOffscreen
+      $property='rectangle'; $rect=$c.BoundingRectangle
+      $area=$rect.Width -gt 0 -and $rect.Height -gt 0
+      $visible=$enabled -and !$offscreen -and $area
+      $uiaTarget=$provider -eq $target.pid
+      $nativeTarget=$hwnd -gt 0 -and $nativePid -eq $target.pid
+      $rootTarget=$top -gt 0 -and $rootPid -eq $target.pid
+      $nativeRoot=$hwnd -gt 0 -and $top -eq $hwnd
+      if($uiaTarget) {
+        $o.uiaTargetMatches++
+        if($enabled) { $o.uiaTargetEnabledMatches++ }
+        if(!$offscreen) { $o.uiaTargetOnscreenMatches++ }
+        if($area) { $o.uiaTargetPositiveAreaMatches++ }
+        if($visible) { $o.uiaTargetVisibleMatches++ }
+      }
+      if($hwnd -gt 0) { $o.positiveNativeHwndMatches++ }
+      if($nativeTarget) { $o.nativeTargetMatches++ }
+      if($rootTarget) { $o.rootTargetMatches++ }
+      if($nativeTarget -and $rootTarget -and $nativeRoot) {
+        $o.nativeTargetRootMatches++
+        if($visible) { $o.nativeTargetVisibleRootMatches++ }
+      }
+      if($uiaTarget -or $nativeTarget -or $rootTarget) {
+        $o.candidateMatches++
+        if($o.candidates.Count -lt 8) {
+          $o.candidates+=@([pscustomobject]@{uiaProcessId=$provider; controlType=$type
+            nativeHwnd=$hwnd; nativeOwnerPid=$nativePid; rootHwnd=$top; rootOwnerPid=$rootPid
+            enabled=$enabled; offscreen=$offscreen; positiveArea=$area
+            uiaTarget=$uiaTarget; nativeTarget=$nativeTarget; rootTarget=$rootTarget; nativeRoot=$nativeRoot})
+        } else { $o.candidatesTruncated=$true }
+      }
+    }
+    $o.state='observed'
+  } catch {
+    $o.state='unreadable'; $o.failedProperty=$property
+    foreach($key in $counts) { $o.$key=$null }
+  } finally { Save }
 }
 function ObserveStartControls($nodes) {
   $o=$r.startEntry.controlObservation
@@ -1259,6 +1331,7 @@ function StartControl($owner) {
   $r.startEntry.targetVerified=$false; $r.startEntry.controlVerified=$false
   $r.startEntry.pointOwnerVerified=$false; $r.startEntry.identityRechecked=$false
   $r.startEntry.targetProcessCount=$null; $r.startEntry.targetWindowCount=$null; $r.startEntry.targetObservation=$null
+  $r.startEntry.targetWindowObservation=$null
   $r.startEntry.matches=$null; $r.startEntry.controlObservation=$null
   $target=StartTarget $owner
   if($null -eq $r.startEntry.target) {
@@ -1327,6 +1400,7 @@ function StartExplorer {
     status='observing'; owner=$null; matches=$null; control=$null
     ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null; pointObservation=$null
     target=$null; targetObservation=$null; targetProcessCount=$null; targetWindowCount=$null
+    targetWindowObservation=$null
     ownerVerified=$false; targetVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
@@ -1840,6 +1914,97 @@ def _start_owner_observation(value):
             if value['packageStatus'] == 'packaged' else all(name is None for name in names))
 
 
+START_TARGET_WINDOW_COUNTS = (
+    'uiaTargetMatches', 'uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches',
+    'uiaTargetPositiveAreaMatches', 'uiaTargetVisibleMatches', 'positiveNativeHwndMatches',
+    'nativeTargetMatches', 'rootTargetMatches', 'nativeTargetRootMatches',
+    'nativeTargetVisibleRootMatches', 'candidateMatches')
+START_TARGET_WINDOW_FAILURES = {
+    'provider-process', 'control-type', 'native-window', 'native-owner', 'root-handle',
+    'root-owner', 'enabled', 'offscreen', 'rectangle'}
+
+
+def _start_target_windows_observation(value):
+    """Shallow UIA/native ownership diagnostics; never substitute target authority."""
+    if (not isinstance(value, dict) or set(value) != {
+            'state', 'failedProperty', 'targetPid', 'rootTotal', 'candidatesTruncated',
+            'candidates', *START_TARGET_WINDOW_COUNTS}
+            or value['state'] not in ('observing', 'observed', 'unreadable')
+            or value['failedProperty'] is not None and (not isinstance(value['failedProperty'], str)
+                or value['failedProperty'] not in START_TARGET_WINDOW_FAILURES)
+            or type(value['targetPid']) is not int or not 0 < value['targetPid'] < 2**32
+            or type(value['rootTotal']) is not int or not 0 <= value['rootTotal'] <= 4096
+            or any(value[k] is not None and (type(value[k]) is not int
+                or not 0 <= value[k] <= value['rootTotal']) for k in START_TARGET_WINDOW_COUNTS)
+            or type(value['candidatesTruncated']) is not bool
+            or not isinstance(value['candidates'], list)
+            or len(value['candidates']) > min(8, value['rootTotal'])):
+        return False
+    flags = ('enabled', 'offscreen', 'positiveArea', 'uiaTarget', 'nativeTarget', 'rootTarget', 'nativeRoot')
+    for candidate in value['candidates']:
+        if (not isinstance(candidate, dict) or set(candidate) != {
+                'uiaProcessId', 'controlType', 'nativeHwnd', 'nativeOwnerPid', 'rootHwnd', 'rootOwnerPid', *flags}
+                or any(type(candidate[k]) is not int or not 0 <= candidate[k] < limit for k, limit in (
+                    ('uiaProcessId', 2**32), ('nativeOwnerPid', 2**32), ('rootOwnerPid', 2**32),
+                    ('nativeHwnd', 2**64), ('rootHwnd', 2**64)))
+                or type(candidate['controlType']) is not int or not 50000 <= candidate['controlType'] < 51000
+                or any(type(candidate[k]) is not bool for k in flags)):
+            return False
+        hwnd, top = candidate['nativeHwnd'], candidate['rootHwnd']
+        if (candidate['uiaTarget'] != (candidate['uiaProcessId'] == value['targetPid'])
+                or candidate['nativeTarget'] != (hwnd > 0 and candidate['nativeOwnerPid'] == value['targetPid'])
+                or candidate['rootTarget'] != (top > 0 and candidate['rootOwnerPid'] == value['targetPid'])
+                or candidate['nativeRoot'] != (hwnd > 0 and top == hwnd)
+                or not any(candidate[k] for k in ('uiaTarget', 'nativeTarget', 'rootTarget'))
+                or hwnd == 0 and any(candidate[k] != 0 for k in ('nativeOwnerPid', 'rootHwnd', 'rootOwnerPid'))
+                or top == 0 and candidate['rootOwnerPid'] != 0):
+            return False
+    if value['state'] != 'observed':
+        if any(value[k] is not None for k in START_TARGET_WINDOW_COUNTS):
+            return False
+        if value['state'] == 'unreadable':
+            return value['failedProperty'] is not None and (
+                not value['candidatesTruncated'] or len(value['candidates']) == 8 and value['rootTotal'] > 8)
+        return value['failedProperty'] is None and not value['candidates'] and not value['candidatesTruncated']
+    if value['failedProperty'] is not None or any(value[k] is None for k in START_TARGET_WINDOW_COUNTS):
+        return False
+    uia = value['uiaTargetMatches']
+    native = value['nativeTargetMatches']
+    roots = value['rootTargetMatches']
+    count = value['candidateMatches']
+    if (any(value[k] > uia for k in ('uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches',
+                                    'uiaTargetPositiveAreaMatches', 'uiaTargetVisibleMatches'))
+            or value['uiaTargetVisibleMatches'] > min(value[k] for k in (
+                'uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches', 'uiaTargetPositiveAreaMatches'))
+            or max(native, roots) > value['positiveNativeHwndMatches']
+            or value['nativeTargetRootMatches'] > min(native, roots)
+            or value['nativeTargetVisibleRootMatches'] > value['nativeTargetRootMatches']
+            or not max(uia, native, roots) <= count <= uia + native + roots
+            or len(value['candidates']) != min(count, 8)
+            or value['candidatesTruncated'] != (count > 8)):
+        return False
+    observed = dict.fromkeys(START_TARGET_WINDOW_COUNTS, 0)
+    for candidate in value['candidates']:
+        visible = candidate['enabled'] and not candidate['offscreen'] and candidate['positiveArea']
+        if candidate['uiaTarget']:
+            observed['uiaTargetMatches'] += 1
+            observed['uiaTargetEnabledMatches'] += candidate['enabled']
+            observed['uiaTargetOnscreenMatches'] += not candidate['offscreen']
+            observed['uiaTargetPositiveAreaMatches'] += candidate['positiveArea']
+            observed['uiaTargetVisibleMatches'] += visible
+        observed['positiveNativeHwndMatches'] += candidate['nativeHwnd'] > 0
+        observed['nativeTargetMatches'] += candidate['nativeTarget']
+        observed['rootTargetMatches'] += candidate['rootTarget']
+        if candidate['nativeTarget'] and candidate['rootTarget'] and candidate['nativeRoot']:
+            observed['nativeTargetRootMatches'] += 1
+            observed['nativeTargetVisibleRootMatches'] += visible
+        observed['candidateMatches'] += 1
+    # Positive handles also count noncandidates, so their total may be larger.
+    return all(observed[k] <= value[k] and (value['candidatesTruncated']
+               or k == 'positiveNativeHwndMatches' or observed[k] == value[k])
+               for k in START_TARGET_WINDOW_COUNTS)
+
+
 START_CONTROL_COUNTS = ('nameMatches', 'enabledMatches', 'onscreenMatches', 'positiveAreaMatches',
                         'visibleMatches', 'invokeMatches', 'actionableMatches')
 START_CONTROL_FAILURES = {'enumeration', 'name', 'properties', 'invoke'}
@@ -1935,12 +2100,13 @@ def _start_facts(value):
     flags = ('ownerVerified', 'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
     if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
                                                     'ownerCheck', 'ownerObservation', 'controlObservation',
-                                                    'pointObservation', 'target', 'targetObservation',
+                                                    'pointObservation', 'target', 'targetObservation', 'targetWindowObservation',
                                                     'targetProcessCount', 'targetWindowCount', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
             or value['targetObservation'] is not None and not _start_owner_observation(value['targetObservation'])
+            or value['targetWindowObservation'] is not None and not _start_target_windows_observation(value['targetWindowObservation'])
             or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
             or value['pointObservation'] is not None and not _start_point_observation(value['pointObservation'])
             or any(type(value[k]) is not bool for k in flags)
@@ -2115,6 +2281,9 @@ def _closed_diagnostics(value):
             'target': dict(start['target']) if start['target'] is not None else None,
             'ownerObservation': dict(start['ownerObservation']) if start['ownerObservation'] is not None else None,
             'targetObservation': dict(start['targetObservation']) if start['targetObservation'] is not None else None,
+            'targetWindowObservation': {**start['targetWindowObservation'], 'candidates': [
+                dict(c) for c in start['targetWindowObservation']['candidates']]
+                } if start['targetWindowObservation'] is not None else None,
             'controlObservation': {**start['controlObservation'], 'candidates': [
                 dict(c)
                 for c in start['controlObservation']['candidates']]} if start['controlObservation'] is not None else None,
