@@ -392,16 +392,25 @@ def owned_spec(xml: str, sid: str, data_dir=None) -> TaskSpec:
 # Exact XML is rechecked on the live task immediately before each mutation.
 _SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
+try { [Console]::Error.WriteLine('amplifier-scheduler:entered') } catch {}
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try { [Console]::Error.WriteLine('amplifier-scheduler:streams-ready') } catch {}
 try {
-    $p = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    $request = [Console]::In.ReadToEnd()
+    try { [Console]::Error.WriteLine('amplifier-scheduler:input-read') } catch {}
+    $p = $request | ConvertFrom-Json
+    try { [Console]::Error.WriteLine('amplifier-scheduler:input-decoded') } catch {}
     if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $p.sid) {
         throw 'Owner SID mismatch'
     }
+    try { [Console]::Error.WriteLine('amplifier-scheduler:owner-verified') } catch {}
     $scheduler = New-Object -ComObject 'Schedule.Service'
+    try { [Console]::Error.WriteLine('amplifier-scheduler:com-created') } catch {}
     $scheduler.Connect()
+    try { [Console]::Error.WriteLine('amplifier-scheduler:connected') } catch {}
     $folder = $scheduler.GetFolder('\')
+    try { [Console]::Error.WriteLine('amplifier-scheduler:folder-read') } catch {}
     $task = $null
     try { $task = $folder.GetTask($p.name) }
     catch {
@@ -409,6 +418,7 @@ try {
         while ($null -ne $failure.InnerException) { $failure = $failure.InnerException }
         if ($failure.HResult -ne -2147024894) { throw }
     }
+    try { [Console]::Error.WriteLine('amplifier-scheduler:task-read') } catch {}
     if ($p.op -ne 'query') {
         if ($null -eq $p.previous) {
             if ($null -ne $task) { throw 'Task appeared; reconcile before retrying' }
@@ -439,14 +449,25 @@ try {
         }
     }
     if ($null -eq $task) {
-        @{exists=$false} | ConvertTo-Json -Compress
+        $snapshot = @{exists=$false}
     } else {
         $xml = $task.Xml
+        try { [Console]::Error.WriteLine('amplifier-scheduler:xml-read') } catch {}
         if ($xml.Length -gt 131072) { throw 'Task XML is too large' }
-        @{exists=$true; xml=$xml; state=[int]$task.State;
-          lastResult=[long]$task.LastTaskResult; instances=[int]($task.GetInstances(0).Count)} |
-            ConvertTo-Json -Compress
+        # Keep the written field order explicit; hashtable evaluation order was
+        # not an established ordering guarantee for these separate COM reads.
+        $taskState = [int]$task.State
+        try { [Console]::Error.WriteLine('amplifier-scheduler:state-read') } catch {}
+        $lastResult = [long]$task.LastTaskResult
+        try { [Console]::Error.WriteLine('amplifier-scheduler:last-result-read') } catch {}
+        $instanceCount = [int]($task.GetInstances(0).Count)
+        try { [Console]::Error.WriteLine('amplifier-scheduler:instances-read') } catch {}
+        $snapshot = @{exists=$true; xml=$xml; state=$taskState;
+          lastResult=$lastResult; instances=$instanceCount}
     }
+    try { [Console]::Error.WriteLine('amplifier-scheduler:snapshot-complete') } catch {}
+    $snapshot | ConvertTo-Json -Compress
+    try { [Console]::Error.WriteLine('amplifier-scheduler:serialized') } catch {}
 } catch {
     # No localized/secret-bearing error dump on the protocol channel.
     @{error='Task Scheduler operation failed; policy, identity or definition needs attention';
@@ -454,6 +475,32 @@ try {
     exit 1
 }
 """
+
+
+_SCHEDULER_PROGRESS_STAGES = (
+    "entered", "streams-ready", "input-read", "input-decoded", "owner-verified",
+    "com-created", "connected", "folder-read", "task-read", "xml-read", "state-read",
+    "last-result-read", "instances-read", "snapshot-complete", "serialized",
+)
+_SCHEDULER_PROGRESS_LINES = {
+    ("amplifier-scheduler:" + stage).encode("ascii"): stage
+    for stage in _SCHEDULER_PROGRESS_STAGES
+}
+
+
+def _scheduler_progress(stderr) -> tuple[str, ...]:
+    """Read only complete fixed markers from the existing bounded capture prefix."""
+    if type(stderr) is str:
+        stderr = stderr[:4096].encode("utf-8", errors="replace")
+    elif type(stderr) is not bytes:
+        return ()
+    # All fixed writes fit comfortably here. Ignore any incomplete final line, even
+    # when truncating, and never return arbitrary child stderr or repeat a stage.
+    return tuple(dict.fromkeys(
+        _SCHEDULER_PROGRESS_LINES[line.removesuffix(b"\r")]
+        for line in stderr[:4096].split(b"\n")[:-1]
+        if line.removesuffix(b"\r") in _SCHEDULER_PROGRESS_LINES
+    ))
 
 
 def _powershell() -> str:
@@ -471,6 +518,7 @@ def _powershell() -> str:
 
 def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require_stopped=False) -> dict:
     detail = "scheduler-setup"
+    result = None
     try:
         if _owner() != sid:
             raise WindowsServiceError("The task owner does not match the process token.")
@@ -520,6 +568,14 @@ def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require
             raise WindowsServiceError("Task Scheduler returned an invalid task observation; reconcile status.")
         return value
     except Exception as error:
+        if isinstance(error, WindowsServiceError):
+            try:
+                stderr = (error.__cause__.stderr
+                          if isinstance(error.__cause__, subprocess.TimeoutExpired)
+                          else getattr(result, "stderr", None))
+                error._scheduler_progress = _scheduler_progress(stderr)
+            except Exception:
+                pass  # Optional progress must not replace the original refusal.
         _definition_failure(error, detail)
         raise
 

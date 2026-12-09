@@ -27,7 +27,7 @@ on:
   workflow_dispatch:
     inputs:
       task_entry_only:
-        description: Diagnose one candidate ARM task start with the exact retained .142.8 runtime (no installer journey)
+        description: Compare one console/windowless Scheduler query using the original .142.8 ARM core (no installation)
         type: boolean
         default: false
       online_installer:
@@ -88,14 +88,12 @@ permissions:
 jobs:
   arm-task-entry:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.task_entry_only }}
-    name: One unpublished candidate ARM task start (retained .142.8 runtime)
+    name: Paired ARM Scheduler queries (original .142.8 core)
     runs-on: windows-11-arm
-    timeout-minutes: 45
+    timeout-minutes: 22
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
-      UV_PYTHON_DOWNLOADS: never
-      UV_LINK_MODE: copy
       AMPLIFIER_ARM_TASK_ENTRY_ON_THIS_RUNNER: '1'
     steps:
       - name: Refuse combined installation modes before any preparation
@@ -119,17 +117,15 @@ jobs:
         with:
           python-version: '3.13'
           architecture: arm64
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        timeout-minutes: 2
-      - name: Compose the candidate and record one ordinary task start
-        timeout-minutes: 20
+      - name: Reuse the pinned core and compare two same-account task queries
+        timeout-minutes: 5
         shell: pwsh
         run: |
           python -I -B tests/fixtures/windows_logon_host_probe.py task-entry
-          if ($LASTEXITCODE -ne 0) { throw 'The candidate task-entry diagnostic failed; retain its first result.' }
+          if ($LASTEXITCODE -ne 0) { throw 'The Scheduler query diagnostic failed; retain each first result.' }
       - name: Remove only the exact owned task and settled diagnostic files
         if: always()
-        timeout-minutes: 8
+        timeout-minutes: 3
         shell: pwsh
         run: |
           python -I -B tests/fixtures/windows_logon_host_probe.py task-cleanup

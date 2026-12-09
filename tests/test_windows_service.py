@@ -803,25 +803,160 @@ def test_current_process_never_uses_environment_or_engine_pid_as_proof(monkeypat
         service.managed_restart_command()
 
 
-def test_bridge_uses_static_encoded_script_and_json_stdin_not_interpolation(monkeypatch):
+def test_bridge_uses_static_encoded_script_and_json_stdin_not_interpolation(monkeypatch, capsys):
     calls = []
     monkeypatch.setattr(service, "_owner", lambda: SID)
     monkeypatch.setattr(service, "_powershell", lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
     xml = service.task_xml(spec(workspace=r"C:\Work\café ' $() & 项目"))
+    value = {"exists": True, "xml": xml, "state": 3, "instances": 0}
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
-        return SimpleNamespace(returncode=0, stdout=json.dumps(
-            {"exists": True, "xml": xml, "state": 3, "instances": 0}).encode(), stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(),
+                               stderr=b"amplifier-scheduler:serialized\nprivate child stderr\n")
     monkeypatch.setattr(service.subprocess, "run", run)
-    service._scheduler("create", SID, xml=xml)
+    assert service._scheduler("create", SID, xml=xml) == value
     argv, kwargs = calls[0]
     assert base64.b64decode(argv[-1]).decode("utf-16-le") == service._SCRIPT
     assert xml not in " ".join(argv)
     assert json.loads(kwargs["input"])["xml"] == xml
     assert kwargs["shell"] is False and kwargs["timeout"] == 20
+    assert kwargs["capture_output"] is True and kwargs["check"] is False
+    assert kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
     assert "-NoProfile" in argv and "-NonInteractive" in argv
     assert "RegisterTask($p.name, $p.xml, 2, $p.sid, $null, 3, $null)" in service._SCRIPT
     assert "$task.Xml -cne $p.previous" in service._SCRIPT
+    assert capsys.readouterr() == ("", "")
+
+
+def test_scheduler_script_progress_is_fixed_guarded_stderr_at_existing_boundaries():
+    stages = (
+        "entered", "streams-ready", "input-read", "input-decoded", "owner-verified",
+        "com-created", "connected", "folder-read", "task-read", "xml-read", "state-read",
+        "last-result-read", "instances-read", "snapshot-complete", "serialized",
+    )
+    lines = [line.strip() for line in service._SCRIPT.splitlines() if "WriteLine" in line]
+    assert lines == [
+        "try { [Console]::Error.WriteLine('amplifier-scheduler:" + stage + "') } catch {}"
+        for stage in stages
+    ]
+    # A marker means only its preceding step completed. In particular, neither
+    # COM construction nor Connect nor snapshot field reads mean JSON was sent.
+    boundaries = (
+        "amplifier-scheduler:entered", "[Console]::InputEncoding =",
+        "[Console]::OutputEncoding =", "amplifier-scheduler:streams-ready",
+        "$request = [Console]::In.ReadToEnd()", "amplifier-scheduler:input-read",
+        "$p = $request | ConvertFrom-Json",
+        "amplifier-scheduler:input-decoded", "throw 'Owner SID mismatch'",
+        "amplifier-scheduler:owner-verified", "New-Object -ComObject 'Schedule.Service'",
+        "amplifier-scheduler:com-created", "$scheduler.Connect()",
+        "amplifier-scheduler:connected", "$scheduler.GetFolder('\\')",
+        "amplifier-scheduler:folder-read", "$folder.GetTask($p.name)",
+        "amplifier-scheduler:task-read", "$xml = $task.Xml",
+        "amplifier-scheduler:xml-read", "if ($xml.Length -gt 131072)",
+        "$taskState = [int]$task.State", "amplifier-scheduler:state-read",
+        "$lastResult = [long]$task.LastTaskResult", "amplifier-scheduler:last-result-read",
+        "$instanceCount = [int]($task.GetInstances(0).Count)", "amplifier-scheduler:instances-read",
+        "amplifier-scheduler:snapshot-complete", "$snapshot | ConvertTo-Json -Compress",
+        "amplifier-scheduler:serialized",
+    )
+    positions = [service._SCRIPT.index(boundary) for boundary in boundaries]
+    assert positions == sorted(positions)
+    assert "$snapshot = @{exists=$true; xml=$xml; state=$taskState;\n" in service._SCRIPT
+    assert "lastResult=$lastResult; instances=$instanceCount}" in service._SCRIPT
+    # Each snapshot field is still read once, after the unchanged XML bound.
+    snapshot = service._SCRIPT.split("$xml = $task.Xml", 1)[1]
+    for expression in ("$task.State", "$task.LastTaskResult", "$task.GetInstances(0).Count"):
+        assert snapshot.count(expression) == 1
+    capture = "\r\n".join("amplifier-scheduler:" + stage for stage in stages) + "\r\n"
+    assert service._scheduler_progress(capture) == stages
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_scheduler_progress_projects_only_complete_allowed_lines(as_text):
+    raw = (
+        b"private path C:\\Owner and SID S-1-5-21-100\n"
+        b"amplifier-scheduler:entered\r\n"
+        b"amplifier-scheduler:entered\n"
+        b"amplifier-scheduler:input-decoded\n"
+        b"amplifier-scheduler:private-secret\n"
+        b"prefix amplifier-scheduler:owner-verified\n"
+        b"amplifier-scheduler:com-created private suffix\n"
+        b"amplifier-scheduler:connected\r\n"
+        b"amplifier-scheduler:folder-read"
+    )
+    assert service._scheduler_progress(raw.decode() if as_text else raw) == (
+        "entered", "input-decoded", "connected")
+
+
+@pytest.mark.parametrize("raw", [None, False, 1, [], {}, bytearray(b"amplifier-scheduler:entered\n")])
+def test_scheduler_progress_rejects_other_capture_types(raw):
+    assert service._scheduler_progress(raw) == ()
+
+
+def test_scheduler_progress_bounds_work_and_deduplicates_fixed_stages():
+    line = b"amplifier-scheduler:entered\n"
+    assert service._scheduler_progress(line * 1000) == ("entered",)
+    assert service._scheduler_progress(b"x" * 4096 + b"\n" + line) == ()
+    # Truncation must not turn a marker with a private suffix into a valid line.
+    marker = b"amplifier-scheduler:connected"
+    raw = b"x" * (4096 - len(marker) - 1) + b"\n" + marker + b" private suffix\n"
+    assert service._scheduler_progress(raw) == ()
+
+
+def test_scheduler_timeout_retains_only_fixed_progress_without_retry(monkeypatch, capsys):
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_powershell", lambda: "fixed-system-powershell")
+    calls = []
+    problem = subprocess.TimeoutExpired(
+        ["private argument"], 20, output=b"private output",
+        stderr=(b"amplifier-scheduler:entered\r\n"
+                b"amplifier-scheduler:input-decoded\r\n"
+                b"amplifier-scheduler:owner-verified\r\n"
+                b"amplifier-scheduler:com-created\r\n"
+                b"private error/path/SID/task/XML\n"
+                b"amplifier-scheduler:connected"))
+    def run(argv, **options):
+        calls.append((argv, options))
+        raise problem
+    monkeypatch.setattr(service.subprocess, "run", run)
+    with pytest.raises(service.WindowsServiceError) as caught:
+        service._scheduler("query", SID)
+    error = caught.value
+    assert error.__cause__ is problem
+    assert str(error) == "Task Scheduler timed out; the outcome may be unknown. Read status before any retry."
+    assert error._scheduler_progress == ("entered", "input-decoded", "owner-verified", "com-created")
+    assert error._task_definition_detail == service._TASK_DEFINITION_CODES["scheduler-timeout"]
+    assert len(calls) == 1 and calls[0][1]["timeout"] == 20
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("stdout,returncode", [(b"not-json", 0), (b'{"error":"private"}', 1),
+                                              (b'{"exists":1}', 0)])
+def test_scheduler_failed_receipts_retain_fixed_progress(monkeypatch, stdout, returncode):
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_powershell", lambda: "fixed-system-powershell")
+    monkeypatch.setattr(service.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=returncode, stdout=stdout,
+        stderr=b"amplifier-scheduler:serialized\nprivate error/path/SID/task/XML\n"))
+    with pytest.raises(service.WindowsServiceError) as caught:
+        service._scheduler("query", SID)
+    assert caught.value._scheduler_progress == ("serialized",)
+
+
+def test_scheduler_optional_progress_failure_preserves_refusal(monkeypatch):
+    monkeypatch.setattr(service, "_owner", lambda: SID)
+    monkeypatch.setattr(service, "_powershell", lambda: "fixed-system-powershell")
+    problem = subprocess.TimeoutExpired(["private argument"], 20, stderr=b"private stderr")
+    def refuse(*args, **kwargs):
+        raise problem
+    def unavailable(stderr):
+        raise ValueError("optional projection unavailable")
+    monkeypatch.setattr(service.subprocess, "run", refuse)
+    monkeypatch.setattr(service, "_scheduler_progress", unavailable)
+    with pytest.raises(service.WindowsServiceError, match="outcome may be unknown") as caught:
+        service._scheduler("query", SID)
+    assert caught.value.__cause__ is problem
+    assert not hasattr(caught.value, "_scheduler_progress")
 
 
 @pytest.mark.parametrize("response", [
