@@ -347,6 +347,174 @@ def test_later_read_error_is_fixed_and_does_not_repeat(later_start, monkeypatch)
     assert "PRIVATE" not in json.dumps(result)
 
 
+@pytest.fixture
+def first_status(tmp_path, monkeypatch):
+    from amplifier_web import update_diagnostics, updates
+    paths = {"home": tmp_path / "app", "workspace": tmp_path / "workspace"}
+    value = {"ok": False, "processVerified": False, "responding": False, "probeAttempted": True,
+        "message": "PRIVATE", "diagnostics": {"stage": "request", "code": "timeout", "elapsedMs": 2001,
+            "phaseMs": {"request": 2000, "PRIVATE": 1}, "error": "PRIVATE"},
+        "lastFailure": {"source": "launcher", "errorType": "TaskNotConfirmed", "message": "PRIVATE",
+            "details": {"stage": "task-state", "winerror": 2}}}
+    c = SimpleNamespace(root=tmp_path, paths=paths, updates=updates, diagnostics=update_diagnostics,
+        value=value, raw=json.dumps(value).encode(), truncated=False, calls=[], saves=[], repeat=False,
+        original=update_diagnostics.CommandFailure({}), steps=SimpleNamespace(report={}))
+    c.argv = (str(tmp_path / "bin/amplifier-unified.exe"), "--data-dir", str(paths["home"]),
+              "--workspace", str(paths["workspace"]), "service", "status", "--wait", "60", "--json")
+    c.options = {"cwd": tmp_path, "env": {"PRIVATE": "PRIVATE"}, "timeout": 90, "raw": False}
+    c.steps.save = lambda: c.saves.append(json.loads(json.dumps(c.steps.report)))
+    async def process(*args, **kwargs):
+        c.calls.append((args, kwargs))
+        facts = update_diagnostics.command_facts(c.raw, b"PRIVATE", 1, 2.001)
+        facts.update(stdoutTruncated=c.truncated, stderrTruncated=False)
+        c.original.diagnostic_facts = facts
+        if c.repeat:
+            update_diagnostics.command_facts(json.dumps({**value, "probeAttempted": False}).encode(), b"", 2, 3)
+        raise c.original
+    monkeypatch.setattr(updates, "process", process)
+    c.process, c.facts = process, update_diagnostics.command_facts
+    return c
+
+
+def test_first_failed_status_keeps_existing_response_and_original_exception(first_status):
+    c = first_status
+    with pytest.raises(type(c.original)) as caught:
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    assert caught.value is c.original
+    assert c.updates.process is c.process and c.diagnostics.command_facts is c.facts
+    assert c.calls == [(c.argv, c.options)] and c.calls[0][1]["env"] is c.options["env"]
+    saved = c.steps.report["firstFailedServiceStatus"]
+    assert saved["scope"].startswith("original failed service-status command") and saved["status"] == "observed"
+    assert saved["serviceStatus"]["json"]["diagnostics"] == {
+        "stage": "request", "code": "timeout", "elapsedMs": 2001, "phaseMs": {"request": 2000}}
+    assert saved["serviceStatus"]["json"]["lastFailure"]["details"] == {"stage": "task-state", "winerror": 2}
+    assert saved["serviceStatus"]["json"]["lastFailure"]["scope"] == "later saved evidence; no original-cause attribution"
+    assert saved["command"] == [{"exitCode": 1, "durationMs": 2001, "stdoutBytes": len(c.raw),
+        "stderrBytes": 7, "stdoutTruncated": False, "stderrTruncated": False}]
+    assert len(c.saves) == 1 and "PRIVATE" not in json.dumps(saved)
+
+
+@pytest.mark.parametrize("changed", ["launcher", "home", "workspace", "wait", "command", "cwd"])
+def test_first_status_observer_matches_only_the_exact_owned_command(first_status, changed):
+    c, argv, options = first_status, list(first_status.argv), dict(first_status.options)
+    if changed == "cwd":
+        options["cwd"] = c.root / "other"
+    else:
+        argv[{"launcher": 0, "home": 2, "workspace": 4, "wait": 8, "command": 6}[changed]] += "-other"
+    with pytest.raises(type(c.original)):
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*argv, **options))
+    saved = c.steps.report["firstFailedServiceStatus"]
+    assert saved["status"] == "unconfirmed" and saved["code"] == "not-observed"
+    assert len(c.calls) == 1 and c.updates.process is c.process and c.diagnostics.command_facts is c.facts
+
+
+def test_first_status_keeps_first_callback_and_final_truncation_facts(first_status):
+    c = first_status
+    c.repeat = True
+    with pytest.raises(type(c.original)):
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    saved = c.steps.report["firstFailedServiceStatus"]
+    assert saved["serviceStatus"]["json"]["probeAttempted"] is True
+    assert saved["serviceStatus"]["exitCode"] == 1 and len(c.calls) == 1
+
+
+@pytest.mark.parametrize("raw,code", [(b"", "invalid-response"), (b"PRIVATE", "invalid-response"),
+    (b"\xff", "invalid-response"), (b"[]", "invalid-response"), (b"{}", "invalid-response"),
+    (b"PRIVATE" * 10000, "response-too-large"), (b"[" * 1200 + b"]" * 1200, "invalid-response")])
+def test_first_status_invalid_output_is_unconfirmed_and_not_retained(first_status, raw, code):
+    c = first_status
+    c.raw = raw
+    with pytest.raises(type(c.original)):
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    saved = c.steps.report["firstFailedServiceStatus"]
+    assert saved["status"] == "unconfirmed" and saved["code"] == code
+    assert "serviceStatus" not in saved and "PRIVATE" not in json.dumps(saved)
+
+
+def test_first_status_truncated_valid_json_is_not_accepted(first_status):
+    c = first_status
+    c.truncated = True
+    with pytest.raises(type(c.original)):
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    saved = c.steps.report["firstFailedServiceStatus"]
+    assert saved["status"] == "unconfirmed" and saved["code"] == "truncated-response"
+    assert "serviceStatus" not in saved and saved["command"][0]["stdoutTruncated"] is True
+
+
+def test_first_status_save_failure_preserves_exception_and_restores_callbacks(first_status):
+    c = first_status
+    def save():
+        raise OSError("PRIVATE optional report failure")
+    c.steps.save = save
+    with pytest.raises(type(c.original)) as caught:
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    assert caught.value is c.original and len(c.calls) == 1
+    assert c.updates.process is c.process and c.diagnostics.command_facts is c.facts
+
+
+def test_first_status_success_restores_callbacks_without_record_or_save(first_status, monkeypatch):
+    c, calls = first_status, []
+    async def success(*args, **kwargs):
+        calls.append((args, kwargs))
+        c.diagnostics.command_facts(b'{}', b'', 0, 0.1)
+        return "unchanged result"
+    monkeypatch.setattr(c.updates, "process", success)
+    with case.first_failed_service_status(c.root, c.paths, c.steps):
+        result = case.asyncio.run(c.updates.process(*c.argv, **c.options))
+    assert result == "unchanged result" and calls == [(c.argv, c.options)]
+    assert not c.steps.report and not c.saves
+    assert c.updates.process is success and c.diagnostics.command_facts is c.facts
+
+
+def test_first_status_context_does_not_capture_an_interleaved_unrelated_command(first_status, monkeypatch):
+    c = first_status
+    async def run():
+        started, other_finished = case.asyncio.Event(), case.asyncio.Event()
+        async def process(*args, **kwargs):
+            if args == c.argv:
+                started.set()
+                await other_finished.wait()
+                facts = c.diagnostics.command_facts(c.raw, b'', 1, 1)
+                c.original.diagnostic_facts = facts
+                raise c.original
+            await started.wait()
+            c.diagnostics.command_facts(json.dumps({**c.value, "probeAttempted": False}).encode(), b'', 2, 2)
+            other_finished.set()
+            return "unrelated"
+        monkeypatch.setattr(c.updates, "process", process)
+        with case.first_failed_service_status(c.root, c.paths, c.steps):
+            values = await case.asyncio.gather(c.updates.process(*c.argv, **c.options),
+                c.updates.process("unrelated", **c.options), return_exceptions=True)
+            assert values == [c.original, "unrelated"]
+            raise c.original
+    with pytest.raises(type(c.original)):
+        case.asyncio.run(run())
+    assert c.steps.report["firstFailedServiceStatus"]["serviceStatus"]["json"]["probeAttempted"] is True
+    assert c.diagnostics.command_facts is c.facts
+
+
+def test_model_start_keeps_original_status_without_another_status_query(first_status, monkeypatch):
+    from amplifier_web import windows_consumer
+    c = first_status
+    monkeypatch.setattr(case.sysconfig, "get_platform", lambda: "win-arm64")
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (c.root, c.paths))
+    monkeypatch.setattr(case.api, "Host", lambda *a: pytest.fail("Failed start cannot reach model or health"))
+    async def launch(root, *, open_browser):
+        assert root == c.root and open_browser is False
+        return await c.updates.process(*c.argv, **c.options)
+    monkeypatch.setattr(windows_consumer, "launch", launch)
+    with pytest.raises(type(c.original)) as caught:
+        case.model(c.root, c.root, "seed", {"target": "windows-aarch64"}, c.steps)
+    assert caught.value is c.original and len(c.calls) == 1 and len(c.saves) == 1
+    assert c.steps.report["firstFailedServiceStatus"]["status"] == "observed"
+
+
 def test_uncertain_action_has_one_saved_id_and_is_never_replayed(tmp_path, monkeypatch):
     calls = []
     def request(*args):
@@ -1170,7 +1338,8 @@ def test_arm_model_preparation_does_not_launch_browser_or_persistent_tray(instal
         opened.append(open_browser)
         return {"native": {"opened": True}}
     monkeypatch.setattr(windows_consumer, "launch", launch)
-    monkeypatch.setattr(case, "bound_host", lambda prepared: (n.root, {"home": n.root / "app"}))
+    monkeypatch.setattr(case, "bound_host", lambda prepared: (n.root, {
+        "home": n.root / "app", "workspace": n.root / "workspace"}))
     monkeypatch.setattr(case.api, "Host", lambda home: SimpleNamespace(home=home))
     monkeypatch.setattr(case, "healthy", lambda *args: None)
     # Stop at the original retained-chat ledger boundary; no model emulation or request.
@@ -2130,7 +2299,8 @@ def ordinary_installed(ordinary_case, monkeypatch):
     assert case.prepare_current(c.prepared)
     c.root.mkdir()
     host = SimpleNamespace(home=c.home)
-    monkeypatch.setattr(case, 'bound_host', lambda prepared: (events.append('binding') or (c.root, {'home': c.home})))
+    monkeypatch.setattr(case, 'bound_host', lambda prepared: (events.append('binding') or (
+        c.root, {'home': c.home, 'workspace': c.root / 'workspace'})))
     monkeypatch.setattr(case, 'native_selection', lambda *a, **k: (events.append('inventory') or ARM_DESKTOP))
     monkeypatch.setattr(case, 'native_absent', lambda root: events.append('absent'))
     async def launch(root, *, open_browser):
@@ -2172,6 +2342,8 @@ def test_failed_ordinary_start_keeps_original_and_never_proceeds_to_input(ordina
         raise original
     monkeypatch.setattr(windows_consumer, "launch", fail)
     def observation(*args):
+        assert c.steps.report["firstFailedServiceStatus"]["code"] == "not-observed"
+        assert c.events[-1] == "save-prepared"
         calls.append("later")
         if collection_fails:
             raise OSError("PRIVATE collection")

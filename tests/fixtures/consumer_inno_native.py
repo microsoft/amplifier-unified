@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import errno
 import hashlib
 from importlib import metadata
@@ -251,38 +252,111 @@ def retained_start_logs(home, spec):
                 "errorType": kind if kind in START_FAILURE_TYPES else "unknown"}
 
 
+def service_status_projection(value):
+    """Fixed health fields only; neither raw output nor saved-failure cause claims."""
+    phases = {"task", "process", "target", "listener", "credential", "request", "response", "identity"}
+    codes = {"ready", "task_not_running", "process_not_listening", "pin_unverified", "no_owned_listener",
+             "http_status", "health_mismatch", "owner_changed", "timeout", "tls_failed", "invalid_response",
+             "connection_failed", "inspection_failed"}
+    safe = {key: value[key] for key in ("ok", "processVerified", "responding", "probeAttempted")
+            if isinstance(value, dict) and type(value.get(key)) is bool}
+    if isinstance(value, dict) and "lastFailure" in value:
+        safe["lastFailure"] = retained_start_failure(value["lastFailure"])
+    detail = value.get("diagnostics") if isinstance(value, dict) else None
+    if (isinstance(detail, dict) and isinstance(detail.get("stage"), str) and detail["stage"] in phases
+            and isinstance(detail.get("code"), str) and detail["code"] in codes):
+        safe_detail = {"stage": detail["stage"], "code": detail["code"]}
+        elapsed = detail.get("elapsedMs")
+        if type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 <= elapsed < 10**15:
+            safe_detail["elapsedMs"] = elapsed
+        times = detail.get("phaseMs")
+        if isinstance(times, dict):
+            safe_detail["phaseMs"] = {key: value for key, value in times.items() if key in phases
+                and type(value) in (int, float) and math.isfinite(value) and 0 <= value < 10**15}
+        safe["diagnostics"] = safe_detail
+    return safe
+
+
+@contextmanager
+def first_failed_service_status(root, paths, steps):
+    """Observe the existing owned status command before its failure drops stdout."""
+    from amplifier_web import update_diagnostics, updates
+    original_process, original_facts = updates.process, update_diagnostics.command_facts
+    expected = tuple(map(str, [root / "bin/amplifier-unified.exe", "--data-dir", paths["home"],
+        "--workspace", paths["workspace"], "service", "status", "--wait", "60", "--json"]))
+    active = ContextVar("inno_owned_service_status", default=None)
+    observed = {"scope": "original failed service-status command; no saved-failure cause attribution",
+                "status": "unconfirmed", "code": "not-observed"}
+    captured = False
+
+    def command_facts(stdout, stderr, returncode, duration):
+        facts = original_facts(stdout, stderr, returncode, duration)
+        call = active.get()
+        if (call is not None and not call and type(returncode) is int
+                and -(2**31) <= returncode < 2**32 and returncode != 0):
+            result = {"status": "unconfirmed", "code": "invalid-response"}
+            try:
+                if not isinstance(stdout, bytes) or len(stdout) > 65536:
+                    result["code"] = "response-too-large"
+                else:
+                    value = json.loads(stdout.decode("utf-8"))
+                    if isinstance(value, dict) and all(type(value.get(key)) is bool for key in
+                            ("ok", "processVerified", "responding", "probeAttempted")):
+                        result = {"status": "observed", "serviceStatus": {
+                            "exitCode": returncode, "json": service_status_projection(value)}}
+            except Exception:
+                pass
+            # The existing process owner adds truncation facts to this same
+            # object after its callback. Keep no raw stdout/stderr reference.
+            call.update(result=result, facts=facts)
+        return facts
+
+    async def process(*args, **kwargs):
+        nonlocal captured
+        owned = tuple(map(str, args)) == expected and kwargs.get("cwd") == root
+        call = {} if owned else None
+        token = active.set(call)
+        try:
+            return await original_process(*args, **kwargs)
+        finally:
+            active.reset(token)
+            if call and not captured:
+                captured = True
+                facts = call["facts"]
+                observed.pop("code")
+                if facts.get("stdoutTruncated") or facts.get("outputLimitExceeded"):
+                    observed.update(status="unconfirmed", code="truncated-response")
+                else:
+                    observed.update(call["result"])
+                observed["command"] = diagnostics.command_attempts([facts])
+
+    updates.process, update_diagnostics.command_facts = process, command_facts
+    try:
+        yield
+    except BaseException:
+        try:
+            steps.report["firstFailedServiceStatus"] = observed
+            steps.save()
+        except Exception:
+            pass  # Optional evidence cannot replace the original start failure.
+        raise
+    finally:
+        updates.process, update_diagnostics.command_facts = original_process, original_facts
+
+
 def later_start_observation(root, paths):
     """One later status observation; never a replay or the failed start's answer."""
     from amplifier_web import windows_service, windows_task_runtime
     home = paths["home"]
     result = {"scope": "later observation after failed start; original outcome unchanged",
               "status": "unavailable", "code": "inspection-failed"}
-    phases = {"task", "process", "target", "listener", "credential", "request", "response", "identity"}
-    codes = {"ready", "task_not_running", "process_not_listening", "pin_unverified", "no_owned_listener",
-             "http_status", "health_mismatch", "owner_changed", "timeout", "tls_failed", "invalid_response",
-             "connection_failed", "inspection_failed"}
     try:
         before_task, spec = windows_service._read(home)
         before = windows_task_runtime.observe(spec) if spec else None
         answer = account.execute([root / "bin/amplifier-unified.exe", "--data-dir", home,
             "--workspace", paths["workspace"], "service", "status", "--json"], cwd=root, timeout=30)
         value = answer.get("json")
-        safe = {key: value[key] for key in ("ok", "processVerified", "responding", "probeAttempted")
-                if isinstance(value, dict) and type(value.get(key)) is bool}
-        if isinstance(value, dict) and "lastFailure" in value:
-            safe["lastFailure"] = retained_start_failure(value["lastFailure"])
-        detail = value.get("diagnostics") if isinstance(value, dict) else None
-        if isinstance(detail, dict) and detail.get("stage") in phases and detail.get("code") in codes:
-            safe_detail = {"stage": detail["stage"], "code": detail["code"]}
-            elapsed = detail.get("elapsedMs")
-            if type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 <= elapsed < 10**15:
-                safe_detail["elapsedMs"] = elapsed
-            times = detail.get("phaseMs")
-            if isinstance(times, dict):
-                safe_detail["phaseMs"] = {key: value for key, value in times.items() if key in phases
-                    and type(value) in (int, float) and math.isfinite(value) and 0 <= value < 10**15}
-            safe["diagnostics"] = safe_detail
-        result["serviceStatus"] = {"json": safe}
+        result["serviceStatus"] = {"json": service_status_projection(value)}
         code = answer.get("exitCode")
         if type(code) is int and -(2**31) <= code <= 2**32 - 1:
             result["serviceStatus"]["exitCode"] = code
@@ -1352,7 +1426,8 @@ def ordinary_entry(stage, exchange, prepared, steps):
     selected_desktop = native_selection(root, prepared, evidence=exchange / "ordinary-entry-selection.json")
     native_absent(root)
     try:
-        asyncio.run(consumer.launch(root, open_browser=False))
+        with first_failed_service_status(root, paths, steps):
+            asyncio.run(consumer.launch(root, open_browser=False))
     except Exception:
         try:
             steps.report["afterFailedStart"] = later_start_observation(root, paths)
@@ -1388,7 +1463,8 @@ def model(stage, exchange, phase, prepared, steps, *, current_account=False):
                  "The installed test interpreter must be native to the selected Windows target")
     from amplifier_web import windows_consumer as consumer
     root, paths = bound_host(prepared)
-    asyncio.run(consumer.launch(root, open_browser=False))
+    with first_failed_service_status(root, paths, steps):
+        asyncio.run(consumer.launch(root, open_browser=False))
     host = api.Host(paths["home"])
     healthy(host, prepared)
     if phase == "seed":

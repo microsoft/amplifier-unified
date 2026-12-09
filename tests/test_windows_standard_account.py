@@ -3105,6 +3105,53 @@ def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case,
 
 
 
+def after_exit_facts():
+    return {"left": [{"class": "parked-entry", "disposition": "delete-failed"}],
+            "failures": [{"class": "parked-entry", "operation": "file-delete", "category": "win32",
+                          "hresult": -2147024864, "nativeCode": 32}],
+            "finalPass": {"alive": 0, "inside": 0, "rest": 1, "named": 0, "done": False, "idle": False},
+            "loopEnd": "deadline", "rootRemoval": "incomplete"}
+
+
+
+def test_after_exit_projection_keeps_failure_class_without_private_path(case):
+    facts = after_exit_facts()
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result["status"] == "observed" and result["folderRemoved"] is False
+    assert result["diagnostics"] == facts
+    assert "PRIVATE" not in json.dumps(result)
+    # A failure during a pass does not claim that this item still remains at exit.
+    facts["left"] = []
+    facts["rootRemoval"] = "removed"
+    result = case.after_exit_projection(helper_report(left=[], leftCount=0, folderRemoved=True, diagnostics=facts))
+    assert result["status"] == "observed" and result["diagnostics"]["failures"]
+
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(extra="PRIVATE"),
+    lambda d: d["left"][0].update(path="PRIVATE"),
+    lambda d: d["left"][0].update(disposition="PRIVATE"),
+    lambda d: d.update(left=[]),
+    lambda d: d["failures"][0].update(message="PRIVATE"),
+    lambda d: d["failures"][0].update(category={"PRIVATE": 1}),
+    lambda d: d["failures"][0].update(nativeCode=True),
+    lambda d: d["failures"][0].update(hresult=2**31),
+    lambda d: d["failures"][0].update(category="io", nativeCode=32),
+    lambda d: d.update(failures=d["failures"] * 21),
+    lambda d: d["finalPass"].update(alive=True),
+    lambda d: d["finalPass"].update(done=1),
+    lambda d: d.update(loopEnd="PRIVATE"),
+    lambda d: d.update(rootRemoval="PRIVATE"),
+])
+def test_after_exit_projection_rejects_unbounded_or_private_diagnostics(case, change):
+    facts = after_exit_facts()
+    change(facts)
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result == {"status": "unconfirmed", "code": "invalid-report"}
+
+
+
 NAME, THUMBPRINT = "Amplifier Unified (this PC only)", "0A1B2C3D 4E5F6071 8293A4B5 C6D7E8F9 00112233"
 MARKS = [NAME, THUMBPRINT]
 OTHER = "FFFFFFFF 4E5F6071 8293A4B5 C6D7E8F9 00112233"

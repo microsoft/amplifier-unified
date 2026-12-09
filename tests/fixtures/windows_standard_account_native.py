@@ -3127,6 +3127,49 @@ def delete_everything(again, root, notices, *, report=None):
             windows_removal.finish_after_exit = finish
 
 
+def _after_exit_diagnostics(value, retained_left):
+    """Accept only the helper's fixed classes and numeric facts, never its private paths."""
+    if (not isinstance(value, dict)
+            or set(value) != {"left", "failures", "finalPass", "loopEnd", "rootRemoval"}
+            or not isinstance(value["left"], list) or len(value["left"]) != retained_left
+            or not isinstance(value["failures"], list) or len(value["failures"]) > 20):
+        raise ValueError("Invalid after-exit facts")
+    classes = {"parked-entry", "named-root-entry", "other-root-entry", "park-directory",
+               "installation-root", "journal"}
+    for row in value["left"]:
+        if (not isinstance(row, dict) or set(row) != {"class", "disposition"}
+                or not all(isinstance(item, str) for item in row.values())
+                or row["class"] not in classes
+                or row["disposition"] not in {"remaining", "later-created", "protected-or-foreign",
+                                               "plain-file", "delete-failed"}):
+            raise ValueError("Invalid after-exit remainder")
+    for row in value["failures"]:
+        if (not isinstance(row, dict)
+                or set(row) != {"class", "operation", "category", "hresult", "nativeCode"}
+                or not all(isinstance(row[key], str) for key in ("class", "operation", "category"))
+                or row["class"] not in classes or row["operation"] not in {"file-delete", "directory-delete"}
+                or row["category"] not in {"win32", "access", "io", "other"}
+                or any(row[key] is not None and (type(row[key]) is not int or not -(2**31) <= row[key] < 2**31)
+                       for key in ("hresult", "nativeCode"))
+                or row["nativeCode"] is not None and row["category"] != "win32"):
+            raise ValueError("Invalid after-exit failure")
+    final = value["finalPass"]
+    if final is not None and (not isinstance(final, dict)
+            or set(final) != {"alive", "inside", "rest", "named", "done", "idle"}
+            or any(type(final[key]) is not int or not 0 <= final[key] < 2**31
+                   for key in ("alive", "inside", "rest", "named"))
+            or any(type(final[key]) is not bool for key in ("done", "idle"))):
+        raise ValueError("Invalid after-exit pass")
+    if (not isinstance(value["loopEnd"], str)
+            or value["loopEnd"] not in {"not-started", "unconfirmed", "idle", "deadline"}
+            or not isinstance(value["rootRemoval"], str)
+            or value["rootRemoval"] not in {"not-reached", "unconfirmed", "incomplete", "parent-protected",
+                                            "attempted", "removed", "retained"}):
+        raise ValueError("Invalid after-exit outcome")
+    return value
+
+
+
 def after_exit_projection(raw):
     """Only fixed facts from the existing helper's final report; never paths or error text."""
     unconfirmed = {"status": "unconfirmed", "code": "invalid-report"}
@@ -3139,7 +3182,8 @@ def after_exit_projection(raw):
     except (ValueError, UnicodeError, RecursionError):
         return unconfirmed
     if (not isinstance(value, dict)
-            or set(value) != {"passes", "left", "leftCount", "elapsed", "folderRemoved", "reason"}
+            or not {"passes", "left", "leftCount", "elapsed", "folderRemoved", "reason"} <= set(value)
+                <= {"passes", "left", "leftCount", "elapsed", "folderRemoved", "reason", "diagnostics"}
             or any(type(value[key]) is not int or not 0 <= value[key] < 2**31 for key in ("passes", "leftCount"))
             or type(value["elapsed"]) not in (int, float) or not 0 <= value["elapsed"] < 2**31
             or type(value["folderRemoved"]) is not bool or not isinstance(value["reason"], str)
@@ -3147,13 +3191,19 @@ def after_exit_projection(raw):
             or not all(isinstance(item, str) for item in value["left"])
             or value["leftCount"] < len(value["left"])):
         return unconfirmed
+    diagnostics = {}
+    if "diagnostics" in value:
+        try:
+            diagnostics["diagnostics"] = _after_exit_diagnostics(value["diagnostics"], len(value["left"]))
+        except ValueError:
+            return unconfirmed
     reasons = {"": "none", "Record refused": "record-refused",
                "Invalid root, token or choice": "input-refused", "Not a single folder name": "folder-name-refused",
                "Invalid duration": "duration-refused", "Root or token refused": "root-or-token-refused",
                "Kept files refused": "kept-files-refused"}
     return {"status": "observed", "passes": value["passes"], "leftCount": value["leftCount"],
             "elapsed": value["elapsed"], "folderRemoved": value["folderRemoved"],
-            "reason": reasons.get(value["reason"], "unknown")}
+            "reason": reasons.get(value["reason"], "unknown"), **diagnostics}
 
 
 def delete_questions(notices, root):
