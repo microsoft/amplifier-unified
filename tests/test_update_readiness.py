@@ -344,8 +344,6 @@ async def test_first_updated_process_settles_old_storage_failure_only_after_veri
         diagnostics.record('stage','started')
         diagnostics.record('stage','succeeded')
         diagnostics.begin('application',REVISION,ATTEMPT,application_extras=[])
-        diagnostics.state['batch'].pop('storageFailures')
-        diagnostics.state['batch'].pop('verifiedStorageFailures')
         service.state['updates']['pendingRestart']={**TARGET,'qualification':{'extras':[]}}
         verified=[]
         def matches(*_):
@@ -354,7 +352,7 @@ async def test_first_updated_process_settles_old_storage_failure_only_after_veri
         monkeypatch.setattr(app_replacement,'matches_running',matches)
         assert await manager.confirm_readiness(health(manager)) is healthy
         assert verified==[True]
-        assert bool(diagnostics.state['activeFailures']) is not healthy
+        assert bool(service.state['updates'].get('pendingRestart')) is not healthy
         assert failure['id'] in diagnostics.path.read_text()
     finally:
         await service.close()

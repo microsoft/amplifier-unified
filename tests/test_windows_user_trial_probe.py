@@ -2225,11 +2225,11 @@ def test_workflow_keeps_old_lane_commands_and_bounded_installed_candidate_job():
     # final block in YAML. No command, matrix, dependency or budget may change.
     # Frozen 177b9c98 commands, including the already accepted bootstrap lane.
     # windows-private-config-tls is frozen again at ab6af87f. Since 177b9c98
-    # it has exactly two accepted changes: the filelock floor follows the
-    # product's security floor (#1840), and its pytest command also runs
+    # it has two types of accepted change: the filelock floor follows the
+    # product's security floor (now 4.3.3), and its pytest command also runs
     # tests/test_windows_task_runtime.py (#1920). New checks go in a new job.
     golden = {"passive-process-check": "fa89a68443d5cbbda12ea3513cd5cfa12bb5cb42adbf0f7744f240fdeb3b3d8b",
-              "windows-private-config-tls": "7a355e16976e1ff7fc3423f58f6dd637b14ed0fb91f7d42d6465bb705bae7980"}
+              "windows-private-config-tls": "64fdff2bf3c61e1948fe3c3a3cea021c0764e6a07ca76869c465a5912f1dfbef"}
     # Accepted since the freeze: steps that each run native cases with no
     # skip (#2247, #2269, #2650), and the general command leaves out the case that one
     # of them runs alone (#2247). The case takes exactly these out and compares
@@ -2350,7 +2350,7 @@ def test_reset_adapter_only_collects_exact_seven_combined_cases_and_keeps_eviden
     assert "pathlib.Path(sys.prefix).resolve() == pathlib.Path('.native-test-venv').resolve()" in dependency['run']
     assert dependency['run'].count('$LASTEXITCODE -ne 0') == 2
     lock = tomllib.loads((ROOT / 'uv.lock').read_text())
-    assert next(row['version'] for row in lock['package'] if row['name'] == 'filelock') == '4.2.1'
+    assert next(row['version'] for row in lock['package'] if row['name'] == 'filelock') == '4.3.3'
     # No later opt-in step may replace the locked graph. The old focused and
     # Foundation installs remain byte-for-byte default-path preparation only.
     for item in job['steps'][job['steps'].index(dependency) + 1:]:

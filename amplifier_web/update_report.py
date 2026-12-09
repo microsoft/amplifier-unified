@@ -202,8 +202,8 @@ async def collect(manager):
     proof = cached_evidence(manager)
     health = projection(manager, state=state, evidence=proof)
     report['selectedFailure'] = health.get('selectedFailure', {})
-    # The selection above uses the full retained owner state, not this bounded
-    # list or the last 50 events. Omission is coverage, never failure resolution.
+    # Legacy groups and review receipts are retained history in this deliberate
+    # report only. They never select current health; omission is not resolution.
     active = diagnostics.get('activeFailures', {})
     report['activeFailureCount'] = len(active)
     report['activeFailures'] = [event(group.get('latest', {})) for group in list(active.values())[:32]]

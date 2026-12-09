@@ -251,7 +251,6 @@ ACTION_DEFINITIONS = {
     "updates.check": ("Check published application releases and ecosystem sources for updates", schema()),
     "updates.waitForIdle": ("Apply one prepared application update after existing work finishes. Immediately holds new work, without interrupting existing work or changing automatic update preferences.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
     "updates.cancelWait": ("Cancel only the exact unstarted update wait. Preserve the prepared candidate, existing work and held input; automatic installation of this candidate stays deferred until a new explicit decision or changed candidate.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200),"requestId":string(200)}, ["hostInstanceId","revision","generation","attemptId","requestId"])),
-    "updates.failureDisposition": ("User-only: mark one exact eligible failure as reviewed with recovery unverified. Use the currentStatus.failureDisposition target for a settled historical component preparation, or dispositionOccurrence from attention for overflow/unknown-feature-scope failures. Preserves original evidence and update safety gates; reading alone never closes a notice.", schema({"id":string(300),"expectedOccurrence":{"type":"string","pattern":"^[a-f0-9]{64}$"},"disposition":{"enum":["acknowledged-uncertainty"]}},["id","expectedOccurrence","disposition"])),
     "updates.diagnostics": ("Collect a sanitized update support report, including source provenance, without credentials, chat content or private paths.", schema()),
     "updates.safeResume": ("Queue new work, let active tasks save and yield, then resume after the prepared app and its included components are ready.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
     "updates.forceRestart": ("Explicitly confirm interrupting active work to restart into one staged qualified app. Saved history and unresolved checkout fences remain; no work is replayed.", schema({"confirm":{"enum":[True]},"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["confirm","hostInstanceId","revision","generation","attemptId"])),
@@ -4300,18 +4299,6 @@ class AppService:
                     values += ({'origin': origin, 'callerSessionId': caller_session_id,
                                 'clientId': self.clients.current.get()},)
                 pending.append((self.management.command, values))
-            elif action == "updates.failureDisposition":
-                if getattr(self.update_manager, '_manual_handoff_commit_unknown', False):
-                    raise AppError('The update commit is unknown. Reload the host before changing update state.', 409)
-                if origin not in {'ui', 'user'}:
-                    raise AppError('Closing update uncertainty requires an explicit user action.', 403)
-                if not self.update_manager: raise AppError("Update service is unavailable.")
-                try:
-                    diagnostic_result = self.update_manager.diagnostics.dispose(args['id'], args['expectedOccurrence'])
-                except ValueError as error:
-                    raise AppError(str(error), 409) from None
-                from .update_health import publish as publish_update_health
-                publish_update_health(self.update_manager)
             elif action in {'updates.waitForIdle', 'updates.cancelWait'}:
                 if not self.update_manager:
                     raise AppError("Update service is unavailable.")

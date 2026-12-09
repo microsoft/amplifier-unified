@@ -124,6 +124,7 @@ async def main(home):
             'completedBatches':list(get('/updates/diagnostics/completedBatches').values())})
     manager.diagnostics=UpdateDiagnostics(manager)
     await update_health.refresh(manager);assert manager._active_update_evidence
+    # Retained legacy diagnostics are inert history, not a current warning ledger.
     original=copy.deepcopy(state['diagnostics']['activeFailures'])
     await manager.publish()
     retry = {'enabled':False,'mode':'known','fetches':0,'prepareCalls':0,'checks':0,
@@ -189,10 +190,10 @@ async def main(home):
             retry['fetches']+=1
             args=(*args[:-2],str(remote),new)
         return await original_process(*args,**kwargs)
-    async def application():
+    async def application(*, channel=None):
         if retry['enabled']:return {**state['application'],'id':'application','kind':'app',
                                    'label':'Amplifier Unified','status':'current'}
-        return await original_check()
+        return await original_check(channel=channel)
     async def build(*args,**kwargs):
         if not retry['enabled']:return await original_build(*args,**kwargs)
         _,candidate,candidates=args
@@ -264,7 +265,6 @@ async def main(home):
             await manager.publish(phase='error',error='Current source conflict; installed components kept.')
         elif mode=='uncertain':await manager.publish(pendingReplacement={'unqualified':True},phase='activating')
         elif mode=='current':
-            state['diagnostics']['activeFailures']=copy.deepcopy(original);state['diagnostics'].pop('lastFailure',None)
             await manager.publish(phase='checked',error=None,pendingReplacement=None)
         elif mode == 'partial':
             rows = [{'id': name, 'label': 'Fixture ' + name.upper(), 'kind': 'bundle / module',
@@ -286,8 +286,6 @@ async def main(home):
             (stage/RECEIPT).write_text(json.dumps(partial))
             state['diagnostics'].pop('componentPreparation',None)
             state['diagnostics']['batch']={}
-            state['diagnostics']['activeFailures']=copy.deepcopy(original)
-            state['diagnostics'].pop('lastFailure',None)
             manager.inventory=[copy.deepcopy(row)]
             await manager.publish(phase='checked',error=None,available=0,pendingReplacement=None,
                 sequence={'stage':'complete','install':False},componentResults=public_results(partial,adopted=True))

@@ -203,7 +203,7 @@ def worktrees_selection(tmp_path, request):
             for name in (*release.artifact_names(receipt), "worktrees-source.json")))
     (root / "pyproject.toml").write_text(
         '[project]\nname="amplifier-unified"\nversion="1.0.0"\n'
-        'dependencies=["filelock>=4.2.1,<5"]\n'
+        'dependencies=["filelock>=4.3.3,<5"]\n'
         '[tool.hatch.build.targets.wheel]\n'
         'packages=["components/worktrees-delivery/amplifier_worktrees"]\n')
     checksum = delivery.sha((dist / "worktrees-source.json").read_bytes())
@@ -223,7 +223,7 @@ def test_worktrees_artifact_remains_selected_without_author_or_git(worktrees_sel
     assert not (plain / "components/worktrees").exists() and not (plain / ".git").exists()
     assert before["runtimeRequirements"] == ["filelock<5,>=4.2.1"]
     (plain / "pyproject.toml").write_text((plain / "pyproject.toml").read_text().replace(
-        '"filelock>=4.2.1,<5"', '"filelock>=4.2.1,<6"'))
+        '"filelock>=4.3.3,<5"', '"filelock>=4.3.3,<6"'))
     with pytest.raises(ValueError, match="runtime requirement"):
         delivery.verify(plain, component="worktrees")
 
@@ -250,6 +250,58 @@ def selected_pair(tmp_path):
         shutil.copy2(project / f"components/{component}.source.json", root / "components")
         shutil.copytree(project / f"components/{component}-delivery", root / f"components/{component}-delivery")
     return root
+
+
+@pytest.mark.parametrize("component", ["worktrees", "portability"])
+def test_selected_filelock_metadata_keeps_the_reviewed_stronger_host_floor(selected_pair, component):
+    root = selected_pair
+    before = {name: (root / f"components/{name}.source.json").read_bytes()
+              for name in ("worktrees", "portability")}
+    assert '"filelock>=4.3.3,<5"' in (root / "pyproject.toml").read_text()
+    selected = delivery.verify(root, component=component)
+    assert selected == json.loads(before[component])
+    assert json.loads(before["worktrees"])["runtimeRequirements"] == ["filelock<5,>=4.2.1"]
+    assert json.loads(before["portability"])["runtimeRequirements"] == [
+        "amplifier-worktrees>=0.1.0", "cryptography>=43", "filelock>=3.16"]
+    assert {name: (root / f"components/{name}.source.json").read_bytes()
+            for name in before} == before
+
+
+@pytest.mark.parametrize("component", ["worktrees", "portability"])
+@pytest.mark.parametrize("replacement", [
+    None,
+    "filelock>=4.2.1,<5",
+    "filelock>=4.3.2,<5",
+    "filelock>=4.3.3,<6",
+    "filelock>=5,<6",
+    "filelock>=4.3.3,<5; sys_platform == 'win32'",
+])
+def test_selected_filelock_floor_refuses_unreviewed_host_declarations(selected_pair, component, replacement):
+    root = selected_pair
+    before = {name: (root / f"components/{name}.source.json").read_bytes()
+              for name in ("worktrees", "portability")}
+    project = root / "pyproject.toml"
+    original = project.read_text()
+    declared = '"filelock>=4.3.3,<5",'
+    assert declared in original
+    project.write_text(original.replace(declared, json.dumps(replacement) + "," if replacement else ""))
+    with pytest.raises(ValueError, match="runtime requirement"):
+        delivery.verify(root, component=component)
+    assert {name: (root / f"components/{name}.source.json").read_bytes()
+            for name in before} == before
+
+
+@pytest.mark.parametrize("requirement", [
+    "filelock>=4.2.1,<6",
+    "filelock>=4.2.1,<5; sys_platform == 'win32'",
+])
+def test_worktrees_filelock_mapping_does_not_admit_other_component_requirements(selected_pair, requirement):
+    path = selected_pair / "components/worktrees.source.json"
+    record = json.loads(path.read_bytes())
+    record["runtimeRequirements"] = [requirement]
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="runtime requirement"):
+        delivery.verify(selected_pair, component="worktrees")
 
 
 def public_portability_profile(root):
@@ -316,8 +368,8 @@ def test_bad_public_src_artifact_preserves_prior_selection(public_src_selection)
 @pytest.mark.parametrize("name,replacement", [
     ("cryptography>=44,<51", "cryptography>=43"),
     ("cryptography>=44,<51", None),
-    ("filelock>=4.2.1,<5", "filelock>=3.16"),
-    ("filelock>=4.2.1,<5", None),
+    ("filelock>=4.3.3,<5", "filelock>=3.16"),
+    ("filelock>=4.3.3,<5", None),
 ])
 def test_portability_requires_the_existing_stricter_host_bounds(selected_pair, public, name, replacement):
     root = public_portability_profile(selected_pair) if public else selected_pair

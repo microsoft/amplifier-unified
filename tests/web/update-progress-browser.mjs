@@ -31,17 +31,29 @@ try{
    assert.ok(response.ok(),await response.text());
    const historical=scenario==='historical-component';
    await expect(overview.getByRole('heading',{level:4})).toHaveText(historical?
-    'Application updated; earlier component issue needs review':'Application is up to date');
+    'You’re up to date':'Application is up to date');
    await expect(overview.locator('[data-part="confirmed-application-result"]')).toContainText('Application updated successfully');
-   if(historical){
-    await expect(overview.locator('#update-action-status')).toContainText('2026-11-10');
-    await expect(overview.locator('#update-action-status')).toContainText('not a failure of the application update');
-    await expect(overview.locator('[data-part="current-update-failure-context"]')).toContainText('Unresolved component update');
-    await expect(overview.locator('[data-part="current-update-failure-context"]')).toContainText('7'.repeat(32));
-   }else await expect(overview.locator('#update-action-status')).toContainText('No reinstall is requested');
+   await expect(overview.locator('[data-part="current-update-failure-context"]')).toHaveCount(0);
+   await expect(overview).not.toContainText('7'.repeat(32));
+   await expect(updates.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0);
    const health=await page.evaluate(()=>window.amplifier.getState().updates.currentStatus);
-   assert.equal(health.actionRequired,historical);
-   assert.equal(health.proofLimitation.activationUnknown,true);
+   assert.equal(health.actionRequired,false);
+   if(historical)await expect(overview.locator('#update-action-status')).toContainText('installed as recorded');
+   else{
+    await expect(overview.locator('#update-action-status')).toContainText('No reinstall is requested');
+    assert.equal(health.proofLimitation.activationUnknown,true);
+   }
+   // The same original failure remains available only through the explicit log.
+   await expect(advanced).not.toHaveAttribute('open','');
+   if(!await advanced.evaluate(element=>element.open))await advanced.locator('summary').first().click();
+   const logPanel=updates.locator('[data-part="update-diagnostics"]');
+   const viewLog=logPanel.getByRole('button',{name:'View update log',exact:true});
+   if(await viewLog.isVisible())await viewLog.click();
+   const receipt=JSON.parse(await updates.locator('#update-diagnostic-receipt').inputValue());
+   assert.equal(receipt.lastFailure.attemptId,'7'.repeat(32));
+   assert.equal(receipt.lastFailure.status,'failed');
+   await logPanel.getByRole('button',{name:'Hide update log',exact:true}).click();
+   await advanced.locator('summary').first().click();
    for(const width of [1280,320]){
     await page.setViewportSize({width,height:950});
     await expect.poll(()=>page.locator('.a-dialog').evaluate(el=>el.scrollWidth-el.clientWidth)).toBeLessThanOrEqual(1);
@@ -90,7 +102,7 @@ try{
   const value=await currentHealth();
   await expect(overview.getByRole('heading',{level:4})).toHaveText(title);
   await expect(overview.locator('#update-action-status')).toHaveText(value.detail);
-  assert.equal(value.actionRequired,true);
+  assert.equal(value.actionRequired,['action-required','protected','unverified'].includes(status));
   return value;
  };
  // A failed chat control belongs to that command, not the host updater. Keep
@@ -108,7 +120,7 @@ try{
  await stage('unrelated-control-update-failed');
  await assertCurrentHealth('action-required','Update needs attention','diagnostics');
  await expect(overview.locator('#update-action-status')).toHaveText('Synthetic restart failed; the update remains fenced.');
- await expect(updates.getByRole('alert').filter({hasText:'Synthetic restart failed; the update remains fenced.'}).first()).toBeVisible();
+ await expect(overview.locator('#update-action-status')).toBeVisible();
  await expect(page.locator('[data-part="settings-experience"]')).not.toContainText('Unsupported runtime control');
  assert.deepEqual(await readObservations(),beforeControlError);
  await stage('unrelated-control-reset');
@@ -122,7 +134,7 @@ try{
  await updates.locator('[data-part="update-blockers"]>summary').click();
  await expect(updates.locator('[data-part="update-blockers"]')).toContainText('A voice call is active');
  await stage('activating');
- const check=page.locator('[data-action="updates.check"]'),install=page.locator('[data-action="updates.install"]');
+ const check=updates.locator('[data-part="update-controls"] [data-action="updates.check"]'),install=page.locator('[data-action="updates.install"]');
  await expect(install).toHaveCount(0);
  await expect(check).toBeDisabled();await expect(check).toContainText('Finishing update');
  await expect(overview).toContainText('Finishing your update');
@@ -147,7 +159,10 @@ try{
  await assertCurrentHealth('action-required','Update needs attention','diagnostics');
  await expect(updates).toContainText('A component changed to a different source during update preparation.');
  await expect(updates).toContainText('Amplifier kept the current components active.');
- await expect(updates).toContainText('amplifier-foundation');
+ const sourceLog=updates.locator('[data-part="update-diagnostics"]');
+ if(await sourceLog.getByRole('button',{name:'View update log',exact:true}).isVisible())
+  await sourceLog.getByRole('button',{name:'View update log',exact:true}).click();
+ await expect(sourceLog).toContainText('amplifier-foundation');
  await page.screenshot({path:output+'-source-mismatch.png'});
  // A later component failure cannot erase a verified app result. Reload keeps
  // both outcomes; a stale install identity or unconfirmed restart cannot claim it.
@@ -175,7 +190,8 @@ try{
  assert.deepEqual(changedFailure.batch.components,['amplifier-foundation']);
  assert.equal(changedFailure.actionRequired,true);
  assert.deepEqual(changedFailure.applicationResult,confirmedAppResult);
- await expect(advanced.locator('.a-update-failure[role="status"]')).toContainText('Worker sources changed while checking. Let source changes finish, then check for updates again.');
+ await expect(updates.locator('.a-update-failure')).toHaveCount(0);
+ await expect(overview.locator('[data-part="current-update-failure-context"]')).toHaveCount(0);
  await expect(check).toBeEnabled();
  await page.reload();await page.waitForSelector('#amp-one');
  if(!await overview.isVisible())await openSettingsPage(page,'updates');
@@ -208,11 +224,8 @@ try{
   await expect(overview).not.toContainText('You’re up to date');
   await expect(check).toBeEnabled();
   await expect(overview.locator('.a-progress-spinner')).toHaveCount(0);
-  const issue=advanced.locator('.a-update-failure[role="status"]');
-  await expect(issue).toBeVisible();
-  await expect(issue).toContainText('amplifier-foundation');
-  await expect(issue).toContainText('ProtectedRuntimeSource');
-  await expect(issue).toContainText(constraintGuidance);
+  await expect(updates.locator('.a-update-failure')).toHaveCount(0);
+  await expect(overview.locator('[data-part="current-update-failure-context"]')).toHaveCount(0);
   await expect(overview.locator('#update-action-status')).toBeVisible();
   await expect(updates.locator('.a-update-current-action')).toContainText('amplifier-foundation');
   await expect(updates.locator('.a-update-current-action button')).toHaveText('Review source details');
@@ -239,7 +252,8 @@ try{
  await overview.scrollIntoViewIfNeeded();
  await page.screenshot({path:output+'-source-constraint-desktop.png'});
  const diagnosticPanel=updates.locator('[data-part="update-diagnostics"]');
- await diagnosticPanel.getByRole('button',{name:'View update details',exact:true}).click();
+ if(await diagnosticPanel.getByRole('button',{name:'View update log',exact:true}).isVisible())
+  await diagnosticPanel.getByRole('button',{name:'View update log',exact:true}).click();
  const receipt=JSON.parse(await updates.locator('#update-diagnostic-receipt').inputValue());
  assert.equal(receipt.attemptId,constraintBeforeReload.attemptId);
  assert.deepEqual(receipt.lastFailure,constraintBeforeReload.lastFailure);
@@ -260,7 +274,7 @@ try{
  await page.setViewportSize({width:320,height:844});
  await expect.poll(()=>page.locator('.a-dialog').evaluate(el=>el.scrollWidth-el.clientWidth),
   {message:'constraint guidance must fit the narrow dialog'}).toBeLessThanOrEqual(1);
- await advanced.locator('.a-update-failure[role="status"]').scrollIntoViewIfNeeded();
+ await overview.scrollIntoViewIfNeeded();
  await page.screenshot({path:output+'-source-constraint-mobile.png'});
  assert.deepEqual(await readObservations(),beforeConstraint);
  result.constraintFailure.afterReload=constraintAfterReload;
@@ -272,15 +286,15 @@ try{
  await expect(overview).toContainText('Waiting for restart confirmation');
  await expect(overview).not.toContainText('Application updated successfully');
  await stage('clear-app-result');await page.setViewportSize({width:1280,height:950});
- // These synthetic completion/check stages do not establish matching recovery
- // of the failure recorded after this batch began. Do not infer it from phase.
- await stage('adopting');await assertCurrentHealth('protected','Component source needs review','sources');await expect(updates).toContainText('2 conversation workers are finishing on earlier components.');await expect(check).toBeEnabled();
+ // These synthetic completions end the current failure but do not establish
+ // an installed graph. Report missing verification, not a historical error.
+ await stage('adopting');await assertCurrentHealth('unverified','Component verification is incomplete','check');await expect(updates).toContainText('2 conversation workers are finishing on earlier components.');await expect(check).toBeEnabled();
  const adoption=await page.evaluate(()=>{const u=window.amplifier.getState().updates;return {workers:u.adoption,phase:u.phase,stage:u.sequence.stage,restarting:!!u.pendingRestart}});
  assert.deepEqual(adoption,{workers:{pendingWorkers:2,activeWorkers:2},phase:'installed',stage:'complete',restarting:false});
  await stage('installed');await expect(updates).toContainText('Other components installed at');
  await expect(updates).toContainText('Included components installed at');
- await assertCurrentHealth('protected','Component source needs review','sources');
- await expect(overview.locator('#update-action-status')).toHaveText(constraintGuidance);
+ await assertCurrentHealth('unverified','Component verification is incomplete','check');
+ await expect(overview.locator('#update-action-status')).not.toHaveText(constraintGuidance);
  assert.equal(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.lastFailure.reason),'runtime-source-constraint');
  await expect(overview).not.toContainText('You’re up to date');
  await expect(check).toBeEnabled();await expect(install).toHaveCount(0);
@@ -329,9 +343,9 @@ try{
  await expect(summary).not.toContainText('Now installed');
  await page.screenshot({path:output+'-release-during.png'});
  await stage('summary-after');await expect(summary).toContainText('Now installed · 0.20.206');
- // This runner-only transition did not verify recovery of the earlier
- // component failure. Keep that health warning alongside the app receipt.
- await assertCurrentHealth('protected','Component source needs review','sources');await expect(overview).toContainText('Application updated successfully');
+ // The app receipt is current; the prior component failure remains history.
+ await expect.poll(async()=>(await currentHealth()).actionRequired).toBe(false);
+ await expect(overview).not.toContainText('Component source needs review');await expect(overview).toContainText('Application updated successfully');
  assert.deepEqual(await page.evaluate(()=>window.amplifier.getState().updates.pendingSmartTools),[{id:'runner',runnerSource:true}]);
  await page.reload();await openSettingsPage(page,'updates');await expect(summary).toContainText('Now installed · 0.20.206');
  await expect.poll(noticeRead).toBe(false);
@@ -348,50 +362,54 @@ try{
  await expect(summary.getByRole('link')).toHaveAttribute('href','https://github.com/microsoft/amplifier-unified/releases/tag/v0.20.204');
  await expect(summary).not.toContainText('Clearer update summaries');
  await stage('summary-reset');await page.setViewportSize({width:1280,height:950});
- result.releaseSummary={before:true,exactQueuedTarget:true,newerDiscovery:true,uncertainRestart:true,confirmedWithRunnerPending:true,componentFailureStillActionable:true,reload:true,missingNotes:true,phone:true,noticeReadSeparate:true};
+ result.releaseSummary={before:true,exactQueuedTarget:true,newerDiscovery:true,uncertainRestart:true,confirmedWithRunnerPending:true,historicalFailureNotPromoted:true,reload:true,missingNotes:true,phone:true,noticeReadSeparate:true};
  // Ordinary preferences retain an unfamiliar saved interval until explicitly changed.
  await stage('installed');
  const observations=async()=>{const response=await page.request.get(base+'/fixture/update-observations');assert.ok(response.ok());return response.json()};
  assert.deepEqual((await observations()).calls,{check:0,install:0,rollback:0});
- // Wait for the SSE frame and its error-disclosure effect before interacting.
- // An immediate visibility check can race that effect and close details again.
- await assertCurrentHealth('protected','Component source needs review','sources');
- await updates.getByRole('button',{name:'Review source details',exact:true}).click();
+ // Missing installed proof stays explicit; earlier failures stay in the log.
+ // Open the ordinary preferences after the current status has arrived.
+ await assertCurrentHealth('unverified','Component verification is incomplete','check');
+ if(!await advanced.evaluate(element=>element.open))await advanced.locator('summary').first().click();
  await expect(advanced).toHaveAttribute('open','');
  await updates.getByText('Update preferences',{exact:true}).click();
  const frequency=updates.getByLabel('Check for updates',{exact:true}),automatic=updates.getByRole('checkbox',{name:'Automatically check for updates',exact:true});
  await expect(frequency).toHaveValue('');await expect(updates.getByText('Your saved schedule checks every 7 hours. It stays in effect until you choose a new interval.',{exact:true})).toBeVisible();
  await automatic.click();await expect.poll(async()=>(await observations()).preferences.autoCheck).toBe(false);await expect(automatic).not.toBeChecked();assert.equal((await observations()).preferences.intervalHours,7);
- await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('protected','Component source needs review','sources');await updates.getByRole('button',{name:'Review source details',exact:true}).click();await expect(advanced).toHaveAttribute('open','');if(!await frequency.isVisible())await updates.getByText('Update preferences',{exact:true}).click();
+ await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('unverified','Component verification is incomplete','check');if(!await advanced.evaluate(element=>element.open))await advanced.locator('summary').first().click();await expect(advanced).toHaveAttribute('open','');if(!await frequency.isVisible())await updates.getByText('Update preferences',{exact:true}).click();
  await expect(automatic).not.toBeChecked();await expect(frequency).toHaveValue('');assert.equal((await observations()).preferences.intervalHours,7);
  await frequency.selectOption('24');await expect.poll(async()=>(await observations()).preferences.intervalHours).toBe(24);await automatic.click();
  await expect.poll(async()=>(await observations()).preferences.autoCheck).toBe(true);await expect(automatic).toBeChecked();assert.deepEqual((await observations()).calls,{check:0,install:0,rollback:0});
- await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('protected','Component source needs review','sources');await updates.getByRole('button',{name:'Review source details',exact:true}).click();await expect(advanced).toHaveAttribute('open','');if(!await frequency.isVisible())await updates.getByText('Update preferences',{exact:true}).click();
+ await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('unverified','Component verification is incomplete','check');if(!await advanced.evaluate(element=>element.open))await advanced.locator('summary').first().click();await expect(advanced).toHaveAttribute('open','');if(!await frequency.isVisible())await updates.getByText('Update preferences',{exact:true}).click();
  await expect(automatic).toBeChecked();await expect(frequency).toHaveValue('24');
- // Explicit checks carry their own outcome; a successful lookup cannot clear
- // a retained component failure without matching recovery.
+ // Explicit checks carry their own outcome, not a prior attempt's cause.
  await check.click();
  await expect.poll(()=>page.evaluate(()=>{const {phase,error}=window.amplifier.getState().updates;return {phase,error}}))
   .toEqual({phase:'error',error:'Synthetic update lookup failed. Check again.'});
- await assertCurrentHealth('protected','Component source needs review','sources');
- await expect(overview.locator('#update-action-status')).toHaveText(constraintGuidance);assert.equal((await observations()).calls.check,1);
+ await assertCurrentHealth('action-required','Update could not finish','diagnostics');
+ await expect(overview.locator('#update-action-status')).toHaveText('Synthetic update lookup failed. Check again.');
+ assert.equal((await observations()).calls.check,1);
  await check.click();
  await expect.poll(()=>page.evaluate(()=>{const {phase,error}=window.amplifier.getState().updates;return {phase,error}}))
   .toEqual({phase:'installed',error:null});
- await assertCurrentHealth('protected','Component source needs review','sources');await expect(overview.locator('#update-action-status')).toHaveText(constraintGuidance);await expect(overview).not.toContainText('You’re up to date');await expect(updates.getByText('Synthetic update lookup failed. Check again.',{exact:true})).toHaveCount(0);assert.deepEqual((await observations()).calls,{check:2,install:0,rollback:0});
- // One status projection governs headline, details and retry state, including
- // reload. This fixture records completion but never installs or verifies an
- // active graph. Even a matching synthetic batch cannot prove current health.
+ await assertCurrentHealth('unverified','Component verification is incomplete','check');
+ await expect(overview.locator('#update-action-status')).not.toHaveText(constraintGuidance);
+ await expect(overview).not.toContainText('You’re up to date');
+ await expect(updates.getByText('Synthetic update lookup failed. Check again.',{exact:true})).toHaveCount(0);
+ assert.deepEqual((await observations()).calls,{check:2,install:0,rollback:0});
+ // Current proof, rather than a warning ledger, governs the status after a
+ // synthetic completion. No installed graph is invented by this fixture.
  const priorIssues=await page.evaluate(()=>window.amplifier.getState().attention.items.filter(item=>item.page==='updates'&&item.actionRequired).map(item=>item.id));
  assert.deepEqual(priorIssues,['updates:current']);
- const priorFailureHistory=await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.activeFailures);
- await expect(advanced).toHaveAttribute('open','');
- await stage('covered-retry');
+ const failedHistory=()=>page.evaluate(()=>window.amplifier.getState().updates.diagnostics.events.filter(event=>event.status==='failed'));
+ const priorFailureHistory=await failedHistory();
+ assert.ok(priorFailureHistory.length);
+ await stage('batch-retry');
  await expect(overview).toContainText('Updating other components');
  await expect(check).toBeDisabled();
  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.currentStatus.status)).toBe('working');
  assert.deepEqual(await page.evaluate(()=>window.amplifier.getState().attention.items.filter(item=>item.page==='updates'&&item.actionRequired).map(item=>item.id)),[]);
- assert.deepEqual(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.activeFailures),priorFailureHistory);
+ assert.deepEqual(await failedHistory(),priorFailureHistory);
  await page.reload();await openSettingsPage(page,'updates');
  await expect(overview).toContainText('Updating other components');
  await expect(check).toBeDisabled();
@@ -399,20 +417,20 @@ try{
  await expect(updates.locator('[data-part="update-batch"]')).toContainText('and 3 more');
  await expect(updates.locator('[data-part="update-batch"]')).not.toContainText('fixture-component-5');
  assert.equal(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.batch.components.length),8);
- await stage('covered-activation');
- await assertCurrentHealth('protected','Component source needs review','sources');
+ await stage('batch-completed');
+ await assertCurrentHealth('unverified','Component verification is incomplete','check');
  await expect(overview).not.toContainText('You’re up to date');
  await expect(check).toBeEnabled();
  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.items.filter(item=>item.page==='updates'&&item.actionRequired).map(item=>item.id))).toEqual(priorIssues);
- assert.deepEqual(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.activeFailures),priorFailureHistory);
+ assert.deepEqual(await failedHistory(),priorFailureHistory);
  assert.equal(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.completedBatches.at(-1).phase),'ecosystem-activation');
  await page.reload();await openSettingsPage(page,'updates');
- await assertCurrentHealth('protected','Component source needs review','sources');
+ await assertCurrentHealth('unverified','Component verification is incomplete','check');
  await expect(overview).not.toContainText('You’re up to date');
- await expect(advanced.locator('summary').first()).toHaveText('Advanced details · review issue');
- assert.ok(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.events.some(event=>event.status==='failed')));
+ await expect(advanced.locator('summary').first()).toHaveText('Advanced details · update issue');
+ assert.deepEqual(await failedHistory(),priorFailureHistory);
  assert.deepEqual((await observations()).calls,{check:2,install:0,rollback:0});
- result.statusProjection={retryKeepsFailureHistory:true,currentOperationOwnsHeading:true,fullScopeRetained:true,boundedBatchPreview:true,syntheticActivationDoesNotProveRecovery:true,attentionReturnsWithoutVerifiedGraph:true,reloadConsistent:true,failedHistoryPreserved:true};
+ result.statusProjection={currentOperationOwnsHeading:true,fullScopeRetained:true,boundedBatchPreview:true,syntheticActivationDoesNotProveInstallation:true,missingGraphRemainsUnverified:true,reloadConsistent:true,failedHistoryPreserved:true};
  // Consumer-only availability cases use the same served client in an isolated
  // browser context. The maintained HTTP adapter supplies synthetic owner state;
  // event delivery is synthetic too. This does not qualify scheduler, installation,

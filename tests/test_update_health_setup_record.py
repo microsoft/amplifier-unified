@@ -47,8 +47,7 @@ LOCK = ('version=1\n[[package]]\nname="amplifier-core"\nversion="2.0.2"\n'
 PACKAGES = (('amplifier-core', '2.0.2'), ('PyYAML', '6.0.3'))
 UP_TO_DATE = ('No newer version of the app or its components was found. '
               'The components that setup recorded are installed as recorded.')
-QUALIFIED = ('The current application and qualified components are ready. Earlier attempts remain in history; '
-             'configured fixed versions are kept.')
+QUALIFIED = 'The current application and qualified components are ready.'
 INCOMPLETE = ('The active component graph or configuration could not be verified. Current components are kept. '
               'Check for updates and inspect diagnostics if this remains.')
 # A complete check that found nothing newer, as the update manager publishes it.
@@ -402,17 +401,21 @@ def test_a_selected_generation_is_never_verified_by_setups_record(setup_record):
 
 
 @pytest.mark.parametrize('scope', [{'package': 'amplifier-core'}, {'component': 'amplifier-core'}, {}])
-def test_setups_record_does_not_supersede_a_recorded_failure(setup_record, scope):
+def test_setups_record_does_not_hide_a_current_failure(setup_record, scope):
     failure = {'kind': 'ecosystem', 'status': 'failed', 'at': 5, 'phase': 'ecosystem-validation', **scope}
-    state = {**CHECKED, 'diagnostics': {'activeFailures': {'one': {'latest': failure}}}}
+    state = {**CHECKED, 'phase': 'error', 'diagnostics': {'lastFailure': failure}}
     status = reported(setup_record, state)
     assert status['actionRequired'] is True and status['status'] != 'current'
     assert status['title'] == 'Update could not finish'
     assert status['component'] == (scope.get('package') or scope.get('component'))
-    # Control: a later qualified and activated generation that holds it does supersede the failure.
+    # An installed proof does not erase a present operation's error. A later
+    # completed check uses that proof without rewriting the diagnostic event.
     generation = {'generation': 'a' * 32, 'startedAt': 8, 'qualifiedAt': 8.5, 'verifiedAt': 9, 'attemptId': 'x',
                   'configuration': 'c' * 64, 'packages': {'amplifier-core'}, 'components': {'amplifier-core'}}
+    assert health.current(state, generation)['title'] == 'Update could not finish'
+    state['phase'] = 'checked'
     assert health.current(state, generation)['detail'] == QUALIFIED
+    assert state['diagnostics']['lastFailure'] == failure
 
 
 @pytest.mark.parametrize('case', ['checked', 'never-checked', 'older-check', 'incomplete-check',
@@ -425,18 +428,26 @@ def test_later_desired_check_and_real_setup_inventory_report_current_without_qua
                'at': 5, 'phase': 'ecosystem-runtime-lock'}
     state = {**CHECKED, 'lastCheck': 10, 'sequence': {'stage': 'complete', 'install': False},
              'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
-    if case == 'never-checked':state.pop('lastCheck')
+    if case == 'never-checked':
+        state.pop('lastCheck')
+        state['sequence']['stage'] = 'application'
     elif case == 'older-check':state['lastCheck'] = 4
     elif case == 'incomplete-check':state['sequence']['stage'] = 'included'
     elif case == 'current-error':state['error'] = 'A current operation failed.'
-    elif case == 'new-failure':failure['at'] = 11
-    elif case == 'interrupted':failure['status'] = 'interrupted'
+    elif case == 'new-failure':
+        failure['at'] = 11
+        state['phase'] = 'error'
+    elif case == 'interrupted':
+        failure['status'] = 'interrupted'
+        state['phase'] = 'interrupted'
     elif case == 'unknown-preparation':state['diagnostics']['componentPreparation'] = {'retry': {'mode': 'inspect'}}
     elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
     elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
     elif case == 'pending-rollback':state['pendingRollback'] = {'target': 'c' * 32}
     elif case == 'pending-app':state['pendingApp'] = {'revision': 'c' * 40}
-    elif case == 'available':state['items'] = [{'status': 'update', 'kind': 'component'}]
+    elif case == 'available':
+        state['available'] = 1
+        state['items'] = [{'status': 'update', 'kind': 'component'}]
     elif case == 'unchecked-application':state['application'] = {'status': 'not_checked'}
     elif case == 'missing-package':replace_package(setup_record, 'PyYAML', '6.0.3')
     elif case == 'changed-package':replace_package(setup_record, 'PyYAML', '6.0.3', '6.0.4')
@@ -445,8 +456,8 @@ def test_later_desired_check_and_real_setup_inventory_report_current_without_qua
     if case == 'changed-settings':proof['configurationChanged'] = True
     before = copy.deepcopy(state)
     value = health.current(state, proof)
-    assert (value['status'] == 'current') is (case == 'checked')
-    if case == 'checked':
+    assert (value['status'] == 'current') is (case in {'checked', 'older-check'})
+    if case in {'checked', 'older-check'}:
         assert value['detail'] == UP_TO_DATE and not value['actionRequired']
         assert 'selectedFailure' not in value and 'qualified' not in value['detail']
     assert state == before and failure['status'] in {'failed', 'interrupted'}

@@ -16,7 +16,7 @@ The frozen 65-scenario baseline and its hash remain unchanged.
 | Owner | Additional ordinary effect | Related existing proof and its limit |
 | --- | --- | --- |
 | `standard-ux-connection-controls` | Failed credential replacement preserves the previous key; explicit retry changes only the selected global account, with no inference | `standard-ux-connection-inspection` checks exact catalog owners; it does not replace credentials or prove save refusal |
-| `standard-ux-preferences` | Held preference saves, explicit notification-permission denial/recovery, and saved preference independent of browser capability | `standard-ux-final-settings` saves phone configuration without sending; Settings route coverage does not prove browser-permission behavior |
+| `standard-ux-preferences` | Held preference saves, explicit notification-permission denial/recovery, and saved preference independent of browser capability | The October 15 `standard-ux-final-settings` receipt is historical and its superseded script is retired; current phone configuration coverage belongs to `settings-completeness` and `settings-mobile`, separately from browser-permission assertions |
 | `standard-ux-privacy-effects` | Ordinary history import preserves tool rows without execution; explicit backup contains the expected database/transcript with private file/directory modes | `standard-ux-privacy-links` visits destinations read-only; `portability` covers Advanced task transfer, not this import or backup |
 | `standard-ux-voice-settings` | Private-key refusal/retry, exact explicit preview identity, unsupported saved voice/model and fallback controls | `settings-completeness` saves model/fallback preferences; it does not prove private credential failure or selected preview effects |
 

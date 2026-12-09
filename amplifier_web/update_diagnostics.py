@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import hashlib
 import errno
 import math
 import os
@@ -13,7 +12,6 @@ import time
 import uuid
 
 PROBE_PREFIX = 'AMPLIFIER_UPDATE_PROBE='
-MAX_ACTIVE_FAILURES = 32
 # _retain rotates after one million bytes; one final bounded event may cross it.
 ACTIVATION_JOURNAL_LINE_BYTES = 65_536
 ACTIVATION_JOURNAL_BYTES = 1_000_000 + ACTIVATION_JOURNAL_LINE_BYTES
@@ -81,35 +79,6 @@ def sanitized_application_extras(value):
         return validated_extras(value)
     except (TypeError, ValueError):
         return None
-
-
-def disposition_occurrence(identity, group):
-    """Separate from read identity: every occurrence invalidates a close request."""
-    eligible = identity == 'updates:failure-overflow' or (
-        group.get('kind') == 'application' and
-        sanitized_application_extras(group.get('latest', {}).get('applicationExtras')) is None) or (
-        group.get('kind') == 'ecosystem' and group.get('latest', {}).get('status') == 'failed')
-    if not eligible:
-        return None
-    observed = [identity, group.get('id'), group.get('firstAt'), group.get('first'),
-                group.get('latest'), group.get('occurrences')]
-    return hashlib.sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
-
-
-def acknowledged_failure(diagnostics, failure):
-    """Find an exact component acknowledgement, never a recovery or cause match."""
-    if (failure.get('kind') != 'ecosystem' or failure.get('status') != 'failed'
-            or not isinstance(failure.get('id'), str) or not re.fullmatch('[a-f0-9]{32}', failure['id'])):
-        return None
-    from .update_report import event
-    original = event(failure)
-    return next((row for row in reversed(diagnostics.get('failureDispositions', [])[-20:])
-        if row.get('phase') == 'failure-disposition'
-        and row.get('status') == 'acknowledged-uncertainty' and row.get('recoveryVerified') is False
-        and isinstance(row.get('target'), str)
-        and re.fullmatch('updates:failure:ecosystem:[a-f0-9]{64}', row['target'])
-        and isinstance(row.get('occurrence'), str) and re.fullmatch('[a-f0-9]{64}', row['occurrence'])
-        and row.get('latestFailure') == original), None)
 
 
 def exception_type(error):
@@ -305,23 +274,10 @@ class UpdateDiagnostics:
         self.state=manager.service.state['updates'].setdefault('diagnostics',{'events':[]})
         self.state.setdefault('events',[])
         self.path=manager.directory/'diagnostics.jsonl'
-        # An old lastFailure may be history after exact restart reconciliation.
-        if 'activeFailures' not in self.state:
-            self.state['activeFailures'] = {}
-            updates = manager.service.state['updates']
-            failure = self.state.get('lastFailure')
-            reconciliation = updates.get('reconciliation') or {}
-            recovered = bool(failure and failure.get('kind') == 'application' and failure.get('attemptId') and
-                reconciliation.get('attemptId') == failure['attemptId'] and
-                reconciliation.get('verifiedAt', 0) >= failure.get('at', 0))
-            if failure and not recovered:
-                self._track_failure(failure)
-        self._pending_failure = None
         from .update_health import retain_preparation
         retain_preparation(self.state)
-        # Legacy activeFailures is retained diagnostic history, not another
-        # current-health authority. UpdateManager projects verified current
-        # desired/active state without rewriting earlier attempt outcomes.
+        # Earlier failure groups and review receipts may remain in saved state.
+        # They are diagnostic history only; current health has no incident ledger.
 
     def retained_activation(self, generation, *, selected_at, qualified_at):
         """Read an original completion, not reconstruct a lost batch or start.
@@ -430,140 +386,9 @@ class UpdateDiagnostics:
             self.state['events'] = _bounded_events([event, *events], generation)
         return True
 
-    def _track_failure(self, event):
-        phase = event.get('phase', '')
-        kind = event.get('kind') or ('application' if phase.startswith(('app-', 'restart-')) else
-                                    'ecosystem' if phase.startswith('ecosystem-') else 'update')
-        if kind == 'rollback':
-            kind = 'ecosystem'
-        if kind not in {'application', 'ecosystem'}:
-            return  # Other domains retain their existing owner recovery semantics.
-        # Attempt/command IDs, elapsed time and byte counts are occurrences, not
-        # causes. Retain every original receipt in the existing diagnostic sink.
-        cause = {key: event[key] for key in (
-            'phase', 'reason', 'component', 'package', 'errorType', 'osError',
-            'expectedRevision', 'observedRevision', 'resolutionMismatches',
-            'expectedVersion', 'observedVersion', 'failureLocation', 'probe') if key in event}
-        if 'probe' in cause:
-            cause['probe'] = {key: value for key, value in cause['probe'].items()
-                              if key not in {'elapsedMs', 'profileIndex'}}
-            if 'decisionCatalog' in cause['probe']:
-                cause['probe']['decisionCatalog'] = {
-                    key: value for key, value in cause['probe']['decisionCatalog'].items()
-                    if key not in {'elapsedMs', 'stdoutBytes'}}
-        cause['tier'] = self.state.get('batch', {}).get('tier')
-        if kind == 'application':
-            cause['revision'] = event.get('revision')
-            cause['applicationExtras'] = sanitized_application_extras(event.get('applicationExtras'))
-        if not (event.get('component') or event.get('package') or event.get('probe', {}).get('package')):
-            batch = self.state.get('batch', {})
-            cause['scope'] = [batch.get('components', []), batch.get('componentCount', 0)]
-        fingerprint = hashlib.sha256(json.dumps(cause, sort_keys=True).encode()).hexdigest()
-        active = self.state.setdefault('activeFailures', {})
-        key = kind + ':' + fingerprint
-        previous = active.get(key)
-        if previous:
-            previous.update(occurrences=previous['occurrences'] + 1, latest=event)
-        else:
-            if len(active) >= MAX_ACTIVE_FAILURES:
-                overflow = self.state.setdefault('failureOverflow', {'occurrences': 0, 'firstAt': event.get('at'), 'first': event})
-                overflow.update(occurrences=overflow['occurrences'] + 1, latest=event)
-                self._pending_failure = None
-                return  # Truthful unresolved overflow; never infer those causes recovered.
-            identity = event.get('id') or hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
-            batch = self.state.get('batch', {})
-            active[key] = {'id': identity, 'cause': fingerprint, 'kind': kind,
-                           'tier': batch.get('tier'), 'components': batch.get('components', []),
-                           'componentCount': batch.get('componentCount', 0),
-                           'first': event, 'latest': event, 'occurrences': 1}
-        self._pending_failure = key
-
-    def _settle_failure(self, phase):
-        # Preparation, accepted restart, checks, skips and partial installs are
-        # not verified recovery. These completion events already have owner guards.
-        kind = {'restart-ack': 'application', 'restart-reconcile': 'application',
-                'restart-superseded': 'application'}.get(phase)
-        if not kind:
-            return
-        if self.state.get('kind') not in {kind, 'rollback' if kind == 'ecosystem' else kind}:
-            return
-        batch = self.state.get('batch', {})
-        active = self.state.setdefault('activeFailures', {})
-        covered = dict(batch.get('recoveringFailures', {}))
-        if phase == 'restart-ack':
-            covered.update(batch.get('verifiedStorageFailures', {}))
-        for key, observed in covered.items():
-            group = active.get(key)
-            # Only failures covered when this exact attempt began. A later
-            # occurrence invalidates that evidence, including an identical cause.
-            if group and group['kind'] == kind and group['latest'].get('id') == observed:
-                del active[key]
-
-    def dispose(self, identity, expected_occurrence):
-        """Explicit uncertainty acknowledgement, never installation recovery."""
-        overflow = identity == 'updates:failure-overflow'
-        key = identity.removeprefix('updates:failure:')
-        active = self.state.get('activeFailures', {})
-        group = self.state.get('failureOverflow') if overflow else active.get(key)
-        token = disposition_occurrence(identity, group) if group else None
-        if token is None or token != expected_occurrence:
-            raise ValueError('Update failure changed or is not eligible; review the current occurrence before closing.')
-        if not overflow and group.get('kind') == 'ecosystem':
-            from .update_health import projection
-            manager = self.manager
-            busy = getattr(manager, 'lock', None)
-            check = getattr(manager, 'check_task', None)
-            if (busy is not None and busy.locked() or check is not None and not check.done()
-                    or getattr(manager, '_manual_handoff_commit_unknown', False)
-                    or getattr(manager, '_update_proof_unread', False) or getattr(manager, 'closed', False)
-                    or getattr(manager, 'awaiting_restart', lambda: False)()):
-                raise ValueError('An update outcome is pending. Wait for it before marking this issue as reviewed.')
-            target = projection(manager).get('failureDisposition') or {}
-            if target.get('id') != identity or target.get('dispositionOccurrence') != token:
-                raise ValueError('The component issue is not a settled historical failure. Review its current details.')
-        from .update_report import event as public_event
-        receipt = {'id': uuid.uuid4().hex, 'at': time.time(), 'phase': 'failure-disposition',
-                   'status': 'acknowledged-uncertainty', 'recoveryVerified': False,
-                   'target': identity, 'occurrence': token, 'occurrences': group['occurrences'],
-                   'firstFailure': public_event(group.get('first', {})),
-                   'firstFailureAvailable': bool(group.get('first')),
-                   'latestFailure': public_event(group['latest'])}
-        # Close only this retained episode. Current errors and installation
-        # safety gates have separate owners and remain actionable, even when
-        # their displayed text happened to match this episode.
-        if overflow:
-            del self.state['failureOverflow']
-        else:
-            del active[key]
-        previous = self.state.get('failureDispositions', [])
-        # lastFailure is original evidence, not an active-incident pointer to
-        # erase. Keep its exact acknowledgement within the existing bound, so
-        # unrelated dispositions cannot make that same event actionable again.
-        anchor = acknowledged_failure(self.state, self.state.get('lastFailure') or {})
-        recent = (previous + [receipt])[-20:]
-        if anchor and anchor not in recent:
-            recent = [anchor, *recent[-19:]]
-        self.state['failureDispositions'] = recent
-        self._retain(receipt)
-        return receipt
-
-    def capture_activation_retry(self, target, *, rollback=False):
-        """Snapshot failures for this validated promotion, before any new effects."""
-        recovery = self.state.setdefault('batch', {}).setdefault('recoveringFailures', {})
-        for key, group in self.state.get('activeFailures', {}).items():
-            event = group['latest']
-            if (group['kind'] == 'ecosystem' and event.get('phase') == 'ecosystem-activation'
-                    and event.get('revision') == target
-                    and (event.get('kind') == 'rollback') == rollback):
-                recovery[key] = event.get('id')
-
-
-
     def begin(self,kind,revision=None,attempt_id=None,*,tier=None,components=(),application_extras=None):
         from .update_health import retain_preparation
         retain_preparation(self.state)
-        self._pending_failure = None
-        previous_revision = self.state.get('revision')
         identity=attempt_id if isinstance(attempt_id,str) and re.fullmatch(r'[a-f0-9]{32}',attempt_id) else uuid.uuid4().hex
         self.state.update(attemptId=identity,kind=kind)
         if revision and re.fullmatch(r'[a-f0-9]{32,40}',revision):self.state['revision']=revision
@@ -572,63 +397,12 @@ class UpdateDiagnostics:
         # workspaces, credential-bearing URLs or exception messages.
         names=sorted({name for name in components if isinstance(name,str) and
                       re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}',name)})
-        previous_batch = self.state.get('batch', {})
         # Recovery needs the complete scope. Only the UI preview truncates names.
         self.state['batch']={'attemptId':identity,'kind':kind,'tier':tier if tier in {'included','other'} else kind,
                              'startedAt':time.time(),'components':names,'componentCount':len(names)}
         extras = sanitized_application_extras(application_extras) if kind == 'application' else None
         if extras is not None:
             self.state['batch']['applicationExtras'] = extras
-        recovering = {}
-        storage_failures = {}
-        for key, group in self.state.get('activeFailures', {}).items():
-            failure = group['latest']
-            if group['kind'] == kind == 'application':
-                scope = sanitized_application_extras(failure.get('applicationExtras'))
-                matches = bool(revision and failure.get('revision') == revision
-                               and scope is not None and extras is not None and scope == extras)
-                reason = failure.get('reason') or failure.get('probe', {}).get('reason')
-                if (revision and failure.get('revision') and failure.get('revision') != revision
-                        and scope is not None and scope == extras and failure.get('id')
-                        and reason in STORAGE_REASONS.values()):
-                    storage_failures[key] = failure['id']
-            elif group['kind'] == kind == 'ecosystem':
-                component = failure.get('component') or failure.get('package') or failure.get('probe', {}).get('package')
-                scope = set(group.get('components', []))
-                matches = (group.get('tier') in {None, 'ecosystem', tier} and
-                           (component in names if component else bool(scope) and
-                            len(scope) == group.get('componentCount') and scope <= set(names)))
-            else:
-                matches = False
-            if matches:
-                recovering[key] = failure.get('id')
-        if previous_batch.get('attemptId') == identity and kind != 'application':
-            # Re-entering an existing attempt cannot adopt intervening failures.
-            recovering = previous_batch.get('recoveringFailures', {})
-        self.state['batch']['recoveringFailures'] = recovering
-        if kind == 'application':
-            same_attempt = (previous_batch.get('attemptId') == identity and previous_revision == revision
-                            and previous_batch.get('kind') == kind and previous_batch.get('applicationExtras') == extras)
-            # A newer fully staged app can recover storage failure for the same
-            # features. Preserve the pre-stage occurrence through activation;
-            # health alone cannot attest a successful installation.
-            legacy_storage = {}
-            if (same_attempt and extras is not None and 'storageFailures' not in previous_batch
-                    and 'verifiedStorageFailures' not in previous_batch):
-                # The outgoing updater may predate these snapshots. Its bounded
-                # journal must prove this exact stage and the earlier occurrence;
-                # activation re-entry changes batch.startedAt, so it is no fence.
-                stages = [row for row in self.state['events'] if row.get('kind') == kind
-                          and row.get('attemptId') == identity and row.get('phase') == 'stage']
-                if ([row.get('status') for row in stages] == ['started', 'succeeded']
-                        and all(row.get('revision') == revision
-                                and sanitized_application_extras(row.get('applicationExtras')) == extras
-                                and type(row.get('at')) in (int, float) for row in stages)
-                        and 0 < stages[0]['at'] <= stages[1]['at']):
-                    legacy_storage = {key: observed for key, observed in storage_failures.items()
-                                      if 0 < self.state['activeFailures'][key]['latest'].get('at', 0) < stages[0]['at']}
-            self.state['batch']['storageFailures'] = previous_batch.get('storageFailures', legacy_storage) if same_attempt else storage_failures
-            self.state['batch']['verifiedStorageFailures'] = previous_batch.get('verifiedStorageFailures', legacy_storage) if same_attempt else {}
         self.manager.service.state['updates'].pop('probeProgress',None)
         return identity
 
@@ -678,9 +452,6 @@ class UpdateDiagnostics:
         self.state['events'] = _bounded_events(self.state['events'] + [event],
                                              self.manager.service.state['updates'].get('release'))
         self.state['latest']=event
-        if event['kind'] == 'application' and phase == 'stage' and status == 'succeeded':
-            batch = self.state.get('batch', {})
-            batch['verifiedStorageFailures'] = dict(batch.get('storageFailures', {}))
         if status=='succeeded' and phase in {'ecosystem-activation','smart-tools-complete','smart-tools-partial','restart-ack'}:
             batch=self.state.get('batch',{})
             if batch.get('attemptId')==event['attemptId']:
@@ -697,10 +468,6 @@ class UpdateDiagnostics:
             if status=='interrupted' and self.state.get('lastFailure',{}).get('attemptId')==event['attemptId'] and self.state.get('lastFailure',{}).get('status')=='failed':
                 prior_failure=self.state['lastFailure']
             self.state['lastFailure']=prior_failure if prior_failure is not None else event
-            if prior_failure is None:
-                self._track_failure(event)
-        elif status == 'succeeded':
-            self._settle_failure(phase)
         self._retain(event)
         return event
 

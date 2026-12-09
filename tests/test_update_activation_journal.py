@@ -10,7 +10,7 @@ import pytest
 
 from amplifier_web import update_health as health
 from test_update_current_health import mounted_fixture
-from test_update_failure_disposition import failed_preparation, manager  # noqa: F401
+from test_update_current_operation import failed_preparation, manager  # noqa: F401
 
 
 GENERATION = 'a' * 32
@@ -372,7 +372,7 @@ def test_selected_qualification_coverage_does_not_depend_on_display_history(tmp_
     assert 'startedAt' not in proof, 'The original terminal never invents a batch start'
     assert health.current(state, proof) == before
     assert diagnostics.state == retained
-    assert failure in health.failure_events(state)
+    assert failure['id'] in diagnostics.path.read_text() or failure in diagnostics.state['events']
 
 
 def test_eight_later_app_completions_do_not_remove_original_activation_authority(tmp_path, monkeypatch):
@@ -399,8 +399,7 @@ def test_eight_later_app_completions_do_not_remove_original_activation_authority
     assert 'activationUnknown' not in proof
     assert 'startedAt' not in proof, 'A terminal event cannot recreate a lost batch start'
     projected = health.current(state, proof)
-    assert projected['selectedFailure']['id'] == failure['id']
-    assert projected['failureDisposition']['id'].startswith('updates:failure:ecosystem:')
+    assert projected['status'] == 'current' and 'selectedFailure' not in projected
     assert diagnostics.state == before
     assert json.loads((stage / 'validated.json').read_text())['createdAt'] <= original['at']
 
@@ -409,7 +408,7 @@ def test_eight_later_app_completions_do_not_remove_original_activation_authority
     monkeypatch.setattr(diagnostics, 'retained_activation', lambda *args, **kwargs: pytest.fail('Publication must use held proof'))
     for _ in range(20):
         health.publish(value)
-    assert state['currentStatus']['failureDisposition'] == projected['failureDisposition']
+    assert state['currentStatus'] == projected
     assert diagnostics.state == before
 
 
@@ -460,7 +459,7 @@ def test_retained_activation_keeps_covered_older_failures_in_history(tmp_path, m
         assert proof['qualifiedAt'] == qualified_at
         assert 'startedAt' not in proof, 'Qualification never fabricates the missing batch start'
     value = health.current(state, proof)
-    if case in {'older', 'activation', 'unknown-scope', 'outside-graph'}:
+    if case in {'older', 'activation', 'unknown-scope', 'outside-graph', 'at-qualification', 'newer'}:
         assert value['status'] == 'current' and not value['actionRequired']
         assert 'selectedFailure' not in value
     else:
@@ -491,7 +490,8 @@ def test_current_qualification_does_not_depend_on_historical_failure_scope(
         clock.setattr('amplifier_web.update_diagnostics.time.time', lambda: qualified_at - 1)
         diagnostics.begin('ecosystem', 'c' * 32, tier='included', components=names)
         failure = diagnostics.record('ecosystem-compatibility', 'failed', errorType='ValueError')
-    group = next(iter(diagnostics.state['activeFailures'].values()))
+    group = {'latest': failure}
+    diagnostics.state['activeFailures'] = {'legacy': group}
     diagnostics.state['completedBatches'] = [copy.deepcopy(selected)] if retained_summary else []
     write_journal(diagnostics.path, original)
     state.update(phase='checked', error=None, available=0, items=[],
@@ -515,7 +515,7 @@ def test_current_qualification_does_not_depend_on_historical_failure_scope(
     journal = diagnostics.path.read_bytes() if diagnostics.path.exists() else None
     proof = health.active_evidence(manager)
     result = health.current(state, proof)
-    if case in {'empty-scope', 'previous-scope', 'named-removed-component', 'truncated-scope'}:
+    if case in {'empty-scope', 'previous-scope', 'named-removed-component', 'truncated-scope', 'at-qualification', 'newer'}:
         assert result['status'] == 'current' and not result['actionRequired']
         assert 'selectedFailure' not in result
     elif case == 'missing-completion':
@@ -601,12 +601,13 @@ async def test_verified_original_event_survives_display_and_journal_rotation(tmp
         scoped.setattr(os, 'open', no_journal_read)
         proof = health.active_evidence(value)
         assert proof['verifiedAt'] == original['at'] and 'startedAt' not in proof
-        assert health.current(state, proof)['failureDisposition']
+        assert health.current(state, proof)['status'] == 'current'
         value._active_update_evidence = proof
         for _ in range(20):
             health.publish(value)
-        assert state['currentStatus']['failureDisposition']
-    assert state['currentStatus']['selectedFailure']['id'] == failure['id']
+        assert state['currentStatus']['status'] == 'current'
+    assert 'selectedFailure' not in state['currentStatus']
+    assert diagnostics.state['lastFailure']['id'] == failure['id']
 
     # Retention follows the selected generation, not an indefinitely pinned old
     # event. With neither original event nor journal, activation stays unknown.

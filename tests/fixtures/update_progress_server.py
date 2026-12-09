@@ -16,7 +16,7 @@ async def main(home):
     service.state['settings']['updates'].update(autoCheck=True, autoInstall=False, intervalHours=7)
     async def check(*args, **kwargs):
         calls['check'] += 1
-        await manager.publish(phase='checking', error=None)
+        await manager.publish(phase='checking', error=None, lastAttempt=time.time())
         await asyncio.sleep(.05)
         await manager.publish(phase='error' if calls['check']==1 else 'installed',
             error='Synthetic update lookup failed. Check again.' if calls['check']==1 else None)
@@ -126,13 +126,15 @@ async def main(home):
                                   detail='Update prepared; making it available to new conversation work.')
         elif stage=='adopting':
             await manager.publish(phase='installed',pendingRelease=None,error=None,
-                                  sequence={'stage':'complete','install':False},
+                                  sequence={'stage':'complete','install':False},available=0,
+                                  application={**service.state['updates']['application'],'status':'current'},
                                   adoption={'pendingWorkers':2,'activeWorkers':2},
                                   items=[{**row,'status':'current'} for row in service.state['updates']['items']])
         elif stage=='installed':
             diagnostics.record('ecosystem-activation','succeeded')
             await manager.publish(phase='installed',pendingRelease=None,error=None,
-                                  sequence={'stage':'complete','install':False},adoption={'pendingWorkers':0},
+                                  sequence={'stage':'complete','install':False},available=0,
+                                  application={**service.state['updates']['application'],'status':'current'},adoption={'pendingWorkers':0},
                                   items=[{**row,'status':'current'} for row in service.state['updates']['items']])
         elif stage=='failed':
             diagnostics.record('ecosystem-prepare','failed',errorType='BundleNotFoundError')
@@ -152,16 +154,18 @@ async def main(home):
                    'revision': '2' * 40, 'startedAt': 1794821240.2, 'completedAt': 1794821240.3,
                    'applicationExtras': []}
             diagnostics.state.clear()
-            diagnostics.state.update(lastFailure={}, activeFailures=(
-                {'old': {'latest': old}} if stage == 'historical-component' else {}),
-                completedBatches=[ack], events=[])
-            manager._active_update_evidence = {
+            diagnostics.state.update(lastFailure=old, activeFailures={
+                'old': {'id': 'old', 'first': old, 'latest': old, 'occurrences': 1}},
+                completedBatches=[ack], events=[old])
+            manager._active_update_evidence = ({
+                'setupRecord': True, 'recordedAt': 1794470895, 'packages': set(), 'components': set()}
+                if stage == 'historical-component' else {
                 'generation': '1' * 32, 'activationUnknown': True, 'qualifiedAt': 1794470895,
-                'packages': set(), 'components': set()}
+                'packages': set(), 'components': set()})
             manager._update_health_configuration_revision = service.state.get('configurationRevision')
             await manager.publish(phase='checked', error=None, available=0, items=[],
                 pendingApp=None, pendingRestart=None, pendingReplacement=None, pendingRelease=None,
-                pendingSmartTools=[], sequence={'stage': 'complete', 'install': False},
+                pendingSmartTools=[], release=None, sequence={'stage': 'complete', 'install': False},
                 application={'status': 'current', 'current': '0.100.2', 'runningRevision': '2' * 40},
                 applicationResult={'phase': 'restart-ack', 'attemptId': '5' * 32,
                     'revision': '2' * 40, 'version': '0.100.2', 'verifiedAt': 1794821240.24})
@@ -204,18 +208,17 @@ async def main(home):
         elif stage=='clear-app-result':
             await manager.publish(applicationResult=None,pendingRestart=None,phase='installed',error=None,
                 sequence={'stage':'complete','install':False})
-        elif stage=='covered-retry':
-            # Same diagnostic owner and occurrence fences as a real retry. Only
-            # the installation effect is synthetic in this presentation fixture.
+        elif stage=='batch-retry':
+            # The ordinary diagnostic batch owns progress. Only the installation
+            # effect is synthetic in this presentation fixture.
             diagnostics.begin('ecosystem', '8'*32, tier='other', components=[
                 'amplifier-foundation', 'amplifier-module-hooks-approval',
                 *[f'fixture-component-{index}' for index in range(6)]])
             await manager.publish(phase='validating', error=None, pendingApp=None,
                 pendingRestart=None, pendingReplacement=None, pendingRelease=None,
                 pendingSmartTools=[], sequence={'stage':'other','install':True})
-        elif stage=='covered-activation':
+        elif stage=='batch-completed':
             diagnostics.record('ecosystem-activation', 'succeeded')
-            diagnostics.clear_failure()
             await manager.publish(phase='installed', error=None,
                 detail='Qualified component batch activated.',
                 sequence={'stage':'complete','install':False})

@@ -338,7 +338,7 @@ async def test_stage_activate_and_rollback_preserve_original_cache(app,repo):
     failure=manager.diagnostics.record('ecosystem-validation','failed',errorType='ValueError')
     from amplifier_web.attention import snapshot
     # Diagnostics are history; the owner publication computes current health.
-    await manager.publish()
+    await manager.publish(phase='error', error='Component validation failed.')
     assert app.state['updates']['currentStatus']['actionRequired']
     assert any(item.get('id') == 'updates:current' and item.get('actionRequired')
                for item in snapshot(app.state)['items'])
@@ -833,8 +833,8 @@ async def test_post_commit_promotion_retry_preserves_pointer_identity(app, repo,
     target = committed.get('current')
     assert committed == {'current': target, 'previous': before.get('current'), 'at': committed['at']}
     assert app.state['updates']['phase'] == 'error'
-    assert manager.diagnostics.state['activeFailures']
-    retained_failures = json.loads(json.dumps(manager.diagnostics.state['activeFailures']))
+    retained_failures = [event for event in manager.diagnostics.state['events'] if event['status']=='failed']
+    assert retained_failures
     if rollback:
         assert 'pendingRollback' in app.state['updates']
     else:
@@ -847,7 +847,7 @@ async def test_post_commit_promotion_retry_preserves_pointer_identity(app, repo,
 
     assert active_release(app.data_dir) == committed
     assert app.state['updates']['phase'] == 'installed'
-    assert manager.diagnostics.state['activeFailures'] == retained_failures
+    assert all(event['id'] in manager.diagnostics.path.read_text() for event in retained_failures)
     assert any(event['phase'] == ('ecosystem-rollback' if rollback else 'ecosystem-activation')
                and event['status'] == 'succeeded' for event in manager.diagnostics.state['events'])
     assert app.state['updates'].get('error') is None

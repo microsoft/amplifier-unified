@@ -262,9 +262,12 @@ async def test_retry_still_waits_for_an_ai_connection_without_an_attempt(manager
     assert {key: state['retryCheck'][key] for key in ('attemptId', 'result')} == {
         'attemptId': None, 'result': 'not-started'}
     assert state['retryCheck']['at'] > old['at']
-    # The earlier record keeps its priority, and the page says what the request did.
-    assert state['currentStatus']['title'] == 'Update could not finish'
-    assert NOT_STARTED in state['currentStatus']['detail']
+    # The present connection requirement owns the page; the earlier failure is history.
+    current = state['currentStatus']
+    assert (current['status'], current['title'], current['action']) == (
+        'waiting', 'Components update after you set up an AI connection', 'connect')
+    assert 'Nothing failed.' in current['detail']
+    assert 'selectedFailure' not in current and NOT_STARTED not in current['detail']
 
 
 @pytest.mark.parametrize('reason,status', [('runtime-source-changed', 'action-required'),
@@ -326,24 +329,23 @@ async def test_a_retry_that_leaves_no_attempt_record_does_not_say_that_another_u
         'attemptId': None, 'result': 'not-started'}
 
 
-@pytest.mark.parametrize('result,at,sentence', [
-    ('nothing-to-install', 11, NOTHING), ('not-started', 11, NOT_STARTED),
-    # A record that is not newer than the failure says nothing about it.
-    ('nothing-to-install', 10, ''), ('not-started', 9, ''), ('not-started', None, ''),
-    ('check-failed', 11, ''), ('retried', 11, ''), ('other-update', 11, ''),
+@pytest.mark.parametrize('result,at', [
+    ('nothing-to-install', 11), ('not-started', 11),
+    ('nothing-to-install', 10), ('not-started', 9), ('not-started', None),
+    ('check-failed', 11), ('retried', 11), ('other-update', 11),
 ])
-@pytest.mark.parametrize('reason,status', [('runtime-source-changed', 'action-required'),
-                                           ('runtime-resolution-mismatch', 'protected')])
-def test_an_earlier_failure_that_keeps_its_priority_says_what_the_later_request_did(reason, status, result, at, sentence):
+@pytest.mark.parametrize('reason', ['runtime-source-changed', 'runtime-resolution-mismatch'])
+def test_retry_records_do_not_promote_historical_failure_into_current_status(reason, result, at):
     failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-validation',
                'attemptId': 'earlier', 'at': 10, 'reason': reason}
     state = {'phase': 'checked', 'diagnostics': {'lastFailure': failure},
              'retryCheck': {'at': at, 'attemptId': None, 'result': result}}
     before = copy.deepcopy(state)
-    baseline = health.current({**state, 'retryCheck': None})
+    baseline = health.current({'phase': 'checked'})
     projected = health.current(state)
-    assert projected == {**baseline, 'detail': baseline['detail'] + sentence}
-    assert projected['status'] == status
+    assert projected == baseline
+    assert projected['status'] == 'unchecked' and projected['action'] == 'check'
+    assert 'selectedFailure' not in projected
     assert state == before
 
 

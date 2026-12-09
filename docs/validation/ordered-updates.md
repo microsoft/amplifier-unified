@@ -113,49 +113,26 @@ unqualified. Bounded-read/cache and publication tests keep journal I/O at the
 installed-proof boundary. Both journals genuinely losing the original event
 still yields unknown activation, not a successful update or automatic retry.
 
-`tests/test_update_dependency_recovery.py` covers component source failures whose
-package is a transitive dependency of an updated bundle. It checks activation
-and reload against the existing active pointer, qualified worker generation,
-installed graph and complete batch scope, including a sanitized observed receipt.
-More than five components retain full recovery scope while the UI keeps its
-bounded preview. Unrelated generations, data-only reuse, missing qualification,
-legacy truncated scope and newer failure occurrences cannot establish recovery.
-Original failure evidence remains in the existing journal after settlement.
+Current status comes from the current operation, checked desired selection and
+verified installation. A current failed preparation remains actionable while
+that operation is failed. A later completed check can establish that nothing
+remains to install without changing any historical outcome. With no selected
+component generation, the existing verified setup inventory describes the
+installed packages; it never claims profile qualification.
 
-Explicit review of a settled historical component preparation is a separate
-outcome from recovery. The existing `updates.failureDisposition` action accepts
-only the exact current occurrence and a user-originated confirmation. The health
-owner offers it from the selected failure and revalidates the retained failed
-preparation, settled copy, unselected candidate, current generation proof and
-absence of pending/unknown operations. It never starts qualification, changes
-retry admission or treats a restored setting or newer app as compatibility proof.
-The current notice clears, while the original `lastFailure`, event history and
-preparation remain intact. The diagnostic receipt says recovery is unverified.
-Only that exact `lastFailure` is excluded from the historical health fallback;
-active groups and later occurrences remain independent. Its receipt stays within
-the existing 20-entry disposition bound while `lastFailure` references it, so
-unrelated review activity cannot resurrect the same notice. No second incident
-store is introduced.
+Historical failure groups and per-occurrence review actions are not part of
+current status or admission. Original events, last-failure details and any older
+saved review data remain available in deliberate diagnostics. There is no
+acknowledgment task, chronological coverage walk or historical warning queue.
+Preparation retry records, ownership, pending replacement/restart and unknown
+effects keep their existing guards independently of those diagnostic records.
 
-The projection reads only the existing bounded summaries (at most 32 active
-groups and 20 dispositions), and reuses the update owner's installed proof; it
-does not scan the journal, source inventory, chats or installed graph on each
-publication. Focused tests cover unchanged original receipts, public action
-origin and publication, exact-occurrence races, retention/reload, refusal after
-pending/unknown or proof changes, and new failures. Client tests use the same
-owner-issued target and reviewed-event identity rather than matching incidents
-in the browser.
-
-Application storage failures can also recover when a newer release with the
-same known optional features completes staging and verified restart. Capture the
-prior occurrence before staging and preserve it across activation/restart;
-checking, partial preparation, listener-only reconciliation, changed or unknown
-features, and later failure occurrences do not clear it. Preserve the original
-failure in update history. Target-specific non-storage failures keep their
-existing recovery requirements. When the outgoing updater predates this snapshot,
-the same attempt's retained stage-start and success receipts must prove matching
-revision/features and an earlier exact failure occurrence; incomplete or ambiguous
-receipts do not establish recovery.
+The projection reuses the update owner's installed proof and current bounded
+state; it does not scan journals, source inventory, chats or installed graphs on
+each publication. Focused checks cover a healthy current installation with old
+failed attempts, genuine current failure, changed configuration, no-generation
+setup inventory, unfinished effects and preserved diagnostic history. Browser
+checks cover the same status in Updates and Activity without a review control.
 
 Validation covers app-first early return, empty-tier progression, included-check
 failures, explicit install intent after a verified restart, missing-source

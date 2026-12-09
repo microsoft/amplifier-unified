@@ -582,71 +582,7 @@ def reconcile_preparation(manager):
     return True
 
 
-def failure_events(state):
-    """Bounded old-state import; no scope matching, mutation, or recovery claims."""
-    from .update_diagnostics import acknowledged_failure
-    diagnostics = state.get('diagnostics', {})
-    rows = [g.get('latest', {}) for g in diagnostics.get('activeFailures', {}).values()]
-    last = diagnostics.get('lastFailure') or {}
-    if not acknowledged_failure(diagnostics, last):
-        rows.append(last)
-    overflow = diagnostics.get('failureOverflow') or {}
-    if overflow.get('latest'):
-        rows.append(overflow['latest'])
-    return rows
-
-
-def component_failure_disposition(state, evidence, failure):
-    """Offer review only for the exact settled, unselected preparation failure.
-
-    This reads bounded owner metadata and an already checked installed proof.
-    It neither requalifies the failed candidate nor changes retry admission.
-    """
-    from .update_diagnostics import disposition_occurrence
-    diagnostics = state.get('diagnostics') or {}
-    preparation = diagnostics.get('componentPreparation') or {}
-    terminal = preparation.get('terminal') or {}
-    proof = preparation.get('preparation') or {}
-    candidate = proof.get('candidate')
-    if (state.get('phase') not in {'idle', 'checked', 'installed'} or state.get('error')
-            or diagnostics.get('storageUnavailable') or pending_preparation(diagnostics)
-            or state.get('pendingReplacement') is not None
-            or any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRollback',
-                'pendingRestart', 'pendingSmartTools', 'applicationCheckPending'))
-            or state.get('activation') in {'starting', 'waiting', 'installing'}
-            or (state.get('drain') or {}).get('phase') not in {None, 'released'}
-            or (state.get('sequence') or {}).get('install')
-            or not isinstance(evidence.get('generation'), str)
-            or not re.fullmatch('[a-f0-9]{32}', evidence['generation'])
-            or evidence.get('generation') != state.get('release')
-            or evidence.get('activationUnknown') or evidence.get('configurationChanged')
-            or failure.get('kind') != 'ecosystem' or failure.get('status') != 'failed'
-            or not isinstance(failure.get('id'), str) or not re.fullmatch('[a-f0-9]{32}', failure['id'])
-            or failure.get('phase') in {'ecosystem-activation', 'ecosystem-rollback'}
-            or preparation.get('kind') != 'ecosystem' or preparation.get('failure') != failure
-            or (preparation.get('retry') or {}).get('mode') != 'changed-inputs'
-            or not isinstance(candidate, str) or not re.fullmatch('[a-f0-9]{32}', candidate)
-            or candidate == evidence.get('generation') or failure.get('revision') != candidate
-            or preparation.get('revision') != candidate or proof.get('copySettled') is not True
-            or proof.get('boundary') != 'preparing'
-            or terminal.get('kind') != 'ecosystem' or terminal.get('phase') != 'ecosystem-stage'
-            or terminal.get('status') != 'failed' or terminal.get('revision') != candidate
-            or not isinstance(failure.get('attemptId'), str)
-            or not re.fullmatch('[a-f0-9]{32}', failure['attemptId'])
-            or terminal.get('attemptId') != failure.get('attemptId')
-            or preparation.get('attemptId') != failure.get('attemptId')):
-        return None
-    for key, group in diagnostics.get('activeFailures', {}).items():
-        if (re.fullmatch('ecosystem:[a-f0-9]{64}', key) and group.get('kind') == 'ecosystem'
-                and group.get('latest') == failure and type(group.get('occurrences')) is int
-                and group['occurrences'] > 0):
-            identity = 'updates:failure:' + key
-            return {'id': identity, 'dispositionOccurrence': disposition_occurrence(identity, group),
-                    'occurrences': group['occurrences']}
-    return None
-
-
-def current(state, evidence=None, *, manual_verified=None, explicit_retry=False, connection=None):
+def current(state, evidence=None, *, explicit_retry=False, connection=None):
     """Pure projection of operation/desired/active state; no IO and no read flags.
 
     One fact is not in the state: whether this process executes the app
@@ -659,13 +595,10 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
     app = state.get('application') or {}
     diagnostics = state.get('diagnostics') or {}
     batch = diagnostics.get('batch') or {}
-    retry = batch.get('retry') or {}
     phase = state.get('phase')
     desired_current = seq.get('stage') == 'complete' and app.get('status') == 'current'
     updates_available = (state.get('available') or seq.get('nextStage') or any(
         (seq.get(tier) or {}).get('available') for tier in ('included', 'other')))
-    from .update_diagnostics import acknowledged_failure
-    reviewed = acknowledged_failure(diagnostics, diagnostics.get('lastFailure') or {})
     def result(status, title, detail, *, action=None, component=None, failure=None):
         retry_check = state.get('retryCheck') or {}
         if (status in {'action-required', 'protected'} and failure
@@ -674,14 +607,6 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
             detail += ' Amplifier checked the sources again before this attempt.'
         if status == 'current' and retry_check.get('result') == 'nothing-to-install':
             detail += ' Amplifier checked the sources again. Nothing is left to install.'
-        if (status in {'action-required', 'protected'} and failure and failure.get('kind') == 'ecosystem'
-                and type(retry_check.get('at')) in {int, float} and type(failure.get('at')) in {int, float}
-                and retry_check['at'] > failure['at']):
-            # The earlier record keeps its priority. Say what the later request did.
-            if retry_check.get('result') == 'nothing-to-install':
-                detail += ' Amplifier checked the sources again. Nothing is left to install.'
-            elif retry_check.get('result') == 'not-started':
-                detail += ' Amplifier checked the sources again. No new attempt started.'
         if (failure and failure.get('kind') == 'ecosystem' and connection.get('needed')
                 and (failure.get('reason') or (failure.get('probe') or {}).get('reason')) != 'ai-connection-needed'):
             # A record of this exact refusal carries the same guidance already.
@@ -689,8 +614,6 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         value = {'status': status, 'title': title, 'detail': detail,
                 'actionRequired': status in {'action-required', 'protected', 'unverified'},
                 'action': action, 'component': component}
-        if reviewed:
-            value['reviewedFailureId'] = reviewed['latestFailure']['id']
         limitation = {key: True for key in ('activationUnknown', 'configurationChanged')
                       if evidence.get(key) is True}
         if limitation:
@@ -705,9 +628,6 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                                    ('phase', 'failurePhase'), ('at', 'failureAt')):
                 if source in selected:
                     value[target] = selected[source]
-            disposition = component_failure_disposition(state, evidence, failure)
-            if disposition:
-                value['failureDisposition'] = disposition
         return value
     if state.get('activation') == 'installing' and _replacing(state):
         return result('working', 'Updating Amplifier',
@@ -729,6 +649,10 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         # A rollback has no pending release, and an earlier failure record must
         # not speak in place of this text.
         return result('action-required', 'Update needs attention', STALE_STAGE_KEYS, action='diagnostics')
+    if 'pendingRollback' in state:
+        return result('action-required', 'Rollback needs attention',
+                      'The requested return to earlier components is not confirmed. Check the update log before trying again.',
+                      action='diagnostics')
     if state.get('pendingApp') or state.get('pendingRelease'):
         if any(row.get('kind') == 'checkout-handoff' or row.get('reasonCode') in {
                 'management-tasks-unavailable', 'management-lock-unavailable', 'runtime-observer-unavailable'}
@@ -769,162 +693,25 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
         return result('action-required', 'Some sources need review',
                       'A component check is incomplete or a local change is protected. Review source details before updating.',
                       action='sources')
-    failed = [row for row in failure_events(state) if row.get('status') in {'failed', 'interrupted'}]
-    application_result = state.get('applicationResult') or {}
-    application_batch = next((row for row in reversed(diagnostics.get('completedBatches', []))
-        if row.get('kind') == 'application'
-        and row.get('phase') == 'restart-ack'
-        and row.get('attemptId') == application_result.get('attemptId')
-        and row.get('revision') == application_result.get('revision')), {})
-    # A completed update keeps its coverage of older failures after an external
-    # installation replaces it. That receipt verifies the CURRENT application
-    # only while its version and revision still match the running installation.
-    application_identity = (isinstance(application_result.get('version'), str)
-        and re.fullmatch(r'\d+\.\d+\.\d+', application_result['version'])
-        and isinstance(application_result.get('revision'), str)
-        and re.fullmatch('[a-f0-9]{40}', application_result['revision'])
-        and isinstance(application_result.get('attemptId'), str)
-        and re.fullmatch('[a-f0-9]{32}', application_result['attemptId']))
-    application_completed = (application_identity and application_result.get('phase') == 'restart-ack'
-        and 0 < application_batch.get('startedAt', 0)
-            <= application_result.get('verifiedAt', 0) <= application_batch.get('completedAt', 0))
-    reconciliation = state.get('reconciliation')
-    reconciliation = reconciliation if isinstance(reconciliation, dict) else {}
-    reconciled_target = (reconciliation.get('supersedes') or {}
-        if application_result.get('phase') == 'restart-superseded' else reconciliation)
-    application_reconciled = (application_identity
-        and application_result.get('phase') in {'restart-superseded', 'restart-reconcile'}
-        and isinstance(reconciled_target, dict)
-        and all(reconciliation.get(key) == application_result[key] for key in ('attemptId', 'version', 'revision'))
-        and type(reconciliation.get('verifiedAt')) in {int, float}
-        and type(application_result.get('verifiedAt')) in {int, float}
-        and 0 < reconciliation['verifiedAt'] <= application_result['verifiedAt']
-        and isinstance(reconciled_target.get('revision'), str)
-        and re.fullmatch('[a-f0-9]{40}', reconciled_target['revision'])
-        and isinstance(reconciled_target.get('version'), str)
-        and re.fullmatch(r'\d+\.\d+\.\d+', reconciled_target['version'])
-        and (application_result['phase'] == 'restart-reconcile' and 'supersedes' not in reconciliation
-             or application_result['phase'] == 'restart-superseded'
-             and tuple(map(int, reconciled_target['version'].split('.')))
-                 < tuple(map(int, application_result['version'].split('.')))))
-    application_verified = ((application_completed or application_reconciled)
-        and application_result['revision'] == app.get('runningRevision')
-        and application_result['version'] == app.get('current'))
-    setup_current = (evidence.get('setupRecord') and not evidence.get('configurationChanged')
-        and not state.get('release') and not state.get('error') and phase in {'checked', 'installed', 'idle'}
-        and desired_current and not updates_available and not seq.get('install') and not local_changes
-        and not any(state.get(key) for key in ('pendingRollback', 'pendingSmartTools',
-            'applicationCheckPending', 'appAvailable'))
-        and not any(row.get('status') == 'update' for row in state.get('items', []))
-        and (state.get('drain') or {}).get('phase') in {None, 'released'}
-        and type(state.get('lastCheck')) in {int, float})
-    def covered_failure(row):
-        manual = state.get('manualHandoff') or {}
-        if (manual.get('phase') == 'manual-handoff-reconciled'
-                and manual_verified is not None and manual_verified == manual.get('requestId')
-                and manual.get('revision') == app.get('runningRevision')
-                and manual.get('version') == app.get('current')):
-            refusal = manual.get('refusal') or {}
-            if row == refusal:
-                return True  # Exact historical pre-effect refusal, not generic recovery.
-            # The same verified installed payload can establish current readiness
-            # after older pre-effect discovery/restart refusals too. Do not use
-            # this as an acknowledgement, history rewrite, or replacement proof.
-            from .update_diagnostics import sanitized_application_extras
-            requested = sanitized_application_extras(row.get('applicationExtras'))
-            installed = sanitized_application_extras(refusal.get('applicationExtras'))
-            if (row.get('kind') == 'application' and row.get('status') == 'failed'
-                    and row.get('phase') in {'target-discovery', 'restart-capability'}
-                    and requested is not None and installed is not None
-                    and set(requested) <= set(installed)
-                    and 0 < row.get('at', 0) < refusal.get('at', 0) <= manual.get('verifiedAt', 0)):
-                return True
-        # The selected graph's qualification, not an older attempt's scope or
-        # display format, establishes what is installed now. Current graph,
-        # configuration and activation limits are checked independently. This
-        # keeps pre-qualification failures in history without completing them.
-        if row.get('kind') == 'ecosystem':
-            return (0 < row.get('at', 0) < evidence.get('qualifiedAt', 0)
-                or setup_current and row.get('status') == 'failed'
-                and 0 < row.get('at', 0) < state['lastCheck'])
-        if (row.get('kind') == 'application' and application_reconciled
-                and row.get('attemptId') == reconciliation['attemptId']
-                and row.get('revision') == reconciled_target['revision']
-                and row.get('applicationExtras') == []
-                and 0 < row.get('at', 0) < reconciliation['verifiedAt']):
-            # Readiness owns this durable coverage of the exact earlier failure.
-            # A later installation does not undo it or gain current-app proof
-            # from it. No historical restart-ack batch is fabricated.
-            return True
-        if row.get('kind') == 'application' and application_completed:
-            from .update_diagnostics import sanitized_application_extras
-            requested = sanitized_application_extras(row.get('applicationExtras'))
-            installed = sanitized_application_extras(application_batch.get('applicationExtras'))
-            return (requested is not None and installed is not None and set(requested) <= set(installed)
-                    and 0 < row.get('at', 0) < application_batch['startedAt'])
-        return False
-    def obsolete_application(row):
-        # Failed preparation has no current dependency once its app is current.
-        # app_updates keeps candidate-* and these preparation phases before its
-        # durable pendingReplacement fence. Current/pending/unknown operations
-        # above keep precedence; no old attempt is called installed or verified.
-        if not (not state.get('error')
-                and app.get('status') == 'current' and app.get('revision')
-                and app['revision'] == app.get('runningRevision')
-                and row.get('kind') == 'application' and row.get('status') == 'failed'
-                and row.get('revision')):
-            return False
-        failure_phase = row.get('phase') or ''
-        if failure_phase.startswith('candidate-') or failure_phase in {
-                'stage', 'host-components', 'host-dependency-extras', 'host-components-record',
-                'target-discovery', 'restart-capability', 'activation-validation', 'replacement-artifact',
-                'bootstrap-artifact-compatibility'}:
-            # Same-revision optional-feature additions still need their own
-            # completion proof. A channel check proves no requested extra.
-            return row['revision'] != app['runningRevision'] or row.get('applicationExtras') == []
-        # A catch-all background failure has no pre-effect meaning by itself.
-        # Only its exact maintenance owner's terminal withdrawal retires it.
-        drain = state.get('drain') or {}
-        target = drain.get('target') or {}
-        return (row['revision'] != app['runningRevision']
-                and drain.get('phase') == 'released' and drain.get('result') == 'withdrawn'
-                and row.get('phase') == 'background-update' and row.get('attemptId')
-                and row['attemptId'] == drain.get('attemptId') == target.get('attemptId')
-                and row['revision'] == target.get('revision'))
-    remaining = [row for row in failed if not covered_failure(row) and not obsolete_application(row)]
-    if state.get('error') or phase in {'error', 'interrupted'} or remaining:
-        failure = max(remaining, key=lambda row: row.get('at', 0),
-                      default={} if reviewed else diagnostics.get('lastFailure') or {})
+    # An old failed candidate is not an incident against the installed app.
+    # Only the operation's present failure state selects a diagnostic here;
+    # availability, installed proof and pending effects have independent owners.
+    if state.get('error') or phase in {'error', 'interrupted'}:
+        failure = diagnostics.get('lastFailure') or {}
+        attempt = batch.get('attemptId') or diagnostics.get('attemptId')
+        check_started = state.get('lastAttempt')
+        if (attempt and failure.get('attemptId') != attempt
+                or type(check_started) in (int, float) and (
+                    type(failure.get('at')) not in (int, float) or failure['at'] < check_started)):
+            failure = {}  # Another operation/check must not borrow the old cause.
         reason = failure.get('reason') or failure.get('probe', {}).get('reason')
         component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
-        if (application_verified and application_completed and evidence and not state.get('error') and phase not in {'error', 'interrupted'}
-                and failure.get('kind') == 'ecosystem'
-                and 0 < failure.get('at', 0) < application_batch['startedAt']):
-            # The app's verified restart does not resolve a component attempt.
-            # Keep that attention, but name its domain and date instead of
-            # implying that the successfully installed app update just failed.
-            from datetime import datetime, timezone
-            at = failure['at']
-            date = (datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-                    if at < 253402300800 else 'an earlier time')
-            detail = (f'Application {app["current"]} is installed and its restart was verified. '
-                      f'A component update from {date} still needs review. '
-                      'This is not a failure of the application update. ')
-            if evidence.get('activationUnknown'):
-                detail += 'The selected component graph matches its qualification, but its activation receipt is no longer retained. '
-            if evidence.get('configurationChanged'):
-                detail += 'The current source configuration also differs from that qualification. '
-            detail += failure_guidance(failure) or 'Inspect this earlier component attempt in diagnostics before retrying.'
-            return result('protected' if reason in DETERMINISTIC else 'action-required',
-                          'Application updated; earlier component issue needs review', detail,
-                          action='sources' if reason in DETERMINISTIC else 'diagnostics',
-                          component=component, failure=failure)
         if reason in DETERMINISTIC:
             return result('protected', 'Component source needs review',
                           failure_guidance(failure) or 'A source or configuration conflict prevented this update. Current components remain active. Review source settings or share diagnostics; unchanged automatic attempts are paused.',
                           action='sources', component=component, failure=failure)
         return result('action-required', 'Update could not finish',
-                      failure_guidance(failure) or state.get('error') or 'The prior attempt has no applicable verified outcome. Current installation is retained; inspect diagnostics before retrying.',
+                      state.get('error') or failure_guidance(failure) or 'The update did not finish. Your current installation is kept. Check for updates to try again.',
                       action='diagnostics', component=component, failure=failure)
     if any(row.get('failure') for row in state.get('pendingSmartTools', [])):
         return result('action-required', 'Some tools were not updated',
@@ -968,7 +755,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
                           'The components that Amplifier recorded are installed as recorded. Amplifier has no record that it checked them with your current AI connections and other settings. A new AI connection is one cause. The next update check looks for the components that your current settings need. To check now, select Check for updates.',
                           action='check')
         if evidence.get('activationUnknown'):
-            return result('unchecked', 'Application is up to date' if application_verified else 'Current components kept',
+            return result('unchecked', 'Application is up to date' if app.get('status') == 'current' else 'Current components kept',
                           'The installed graph matches its recorded qualification. Its older activation receipt is no longer retained, so full activation verification is unavailable. No reinstall is requested.')
         if not evidence:
             return result('unverified', 'Component verification is incomplete',
@@ -981,7 +768,7 @@ def current(state, evidence=None, *, manual_verified=None, explicit_retry=False,
             # record still matches. Do not call these components qualified.
             return result('current', 'You’re up to date',
                           'No newer version of the app or its components was found. The components that setup recorded are installed as recorded.')
-        return result('current', 'You’re up to date', 'The current application and qualified components are ready. Earlier attempts remain in history; configured fixed versions are kept.')
+        return result('current', 'You’re up to date', 'The current application and qualified components are ready.')
     return result('unchecked', 'Check for updates', 'The full desired component state has not been checked.', action='check')
 
 
@@ -1001,12 +788,9 @@ def projection(manager, *, state=None, evidence=None):
         if previous['status'] in {'current', 'unchecked'}:
             return {'status': 'unchecked', 'title': 'Checking current configuration',
                 'detail': 'Update health will refresh against the changed settings. Existing components remain active.',
-                'actionRequired': False, 'action': None, 'component': None,
-                **({'reviewedFailureId': previous['reviewedFailureId']}
-                   if previous.get('reviewedFailureId') else {})}
+                'actionRequired': False, 'action': None, 'component': None}
         evidence = {}
     return current(state, evidence,
-        manual_verified=getattr(manager, '_manual_handoff_verified', None),
         explicit_retry=(getattr(manager, '_update_health_configuration_revision', revision) == revision
                         and getattr(manager, '_retained_retry_available', False)),
         connection=(getattr(manager, '_update_connection', None)
@@ -1019,32 +803,19 @@ PROOF_UNREAD = {'status': 'working', 'title': 'Checking components',
 
 
 def publish(manager):
-    """Write the page's value of the selection.
+    """Publish current health, retaining progress until a switch reads its proof.
 
-    The owner selects a component generation and publishes that before it has
-    read the proof of that generation (updates._activate). Until that read
-    ends, the held proof is the one of the generation before. It cannot say
-    whether an earlier component failure record is history. A result that was
-    chosen from such a record is not published in that time; the page gets
-    the working value. A failure of the operation itself (an error, or the
-    phase `error` or `interrupted`) and every other result are published as
-    they are. Only that switch sets and ends this time. Another health read
-    (the owner's pass) can end while the switch runs; it did not read the new
-    selection, so it does not end the time (`refresh` never does).
-    A switch that is cancelled ends that time too. When a switch ends with
-    its selection published and without its last publication (the result of
-    its own read, or its own failure), it asks the update owner for the read:
-    the owner's next pass that no hold stops reads and publishes the result
-    (updates._activate, tick).
-    The support report reads `projection`, so it is not changed.
+    A selected generation is published before its proof is read. That small
+    boundary is progress, not either success or a historical failure. Present
+    errors and pending effects still take priority. Only the switch ends it.
     """
     state = manager.service.state['updates']
     value = projection(manager)
     if (getattr(manager, '_update_proof_unread', False) and not state.get('error')
             and state.get('phase') not in {'error', 'interrupted'}
-            and value.get('failureKind') == 'ecosystem'):
-        value = {**PROOF_UNREAD, **({'reviewedFailureId': value['reviewedFailureId']}
-                                   if value.get('reviewedFailureId') else {})}
+            and not any(state.get(key) is not None for key in ('pendingReplacement', 'pendingRestart'))
+            and value['status'] in {'current', 'unchecked', 'unverified'}):
+        value = dict(PROOF_UNREAD)
     state['currentStatus'] = value
 
 

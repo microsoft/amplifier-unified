@@ -81,7 +81,9 @@ async def prepared(app, repo, monkeypatch):
         assert waits == [3] + [60] * count
 
     def occurrences():
-        return [group['occurrences'] for group in manager.diagnostics.state.get('activeFailures', {}).values()]
+        failures = [event for event in manager.diagnostics.state['events']
+                    if event['status'] in {'failed','interrupted'} and event['phase'] == 'ecosystem-compatibility']
+        return [len(failures)] if failures else []
 
     return SimpleNamespace(manager=manager, state=state, stage=stage, first=first, calls=calls, failing=failing,
                            outcome=outcome, passes=passes, occurrences=occurrences)

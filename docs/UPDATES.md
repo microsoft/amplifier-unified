@@ -965,24 +965,14 @@ cancelled before it has published the result of that read, or its own error,
 the update owner's next pass that no hold stops makes the read and
 publishes what it found.
 No installation or model call runs just to clear old attention.
-An ordinary successful check can also establish that failed application
-preparation has no remaining target to install, including when an external
-installer installed that same revision. The failure stays in diagnostics.
-A same-revision optional-feature request still needs its own completion proof;
-unknown feature scope, current errors and pending or uncertain effects retain
-their existing precedence.
-An exact verified app restart also supersedes earlier application failures only when
-their requested feature scope is known and present. Its matching saved result and
-completed batch keep that historical coverage after a later external installation;
-replacing the app does not revive already covered failures. Claims that the current
-app's restart was verified still require that result's version and revision to
-match the running app. Neither use changes a receipt, and newer failures or pending
-and uncertain operations retain their existing precedence. Intentional local source
-changes remain protected, informational customization rather than repair debt.
-When readiness verifies a repaired installation or a newer published replacement,
-its durable reconciliation and current result cover the exact earlier restart
-target. Health reads that outcome directly; it does not require or invent a
-historical restart-ack batch for the superseded attempt.
+An ordinary completed check describes what is currently installed and whether
+an update remains available, including after an external installer replaces the
+app. Current errors, requested feature changes and pending or uncertain effects
+retain their own outcomes. Old failure records do not establish a current
+problem, and a current healthy result does not rewrite those failed attempts.
+Claims that the current app's restart was verified still require the saved
+result's version and revision to match the running app. Intentional local source
+changes remain protected customization rather than repair debt.
 Unrelated application updates must not age the selected component activation out
 of its proof. The existing fifty-event overview keeps that selection's original
 successful activation event within the same bound. If an older overview already
@@ -992,27 +982,18 @@ event only after runtime promotion and installed-state publication. The reader
 requires exact generation and attempt identities, qualification/selection/completion
 ordering, and unchanged installed graph, lock, selection and configuration. It
 refuses conflicting, incomplete or raced evidence. This proves completion, not
-the missing batch's start or scope. Coverage of earlier failures comes from the
-selected graph's original qualification, independently of that display history;
-no failure is reclassified as recovered.
+the missing batch's start or scope. No failure is reclassified as recovered.
 A verified original event can reappear in the bounded overview, without writing
 or reconstructing an original receipt. A selection change releases that retention.
 If neither overview nor bounded journals retain valid original completion,
 a matching selected graph is reported with activation verification unavailable,
-not falsely healthy or a request to reinstall. Older covered failures stay in
-history even with that neutral limitation. Newer failures and current activation
-errors remain actionable. Settings revalidation uses a neutral pending state.
-When a verified application restart is newer than unresolved component attention,
-the headline names the successful application update and the earlier component
-issue separately, including the attempt's UTC date. Attention and source/retry
-guards remain unchanged; an application success is not component recovery.
-Current health identifies its selected failure through the sanitized diagnostic
-allowlist, independently of the last failure pointer and recent event window.
-The support report uses that same selector and includes at most 32 retained
-failure summaries, total/omitted counts, and activation/configuration proof
-limitations. It does not rename the selected record as the last failure or
-discard history. A missing older activation receipt alone remains neutral,
-does not request reinstallation, and does not claim full component verification.
+not falsely healthy or a request to reinstall. Original failures stay in history with that neutral limitation.
+Current operation errors remain actionable; settings revalidation uses a neutral
+pending state. The normal headline contains the current outcome and useful next
+action. Attempt identities, internal phases and historical failure details
+belong in deliberate diagnostics. A missing older activation receipt alone
+remains neutral, does not request reinstallation, and does not claim full
+component verification.
 If the selected installation's graph and lock still verify, and its activation
 receipt verifies or is no longer kept, but its source-configuration key no
 longer matches, that alone is no failure and requires nothing of the person.
@@ -1032,7 +1013,7 @@ health gives "Checking current configuration" when the proof that it holds,
 with this limit taken out, gives a quiet value (`projection`). When that
 read finds this state, an earlier rule of `current()` can still decide the
 value, for example an
-operation that runs or waits, a failure that the proof does not cover, a
+operation that runs or waits, its current failure, a
 listed update or a failed application check. When none does, and either the
 check sequence is complete with the application current or a local source
 change is listed, the value has the quiet status `unchecked`, with no
@@ -1061,8 +1042,8 @@ open launcher request, in the phases `waiting`, `ready`, `failed` and
 `failed-unchanged` of that step, the published value holds the launcher's text
 in place of this text, in the last three with its button; with no phase, and
 in the phase `done`, this text stays.
-Only covered failures predating that installation remain historical; newer
-failures, missing source scope and uncertain operations retain their priority.
+Current failed or uncertain operations retain their priority independently of
+historical failure records.
 This explanatory proof cannot authorize partial-source retention or declare the
 changed configuration qualified. No settings or qualification receipts are rewritten.
 A new installation has no selected generation until its first component update.
@@ -1073,13 +1054,11 @@ A complete check that finds nothing newer is then reported as up to date, in
 words that name setup's record and do not call those components qualified.
 Packages are compared by name, version and source; packages that a conversation
 added after setup are not part of the record and are not compared. This record
-alone does not settle earlier failures and never authorizes preparation. With a
-later complete check that finds no remaining desired change, the verified
-current inventory establishes that older failed component preparation is not a
-current dependency. History remains failed, and the status still names only
-setup's recorded inventory, never profile qualification. Current errors, missing
-packages, changed configuration, newer failures and uncertain or pending effects
-retain their priority. It never describes a selected generation: a held setup
+never authorizes preparation. With a complete check that finds no remaining
+desired change, the verified current inventory describes the current installed
+state. History remains failed, and the status still names only setup's recorded
+inventory, never profile qualification. Current errors, missing packages,
+changed configuration and uncertain or pending effects retain their priority. It never describes a selected generation: a held setup
 proof is checked against the generation pointer each time it is shown or
 reported, so it ends when an activation writes the pointer, also when the
 promotion after that write fails. A missing or changed record, and an
@@ -1107,9 +1086,9 @@ the ID of the component attempt that this request started), `not-started`
 `other-update` (the request started an update of another kind first, for example
 the application),
 `nothing-to-install`, or `check-failed` (the new check ended with an error or
-could not run). The page identifies the rechecked
-attempt. When the earlier failure record keeps its priority, its text says that
-the sources were checked again.
+could not run). The page describes the outcome of that new request. It does not resurrect
+an earlier failure as the current result when the new check finds nothing to
+install.
 Interrupted or unknown effects retain their separate inspection fence.
 Pinned and exact checked-revision mismatches retain a typed source-policy reason
 and sanitized package identity; they are not transient transport failures.
@@ -1171,19 +1150,16 @@ These are preparation scheduling decisions, never authority to bypass source,
 qualification, activation or restart guards.
 
 The bundled client consumes that same current status for the headline and
-action-required badge. Historical attempts have a separate disclosure, not red
-chores with no action. Reading history or `attention.read` does not change health.
-An explicit **Mark as reviewed** action is available for the selected historical
-component preparation failure when its retained owner records a settled failed
-preparation, its candidate is not selected, and the installed generation has
-valid current proof. A current error, pending update, unknown preparation or
-invalid installed proof keeps the action unavailable. Confirmation closes only
-the captured occurrence's notice, without a replacement warning. It does not
-retry an update or verify the failed candidate's recovery. Original failure
-events, `lastFailure` and preparation/retry records stay unchanged; the existing
-diagnostic disposition receipt records **recovery unverified**. A new occurrence
-needs fresh review. An unreadable response is not confirmation or permission to
-repeat the action automatically.
+action-required badge. It shows the installed version, the current operation or
+available update, and a useful next action. A failed preparation can leave the
+current installation healthy; a current failed update still explains what did
+not finish. Historical failures do not override that status or require people
+to review them one by one. Original events and any earlier review receipts stay
+in deliberate diagnostics, without claiming that the old attempts succeeded.
+Reading diagnostics or `attention.read` changes neither health nor update
+admission. Pending replacement, restart, preparation and unknown effects retain
+their existing owner checks; removing historical notices never removes those
+protections.
 Rendering performs no source scans or installation checks. The update owner
 revalidates retained activation evidence on startup and relevant check/activation
 boundaries; an unavailable proof is labeled rather than inferred. Application

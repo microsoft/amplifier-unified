@@ -17,7 +17,7 @@ dependencies = [
   "amplifier-module-provider-github-copilot",
   "amplifier-module-provider-gemini",
   "websockets==15.0.1",
-  "filelock>=4.2.1,<5",
+  "filelock>=4.3.3,<5",
   "jsonschema>=4.23,<5",
   "pyyaml>=6.0.3,<7",
   # Public authoring libraries belong in the actual worker interpreter.

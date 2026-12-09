@@ -24,7 +24,7 @@ from amplifier_web import runtime_environment as environments
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FLOORS = {"pillow": ("12.3.0", "13.0.0", "14"), "filelock": ("3.32.7", "4.2.1", "5")}
+FLOORS = {"pillow": ("12.3.0", "13.0.0", "14"), "filelock": ("4.2.1", "4.3.3", "5")}
 
 
 def requirements(values):
@@ -49,7 +49,7 @@ def test_host_worker_and_retained_locks_exclude_vulnerable_versions():
         for selected in (host_requirements, worker_requirements):
             spec = selected[name].specifier
             assert old not in spec
-            assert ("4.2.0" if name == "filelock" else "12.999") not in spec
+            assert ("4.3.2" if name == "filelock" else "12.999") not in spec
             assert fixed in spec
             assert next_major not in spec
         for path in (ROOT / "uv.lock", ROOT / "scripts/work_profile/uv.lock"):
@@ -141,7 +141,7 @@ async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monk
     fresh_python, fresh_versions = await sync(fresh)
     current = environments.prepare_project(home, content=old)
     _, old_versions = await sync(current)
-    assert old_versions == {"Pillow": "12.3.0", "filelock": "3.32.7"}
+    assert old_versions == {"Pillow": "12.3.0", "filelock": "4.2.1"}
     baseline = environments.receipt_directory(home)
     baseline.mkdir(parents=True)
     (baseline / "runtime.toml").write_bytes(old)
@@ -164,7 +164,7 @@ async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monk
     _, upgraded_versions = await sync(prepared, locked=True)
     assert (prepared / "uv.lock").read_bytes() == staged_lock
     assert prepared != current
-    assert fresh_versions == upgraded_versions == {"Pillow": "13.0.0", "filelock": "4.2.1"}
+    assert fresh_versions == upgraded_versions == {"Pillow": "13.0.0", "filelock": "4.3.3"}
     from amplifier_web.runtime_qualification import freeze, verify_recorded
     final = await freeze(manager, generation, prepared)
     receipt = environments.receipt_directory(home, generation)
@@ -174,7 +174,7 @@ async def test_real_worker_resolution_fresh_and_supported_upgrade(tmp_path, monk
     assert frozen_versions == upgraded_versions
     # This oracle must reject the old interpreter even though its image APIs work.
     assert all(Version(old_versions[name]) < Version(fixed_version)
-               for name, fixed_version in (("Pillow", "13.0.0"), ("filelock", "4.2.1")))
+               for name, fixed_version in (("Pillow", "13.0.0"), ("filelock", "4.3.3")))
     assert (current / "uv.lock").read_bytes() == old_lock
     assert {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in baseline.iterdir()} == before
     for label, python in (("fresh", fresh_python), ("upgrade", upgraded_python)):
