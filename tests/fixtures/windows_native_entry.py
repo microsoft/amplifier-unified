@@ -100,6 +100,7 @@ function Diagnostic($record,[string]$stage) {
 PRIVACY_REFUSAL_REASONS = frozenset({
     'privacy-visual-complete', 'privacy-visual-incomplete', 'privacy-controls-mismatch',
     'privacy-point-owner-changed', 'privacy-after-delay-timeout',
+    'privacy-desktop-timeout', 'privacy-desktop-unconfirmed',
 })
 PRIVACY_DIAGNOSTICS = DIAGNOSTICS.replace(
     ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)),
@@ -503,7 +504,18 @@ PRIVACY_NEXT_SHA256 = {
     'title': PRIVACY_MASK_SHA256['title'],
     'next': 'e442f32f3286baa7f2849d14418556aef43c8d675a877d95617d7078dacaf49b',
 }
-PRIVACY_INPUTS = ('privacy-location', 'privacy-inking', 'privacy-next')
+PRIVACY_OFFERS_SHA256 = {
+    'title': PRIVACY_MASK_SHA256['title'],
+    'personalizedOffersLabel': '4ed07ab9c80fcc2308c85753e584cceffa0e3010c0805ada524d7ab07ed3e98f',
+    'personalizedOffersYes': '24889435099c6f4adaf04baa763f597c19bfe5f7aac80f6a49b57b21a039b026',
+}
+PRIVACY_ACCEPT_SHA256 = {
+    'title': PRIVACY_MASK_SHA256['title'],
+    'personalizedOffersLabel': PRIVACY_OFFERS_SHA256['personalizedOffersLabel'],
+    'personalizedOffersNo': PRIVACY_INKING_SHA256['locationNo'],
+    'accept': '9d18b24d76700f8056669f8f7b2eea8d01ce6379640857e039bb44442ff1f130',
+}
+PRIVACY_INPUTS = ('privacy-location', 'privacy-inking', 'privacy-next', 'privacy-offers', 'privacy-accept')
 PRIVACY_VISUAL = r'''
 $script:startupStage='privacy-pixels'
 Add-Type -AssemblyName System.Drawing
@@ -517,6 +529,7 @@ public static class EntryPrivacyPage {
   public sealed class Result {
     public string title; public string locationLabel; public string locationYesToggle;
     public string locationNo; public string inkingLabel; public string inkingYesToggle; public string next;
+    public string personalizedOffersLabel; public string personalizedOffersYes; public string personalizedOffersNo; public string accept;
   }
   private static void Check(Bitmap bitmap) {
     // Format32bppArgb in this little-endian process is byte order B,G,R,A.
@@ -547,6 +560,25 @@ public static class EntryPrivacyPage {
       next=HashRegion(bitmap,new Rectangle(803,636,128,40),2)
     };
   }
+  public static Result OffersMasks(Bitmap bitmap) {
+    Check(bitmap);
+    return new Result {
+      title=HashRegion(bitmap,new Rectangle(548,110,384,51),0),
+      personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,355,126,16),0),
+      personalizedOffersYes=HashRegion(bitmap,new Rectangle(548,487,76,24),1)
+    };
+  }
+  public static Result AcceptMasks(Bitmap bitmap) {
+    Check(bitmap);
+    return new Result {
+      title=HashRegion(bitmap,new Rectangle(548,110,384,51),0),
+      personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,355,126,16),0),
+      // Only this current control position is admitted. Reflow refuses rather
+      // than searching for another No or inferring its state from input.
+      personalizedOffersNo=HashRegion(bitmap,new Rectangle(600,487,24,24),0),
+      accept=HashRegion(bitmap,new Rectangle(803,636,128,40),3)
+    };
+  }
   private static string HashRegion(Bitmap bitmap,Rectangle region,int mode) {
     var data=bitmap.LockBits(region,ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
     try {
@@ -562,7 +594,7 @@ public static class EntryPrivacyPage {
         Marshal.Copy(IntPtr.Add(data.Scan0,checked(row*data.Stride)),pixels,0,rowBytes);
         for(int x=0;x<region.Width;x++) {
           int offset=x*4; byte b=pixels[offset],g=pixels[offset+1],r=pixels[offset+2];
-          mask[row*region.Width+x]=(byte)(mode==2 ?
+          mask[row*region.Width+x]=(byte)(mode==3 ? (r==255 && g==255 && b==255 ? 1 : 0) : mode==2 ?
             (r==0 && g==103 && b==192 ? 1 : r==255 && g==255 && b==255 ? 2 : 0) :
             (r==0 && g==0 && b==0 ? 1 : mode==1 && r==0 && g==120 && b==215 ? 2 :
              mode==1 && r==255 && g==255 && b==255 ? 3 : 0));
@@ -583,9 +615,21 @@ function PrivacyOwner($owner) {
   $package=[EntryInput]::PackageIdentity($owner.pid)
   Need ($package[0] -ceq 'packaged' -and $package[1] -ceq '__PRIVACY_FULL__' -and
         $package[2] -ceq '__PRIVACY_FAMILY__') 'privacy-package-changed'
+  PrivacyGeometry
+}
+function PrivacyGeometry {
   Need ([EntryInput]::GetSystemMetrics(76) -eq 0 -and [EntryInput]::GetSystemMetrics(77) -eq 0 -and
         [EntryInput]::GetSystemMetrics(78) -eq 1024 -and [EntryInput]::GetSystemMetrics(79) -eq 768 -and
         [EntryInput]::GetSystemMetrics(0) -eq 1024 -and [EntryInput]::GetSystemMetrics(1) -eq 768) 'privacy-geometry-changed'
+}
+function PrivacyImageOwner($owner,[string]$phase) {
+  if($phase -cne 'acceptAfter') { PrivacyOwner $owner; return }
+  # Accept normally ends the privacy window. Bind this new current foreground
+  # in the same account/session instead of requiring the obsolete package PID.
+  Desktop
+  $now=Foreground
+  Need ((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) 'privacy-owner-changed'
+  PrivacyGeometry
 }
 function PrivacyImage($owner,[string]$phase) {
   Stage ('privacy-'+$phase+'-image'); $script:startupStage='privacy-capture'
@@ -597,7 +641,7 @@ function PrivacyImage($owner,[string]$phase) {
   $r.visualObservation.$phase=$facts; Save
   $bitmap=$null; $graphics=$null; $memory=$null
   try {
-    PrivacyOwner $owner
+    PrivacyImageOwner $owner $phase
     Need ($r.currentSession.state -ceq 'active' -and $r.currentSession.identityVerified) 'preflight-session-not-active'
     $shellHwnd=[EntryInput]::GetShellWindow(); [uint32]$shellPid=0
     Need ($shellHwnd -ne [IntPtr]::Zero) 'desktop-shell-absent'
@@ -608,14 +652,14 @@ function PrivacyImage($owner,[string]$phase) {
     Add-Type -AssemblyName System.Drawing
     $bitmap=[Drawing.Bitmap]::new(1024,768,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $graphics=[Drawing.Graphics]::FromImage($bitmap)
-    PrivacyOwner $owner
+    PrivacyImageOwner $owner $phase
     Need ([EntryInput]::GetShellWindow() -eq $shellHwnd -and (SameIdentity (Identity $shellPid) $shellOwner)) 'desktop-shell-changed'
     $facts.captureAttempted=$true; Save
     $graphics.CopyFromScreen(0,0,0,0,$bitmap.Size,[Drawing.CopyPixelOperation]::SourceCopy)
     $memory=[IO.MemoryStream]::new()
     $bitmap.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
     Need ($memory.Length -gt 0 -and $memory.Length -le 16777216) 'privacy-image-unconfirmed'
-    PrivacyOwner $owner
+    PrivacyImageOwner $owner $phase
     Need ([EntryInput]::GetShellWindow() -eq $shellHwnd -and (SameIdentity (Identity $shellPid) $shellOwner)) 'desktop-shell-changed'
     $facts.shellIdentityRechecked=$true
     $memory.Position=0; $hash=[Security.Cryptography.SHA256]::Create()
@@ -635,6 +679,17 @@ function PrivacyImage($owner,[string]$phase) {
     } elseif($phase -ceq 'inkingAfter') {
       $masks=[EntryPrivacyPage]::NextMasks($bitmap)
       $maskField='nextMasks'; $observedMasks=[pscustomobject]@{title=$masks.title; next=$masks.next}
+    } elseif($phase -ceq 'nextAfter') {
+      $masks=[EntryPrivacyPage]::OffersMasks($bitmap)
+      $maskField='offersMasks'; $observedMasks=[pscustomobject]@{
+        title=$masks.title; personalizedOffersLabel=$masks.personalizedOffersLabel; personalizedOffersYes=$masks.personalizedOffersYes
+      }
+    } elseif($phase -ceq 'offersAfter') {
+      $masks=[EntryPrivacyPage]::AcceptMasks($bitmap)
+      $maskField='acceptMasks'; $observedMasks=[pscustomobject]@{
+        title=$masks.title; personalizedOffersLabel=$masks.personalizedOffersLabel
+        personalizedOffersNo=$masks.personalizedOffersNo; accept=$masks.accept
+      }
     }
     # Retain the Inking outcome and the next page separately. A sent input is
     # never interpreted as a toggle outcome or as consent to Accept.
@@ -649,6 +704,16 @@ function PrivacyImage($owner,[string]$phase) {
             $r.visualObservation.nextDelayComplete -and @($r.inputs).Count -eq 3 -and
             $r.inputs[2].stage -ceq 'privacy-next' -and $r.inputs[2].status -ceq 'sent') 'privacy-image-unconfirmed'
       $capturePath=$r.nextImagePath
+    } elseif($phase -ceq 'offersAfter') {
+      Need ($r.visualObservation.offersControlsMatched -and $r.visualObservation.offersPointOwnerVerified -and
+            $r.visualObservation.offersDelayComplete -and @($r.inputs).Count -eq 4 -and
+            $r.inputs[3].stage -ceq 'privacy-offers' -and $r.inputs[3].status -ceq 'sent') 'privacy-image-unconfirmed'
+      $capturePath=$r.offersImagePath
+    } elseif($phase -ceq 'acceptAfter') {
+      Need ($r.visualObservation.offersNoConfirmed -and $r.visualObservation.acceptControlsMatched -and
+            $r.visualObservation.acceptPointOwnerVerified -and @($r.inputs).Count -eq 5 -and
+            $r.inputs[4].stage -ceq 'privacy-accept' -and $r.inputs[4].status -ceq 'sent') 'privacy-image-unconfirmed'
+      $capturePath=$r.acceptImagePath
     }
     if($null -ne $capturePath) {
       $memory.Position=0
@@ -685,7 +750,7 @@ function PrivacyDelay($owner) {
 function ObservePrivacyVisual {
   Stage 'privacy-visual'; $script:startupStage='privacy-visual'
   $facts=[pscustomobject]@{
-    scope='privacy-first-page-three-inputs'; status='observing'
+    scope='privacy-page-to-desktop'; status='observing'
     foregroundIdentityVerified=$false; foregroundIdentityRechecked=$false
     packageVerified=$false; geometryVerified=$false; controlsMatched=$false
     pointOwnerVerified=$false; passiveDelayComplete=$false; before=$null; after=$null; masks=$null
@@ -693,6 +758,10 @@ function ObservePrivacyVisual {
     inkingDelayComplete=$false; inkingAfter=$null
     nextMasks=$null; nextControlsMatched=$false; nextPointOwnerVerified=$false
     nextDelayComplete=$false; nextAfter=$null
+    offersMasks=$null; offersControlsMatched=$false; offersPointOwnerVerified=$false
+    offersDelayComplete=$false; offersAfter=$null; offersNoConfirmed=$false
+    acceptMasks=$null; acceptControlsMatched=$false; acceptPointOwnerVerified=$false
+    acceptAfter=$null; desktopTransitionVerified=$false
   }
   $r.visualObservation=$facts; Save; $owner=$null
   try {
@@ -736,8 +805,59 @@ function ObservePrivacyVisual {
     PrivacyDelay $owner
     $facts.nextDelayComplete=$true; Save
     PrivacyImage $owner 'nextAfter'
+    Need ($facts.nextAfter.status -ceq 'captured' -and
+          $facts.offersMasks.title -ceq '__PRIVACY_TITLE__' -and
+          $facts.offersMasks.personalizedOffersLabel -ceq '__PRIVACY_OFFERS_LABEL__' -and
+          $facts.offersMasks.personalizedOffersYes -ceq '__PRIVACY_OFFERS_YES__') 'privacy-controls-mismatch'
+    $facts.offersControlsMatched=$true; Save
+    PrivacyPoint $owner 571 499
+    $facts.offersPointOwnerVerified=$true; Save
+    Need (@($r.inputs).Count -eq 3 -and $r.inputs[2].status -ceq 'sent') 'privacy-input-already-recorded'
+    Act 'privacy-offers' $owner ([EntryInput]::Click(571,499))
+    PrivacyDelay $owner
+    $facts.offersDelayComplete=$true; Save
+    PrivacyImage $owner 'offersAfter'
+    Need ($facts.offersAfter.status -ceq 'captured' -and
+          $facts.acceptMasks.title -ceq '__PRIVACY_TITLE__' -and
+          $facts.acceptMasks.personalizedOffersLabel -ceq '__PRIVACY_OFFERS_LABEL__' -and
+          $facts.acceptMasks.personalizedOffersNo -ceq '__PRIVACY_NO__') 'privacy-controls-mismatch'
+    $facts.offersNoConfirmed=$true; Save
+    Need ($facts.acceptMasks.accept -ceq '__PRIVACY_ACCEPT__') 'privacy-controls-mismatch'
+    $facts.acceptControlsMatched=$true; Save
+    PrivacyPoint $owner 867 656
+    $facts.acceptPointOwnerVerified=$true; Save
+    Need (@($r.inputs).Count -eq 4 -and $r.inputs[3].status -ceq 'sent') 'privacy-input-already-recorded'
     PrivacyOwner $owner
-    $facts.foregroundIdentityRechecked=$true; $facts.status='captured'
+    $facts.foregroundIdentityRechecked=$true; Save
+    Act 'privacy-accept' $owner ([EntryInput]::Click(867,656))
+    try {
+      $desktop=Wait 'privacy-desktop' 15 {
+        if([EntryInput]::GetForegroundWindow() -eq [IntPtr]::Zero) { return $null }
+        $now=Foreground
+        if((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) { return $null }
+        # A different transition window is not a ready desktop. Wait passively
+        # for the ordinary same-account Explorer identity within this bound.
+        if((ProcessRole $now) -cne 'explorer') { return $null }
+        ObserveDesktopShell
+        if(!$r.desktopShell.identityVerified -or !$r.desktopShell.shellIsExplorer -or
+           $r.desktopShell.foregroundRole -cne 'explorer') { return $null }
+        PrivacyImageOwner $now 'acceptAfter'
+        $now
+      }
+    } catch {
+      # Retain a freshly bound unknown result, never force the old package
+      # identity onto it or replace the original refusal with capture failure.
+      $failedStage=$r.stage; $failedStartup=$script:startupStage; $failedReason=$script:reason
+      try { PrivacyImage (Foreground) 'acceptAfter' } catch {}
+      $r.stage=$failedStage; $script:startupStage=$failedStartup; $script:reason=$failedReason
+      throw
+    }
+    PrivacyImage $desktop 'acceptAfter'
+    ObserveDesktopShell
+    Need ((ProcessRole $desktop) -ceq 'explorer' -and $r.desktopShell.identityVerified -and
+          $r.desktopShell.shellIsExplorer -and $r.desktopShell.foregroundRole -ceq 'explorer') 'privacy-desktop-unconfirmed'
+    PrivacyImageOwner $desktop 'acceptAfter'
+    $facts.desktopTransitionVerified=$true; $facts.status='captured'
   } catch { $facts.status='refused'; throw }
   finally { Save }
 }
@@ -747,7 +867,10 @@ function ObservePrivacyVisual {
     '__PRIVACY_YES__', PRIVACY_MASK_SHA256['locationYesToggle']).replace(
     '__PRIVACY_NO__', PRIVACY_INKING_SHA256['locationNo']).replace(
     '__PRIVACY_INKING__', PRIVACY_INKING_SHA256['inkingLabel']).replace(
-    '__PRIVACY_NEXT__', PRIVACY_NEXT_SHA256['next'])
+    '__PRIVACY_NEXT__', PRIVACY_NEXT_SHA256['next']).replace(
+    '__PRIVACY_OFFERS_LABEL__', PRIVACY_OFFERS_SHA256['personalizedOffersLabel']).replace(
+    '__PRIVACY_OFFERS_YES__', PRIVACY_OFFERS_SHA256['personalizedOffersYes']).replace(
+    '__PRIVACY_ACCEPT__', PRIVACY_ACCEPT_SHA256['accept'])
 
 EXPLORER_ADMISSION = r'''
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -1393,15 +1516,18 @@ def _privacy_mask_facts(value, expected=PRIVACY_MASK_SHA256):
 
 
 def _visual_facts(value):
-    """Only the fixed first-page sequence; sent is never a toggle outcome."""
+    """Only the fixed privacy sequence; sent is never an observed No/desktop."""
     flags = ('foregroundIdentityVerified', 'foregroundIdentityRechecked', 'packageVerified', 'geometryVerified',
              'controlsMatched', 'pointOwnerVerified', 'passiveDelayComplete',
              'inkingControlsMatched', 'inkingPointOwnerVerified', 'inkingDelayComplete',
-             'nextControlsMatched', 'nextPointOwnerVerified', 'nextDelayComplete')
-    images = ('before', 'after', 'inkingAfter', 'nextAfter')
-    masks = {'masks': PRIVACY_MASK_SHA256, 'inkingMasks': PRIVACY_INKING_SHA256, 'nextMasks': PRIVACY_NEXT_SHA256}
+             'nextControlsMatched', 'nextPointOwnerVerified', 'nextDelayComplete',
+             'offersControlsMatched', 'offersPointOwnerVerified', 'offersDelayComplete', 'offersNoConfirmed',
+             'acceptControlsMatched', 'acceptPointOwnerVerified', 'desktopTransitionVerified')
+    images = ('before', 'after', 'inkingAfter', 'nextAfter', 'offersAfter', 'acceptAfter')
+    masks = {'masks': PRIVACY_MASK_SHA256, 'inkingMasks': PRIVACY_INKING_SHA256, 'nextMasks': PRIVACY_NEXT_SHA256,
+             'offersMasks': PRIVACY_OFFERS_SHA256, 'acceptMasks': PRIVACY_ACCEPT_SHA256}
     if (not isinstance(value, dict) or set(value) != {'scope', 'status', *images, *masks, *flags}
-            or value.get('scope') != 'privacy-first-page-three-inputs'
+            or value.get('scope') != 'privacy-page-to-desktop'
             or not isinstance(value.get('status'), str)
             or value['status'] not in {'observing', 'refused', 'changed', 'unreadable', 'captured'}
             or any(type(value.get(k)) is not bool for k in flags)
@@ -1419,6 +1545,7 @@ def _visual_facts(value):
         ('before', 'masks', 'controlsMatched', 'pointOwnerVerified', 'passiveDelayComplete', 'after'),
         ('after', 'inkingMasks', 'inkingControlsMatched', 'inkingPointOwnerVerified', 'inkingDelayComplete', 'inkingAfter'),
         ('inkingAfter', 'nextMasks', 'nextControlsMatched', 'nextPointOwnerVerified', 'nextDelayComplete', 'nextAfter'),
+        ('nextAfter', 'offersMasks', 'offersControlsMatched', 'offersPointOwnerVerified', 'offersDelayComplete', 'offersAfter'),
     ):
         if (value[mask] is not None and not captured(before)
                 or value[matched] and not (admitted and captured(before) and value[mask] == masks[mask])
@@ -1426,6 +1553,17 @@ def _visual_facts(value):
                 or value[delay] and not value[point]
                 or value[after] is not None and not value[delay]):
             return False
+    accept = value['acceptMasks']
+    if (accept is not None and not captured('offersAfter')
+            or value['offersNoConfirmed'] and not (captured('offersAfter') and accept is not None
+                and all(accept[key] == PRIVACY_ACCEPT_SHA256[key] for key in (
+                    'title', 'personalizedOffersLabel', 'personalizedOffersNo')))
+            or value['acceptControlsMatched'] and not (value['offersNoConfirmed'] and accept == PRIVACY_ACCEPT_SHA256)
+            or value['acceptPointOwnerVerified'] and not value['acceptControlsMatched']
+            or value['foregroundIdentityRechecked'] and not value['acceptPointOwnerVerified']
+            or value['acceptAfter'] is not None and not (value['acceptPointOwnerVerified'] and value['foregroundIdentityRechecked'])
+            or value['desktopTransitionVerified'] and not captured('acceptAfter')):
+        return False
     return value['status'] != 'captured' or (all(value[k] for k in flags)
         and all(captured(k) for k in images))
 
@@ -1458,12 +1596,13 @@ def _closed_diagnostics(value):
     if _visual_facts(value.get('visualObservation')):
         safe['visualObservation'] = {**value['visualObservation'], **{
             key: dict(value['visualObservation'][key]) if value['visualObservation'][key] is not None else None
-            for key in ('before', 'after', 'inkingAfter', 'nextAfter', 'masks', 'inkingMasks', 'nextMasks')}}
+            for key in ('before', 'after', 'inkingAfter', 'nextAfter', 'offersAfter', 'acceptAfter',
+                        'masks', 'inkingMasks', 'nextMasks', 'offersMasks', 'acceptMasks')}}
     if (isinstance(value.get('privacyInputStatus'), str)
             and value['privacyInputStatus'] in {'not-started', 'planned', 'sent', 'unknown'}):
         safe['privacyInputStatus'] = value['privacyInputStatus']
     inputs = value.get('privacyInputs')
-    if (isinstance(inputs, list) and len(inputs) <= 3
+    if (isinstance(inputs, list) and len(inputs) <= len(PRIVACY_INPUTS)
             and all(isinstance(event, dict) and set(event) == {'stage', 'status', 'count'}
                     and event['stage'] == PRIVACY_INPUTS[index]
                     and isinstance(event['status'], str) and event['status'] in {'planned', 'sent', 'unknown'}
@@ -1596,7 +1735,8 @@ def _preflight_observation(receipt, initial, *, projection=None):
         visual = value.get('visualObservation')
         stages = ({'not-started', 'privacy-visual', 'privacy-before-image', *PRIVACY_INPUTS,
                    'privacy-after-delay', 'privacy-after-image', 'privacy-inkingAfter-image',
-                   'privacy-nextAfter-image', 'privacy-visual-complete'} if visual_only else
+                   'privacy-nextAfter-image', 'privacy-offersAfter-image', 'privacy-acceptAfter-image',
+                   'privacy-desktop', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'} if visual_only else
                   {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
         extra = {'visualObservation': visual} if visual_only else {}
         if (stage not in stages
@@ -1604,19 +1744,23 @@ def _preflight_observation(receipt, initial, *, projection=None):
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
-                or not isinstance(inputs, list) or len(inputs) > (3 if visual_only else 1)
-                or visual_only and (explorer is not None or visual is not None and not _visual_facts(visual)
-                                     or inputs and visual is None)
+                or not isinstance(inputs, list) or len(inputs) > (6 if visual_only else 1)
+                or visual_only and (visual is not None and not _visual_facts(visual)
+                                     or inputs and visual is None
+                                     or explorer is not None and (visual is None or visual['status'] != 'captured'
+                                         or len(inputs) < 5 or any(not isinstance(e, dict) or e.get('status') != 'sent'
+                                                                  for e in inputs[:5])))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
                              'currentSession': session, **extra}):
             return None
         for index, event in enumerate(inputs):
+            privacy_input = visual_only and index < len(PRIVACY_INPUTS)
             if (not isinstance(event, dict) or set(event) != {
                     'stage', 'status', 'atUtc', 'foregroundPid', 'foregroundStart', 'foregroundHwnd', 'count'}
-                    or event.get('stage') != (PRIVACY_INPUTS[index] if visual_only else 'preflight-open-explorer')
+                    or event.get('stage') != (PRIVACY_INPUTS[index] if privacy_input else 'preflight-open-explorer')
                     or event.get('status') not in {'planned', 'sent', 'unknown'}
-                    or event.get('count') != (3 if visual_only else 4) or type(event['count']) is not int
+                    or event.get('count') != (3 if privacy_input else 4) or type(event['count']) is not int
                     or type(event.get('foregroundPid')) is not int or not 0 < event['foregroundPid'] < 2**32
                     or type(event.get('foregroundHwnd')) is not int or not 0 < event['foregroundHwnd'] < 2**64
                     or not isinstance(event.get('foregroundStart'), str)
@@ -1624,13 +1768,18 @@ def _preflight_observation(receipt, initial, *, projection=None):
                     or not isinstance(event.get('atUtc'), str)
                     or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z', event['atUtc'])):
                 return None
-            if visual_only:
-                point = ('pointOwnerVerified', 'inkingPointOwnerVerified', 'nextPointOwnerVerified')[index]
+            if privacy_input:
+                point = ('pointOwnerVerified', 'inkingPointOwnerVerified', 'nextPointOwnerVerified',
+                         'offersPointOwnerVerified', 'acceptPointOwnerVerified')[index]
                 if (not visual[point] or index and (inputs[index - 1]['status'] != 'sent'
                         or any(event[k] != inputs[0][k] for k in ('foregroundPid', 'foregroundStart', 'foregroundHwnd')))):
                     return None
+            elif visual_only and (visual['status'] != 'captured' or explorer is None
+                                  or any(e['status'] != 'sent' for e in inputs[:5])
+                                  or all(event[k] == inputs[0][k] for k in ('foregroundPid', 'foregroundStart'))):
+                return None
         if visual_only and visual is not None:
-            for index, image in enumerate(('after', 'inkingAfter', 'nextAfter')):
+            for index, image in enumerate(('after', 'inkingAfter', 'nextAfter', 'offersAfter', 'acceptAfter')):
                 if visual[image] is not None and (len(inputs) <= index or inputs[index]['status'] != 'sent'):
                     return None
         projection['receiptProjection'] = 'accepted'
@@ -1648,14 +1797,17 @@ def _preflight_diagnostics(facts, observed, projection=None):
             'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
             'currentSession': observed['currentSession'],
             **({'visualObservation': observed['visualObservation'],
-                'privacyInputStatus': observed['inputs'][-1]['status'] if observed['inputs'] else 'not-started',
-                'privacyInputs': [{key: event[key] for key in ('stage', 'status', 'count')} for event in observed['inputs']]}
+                'privacyInputStatus': observed['inputs'][min(len(observed['inputs']), len(PRIVACY_INPUTS)) - 1]['status']
+                    if observed['inputs'] else 'not-started',
+                'privacyInputs': [{key: event[key] for key in ('stage', 'status', 'count')}
+                                  for event in observed['inputs'][:len(PRIVACY_INPUTS)]]}
                if 'visualObservation' in observed else {})}
 
 
 def _desktop_destination(destination):
     path = Path(destination) if destination is not None else Path()
-    if (not path.is_absolute() or path.name not in {'inno-entry-privacy-after.png', 'inno-entry-privacy-next.png'}
+    if (not path.is_absolute() or path.name not in {'inno-entry-privacy-after.png', 'inno-entry-privacy-next.png',
+                                                  'inno-entry-privacy-offers.png', 'inno-entry-privacy-desktop.png'}
             or os.path.lexists(path)):
         raise ValueError('Use the one new diagnostic desktop image')
     info = path.parent.lstat()
@@ -1691,11 +1843,12 @@ def _publish_desktop_image(source, destination, facts):
 
 
 def preflight(*, current_session=None, desktop_image=None) -> dict:
-    """Perform only the three observed first-page inputs, then refuse before Accept.
+    """Complete only the observed privacy page, then prove ordinary Explorer entry.
 
     Each action requires its own fixed control masks and live point ownership.
-    Retained Inking/next-page images require human inspection; sent input is
-    never a toggle outcome or permission to install or use a model.
+    Accept requires a separately observed No and its own exact label. A fresh
+    same-account desktop binding and the original guarded Win+E admission must
+    complete before installation. Unknown/reflowed controls never admit input.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -1707,6 +1860,8 @@ def preflight(*, current_session=None, desktop_image=None) -> dict:
     if destination.name != 'inno-entry-privacy-after.png':
         raise ValueError('Use the fixed Inking after-image destination')
     next_destination = _desktop_destination(destination.with_name('inno-entry-privacy-next.png'))
+    offers_destination = _desktop_destination(destination.with_name('inno-entry-privacy-offers.png'))
+    accept_destination = _desktop_destination(destination.with_name('inno-entry-privacy-desktop.png'))
     # Reuse the caller's existing account/session reader. Its raw names/listing
     # never enter the artifact. Only a positively active session is observed.
     session_facts = {'state': 'unknown', 'identityVerified': False}
@@ -1754,8 +1909,10 @@ finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
 ObservePrivacyVisual
-Stage 'privacy-visual-complete'; $script:startupStage='privacy-visual'
-Refuse 'privacy-visual-complete'
+PrepareShell
+[void](ShellWindows)
+[void](OpenExplorer 'preflight')
+Stage 'startup-ready'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1789,56 +1946,77 @@ Refuse 'privacy-visual-complete'
                    'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'visualObservation': None,
                    'desktopImagePath': str(Path(temporary) / 'after.png'),
                    'nextImagePath': str(Path(temporary) / 'next.png'),
+                   'offersImagePath': str(Path(temporary) / 'offers.png'),
+                   'acceptImagePath': str(Path(temporary) / 'desktop.png'),
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
                    'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()}
         receipt.write_text(json.dumps(initial), encoding='utf-8')
         projection = {}
+        invocation_error = None
         try:
             code, facts = _invoke(program, receipt, timeout=60,
                                   input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT,
                                                     'workspaceScript': WORKSPACE_SCRIPT}).encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             facts = getattr(error, 'entry_diagnostics', {})
-            observed = _preflight_observation(receipt, initial, projection=projection)
-            raise PreflightFailure(_preflight_diagnostics(facts, observed, projection)) from None
+            invocation_error = error
+            code = None  # Retain any verified earlier image; never infer completion.
         observed = _preflight_observation(receipt, initial, projection=projection)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
         observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
         visual = observed.get('visualObservation') if isinstance(observed, dict) else None
+        explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         diagnostics = _preflight_diagnostics(facts, observed, projection)
         try:
             stable_session = current_session() == session
         except Exception:
             stable_session = False
-        terminal = facts.get('failure', {}) if isinstance(facts, dict) else {}
-        admitted = (code == 1 and bool(terminal)
-                    and not facts.get('stdoutTruncated', False) and not facts.get('stderrTruncated', False)
+        bound = (not facts.get('stdoutTruncated', False) and not facts.get('stderrTruncated', False)
                     and stable_session and _profile(profile_facts) and profile_facts.get('disposition') == 'empty'
                     and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
                     and _session_facts(observed_session) and observed_session['identityVerified'] is True
                     and observed_session['state'] == 'active' and _visual_facts(visual))
-        complete = (admitted and terminal.get('stage') == 'privacy-visual'
-                    and terminal.get('refusalReason') == 'privacy-visual-complete'
-                    and observed['stage'] == 'privacy-visual-complete' and visual['status'] == 'captured'
-                    and len(observed['inputs']) == 3 and all(event['status'] == 'sent' for event in observed['inputs']))
-        if admitted:
+        complete = (bound and code == 0 and 'failure' not in facts and not facts.get('timedOut', False)
+                    and observed['stage'] == 'startup-ready' and visual['status'] == 'captured'
+                    and _explorer_facts(explorer) and explorer['inputStatus'] == 'sent' and explorer['admitted'] is True
+                    and explorer['observations'] >= 1 and explorer['explorerForegroundObservations'] >= 1
+                    and explorer['lastForegroundIsExplorer'] is True and explorer['lastForegroundWasPresent'] is False
+                    and explorer['lastMatchingShellWindows'] == 1
+                    and len(observed['inputs']) == 6 and all(event['status'] == 'sent' for event in observed['inputs']))
+        if bound:
             # Preserve a confirmed earlier capture even when a later input or
             # observation refuses. Publishing evidence never permits replay.
             for image, key, target in (('inkingAfter', 'desktopImagePath', destination),
-                                       ('nextAfter', 'nextImagePath', next_destination)):
+                                       ('nextAfter', 'nextImagePath', next_destination),
+                                       ('offersAfter', 'offersImagePath', offers_destination),
+                                       ('acceptAfter', 'acceptImagePath', accept_destination)):
                 if visual[image] is not None and visual[image]['status'] == 'captured':
                     try:
                         _publish_desktop_image(Path(initial[key]), target, visual[image])
                     except (OSError, ValueError):
                         complete = False
-        diagnostics['refusalReason'] = ('privacy-visual-complete' if complete else
-                                        'preflight-session-changed' if not stable_session else 'privacy-visual-incomplete')
-        # Even a zero exit or a complete, correctly bound after-image cannot
-        # cross this diagnostic candidate's installation/model boundary.
-        raise PreflightFailure(diagnostics)
+        if not complete:
+            diagnostics['refusalReason'] = ('preflight-session-changed' if not stable_session else
+                                            diagnostics.get('refusalReason', 'privacy-screen-incomplete'))
+            failure = PreflightFailure(diagnostics)
+            # Keep the original private exception for the owning caller while
+            # suppressing its raw text, as the previous immediate refusal did.
+            failure.__context__ = invocation_error
+            raise failure from None
+    return {'ok': True, 'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
+            'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
+            'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
+            'startupAndReceiptVerified': True, 'desktopAndShellVerified': True,
+            'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
+            'profileProbeNormalization': normalization, 'privacyScreenCompleted': True,
+            'visualObservation': visual, 'desktopInputVerified': True, 'explorerAdmission': explorer,
+            'desktopShell': shell, 'currentSession': observed_session,
+            'explorerWindowRetainedForGuestTeardown': True, 'fileBindingsVerified': True,
+            'helperDiagnostics': diagnostics,
+            'scope': 'guarded privacy completion and same-account Explorer admission before installation; no model'}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:

@@ -409,23 +409,31 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
-        # Three fixed first-page inputs only: Location, Inking, Next. Preserve
-        # the one-claim boundary even if an input or capture is interrupted;
-        # this source always refuses before Accept/installation/model.
+        # Preserve the one-claim boundary even if input or capture is interrupted.
+        # Installation follows only actual privacy completion and the same
+        # guarded Explorer admission used by ordinary native entry; no model.
         account.evidence().mkdir(parents=True, exist_ok=True)
         with (account.evidence() / "inno-entry-preflight.json").open("x", encoding="utf-8") as claim:
             json.dump({"ok": False, "phase": "preflight-started",
-                       "scope": "observed first privacy page only; no Accept, installation, app launch or model"}, claim)
+                       "scope": "guarded privacy completion and same-account Explorer admission before installation; no model"}, claim)
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
             preflight = helper.preflight(current_session=current_session,
                                          desktop_image=account.evidence() / "inno-entry-privacy-after.png")
+            account.need(isinstance(preflight, dict)
+                         and all(preflight.get(key) is True for key in (
+                             "ok", "privacyScreenCompleted", "startupAndReceiptVerified",
+                             "desktopAndShellVerified", "desktopInputVerified"))
+                         and isinstance(preflight.get("explorerAdmission"), dict)
+                         and preflight["explorerAdmission"].get("admitted") is True
+                         and preflight["explorerAdmission"].get("inputStatus") == "sent",
+                         "Privacy completion and ordinary Explorer admission must be confirmed before installation")
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
             report = {"ok": False, **failure(error),
-                      "scope": "observed first privacy page only; no Accept, installation, app launch or model"}
+                      "scope": "guarded privacy completion and same-account Explorer admission before installation; no model"}
             try:
                 diagnostics = helper.preflight_failure(error) if helper is not None else None
                 if diagnostics is not None:

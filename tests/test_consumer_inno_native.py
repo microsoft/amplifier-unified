@@ -875,12 +875,22 @@ def test_missing_or_unreadable_retained_records_are_explicit_not_plain_read_fall
     assert "private" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("target,changed", [
-    (target, changed) for target in ("windows-x86_64", "windows-aarch64")
+def entry_preflight_success():
+    # The consumer checks this helper-owned boundary; visual/native checks stay
+    # in the helper's tests rather than being recreated by this caller fixture.
+    return {'ok': True, 'startupAndReceiptVerified': True, 'desktopAndShellVerified': True,
+            'desktopInputVerified': True, 'privacyScreenCompleted': True,
+            'explorerAdmission': {'phase': 'preflight', 'admitted': True, 'inputStatus': 'sent'},
+            'visualObservation': {'phase': 'complete'}}
+
+
+@pytest.mark.parametrize("target,changed,ordinary", [
+    (target, changed, False) for target in ("windows-x86_64", "windows-aarch64")
     for changed in (None, "bytes", "target", "version", "source", "bootstrap")
-] + [("windows-aarch64", changed) for changed in
-     ("desktop-source", "desktop-manifest", "desktop-target", "webview2-digest", "webview2-signature")])
-def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed):
+] + [("windows-aarch64", changed, False) for changed in
+     ("desktop-source", "desktop-manifest", "desktop-target", "webview2-digest", "webview2-signature")]
+  + [("windows-aarch64", None, True)])
+def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeypatch, target, changed, ordinary):
     original = tmp_path / "original/online-bootstrap"
     original.mkdir(parents=True)
     bootstrap = original / "amplifier-unified-bootstrap.pyz"
@@ -927,7 +937,37 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
     application = ({"version": "0.142.3", "revision": "c" * 40} if target == "windows-aarch64"
                    else {"version": "0.142.0", "revision": "a" * 40})
     channel = "experimental" if target == "windows-aarch64" else "preview"
-    args = SimpleNamespace(target=target, **application, channel=channel, original=original.parent)
+    args = SimpleNamespace(target=target, **application, channel=channel, original=original.parent,
+                           ordinary_entry_only=ordinary, current_account=ordinary)
+    events = []
+    if ordinary:
+        monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+        def preflight(*, current_session, desktop_image):
+            assert current_session is case.current_session
+            assert desktop_image == evidence / 'inno-entry-privacy-after.png'
+            assert not stage.exists() and not exchange.exists()
+            events.append('privacy-and-explorer')
+            return entry_preflight_success()
+        def certificate(thumbprint):
+            assert thumbprint == '0' * 40
+            assert not stage.exists() and not exchange.exists()
+            events.append('certificate-readable')
+            return False
+        def folders():
+            events.append('stage')
+            return stage, exchange
+        def admission(prepared):
+            assert prepared['ordinaryEntryOnly'] is True
+            assert 'CONSUMER_QUALIFICATION_OPENAI_API_KEY' not in case.os.environ
+            assert saved['inno-entry-preflight.json'] == {**entry_preflight_success(), 'certificateStoreReadable': True}
+            events.append('current-account-admission')
+            return True
+        monkeypatch.setattr(case, 'load', lambda *args: SimpleNamespace(preflight=preflight))
+        monkeypatch.setattr(case.account, 'windows_root_has', certificate)
+        monkeypatch.setattr(case.account, 'folders', folders)
+        monkeypatch.setattr(case, 'prepare_current', admission)
+        monkeypatch.setattr(case, 'install', lambda *a, **k: pytest.fail('Preparation cannot install'))
+        monkeypatch.setattr(case, 'model', lambda *a, **k: pytest.fail('No model in ordinary entry'))
     if changed:
         with pytest.raises(AssertionError, match="original"):
             case.prepare(args)
@@ -947,6 +987,8 @@ def test_prepare_reuses_each_exact_original_without_a_compiler(tmp_path, monkeyp
         if target == "windows-aarch64":
             assert saved["prepared.json"]["desktop"] == saved["inno-compiled.json"]["desktop"] == ARM_DESKTOP
             assert saved["inno-compiled.json"]["webview2"]["sha256"] == ARM_WEBVIEW_SHA256
+        if ordinary:
+            assert events == ['privacy-and-explorer', 'certificate-readable', 'stage', 'current-account-admission']
 
 
 def test_online_lane_binds_retained_arm_and_x64_originals_without_compilation():
@@ -2983,7 +3025,7 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
     assert raised.value is original
     report = saved["inno-entry-preflight.json"]
     assert report["ok"] is False and report["errorType"] == type(original).__name__
-    assert report["scope"] == "observed first privacy page only; no Accept, installation, app launch or model"
+    assert report["scope"] == "guarded privacy completion and same-account Explorer admission before installation; no model"
     if kind == "recognized" or kind.startswith("privacy-"):
         assert report["helperDiagnostics"] == facts
     else:
@@ -2998,7 +3040,7 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(
     def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
         assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
-        return {'ok': True}
+        return entry_preflight_success()
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     monkeypatch.setattr(case.account, 'windows_root_has', lambda thumbprint: events.append(('certificate', thumbprint)) or membership)
     monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
@@ -3012,7 +3054,7 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(
     with pytest.raises(RuntimeError, match='after preflight'):
         case.prepare(args)
     assert events == [('certificate', '0' * 40), ('folders',)]
-    assert saved['inno-entry-preflight.json'] == {'ok': True, 'certificateStoreReadable': True}
+    assert saved['inno-entry-preflight.json'] == {**entry_preflight_success(), 'certificateStoreReadable': True}
 
 
 def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch, entry_preflight_evidence):
@@ -3020,7 +3062,7 @@ def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypa
     def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
         assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
-        return {'ok': True}
+        return entry_preflight_success()
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     original = AssertionError('PRIVATE')
     original.certificate_query = {'category': 'process-exit', 'exitCode': 1,
@@ -3040,6 +3082,49 @@ def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypa
     result = saved['inno-entry-preflight.json']
     assert result['ok'] is False and result['certificateQueries'][0]['diagnostic']['stage'] == 'load-provider'
     assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('change', [
+    lambda proof: None,
+    lambda proof: {'ok': True},
+    lambda proof: {**proof, 'ok': False},
+    lambda proof: {**proof, 'startupAndReceiptVerified': False},
+    lambda proof: {**proof, 'desktopAndShellVerified': False},
+    lambda proof: {**proof, 'desktopInputVerified': False},
+    lambda proof: {**proof, 'privacyScreenCompleted': False},
+    lambda proof: {**proof, 'privacyScreenCompleted': 1},
+    lambda proof: {**proof, 'explorerAdmission': None},
+    lambda proof: {**proof, 'explorerAdmission': {**proof['explorerAdmission'], 'admitted': False}},
+    lambda proof: {**proof, 'explorerAdmission': {**proof['explorerAdmission'], 'admitted': 1}},
+    lambda proof: {**proof, 'explorerAdmission': {**proof['explorerAdmission'], 'inputStatus': 'planned'}},
+    lambda proof: {**proof, 'explorerAdmission': {**proof['explorerAdmission'], 'inputStatus': 'unknown'}},
+])
+def test_entry_incomplete_privacy_or_explorer_proof_blocks_certificate_stage_and_replay(
+        monkeypatch, entry_preflight_evidence, change):
+    calls, saved = [], {}
+    scope = 'guarded privacy completion and same-account Explorer admission before installation; no model'
+    def preflight(*, current_session, desktop_image):
+        claim = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
+        assert claim == {'ok': False, 'phase': 'preflight-started', 'scope': scope}
+        assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / 'inno-entry-privacy-after.png'
+        calls.append('one-preflight')
+        return change(entry_preflight_success())
+    monkeypatch.setattr(case, 'load', lambda *args: SimpleNamespace(preflight=preflight))
+    monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, 'windows_root_has', lambda *a: pytest.fail('No certificate read after refusal'))
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage or installation after refusal'))
+    monkeypatch.setattr(case, 'model', lambda *a, **k: pytest.fail('No model in ordinary entry'))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.9', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(AssertionError):
+        case.prepare(args)
+    report = saved['inno-entry-preflight.json']
+    assert report['ok'] is False and report['scope'] == scope and report['errorType'] == 'AssertionError'
+    with pytest.raises(FileExistsError):
+        case.prepare(args)
+    assert calls == ['one-preflight']
 
 
 @pytest.mark.parametrize('prior', [b'', b'{"ok": false, "phase": "preflight-started"}',
