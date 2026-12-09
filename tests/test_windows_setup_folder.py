@@ -975,7 +975,9 @@ def test_a_second_setup_run_starts_no_launcher_on_a_folder_with_an_uninstall_rec
     script = windows_removal.FINISH_SCRIPT
     order = [script.index(line) for line in (
         "        Write-Host 'ready'\n        $until = (Get-Date) + (New-TimeSpan -Seconds $p.seconds)\n",
-        "            if ($idle -or (Get-Date) -ge $until) { break }\n            Start-Sleep -Seconds 1\n"
+        "            if ($idle -or (Get-Date) -ge $until) {\n"
+        "                $script:diagnostics.loopEnd = if ($idle) { 'idle' } else { 'deadline' }\n"
+        "                break\n            }\n            Start-Sleep -Seconds 1\n"
         "        } while ((Get-Date) -lt $until)\n")]
     assert order == sorted(order) and script.count("$until") == 3
     assert "Restart Windows" not in MOVED and "delete" not in MOVED.lower() and "your chats" not in MOVED
