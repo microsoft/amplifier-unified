@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -95,12 +96,16 @@ function Diagnostic($record,[string]$stage) {
   } catch {} # Optional fixed diagnostics never replace the original failure.
 }
 '''.replace('__REFUSAL_REASONS__', ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)))
-# Keep the ordinary entry/background/workspace programs byte-identical. Only
-# this bounded privacy preflight admits its additional fixed diagnostic reasons.
+# Only the bounded preflight admits its additional fixed diagnostic reasons;
+# the ordinary entry/background/workspace diagnostic allowlist stays unchanged.
 PRIVACY_REFUSAL_REASONS = frozenset({
     'privacy-visual-complete', 'privacy-visual-incomplete', 'privacy-controls-mismatch',
     'privacy-point-owner-changed', 'privacy-after-delay-timeout',
     'privacy-desktop-timeout', 'privacy-desktop-unconfirmed',
+    'start-owner-unverified', 'start-entry-not-unique', 'start-entry-changed',
+    'start-entry-unreadable', 'start-point-owner-changed',
+    'input-element-not-visible', 'input-element-has-no-clickable-point',
+    'click-covered-by-another-process',
 })
 PRIVACY_DIAGNOSTICS = DIAGNOSTICS.replace(
     ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)),
@@ -915,6 +920,25 @@ function Wait([string]$stage,[int]$seconds,[scriptblock]$observe) {
   } while($watch.Elapsed.TotalSeconds -lt $seconds)
   Refuse ($stage+'-timeout')
 }
+function Visible($element) {
+  $c=$element.Current; !$c.IsOffscreen -and $c.IsEnabled -and $c.BoundingRectangle.Width -gt 0 -and $c.BoundingRectangle.Height -gt 0
+}
+function Named($element,[string]$name,$type) {
+  @($element.FindAll($descendants,$all) | Where-Object {
+    $_.Current.Name -ceq $name -and $_.Current.ControlType -eq $type -and (Visible $_)
+  })
+}
+function Click([string]$stage,$element,$expected) {
+  Need (Visible $element) 'input-element-not-visible'
+  $point=[Windows.Point]::new()
+  Need ($element.TryGetClickablePoint([ref]$point)) 'input-element-has-no-clickable-point'
+  $p=[EntryInput+Point]::new(); $p.X=[int]$point.X; $p.Y=[int]$point.Y
+  $hit=[EntryInput]::WindowFromPoint($p); [uint32]$id=0
+  [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$id)
+  Need (SameIdentity (Identity $id) $expected) 'click-covered-by-another-process'
+  if($stage -ceq 'preflight-open-explorer') { StartPoint $expected $p }
+  Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))
+}
 function ExplorerWindow($hwnd,$facts=$null) {
   $views=@($shell.Windows())
   $matches=@($views | Where-Object {[long]$_.HWND -eq $hwnd})
@@ -958,7 +982,7 @@ function ObserveExplorerWindows($before,$facts) {
     }
   } finally { $script:startupStage=$stage; $script:reason=$reason }
 }
-function OpenExplorer([string]$phase) {
+function OpenExplorer([string]$phase,[bool]$fromStart=$false) {
   $before=@(ShellWindows)
   $r.explorerAdmission=[pscustomobject]@{
     phase=$phase; inputStatus='not-started'; priorWindowCount=$before.Count
@@ -970,7 +994,10 @@ function OpenExplorer([string]$phase) {
   }
   Save
   try {
-    Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
+    if($fromStart) {
+      Need ($phase -ceq 'preflight') 'start-owner-unverified'
+      StartExplorer
+    } else { Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69))) }
     $explorer=Wait ($phase+'-explorer') 30 {
       $f=Foreground
       $facts=$r.explorerAdmission
@@ -1000,6 +1027,88 @@ function OpenExplorer([string]$phase) {
 }
 '''
 
+START_PACKAGE_FAMILY = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+# Only the initial hosted preflight uses Start. Later ordinary entry/warm paths
+# keep their existing gestures and the same new-Explorer admission owner.
+START_ENTRY = r'''
+function StartOwner($owner) {
+  Desktop
+  Need ($r.currentSession.state -ceq 'active' -and $r.currentSession.identityVerified) 'preflight-session-not-active'
+  $now=Foreground
+  Need ((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) 'start-owner-unverified'
+  $image=Join-Path $env:WINDIR 'SystemApps\__START_FAMILY__\StartMenuExperienceHost.exe'
+  Need (SamePath $owner.image $image) 'start-owner-unverified'
+  $package=[EntryInput]::PackageIdentity($owner.pid)
+  Need ($package[0] -ceq 'packaged' -and $package[2] -ceq '__START_FAMILY__' -and
+        $package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
+  $package
+}
+function StartControl($owner) {
+  [void](StartOwner $owner)
+  $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
+  Need ($window.Current.ProcessId -eq $owner.pid) 'start-owner-unverified'
+  $items=@($window.FindAll($descendants,$all) | Where-Object {
+    $_.Current.Name -ceq 'File Explorer' -and (Visible $_) -and
+    $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
+  })
+  $r.startEntry.matches=$items.Count; Save
+  Need ($items.Count -eq 1) 'start-entry-not-unique'
+  $element=$items[0]; $c=$element.Current; $id=@($element.GetRuntimeId())
+  $invoke=$element.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+  Need ($c.Name -ceq 'File Explorer' -and $c.IsEnabled -and !$c.IsOffscreen -and $invoke -eq $true -and
+        $c.ProcessId -eq $owner.pid -and $id.Count -gt 0 -and $id.Count -le 32 -and
+        $c.ControlType.Id -ge 50000 -and $c.ControlType.Id -lt 51000 -and
+        $c.AutomationId.Length -le 256 -and $c.AutomationId -notmatch '[\x00-\x1f\x7f]') 'start-entry-unreadable'
+  $rect=$c.BoundingRectangle; $point=[Windows.Point]::new()
+  Need ($element.TryGetClickablePoint([ref]$point)) 'input-element-has-no-clickable-point'
+  $px=[int]$point.X; $py=[int]$point.Y
+  Need ($rect.X -ge 0 -and $rect.Y -ge 0 -and $rect.Right -le 1024 -and $rect.Bottom -le 768 -and
+        $px -ge $rect.X -and $px -lt $rect.Right -and
+        $py -ge $rect.Y -and $py -lt $rect.Bottom) 'start-entry-unreadable'
+  @{element=$element; facts=[pscustomobject]@{
+    name=$c.Name; processId=$c.ProcessId; controlType=$c.ControlType.Id; automationId=$c.AutomationId
+    runtimeId=$id; enabled=$c.IsEnabled; offscreen=$c.IsOffscreen
+    invokeAvailable=$invoke
+    rectangle=@($rect.X,$rect.Y,$rect.Width,$rect.Height); point=@($px,$py)
+  }}
+}
+function StartPoint($owner,$point) {
+  $package=StartOwner $owner
+  Need ($package[1] -ceq $r.startEntry.owner.packageFullName) 'start-owner-unverified'
+  $current=StartControl $owner
+  Need (($current.facts | ConvertTo-Json -Compress -Depth 4) -ceq
+        ($r.startEntry.control | ConvertTo-Json -Compress -Depth 4)) 'start-entry-changed'
+  Need ($point.X -eq $current.facts.point[0] -and $point.Y -eq $current.facts.point[1]) 'start-entry-changed'
+  $hit=[EntryInput]::WindowFromPoint($point); [uint32]$id=0
+  Need ($hit -ne [IntPtr]::Zero) 'start-point-owner-changed'
+  [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$id)
+  Need ((SameIdentity (Identity $id) $owner) -and
+        [EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd) 'start-point-owner-changed'
+  $r.startEntry.pointOwnerVerified=$true; $r.startEntry.identityRechecked=$true; Save
+}
+function StartExplorer {
+  $r.startEntry=[pscustomobject]@{
+    status='observing'; owner=$null; matches=$null; control=$null
+    ownerVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
+  }
+  Save
+  try {
+    $owner=Foreground; $package=StartOwner $owner
+    $r.startEntry.owner=[pscustomobject]@{
+      pid=$owner.pid; session=$owner.session; image=$owner.image; started=$owner.started
+      accountSid=$owner.accountSid; integrity=$owner.integrity; hwnd=$owner.hwnd
+      packageFullName=$package[1]; packageFamilyName=$package[2]
+    }
+    $r.startEntry.ownerVerified=$true; Save
+    $control=StartControl $owner
+    $r.startEntry.control=$control.facts; $r.startEntry.controlVerified=$true; Save
+    Click 'preflight-open-explorer' $control.element $owner
+    $r.startEntry.status='verified'
+  } catch { $r.startEntry.status='refused'; throw }
+  finally { Save }
+}
+'''.replace('__START_FAMILY__', START_PACKAGE_FAMILY)
+
 ENTRY_FUNCTIONS = r'''
 $script:expectedSession=$r.binding.session
 function HashText([string]$value) {
@@ -1026,24 +1135,6 @@ function NativeProcesses {
     Need (SamePath $identity.image $r.binding.executable) 'another-native-image-in-session'
     $identity
   }
-}
-function Visible($element) {
-  $c=$element.Current; !$c.IsOffscreen -and $c.IsEnabled -and $c.BoundingRectangle.Width -gt 0 -and $c.BoundingRectangle.Height -gt 0
-}
-function Named($element,[string]$name,$type) {
-  @($element.FindAll($descendants,$all) | Where-Object {
-    $_.Current.Name -ceq $name -and $_.Current.ControlType -eq $type -and (Visible $_)
-  })
-}
-function Click([string]$stage,$element,$expected) {
-  Need (Visible $element) 'input-element-not-visible'
-  $point=[Windows.Point]::new()
-  Need ($element.TryGetClickablePoint([ref]$point)) 'input-element-has-no-clickable-point'
-  $p=[EntryInput+Point]::new(); $p.X=[int]$point.X; $p.Y=[int]$point.Y
-  $hit=[EntryInput]::WindowFromPoint($p); [uint32]$id=0
-  [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$id)
-  Need (SameIdentity (Identity $id) $expected) 'click-covered-by-another-process'
-  Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))
 }
 function Launch([string]$phase) {
   BoundFiles
@@ -1482,6 +1573,58 @@ def _session_facts(value):
             and type(value.get('identityVerified')) is bool)
 
 
+def _start_facts(value):
+    """Only the system Start owner and its selected File Explorer control."""
+    flags = ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
+    if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control', *flags}
+            or value['status'] not in ('observing', 'verified', 'refused')
+            or any(type(value[k]) is not bool for k in flags)
+            or value['matches'] is not None and (type(value['matches']) is not int or not 0 <= value['matches'] <= 4096)):
+        return False
+    owner, control = value['owner'], value['control']
+    if owner is not None:
+        if (not isinstance(owner, dict) or set(owner) != {'pid', 'session', 'image', 'started', 'accountSid',
+                                                       'integrity', 'hwnd', 'packageFullName', 'packageFamilyName'}
+                or any(type(owner[k]) is not int or not 0 < owner[k] < limit
+                       for k, limit in (('pid', 2**32), ('session', 2**32), ('hwnd', 2**64)))
+                or not isinstance(owner['started'], str) or not re.fullmatch(r'[1-9][0-9]{0,18}', owner['started'])
+                or not isinstance(owner['accountSid'], str)
+                or not re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', owner['accountSid'])
+                or not isinstance(owner['image'], str) or len(owner['image']) > 32767
+                or not owner['image'].replace('\\', '/').lower().endswith(
+                    '/systemapps/' + START_PACKAGE_FAMILY.lower() + '/startmenuexperiencehost.exe')
+                or not isinstance(owner['integrity'], str) or owner['integrity'] not in INTEGRITY_LEVELS
+                or owner['packageFamilyName'] != START_PACKAGE_FAMILY
+                or not isinstance(owner['packageFullName'], str) or len(owner['packageFullName']) > 512
+                or not re.fullmatch(r'Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy', owner['packageFullName'])):
+            return False
+    if control is not None:
+        if (not isinstance(control, dict) or set(control) != {'name', 'processId', 'controlType', 'automationId',
+                                                            'runtimeId', 'enabled', 'offscreen', 'invokeAvailable', 'rectangle', 'point'}
+                or owner is None or control['name'] != 'File Explorer'
+                or type(control['processId']) is not int or control['processId'] != owner['pid']
+                or type(control['controlType']) is not int or not 50000 <= control['controlType'] < 51000
+                or not isinstance(control['automationId'], str) or len(control['automationId']) > 256
+                or re.search(r'[\x00-\x1f\x7f]', control['automationId'])
+                or not isinstance(control['runtimeId'], list) or not 1 <= len(control['runtimeId']) <= 32
+                or any(type(n) is not int or not -(2**31) <= n < 2**31 for n in control['runtimeId'])
+                or control['enabled'] is not True or control['offscreen'] is not False or control['invokeAvailable'] is not True
+                or not isinstance(control['rectangle'], list) or len(control['rectangle']) != 4
+                or any(type(n) not in (int, float) or not math.isfinite(n) for n in control['rectangle'])
+                or not isinstance(control['point'], list) or len(control['point']) != 2
+                or any(type(n) is not int for n in control['point'])):
+            return False
+        x, y, width, height = control['rectangle']; px, py = control['point']
+        if not (0 <= x < x + width <= 1024 and 0 <= y < y + height <= 768
+                and x <= px < x + width and y <= py < y + height):
+            return False
+    return (not value['ownerVerified'] or owner is not None) and (
+        not value['controlVerified'] or value['ownerVerified'] and control is not None and value['matches'] == 1) and (
+        not value['pointOwnerVerified'] or value['controlVerified']) and (
+        not value['identityRechecked'] or value['pointOwnerVerified']) and (
+        value['status'] != 'verified' or all(value[k] for k in flags))
+
+
 DESKTOP_IMAGE_LIMIT = 16 * 1024 * 1024
 
 
@@ -1589,6 +1732,12 @@ def _closed_diagnostics(value):
         safe['desktopShell'] = dict(value['desktopShell'])
     if _session_facts(value.get('currentSession')):
         safe['currentSession'] = dict(value['currentSession'])
+    if _start_facts(value.get('startEntry')):
+        start = value['startEntry']
+        safe['startEntry'] = {**start,
+            'owner': dict(start['owner']) if start['owner'] is not None else None,
+            'control': {**start['control'], **{key: list(start['control'][key])
+                       for key in ('runtimeId', 'rectangle', 'point')}} if start['control'] is not None else None}
     if _visual_facts(value.get('visualObservation')):
         safe['visualObservation'] = {**value['visualObservation'], **{
             key: dict(value['visualObservation'][key]) if value['visualObservation'][key] is not None else None
@@ -1729,19 +1878,24 @@ def _preflight_observation(receipt, initial, *, projection=None):
         session = value.get('currentSession')
         visual_only = 'visualObservation' in initial
         visual = value.get('visualObservation')
+        start = value.get('startEntry')
         stages = ({'not-started', 'privacy-visual', 'privacy-before-image', *PRIVACY_INPUTS,
                    'privacy-after-delay', 'privacy-after-image', 'privacy-inkingAfter-image',
                    'privacy-nextAfter-image', 'privacy-offersAfter-image', 'privacy-acceptAfter-image',
                    'privacy-desktop', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'} if visual_only else
                   {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
-        extra = {'visualObservation': visual} if visual_only else {}
+        extra = {'visualObservation': visual, 'startEntry': start} if visual_only else {}
         if (stage not in stages
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > (6 if visual_only else 1)
-                or visual_only and (visual is not None and not _visual_facts(visual)
+                or visual_only and (start is not None and (not _start_facts(start)
+                                        or start['owner'] is not None and any(
+                                            start['owner'][key] != initial['sessionBinding'][key]
+                                            for key in ('session', 'accountSid')))
+                                     or visual is not None and not _visual_facts(visual)
                                      or inputs and visual is None
                                      or explorer is not None and (visual is None or visual['status'] != 'captured'
                                          or len(inputs) < 5 or any(not isinstance(e, dict) or e.get('status') != 'sent'
@@ -1756,7 +1910,7 @@ def _preflight_observation(receipt, initial, *, projection=None):
                     'stage', 'status', 'atUtc', 'foregroundPid', 'foregroundStart', 'foregroundHwnd', 'count'}
                     or event.get('stage') != (PRIVACY_INPUTS[index] if privacy_input else 'preflight-open-explorer')
                     or event.get('status') not in {'planned', 'sent', 'unknown'}
-                    or event.get('count') != (3 if privacy_input else 4) or type(event['count']) is not int
+                    or event.get('count') != (3 if visual_only else 4) or type(event['count']) is not int
                     or type(event.get('foregroundPid')) is not int or not 0 < event['foregroundPid'] < 2**32
                     or type(event.get('foregroundHwnd')) is not int or not 0 < event['foregroundHwnd'] < 2**64
                     or not isinstance(event.get('foregroundStart'), str)
@@ -1771,6 +1925,10 @@ def _preflight_observation(receipt, initial, *, projection=None):
                         or any(event[k] != inputs[0][k] for k in ('foregroundPid', 'foregroundStart', 'foregroundHwnd')))):
                     return None
             elif visual_only and (visual['status'] != 'captured' or explorer is None
+                                  or start is None or not all(start[key] for key in (
+                                      'ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+                                  or any(event[event_key] != start['owner'][owner_key] for event_key, owner_key in (
+                                      ('foregroundPid', 'pid'), ('foregroundStart', 'started'), ('foregroundHwnd', 'hwnd')))
                                   or any(e['status'] != 'sent' for e in inputs[:5])
                                   or all(event[k] == inputs[0][k] for k in ('foregroundPid', 'foregroundStart'))):
                 return None
@@ -1792,7 +1950,7 @@ def _preflight_diagnostics(facts, observed, projection=None):
     return {**facts, 'profileObservation': observed['profileObservation'],
             'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
             'currentSession': observed['currentSession'],
-            **({'visualObservation': observed['visualObservation'],
+            **({'visualObservation': observed['visualObservation'], 'startEntry': observed['startEntry'],
                 'privacyInputStatus': observed['inputs'][min(len(observed['inputs']), len(PRIVACY_INPUTS)) - 1]['status']
                     if observed['inputs'] else 'not-started',
                 'privacyInputs': [{key: event[key] for key in ('stage', 'status', 'count')}
@@ -1841,10 +1999,10 @@ def _publish_desktop_image(source, destination, facts):
 def preflight(*, current_session=None, desktop_image=None) -> dict:
     """Complete only the observed privacy page, then prove ordinary Explorer entry.
 
-    Each action requires its own fixed control masks and live point ownership.
+    Each privacy action requires fixed control masks and live point ownership.
     Accept requires a separately observed No and its own exact label. A fresh
-    same-account desktop binding and the original guarded Win+E admission must
-    complete before installation. Unknown/reflowed controls never admit input.
+    same-account Start control supplies one ordinary File Explorer click; the
+    original new-Explorer admission must complete before installation.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -1889,7 +2047,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + PRIVACY_VISUAL + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + PRIVACY_VISUAL + START_ENTRY + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1907,7 +2065,7 @@ ObserveDesktopShell
 ObservePrivacyVisual
 PrepareShell
 [void](ShellWindows)
-[void](OpenExplorer 'preflight')
+[void](OpenExplorer 'preflight' $true)
 Stage 'startup-ready'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
@@ -1939,7 +2097,7 @@ Stage 'startup-ready'
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
-                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'visualObservation': None,
+                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'visualObservation': None, 'startEntry': None,
                    'desktopImagePath': str(Path(temporary) / 'after.png'),
                    'nextImagePath': str(Path(temporary) / 'next.png'),
                    'offersImagePath': str(Path(temporary) / 'offers.png'),
@@ -1965,6 +2123,7 @@ Stage 'startup-ready'
         observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
         visual = observed.get('visualObservation') if isinstance(observed, dict) else None
         explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
+        start = observed.get('startEntry') if isinstance(observed, dict) else None
         diagnostics = _preflight_diagnostics(facts, observed, projection)
         try:
             stable_session = current_session() == session
@@ -1977,6 +2136,7 @@ Stage 'startup-ready'
                     and observed_session['state'] == 'active' and _visual_facts(visual))
         complete = (bound and code == 0 and 'failure' not in facts and not facts.get('timedOut', False)
                     and observed['stage'] == 'startup-ready' and visual['status'] == 'captured'
+                    and _start_facts(start) and start['status'] == 'verified'
                     and _explorer_facts(explorer) and explorer['inputStatus'] == 'sent' and explorer['admitted'] is True
                     and explorer['observations'] >= 1 and explorer['explorerForegroundObservations'] >= 1
                     and explorer['lastForegroundIsExplorer'] is True and explorer['lastForegroundWasPresent'] is False
@@ -2009,7 +2169,7 @@ Stage 'startup-ready'
             'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
             'profileProbeNormalization': normalization, 'privacyScreenCompleted': True,
             'visualObservation': visual, 'desktopInputVerified': True, 'explorerAdmission': explorer,
-            'desktopShell': shell, 'currentSession': observed_session,
+            'desktopShell': shell, 'currentSession': observed_session, 'startEntry': start,
             'explorerWindowRetainedForGuestTeardown': True, 'fileBindingsVerified': True,
             'helperDiagnostics': diagnostics,
             'scope': 'guarded privacy completion and same-account Explorer admission before installation; no model'}

@@ -781,7 +781,7 @@ def test_failed_profile_read_keeps_last_metadata_without_admission_or_cleanup(en
 
 def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inputs(entry):
     # Portable source-boundary checks; native PowerShell/UI execution is separate.
-    enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Visible(', 1)[0]
+    enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Launch(', 1)[0]
     assert 'SilentlyContinue' not in enumeration and 'Get-Process -Name' not in enumeration
     assert '$listed=@(Get-Process -ErrorAction Stop)' in enumeration
     assert '$remaining=@(Get-Process -ErrorAction Stop)' in enumeration
@@ -1191,6 +1191,173 @@ def preflight_input(**change):
             'foregroundStart': '12345', 'foregroundHwnd': 73, 'count': 4, **change}
 
 
+def start_entry(**change):
+    # Synthetic UIA properties exercise the closed receipt; they are not an
+    # observation or a required type/automation ID for the native Start tile.
+    family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    return {'status': 'verified',
+            'owner': {'pid': 2234, 'session': 3,
+                      'image': 'C:\\Windows\\SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
+                      'started': '7654321', 'accountSid': 'S-1-5-21-123',
+                      'integrity': 'high', 'hwnd': 789,
+                      'packageFullName': 'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy',
+                      'packageFamilyName': family},
+            'matches': 1,
+            'control': {'name': 'File Explorer', 'processId': 2234, 'controlType': 50000,
+                        'automationId': 'synthetic-entry', 'runtimeId': [42, 2234, 7],
+                        'enabled': True, 'offscreen': False, 'invokeAvailable': True,
+                        'rectangle': [10, 20, 80, 60],
+                        'point': [50, 50]},
+            'ownerVerified': True, 'controlVerified': True,
+            'pointOwnerVerified': True, 'identityRechecked': True, **change}
+
+
+def start_input(**change):
+    owner = start_entry()['owner']
+    return preflight_input(**{'count': 3, 'foregroundPid': owner['pid'],
+        'foregroundStart': owner['started'], 'foregroundHwnd': owner['hwnd'], **change})
+
+
+@pytest.mark.parametrize('control_type,automation_id,runtime_id', [
+    (50000, '', [42, 2234, 7]), (50007, 'synthetic-observed-id', [7, 9]),
+])
+def test_start_entry_records_observed_uia_properties_without_a_guessed_selector(
+        entry, control_type, automation_id, runtime_id):
+    facts = start_entry()
+    facts['control'].update(controlType=control_type, automationId=automation_id, runtimeId=runtime_id)
+    assert entry._start_facts(facts)
+    report = entry._closed_diagnostics({'startEntry': facts, 'message': 'PRIVATE'})
+    assert report == {'startEntry': facts}
+    assert report['startEntry'] is not facts
+    assert report['startEntry']['owner'] is not facts['owner']
+    assert report['startEntry']['control'] is not facts['control']
+    for field in ('runtimeId', 'rectangle', 'point'):
+        assert report['startEntry']['control'][field] is not facts['control'][field]
+
+
+@pytest.mark.parametrize('status', ['observing', 'refused'])
+def test_start_entry_preserves_incomplete_observation_without_claiming_verified(entry, status):
+    facts = start_entry(status=status, owner=None, matches=None, control=None,
+                        ownerVerified=False, controlVerified=False,
+                        pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {'startEntry': facts}
+
+
+@pytest.mark.parametrize('scope,field,value', [
+    (None, 'status', 'PRIVATE'), (None, 'status', []), (None, 'extra', 'PRIVATE'),
+    (None, 'matches', True), (None, 'matches', -1), (None, 'matches', 2 ** 31),
+    (None, 'ownerVerified', 1), (None, 'controlVerified', None),
+    (None, 'pointOwnerVerified', 'yes'), (None, 'identityRechecked', []),
+    ('owner', 'pid', True), ('owner', 'session', -1), ('owner', 'started', 'not-a-birth'),
+    ('owner', 'accountSid', 'PRIVATE'), ('owner', 'integrity', 'PRIVATE'),
+    ('owner', 'hwnd', 0), ('owner', 'packageFamilyName', 'Other.StartPackage'),
+    ('owner', 'packageFullName', 'Other.StartPackage_1_neutral_neutral_private'),
+    ('owner', 'image', 'C:\\private\\StartMenuExperienceHost.exe'),
+    ('owner', 'extra', 'PRIVATE'),
+    ('control', 'name', 'Other item'), ('control', 'processId', True),
+    ('control', 'processId', 2235),
+    ('control', 'controlType', True), ('control', 'automationId', []),
+    ('control', 'automationId', 'x' * 4097), ('control', 'runtimeId', []),
+    ('control', 'runtimeId', [True]), ('control', 'runtimeId', [2 ** 63]),
+    ('control', 'enabled', 1), ('control', 'offscreen', None),
+    ('control', 'invokeAvailable', False), ('control', 'invokeAvailable', 1),
+    ('control', 'rectangle', [1, 2, 0, 4]), ('control', 'rectangle', [1, 2, 3]),
+    ('control', 'rectangle', [1, 2, float('inf'), 4]),
+    ('control', 'rectangle', [1, 2, 3, float('nan')]),
+    ('control', 'point', [True, 1]), ('control', 'point', [1.5, 2]),
+    ('control', 'point', [1, 2, 3]), ('control', 'extra', 'PRIVATE'),
+])
+def test_start_entry_projection_refuses_unknown_or_unbounded_facts(entry, scope, field, value):
+    facts = start_entry()
+    (facts if scope is None else facts[scope])[field] = value
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('scope,field', [
+    (None, field) for field in start_entry()
+] + [(scope, field) for scope in ('owner', 'control') for field in start_entry()[scope]])
+def test_start_entry_projection_requires_the_entire_closed_record(entry, scope, field):
+    facts = start_entry()
+    del (facts if scope is None else facts[scope])[field]
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'owner': None}, {'control': None}, {'matches': None}, {'matches': 0}, {'matches': 2},
+    {'ownerVerified': False}, {'controlVerified': False},
+    {'pointOwnerVerified': False}, {'identityRechecked': False},
+])
+def test_start_entry_verified_requires_one_current_owned_control(entry, change):
+    facts = start_entry(**change)
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+def test_start_entry_observes_one_current_system_control_before_any_input(entry):
+    # Source guard checks only; the actual Windows UIA observation is separate.
+    source = entry.START_ENTRY
+    owner = source.split('function StartOwner(', 1)[1].split('function StartControl(', 1)[0]
+    assert 'Desktop' in owner and "$r.currentSession.state -ceq 'active'" in owner
+    assert '$r.currentSession.identityVerified' in owner
+    assert '(SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd' in owner
+    assert 'Need (SamePath $owner.image $image)' in owner
+    assert 'SystemApps\\' + entry.START_PACKAGE_FAMILY + '\\StartMenuExperienceHost.exe' in owner
+    assert '[EntryInput]::PackageIdentity($owner.pid)' in owner
+    assert "$package[0] -ceq 'packaged'" in owner
+    assert "$package[2] -ceq '" + entry.START_PACKAGE_FAMILY + "'" in owner
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    assert '[void](StartOwner $owner)' in control
+    assert 'AutomationElement]::FromHandle([IntPtr]$owner.hwnd)' in control
+    assert '$window.Current.ProcessId -eq $owner.pid' in control
+    assert "Name -ceq 'File Explorer' -and (Visible $_)" in control
+    assert 'IsInvokePatternAvailableProperty' in control
+    selector = control.split('$items=@(', 1)[1].split('$r.startEntry.matches=', 1)[0]
+    assert 'GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)' in selector
+    assert 'invokeAvailable=' in control
+    assert control.index('$r.startEntry.matches=$items.Count; Save') < control.index('Need ($items.Count -eq 1)')
+    assert control.index('Need ($items.Count -eq 1)') < control.index('$element=$items[0]')
+    assert '$c.ProcessId -eq $owner.pid' in control
+    assert '$element.GetRuntimeId()' in control and '$element.TryGetClickablePoint([ref]$point)' in control
+    assert 'controlType=$c.ControlType.Id; automationId=$c.AutomationId' in control
+    assert not re.search(r'ControlType\s*-eq|AutomationId\s*-ceq|ControlType\]::', control)
+    assert not re.search(r'\b(?:Act|Click)\b|SendInput|GetCurrentPattern|TryGetCurrentPattern|\.Invoke\(|\.SetFocus\(', owner + control)
+    launch = source.split('function StartExplorer {', 1)[1]
+    assert launch.index('$package=StartOwner $owner') < launch.index('$control=StartControl $owner')
+    assert launch.index('$control=StartControl $owner') < launch.index("Click 'preflight-open-explorer'")
+    assert launch.index("Click 'preflight-open-explorer'") < launch.index("$r.startEntry.status='verified'")
+    assert "catch { $r.startEntry.status='refused'; throw }" in launch
+    assert launch.count("Click 'preflight-open-explorer'") == 1
+    assert not re.search(r'\bWait\b|Start-Sleep|SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|'
+                         r'SetWindowPos|ShellExecute|Start-Process|Process\.Start|GetCurrentPattern|TryGetCurrentPattern|\.Invoke\(', source)
+
+
+def test_start_entry_rechecks_stale_foreign_and_covered_control_before_shared_input(entry):
+    point = entry.START_ENTRY.split('function StartPoint(', 1)[1].split('function StartExplorer', 1)[0]
+    assert '$package=StartOwner $owner' in point
+    assert '$package[1] -ceq $r.startEntry.owner.packageFullName' in point
+    assert '$current=StartControl $owner' in point
+    assert '($current.facts | ConvertTo-Json -Compress -Depth 4) -ceq' in point
+    assert '($r.startEntry.control | ConvertTo-Json -Compress -Depth 4)' in point
+    assert '$point.X -eq $current.facts.point[0] -and $point.Y -eq $current.facts.point[1]' in point
+    assert '[EntryInput]::WindowFromPoint($point)' in point and '$hit -ne [IntPtr]::Zero' in point
+    assert '(SameIdentity (Identity $id) $owner)' in point
+    assert '[EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd' in point
+    assert point.index('GetAncestor($hit,2)') < point.index('$r.startEntry.identityRechecked=$true')
+    shared = entry.EXPLORER_ADMISSION
+    click = shared.split('function Click(', 1)[1].split('function ExplorerWindow(', 1)[0]
+    assert 'Need (Visible $element)' in click and '$element.TryGetClickablePoint([ref]$point)' in click
+    assert click.index('click-covered-by-another-process') < click.index('StartPoint $expected $p')
+    assert "if($stage -ceq 'preflight-open-explorer') { StartPoint $expected $p }" in click
+    assert click.index('StartPoint $expected $p') < click.index('Act $stage $expected')
+    assert '([EntryInput]::Click($p.X,$p.Y))' in click
+    for helper in ('Visible', 'Named', 'Click'):
+        assert shared.count('function ' + helper + '(') == 1
+        assert 'function ' + helper + '(' not in entry.ENTRY_FUNCTIONS
+
+
 def desktop_shell(**change):
     return {'shellPresent': True, 'identityVerified': True, 'shellIsExplorer': True,
             'foregroundIsShell': False, 'pointerSize': 8, 'inputSize': 40,
@@ -1511,10 +1678,11 @@ def preflight_ready(value, **change):
     for field in ('desktopImagePath', 'nextImagePath', 'offersImagePath', 'acceptImagePath'):
         Path(value[field]).write_bytes(desktop_png(1024, 768))
     inputs = change.get('inputs', privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent') +
-                        [preflight_input(foregroundPid=2234, foregroundStart='7654321', foregroundHwnd=789)])
+                        [start_input()])
     return {**value, 'stage': 'startup-ready', 'inputs': inputs,
             'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
             'explorerAdmission': explorer_admission() if len(inputs) == 6 else None, 'desktopShell': desktop_shell(),
+            'startEntry': start_entry() if len(inputs) == 6 else None,
             'visualObservation': visual_observation(), **change}
 
 
@@ -1760,7 +1928,7 @@ def test_privacy_last_input_without_outcome_stops_before_desktop_admission(entry
                                   'after-planned', 'pid', 'birth', 'hwnd', 'count', 'explorer-privacy-owner'])
 def test_privacy_receipts_refuse_extra_reordered_or_unowned_input(entry, paths, monkeypatch, change):
     inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent') + [
-        preflight_input(foregroundPid=2234, foregroundStart='7654321', foregroundHwnd=789)]
+        start_input()]
     if change == 'seventh':
         inputs.append(dict(inputs[5]))
     elif change == 'duplicate-fifth':
@@ -2057,7 +2225,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
                            'sessionBinding': initial['sessionBinding'], 'currentSession': current_session,
-                           'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
+                           'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'startEntry': None,
                            'visualObservation': None, 'desktopImagePath': str(image_path), 'nextImagePath': str(next_image_path),
                            'offersImagePath': str(offers_image_path), 'acceptImagePath': str(accept_image_path),
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
@@ -2070,6 +2238,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
         assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
+        assert program.count(entry.START_ENTRY) == 1
+        assert entry.START_ENTRY not in entry.SCRIPT + entry.WORKSPACE_SCRIPT + entry.BACKGROUND_SCRIPT
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS)
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows", 'ProcessRole',
@@ -2100,7 +2270,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
         assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
-        assert observations.count("OpenExplorer 'preflight'") == 1
+        assert observations.count("OpenExplorer 'preflight' $true") == 1
         assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
                 < observations.rindex('ObserveDesktopShell') < observations.rindex('ObservePrivacyVisual'))
         terminal = program.split("\n$script:startupStage='desktop-session'\n$script:expectedSession=", 1)[1]
@@ -2148,6 +2318,7 @@ def test_privacy_preflight_requires_complete_desktop_and_explorer_before_install
         assert all(result[key] for key in ('startupAndReceiptVerified', 'desktopAndShellVerified',
                    'uninitializedProfileReaderVerified', 'desktopInputVerified', 'fileBindingsVerified'))
         assert result['visualObservation'] == visual_observation()
+        assert result['startEntry'] == start_entry()
         assert result['explorerAdmission'] == explorer_admission()
         assert result['desktopShell']['foregroundRole'] == 'other'
         assert result['explorerAdmission']['lastForegroundRole'] == 'explorer'
@@ -2161,6 +2332,7 @@ def test_privacy_preflight_requires_complete_desktop_and_explorer_before_install
         assert 'desktopInputVerified' not in report
     assert report['receiptProjection'] == 'accepted'
     assert report['visualObservation'] == visual_observation()
+    assert report['startEntry'] == start_entry()
     assert report['privacyInputStatus'] == 'sent'
     assert report['privacyInputs'] == [{'stage': event['stage'], 'status': 'sent', 'count': 3}
                                        for event in privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')]
@@ -2176,6 +2348,67 @@ def test_privacy_preflight_requires_complete_desktop_and_explorer_before_install
     assert not Path(argv[6]).exists() and not Path(argv[8]).exists()
     assert not Path(argv[8]).parent.exists()
     assert not paths[3].exists() and paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('matches', [pytest.param(0, id='passive-label-or-no-actionable-entry'),
+                                     pytest.param(2, id='duplicate-actionable-entry')])
+def test_start_entry_missing_or_ambiguous_actionable_control_keeps_five_inputs_and_no_readiness(
+        entry, paths, monkeypatch, matches):
+    facts = start_entry(status='refused', matches=matches, control=None,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='preflight-open-explorer', inputs=inputs, startEntry=facts), code=0)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['privacyInputs'] == [{'stage': event['stage'], 'status': 'sent', 'count': 3}
+                                       for event in inputs]
+    assert 'explorerAdmission' not in report and not report.get('desktopInputVerified')
+    assert not report.get('privacyScreenCompleted') and len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('change', ['absent', 'session', 'account',
+                                  'pid', 'birth', 'hwnd', 'keyboard-count'])
+def test_start_entry_sixth_input_requires_the_exact_verified_start_owner(
+        entry, paths, monkeypatch, change):
+    def forged(value):
+        result = preflight_ready(value)
+        if change == 'absent':
+            result['startEntry'] = None
+        elif change == 'session':
+            result['startEntry']['owner']['session'] = 4
+        elif change == 'account':
+            result['startEntry']['owner']['accountSid'] = 'S-1-5-21-999'
+        else:
+            field, value = {'pid': ('foregroundPid', 2235),
+                            'birth': ('foregroundStart', '7654322'),
+                            'hwnd': ('foregroundHwnd', 790),
+                            'keyboard-count': ('count', 4)}[change]
+            result['inputs'][5][field] = value
+        return result
+    calls = fake_preflight(entry, paths, monkeypatch, forged, code=0)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'startEntry' not in report and not report.get('desktopInputVerified')
+    assert not report.get('privacyScreenCompleted') and len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('status', ['observing', 'refused'])
+def test_start_entry_incomplete_outcome_does_not_become_ready_after_sent_input(
+        entry, paths, monkeypatch, status):
+    facts = start_entry(status=status)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, startEntry=facts), code=0)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
 
 
 @pytest.mark.parametrize('missing', ['explorer', 'confirmed-input', 'terminal-stage'])
@@ -2685,11 +2918,13 @@ def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entr
 
 def test_actual_journeys_retain_explorer_admission_without_alternate_focus(entry):
     shared = entry.EXPLORER_ADMISSION
-    assert "function OpenExplorer([string]$phase)" in shared
+    assert "function OpenExplorer([string]$phase,[bool]$fromStart=$false)" in shared
     assert "Wait ($phase+'-explorer') 30" in shared
     assert shared.count("Act ($phase+'-open-explorer')") == 1
     assert "[EntryInput]::Chord(@(91,69))" in shared
     assert entry.ENTRY_FUNCTIONS.count('OpenExplorer $phase') == 1
+    assert "if($fromStart)" in shared and "Need ($phase -ceq 'preflight')" in shared
+    assert "else { Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69))) }" in shared
     assert entry.SCRIPT.count(shared) == entry.WORKSPACE_SCRIPT.count(shared) == 1
     assert 'Refuse' in shared and 'explorer-reused-unowned-window' in shared
     assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
