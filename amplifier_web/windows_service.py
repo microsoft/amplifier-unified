@@ -787,50 +787,80 @@ def _require_python():
         raise WindowsServiceError("The Windows task candidate requires ordinary CPython 3.13.")
 
 
-def _run(encoded: str) -> None:
+# Only an unhandled module-entry exception uses these codes. Explicit host
+# exits, including restart 75 and the supervisor's no-replay 0, stay unchanged.
+_TASK_ENTRY_CODES = {
+    "python": 1, "specification": 2, "owner": 3, "definition": 4,
+    "task-state": 5, "environment": 6, "workspace": 7, "desktop": 8,
+    "containment": 9, "supervision": 10, "launcher-failure-record": 11,
+    "host": 12, "host-console": 13, "host-definition": 14,
+    "starting-record": 15, "host-log": 16, "host-runtime": 17,
+}
+
+
+@dataclass
+class _TaskEntry:
+    """One invocation's fixed stage, never ownership or a private error value."""
+    stage: str = "python"
+    record_failed: bool = False
+
+    def exit_code(self):
+        # Preserve the original failing stage when its optional private
+        # diagnostic could not be published. No new file or read is needed.
+        return 0x414D0000 | _TASK_ENTRY_CODES[self.stage] | (0x100 if self.record_failed else 0)
+
+
+def _run(encoded: str, *, _entry=None) -> None:
+    entry = _entry if _entry is not None else _TaskEntry()
+    entry.stage = "python"
     _require_python()
+    entry.stage = "specification"
     spec = TaskSpec.decode(encoded)
+    entry.stage = "owner"
     if spec.sid != _owner():
         raise WindowsServiceError("The task owner does not match the process token.")
+    entry.stage = "definition"
     value, installed = _read(spec.data_dir)
     if installed != spec:
         raise WindowsServiceError("The running task definition does not match this host launch.")
     # Only this exact registered task may leave a private startup diagnostic.
     # In particular, an unknown interpreter, token or task cannot create one.
-    started, stage = time.time(), "task-state"
+    started, entry.stage = time.time(), "task-state"
     try:
         if value.get("state") != 4:
             raise WindowsServiceError("The running task definition does not match this host launch.")
-        stage = "environment"
+        entry.stage = "environment"
         os.environ["PATH"] = spec.tool_path
         os.environ["AMPLIFIER_SESSION_STATE_HOME"] = spec.state_home
         os.environ["AMPLIFIER_GITHUB_ACCESS"] = spec.github_access
         os.environ["AMPLIFIER_WEB_HOME"] = spec.data_dir
         os.environ.update(spec.launch_roots)
-        stage = "workspace"
+        entry.stage = "workspace"
         os.chdir(spec.workspace)
         if spec.supervised:
             # Launch the workspace before this task's service containment begins.
             # Stopping a host must not terminate remote windows or their drafts.
-            stage = "desktop"
+            entry.stage = "desktop"
             try:
                 from . import windows_consumer_desktop, windows_consumer_paths
                 root = windows_consumer_paths.from_home(Path(spec.data_dir))
                 windows_consumer_desktop.launch(root, background=True)
             except (OSError, ValueError, RuntimeError, KeyError):
                 pass  # Desktop availability never prevents the independent service.
-            stage = "containment"
+            entry.stage = "containment"
             from .windows_jobs import contain_current_host
             contain_current_host()
     except Exception as error:
         try:
             from .windows_task_runtime import record_failure
-            record_failure(spec, error, "launcher", unless_since=started, stage=stage)
+            entry.record_failed = record_failure(
+                spec, error, "launcher", unless_since=started, stage=entry.stage) is False
         except Exception:
-            pass  # Optional diagnostics must not replace the original refusal.
+            entry.record_failed = True  # Keep the original exception for direct callers.
         raise
     if spec.supervised:
         started = time.time()
+        entry.stage = "supervision"
         try:
             code = _supervise(spec)
             if code:
@@ -844,6 +874,7 @@ def _run(encoded: str) -> None:
             # Do not let Scheduler's crash policy replay an uncertain handoff.
             # The lifetime job closes with this process; status remains stopped,
             # not healthy. Only a fresh ordinary owner action starts it again.
+            entry.stage = "launcher-failure-record"
             from .windows_files import address, directory
             root = address(spec.data_dir)
             with directory(root / "config/services", owned_root=root, create=False) as owned:
@@ -856,7 +887,8 @@ def _run(encoded: str) -> None:
             record_failure(spec, error, "launcher", unless_since=started)
             code = 0
         raise SystemExit(code)
-    return _host(spec)
+    entry.stage = "host"
+    return _host(spec, _entry=entry) if _entry is not None else _host(spec)
 
 
 def _launch_python(spec):
@@ -1108,32 +1140,40 @@ async def _wait_updated_host(spec, finished, actual, restart, *, packaged=False)
         await asyncio.sleep(0.25)
 
 
-def _host(spec):
+def _host(spec, *, _entry=None):
     """Run the actual application, not the stable Scheduler launcher."""
     try:
-        return _serve_host(spec)
+        return _serve_host(spec, _entry=_entry) if _entry is not None else _serve_host(spec)
     except BaseException as error:
         # A normal stop returns. Save why this host ended, for the status command.
         if isinstance(error, Exception) or (
                 isinstance(error, SystemExit) and error.code not in (0, None)):
             from .windows_task_runtime import record_failure
-            record_failure(spec, error, "host")
+            saved = record_failure(spec, error, "host")
+            if _entry is not None:
+                _entry.record_failed = saved is False
         raise
 
 
-def _serve_host(spec):
+def _serve_host(spec, *, _entry=None):
+    entry = _entry if _entry is not None else _TaskEntry()
     # First: every console program that this host or its code starts with
     # default flags then shares one console without a window.
+    entry.stage = "host-console"
     from .windows_hidden_console import ensure_hidden_console
     console = ensure_hidden_console()
+    entry.stage = "host-definition"
     value, installed = _read(spec.data_dir)
     if installed != spec or value.get("state") != 4:
         raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
     from .windows_task_runtime import PrivateLog, Runner
     # Starting names this native task process, not an admitted listener. Its
     # supervisor binds job membership/birth while the full inventory runs.
+    entry.stage = "starting-record"
     runner = Runner(spec)
+    entry.stage = "host-log"
     with PrivateLog(spec) as log, redirect_stdout(log), redirect_stderr(log):
+        entry.stage = "host-runtime"
         print("Windowless console for child programs: " + console["status"] + "".join(
             f" {key}={value}" for key, value in console.items()
             if key != "status" and value is not None))
@@ -1170,20 +1210,34 @@ def _serve_host(spec):
     return runner.exit_code
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in {"--run", "--host"}:
+def _main(argv):
+    if len(argv) != 3 or argv[1] not in {"--run", "--host"}:
         raise SystemExit("This module is the owner-logon task action, not a service installer.")
-    if sys.argv[1] == "--run":
-        _run(sys.argv[2])
-    else:
+    entry = _TaskEntry()
+    try:
+        if argv[1] == "--run":
+            return _run(argv[2], _entry=entry)
         _require_python()
-        spec = TaskSpec.decode(sys.argv[2])
+        entry.stage = "specification"
+        spec = TaskSpec.decode(argv[2])
+        entry.stage = "owner"
         if not spec.supervised or spec.sid != _owner():
             raise WindowsServiceError("The owner-logon host protocol does not match.")
+        entry.stage = "environment"
         os.environ["PATH"] = spec.tool_path
         os.environ["AMPLIFIER_SESSION_STATE_HOME"] = spec.state_home
         os.environ["AMPLIFIER_GITHUB_ACCESS"] = spec.github_access
         os.environ["AMPLIFIER_WEB_HOME"] = spec.data_dir
         os.environ.update(spec.launch_roots)
+        entry.stage = "workspace"
         os.chdir(spec.workspace)
-        raise SystemExit(_host(spec))
+        entry.stage = "host"
+        raise SystemExit(_host(spec, _entry=entry))
+    except Exception:
+        # Task Scheduler retains this even when admission or private diagnostic
+        # publication failed. Direct _run/_host callers keep their exceptions.
+        raise SystemExit(entry.exit_code()) from None
+
+
+if __name__ == "__main__":
+    _main(sys.argv)

@@ -407,6 +407,20 @@ with the original exception. Tolerated desktop errors stay tolerated; these
 details neither change ownership nor replace the supervisor's or host's reason.
 Failures before that identity boundary cannot save this record.
 
+The task module's unhandled-exception boundary also returns fixed startup-stage
+codes through Task Scheduler's `LastTaskResult`, using positive 32-bit base
+`0x414D0000` plus offsets 1–4 for Python/specification/owner/registered definition;
+5–9 for task state/environment/workspace/desktop/containment; 10–11 for
+supervision/launcher-error publication; and 12–17 for host entry/console/
+definition/starting receipt/private log/runtime. Set bit `0x100` when
+the existing optional failure-record write was refused, retaining the original
+stage. No new read, file or pre-admission private write supplies this signal.
+Direct callers retain the original exception; explicit host exits, restart 75
+and the supervisor's intentional no-replay 0 are unchanged. Interpret only the
+current source's known diagnostic range; these codes identify a failing boundary,
+not ownership, healthy startup or the cause of an earlier run. A missing record
+alone still establishes no startup stage.
+
 `service status`, and the Start-menu status entry, add the record to the
 not-ready message in one sentence when the task is not running, for example:
 "Amplifier's background app stopped on November 14 at 9:05 AM: Another program

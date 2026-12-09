@@ -1709,6 +1709,173 @@ def test_launcher_success_keeps_legacy_and_supervised_owners(launcher_entry, mon
     assert launch.saved == []
 
 
+@pytest.mark.parametrize("boundary,code", [
+    ("python", 0x414D0001), ("decode", 0x414D0002), ("owner", 0x414D0003),
+    ("read", 0x414D0004), ("definition", 0x414D0004),
+])
+def test_task_entry_classifies_preadmission_without_private_writes(launcher_entry, monkeypatch, boundary, code):
+    launch = launcher_entry
+    before = dict(service.os.environ)
+    encoded = launch.value.encoded()
+
+    def refuse(*args):
+        raise OSError("private credential=secret and C:\\Users\\person")
+
+    if boundary == "python":
+        monkeypatch.setattr(service, "_require_python", refuse)
+    elif boundary == "decode":
+        encoded = "!"
+    elif boundary == "owner":
+        monkeypatch.setattr(service, "_owner", refuse)
+    elif boundary == "read":
+        monkeypatch.setattr(service, "_read", refuse)
+    else:
+        other = replace(launch.value, registration_id="b" * 32)
+        monkeypatch.setattr(service, "_read", lambda home: ({"state": 4}, other))
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", encoded])
+    assert ended.value.code == code and ended.value.__suppress_context__
+    assert launch.saved == [] and launch.calls == [] and dict(service.os.environ) == before
+
+
+@pytest.mark.parametrize("stage,code", [
+    ("task-state", 0x414D0005), ("environment", 0x414D0006), ("workspace", 0x414D0007),
+    ("desktop", 0x414D0008), ("containment", 0x414D0009),
+])
+@pytest.mark.parametrize("recorded", [False, True])
+def test_task_entry_preserves_primary_stage_when_recording_fails(
+        launcher_entry, monkeypatch, stage, code, recorded):
+    from amplifier_web import windows_consumer_desktop, windows_jobs, windows_task_runtime
+    launch = launcher_entry
+
+    def refuse(*args, **kwargs):
+        raise TypeError("synthetic private text must not become the exit value")
+
+    if stage == "task-state":
+        monkeypatch.setattr(service, "_read", lambda home: ({"state": 3}, launch.value))
+    elif stage == "environment":
+        class RefusedEnvironment(dict):
+            __setitem__ = refuse
+        monkeypatch.setattr(service.os, "environ", RefusedEnvironment(service.os.environ))
+    elif stage == "workspace":
+        monkeypatch.setattr(service.os, "chdir", refuse)
+    elif stage == "desktop":
+        monkeypatch.setattr(windows_consumer_desktop, "launch", refuse)
+    else:
+        monkeypatch.setattr(windows_jobs, "contain_current_host", refuse)
+    saved = []
+
+    def record(value, error, source, **options):
+        saved.append((value, error, source, options))
+        return recorded
+
+    monkeypatch.setattr(windows_task_runtime, "record_failure", record)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == code | (0 if recorded else 0x100)
+    assert len(saved) == 1 and saved[0][3]["stage"] == stage
+
+
+def test_task_entry_distinguishes_actual_private_record_refusal(launcher_entry, monkeypatch, capsys):
+    from amplifier_web import windows_files, windows_task_runtime
+    launch = launcher_entry
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("private credential=secret")
+
+    monkeypatch.setattr(service.os, "chdir", refuse)
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+    monkeypatch.setattr(windows_files, "directory", refuse)
+    monkeypatch.setattr(windows_task_runtime, "record_failure", launch.record_failure)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == 0x414D0107  # workspace 7, private-record refusal bit 0x100
+    assert capsys.readouterr() == ("", "") and launch.calls == []
+
+
+@pytest.mark.parametrize("outcome", [0, 3, 75, 85, "refused", "record-refused"])
+def test_task_entry_keeps_explicit_supervisor_exits_and_classifies_failed_diagnostic(
+        launcher_entry, monkeypatch, outcome):
+    from amplifier_web import windows_files, windows_task_runtime
+    launch = launcher_entry
+
+    def supervise(value):
+        if isinstance(outcome, str):
+            raise service.WindowsServiceError("Synthetic supervisor refusal.")
+        return outcome
+
+    @contextmanager
+    def directory(*args, **kwargs):
+        if outcome == "record-refused":
+            raise PermissionError("private diagnostic publication refused")
+        yield SimpleNamespace(publish_private=lambda *args, **kwargs: None)
+
+    monkeypatch.setattr(service, "_supervise", supervise)
+    monkeypatch.setattr(windows_files, "address", PureWindowsPath)
+    monkeypatch.setattr(windows_files, "directory", directory)
+    monkeypatch.setattr(windows_task_runtime, "record_failure", lambda *args, **kwargs: False)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == (0x414D000B if outcome == "record-refused" else 0 if outcome == "refused" else outcome)
+
+
+@pytest.mark.parametrize("ending", [None, SystemExit(), SystemExit(0), SystemExit(75), SystemExit("original"),
+                                     KeyboardInterrupt()])
+def test_host_task_entry_keeps_normal_return_and_explicit_exits(launcher_entry, monkeypatch, ending):
+    from amplifier_web import windows_task_runtime
+    launch = launcher_entry
+
+    def serve(value, **kwargs):
+        if ending is not None:
+            raise ending
+        return 75
+
+    # launcher_entry substitutes the host; restore this existing owner for the
+    # module boundary test without running any native service code.
+    monkeypatch.setattr(service, "_host", _TASK_ENTRY_HOST)
+    monkeypatch.setattr(service, "_serve_host", serve)
+    monkeypatch.setattr(windows_task_runtime, "record_failure", lambda *args, **kwargs: False)
+    with pytest.raises(type(ending) if ending is not None else SystemExit) as ended:
+        service._main(["windows_service", "--host", launch.value.encoded()])
+    if ending is None:
+        assert ended.value.code == 75
+    else:
+        assert ended.value is ending
+
+
+_TASK_ENTRY_HOST = service._host
+
+
+@pytest.mark.parametrize("boundary,code", [
+    ("console", 0x414D000D), ("definition", 0x414D000E),
+    ("starting", 0x414D000F), ("log", 0x414D0010),
+])
+def test_host_task_entry_classifies_failure_before_private_log(
+        launcher_entry, monkeypatch, boundary, code):
+    from amplifier_web import windows_hidden_console, windows_task_runtime
+    launch = launcher_entry
+
+    def refuse(*args, **kwargs):
+        raise OSError("private startup failure")
+
+    monkeypatch.setattr(service, "_host", _TASK_ENTRY_HOST)
+    monkeypatch.setattr(windows_hidden_console, "ensure_hidden_console", refuse if boundary == "console" else lambda: {})
+    monkeypatch.setattr(service, "_read", refuse if boundary == "definition" else lambda home: ({"state": 4}, launch.value))
+    monkeypatch.setattr(windows_task_runtime, "Runner", refuse if boundary == "starting" else lambda value: object())
+    monkeypatch.setattr(windows_task_runtime, "PrivateLog", refuse)
+    monkeypatch.setattr(windows_task_runtime, "record_failure", lambda *args, **kwargs: False)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--host", launch.value.encoded()])
+    assert ended.value.code == code | 0x100
+
+
+def test_task_entry_namespace_is_bounded_and_separate_from_ordinary_exits():
+    codes = {service._TaskEntry(stage, refused).exit_code()
+             for stage in service._TASK_ENTRY_CODES for refused in (False, True)}
+    assert len(codes) == 34 and all(0x414D0000 < code < 0x414D0200 for code in codes)
+    assert codes.isdisjoint(range(256)) and max(codes) < 2**31
+
+
 def test_host_attaches_the_windowless_console_before_any_other_step(monkeypatch):
     from amplifier_web import windows_hidden_console
     order = []

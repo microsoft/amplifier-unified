@@ -2387,9 +2387,9 @@ def test_the_workflow_cannot_skip_and_always_removes_the_account():
     workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch", "pull_request"}
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
-    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer"}
+    assert set(workflow["jobs"]) == {"windows-standard-account", "portable-checks", "online-installer", "arm-task-entry"}
     job = workflow["jobs"]["windows-standard-account"]
-    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer }}"
+    assert job["runs-on"] == "windows-latest" and job["if"] == "${{ !inputs.online_installer && !inputs.task_entry_only }}"
     assert "continue-on-error" not in job and "needs" not in job
     assert job["env"]["AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER"] == "1"
     steps = job["steps"]
@@ -2435,7 +2435,9 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     assert others == []  # When another workflow names the file, change the sentences here and in the workflow.
     job = workflow["jobs"]["portable-checks"]
     assert job["runs-on"] == "ubuntu-latest"
-    assert all(key not in part for part in (job, *job["steps"]) for key in ("if", "continue-on-error", "needs"))
+    assert job["if"] == "${{ !inputs.task_entry_only }}"
+    assert all(key not in part for part in (job, *job["steps"]) for key in ("continue-on-error", "needs"))
+    assert all("if" not in step for step in job["steps"])
     checkout, python, _, install, run = job["steps"]
     # The candidate of a pull request, not its merge with main, as in the other job; the Python of CI.
     assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
@@ -2445,7 +2447,7 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     first, last = run["run"].splitlines()
     log = '"$RUNNER_TEMP/portable-checks.log"'
     # The whole file, with no selection of cases.
-    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py | tee {log}"
+    assert first == f"uv run --no-sync pytest -q -ra -p no:cacheprovider {name} tests/test_consumer_inno_native.py tests/test_windows_logon_host_probe.py | tee {log}"
     start = f"tail -n 1 {log} | grep -E '"
     assert last.startswith(start) and last.endswith("'") and "'" not in last[len(start):-1]
     wanted = last[len(start):-1]
@@ -3421,6 +3423,50 @@ def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case,
     result = case.after_exit_projection(raw)
     assert result["status"] == "unconfirmed" and "PRIVATE" not in json.dumps(result)
     assert "pending" not in json.dumps(result)
+
+
+def after_exit_facts():
+    return {"left": [{"class": "parked-entry", "disposition": "delete-failed"}],
+            "failures": [{"class": "parked-entry", "operation": "file-delete", "category": "win32",
+                          "hresult": -2147024864, "nativeCode": 32}],
+            "finalPass": {"alive": 0, "inside": 0, "rest": 1, "named": 0, "done": False, "idle": False},
+            "loopEnd": "deadline", "rootRemoval": "incomplete"}
+
+
+def test_after_exit_projection_keeps_failure_class_without_private_path(case):
+    facts = after_exit_facts()
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result["status"] == "observed" and result["folderRemoved"] is False
+    assert result["diagnostics"] == facts
+    assert "PRIVATE" not in json.dumps(result)
+    # A failure during a pass does not claim that this item still remains at exit.
+    facts["left"] = []
+    facts["rootRemoval"] = "removed"
+    result = case.after_exit_projection(helper_report(left=[], leftCount=0, folderRemoved=True, diagnostics=facts))
+    assert result["status"] == "observed" and result["diagnostics"]["failures"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(extra="PRIVATE"),
+    lambda d: d["left"][0].update(path="PRIVATE"),
+    lambda d: d["left"][0].update(disposition="PRIVATE"),
+    lambda d: d.update(left=[]),
+    lambda d: d["failures"][0].update(message="PRIVATE"),
+    lambda d: d["failures"][0].update(category={"PRIVATE": 1}),
+    lambda d: d["failures"][0].update(nativeCode=True),
+    lambda d: d["failures"][0].update(hresult=2**31),
+    lambda d: d["failures"][0].update(category="io", nativeCode=32),
+    lambda d: d.update(failures=d["failures"] * 21),
+    lambda d: d["finalPass"].update(alive=True),
+    lambda d: d["finalPass"].update(done=1),
+    lambda d: d.update(loopEnd="PRIVATE"),
+    lambda d: d.update(rootRemoval="PRIVATE"),
+])
+def test_after_exit_projection_rejects_unbounded_or_private_diagnostics(case, change):
+    facts = after_exit_facts()
+    change(facts)
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result == {"status": "unconfirmed", "code": "invalid-report"}
 
 
 def test_after_exit_collector_reads_once_and_removes_only_same_private_bytes_identity(case, after_exit_files):

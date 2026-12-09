@@ -11,15 +11,379 @@ import asyncio
 from dataclasses import asdict
 import hashlib
 import importlib.metadata as metadata
+import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
+import re
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
+import uuid
 
 
 PUBLIC = set("SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT OS COMPUTERNAME USERNAME USERDOMAIN USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA PROGRAMDATA PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER NUMBER_OF_PROCESSORS".split())
+
+ROOT = Path(__file__).resolve().parents[2]
+TASK_OPT_IN = "AMPLIFIER_ARM_TASK_ENTRY_ON_THIS_RUNNER"
+ORIGINAL_SOURCE = "326481e35887d853bd4767252edff42b92a47395"
+ORIGINAL_VERSION = "0.142.8"
+ORIGINAL_RECIPE_URL = ("https://github.com/microsoft/amplifier-unified/releases/download/v0.142.8/"
+                       "amplifier-release-0.142.8-windows-aarch64.json")
+ORIGINAL_RECIPE_SHA256 = "525308f50dab400cc34da182fb77f1d8091bfcc82198f4b8acac48af3e6b60f3"
+ORIGINAL_RUNTIME_SHA256 = "4946502bdbda0c8a966ef4eec5597dd2aea9a2d0049448cf2aab2c6d5df78b0d"
+ORIGINAL_APPLICATION_SHA256 = "3e4bcf9255c952db0a2efc63b5d7b4c49efd6ef144d839617b7f8ca9e58df568"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    value = importlib.util.module_from_spec(spec)
+    sys.modules[name] = value
+    spec.loader.exec_module(value)
+    return value
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def task_guard(*, environ=None, system=None, machine=None, version=None):
+    """Accidental-use guard, not proof of a disposable machine. Never set on a kept PC."""
+    environ = os.environ if environ is None else environ
+    if ((system or sys.platform) != "win32" or (machine or platform.machine()).lower() != "arm64"
+            or (version or sys.version_info[:2]) != (3, 13)
+            or environ.get("GITHUB_ACTIONS") != "true"
+            or environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or environ.get(TASK_OPT_IN) != "1"):
+        raise ValueError("Task-entry diagnosis requires the opted-in hosted native ARM runner.")
+
+
+def original_recipe(raw):
+    from amplifier_web import consumer_composition as composition, release_channels
+    if hashlib.sha256(raw).hexdigest() != ORIGINAL_RECIPE_SHA256:
+        raise ValueError("The retained original recipe changed.")
+    value = composition.validate_recipe(release_channels.decode(raw), target="windows-aarch64")
+    if (value["version"] != ORIGINAL_VERSION or value["revision"] != ORIGINAL_SOURCE
+            or value["runtime"]["sha256"] != ORIGINAL_RUNTIME_SHA256
+            or value["runtime"]["size"] != 600700553
+            or value["application"]["sha256"] != ORIGINAL_APPLICATION_SHA256):
+        raise ValueError("The task-entry runtime is not the selected original .8 runtime.")
+    return value
+
+
+def task_paths():
+    output = Path(os.environ["RUNNER_TEMP"]).resolve() / "arm-task-entry-evidence"
+    return output, output / "ownership.json"
+
+
+def candidate_identity(root, git):
+    """A same-version candidate has its own actual source; it is never original .8 proof."""
+    if git("status", "--porcelain"):
+        raise ValueError("The candidate checkout must be clean.")
+    revision = git("rev-parse", "HEAD")
+    version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    if not re.fullmatch("[0-9a-f]{40}", revision) or revision == ORIGINAL_SOURCE or version != ORIGINAL_VERSION:
+        raise ValueError("Use an explicit same-version diagnostic candidate, not the original release.")
+    return {"revision": revision, "version": version, "published": False,
+            "scope": "candidate-task-entry-only", "originalInstallerQualified": False}
+
+
+def checked_command(argv, *, cwd, env=None, timeout=180):
+    result = subprocess.run(list(map(str, argv)), cwd=cwd, env=env, capture_output=True,
+                            timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode:
+        raise RuntimeError("Candidate preparation command failed with status " + str(result.returncode))
+    return result
+
+
+def task_entry():
+    """One native task, without Inno, account changes, trust installation or a model."""
+    task_guard()
+    sys.path.insert(0, str(ROOT))  # Controller only. Subjects import their installed candidate.
+    helpers = load("arm_task_private_helpers", ROOT / "tests/fixtures/manual_app_handoff_native.py")
+    helpers.require_ci()
+    account = load("arm_task_account_facts", ROOT / "tests/fixtures/windows_standard_account_native.py")
+    token = account.token_facts()
+    if token.get("logonType") not in (2, 10) or not token.get("desktopSession"):
+        raise ValueError("The runner account must already have its own signed-in desktop; none is created.")
+    from amplifier_web import consumer_composition as composition, release_channels, windows_service
+    if windows_service._read()[0]["exists"]:
+        raise ValueError("A pre-existing Amplifier task must remain untouched.")
+    output, ownership = task_paths()
+    if output.exists():
+        raise FileExistsError("Never replay an uncertain task-entry diagnostic.")
+    output.mkdir()
+    root = helpers.canonical_temp() / ("arm-task-" + uuid.uuid4().hex[:10])
+    report = {"status": "FAIL", "scope": "candidate-task-entry-only", "published": False,
+              "originalInstallerQualified": False, "modelRequests": 0, "browser": False,
+              "trustStoreChanged": False, "accountCreated": False, "stage": "original-inputs"}
+    try:
+        from amplifier_web.windows_files import directory
+        with helpers.token_user_default_owner(), directory(root, owned_root=root, create=True):
+            identity = root.stat()
+            save(ownership, {"root": str(root), "identity": [identity.st_dev, identity.st_ino],
+                             "sid": token["sid"], "candidate": None})
+            recipe = original_recipe(release_channels.read_public(ORIGINAL_RECIPE_URL))
+            inputs = release_channels.download(recipe, root / "inputs")
+            save(output / "original-recipe.json", recipe)
+            git = lambda *args: subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+            candidate = candidate_identity(ROOT, git)
+            report["candidate"] = candidate
+            own = json.loads(ownership.read_text())
+            own["candidate"] = candidate
+            save(ownership, own)
+            report["stage"] = "candidate-wheel"
+            release = load("arm_task_release", ROOT / "scripts/release.py")
+            release.stage_source(ROOT, "microsoft/amplifier-unified", candidate["revision"], candidate["version"])
+            uv = shutil.which("uv")
+            if not uv:
+                raise ValueError("Use the workflow's existing uv builder.")
+            checked_command([uv, "build", "--wheel", "--out-dir", root / "wheel"], cwd=ROOT, timeout=300)
+            wheel = root / "wheel" / f"amplifier_unified-{candidate['version']}-py3-none-any.whl"
+            application = root / "application.zip"
+            composition.package_application(wheel, application, version=candidate["version"], revision=candidate["revision"])
+            packager = load("arm_task_composition", ROOT / "scripts/package_consumer_composition.py")
+            original_manifest = json.loads((inputs / "manifest.json").read_bytes())
+            closure = original_manifest["composition"]["runtimeInputSha256"]
+            # Explicit unpublished identities for this new local combination. No
+            # original URL or receipt is replaced and no publication is performed.
+            base = composition.RELEASE_URL + "task-entry-candidate-" + candidate["revision"] + "/"
+            prepared = packager.release(application, inputs / "runtime.zip", root / "selection",
+                application_url=base + "application.zip", runtime_url=recipe["runtime"]["url"],
+                manifest_url=base + "manifest.json", runtime_input_sha256=closure, sequence=recipe["sequence"])
+            selected = json.loads(Path(prepared["recipe"]["path"]).read_bytes())
+            save(output / "candidate-recipe.json", {"published": False, "recipe": selected})
+            report["stage"] = "compose"
+            composed = composition.compose(application, inputs / "runtime.zip", Path(prepared["manifest"]["path"]),
+                                           root / "payload", recipe=selected)
+            save(root / "candidate.json", {"candidate": candidate, "recipe": selected})
+            report["runtimeSha256"] = recipe["runtime"]["sha256"]
+            report["manifestSha256"] = selected["manifest"]["sha256"]
+            report["stage"] = "canonical-layout"
+            checked_command([composed["python"], "-I", "-B", __file__, "task-stage", "--root", root],
+                            cwd=ROOT, timeout=300)
+            report["stage"] = "one-task-start"
+            # First status is retained by the subject BEFORE any assertion. An
+            # uncertain timeout remains failed and is never another Start.
+            result = subprocess.run([str(root / "install/host/python/python.exe"), "-I", "-B", __file__,
+                                     "task-subject", "--root", str(root)], cwd=ROOT,
+                                    capture_output=True, timeout=360,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            report["subjectExitCode"] = result.returncode
+            if result.returncode:
+                raise RuntimeError("The single candidate task-entry subject failed.")
+            report.update(status="PASS", stage="complete")
+    except BaseException as error:
+        report["errorType"] = type(error).__name__
+        raise
+    finally:
+        save(output / "result.json", report)
+
+
+def task_owned(root):
+    task_guard()
+    output, ownership = task_paths()
+    own = json.loads(ownership.read_text(encoding="utf-8"))
+    root = Path(root).absolute()
+    if (str(root) != own["root"] or root.resolve() != root
+            or [root.stat().st_dev, root.stat().st_ino] != own["identity"]):
+        raise ValueError("The owned task-entry root changed.")
+    return output, own
+
+
+def task_stage(root):
+    output, own = task_owned(root)
+    if Path(sys.prefix) != root / "payload/python":
+        raise ValueError("Stage through the separately composed candidate interpreter.")
+    from amplifier_web import consumer_bundles, consumer_online_windows, release_channels
+    from amplifier_web.windows_files import directory
+    selected = json.loads((root / "candidate.json").read_bytes())
+    if selected["candidate"] != own["candidate"]:
+        raise ValueError("The candidate identity changed.")
+    recipe = selected["recipe"]
+    manifest = consumer_bundles.validate_bundle(root / "payload", expected_sha256=recipe["manifest"]["sha256"],
+                                               target="windows-aarch64")
+    helpers = load("arm_task_stage_helpers", ROOT / "tests/fixtures/manual_app_handoff_native.py")
+    with helpers.token_user_default_owner(), directory(root / "install", owned_root=root / "install", create=True):
+        consumer_online_windows._initial(root / "install", root / "payload", release_channels.delivery({"recipe": recipe}),
+                                         manifest, own["candidate"])
+    save(output / "layout.json", {"canonicalInitial": True, "candidate": own["candidate"]})
+
+
+async def task_preferences(home, workspace):
+    """Ordinary preference action, in only this new synthetic installation."""
+    from amplifier_web.service import AppService
+    app = AppService(home, workspace=workspace)
+    try:
+        await app.dispatch("settings.update", {"patch": {"updates": {"autoCheck": False, "autoInstall": False}}})
+        selected = app.state["settings"]["updates"]
+        if selected["autoCheck"] is not False or selected["autoInstall"] is not False:
+            raise ValueError("The candidate must remain selected during its one start.")
+        return {"owner": "settings.update", "autoCheck": False, "autoInstall": False,
+                "scope": "new-synthetic-root", "preinitializedAppState": True}
+    finally:
+        await app.close()  # Includes storage maintenance, background work and DB.
+
+
+def task_matches(actual, expected):
+    """Registration generates its own ID; every other admitted field is exact."""
+    return (actual is not None
+            and {k: v for k, v in asdict(actual).items() if k != "registration_id"}
+            == {k: v for k, v in expected.items() if k != "registration_id"})
+
+
+def first_task_status(argv, *, cwd, output, env=None):
+    """Keep the existing attempt's body even when its command fails or times out."""
+    result, failure = None, None
+    try:
+        result = subprocess.run(list(map(str, argv)), cwd=cwd, env=env, capture_output=True, timeout=100,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stdout, stderr = result.stdout, result.stderr
+    except subprocess.TimeoutExpired as error:
+        failure, stdout, stderr = error, error.stdout or b"", error.stderr or b""
+    bounded = len(stdout) <= 256 * 1024 and len(stderr) <= 256 * 1024
+    save(output / "first-status.json", {"exitCode": result.returncode if result is not None else None,
+        "timedOut": failure is not None, "outputBounded": bounded,
+        "stdoutBytes": len(stdout), "stderrBytes": len(stderr)})
+    if not bounded:
+        raise ValueError("The first status exceeded its evidence bound.")
+    (output / "first-status.stdout").write_bytes(stdout)
+    (output / "first-status.stderr").write_bytes(stderr)
+    if failure is not None:
+        raise failure
+    return result
+
+
+def task_subject(root):
+    output, own = task_owned(root)
+    report = {"status": "FAIL", "stage": "candidate-identity", "taskStartCount": 0,
+              "scope": "signed-in-runner-task-only", "preinitializedAppState": True,
+              "desktopInstalled": False, "nativeDesktopQualified": False}
+    try:
+        _task_subject(root, output, own, report)
+    except BaseException as error:
+        report["errorType"] = type(error).__name__
+        raise
+    finally:
+        save(output / "subject.json", report)
+
+
+def _task_subject(root, output, own, report):
+    installed = root / "install"
+    if Path(sys.prefix) != installed / "host/python":
+        raise ValueError("Use the installed candidate interpreter.")
+    from amplifier_web import windows_consumer as consumer, windows_consumer_payload as payload, windows_service as service
+    from amplifier_web import windows_task_runtime
+    checked, receipt = consumer.installation(installed)
+    if (checked != installed or receipt["revision"] != own["candidate"]["revision"]
+            or receipt["version"] != ORIGINAL_VERSION):
+        raise ValueError("Installed candidate source changed.")
+    # The compiled command applies this same owner environment itself. Give it
+    # the original input, not this subject's already-prefixed PATH a second time.
+    inherited_environment = dict(os.environ)
+    os.environ.update(consumer.environment(installed, receipt))
+    helpers = load("arm_task_subject_helpers", ROOT / "tests/fixtures/manual_app_handoff_native.py")
+    with helpers.token_user_default_owner():
+        if service._read()[0]["exists"]:
+            raise ValueError("Never adopt an existing task.")
+        report["stage"] = "payload-audit"
+        audit = payload.audit(installed)
+        save(output / "audit.json", audit)
+        command = installed / "bin/amplifier-unified.exe"
+        home, workspace = installed / "app", installed / "workspace"
+        report["stage"] = "owned-update-preferences"
+        save(output / "preferences.json", asyncio.run(task_preferences(home, workspace)))
+        report["stage"] = "private-configuration"
+        scope = [command, "--data-dir", home, "--workspace", workspace]
+        for args in (("config", "set", "bind", "[127.0.0.1]"), ("setup-tls",)):
+            checked_command([*scope, *args], cwd=workspace, env=inherited_environment)
+        from amplifier_web.windows_ports import select
+        port = select()
+        checked_command([*scope, "config", "set", "port", str(port), "public_origins", f"[https://127.0.0.1:{port}]"],
+                        cwd=workspace, env=inherited_environment)
+        spec = service._new_spec(home, workspace, service._owner(), None)
+        if spec.sid != own["sid"] or Path(spec.python).parent != payload.prefix(installed):
+            raise ValueError("The task's account or interpreter changed.")
+        save(output / "task-expected.json", {"spec": asdict(spec), "xml": service.task_xml(spec)})
+        report.update(stage="single-registration-start", taskStartCount=1)
+        started = subprocess.run(list(map(str, [*scope, "service", "install"])), cwd=workspace,
+                                 env=inherited_environment, capture_output=True, timeout=90,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        save(output / "registration.json", {"exitCode": started.returncode,
+            "stdoutBytes": len(started.stdout), "stderrBytes": len(started.stderr)})
+        task, actual = service._read(home)
+        save(output / "task-after-register.json", task)
+        if not task_matches(actual, asdict(spec)):
+            raise ValueError("The registered task differs from the candidate.")
+        spec = actual  # Capture Windows' original ID and exact normalized XML.
+        save(output / "task-registration.json", {"spec": asdict(spec), "xml": task["xml"]})
+        report["stage"] = "first-status"
+        # This is the first and only readiness attempt, including a failed
+        # command's body. It contains only this credential-free test host.
+        first = first_task_status([*scope, "service", "status", "--wait", "60", "--json"],
+                                  cwd=workspace, output=output, env=inherited_environment)
+        after, after_spec = service._read(home)
+        save(output / "task-after-status.json", {"task": after,
+             "lastFailure": windows_task_runtime.last_failure(spec)})
+        if after_spec != spec or after.get("xml") != task["xml"]:
+            raise ValueError("The task changed during its first status read.")
+        health = json.loads(first.stdout)
+        if started.returncode or first.returncode or not all(health.get(k) is True for k in ("ok", "responding", "processVerified")):
+            raise RuntimeError("The first candidate task start was not healthy.")
+        payload.runtime(installed)
+        from amplifier_web.application_generations import active
+        if (payload.read(installed)["revision"] != own["candidate"]["revision"]
+                or active(home) is not None):
+            raise ValueError("The candidate was replaced during diagnosis.")
+        report.update(status="PASS", stage="complete", candidate=own["candidate"],
+                      taskRecord=windows_task_runtime.observe(spec))
+
+
+def task_cleanup():
+    """Always-step cleanup; a changed task or unsettled process keeps the root."""
+    task_guard()
+    sys.path.insert(0, str(ROOT))
+    output, ownership = task_paths()
+    if not ownership.exists():
+        return
+    own = json.loads(ownership.read_text())
+    root = Path(own["root"])
+    task_owned(root)
+    from amplifier_web import windows_service as service, application_retention
+    from amplifier_web.windows_removal import folder
+    helpers = load("arm_task_cleanup_helpers", ROOT / "tests/fixtures/manual_app_handoff_native.py")
+    report = {"taskRemoved": False, "processesSettled": False, "folderRemoved": False}
+    try:
+        with helpers.token_user_default_owner():
+            task, spec = service._read()
+            if spec is not None:
+                expected = json.loads((output / "task-expected.json").read_text())
+                if not task_matches(spec, expected["spec"]) or spec.sid != own["sid"]:
+                    raise ValueError("A different task must remain untouched.")
+                registration = output / "task-registration.json"
+                if registration.exists() and task["xml"] != json.loads(registration.read_text())["xml"]:
+                    raise ValueError("The exact registered task changed.")
+                service.uninstall(root / "install/app")
+            if service._read()[0]["exists"]:
+                raise ValueError("Task removal was not confirmed.")
+            report["taskRemoved"] = True
+            if application_retention.process_references([str(root)]):
+                raise ValueError("A process still references the diagnostic root.")
+            report["processesSettled"] = True
+            task_owned(root)
+            with folder(root) as owned:
+                removed = owned.remove(owned.names())
+                if removed["leftCount"]:
+                    raise ValueError("Owned diagnostic files remain in use.")
+            task_owned(root)
+            root.rmdir()  # Only the now-empty exact fixture root.
+            report["folderRemoved"] = not root.exists()
+    finally:
+        save(output / "cleanup.json", report)
 
 
 def environment(root, old):
@@ -290,12 +654,25 @@ def replacement_flow(root, old):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["install", "exercise", "continue-exercise", "setup-flow", "replacement-flow"])
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--old", type=Path, required=True)
+    parser.add_argument("operation", choices=["install", "exercise", "continue-exercise", "setup-flow", "replacement-flow",
+                                             "task-entry", "task-stage", "task-subject", "task-cleanup"])
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--old", type=Path)
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--sha256")
     args = parser.parse_args()
+    if args.operation.startswith("task-"):
+        if args.old or args.wheel or args.sha256:
+            parser.error("Task-entry diagnosis never uses the legacy dependency or install modes.")
+        if args.operation in {"task-entry", "task-cleanup"}:
+            if args.root:
+                parser.error("The hosted task-entry owner chooses its own root.")
+            return task_entry() if args.operation == "task-entry" else task_cleanup()
+        if args.root is None:
+            parser.error("The candidate subject requires its owned root.")
+        return task_stage(args.root) if args.operation == "task-stage" else task_subject(args.root)
+    if args.root is None or args.old is None:
+        parser.error("The legacy probe requires --root and --old.")
     assert sys.platform == "win32" and sys.version_info[:2] == (3, 13)
     if args.operation == "install":
         asyncio.run(install(args.root, args.old, args.wheel, args.sha256))

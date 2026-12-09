@@ -133,6 +133,7 @@ def record_failure(spec, error, source, *, unless_since=None, stage=None):
     """Save why the launcher or the host stopped, for the owner's status command.
 
     Best effort, never raises: the caller is already ending with this error.
+    Returns True for a published or retained record, False for a refused write.
     Only a sentence that this product wrote is saved. Any other error keeps
     its class name alone, so no path, address or argument text is copied.
     An admitted launch can also name one fixed early stage and numeric OS
@@ -166,15 +167,16 @@ def record_failure(spec, error, source, *, unless_since=None, stage=None):
                     old = json.loads(pinned.read_private(FAILURE, limit=LIMIT))
                     if (isinstance(old, dict) and old.get("registration") == spec.registration_id
                             and type(old.get("at")) in (int, float) and old["at"] >= unless_since):
-                        return
+                        return True
                 except Exception:
                     pass  # No usable earlier record: save this one.
             pinned.publish_private(FAILURE, json.dumps({
                 "schema": 1, "registration": spec.registration_id, "source": source,
                 "at": time.time(), "errorType": name[:80], "message": text,
                 **details}).encode("utf-8"), replace=True)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def last_failure(spec):

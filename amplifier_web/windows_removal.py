@@ -98,32 +98,54 @@ $script:left = @()
 $script:leftCount = 0
 $script:seen = @{}
 $reason = ''
-function Keep($path) {
+$script:diagnostics = @{ left = @(); failures = @(); finalPass = $null
+    loopEnd = 'not-started'; rootRemoval = 'not-reached' }
+function Keep($path, $kind, $disposition = 'remaining') {
     if (-not $script:seen[$path]) {
         $script:seen[$path] = $true
         $script:leftCount++
-        if ($script:left.Count -lt 20) { $script:left += $path }
+        if ($script:left.Count -lt 20) {
+            $script:left += $path
+            if ($p.report) { $script:diagnostics.left += @{ class = $kind; disposition = $disposition } }
+        }
     }
+}
+function Failed($kind, $operation, $record) {
+    if (-not $p.report -or $script:diagnostics.failures.Count -ge 20) { return }
+    $exception = $record.Exception
+    # Unwrap only bounded exception wrappers; never retain text or targets.
+    for ($i = 0; $i -lt 2 -and $null -ne $exception.InnerException; $i++) { $exception = $exception.InnerException }
+    $category, $hresult, $native = 'other', $null, $null
+    if ($exception -is [System.Exception]) { $hresult = [int]$exception.HResult }
+    if ($exception -is [System.ComponentModel.Win32Exception]) {
+        $category = 'win32'; $native = [int]$exception.NativeErrorCode
+    } elseif ($exception -is [System.UnauthorizedAccessException]) { $category = 'access'
+    } elseif ($exception -is [System.IO.IOException]) { $category = 'io' }
+    $script:diagnostics.failures += @{ class = $kind; operation = $operation
+        category = $category; hresult = $hresult; nativeCode = $native }
 }
 function Reset {
     $script:left = @()
     $script:leftCount = 0
     $script:seen = @{}
+    $script:diagnostics.left = @()
+    $script:diagnostics.failures = @()
+    $script:diagnostics.finalPass = $null
 }
 function Real-Folder($item) {
     return ($item.PSIsContainer -and "$($item.Attributes)" -notmatch 'ReparsePoint')
 }
-function Later($entry) {
-    if ($entry.CreationTimeUtc -gt $startedUtc) { Keep $entry.FullName; return $true }
+function Later($entry, $kind) {
+    if ($entry.CreationTimeUtc -gt $startedUtc) { Keep $entry.FullName $kind 'later-created'; return $true }
     return $false
 }
 function Authorized {
     try {
         $root = Get-Item -LiteralPath $p.root -Force
-        if (-not (Real-Folder $root) -or (Later $root)) { return $false }
+        if (-not (Real-Folder $root) -or (Later $root 'installation-root')) { return $false }
         $journal = Get-Item -LiteralPath (Join-Path $p.root 'unified-uninstall.json') -Force
         if ($journal.PSIsContainer -or "$($journal.Attributes)" -match 'ReparsePoint' -or
-            (Later $journal)) {
+            (Later $journal 'journal')) {
             return $false
         }
         $text = Get-Content -LiteralPath $journal.FullName -Raw
@@ -135,12 +157,15 @@ function Authorized {
             $record.token -ceq $p.token -and $record.token -cmatch '^[0-9a-f]{32}$')
     } catch { return $false }
 }
-function Clear-Folder($entry) {
+function Clear-Folder($entry, $kind) {
     # RemoveDirectory only: no file is deleted here. A plain file stays.
-    if (Later $entry) { return }
+    if (Later $entry $kind) { return }
     try {
-        if ($entry.PSIsContainer) { $entry.Delete() } else { Keep $entry.FullName }
-    } catch { Keep $entry.FullName }
+        if ($entry.PSIsContainer) { $entry.Delete() } else { Keep $entry.FullName $kind 'plain-file' }
+    } catch {
+        Keep $entry.FullName $kind 'delete-failed'
+        Failed $kind 'directory-delete' $_
+    }
 }
 function Plain($path) {
     $file = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
@@ -189,6 +214,7 @@ try {
         Write-Host 'ready'
         $until = (Get-Date) + (New-TimeSpan -Seconds $p.seconds)
         $done = $false
+        $script:diagnostics.loopEnd = 'unconfirmed'
         # 1. The parked program files, directly in the flat folder, and the
         #    named folders that are empty by now.
         do {
@@ -203,31 +229,41 @@ try {
                 # A parked file has a number as its name. Anything else stays.
                 if ($entry.PSIsContainer -or $entry.Name -cnotmatch '^[0-9]+$' -or
                     "$($entry.Attributes)" -match 'ReparsePoint|ReadOnly|Hidden|System') {
-                    Keep $entry.FullName
-                } elseif (-not (Later $entry)) {
+                    Keep $entry.FullName 'parked-entry' 'protected-or-foreign'
+                } elseif (-not (Later $entry 'parked-entry')) {
                     # Never -Force: no attribute of any file is changed.
-                    Remove-Item -LiteralPath $entry.FullName -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $entry.FullName -ErrorAction SilentlyContinue -ErrorVariable deleteErrors
+                    foreach ($failure in $deleteErrors) { Failed 'parked-entry' 'file-delete' $failure }
                 }
             }
             foreach ($entry in @(Get-ChildItem -LiteralPath $p.root -Force)) {
                 if (@($p.folders) -ccontains $entry.Name) {
                     if (-not (Authorized)) { throw 'Root or token refused' }
-                    Clear-Folder $entry
+                    Clear-Folder $entry 'named-root-entry'
                 }
             }
             $inside = @(Get-ChildItem -LiteralPath $park -Force | Where-Object { $_.Name -cne $own })
-            foreach ($entry in $inside) { Keep $entry.FullName }
+            foreach ($entry in $inside) { Keep $entry.FullName 'parked-entry' }
             $mine = @($p.park, $own, 'unified-uninstall.json', 'unified-setup-complete.json')
             $rest = @(Get-ChildItem -LiteralPath $p.root -Force | Where-Object { $mine -cnotcontains $_.Name })
-            foreach ($entry in $rest) { Keep $entry.FullName }
+            foreach ($entry in $rest) {
+                $kind = if (@($p.folders) -ccontains $entry.Name) { 'named-root-entry' } else { 'other-root-entry' }
+                Keep $entry.FullName $kind
+            }
             $done = (-not $alive.Count -and -not $inside.Count -and -not $rest.Count)
             # Waiting helps only for a live program, a parked file or a
             # named folder that is not empty yet.
             $named = @($rest | Where-Object { @($p.folders) -ccontains $_.Name })
             $idle = (-not $alive.Count -and -not $inside.Count -and -not $named.Count)
-            if ($idle -or (Get-Date) -ge $until) { break }
+            $script:diagnostics.finalPass = @{ alive = $alive.Count; inside = $inside.Count
+                rest = $rest.Count; named = $named.Count; done = $done; idle = $idle }
+            if ($idle -or (Get-Date) -ge $until) {
+                $script:diagnostics.loopEnd = if ($idle) { 'idle' } else { 'deadline' }
+                break
+            }
             Start-Sleep -Seconds 1
         } while ((Get-Date) -lt $until)
+        if ($script:diagnostics.loopEnd -eq 'unconfirmed') { $script:diagnostics.loopEnd = 'deadline' }
         if (-not (Authorized)) { throw 'Root or token refused' }
         # 2. Both records are checked before anything of the end happens.
         $journal = Get-Record $mine[2]
@@ -245,14 +281,19 @@ try {
         #    in the installation folder is still open.
         $kept[1].Close()
         $folder = Get-Item -LiteralPath $park -Force -ErrorAction SilentlyContinue
-        if ($null -ne $folder) { Clear-Folder $folder }
+        if ($null -ne $folder) { Clear-Folder $folder 'park-directory' }
         # 5. The installation folder, if the folder above holds something else:
         #    that folder then cannot be emptied and turned into a link.
+        $script:diagnostics.rootRemoval = 'unconfirmed'
         if ($last -and @(Get-ChildItem -LiteralPath $p.parent -Force).Count -gt 1) {
+            $script:diagnostics.rootRemoval = 'attempted'
             $kept[0].Close()
             $folder = Get-Item -LiteralPath $p.root -Force -ErrorAction SilentlyContinue
-            if ($null -ne $folder) { Clear-Folder $folder }
+            if ($null -ne $folder) { Clear-Folder $folder 'installation-root' }
             $removed = -not (Test-Path -LiteralPath $p.root)
+            $script:diagnostics.rootRemoval = if ($removed) { 'removed' } else { 'retained' }
+        } else {
+            $script:diagnostics.rootRemoval = if ($last) { 'parent-protected' } else { 'incomplete' }
         }
     } | Out-Null
 } catch { $reason = $_.Exception.Message }
@@ -262,7 +303,7 @@ finally {
     if ($p.report) {
         @{ passes = $passes; left = @($script:left); leftCount = $script:leftCount
            elapsed = [double]('{0:F1}' -f ((Get-Date) - $started).TotalSeconds)
-           folderRemoved = $removed; reason = $reason } |
+           folderRemoved = $removed; reason = $reason; diagnostics = $script:diagnostics } |
             ConvertTo-Json -Compress -Depth 4 |
             Set-Content -LiteralPath $p.report -Encoding UTF8
     }
