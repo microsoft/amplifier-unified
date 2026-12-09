@@ -1198,6 +1198,7 @@ function StartTarget($foreground) {
   $r.startEntry.targetWindowObservation=$observed; Save
   Need ($observed.complete -and $observed.state -ceq 'observed') 'start-target-unverified'
   $r.startEntry.targetWindowCount=$observed.rootTargetCount; Save
+  if($observed.rootTargetCount -ne 1) { ObserveStartPoint $foreground }
   Need ($observed.rootTargetCount -eq 1 -and !$observed.truncated -and $observed.windows.Count -eq 1) 'start-target-not-unique'
   StartCheck 'target-window'
   $hwnd=[long]$observed.windows[0]; [uint32]$id=0

@@ -1853,6 +1853,26 @@ def test_start_target_is_independently_discovered_and_rechecks_its_native_root(e
                          r'\.SetFocus\(|SetForegroundWindow', target)
 
 
+def test_start_native_root_refusal_observes_point_after_complete_query_before_original_refusal(entry):
+    source = entry.START_ENTRY
+    target = source.split('function StartTarget(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    call = 'if($observed.rootTargetCount -ne 1) { ObserveStartPoint $foreground }'
+    assert source.count('ObserveStartPoint $foreground') == 1
+    positions = [target.index(statement) for statement in (
+        "Need ($observed.complete -and $observed.state -ceq 'observed') 'start-target-unverified'",
+        '$r.startEntry.targetWindowCount=$observed.rootTargetCount; Save', call,
+        "Need ($observed.rootTargetCount -eq 1 -and !$observed.truncated -and $observed.windows.Count -eq 1) 'start-target-not-unique'",
+        '$hwnd=[long]$observed.windows[0]')]
+    assert positions == sorted(positions)
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    assert 'if($items.Count -ne 1) { ObserveStartPoint $owner }' in control
+    selector = control.split('$items=@($nodes | Where-Object {', 1)[1].split('})', 1)[0]
+    assert selector.strip() == (
+        "$_.Current.Name -ceq 'File Explorer' -and (Visible $_) -and\n"
+        '    $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true'
+    )
+
+
 def test_start_native_windows_query_is_one_bounded_read_only_desktop_enumeration(entry):
     startup = entry.STARTUP
     native = startup.split('public static DesktopWindowFacts StartWindows(', 1)[1].split(
@@ -3205,6 +3225,40 @@ def test_start_native_windows_refusal_preserves_query_without_sixth_input(entry,
     assert report['failure']['refusalReason'] == reason and report['explorerAdmission'] == admission
     assert len(report['privacyInputs']) == 5 and report['startEntry']['target'] is None
     assert not report['startEntry']['targetVerified']
+    assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('root_count', [0, 2])
+def test_start_native_root_refusal_preserves_point_diagnostics_without_readiness(
+        entry, paths, monkeypatch, root_count):
+    observation = start_native_windows_observation(targetCount=root_count, visibleTargetCount=root_count,
+        rootTargetCount=root_count, windows=list(range(790, 790 + root_count)))
+    point = start_point_observation()
+    facts = start_entry(status='refused', ownerCheck='target-windows',
+        targetWindowObservation=observation, targetWindowCount=root_count, pointObservation=point,
+        target=None, targetObservation=None, targetVerified=False, matches=None, control=None,
+        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    admission = explorer_admission(inputStatus='not-started', priorWindowCount=0,
+        observations=0, explorerForegroundObservations=0, lastForegroundIsExplorer=None,
+        lastForegroundWasPresent=None, lastForegroundRole=None, lastForegroundIntegrity=None,
+        lastShellWindowCount=None, lastMatchingShellWindows=None, newShellWindowCount=None,
+        verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown', admitted=False)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='privacy-acceptAfter-image', inputs=inputs, startEntry=facts,
+        explorerAdmission=admission), code=1,
+        stdout=diagnostic(stage='process-image', refusalReason='start-target-not-unique'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['failure']['refusalReason'] == 'start-target-not-unique'
+    assert report['startEntry']['pointObservation'] == point and report['explorerAdmission'] == admission
+    assert len(report['privacyInputs']) == 5
+    assert report['startEntry']['target'] is None and report['startEntry']['control'] is None
+    assert not any(report['startEntry'][key] for key in (
+        'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
     assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
     assert len(calls) == 1 and not paths[3].exists()
 
