@@ -580,12 +580,15 @@ async def test_a_selection_with_its_own_providers_is_qualified_and_its_refusal_i
                         'Nothing was changed. Set up an AI connection in Settings, then update again.')
     assert state['phase'] == 'error' and state['error'] == guidance
     assert (state['currentStatus']['title'], state['currentStatus']['detail']) == (COULD_NOT_FINISH, guidance)
-    # A new check can offer an update, but unchanged inputs are not retried
-    # automatically. The refusal's retry fence and original diagnostic stay.
+    # A new check can find the update again, but the unchanged-input hold is
+    # still current and actionable. It neither retries nor hides the refusal.
     await manager.check()
     await manager.tick()
     assert len(manager.stages) == 1
-    assert manager.service.state['updates']['currentStatus']['status'] == 'available'
+    current = state['currentStatus']
+    assert current['status'] == 'action-required' and current['actionRequired']
+    assert (current['title'], current['detail']) == (COULD_NOT_FINISH, guidance)
+    assert current['failureAttemptId'] == failure['attemptId']
     assert manager.diagnostics.state['lastFailure'] == failure
     # Also after the person selects the app's own profile: today's settings do not reclassify that attempt.
     manager.save({})

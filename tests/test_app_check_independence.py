@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from amplifier_web import app_updates, consumer_updates, release_channels, updates
+from amplifier_web import app_updates, consumer_updates, release_channels, update_health, updates
 from amplifier_web.app_updates import check as real_application_check
 from amplifier_web.runtime_environment import ProtectedRuntimeSource
 from amplifier_web.updates import active_release, foundation_home
@@ -197,6 +197,9 @@ async def test_component_failure_stays_actionable_and_unchanged_automatic_retry_
         # A fresh check can report available again; it must not bypass the retry
         # witness and replay expensive preparation on the same source inputs.
         await c.manager.check(automatic=True)
+        assert state['phase'] == 'available' and not state['error']
+        assert state['currentStatus']['status'] == 'protected'
+        assert state['currentStatus']['failureAttemptId'] == failure['attemptId']
         await c.manager.tick()
     assert release_directories(c.manager) == candidates
     assert c.manager.diagnostics.state['lastFailure'] == failure
@@ -207,6 +210,59 @@ async def test_component_failure_stays_actionable_and_unchanged_automatic_retry_
     c.stage_sources.assert_awaited_once()
     assert not active_release(c.service.data_dir)
     assert git(c.root, 'rev-parse', 'HEAD') == c.repo[1]
+    with monkeypatch.context() as render:
+        render.setattr(update_health, 'preparation_key',
+                       lambda *args: pytest.fail('publication must not reread preparation inputs'))
+        for _ in range(10):
+            assert update_health.projection(c.manager)['status'] == 'protected'
+
+
+@pytest.mark.parametrize('change', ['source-moved', 'nothing-to-install', 'settings',
+                                    'another-attempt', 'retired', 'unrelated-failure'])
+async def test_component_retry_status_follows_current_checked_inputs(component, monkeypatch, change):
+    c = component
+    metadata_failure(monkeypatch)
+    validate = validation_boundary(c, monkeypatch, fail=True)
+    await c.manager.check()
+    await c.manager.tick()
+    original = copy.deepcopy(c.manager.diagnostics.state['lastFailure'])
+    await c.manager.check(automatic=True)
+    state = c.service.state['updates']
+    assert state['currentStatus']['failureAttemptId'] == original['attemptId']
+    before = release_directories(c.manager)
+
+    if change == 'source-moved':
+        (c.repo[0] / 'bundle.md').write_text('third')
+        git(c.repo[0], 'add', 'bundle.md')
+        git(c.repo[0], 'commit', '-m', 'third')
+    elif change == 'nothing-to-install':
+        git(c.repo[0], 'reset', '--hard', c.repo[1])
+    elif change == 'settings':
+        # A settings mutation invalidates the prior checked observation at once.
+        c.service.state['configurationRevision'] = c.service.state.get('configurationRevision', 0) + 1
+    elif change == 'another-attempt':
+        c.manager.diagnostics.state['componentPreparation']['attemptId'] = 'd' * 32
+    elif change == 'retired':
+        c.manager.diagnostics.state['componentPreparation']['retry']['mode'] = 'fresh-intent'
+    else:
+        # The retained component owner survives another domain's diagnostic
+        # batch. Its matching failure, not the newer unrelated cause, is shown.
+        c.manager.diagnostics.begin('application', 'd' * 40)
+        c.manager.diagnostics.record('application-check', 'failed', reason='disk-full')
+
+    if change in {'settings', 'another-attempt', 'retired'}:
+        assert 'selectedFailure' not in update_health.projection(c.manager)
+    await c.manager.check(automatic=True)
+    status = state['currentStatus']
+    if change in {'settings', 'unrelated-failure'}:
+        assert status['status'] == 'protected'
+        assert status['failureAttemptId'] == original['attemptId']
+        assert status['selectedFailure']['reason'] == 'runtime-source-constraint'
+    else:
+        assert 'selectedFailure' not in status
+        assert status['action'] == ('check' if change == 'nothing-to-install' else 'install')
+    assert release_directories(c.manager) == before
+    validate.assert_awaited_once()
 
 
 @pytest.mark.parametrize('boundary', ['pendingRelease', 'pendingRestart', 'pendingReplacement'])

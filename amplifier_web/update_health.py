@@ -582,7 +582,7 @@ def reconcile_preparation(manager):
     return True
 
 
-def current(state, evidence=None, *, explicit_retry=False, connection=None):
+def current(state, evidence=None, *, explicit_retry=False, connection=None, retry_failure=None):
     """Pure projection of operation/desired/active state; no IO and no read flags.
 
     One fact is not in the state: whether this process executes the app
@@ -629,6 +629,16 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None):
                 if source in selected:
                     value[target] = selected[source]
         return value
+    def failed(failure):
+        reason = failure.get('reason') or failure.get('probe', {}).get('reason')
+        component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
+        if reason in DETERMINISTIC:
+            return result('protected', 'Component source needs review',
+                          failure_guidance(failure) or 'A source or configuration conflict prevented this update. Current components remain active. Review source settings or share diagnostics; unchanged automatic attempts are paused.',
+                          action='sources', component=component, failure=failure)
+        return result('action-required', 'Update could not finish',
+                      state.get('error') or failure_guidance(failure) or 'The update did not finish. Your current installation is kept. Check for updates to try again.',
+                      action='diagnostics', component=component, failure=failure)
     if state.get('activation') == 'installing' and _replacing(state):
         return result('working', 'Updating Amplifier',
                       state.get('detail') or 'Installing the app update and restarting…')
@@ -704,15 +714,7 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None):
                 or type(check_started) in (int, float) and (
                     type(failure.get('at')) not in (int, float) or failure['at'] < check_started)):
             failure = {}  # Another operation/check must not borrow the old cause.
-        reason = failure.get('reason') or failure.get('probe', {}).get('reason')
-        component = failure.get('package') or failure.get('probe', {}).get('package') or failure.get('component')
-        if reason in DETERMINISTIC:
-            return result('protected', 'Component source needs review',
-                          failure_guidance(failure) or 'A source or configuration conflict prevented this update. Current components remain active. Review source settings or share diagnostics; unchanged automatic attempts are paused.',
-                          action='sources', component=component, failure=failure)
-        return result('action-required', 'Update could not finish',
-                      state.get('error') or failure_guidance(failure) or 'The update did not finish. Your current installation is kept. Check for updates to try again.',
-                      action='diagnostics', component=component, failure=failure)
+        return failed(failure)
     if any(row.get('failure') for row in state.get('pendingSmartTools', [])):
         return result('action-required', 'Some tools were not updated',
                       'Their current versions remain installed. Review the failed tool to retry or keep its current version.',
@@ -728,6 +730,15 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None):
                       if app.get('status') == 'check_failed' else
                       'Nothing failed. Amplifier checks new components together with an AI connection, and none is set up yet. Set up an AI connection in Settings. The update can then start.',
                       action='connect')
+    if (retry_failure and not state.get('appAvailable') and not seq.get('nextStage')
+            and any(row.get('status') == 'update'
+                    and row.get('kind') not in {'app', 'smart tool'}
+                    and row.get('id') != 'application' for row in state.get('items', []))
+            and not any(row.get('status') == 'update' and row.get('kind') == 'smart tool'
+                        for row in state.get('items', []))):
+        # The checked inputs still meet the preparation owner's retry hold.
+        # Independent app/tool work and current connection guidance take priority.
+        return failed(retry_failure)
     if updates_available:
         return result('available', 'Updates available',
                       'Eligible component updates can continue independently. The application release check still needs attention.'
@@ -794,7 +805,26 @@ def projection(manager, *, state=None, evidence=None):
         explicit_retry=(getattr(manager, '_update_health_configuration_revision', revision) == revision
                         and getattr(manager, '_retained_retry_available', False)),
         connection=(getattr(manager, '_update_connection', None)
-                    if getattr(manager, '_update_health_configuration_revision', revision) == revision else None))
+                    if getattr(manager, '_update_health_configuration_revision', revision) == revision else None),
+        retry_failure=(checked_retry_failure(manager)
+                       if getattr(manager, '_update_health_configuration_revision', revision) == revision else None))
+
+
+def checked_retry_failure(manager):
+    """Use the owner check's witness without reading sources on each publication."""
+    hold = getattr(manager, '_current_retry_hold', None)
+    if not hold:
+        return None
+    rows, checked_at, attempt, retry, failure = hold
+    diagnostics = manager.diagnostics.state
+    batch = diagnostics.get('componentPreparation', diagnostics.get('batch', {}))
+    if (getattr(manager, 'inventory', None) is rows
+            and manager.service.state['updates'].get('lastAttempt') == checked_at
+            and batch.get('kind') == 'ecosystem'
+            and batch.get('attemptId') == attempt and batch.get('retry') == retry
+            and (batch.get('failure') or diagnostics.get('lastFailure') or {}) == failure):
+        return failure
+    return None
 
 
 PROOF_UNREAD = {'status': 'working', 'title': 'Checking components',
@@ -835,18 +865,34 @@ async def refresh(manager):
         try:
             rows = getattr(manager, 'inventory', [])
             verify_app_selection(manager, rows)
-            return retained_after_check(manager, rows, retry_retained=False)
+            available = retained_after_check(manager, rows, retry_retained=False)
+            diagnostics = manager.diagnostics.state
+            batch = diagnostics.get('componentPreparation', diagnostics.get('batch', {}))
+            failure = batch.get('failure') or diagnostics.get('lastFailure') or {}
+            hold = None
+            if (batch.get('kind') == 'ecosystem' and batch.get('attemptId')
+                    and failure.get('attemptId') == batch['attemptId']
+                    and failure.get('kind') == 'ecosystem' and failure.get('status') == 'failed'
+                    and batch.get('retry')
+                    and any(row.get('status') == 'update' and row.get('eligible')
+                            and row.get('kind') != 'smart tool' for row in rows)
+                    and retry_decision(batch, preparation_key(manager, rows)) == 'changed-inputs'
+                    and not environment_repaired(manager, batch)):
+                import copy
+                hold = (rows, manager.service.state['updates'].get('lastAttempt'),
+                        batch['attemptId'], dict(batch['retry']), copy.deepcopy(failure))
+            return available, hold
         except StaleAppSelection:
             if evidence.get('setupRecord'):
                 # Setup proves installed inventory, not a changed desired
                 # configuration. Reuse this already-required witness read.
                 evidence['configurationChanged'] = True
-            return False
+            return False, None
         except (OSError, ValueError, TypeError, KeyError):
             if evidence.get('setupRecord'):
                 evidence.clear()  # Unreadable current settings prove no completed desired check.
-            return False  # Missing/stale selection proof never offers a retry.
-    retry_available = await asyncio.to_thread(retry_action)
+            return False, None  # Missing/stale selection proof never offers a retry.
+    retry_available, retry_hold = await asyncio.to_thread(retry_action)
     waiting = await asyncio.to_thread(read_connection, manager)
     if revision == manager.service.state.get('configurationRevision'):
         if evidence.get('activationReceipt'):
@@ -855,8 +901,10 @@ async def refresh(manager):
         manager._active_update_evidence = evidence
         manager._update_health_configuration_revision = revision
         manager._retained_retry_available = retry_available
+        manager._current_retry_hold = retry_hold
         manager._update_connection = waiting
     else:
         manager._active_update_evidence = {}
         manager._retained_retry_available = False
+        manager._current_retry_hold = None
         manager._update_connection = None
