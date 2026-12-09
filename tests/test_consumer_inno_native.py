@@ -2946,13 +2946,17 @@ def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkey
     assert 'private compiler message' not in json.dumps(saved)
 
 
-@pytest.mark.parametrize("kind", ["recognized", "foreign", "projection-refused"])
+@pytest.mark.parametrize("kind", ["recognized", "privacy-complete", "privacy-incomplete", "foreign", "projection-refused"])
 def test_entry_preflight_retains_only_helper_projected_facts_without_masking_original(
         monkeypatch, entry_preflight_evidence, kind):
     helper = case.load("inno_preflight_projection_test", ROOT / "tests/fixtures/windows_native_entry.py")
     facts = {"stdoutBytes": 123, "stderrBytes": 0, "stdoutTruncated": False,
              "stderrTruncated": False, "exitCode": 1,
              "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}}
+    if kind.startswith("privacy-"):
+        facts["failure"] = {"stage": "privacy-binding", "errorType": "InvalidOperationException",
+                            "hresult": -2146233079, "refusalReason": kind.replace("privacy-", "privacy-binding-")}
+        facts["refusalReason"] = facts["failure"]["refusalReason"]
     original = RuntimeError("PRIVATE") if kind == "foreign" else helper.PreflightFailure(facts)
     original.entry_diagnostics = {**facts, "stdout": "PRIVATE"}
     original._diagnostics = {**facts, "stdout": "PRIVATE", "failure": {**facts["failure"], "message": "PRIVATE"}}
@@ -2977,7 +2981,8 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
     assert raised.value is original
     report = saved["inno-entry-preflight.json"]
     assert report["ok"] is False and report["errorType"] == type(original).__name__
-    if kind == "recognized":
+    assert report["scope"] == "read-only privacy binding; no input, installation, app launch or model"
+    if kind == "recognized" or kind.startswith("privacy-"):
         assert report["helperDiagnostics"] == facts
     else:
         assert "helperDiagnostics" not in report

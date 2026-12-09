@@ -60,6 +60,7 @@ REFUSAL_REASONS = frozenset({
     'foreground-changed-before-input', 'input-became-held', 'input-partially-delivered',
     'ambiguous-explorer-window', 'explorer-reused-unowned-window', 'bound-file-changed',
     'native-uninitialized-profile-refused',
+    'privacy-binding-complete', 'privacy-binding-incomplete', 'preflight-model-credential-present',
     *(phase + '-explorer-timeout' for phase in ('preflight', 'first', 'warm', 'synthetic')),
 })
 DIAGNOSTICS = r'''
@@ -144,6 +145,25 @@ public static class EntryInput {
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
   static extern bool QueryFullProcessImageName(IntPtr handle,uint flags,StringBuilder path,ref uint length);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+  static extern int GetPackageFullName(IntPtr handle,ref uint length,StringBuilder name);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+  static extern int GetPackageFamilyName(IntPtr handle,ref uint length,StringBuilder name);
+  public static string[] PackageIdentity(uint pid) {
+    IntPtr h=OpenProcess(0x1000,false,pid);
+    if(h==IntPtr.Zero) return new[]{"unreadable", "", ""};
+    try {
+      uint n=0,m=0; int code=GetPackageFullName(h,ref n,null);
+      if(code==15700) return new[]{"unpackaged", "", ""}; // APPMODEL_ERROR_NO_PACKAGE
+      if(code!=122 || n==0 || n>512) return new[]{"unreadable", "", ""};
+      var full=new StringBuilder((int)n);
+      if(GetPackageFullName(h,ref n,full)!=0 || GetPackageFamilyName(h,ref m,null)!=122 || m==0 || m>512)
+        return new[]{"unreadable", "", ""};
+      var family=new StringBuilder((int)m);
+      if(GetPackageFamilyName(h,ref m,family)!=0) return new[]{"unreadable", "", ""};
+      return new[]{"packaged",full.ToString(),family.ToString()};
+    } finally { CloseHandle(h); }
+  }
   [DllImport("kernel32.dll",SetLastError=true)]
   static extern bool GetProcessTimes(IntPtr handle,out long created,out long exited,out long kernel,out long user);
   [DllImport("advapi32.dll",SetLastError=true)]
@@ -448,6 +468,129 @@ function ObserveDesktopShell {
     $r.desktopShell.foregroundRole=ProcessRole $foreground
     $r.desktopShell.identityVerified=$true
   } finally { Save }
+}
+'''
+
+PRIVACY_BINDING = r'''
+function PrivacyLabel([string]$name) {
+  switch -CaseSensitive ($name) {
+    'Choose privacy settings for your device' { 'privacy-title' }
+    'Location' { 'location' }; 'Find my device' { 'find-my-device' }
+    'Inking & typing' { 'inking-typing' }; 'Yes' { 'yes' }; 'No' { 'no' }
+    'Next' { 'next' }; 'Accept' { 'accept' }; 'Back' { 'back' }; default { 'other' }
+  }
+}
+function PrivacyRole($control) {
+  switch ($control.Id) {
+    50032 { 'window' }; 50033 { 'pane' }; 50026 { 'group' }; 50020 { 'text' }
+    50000 { 'button' }; 50002 { 'checkbox' }; 50013 { 'radio' }; 50007 { 'list-item' }; default { 'other' }
+  }
+}
+function ObservePrivacyBinding {
+  Stage 'privacy-binding'; $script:startupStage='privacy-binding'
+  $facts=[pscustomobject]@{
+    scope='windows-first-sign-in-binding'; status='observing'
+    foregroundIdentityVerified=$false; foregroundIdentityRechecked=$false
+    imageLocation='other'; signature='unknown'; signer='unknown'
+    packageStatus='unknown'; packageFullName=$null; packageFamilyName=$null
+    rootOwner='unknown'; nodes=0; controls=@()
+  }
+  $r.privacyObservation=$facts; Save
+  $owner=$null; $watch=[Diagnostics.Stopwatch]::StartNew()
+  try {
+    Desktop; $owner=Foreground
+    $facts.foregroundIdentityVerified=$true
+    $systemApps=(Join-Path $env:WINDIR 'SystemApps')+'\'
+    $system32=(Join-Path $env:WINDIR 'System32')+'\'
+    if($owner.image.StartsWith($systemApps,[StringComparison]::OrdinalIgnoreCase)) { $facts.imageLocation='systemapps' }
+    elseif($owner.image.StartsWith($system32,[StringComparison]::OrdinalIgnoreCase)) { $facts.imageLocation='system32' }
+    else { $facts.status='refused'; return }
+    # Only an OS-path executable is read. No path or unknown signer text leaves
+    # this process; Authenticode performs Windows' ordinary signature validation.
+    $signature=Get-AuthenticodeSignature -LiteralPath $owner.image -ErrorAction Stop
+    $facts.signature=switch ($signature.Status.ToString()) {
+      'Valid' { 'valid' }; 'NotSigned' { 'not-signed' }; 'HashMismatch' { 'hash-mismatch' }
+      'NotTrusted' { 'untrusted' }; default { 'unknown' }
+    }
+    if($null -ne $signature.SignerCertificate) {
+      $signer=$signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
+      $facts.signer=switch -CaseSensitive ($signer) {
+        'Microsoft Windows' { 'microsoft-windows' }; 'Microsoft Corporation' { 'microsoft-corporation' }; default { 'other' }
+      }
+    }
+    Save
+    if($facts.signature -cne 'valid' -or $facts.signer -cnotin @('microsoft-windows','microsoft-corporation')) {
+      $facts.status='refused'; return
+    }
+    $package=[EntryInput]::PackageIdentity($owner.pid); $facts.packageStatus=$package[0]
+    if($package[0] -ceq 'packaged') {
+      if($package[1] -cmatch '^Microsoft\.[A-Za-z0-9.-]{1,180}_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_(?:x86|x64|arm|arm64|neutral)_[A-Za-z0-9.-]{0,64}_[a-z0-9]{13}$' -and
+         $package[2] -cmatch '^Microsoft\.[A-Za-z0-9.-]{1,180}_[a-z0-9]{13}$') {
+        $facts.packageFullName=$package[1]; $facts.packageFamilyName=$package[2]
+      } else { $facts.packageStatus='unreadable' }
+    }
+    Desktop
+    $now=Foreground
+    if(!(SameIdentity $now $owner) -or $now.hwnd -ne $owner.hwnd) { $facts.status='changed'; return }
+    $dialog=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
+    $rootFacts=$dialog.Current
+    $facts.rootOwner=if($rootFacts.ProcessId -eq $owner.pid -and [long]$rootFacts.NativeWindowHandle -eq $owner.hwnd){'foreground'}else{'other'}
+    if($facts.rootOwner -cne 'foreground') { $facts.status='refused'; return }
+    $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+    $pending=[Collections.Generic.Stack[object]]::new()
+    $pending.Push(@{element=$dialog;depth=0;parent=-1;parentLabel='other';parentRole='other'})
+    while($pending.Count -gt 0) {
+      if($facts.nodes -ge 128 -or $watch.Elapsed.TotalSeconds -ge 20) { $facts.status='limit'; break }
+      $item=$pending.Pop(); $element=$item.element; $current=$element.Current
+      $index=$facts.nodes; $facts.nodes++
+      $label=PrivacyLabel $current.Name; $role=PrivacyRole $current.ControlType
+      $pattern=$null; $toggle=$element.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$pattern)
+      $toggleState='unsupported'
+      if($toggle) {
+        $toggleState='unreadable'
+        try { $toggleState=switch ($pattern.Current.ToggleState.ToString()) {
+          'Off'{'off'}; 'On'{'on'}; 'Indeterminate'{'indeterminate'}; default{'unreadable'} } } catch {}
+      }
+      $pattern=$null; $invoke=$element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)
+      $pattern=$null; $selection=$element.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$pattern)
+      $selectionState='unsupported'
+      if($selection) {
+        $selectionState='unreadable'
+        try { $selectionState=if($pattern.Current.IsSelected){'selected'}else{'not-selected'} } catch {}
+      }
+      if($label -cne 'other' -or $toggle -or $invoke -or $selection) {
+        if($facts.controls.Count -ge 16) { $facts.status='limit'; break }
+        $point=[Windows.Point]::new(); $clickable=$element.TryGetClickablePoint([ref]$point)
+        $facts.controls+=@([pscustomobject]@{
+          index=$index; parent=$item.parent; depth=$item.depth; label=$label; role=$role
+          parentLabel=$item.parentLabel; parentRole=$item.parentRole
+          owner=$(if($current.ProcessId -eq $owner.pid){'foreground'}else{'other'})
+          enabled=$current.IsEnabled; offscreen=$current.IsOffscreen
+          rectanglePresent=($current.BoundingRectangle.Width -gt 0 -and $current.BoundingRectangle.Height -gt 0)
+          clickable=$clickable; toggleSupported=$toggle; toggleState=$toggleState
+          invokeSupported=$invoke; selectionSupported=$selection; selectionState=$selectionState
+        })
+      }
+      if($item.depth -gt 0) {
+        $sibling=$walker.GetNextSibling($element)
+        if($null -ne $sibling) { $pending.Push(@{element=$sibling;depth=$item.depth;parent=$item.parent;parentLabel=$item.parentLabel;parentRole=$item.parentRole}) }
+      }
+      $child=$walker.GetFirstChild($element)
+      if($null -ne $child) {
+        if($item.depth -ge 6) { $facts.status='limit'; break }
+        $pending.Push(@{element=$child;depth=$item.depth+1;parent=$index;parentLabel=$label;parentRole=$role})
+      }
+    }
+    if($facts.status -ceq 'observing') { $facts.status='complete' }
+  } catch { $facts.status='unreadable'; Diagnostic $_ 'privacy-binding' }
+  finally {
+    try {
+      Desktop; $after=Foreground
+      $facts.foregroundIdentityRechecked=($null -ne $owner -and (SameIdentity $after $owner) -and $after.hwnd -eq $owner.hwnd)
+      if(!$facts.foregroundIdentityRechecked) { $facts.status='changed' }
+    } catch { $facts.status='changed' }
+    Save
+  }
 }
 '''
 
@@ -991,7 +1134,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
-                  'shell-window', 'shell-process',
+                  'shell-window', 'shell-process', 'privacy-binding',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -1065,6 +1208,63 @@ def _session_facts(value):
             and type(value.get('identityVerified')) is bool)
 
 
+PRIVACY_LABELS = {'privacy-title', 'location', 'find-my-device', 'inking-typing', 'yes', 'no', 'next', 'accept', 'back', 'other'}
+PRIVACY_ROLES = {'window', 'pane', 'group', 'text', 'button', 'checkbox', 'radio', 'list-item', 'other'}
+PACKAGE_FULL = r'Microsoft\.[A-Za-z0-9.-]{1,180}_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_(?:x86|x64|arm|arm64|neutral)_[A-Za-z0-9.-]{0,64}_[a-z0-9]{13}'
+PACKAGE_FAMILY = r'Microsoft\.[A-Za-z0-9.-]{1,180}_[a-z0-9]{13}'
+
+
+def _privacy_facts(value):
+    """Fixed OS identity/control observations; never an input admission."""
+    fields = {'scope', 'status', 'foregroundIdentityVerified', 'foregroundIdentityRechecked', 'imageLocation',
+              'signature', 'signer', 'packageStatus', 'packageFullName', 'packageFamilyName', 'rootOwner', 'nodes', 'controls'}
+    enums = {'status': {'observing', 'complete', 'refused', 'unreadable', 'changed', 'limit'},
+             'imageLocation': {'systemapps', 'system32', 'other'},
+             'signature': {'valid', 'not-signed', 'untrusted', 'hash-mismatch', 'unknown', 'unreadable'},
+             'signer': {'microsoft-windows', 'microsoft-corporation', 'other', 'unknown'},
+             'packageStatus': {'packaged', 'unpackaged', 'unreadable', 'unknown'},
+             'rootOwner': {'foreground', 'other', 'unknown'}}
+    if (not isinstance(value, dict) or set(value) != fields or value.get('scope') != 'windows-first-sign-in-binding'
+            or any(not isinstance(value.get(k), str) or value[k] not in choices for k, choices in enums.items())
+            or any(type(value.get(k)) is not bool for k in ('foregroundIdentityVerified', 'foregroundIdentityRechecked'))
+            or type(value.get('nodes')) is not int or not 0 <= value['nodes'] <= 128
+            or not isinstance(value.get('controls'), list) or len(value['controls']) > min(16, value['nodes'])):
+        return False
+    trusted = (value['imageLocation'] in {'systemapps', 'system32'} and value['signature'] == 'valid'
+               and value['signer'] in {'microsoft-windows', 'microsoft-corporation'})
+    if value['packageStatus'] == 'packaged':
+        full, family = value['packageFullName'], value['packageFamilyName']
+        if (not trusted or not isinstance(full, str) or not isinstance(family, str)
+                or re.fullmatch(PACKAGE_FULL, full) is None or re.fullmatch(PACKAGE_FAMILY, family) is None
+                or not full.startswith(family.rsplit('_', 1)[0] + '_') or not full.endswith('_' + family.rsplit('_', 1)[1])):
+            return False
+    elif value['packageFullName'] is not None or value['packageFamilyName'] is not None:
+        return False
+    if value['status'] == 'complete' and not (trusted and value['foregroundIdentityVerified']
+            and value['foregroundIdentityRechecked'] and value['rootOwner'] == 'foreground' and value['nodes'] > 0):
+        return False
+    previous = -1
+    for row in value['controls']:
+        flags = ('enabled', 'offscreen', 'rectanglePresent', 'clickable', 'toggleSupported', 'invokeSupported', 'selectionSupported')
+        if (not isinstance(row, dict) or set(row) != {'index', 'parent', 'depth', 'label', 'role', 'parentLabel',
+                'parentRole', 'owner', 'toggleState', 'selectionState', *flags}
+                or type(row.get('index')) is not int or not previous < row['index'] < value['nodes']
+                or type(row.get('parent')) is not int or not -1 <= row['parent'] < row['index']
+                or type(row.get('depth')) is not int or not 0 <= row['depth'] <= 6
+                or (row['depth'] == 0) != (row['parent'] == -1)
+                or any(not isinstance(row.get(k), str) or row[k] not in PRIVACY_LABELS for k in ('label', 'parentLabel'))
+                or any(not isinstance(row.get(k), str) or row[k] not in PRIVACY_ROLES for k in ('role', 'parentRole'))
+                or not isinstance(row.get('owner'), str) or row['owner'] not in {'foreground', 'other'}
+                or any(type(row.get(k)) is not bool for k in flags)
+                or not isinstance(row.get('toggleState'), str) or row['toggleState'] not in (
+                    {'off', 'on', 'indeterminate', 'unreadable'} if row['toggleSupported'] else {'unsupported'})
+                or not isinstance(row.get('selectionState'), str) or row['selectionState'] not in (
+                    {'selected', 'not-selected', 'unreadable'} if row['selectionSupported'] else {'unsupported'})):
+            return False
+        previous = row['index']
+    return not value['controls'] or trusted and value['foregroundIdentityVerified'] and value['rootOwner'] == 'foreground'
+
+
 def _closed_diagnostics(value):
     """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
     if not isinstance(value, dict):
@@ -1090,6 +1290,9 @@ def _closed_diagnostics(value):
         safe['desktopShell'] = dict(value['desktopShell'])
     if _session_facts(value.get('currentSession')):
         safe['currentSession'] = dict(value['currentSession'])
+    if _privacy_facts(value.get('privacyObservation')):
+        safe['privacyObservation'] = {**value['privacyObservation'],
+                                     'controls': [dict(row) for row in value['privacyObservation']['controls']]}
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
     if isinstance(value.get('receiptProjection'), str) and value['receiptProjection'] in RECEIPT_PROJECTIONS:
@@ -1211,15 +1414,22 @@ def _preflight_observation(receipt, initial, *, projection=None):
         stage, profile = value.get('stage'), value.get('profileObservation')
         inputs, explorer, shell = value.get('inputs'), value.get('explorerAdmission'), value.get('desktopShell')
         session = value.get('currentSession')
-        if (stage not in {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'}
+        diagnostic_only = 'privacyObservation' in initial
+        privacy = value.get('privacyObservation')
+        stages = ({'not-started', 'privacy-binding', 'privacy-binding-complete'} if diagnostic_only else
+                  {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
+        extra = {'privacyObservation': privacy} if diagnostic_only else {}
+        if (stage not in stages
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > 1
+                or diagnostic_only and (inputs != [] or explorer is not None
+                                        or privacy is not None and not _privacy_facts(privacy))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
-                             'currentSession': session}):
+                             'currentSession': session, **extra}):
             return None
         if inputs:
             event = inputs[0]
@@ -1248,30 +1458,26 @@ def _preflight_diagnostics(facts, observed, projection=None):
         return facts
     return {**facts, 'profileObservation': observed['profileObservation'],
             'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
-            'currentSession': observed['currentSession']}
+            'currentSession': observed['currentSession'],
+            **({'privacyObservation': observed['privacyObservation']} if 'privacyObservation' in observed else {})}
 
 
 def preflight(*, current_session=None) -> dict:
-    """Exercise shared observations and one guarded Win+E before installation.
+    """Observe one foreground privacy-screen binding, then always refuse.
 
-    Shared Desktop/Foreground/Shell readers observe the current signed-in session
-    and Explorer window handles. The same BoundFiles check reads two owned benign
-    files against independently computed Python hashes. The native profile reader
-    observes one owned empty scratch directory, so owner/handle/API refusals fail
-    before installation. The same guarded Explorer admission used by Launch then
-    opens one new Explorer window, without activating a shortcut or native app.
-    First, the documented desktop-shell handle must have a stable owner in this
-    account/session; another shell image is recorded but is not refused as such.
-    That window belongs to the disposable guest lifecycle, not a cleanup claim.
-    Installed files and native registration are not available yet.
+    This candidate exercises shared startup, owned benign file/profile readers
+    and desktop identity checks, without calling the retained input functions.
+    It exports only closed OS package/signature and allowlisted control facts.
+    A complete snapshot is diagnostic evidence, never installation admission.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
-        raise RuntimeError("Explorer preflight input requires the disposable hosted desktop")
+        raise RuntimeError("Privacy binding observation requires the disposable hosted desktop")
+    if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY' in os.environ:
+        raise PreflightFailure({'refusalReason': 'preflight-model-credential-present'})
     # Reuse the caller's existing account/session reader. Its raw names/listing
-    # never enter the artifact. Unknown connection state is not positive absence;
-    # the same existing native desktop/account guards remain mandatory below.
+    # never enter the artifact. Only a positively active session is observed.
     session_facts = {'state': 'unknown', 'identityVerified': False}
     if not callable(current_session):
         raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unverified'})
@@ -1286,7 +1492,7 @@ def preflight(*, current_session=None) -> dict:
             or not isinstance(session.get('state'), str) or session['state'] not in SESSION_STATES):
         raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unverified'})
     session_facts['state'] = session['state']
-    if session['state'] in {'disconnected', 'other'}:
+    if session['state'] != 'active':
         raise PreflightFailure({'currentSession': {**session_facts, 'identityVerified': True},
                                 'refusalReason': 'preflight-session-not-active'})
     session_binding = {key: session[key] for key in ('session', 'accountSid')}
@@ -1301,7 +1507,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + PRIVACY_BINDING + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1310,16 +1516,16 @@ $r.currentSession.identityVerified=$true; Save
 Desktop
 BoundFiles
 [void](Foreground)
-PrepareShell
-[void](ShellWindows)
 $script:startupStage='native-uninitialized-profile'
 $facts=[EntryInput+ProfileFacts]::new()
 try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
 finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
-[void](OpenExplorer 'preflight')
-Stage 'startup-ready'
+ObservePrivacyBinding
+Stage 'privacy-binding-complete'; $script:startupStage='privacy-binding'
+if($r.privacyObservation.status -ceq 'complete') { Refuse 'privacy-binding-complete' }
+Refuse 'privacy-binding-incomplete'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1350,7 +1556,7 @@ Stage 'startup-ready'
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
-                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
+                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'privacyObservation': None,
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1367,34 +1573,27 @@ Stage 'startup-ready'
             raise PreflightFailure(_preflight_diagnostics(facts, observed, projection)) from None
         observed = _preflight_observation(receipt, initial, projection=projection)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
-        explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
         observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
-        if (code != 0 or 'failure' in facts or not _profile(profile_facts)
-                or profile_facts.get('disposition') != 'empty'
-                or not _shell_facts(shell) or shell['shellPresent'] is not True or shell['identityVerified'] is not True
-                or not _session_facts(observed_session) or observed_session['identityVerified'] is not True
-                or observed['stage'] != 'startup-ready' or not _explorer_facts(explorer)
-                or explorer['inputStatus'] != 'sent' or explorer['admitted'] is not True
-                or explorer['observations'] < 1 or explorer['explorerForegroundObservations'] < 1
-                or explorer['lastForegroundIsExplorer'] is not True
-                or explorer['lastForegroundWasPresent'] is not False
-                or explorer['lastMatchingShellWindows'] != 1
-                or len(observed['inputs']) != 1 or observed['inputs'][0]['status'] != 'sent'):
-            raise PreflightFailure(_preflight_diagnostics(facts, observed, projection))
-    return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-            'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
-            'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
-            "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
-            'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
-            'profileProbeNormalization': normalization,
-            'desktopInputVerified': True, 'explorerAdmission': explorer,
-            'desktopShell': shell,
-            'currentSession': observed_session,
-            'explorerWindowRetainedForGuestTeardown': True,
-            "fileBindingsVerified": True, "helperDiagnostics": facts,
-            "scope": "shared startup/owned-file/directory checks and one guarded Win+E opening Explorer before install; "
-                     "desktop input availability only, no app launch; Explorer window belongs to disposable guest lifecycle"}
+        privacy = observed.get('privacyObservation') if isinstance(observed, dict) else None
+        diagnostics = _preflight_diagnostics(facts, observed, projection)
+        try:
+            stable_session = current_session() == session
+        except Exception:
+            stable_session = False
+        terminal = facts.get('failure', {}) if isinstance(facts, dict) else {}
+        complete = (code == 1 and terminal.get('stage') == 'privacy-binding'
+                    and terminal.get('refusalReason') == 'privacy-binding-complete'
+                    and stable_session and _profile(profile_facts) and profile_facts.get('disposition') == 'empty'
+                    and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
+                    and _session_facts(observed_session) and observed_session['identityVerified'] is True
+                    and observed_session['state'] == 'active' and observed['stage'] == 'privacy-binding-complete'
+                    and _privacy_facts(privacy) and privacy['status'] == 'complete')
+        diagnostics['refusalReason'] = ('privacy-binding-complete' if complete else
+                                        'preflight-session-changed' if not stable_session else 'privacy-binding-incomplete')
+        # Even a zero exit or a complete, correctly bound observation cannot
+        # cross this diagnostic candidate's installation/input boundary.
+        raise PreflightFailure(diagnostics)
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:

@@ -25,6 +25,7 @@ def entry(monkeypatch):
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
     module.installed_binding = module._installed_binding
     monkeypatch.setattr(module, '_installed_binding', lambda *args: {
         'accountSid': 'S-1-5-21-123', 'registryKey': 'AmplifierUnified-' + 'a' * 16})
@@ -1193,13 +1194,205 @@ def desktop_shell(**change):
             'foregroundIntegrity': 'high', 'foregroundRole': 'other', **change}
 
 
+def privacy_control(**change):
+    return {'index': 1, 'parent': 0, 'depth': 1, 'label': 'next', 'parentLabel': 'privacy-title',
+            'role': 'button', 'parentRole': 'window', 'owner': 'foreground',
+            'enabled': True, 'offscreen': False, 'rectanglePresent': True, 'clickable': True,
+            'toggleSupported': False, 'invokeSupported': True, 'selectionSupported': False,
+            'toggleState': 'unsupported', 'selectionState': 'unsupported', **change}
+
+
+def privacy_observation(**change):
+    return {'scope': 'windows-first-sign-in-binding', 'status': 'complete',
+            'foregroundIdentityVerified': True, 'foregroundIdentityRechecked': True,
+            'imageLocation': 'systemapps', 'signature': 'valid', 'signer': 'microsoft-windows',
+            'packageStatus': 'unpackaged', 'packageFullName': None, 'packageFamilyName': None,
+            'rootOwner': 'foreground', 'nodes': 2, 'controls': [privacy_control()], **change}
+
+
 def preflight_ready(value, **change):
-    return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+    return {**value, 'stage': 'privacy-binding-complete', 'inputs': [],
             'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
-            'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(), **change}
+            'explorerAdmission': None, 'desktopShell': desktop_shell(),
+            'privacyObservation': privacy_observation(), **change}
 
 
-def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
+@pytest.mark.parametrize('status', ['observing', 'complete', 'refused', 'unreadable', 'changed', 'limit'])
+def test_privacy_projection_retains_only_declared_observation_outcomes(entry, status):
+    facts = privacy_observation(status=status)
+    assert entry._privacy_facts(facts)
+    report = entry._closed_diagnostics({'privacyObservation': facts, 'message': 'PRIVATE'})
+    assert report == {'privacyObservation': facts}
+    assert report['privacyObservation'] is not facts
+    assert report['privacyObservation']['controls'][0] is not facts['controls'][0]
+
+
+@pytest.mark.parametrize('status', ['unpackaged', 'unreadable', 'unknown'])
+def test_privacy_package_absence_and_read_failure_are_distinct_facts(entry, status):
+    facts = privacy_observation(packageStatus=status)
+    assert entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
+
+
+@pytest.mark.parametrize('architecture', ['x86', 'x64', 'arm', 'arm64', 'neutral'])
+def test_privacy_package_names_bind_one_verified_microsoft_identity(entry, architecture):
+    facts = privacy_observation(packageStatus='packaged',
+        packageFullName=f'Microsoft.Fixture_1.2.3.4_{architecture}__123456789abcd',
+        packageFamilyName='Microsoft.Fixture_123456789abcd')
+    assert entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
+
+
+@pytest.mark.parametrize('change', [
+    {'scope': 'PRIVATE'}, {'status': []}, {'status': 'PRIVATE'},
+    {'foregroundIdentityVerified': False}, {'foregroundIdentityVerified': 1},
+    {'foregroundIdentityRechecked': False}, {'foregroundIdentityRechecked': None},
+    {'imageLocation': 'other'}, {'imageLocation': 'PRIVATE path'},
+    {'signature': 'untrusted'}, {'signature': 'PRIVATE error'}, {'signature': []},
+    {'signer': 'other'}, {'signer': 'PRIVATE certificate'}, {'rootOwner': 'other'},
+    {'nodes': 0}, {'nodes': -1}, {'nodes': 129}, {'nodes': True}, {'nodes': '2'},
+    {'controls': None}, {'controls': {}}, {'controls': [None]},
+    {'controls': [privacy_control()] * 17}, {'controls': [privacy_control()] * 2},
+    {'packageStatus': 'packaged'}, {'packageStatus': 'PRIVATE status'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3.4_arm64__123456789abcd'},
+    {'name': 'PRIVATE UI text'}, {'image': 'PRIVATE executable'}, {'pid': 123},
+])
+def test_privacy_projection_refuses_unbounded_private_or_inconsistent_facts(entry, change):
+    facts = privacy_observation(**change)
+    assert not entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(privacy_observation()))
+def test_privacy_projection_requires_all_declared_fields(entry, field):
+    facts = privacy_observation()
+    del facts[field]
+    assert not entry._privacy_facts(facts)
+
+
+@pytest.mark.parametrize('change', [
+    {'packageFullName': 'Other.Fixture_1.2.3.4_arm64__123456789abcd'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3_arm64__123456789abcd'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3.4_anycpu__123456789abcd'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3.4_arm64__123456789abcD'},
+    {'packageFullName': 'Microsoft.' + 'x' * 181 + '_1.2.3.4_arm64__123456789abcd'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3.4_arm64__123456789abcd\n'},
+    {'packageFamilyName': 'Microsoft.Another_123456789abcd'},
+    {'packageFamilyName': 'Microsoft.Fixture_123456789abce'},
+    {'packageFamilyName': None}, {'packageFullName': None},
+    {'status': 'refused', 'signature': 'untrusted'},
+    {'status': 'refused', 'signer': 'other'},
+    {'status': 'refused', 'imageLocation': 'other'},
+])
+def test_privacy_package_projection_cannot_export_unbound_or_unverified_names(entry, change):
+    facts = privacy_observation(packageStatus='packaged',
+        packageFullName='Microsoft.Fixture_1.2.3.4_arm64__123456789abcd',
+        packageFamilyName='Microsoft.Fixture_123456789abcd')
+    facts.update(change)
+    assert not entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'index': True}, {'index': -1}, {'index': 128}, {'index': 2},
+    {'parent': 1}, {'parent': -2}, {'parent': True}, {'depth': -1}, {'depth': 7},
+    {'depth': 0}, {'parent': -1}, {'label': 'PRIVATE text'}, {'parentLabel': 'PRIVATE parent'},
+    {'role': 'PRIVATE role'}, {'parentRole': 'PRIVATE role'}, {'owner': 'unknown'},
+    {'enabled': 1}, {'offscreen': None}, {'rectanglePresent': 0}, {'clickable': []},
+    {'toggleSupported': 1}, {'invokeSupported': None}, {'selectionSupported': 1},
+    {'toggleState': 'on'}, {'toggleState': 'PRIVATE value'},
+    {'toggleSupported': True}, {'selectionState': 'selected'}, {'selectionSupported': True},
+    {'AutomationId': 'PRIVATE ID'}, {'Name': 'PRIVATE text'}, {'rectangle': [1, 2, 3, 4]},
+])
+def test_privacy_control_projection_keeps_tree_and_pattern_state_closed(entry, change):
+    facts = privacy_observation(controls=[privacy_control(**change)])
+    assert not entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'toggleSupported': True, 'toggleState': 'off'},
+    {'toggleSupported': True, 'toggleState': 'on'},
+    {'toggleSupported': True, 'toggleState': 'indeterminate'},
+    {'toggleSupported': True, 'toggleState': 'unreadable'},
+    {'selectionSupported': True, 'selectionState': 'selected'},
+    {'selectionSupported': True, 'selectionState': 'not-selected'},
+    {'selectionSupported': True, 'selectionState': 'unreadable'},
+    {'owner': 'other', 'label': 'other', 'parentLabel': 'other'},
+    {'index': 0, 'parent': -1, 'depth': 0},
+])
+def test_privacy_control_projection_preserves_actual_readonly_states_without_input(entry, change):
+    facts = privacy_observation(controls=[privacy_control(**change)])
+    assert entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
+
+
+@pytest.mark.parametrize('field', tuple(privacy_control()))
+def test_privacy_controls_require_all_declared_fields(entry, field):
+    row = privacy_control()
+    del row[field]
+    assert not entry._privacy_facts(privacy_observation(controls=[row]))
+
+
+@pytest.mark.parametrize('credential', ['', 'owned-synthetic-secret'])
+def test_privacy_preflight_refuses_model_key_presence_before_session_or_scratch(entry, paths, monkeypatch, credential):
+    monkeypatch.setenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', credential)
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('scratch with model key'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('capture with model key'))
+    with pytest.raises(RuntimeError):
+        entry.preflight(current_session=lambda: pytest.fail('session read with model key'))
+    assert not paths[3].exists()
+
+
+def test_privacy_maximum_projection_fits_existing_receipt_bound(entry, tmp_path):
+    initial, original = powershell_preflight_receipt()
+    initial['privacyObservation'] = None
+    facts = privacy_observation(nodes=128, packageStatus='packaged',
+        packageFullName='Microsoft.' + 'x' * 180 + '_12345.12345.12345.12345_arm64_' + 'r' * 64 + '_123456789abcd',
+        packageFamilyName='Microsoft.' + 'x' * 180 + '_123456789abcd',
+        controls=[privacy_control(index=index, parent=index - 1, depth=6, role='checkbox',
+                                  toggleSupported=True, toggleState='indeterminate') for index in range(112, 128)])
+    assert entry._privacy_facts(facts)
+    value = preflight_ready(initial, profileObservation=original['profileObservation'], privacyObservation=facts)
+    pretty = (json.dumps(value, indent=4) + '\n').replace('\n', '\r\n').encode('ascii')
+    # Keep the actual native receipt unchanged. Artificial whitespace provides
+    # a conservative formatting margin, not a claimed PowerShell serialization.
+    assert len(POWERSHELL_PREFLIGHT_JSON) == 4740
+    raw = b''.join(b' ' * 128 + line for line in pretty.splitlines(keepends=True))
+    assert len(raw) < entry.NATIVE_RECEIPT_LIMIT
+    receipt = tmp_path / 'maximum-privacy.json'
+    receipt.write_bytes(raw)
+    projection = {}
+    assert entry._preflight_observation(receipt, initial, projection=projection) == value
+    assert projection == {'receiptProjection': 'accepted'}
+
+
+def test_privacy_binding_source_reads_one_foreground_tree_without_input(entry):
+    source = entry.PRIVACY_BINDING
+    statements = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
+    assert 'Get-AuthenticodeSignature -LiteralPath $owner.image' in source
+    assert "Join-Path $env:WINDIR 'SystemApps'" in source and "Join-Path $env:WINDIR 'System32'" in source
+    assert source.index("$facts.status='refused'; return") < source.index('Get-AuthenticodeSignature')
+    assert source.index("$facts.signature -cne 'valid'") < source.index('[EntryInput]::PackageIdentity(')
+    assert '[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)' in source
+    assert '$rootFacts.ProcessId -eq $owner.pid' in source
+    assert 'TreeWalker]::ControlViewWalker' in source
+    assert '$facts.nodes -ge 128' in source and '$facts.controls.Count -ge 16' in source
+    assert '$item.depth -ge 6' in source and '$watch.Elapsed.TotalSeconds -ge 20' in source
+    assert 'TogglePattern]::Pattern' in source and 'SelectionItemPattern]::Pattern' in source
+    assert '$pattern.Current.ToggleState' in source and '$pattern.Current.IsSelected' in source
+    assert 'SameIdentity $now $owner' in source and 'SameIdentity $after $owner' in source
+    assert '$after.hwnd -eq $owner.hwnd' in source
+    assert not re.search(r'\b(?:Act|OpenExplorer|SendInput|Launch|Click|PrepareShell|ShellWindows)\b|'
+                         r'\.Invoke\(|\.Select\(|\.Toggle\(|\.SetFocus\(|\.SetValue\(|'
+                         r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|'
+                         r'ShellExecute|Start-Process|Process\.Start|AutomationId|HelpText|ValuePattern', statements)
+    assert entry.PRIVACY_BINDING not in entry.SCRIPT
+    assert entry.PRIVACY_BINDING not in entry.WORKSPACE_SCRIPT
+    assert entry.PRIVACY_BINDING not in entry.BACKGROUND_SCRIPT
+
+
+def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, stderr=b"", timeout=False):
     calls = []
 
     def execute(argv, **options):
@@ -1233,12 +1426,12 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
                          'identityPreserved': True}
         assert initial['sessionBinding'] == {'session': 3, 'accountSid': 'S-1-5-21-123'}
         current_session = initial['currentSession']
-        assert current_session in ({'state': 'active', 'identityVerified': False},
-                                   {'state': 'unknown', 'identityVerified': False})
+        assert current_session == {'state': 'active', 'identityVerified': False}
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
                            'sessionBinding': initial['sessionBinding'], 'currentSession': current_session,
                            'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
+                           'privacyObservation': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
@@ -1249,13 +1442,13 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
         assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
-        assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
+        assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS)
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows", 'ProcessRole',
             "BoundFiles", "ObserveDesktopShell"}
         assert "ParseInput($source.script" in program
         assert "ParseInput($source.backgroundScript" in program
-        assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
+        assert program.index("ParseInput($source.script") < program.index(entry.STARTUP)
         assert program.index('ParseInput($source.backgroundScript') < program.index(entry.STARTUP)
         assert program.index('ParseInput($source.workspaceScript') < program.index(entry.STARTUP)
         assert program.count('if($errors.Count -ne 0)') == 3
@@ -1265,7 +1458,6 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         observations = program.split(entry.OBSERVATIONS, 1)[1]
         assert "Desktop" in observations and "[void](Foreground)" in observations
         assert "New-Object -ComObject Shell.Application" in entry.OBSERVATIONS
-        assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
         assert re.search(r"^BoundFiles$", observations, re.MULTILINE)
         assert '[EntryInput]::UninitializedProfile($r.profileProbePath,' in observations
         assert "function BoundFiles" not in entry.ENTRY
@@ -1280,10 +1472,14 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
         assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
-        assert "OpenExplorer 'preflight'" in observations
+        assert "OpenExplorer 'preflight'" not in observations
         assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
-                < observations.index('ObserveDesktopShell') < observations.index("OpenExplorer 'preflight'"))
-        assert observations.index('BoundFiles') < observations.index("OpenExplorer 'preflight'")
+                < observations.rindex('ObserveDesktopShell') < observations.rindex('ObservePrivacyBinding'))
+        terminal = program.split("\n$script:startupStage='desktop-session'\n$script:expectedSession=", 1)[1]
+        assert terminal.index('BoundFiles') < terminal.index('ObservePrivacyBinding')
+        assert re.search(r'^ObservePrivacyBinding\s*$', terminal, re.MULTILINE)
+        assert not re.search(r'\b(?:OpenExplorer|Act|Launch|Click|SendInput|PrepareShell|ShellWindows)\b|'
+                             r'\.Invoke\(|\.Select\(|\.SetFocus\(|New-Object\s+-ComObject', terminal)
         assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
                              r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', program)
         assert "Get-Content -LiteralPath $preferences" not in program
@@ -1297,7 +1493,12 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
             receipt.unlink()
         else:
             receipt.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
-        options["stdout"].write(stdout)
+        output = stdout
+        if output is None:
+            output = (diagnostic(stage='privacy-binding', refusalReason='privacy-binding-complete')
+                      if isinstance(value, dict) and (value.get('privacyObservation') or {}).get('status') == 'complete'
+                      else b'')
+        options["stdout"].write(output)
         options["stderr"].write(stderr)
         if timeout:
             raise subprocess.TimeoutExpired(argv, options["timeout"])
@@ -1307,36 +1508,83 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
     return calls
 
 
-def test_preflight_requires_one_shared_guarded_explorer_admission_before_install(entry, paths, monkeypatch):
-    normalized = {}
-    def ready(value):
-        normalized.update(value['profileProbeNormalization'])
-        return preflight_ready(value)
-    calls = fake_preflight(entry, paths, monkeypatch, ready)
-    result = entry.preflight()
-    assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
-                      'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
-                      'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
-                      "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
-                      'desktopInputVerified': True, 'explorerWindowRetainedForGuestTeardown': True,
-                      'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(),
-                      'currentSession': {'state': 'active', 'identityVerified': True},
-                      "fileBindingsVerified": True,
-                      'uninitializedProfileReaderVerified': True,
-                      'profileProbe': uninitialized_profile(empty=True),
-                      'profileProbeNormalization': normalized,
-                      "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
-                          "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": result['scope']}
-    assert 'one guarded Win+E' in result['scope'] and 'no app launch' in result['scope']
-    assert 'guest lifecycle' in result['scope']
+@pytest.mark.parametrize('code', [0, 1])
+def test_privacy_preflight_always_stops_before_input_or_install(entry, paths, monkeypatch, code):
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready, code=code)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    result = entry.preflight_failure(caught.value)
+    assert result['receiptProjection'] == 'accepted'
+    assert result['privacyObservation'] == privacy_observation()
+    assert result['desktopShell'] == desktop_shell()
+    assert result['currentSession'] == {'state': 'active', 'identityVerified': True}
+    assert result['profileObservation'] == uninitialized_profile(empty=True)
+    assert result['exitCode'] == code and result['stderrBytes'] == 0
+    assert result['stdoutBytes'] == len(diagnostic(stage='privacy-binding', refusalReason='privacy-binding-complete'))
+    assert (result.get('refusalReason') == 'privacy-binding-complete') is (code == 1)
+    assert 'ok' not in result and 'desktopInputVerified' not in result and 'explorerAdmission' not in result
     assert len(calls) == 1
     argv, options = calls[-1]
-    assert options["stdout"].closed and options["stderr"].closed
+    assert options['stdout'].closed and options['stderr'].closed
     assert not Path(argv[6]).exists() and not Path(argv[8]).exists()
-    assert not Path(argv[8]).parent.exists()  # Includes benign files and the owned empty directory.
-    assert not paths[3].exists()
-    assert paths[0].exists() and paths[1].exists()
+    assert not Path(argv[8]).parent.exists()
+    assert not paths[3].exists() and paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('facts', [
+    None, privacy_observation(status='observing'), privacy_observation(status='changed'),
+    privacy_observation(controls=[privacy_control(Name='PRIVATE')]),
+])
+def test_privacy_preflight_never_claims_incomplete_or_malformed_binding(entry, paths, monkeypatch, facts):
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, privacyObservation=facts))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report.get('refusalReason') != 'privacy-binding-complete'
+    assert 'PRIVATE' not in json.dumps(report)
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+def test_privacy_preflight_cannot_downgrade_to_historical_input_receipt(entry, paths, monkeypatch):
+    def historical(value):
+        value.pop('privacyObservation')
+        return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+                'explorerAdmission': explorer_admission()}
+    calls = fake_preflight(entry, paths, monkeypatch, historical)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'privacyObservation' not in report and 'explorerAdmission' not in report
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('changed', [
+    {'session': 4, 'accountSid': 'S-1-5-21-123', 'state': 'active'},
+    {'session': 3, 'accountSid': 'S-1-5-21-999', 'state': 'active'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'disconnected'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'unknown'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active', 'extra': 'PRIVATE'},
+    None, OSError(5, 'PRIVATE final session'),
+])
+def test_privacy_preflight_rechecks_exact_current_session_before_completion(entry, paths, monkeypatch, changed):
+    reads = []
+    def session():
+        reads.append(True)
+        if len(reads) == 1:
+            return {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'}
+        if isinstance(changed, Exception):
+            raise changed
+        return changed
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready, code=1,
+        stdout=diagnostic(stage='privacy-binding', refusalReason='privacy-binding-complete'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight(current_session=session)
+    report = entry.preflight_failure(caught.value)
+    assert report.get('refusalReason') != 'privacy-binding-complete'
+    assert len(reads) == 2 and len(calls) == 1 and not paths[3].exists()
+    assert 'PRIVATE' not in json.dumps(report)
 
 
 @pytest.mark.parametrize('field', ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT'])
@@ -1384,7 +1632,7 @@ def test_preflight_session_collector_error_is_closed_and_never_retried(entry, pa
     assert 'PRIVATE' not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
 
 
-@pytest.mark.parametrize('state', ['disconnected', 'other'])
+@pytest.mark.parametrize('state', ['unknown', 'disconnected', 'other'])
 def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(entry, paths, monkeypatch, state):
     reads = []
     def current():
@@ -1400,29 +1648,31 @@ def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(en
     assert reads == [True] and not paths[3].exists()
 
 
-@pytest.mark.parametrize('state', ['active', 'unknown'])
-def test_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch, state):
+def test_privacy_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch):
     calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
-    result = entry.preflight(current_session=lambda: {
-        'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state})
-    assert len(calls) == 1 and result['currentSession'] == {'state': state, 'identityVerified': True}
-    assert result['desktopShell']['identityVerified'] and result['explorerAdmission']['admitted']
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    result = entry.preflight_failure(caught.value)
+    assert len(calls) == 1 and result['currentSession'] == {'state': 'active', 'identityVerified': True}
+    assert result['desktopShell']['identityVerified'] and result['privacyObservation']['foregroundIdentityRechecked']
 
 
 @pytest.mark.parametrize('field,value', [('session', 4), ('accountSid', 'S-1-5-21-999')])
 def test_preflight_refuses_changed_internal_session_binding(entry, paths, monkeypatch, field, value):
     calls = fake_preflight(entry, paths, monkeypatch,
         lambda initial: preflight_ready(initial, sessionBinding={**initial['sessionBinding'], field: value}))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    assert entry.preflight_failure(caught.value)['receiptProjection'] == 'binding-or-shape'
     assert len(calls) == 1 and not paths[3].exists()
 
 
 def test_ready_preflight_cannot_invent_current_session_confirmation(entry, paths, monkeypatch):
     calls = fake_preflight(entry, paths, monkeypatch,
         lambda initial: preflight_ready(initial, currentSession={'state': 'active', 'identityVerified': False}))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'privacy-binding-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1465,9 +1715,11 @@ def test_preflight_shell_identity_does_not_require_explorer_or_shell_foreground(
         entry, paths, monkeypatch, shell_is_explorer, foreground_is_shell):
     facts = desktop_shell(shellIsExplorer=shell_is_explorer, foregroundIsShell=foreground_is_shell)
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
-    result = entry.preflight()
-    assert result['ok'] and result['desktopShell'] == facts
-    assert result['explorerAdmission']['admitted'] is True
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    result = entry.preflight_failure(caught.value)
+    assert result['desktopShell'] == facts
+    assert 'explorerAdmission' not in result and 'desktopInputVerified' not in result
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1609,31 +1861,35 @@ def test_explorer_counts_from_separate_observations_are_not_compared_as_one_snap
 
 
 @pytest.mark.parametrize('change', [
-    {'admitted': False}, {'phase': 'first'}, {'inputStatus': 'unknown'},
+    {}, {'admitted': False}, {'phase': 'first'}, {'inputStatus': 'unknown'},
     {'explorerForegroundObservations': 0}, {'observations': 0},
     {'lastForegroundIsExplorer': False}, {'lastForegroundWasPresent': True},
     {'lastShellWindowCount': 0}, {'lastMatchingShellWindows': 0}, {'lastMatchingShellWindows': 2},
 ])
-def test_ready_preflight_cannot_pass_without_exact_explorer_admission(entry, paths, monkeypatch, change):
+def test_privacy_preflight_rejects_any_explorer_admission(entry, paths, monkeypatch, change):
     facts = explorer_admission(**change)
     calls = fake_preflight(entry, paths, monkeypatch,
                            lambda value: preflight_ready(value, explorerAdmission=facts))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    assert entry.preflight_failure(caught.value)['receiptProjection'] == 'binding-or-shape'
+    assert 'privacyObservation' not in entry.preflight_failure(caught.value)
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][8]).parent.exists()
 
 
 @pytest.mark.parametrize('inputs', [
-    [], [preflight_input(status='planned')], [preflight_input(status='unknown')],
+    [preflight_input()], [preflight_input(status='planned')], [preflight_input(status='unknown')],
     [preflight_input(stage='first-open-explorer')], [preflight_input(count=2)],
     [preflight_input(), preflight_input()], [preflight_input(extra='PRIVATE')],
 ])
-def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths, monkeypatch, inputs):
+def test_privacy_preflight_rejects_every_input_receipt(entry, paths, monkeypatch, inputs):
     calls = fake_preflight(entry, paths, monkeypatch,
                            lambda value: preflight_ready(value, inputs=inputs))
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
+    assert entry.preflight_failure(error.value)['receiptProjection'] == 'binding-or-shape'
+    assert 'privacyObservation' not in entry.preflight_failure(error.value)
     assert len(calls) == 1 and not paths[3].exists()
     assert 'PRIVATE' not in json.dumps(entry.preflight_failure(error.value))
 
@@ -1647,60 +1903,55 @@ def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths
     explorer_admission(admitted=False, lastForegroundWasPresent=True),
     explorer_admission(admitted=False, lastMatchingShellWindows=2),
 ])
-def test_failed_explorer_admission_retains_finite_last_observation_without_replay(
-        entry, paths, monkeypatch, facts):
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
-        code=1, stdout=diagnostic(stage='process-image'))
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
-    assert report['explorerAdmission'] == facts
-    assert report['failure']['stage'] == 'process-image'
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
+def test_retained_failed_explorer_admission_keeps_original_finite_facts(entry, tmp_path, facts):
+    initial, value = powershell_preflight_receipt()
+    value['explorerAdmission'] = facts
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'exitCode': 1}, observed, projection)
+    assert report['explorerAdmission'] == facts and report['exitCode'] == 1
 
 
 @pytest.mark.parametrize('status', ['planned', 'sent', 'unknown'])
-def test_preflight_timeout_keeps_owned_partial_input_observation_without_replay(
-        entry, paths, monkeypatch, status):
+def test_retained_preflight_timeout_keeps_original_partial_input_observation(entry, tmp_path, status):
     facts = explorer_admission(inputStatus=status, admitted=False, observations=0,
                                explorerForegroundObservations=0,
                                lastForegroundIsExplorer=None, lastForegroundWasPresent=None,
                                lastForegroundRole=None, lastForegroundIntegrity=None,
                                lastShellWindowCount=None, lastMatchingShellWindows=None,
                                newShellWindowCount=None, verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown')
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-open-explorer',
-                                     inputs=[preflight_input(status=status)], explorerAdmission=facts),
-        timeout=True)
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
+    initial, value = powershell_preflight_receipt()
+    value.update(stage='preflight-open-explorer', inputs=[preflight_input(status=status)], explorerAdmission=facts)
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'timedOut': True}, observed, projection)
     assert report['explorerAdmission'] == facts
     assert report['timedOut'] is True
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
 
 
 @pytest.mark.parametrize('state', ['complete', 'unreadable', 'foreign', 'changed', 'unknown'])
-def test_background_explorer_diagnostics_do_not_substitute_for_foreground_or_replay_input(
-        entry, paths, monkeypatch, state):
+def test_retained_background_explorer_diagnostics_keep_unconfirmed_foreground(entry, tmp_path, state):
     facts = explorer_admission(admitted=False, explorerForegroundObservations=0,
         lastForegroundIsExplorer=False, lastForegroundWasPresent=None, lastForegroundRole='caller',
         lastForegroundIntegrity='high', lastMatchingShellWindows=None, shellWindowObservation=state,
         verifiedNewExplorerWindowCount=1 if state == 'complete' else None)
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
-        code=1, stdout=diagnostic(stage='process-image', refusalReason='preflight-explorer-timeout'))
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
+    initial, value = powershell_preflight_receipt()
+    value['explorerAdmission'] = facts
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'refusalReason': 'preflight-explorer-timeout'}, observed, projection)
     assert report['explorerAdmission'] == facts
-    assert report['failure']['refusalReason'] == 'preflight-explorer-timeout'
+    assert report['refusalReason'] == 'preflight-explorer-timeout'
     assert report['currentSession'] == {'state': 'active', 'identityVerified': True}
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
 
 
 def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entry, paths, monkeypatch):
@@ -1713,7 +1964,7 @@ def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entr
     assert len(calls) == 1 and not paths[3].exists()
 
 
-def test_preflight_and_real_entry_share_one_explorer_admission_without_alternate_focus(entry):
+def test_actual_journeys_retain_explorer_admission_without_alternate_focus(entry):
     shared = entry.EXPLORER_ADMISSION
     assert "function OpenExplorer([string]$phase)" in shared
     assert "Wait ($phase+'-explorer') 30" in shared
@@ -1771,9 +2022,10 @@ def test_preflight_canonicalizes_owned_parent_spelling_without_changing_director
         return preflight_ready(value)
     calls = fake_preflight(entry, paths, monkeypatch, ready)
     try:
-        result = entry.preflight()
-        assert result['profileProbeNormalization'] == {'spellingChanged': True, 'identityPreserved': True}
-        assert result['uninitializedProfileReaderVerified'] is True
+        with pytest.raises(entry.PreflightFailure) as caught:
+            entry.preflight()
+        result = entry.preflight_failure(caught.value)
+        assert result['profileObservation'] == uninitialized_profile(empty=True)
         assert len(calls) == len(created) == len(probes) == 1
         assert not created[0].exists() and not probes[0].exists()
         assert list(physical.iterdir()) == [] and not paths[3].exists()
