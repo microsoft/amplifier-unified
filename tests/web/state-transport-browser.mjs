@@ -288,6 +288,10 @@ try{
  assert.ok(paint.every(row=>row.visible&&row.ms<250),JSON.stringify(paint));
  // A fresh page gets an authoritative baseline after reconnect.
  evidence.stage='reconnect';await page.reload();await page.getByRole('button',{name:'App options',exact:true}).waitFor();
+ // The reloaded page follows the shared scheme until it has reported this
+ // browser's stored preferences and the state that answers the report has
+ // arrived. The App options button is there before that.
+ await settledAppearance(page);
  assert.equal(await page.locator('#amp-one').evaluate(node=>node.style.colorScheme),'dark');
  assert.deepEqual(errors,[]);
  Object.assign(evidence,{status:'passed',stage:'complete',reconnect:true});await persist();console.log(JSON.stringify(evidence,null,2));
