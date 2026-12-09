@@ -60,6 +60,7 @@ REFUSAL_REASONS = frozenset({
     'foreground-changed-before-input', 'input-became-held', 'input-partially-delivered',
     'ambiguous-explorer-window', 'explorer-reused-unowned-window', 'bound-file-changed',
     'native-uninitialized-profile-refused',
+    'taskbar-observation-complete', 'taskbar-observation-incomplete',
     *(phase + '-explorer-timeout' for phase in ('preflight', 'first', 'warm', 'synthetic')),
 })
 DIAGNOSTICS = r'''
@@ -448,6 +449,128 @@ function ObserveDesktopShell {
     $r.desktopShell.foregroundRole=ProcessRole $foreground
     $r.desktopShell.identityVerified=$true
   } finally { Save }
+}
+'''
+
+# Diagnostic branch only, not an entry route or a merge candidate. The existing
+# gesture implementation remains intact and inert during this observation.
+TASKBAR_METADATA = r'''
+function ObserveTaskbarMetadata {
+  Stage 'taskbar-metadata'
+  $script:startupStage='taskbar-observation'
+  $facts=[pscustomobject]@{
+    scope='system-taskbar-metadata-only'; ordinaryEntryQualified=$false; inputAdmitted=$false
+    status='observing'; shellIdentityVerified=$false; shellIdentityRechecked=$false
+    desktopRoots=0; taskbarRoots=0; nodes=0; candidates=@()
+  }
+  $r.taskbarObservation=$facts; Save
+  $watch=[Diagnostics.Stopwatch]::StartNew()
+  $taskbars=@(); $owner=$null; $shellHwnd=[IntPtr]::Zero
+  try {
+    Desktop
+    $shellHwnd=[EntryInput]::GetShellWindow(); [uint32]$shellPid=0
+    Need ($shellHwnd -ne [IntPtr]::Zero) 'desktop-shell-absent'
+    [void][EntryInput]::GetWindowThreadProcessId($shellHwnd,[ref]$shellPid)
+    $owner=Identity $shellPid
+    if(!(SamePath $owner.image (Join-Path $env:WINDIR 'explorer.exe'))) {
+      $facts.status='not-explorer'; return
+    }
+    $facts.shellIdentityVerified=$true; Save
+    # Walk before materializing: no FindAll(Descendants) or arbitrary window text.
+    # The outer existing 60-second process watchdog also bounds hung providers.
+    $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+    $window=$walker.GetFirstChild($root)
+    while($null -ne $window) {
+      if($facts.desktopRoots -ge 64 -or $watch.Elapsed.TotalSeconds -ge 20) {
+        $facts.status='limit'; break
+      }
+      $facts.desktopRoots++
+      $current=$window.Current
+      if($current.ProcessId -ne $owner.pid) {
+        $window=$walker.GetNextSibling($window); continue
+      }
+      $kind=switch -CaseSensitive ($current.ClassName) {
+        'Shell_TrayWnd' { 'primary' }
+        'Shell_SecondaryTrayWnd' { 'secondary' }
+        default { $null }
+      }
+      if($null -ne $kind) {
+        if($facts.taskbarRoots -ge 8) { $facts.status='limit'; break }
+        $facts.taskbarRoots++
+        $hwnd=[IntPtr]$current.NativeWindowHandle; [uint32]$windowPid=0
+        [void][EntryInput]::GetWindowThreadProcessId($hwnd,[ref]$windowPid)
+        if($hwnd -eq [IntPtr]::Zero -or $windowPid -ne $owner.pid -or $current.ProcessId -ne $owner.pid) {
+          $facts.status='foreign'; break
+        }
+        $taskbars+=@(@{element=$window; hwnd=$hwnd})
+        $pending=[Collections.Generic.Stack[object]]::new()
+        $pending.Push(@{element=$window; depth=0})
+        while($pending.Count -gt 0) {
+          if($facts.nodes -ge 128 -or $watch.Elapsed.TotalSeconds -ge 20) { $facts.status='limit'; break }
+          $item=$pending.Pop(); $element=$item.element; $node=$element.Current
+          $facts.nodes++
+          if($node.ProcessId -ne $owner.pid) { $facts.status='foreign'; break }
+          # Only this fixed system label becomes a candidate. Other labels,
+          # pinned app identities and window contents are never exported.
+          if($node.Name -ceq 'File Explorer') {
+            if($facts.candidates.Count -ge 8) { $facts.status='limit'; break }
+            $control=switch ($node.ControlType.Id) {
+              50000 { 'button' }; 50007 { 'list-item' }; 50011 { 'menu-item' }
+              50021 { 'toolbar' }; 50033 { 'pane' }; default { 'other' }
+            }
+            $point=[Windows.Point]::new()
+            $clickable=$element.TryGetClickablePoint([ref]$point); $hitOwner=$null
+            if($clickable) {
+              $p=[EntryInput+Point]::new(); $p.X=[int]$point.X; $p.Y=[int]$point.Y
+              $hit=[EntryInput]::WindowFromPoint($p); [uint32]$hitPid=0
+              [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
+              $hitOwner=($hitPid -eq $owner.pid -and [EntryInput]::GetAncestor($hit,2) -eq $hwnd)
+            }
+            $facts.candidates+=@([pscustomobject]@{
+              taskbar=$kind; depth=$item.depth; controlType=$control; ownerVerified=$true
+              enabled=$node.IsEnabled; offscreen=$node.IsOffscreen; keyboardFocusable=$node.IsKeyboardFocusable
+              rectanglePresent=($node.BoundingRectangle.Width -gt 0 -and $node.BoundingRectangle.Height -gt 0)
+              clickablePoint=$clickable; hitOwnerVerified=$hitOwner
+            })
+          }
+          # Queue at most one sibling and one child per visit, within the same
+          # taskbar. Do not accidentally walk to the next desktop window.
+          if($item.depth -gt 0) {
+            $sibling=$walker.GetNextSibling($element)
+            if($null -ne $sibling) { $pending.Push(@{element=$sibling; depth=$item.depth}) }
+          }
+          $child=$walker.GetFirstChild($element)
+          if($null -ne $child) {
+            if($item.depth -ge 4) { $facts.status='limit'; break }
+            $pending.Push(@{element=$child; depth=$item.depth+1})
+          }
+        }
+        Save
+        if($facts.status -cne 'observing') { break }
+      }
+      $window=$walker.GetNextSibling($window)
+    }
+    if($facts.status -ceq 'observing') { $facts.status='complete' }
+  } catch {
+    $facts.status='unreadable'
+    Diagnostic $_ 'taskbar-observation'
+  } finally {
+    try {
+      Desktop
+      $same=($null -ne $owner -and [EntryInput]::GetShellWindow() -eq $shellHwnd -and
+             (SameIdentity (Identity $owner.pid) $owner))
+      foreach($taskbar in $taskbars) {
+        [uint32]$againPid=0
+        [void][EntryInput]::GetWindowThreadProcessId($taskbar.hwnd,[ref]$againPid)
+        $again=$taskbar.element.Current
+        $same=$same -and $againPid -eq $owner.pid -and $again.ProcessId -eq $owner.pid -and
+              [IntPtr]$again.NativeWindowHandle -eq $taskbar.hwnd
+      }
+      $facts.shellIdentityRechecked=$same
+      if(!$same) { $facts.status='changed' }
+    } catch { $facts.status='changed' }
+    Save
+  }
 }
 '''
 
@@ -991,7 +1114,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
-                  'shell-window', 'shell-process',
+                  'shell-window', 'shell-process', 'taskbar-observation',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -1065,6 +1188,38 @@ def _session_facts(value):
             and type(value.get('identityVerified')) is bool)
 
 
+def _taskbar_facts(value):
+    """Closed metadata only; no raw control labels, app IDs or coordinates."""
+    if (not isinstance(value, dict) or set(value) != {
+            'scope', 'ordinaryEntryQualified', 'inputAdmitted', 'status',
+            'shellIdentityVerified', 'shellIdentityRechecked', 'desktopRoots', 'taskbarRoots', 'nodes', 'candidates'}
+            or value.get('scope') != 'system-taskbar-metadata-only'
+            or value.get('ordinaryEntryQualified') is not False or value.get('inputAdmitted') is not False
+            or not isinstance(value.get('status'), str) or value['status'] not in {
+                'not-started', 'observing', 'complete', 'limit', 'unreadable', 'foreign', 'changed', 'not-explorer'}
+            or any(type(value.get(key)) is not bool for key in ('shellIdentityVerified', 'shellIdentityRechecked'))
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= cap
+                   for key, cap in (('desktopRoots', 64), ('taskbarRoots', 8), ('nodes', 128)))
+            or not isinstance(value.get('candidates'), list) or len(value['candidates']) > 8
+            or len(value['candidates']) > value['nodes'] or value['taskbarRoots'] > value['desktopRoots']
+            or value['status'] == 'complete' and not (value['shellIdentityVerified'] and value['shellIdentityRechecked'])):
+        return False
+    for item in value['candidates']:
+        flags = ('enabled', 'offscreen', 'keyboardFocusable', 'rectanglePresent', 'clickablePoint')
+        if (not isinstance(item, dict) or set(item) != {
+                'taskbar', 'depth', 'controlType', 'ownerVerified', 'hitOwnerVerified', *flags}
+                or not isinstance(item.get('taskbar'), str) or item['taskbar'] not in {'primary', 'secondary'}
+                or type(item.get('depth')) is not int or not 0 <= item['depth'] <= 4
+                or not isinstance(item.get('controlType'), str) or item['controlType'] not in {
+                    'button', 'list-item', 'menu-item', 'toolbar', 'pane', 'other'}
+                or item.get('ownerVerified') is not True
+                or any(type(item.get(key)) is not bool for key in flags)
+                or (type(item.get('hitOwnerVerified')) is not bool if item['clickablePoint']
+                    else item.get('hitOwnerVerified') is not None)):
+            return False
+    return not value['candidates'] or value['shellIdentityVerified'] and value['taskbarRoots'] > 0
+
+
 def _closed_diagnostics(value):
     """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
     if not isinstance(value, dict):
@@ -1090,6 +1245,9 @@ def _closed_diagnostics(value):
         safe['desktopShell'] = dict(value['desktopShell'])
     if _session_facts(value.get('currentSession')):
         safe['currentSession'] = dict(value['currentSession'])
+    if _taskbar_facts(value.get('taskbarObservation')):
+        safe['taskbarObservation'] = {**value['taskbarObservation'],
+                                      'candidates': [dict(item) for item in value['taskbarObservation']['candidates']]}
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
     if isinstance(value.get('receiptProjection'), str) and value['receiptProjection'] in RECEIPT_PROJECTIONS:
@@ -1211,15 +1369,22 @@ def _preflight_observation(receipt, initial, *, projection=None):
         stage, profile = value.get('stage'), value.get('profileObservation')
         inputs, explorer, shell = value.get('inputs'), value.get('explorerAdmission'), value.get('desktopShell')
         session = value.get('currentSession')
-        if (stage not in {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'}
+        metadata_only = 'taskbarObservation' in initial
+        taskbar = value.get('taskbarObservation')
+        stages = ({'not-started', 'taskbar-metadata', 'taskbar-metadata-complete'} if metadata_only else
+                  {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
+        extra = {'taskbarObservation': taskbar} if metadata_only else {}
+        if (stage not in stages
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > 1
+                or metadata_only and (inputs != [] or explorer is not None
+                                      or taskbar is not None and not _taskbar_facts(taskbar))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
-                             'currentSession': session}):
+                             'currentSession': session, **extra}):
             return None
         if inputs:
             event = inputs[0]
@@ -1248,27 +1413,23 @@ def _preflight_diagnostics(facts, observed, projection=None):
         return facts
     return {**facts, 'profileObservation': observed['profileObservation'],
             'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
-            'currentSession': observed['currentSession']}
+            'currentSession': observed['currentSession'],
+            **({'taskbarObservation': observed['taskbarObservation']} if 'taskbarObservation' in observed else {})}
 
 
 def preflight(*, current_session=None) -> dict:
-    """Exercise shared observations and one guarded Win+E before installation.
+    """DIAGNOSTIC-ONLY branch: observe taskbar metadata, always stop before input.
 
-    Shared Desktop/Foreground/Shell readers observe the current signed-in session
-    and Explorer window handles. The same BoundFiles check reads two owned benign
-    files against independently computed Python hashes. The native profile reader
-    observes one owned empty scratch directory, so owner/handle/API refusals fail
-    before installation. The same guarded Explorer admission used by Launch then
-    opens one new Explorer window, without activating a shortcut or native app.
-    First, the documented desktop-shell handle must have a stable owner in this
-    account/session; another shell image is recorded but is not refused as such.
-    That window belongs to the disposable guest lifecycle, not a cleanup claim.
-    Installed files and native registration are not available yet.
+    Not an entry acceptance or merge candidate. Shared desktop/identity/owned
+    scratch readers remain unchanged. The bounded taskbar snapshot cannot start
+    an app or admit a gesture; even complete metadata always raises, preventing
+    the existing caller from staging or installing anything. Existing gesture
+    definitions are compiled but never called. No model credential is needed.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
-        raise RuntimeError("Explorer preflight input requires the disposable hosted desktop")
+        raise RuntimeError("Taskbar metadata requires the disposable hosted desktop")
     # Reuse the caller's existing account/session reader. Its raw names/listing
     # never enter the artifact. Unknown connection state is not positive absence;
     # the same existing native desktop/account guards remain mandatory below.
@@ -1301,7 +1462,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + TASKBAR_METADATA + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1310,16 +1471,17 @@ $r.currentSession.identityVerified=$true; Save
 Desktop
 BoundFiles
 [void](Foreground)
-PrepareShell
-[void](ShellWindows)
 $script:startupStage='native-uninitialized-profile'
 $facts=[EntryInput+ProfileFacts]::new()
 try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
 finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
-[void](OpenExplorer 'preflight')
-Stage 'startup-ready'
+ObserveTaskbarMetadata
+Stage 'taskbar-metadata-complete'
+$script:startupStage='taskbar-observation'
+if($r.taskbarObservation.status -ceq 'complete') { Refuse 'taskbar-observation-complete' }
+Refuse 'taskbar-observation-incomplete'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1350,7 +1512,7 @@ Stage 'startup-ready'
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
-                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
+                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'taskbarObservation': None,
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1367,34 +1529,18 @@ Stage 'startup-ready'
             raise PreflightFailure(_preflight_diagnostics(facts, observed, projection)) from None
         observed = _preflight_observation(receipt, initial, projection=projection)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
-        explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
         observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
-        if (code != 0 or 'failure' in facts or not _profile(profile_facts)
-                or profile_facts.get('disposition') != 'empty'
-                or not _shell_facts(shell) or shell['shellPresent'] is not True or shell['identityVerified'] is not True
-                or not _session_facts(observed_session) or observed_session['identityVerified'] is not True
-                or observed['stage'] != 'startup-ready' or not _explorer_facts(explorer)
-                or explorer['inputStatus'] != 'sent' or explorer['admitted'] is not True
-                or explorer['observations'] < 1 or explorer['explorerForegroundObservations'] < 1
-                or explorer['lastForegroundIsExplorer'] is not True
-                or explorer['lastForegroundWasPresent'] is not False
-                or explorer['lastMatchingShellWindows'] != 1
-                or len(observed['inputs']) != 1 or observed['inputs'][0]['status'] != 'sent'):
-            raise PreflightFailure(_preflight_diagnostics(facts, observed, projection))
-    return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-            'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
-            'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
-            "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
-            'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
-            'profileProbeNormalization': normalization,
-            'desktopInputVerified': True, 'explorerAdmission': explorer,
-            'desktopShell': shell,
-            'currentSession': observed_session,
-            'explorerWindowRetainedForGuestTeardown': True,
-            "fileBindingsVerified": True, "helperDiagnostics": facts,
-            "scope": "shared startup/owned-file/directory checks and one guarded Win+E opening Explorer before install; "
-                     "desktop input availability only, no app launch; Explorer window belongs to disposable guest lifecycle"}
+        taskbar = observed.get('taskbarObservation') if isinstance(observed, dict) else None
+        if (code in (0, 1) and _profile(profile_facts) and profile_facts['disposition'] == 'empty'
+                and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
+                and shell['shellIsExplorer'] is True and _session_facts(observed_session)
+                and observed_session['identityVerified'] is True and _taskbar_facts(taskbar)
+                and taskbar['status'] == 'complete' and observed['stage'] == 'taskbar-metadata-complete'):
+            facts = {**facts, 'refusalReason': 'taskbar-observation-complete'}
+        # Unconditional: valid metadata or an exit status can never authorize
+        # installation. The caller retains the report and normal cleanup path.
+        raise PreflightFailure(_preflight_diagnostics(facts, observed, projection))
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:

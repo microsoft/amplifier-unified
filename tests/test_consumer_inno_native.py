@@ -3070,3 +3070,39 @@ def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, en
     with pytest.raises(FileExistsError):
         case.prepare(args)
     assert calls == ['one-desktop-attempt'] and receipt.read_bytes() == original
+
+
+@pytest.mark.parametrize('outcome', ['zero-exit', 'observation-error', 'watchdog'])
+def test_taskbar_diagnostic_actual_helper_always_stops_prepare_before_install(
+        monkeypatch, entry_preflight_evidence, outcome):
+    helper = case.load('inno_taskbar_stop_test', ROOT / 'tests/fixtures/windows_native_entry.py')
+    monkeypatch.setattr(helper, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    monkeypatch.setattr(case, 'current_session', lambda: {
+        'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'})
+    monkeypatch.setattr(case, 'load', lambda *args: helper)
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage or installation'))
+    monkeypatch.setattr(case.account, 'windows_root_has', lambda *args: pytest.fail('No later certificate probe'))
+    calls = []
+    def observe(program, receipt, *, timeout, input):
+        calls.append(timeout)
+        initial = json.loads(receipt.read_text())
+        assert initial['inputs'] == [] and initial['explorerAdmission'] is None
+        assert initial['taskbarObservation'] is None
+        if outcome == 'watchdog':
+            raise helper.subprocess.TimeoutExpired('owned PowerShell observer', timeout)
+        return (0 if outcome == 'zero-exit' else 1), {'exitCode': 0 if outcome == 'zero-exit' else 1}
+    monkeypatch.setattr(helper, '_invoke', observe)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.9', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(helper.PreflightFailure):
+        case.prepare(args)
+    report = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
+    assert report['ok'] is False and 'diagnostic-only taskbar metadata' in report['scope']
+    assert report['helperDiagnostics']['receiptProjection'] == 'accepted'
+    assert calls == [60]
+    with pytest.raises(FileExistsError):
+        case.prepare(args)
+    assert calls == [60]

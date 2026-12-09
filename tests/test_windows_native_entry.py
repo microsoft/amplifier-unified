@@ -1193,10 +1193,139 @@ def desktop_shell(**change):
             'foregroundIntegrity': 'high', 'foregroundRole': 'other', **change}
 
 
+def taskbar_candidate(**change):
+    return {'taskbar': 'primary', 'depth': 2, 'controlType': 'button', 'ownerVerified': True,
+            'enabled': True, 'offscreen': False, 'keyboardFocusable': True,
+            'rectanglePresent': True, 'clickablePoint': True, 'hitOwnerVerified': True, **change}
+
+
+def taskbar_observation(**change):
+    return {'scope': 'system-taskbar-metadata-only', 'ordinaryEntryQualified': False,
+            'inputAdmitted': False, 'status': 'complete', 'shellIdentityVerified': True,
+            'shellIdentityRechecked': True, 'desktopRoots': 1, 'taskbarRoots': 1,
+            'nodes': 1, 'candidates': [taskbar_candidate()], **change}
+
+
 def preflight_ready(value, **change):
-    return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+    """Completed metadata observation, deliberately never ordinary-entry readiness."""
+    return {**value, 'stage': 'taskbar-metadata-complete', 'inputs': [],
             'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
-            'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(), **change}
+            'explorerAdmission': None, 'desktopShell': desktop_shell(),
+            'taskbarObservation': taskbar_observation(), **change}
+
+
+@pytest.mark.parametrize('status', [
+    'not-started', 'observing', 'complete', 'limit', 'unreadable', 'foreign', 'changed', 'not-explorer',
+])
+def test_taskbar_projection_preserves_closed_outcomes_without_entry_authority(entry, status):
+    facts = taskbar_observation(status=status)
+    assert entry._taskbar_facts(facts)
+    projected = entry._closed_diagnostics({'taskbarObservation': facts, 'raw': 'PRIVATE'})
+    assert projected == {'taskbarObservation': facts}
+    assert projected['taskbarObservation']['ordinaryEntryQualified'] is False
+    assert projected['taskbarObservation']['inputAdmitted'] is False
+
+
+@pytest.mark.parametrize('change', [
+    {'status': 'observing', 'shellIdentityVerified': False, 'shellIdentityRechecked': False,
+     'desktopRoots': 0, 'taskbarRoots': 0, 'nodes': 0, 'candidates': []},
+    {'status': 'unreadable', 'shellIdentityRechecked': False},
+    {'status': 'limit', 'desktopRoots': 64, 'taskbarRoots': 8, 'nodes': 128,
+     'candidates': [taskbar_candidate()] * 8},
+    {'desktopRoots': 0, 'taskbarRoots': 0, 'nodes': 0, 'candidates': []},
+])
+def test_taskbar_projection_keeps_partial_and_complete_empty_distinct(entry, change):
+    facts = taskbar_observation(**change)
+    assert entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {'taskbarObservation': facts}
+
+
+@pytest.mark.parametrize('kind', ['button', 'list-item', 'menu-item', 'toolbar', 'pane', 'other'])
+@pytest.mark.parametrize('taskbar', ['primary', 'secondary'])
+@pytest.mark.parametrize('clickable,hit', [(False, None), (True, False), (True, True)])
+def test_taskbar_candidate_metadata_does_not_claim_hit_or_launch_authority(entry, kind, taskbar, clickable, hit):
+    candidate = taskbar_candidate(controlType=kind, taskbar=taskbar, clickablePoint=clickable,
+                                  hitOwnerVerified=hit, enabled=False, offscreen=True,
+                                  keyboardFocusable=False, rectanglePresent=False)
+    facts = taskbar_observation(candidates=[candidate])
+    assert entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {'taskbarObservation': facts}
+
+
+@pytest.mark.parametrize('change', [
+    {'scope': 'PRIVATE title'}, {'ordinaryEntryQualified': True}, {'ordinaryEntryQualified': 0},
+    {'inputAdmitted': True}, {'inputAdmitted': 0}, {'status': 'PRIVATE error'}, {'status': []},
+    {'status': None}, {'shellIdentityVerified': 1}, {'shellIdentityRechecked': None},
+    {'shellIdentityVerified': False}, {'shellIdentityRechecked': False},
+    {'desktopRoots': -1}, {'desktopRoots': 65}, {'desktopRoots': True}, {'desktopRoots': '1'},
+    {'taskbarRoots': -1}, {'taskbarRoots': 9}, {'taskbarRoots': False}, {'taskbarRoots': 2},
+    {'nodes': -1}, {'nodes': 129}, {'nodes': True}, {'nodes': 0},
+    {'candidates': None}, {'candidates': {}}, {'candidates': [None]},
+    {'candidates': [taskbar_candidate()] * 9, 'nodes': 9},
+    {'Name': 'PRIVATE title'}, {'AutomationId': 'PRIVATE app path'}, {'pid': 123},
+    {'x': 100}, {'raw': 'PRIVATE provider text'},
+])
+def test_taskbar_projection_refuses_unbounded_private_or_inconsistent_facts(entry, change):
+    facts = taskbar_observation(**change)
+    assert not entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(taskbar_observation()))
+def test_taskbar_projection_requires_every_declared_field(entry, field):
+    facts = taskbar_observation()
+    del facts[field]
+    assert not entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'taskbar': 'PRIVATE root'}, {'taskbar': None}, {'depth': -1}, {'depth': 5}, {'depth': True},
+    {'depth': '2'}, {'controlType': 'PRIVATE control'}, {'controlType': []},
+    {'ownerVerified': False}, {'ownerVerified': 1}, {'enabled': None}, {'offscreen': 0},
+    {'keyboardFocusable': 1}, {'rectanglePresent': []}, {'clickablePoint': 1},
+    {'hitOwnerVerified': 1}, {'hitOwnerVerified': None},
+    {'clickablePoint': False, 'hitOwnerVerified': True},
+    {'clickablePoint': False, 'hitOwnerVerified': False},
+    {'Name': 'PRIVATE title'}, {'AutomationId': 'PRIVATE app path'}, {'pid': 123},
+    {'bounds': [1, 2, 3, 4]}, {'Value': 'PRIVATE document'}, {'HelpText': 'PRIVATE help'},
+])
+def test_taskbar_candidate_projection_refuses_foreign_identity_and_private_metadata(entry, change):
+    facts = taskbar_observation(candidates=[taskbar_candidate(**change)])
+    assert not entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(taskbar_candidate()))
+def test_taskbar_candidate_projection_requires_every_declared_field(entry, field):
+    candidate = taskbar_candidate()
+    del candidate[field]
+    facts = taskbar_observation(candidates=[candidate])
+    assert not entry._taskbar_facts(facts)
+    assert entry._closed_diagnostics({'taskbarObservation': facts}) == {}
+
+
+def test_maximum_taskbar_receipt_fits_existing_bound_with_pretty_format_margin(entry, tmp_path):
+    initial, original = powershell_preflight_receipt()
+    initial['taskbarObservation'] = None
+    metadata = taskbar_observation(desktopRoots=64, taskbarRoots=8, nodes=128,
+        candidates=[taskbar_candidate(taskbar='secondary', depth=4, controlType='list-item',
+                                      clickablePoint=False, hitOwnerVerified=None)] * 8)
+    value = preflight_ready(initial, profileObservation=original['profileObservation'], taskbarObservation=metadata)
+    pretty = (json.dumps(value, indent=4) + '\n').replace('\n', '\r\n').encode('ascii')
+    # Keep the actual old PowerShell sample as the path/format baseline. This
+    # artificial whitespace is a conservative margin, not a second serializer
+    # or a claim that this is native ConvertTo-Json output.
+    margin = 128 * len(pretty.splitlines())
+    budget = len(POWERSHELL_PREFLIGHT_JSON) + len(json.dumps(metadata, indent=4).encode('ascii')) + margin
+    assert len(POWERSHELL_PREFLIGHT_JSON) == 4740
+    assert len(pretty) + margin <= budget < entry.NATIVE_RECEIPT_LIMIT
+    raw = b''.join(b' ' * 128 + line for line in pretty.splitlines(keepends=True))
+    receipt = tmp_path / 'maximum-metadata.json'
+    receipt.write_bytes(raw)
+    projection = {}
+    assert entry._preflight_observation(receipt, initial, projection=projection) == value
+    assert projection == {'receiptProjection': 'accepted'}
 
 
 def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
@@ -1239,6 +1368,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
                            "binding": binding,
                            'sessionBinding': initial['sessionBinding'], 'currentSession': current_session,
                            'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
+                           'taskbarObservation': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
@@ -1249,13 +1379,13 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
         assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
-        assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
+        assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS)
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows", 'ProcessRole',
             "BoundFiles", "ObserveDesktopShell"}
         assert "ParseInput($source.script" in program
         assert "ParseInput($source.backgroundScript" in program
-        assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
+        assert program.index("ParseInput($source.script") < program.index(entry.STARTUP)
         assert program.index('ParseInput($source.backgroundScript') < program.index(entry.STARTUP)
         assert program.index('ParseInput($source.workspaceScript') < program.index(entry.STARTUP)
         assert program.count('if($errors.Count -ne 0)') == 3
@@ -1265,7 +1395,6 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         observations = program.split(entry.OBSERVATIONS, 1)[1]
         assert "Desktop" in observations and "[void](Foreground)" in observations
         assert "New-Object -ComObject Shell.Application" in entry.OBSERVATIONS
-        assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
         assert re.search(r"^BoundFiles$", observations, re.MULTILINE)
         assert '[EntryInput]::UninitializedProfile($r.profileProbePath,' in observations
         assert "function BoundFiles" not in entry.ENTRY
@@ -1280,10 +1409,17 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
         assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
-        assert "OpenExplorer 'preflight'" in observations
+        assert "OpenExplorer 'preflight'" not in observations
+        assert "ObserveTaskbarMetadata" in observations
+        assert "Refuse 'taskbar-observation-complete'" in observations
         assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
-                < observations.index('ObserveDesktopShell') < observations.index("OpenExplorer 'preflight'"))
-        assert observations.index('BoundFiles') < observations.index("OpenExplorer 'preflight'")
+                < observations.rindex('ObserveDesktopShell') < observations.rindex('ObserveTaskbarMetadata'))
+        assert observations.index('BoundFiles') < observations.rindex('ObserveTaskbarMetadata')
+        terminal = program.split("\n$script:startupStage='desktop-session'\n$script:expectedSession=", 1)[1]
+        assert re.search(r'^ObserveTaskbarMetadata\s*$', terminal, re.MULTILINE)
+        assert "Refuse 'taskbar-observation-complete'" in terminal
+        assert not re.search(r'\b(?:OpenExplorer|Act|Launch|Click|SendInput|PrepareShell|ShellWindows)\b|'
+                             r'\.Invoke\(|\.Select\(|\.SetFocus\(|New-Object\s+-ComObject', terminal)
         assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
                              r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', program)
         assert "Get-Content -LiteralPath $preferences" not in program
@@ -1307,29 +1443,25 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
     return calls
 
 
-def test_preflight_requires_one_shared_guarded_explorer_admission_before_install(entry, paths, monkeypatch):
+@pytest.mark.parametrize('code', [0, 1])
+def test_preflight_metadata_completion_always_stops_before_input_or_install(entry, paths, monkeypatch, code):
     normalized = {}
     def ready(value):
         normalized.update(value['profileProbeNormalization'])
         return preflight_ready(value)
-    calls = fake_preflight(entry, paths, monkeypatch, ready)
-    result = entry.preflight()
-    assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
-                      'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
-                      'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
-                      "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
-                      'desktopInputVerified': True, 'explorerWindowRetainedForGuestTeardown': True,
-                      'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(),
-                      'currentSession': {'state': 'active', 'identityVerified': True},
-                      "fileBindingsVerified": True,
-                      'uninitializedProfileReaderVerified': True,
-                      'profileProbe': uninitialized_profile(empty=True),
-                      'profileProbeNormalization': normalized,
-                      "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
-                          "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": result['scope']}
-    assert 'one guarded Win+E' in result['scope'] and 'no app launch' in result['scope']
-    assert 'guest lifecycle' in result['scope']
+    calls = fake_preflight(entry, paths, monkeypatch, ready, code=code)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    result = entry.preflight_failure(caught.value)
+    assert result['receiptProjection'] == 'accepted'
+    assert result['refusalReason'] == 'taskbar-observation-complete'
+    assert result['taskbarObservation'] == taskbar_observation()
+    assert result['desktopShell'] == desktop_shell()
+    assert result['currentSession'] == {'state': 'active', 'identityVerified': True}
+    assert result['profileObservation'] == uninitialized_profile(empty=True)
+    assert result['exitCode'] == code and result['stdoutBytes'] == result['stderrBytes'] == 0
+    assert 'explorerAdmission' not in result and 'desktopInputVerified' not in result
+    assert normalized['identityPreserved'] is True
     assert len(calls) == 1
     argv, options = calls[-1]
     assert options["stdout"].closed and options["stderr"].closed
@@ -1337,6 +1469,60 @@ def test_preflight_requires_one_shared_guarded_explorer_admission_before_install
     assert not Path(argv[8]).parent.exists()  # Includes benign files and the owned empty directory.
     assert not paths[3].exists()
     assert paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('status', ['not-started', 'observing', 'limit', 'unreadable', 'foreign', 'changed', 'not-explorer'])
+def test_partial_taskbar_metadata_retains_its_refusal_without_completion_or_input(entry, paths, monkeypatch, status):
+    metadata = taskbar_observation(status=status)
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: preflight_ready(value, taskbarObservation=metadata), code=1,
+        stdout=diagnostic(stage='taskbar-observation', refusalReason='taskbar-observation-incomplete'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted'
+    assert report['taskbarObservation'] == metadata
+    assert report.get('refusalReason') != 'taskbar-observation-complete'
+    assert report['failure']['refusalReason'] == 'taskbar-observation-incomplete'
+    assert 'explorerAdmission' not in report and len(calls) == 1 and not paths[3].exists()
+
+
+def test_new_metadata_preflight_cannot_downgrade_to_a_retained_input_receipt(entry, paths, monkeypatch):
+    def legacy(value):
+        value.pop('taskbarObservation')
+        return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+                'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(),
+                'currentSession': {'state': 'active', 'identityVerified': True}}
+    calls = fake_preflight(entry, paths, monkeypatch, legacy)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'taskbarObservation' not in report and 'explorerAdmission' not in report
+    assert report.get('refusalReason') != 'taskbar-observation-complete'
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+def test_taskbar_metadata_source_uses_bounded_shell_owned_reads_and_never_input(entry):
+    source = entry.TASKBAR_METADATA
+    statements = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
+    assert 'TreeWalker]::ControlViewWalker' in source
+    assert 'GetFirstChild($root)' in source
+    assert '$facts.desktopRoots -ge 64' in source and '$facts.taskbarRoots -ge 8' in source
+    assert '$facts.nodes -ge 128' in source and '$facts.candidates.Count -ge 8' in source
+    assert '$item.depth -ge 4' in source and '$watch.Elapsed.TotalSeconds -ge 20' in source
+    assert "$node.Name -ceq 'File Explorer'" in source
+    assert '$node.ProcessId -ne $owner.pid' in source
+    assert '$windowPid -ne $owner.pid' in source and '$current.ProcessId -ne $owner.pid' in source
+    assert '[EntryInput]::GetAncestor($hit,2) -eq $hwnd' in source
+    assert 'SameIdentity (Identity $owner.pid) $owner' in source
+    assert '$againPid -eq $owner.pid' in source and '$again.ProcessId -eq $owner.pid' in source
+    assert not re.search(r'\.FindAll\(|\b(?:Act|OpenExplorer|SendInput|Launch|Click)\b|'
+                         r'\.Invoke\(|\.Select\(|\.SetFocus\(|AutomationId|HelpText|ItemStatus|'
+                         r'TextPattern|ValuePattern|SetForegroundWindow|ShellExecute|Start-Process', statements)
+    assert entry.TASKBAR_METADATA not in entry.SCRIPT
+    assert entry.TASKBAR_METADATA not in entry.WORKSPACE_SCRIPT
+    assert entry.TASKBAR_METADATA not in entry.BACKGROUND_SCRIPT
 
 
 @pytest.mark.parametrize('field', ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT'])
@@ -1403,26 +1589,33 @@ def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(en
 @pytest.mark.parametrize('state', ['active', 'unknown'])
 def test_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch, state):
     calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
-    result = entry.preflight(current_session=lambda: {
-        'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state})
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight(current_session=lambda: {
+            'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state})
+    result = entry.preflight_failure(caught.value)
     assert len(calls) == 1 and result['currentSession'] == {'state': state, 'identityVerified': True}
-    assert result['desktopShell']['identityVerified'] and result['explorerAdmission']['admitted']
+    assert result['desktopShell']['identityVerified'] and result['taskbarObservation']['shellIdentityRechecked']
+    assert result['refusalReason'] == 'taskbar-observation-complete'
 
 
 @pytest.mark.parametrize('field,value', [('session', 4), ('accountSid', 'S-1-5-21-999')])
 def test_preflight_refuses_changed_internal_session_binding(entry, paths, monkeypatch, field, value):
     calls = fake_preflight(entry, paths, monkeypatch,
         lambda initial: preflight_ready(initial, sessionBinding={**initial['sessionBinding'], field: value}))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert report.get('refusalReason') != 'taskbar-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
 def test_ready_preflight_cannot_invent_current_session_confirmation(entry, paths, monkeypatch):
     calls = fake_preflight(entry, paths, monkeypatch,
         lambda initial: preflight_ready(initial, currentSession={'state': 'active', 'identityVerified': False}))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'taskbar-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1465,9 +1658,12 @@ def test_preflight_shell_identity_does_not_require_explorer_or_shell_foreground(
         entry, paths, monkeypatch, shell_is_explorer, foreground_is_shell):
     facts = desktop_shell(shellIsExplorer=shell_is_explorer, foregroundIsShell=foreground_is_shell)
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
-    result = entry.preflight()
-    assert result['ok'] and result['desktopShell'] == facts
-    assert result['explorerAdmission']['admitted'] is True
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    result = entry.preflight_failure(caught.value)
+    assert result['desktopShell'] == facts
+    assert 'desktopInputVerified' not in result and 'explorerAdmission' not in result
+    assert (result.get('refusalReason') == 'taskbar-observation-complete') is shell_is_explorer
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1536,8 +1732,9 @@ def test_preflight_shell_refusal_retains_partial_facts_before_any_input(
 ])
 def test_ready_preflight_cannot_pass_without_present_verified_shell(entry, paths, monkeypatch, facts):
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'taskbar-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1609,31 +1806,39 @@ def test_explorer_counts_from_separate_observations_are_not_compared_as_one_snap
 
 
 @pytest.mark.parametrize('change', [
+    {},
     {'admitted': False}, {'phase': 'first'}, {'inputStatus': 'unknown'},
     {'explorerForegroundObservations': 0}, {'observations': 0},
     {'lastForegroundIsExplorer': False}, {'lastForegroundWasPresent': True},
     {'lastShellWindowCount': 0}, {'lastMatchingShellWindows': 0}, {'lastMatchingShellWindows': 2},
 ])
-def test_ready_preflight_cannot_pass_without_exact_explorer_admission(entry, paths, monkeypatch, change):
+def test_metadata_preflight_rejects_any_explorer_admission(entry, paths, monkeypatch, change):
     facts = explorer_admission(**change)
     calls = fake_preflight(entry, paths, monkeypatch,
                            lambda value: preflight_ready(value, explorerAdmission=facts))
-    with pytest.raises(entry.PreflightFailure):
+    with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'taskbarObservation' not in report and 'explorerAdmission' not in report
+    assert report.get('refusalReason') != 'taskbar-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][8]).parent.exists()
 
 
 @pytest.mark.parametrize('inputs', [
-    [], [preflight_input(status='planned')], [preflight_input(status='unknown')],
+    [preflight_input()], [preflight_input(status='planned')], [preflight_input(status='unknown')],
     [preflight_input(stage='first-open-explorer')], [preflight_input(count=2)],
     [preflight_input(), preflight_input()], [preflight_input(extra='PRIVATE')],
 ])
-def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths, monkeypatch, inputs):
+def test_metadata_preflight_rejects_all_input_even_confirmed_delivery(entry, paths, monkeypatch, inputs):
     calls = fake_preflight(entry, paths, monkeypatch,
                            lambda value: preflight_ready(value, inputs=inputs))
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'taskbarObservation' not in report and report.get('refusalReason') != 'taskbar-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
     assert 'PRIVATE' not in json.dumps(entry.preflight_failure(error.value))
 
@@ -1647,60 +1852,55 @@ def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths
     explorer_admission(admitted=False, lastForegroundWasPresent=True),
     explorer_admission(admitted=False, lastMatchingShellWindows=2),
 ])
-def test_failed_explorer_admission_retains_finite_last_observation_without_replay(
-        entry, paths, monkeypatch, facts):
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
-        code=1, stdout=diagnostic(stage='process-image'))
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
-    assert report['explorerAdmission'] == facts
-    assert report['failure']['stage'] == 'process-image'
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
+def test_retained_failed_explorer_admission_keeps_original_finite_facts(entry, tmp_path, facts):
+    initial, value = powershell_preflight_receipt()
+    value['explorerAdmission'] = facts
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'exitCode': 1}, observed, projection)
+    assert report['explorerAdmission'] == facts and report['exitCode'] == 1
 
 
 @pytest.mark.parametrize('status', ['planned', 'sent', 'unknown'])
-def test_preflight_timeout_keeps_owned_partial_input_observation_without_replay(
-        entry, paths, monkeypatch, status):
+def test_retained_preflight_timeout_keeps_original_partial_input_observation(entry, tmp_path, status):
     facts = explorer_admission(inputStatus=status, admitted=False, observations=0,
                                explorerForegroundObservations=0,
                                lastForegroundIsExplorer=None, lastForegroundWasPresent=None,
                                lastForegroundRole=None, lastForegroundIntegrity=None,
                                lastShellWindowCount=None, lastMatchingShellWindows=None,
                                newShellWindowCount=None, verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown')
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-open-explorer',
-                                     inputs=[preflight_input(status=status)], explorerAdmission=facts),
-        timeout=True)
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
+    initial, value = powershell_preflight_receipt()
+    value.update(stage='preflight-open-explorer', inputs=[preflight_input(status=status)], explorerAdmission=facts)
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'timedOut': True}, observed, projection)
     assert report['explorerAdmission'] == facts
     assert report['timedOut'] is True
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
 
 
 @pytest.mark.parametrize('state', ['complete', 'unreadable', 'foreign', 'changed', 'unknown'])
-def test_background_explorer_diagnostics_do_not_substitute_for_foreground_or_replay_input(
-        entry, paths, monkeypatch, state):
+def test_retained_background_explorer_diagnostics_keep_unconfirmed_foreground(entry, tmp_path, state):
     facts = explorer_admission(admitted=False, explorerForegroundObservations=0,
         lastForegroundIsExplorer=False, lastForegroundWasPresent=None, lastForegroundRole='caller',
         lastForegroundIntegrity='high', lastMatchingShellWindows=None, shellWindowObservation=state,
         verifiedNewExplorerWindowCount=1 if state == 'complete' else None)
-    calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
-        code=1, stdout=diagnostic(stage='process-image', refusalReason='preflight-explorer-timeout'))
-    with pytest.raises(entry.PreflightFailure) as error:
-        entry.preflight()
-    report = entry.preflight_failure(error.value)
+    initial, value = powershell_preflight_receipt()
+    value['explorerAdmission'] = facts
+    receipt = tmp_path / 'retained-preflight.json'
+    receipt.write_text(json.dumps(value))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert projection == {'receiptProjection': 'accepted'} and observed == value
+    report = entry._preflight_diagnostics({'refusalReason': 'preflight-explorer-timeout'}, observed, projection)
     assert report['explorerAdmission'] == facts
-    assert report['failure']['refusalReason'] == 'preflight-explorer-timeout'
+    assert report['refusalReason'] == 'preflight-explorer-timeout'
     assert report['currentSession'] == {'state': 'active', 'identityVerified': True}
-    assert len(calls) == 1 and not paths[3].exists()
-    assert not Path(calls[0][0][8]).parent.exists()
 
 
 def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entry, paths, monkeypatch):
@@ -1713,7 +1913,7 @@ def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entr
     assert len(calls) == 1 and not paths[3].exists()
 
 
-def test_preflight_and_real_entry_share_one_explorer_admission_without_alternate_focus(entry):
+def test_actual_journeys_keep_the_original_explorer_admission_without_alternate_focus(entry):
     shared = entry.EXPLORER_ADMISSION
     assert "function OpenExplorer([string]$phase)" in shared
     assert "Wait ($phase+'-explorer') 30" in shared
@@ -1771,9 +1971,11 @@ def test_preflight_canonicalizes_owned_parent_spelling_without_changing_director
         return preflight_ready(value)
     calls = fake_preflight(entry, paths, monkeypatch, ready)
     try:
-        result = entry.preflight()
-        assert result['profileProbeNormalization'] == {'spellingChanged': True, 'identityPreserved': True}
-        assert result['uninitializedProfileReaderVerified'] is True
+        with pytest.raises(entry.PreflightFailure) as caught:
+            entry.preflight()
+        result = entry.preflight_failure(caught.value)
+        assert result['profileObservation'] == uninitialized_profile(empty=True)
+        assert result['refusalReason'] == 'taskbar-observation-complete'
         assert len(calls) == len(created) == len(probes) == 1
         assert not created[0].exists() and not probes[0].exists()
         assert list(physical.iterdir()) == [] and not paths[3].exists()
@@ -1869,6 +2071,7 @@ def test_preflight_refuses_unconfirmed_empty_directory_without_install(entry, pa
         lambda value: preflight_ready(value, profileObservation=profile))
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
+    assert entry.preflight_failure(error.value).get('refusalReason') != 'taskbar-observation-complete'
     if profile is not None:
         assert entry.preflight_failure(error.value)['profileObservation'] == profile
     else:
