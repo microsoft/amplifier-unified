@@ -2817,7 +2817,14 @@ def test_changed_shortcut_after_reopen_cannot_pass(ordinary_installed, monkeypat
         case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
 
 
-def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch):
+@pytest.fixture
+def entry_preflight_evidence(tmp_path, monkeypatch):
+    folder = tmp_path / 'preflight-evidence'
+    monkeypatch.setattr(case.account, 'evidence', lambda: folder)
+    return folder
+
+
+def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch, entry_preflight_evidence):
     saved = {}
     def refused():
         raise RuntimeError('private compiler message')
@@ -2835,7 +2842,8 @@ def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkey
 
 
 @pytest.mark.parametrize("kind", ["recognized", "foreign", "projection-refused"])
-def test_entry_preflight_retains_only_helper_projected_facts_without_masking_original(monkeypatch, kind):
+def test_entry_preflight_retains_only_helper_projected_facts_without_masking_original(
+        monkeypatch, entry_preflight_evidence, kind):
     helper = case.load("inno_preflight_projection_test", ROOT / "tests/fixtures/windows_native_entry.py")
     facts = {"stdoutBytes": 123, "stderrBytes": 0, "stdoutTruncated": False,
              "stderrTruncated": False, "exitCode": 1,
@@ -2871,7 +2879,8 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
 
 
 @pytest.mark.parametrize('membership', [False, True])
-def test_entry_certificate_preflight_checks_read_capability_not_membership(monkeypatch, membership):
+def test_entry_certificate_preflight_checks_read_capability_not_membership(
+        monkeypatch, entry_preflight_evidence, membership):
     events, saved = [], {}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
     monkeypatch.setattr(case.account, 'windows_root_has', lambda thumbprint: events.append(('certificate', thumbprint)) or membership)
@@ -2889,7 +2898,7 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(monke
     assert saved['inno-entry-preflight.json'] == {'ok': True, 'certificateStoreReadable': True}
 
 
-def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch):
+def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch, entry_preflight_evidence):
     calls, saved = [], {}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
     original = AssertionError('PRIVATE')
@@ -2910,3 +2919,41 @@ def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypa
     result = saved['inno-entry-preflight.json']
     assert result['ok'] is False and result['certificateQueries'][0]['diagnostic']['stage'] == 'load-provider'
     assert 'PRIVATE' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('prior', [b'', b'{"ok": false, "phase": "preflight-started"}',
+                                  b'{"ok": false}', b'{"ok": true}', b'not JSON'])
+def test_existing_preflight_receipt_never_replays_desktop_input(monkeypatch, entry_preflight_evidence, prior):
+    entry_preflight_evidence.mkdir()
+    receipt = entry_preflight_evidence / 'inno-entry-preflight.json'
+    receipt.write_bytes(prior)
+    monkeypatch.setattr(case, 'load', lambda *a: pytest.fail('Existing action cannot be replayed'))
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage or installation'))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.9', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(FileExistsError):
+        case.prepare(args)
+    assert receipt.read_bytes() == prior
+
+
+def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, entry_preflight_evidence):
+    calls = []
+    def refused():
+        receipt = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
+        assert receipt['phase'] == 'preflight-started' and receipt['ok'] is False
+        calls.append('one-desktop-attempt')
+        raise RuntimeError('PRIVATE after uncertain desktop input')
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=refused))
+    monkeypatch.setattr(case.account, 'folders', lambda: pytest.fail('No stage or installation'))
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
+    args = SimpleNamespace(target='windows-aarch64', version='0.142.9', revision='a' * 40,
+                           channel='recommended', current_account=True, ordinary_entry_only=True)
+    with pytest.raises(RuntimeError):
+        case.prepare(args)
+    receipt = entry_preflight_evidence / 'inno-entry-preflight.json'
+    original = receipt.read_bytes()
+    assert json.loads(original)['errorType'] == 'RuntimeError' and b'PRIVATE' not in original
+    with pytest.raises(FileExistsError):
+        case.prepare(args)
+    assert calls == ['one-desktop-attempt'] and receipt.read_bytes() == original

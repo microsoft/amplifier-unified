@@ -454,6 +454,10 @@ def test_native_input_boundary_stays_one_fixed_sendinput_route(entry):
     assert "EntryBaseline" in before_send
     assert "if($name -in @('first-open-explorer','first-activate-shortcut'))" in before_send
     assert "input-became-held" in before_send
+    assert before_send.index('$r.explorerAdmission.inputStatus=$event.status') < before_send.index('Stage $name')
+    after_send = act.split('[EntryInput]::SendInput', 1)[1]
+    assert (after_send.index('$event.status=') < after_send.index('$r.explorerAdmission.inputStatus=$event.status')
+            < after_send.index('Save') < after_send.index("'input-partially-delivered'"))
 
 
 def test_background_observation_is_read_only_and_bound_to_same_installed_process(entry, paths, monkeypatch):
@@ -765,7 +769,7 @@ def test_failed_profile_read_keeps_last_metadata_without_admission_or_cleanup(en
 
 def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inputs(entry):
     # Portable source-boundary checks; native PowerShell/UI execution is separate.
-    enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Act(', 1)[0]
+    enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Visible(', 1)[0]
     assert 'SilentlyContinue' not in enumeration and 'Get-Process -Name' not in enumeration
     assert '$listed=@(Get-Process -ErrorAction Stop)' in enumeration
     assert '$remaining=@(Get-Process -ErrorAction Stop)' in enumeration
@@ -783,7 +787,7 @@ def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inp
         assert f"'{field}'" in baseline
     assert "if($phase -ceq 'first') { EntryBaseline }" in entry.ENTRY_FUNCTIONS
     assert entry.ENTRY.index('EntryBaseline') < entry.ENTRY.index("Launch 'first'")
-    act = entry.ENTRY_FUNCTIONS.split('function Act(', 1)[1].split('function Wait(', 1)[0]
+    act = entry.EXPLORER_ADMISSION.split('function Act(', 1)[1].split('function Wait(', 1)[0]
     assert (act.index('EntryBaseline') < act.index('$r.firstLaunchedAfter=')
             < act.index('foreground-changed-before-input') < act.index('[EntryInput]::SendInput'))
     assert "Baseline ($r.purpose -ceq 'entry')" in entry.BACKGROUND_BODY
@@ -958,6 +962,25 @@ def test_background_guards_and_normal_quit_share_the_existing_fixed_program(entr
     assert 'process-cold' not in entry.SCRIPT and 'process-cold' not in json.dumps(entry.SCOPE)
 
 
+def explorer_admission(**change):
+    return {'phase': 'preflight', 'inputStatus': 'sent', 'priorWindowCount': 1,
+            'observations': 2, 'explorerForegroundObservations': 1,
+            'lastForegroundIsExplorer': True, 'lastForegroundWasPresent': False,
+            'lastShellWindowCount': 2, 'lastMatchingShellWindows': 1,
+            'admitted': True, **change}
+
+
+def preflight_input(**change):
+    return {'stage': 'preflight-open-explorer', 'status': 'sent',
+            'atUtc': '2026-12-09T08:00:00.0000000Z', 'foregroundPid': 41,
+            'foregroundStart': '12345', 'foregroundHwnd': 73, 'count': 4, **change}
+
+
+def preflight_ready(value, **change):
+    return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+            'explorerAdmission': explorer_admission(), **change}
+
+
 def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
     calls = []
 
@@ -992,6 +1015,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
                          'identityPreserved': True}
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
+                           'inputs': [], 'explorerAdmission': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
@@ -1001,6 +1025,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert entry.STARTUP in program and entry.ENTRY not in program
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
+        assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows",
@@ -1030,9 +1055,15 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "finally { $stream.Dispose() }" in entry.OBSERVATIONS
         assert "ComputeHash" not in observations  # Both phases call the shared reader.
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
-        assert not re.search(r"\]::SendInput\(|function (?:Act|Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
+        assert len(re.findall(r'\]::SendInput\(', program)) == 1
+        assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
+        assert "OpenExplorer 'preflight'" in observations
+        assert observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,') < observations.index("OpenExplorer 'preflight'")
+        assert observations.index('BoundFiles') < observations.index("OpenExplorer 'preflight'")
+        assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
+                             r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', program)
         assert "Get-Content -LiteralPath $preferences" not in program
-        assert "Invoke-Expression" not in program and "scriptblock" not in program.lower()
+        assert "Invoke-Expression" not in program
         assert "ExecutionPolicy" not in " ".join(argv)
         assert options["timeout"] == 60 and options["check"] is False and isinstance(options["input"], bytes)
         assert set(options) == {"input", "stdout", "stderr", "timeout", "check"}
@@ -1052,24 +1083,28 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
     return calls
 
 
-def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_input(entry, paths, monkeypatch):
+def test_preflight_requires_one_shared_guarded_explorer_admission_before_install(entry, paths, monkeypatch):
     normalized = {}
     def ready(value):
         normalized.update(value['profileProbeNormalization'])
-        return {**value, 'stage': 'startup-ready'}
+        return preflight_ready(value)
     calls = fake_preflight(entry, paths, monkeypatch, ready)
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                       'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
                       'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
+                      'desktopInputVerified': True, 'explorerWindowRetainedForGuestTeardown': True,
+                      'explorerAdmission': explorer_admission(),
                       "fileBindingsVerified": True,
                       'uninitializedProfileReaderVerified': True,
                       'profileProbe': uninitialized_profile(empty=True),
                       'profileProbeNormalization': normalized,
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
                           "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
+                      "scope": result['scope']}
+    assert 'one guarded Win+E' in result['scope'] and 'no app launch' in result['scope']
+    assert 'guest lifecycle' in result['scope']
     assert len(calls) == 1
     argv, options = calls[-1]
     assert options["stdout"].closed and options["stderr"].closed
@@ -1077,6 +1112,133 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
     assert not Path(argv[8]).parent.exists()  # Includes benign files and the owned empty directory.
     assert not paths[3].exists()
     assert paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('field', ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT'])
+def test_preflight_refuses_non_hosted_input_before_scratch_or_helper(entry, paths, monkeypatch, field):
+    monkeypatch.delenv(field)
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('No scratch before admission'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('No helper before admission'))
+    with pytest.raises(RuntimeError):
+        entry.preflight()
+    assert not paths[3].exists()
+
+
+@pytest.mark.parametrize('phase', ['preflight', 'first', 'warm', 'synthetic'])
+@pytest.mark.parametrize('status', ['not-started', 'planned', 'sent', 'unknown'])
+def test_closed_explorer_observations_preserve_only_declared_phase_and_status(entry, phase, status):
+    facts = explorer_admission(phase=phase, inputStatus=status, admitted=status == 'sent')
+    assert entry._explorer_facts(facts)
+    result = entry._closed_diagnostics({'explorerAdmission': facts, 'message': 'PRIVATE'})
+    assert result == {'explorerAdmission': facts}
+    assert result['explorerAdmission'] is not facts
+
+
+@pytest.mark.parametrize('change', [
+    {'phase': 'PRIVATE phase'}, {'phase': []}, {'inputStatus': 'PRIVATE status'}, {'inputStatus': {}},
+    {'priorWindowCount': True}, {'priorWindowCount': -1}, {'observations': 2 ** 31}, {'observations': '2'},
+    {'explorerForegroundObservations': -1}, {'lastForegroundIsExplorer': 1},
+    {'lastForegroundWasPresent': 'PRIVATE'}, {'lastShellWindowCount': -1},
+    {'lastMatchingShellWindows': True}, {'admitted': 1}, {'extra': 'PRIVATE window title'},
+    {'explorerForegroundObservations': 3}, {'lastMatchingShellWindows': 3}, {'lastShellWindowCount': None},
+])
+def test_closed_explorer_observations_reject_unknown_or_unbounded_facts(entry, change):
+    facts = {**explorer_admission(), **change}
+    assert not entry._explorer_facts(facts)
+    assert entry._closed_diagnostics({'explorerAdmission': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(explorer_admission()))
+def test_closed_explorer_observations_require_every_declared_fact(entry, field):
+    facts = explorer_admission()
+    del facts[field]
+    assert not entry._explorer_facts(facts)
+    assert entry._closed_diagnostics({'explorerAdmission': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'admitted': False}, {'phase': 'first'}, {'inputStatus': 'unknown'},
+    {'explorerForegroundObservations': 0}, {'observations': 0},
+    {'lastForegroundIsExplorer': False}, {'lastForegroundWasPresent': True},
+    {'lastShellWindowCount': 0}, {'lastMatchingShellWindows': 0}, {'lastMatchingShellWindows': 2},
+])
+def test_ready_preflight_cannot_pass_without_exact_explorer_admission(entry, paths, monkeypatch, change):
+    facts = explorer_admission(**change)
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, explorerAdmission=facts))
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+
+
+@pytest.mark.parametrize('inputs', [
+    [], [preflight_input(status='planned')], [preflight_input(status='unknown')],
+    [preflight_input(stage='first-open-explorer')], [preflight_input(count=2)],
+    [preflight_input(), preflight_input()], [preflight_input(extra='PRIVATE')],
+])
+def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths, monkeypatch, inputs):
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, inputs=inputs))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+    assert 'PRIVATE' not in json.dumps(entry.preflight_failure(error.value))
+
+
+@pytest.mark.parametrize('facts', [
+    explorer_admission(admitted=False, explorerForegroundObservations=0,
+                       lastForegroundIsExplorer=False, lastForegroundWasPresent=None,
+                       lastShellWindowCount=None, lastMatchingShellWindows=None),
+    explorer_admission(admitted=False, lastMatchingShellWindows=0),
+    explorer_admission(admitted=False, lastForegroundWasPresent=True),
+    explorer_admission(admitted=False, lastMatchingShellWindows=2),
+])
+def test_failed_explorer_admission_retains_finite_last_observation_without_replay(
+        entry, paths, monkeypatch, facts):
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
+        code=1, stdout=diagnostic(stage='process-image'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert report['explorerAdmission'] == facts
+    assert report['failure']['stage'] == 'process-image'
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+
+
+@pytest.mark.parametrize('status', ['planned', 'sent', 'unknown'])
+def test_preflight_timeout_keeps_owned_partial_input_observation_without_replay(
+        entry, paths, monkeypatch, status):
+    facts = explorer_admission(inputStatus=status, admitted=False, observations=0,
+                               explorerForegroundObservations=0,
+                               lastForegroundIsExplorer=None, lastForegroundWasPresent=None,
+                               lastShellWindowCount=None, lastMatchingShellWindows=None)
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: preflight_ready(value, stage='preflight-open-explorer',
+                                     inputs=[preflight_input(status=status)], explorerAdmission=facts),
+        timeout=True)
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert report['explorerAdmission'] == facts
+    assert report['timedOut'] is True
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+
+
+def test_preflight_and_real_entry_share_one_explorer_admission_without_alternate_focus(entry):
+    shared = entry.EXPLORER_ADMISSION
+    assert "function OpenExplorer([string]$phase)" in shared
+    assert "Wait ($phase+'-explorer') 30" in shared
+    assert shared.count("Act ($phase+'-open-explorer')") == 1
+    assert "[EntryInput]::Chord(@(91,69))" in shared
+    assert entry.ENTRY_FUNCTIONS.count('OpenExplorer $phase') == 1
+    assert entry.SCRIPT.count(shared) == entry.WORKSPACE_SCRIPT.count(shared) == 1
+    assert 'Refuse' in shared and 'explorer-reused-unowned-window' in shared
+    assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
+                         r'ShellExecute|Start-Process|Process\.Start|Invoke-Expression|\.Kill\(|Stop-Process', shared)
 
 
 def preflight_directories(entry, monkeypatch, *, parent=None):
@@ -1110,7 +1272,7 @@ def test_preflight_canonicalizes_owned_parent_spelling_without_changing_director
         assert probe.parent.parent == physical
         assert value['profileProbeNormalization'] == {'spellingChanged': True, 'identityPreserved': True}
         probes.append(probe)
-        return {**value, 'stage': 'startup-ready'}
+        return preflight_ready(value)
     calls = fake_preflight(entry, paths, monkeypatch, ready)
     try:
         result = entry.preflight()
@@ -1188,7 +1350,7 @@ def test_preflight_requires_plain_identified_directory_at_every_observation(
 @pytest.mark.parametrize("field", ["shortcut", "shortcutSha256", "executable", "executableSha256"])
 def test_preflight_does_not_accept_changed_binding_even_with_ready_receipt(entry, paths, monkeypatch, field):
     def changed(value):
-        return {**value, "stage": "startup-ready", "binding": {**value["binding"], field: "PRIVATE changed"}}
+        return preflight_ready(value, binding={**value["binding"], field: "PRIVATE changed"})
     calls = fake_preflight(entry, paths, monkeypatch, changed)
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
@@ -1206,9 +1368,9 @@ def test_preflight_does_not_accept_changed_binding_even_with_ready_receipt(entry
     {**uninitialized_profile(empty=True), 'disposition': 'path-refused', 'plainDirectory': False},
     {**uninitialized_profile(empty=True), 'finalPathVerified': False},
 ])
-def test_preflight_refuses_unconfirmed_empty_directory_without_input_or_install(entry, paths, monkeypatch, profile):
+def test_preflight_refuses_unconfirmed_empty_directory_without_install(entry, paths, monkeypatch, profile):
     calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: {**value, 'stage': 'startup-ready', 'profileObservation': profile})
+        lambda value: preflight_ready(value, profileObservation=profile))
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
     if profile is not None:
@@ -1239,7 +1401,7 @@ def test_preflight_refusal_diagnostics_drop_unbounded_profile_fields(entry, path
 
 def test_preflight_requires_its_exact_owned_directory_binding(entry, paths, monkeypatch):
     calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: {**value, 'stage': 'startup-ready', 'profileProbePath': str(paths[0].parent)})
+        lambda value: preflight_ready(value, profileProbePath=str(paths[0].parent)))
     with pytest.raises(entry.PreflightFailure):
         entry.preflight()
     assert len(calls) == 1 and not paths[3].exists()
@@ -1265,14 +1427,14 @@ def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, p
 @pytest.mark.parametrize("code, outcome, output", [
     (1, lambda value: value, diagnostic()),
     (0, lambda value: value, b""),
-    (0, lambda value: {**value, "stage": "startup-ready", "scriptSha256": "0" * 64}, b""),
-    (0, lambda value: {**value, "stage": "startup-ready", "observationScriptSha256": "0" * 64}, b""),
-    (0, lambda value: {**value, "stage": "startup-ready", "workspaceScriptSha256": "0" * 64}, b""),
-    (0, lambda value: {**value, "stage": "startup-ready", "extra": "PRIVATE"}, b""),
+    (0, lambda value: preflight_ready(value, scriptSha256="0" * 64), b""),
+    (0, lambda value: preflight_ready(value, observationScriptSha256="0" * 64), b""),
+    (0, lambda value: preflight_ready(value, workspaceScriptSha256="0" * 64), b""),
+    (0, lambda value: preflight_ready(value, extra="PRIVATE"), b""),
     (0, lambda value: b"invalid PRIVATE JSON", b""),
     (0, lambda value: b"x" * 4097, b""),
     (0, lambda value: None, b""),
-    (0, lambda value: {**value, "stage": "startup-ready"}, diagnostic(stage="writing-receipt")),
+    (0, lambda value: preflight_ready(value), diagnostic(stage="writing-receipt")),
 ])
 def test_preflight_refuses_failed_or_unconfirmed_startup_receipt_without_entry_or_retry(
         entry, paths, monkeypatch, code, outcome, output):
@@ -1468,6 +1630,6 @@ def test_workspace_reuses_guarded_input_without_forced_focus_or_native_kill(entr
     assert '$process.Handle' in entry.WORKSPACE_BODY and '$process.Dispose()' in entry.WORKSPACE_BODY
     assert 'synthetic-process-predates-input' in entry.WORKSPACE_BODY
     assert 'synthetic-foreground-not-observed' in entry.WORKSPACE_BODY
-    act = entry.ENTRY_FUNCTIONS.split('function Act(', 1)[1].split('function Wait(', 1)[0]
+    act = entry.EXPLORER_ADMISSION.split('function Act(', 1)[1].split('function Wait(', 1)[0]
     assert act.index('BoundWorkspaceShortcut; BoundFiles') < act.index('foreground-changed-before-input')
     assert "--workspace-self-test" not in entry.SCRIPT  # Ordinary entry remains a different scope.

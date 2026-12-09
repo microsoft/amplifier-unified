@@ -409,6 +409,12 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
+        # Preflight now sends one guarded Win+E. Claim its existing report before
+        # input; even an interrupted caller must not repeat that action.
+        account.evidence().mkdir(parents=True, exist_ok=True)
+        with (account.evidence() / "inno-entry-preflight.json").open("x", encoding="utf-8") as claim:
+            json.dump({"ok": False, "phase": "preflight-started",
+                       "scope": "desktop input preflight; no app launch; any Explorer window belongs to guest lifecycle"}, claim)
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
@@ -416,7 +422,8 @@ def prepare(args):
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
-            report = {"ok": False, **failure(error)}
+            report = {"ok": False, **failure(error),
+                      "scope": "desktop input preflight; no app launch; any Explorer window belongs to guest lifecycle"}
             try:
                 diagnostics = helper.preflight_failure(error) if helper is not None else None
                 if diagnostics is not None:

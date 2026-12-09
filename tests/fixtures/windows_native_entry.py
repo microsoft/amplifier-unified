@@ -375,6 +375,101 @@ function BoundFiles {
 }
 '''
 
+EXPLORER_ADMISSION = r'''
+function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
+  Desktop
+  Need (SameIdentity (Foreground) $expected) 'foreground-process-changed'
+  Need ((Foreground).hwnd -eq $expected.hwnd) 'foreground-window-changed'
+  foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-already-held' }
+  $event=[pscustomobject]@{stage=$name; status='planned'; atUtc=[DateTime]::UtcNow.ToString('o'); foregroundPid=$expected.pid; foregroundStart=$expected.started; foregroundHwnd=$expected.hwnd; count=$inputs.Length}
+  if($name.EndsWith('-open-explorer')) { $r.explorerAdmission.inputStatus=$event.status }
+  $r.inputs=@($r.inputs)+@($event); Stage $name
+  if($name.StartsWith('synthetic-')) {
+    BoundWorkspaceShortcut; BoundFiles
+    Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running'
+    if($name -ceq 'synthetic-activate-shortcut') {
+      $r.launchedAfter=[DateTime]::UtcNow.ToFileTimeUtc().ToString()
+      Save
+    }
+  }
+  if($name -in @('first-open-explorer','first-activate-shortcut')) {
+    EntryBaseline
+  }
+  if($name -ceq 'first-activate-shortcut') {
+    $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc()
+    $r.firstLaunchedAfter=$script:firstStarted.ToString(); Save
+  }
+  Desktop
+  $now=Foreground
+  Need ((SameIdentity $now $expected) -and $now.hwnd -eq $expected.hwnd) 'foreground-changed-before-input'
+  foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-became-held' }
+  if($name -ceq 'synthetic-activate-shortcut') { $script:workspaceWatch=[Diagnostics.Stopwatch]::StartNew() }
+  if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
+  $sent=[EntryInput]::SendInput($inputs.Length,$inputs,[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input]))
+  $event.status=if($sent -eq $inputs.Length){'sent'}else{'unknown'}
+  if($name.EndsWith('-open-explorer')) { $r.explorerAdmission.inputStatus=$event.status }
+  Save
+  Need ($sent -eq $inputs.Length) 'input-partially-delivered'
+}
+function Wait([string]$stage,[int]$seconds,[scriptblock]$observe) {
+  Stage $stage
+  $watch=[Diagnostics.Stopwatch]::StartNew()
+  do {
+    Desktop
+    $value=& $observe
+    if($null -ne $value) { return $value }
+    Start-Sleep -Milliseconds 250
+  } while($watch.Elapsed.TotalSeconds -lt $seconds)
+  Refuse ($stage+'-timeout')
+}
+function ExplorerWindow($hwnd,$facts=$null) {
+  $views=@($shell.Windows())
+  $matches=@($views | Where-Object {[long]$_.HWND -eq $hwnd})
+  if($null -ne $facts) {
+    $facts.lastShellWindowCount=$views.Count
+    $facts.lastMatchingShellWindows=$matches.Count
+  }
+  Need ($matches.Count -le 1) 'ambiguous-explorer-window'
+  if($matches.Count -eq 1) { return $matches[0] }
+  $null
+}
+function OpenExplorer([string]$phase) {
+  $before=@(ShellWindows)
+  $r.explorerAdmission=[pscustomobject]@{
+    phase=$phase; inputStatus='not-started'; priorWindowCount=$before.Count
+    observations=0; explorerForegroundObservations=0
+    lastForegroundIsExplorer=$null; lastForegroundWasPresent=$null
+    lastShellWindowCount=$null; lastMatchingShellWindows=$null; admitted=$false
+  }
+  Save
+  try {
+    Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
+    $explorer=Wait ($phase+'-explorer') 30 {
+      $f=Foreground
+      $facts=$r.explorerAdmission
+      $facts.observations++
+      $facts.lastForegroundIsExplorer=SamePath $f.image (Join-Path $env:WINDIR 'explorer.exe')
+      $facts.lastForegroundWasPresent=$null
+      $facts.lastShellWindowCount=$null; $facts.lastMatchingShellWindows=$null
+      if(!$facts.lastForegroundIsExplorer) { return $null }
+      $facts.explorerForegroundObservations++
+      $facts.lastForegroundWasPresent=$f.hwnd -in $before
+      Need ($f.hwnd -notin $before) 'explorer-reused-unowned-window'
+      $view=ExplorerWindow $f.hwnd $facts
+      if($null -ne $view) { return $f }
+      $null
+    }
+    $r.explorerAdmission.admitted=$true
+    $script:explorers+=@($explorer)
+    return $explorer
+  } finally {
+    $sent=@($r.inputs | Where-Object {$_.stage -ceq ($phase+'-open-explorer')})
+    if($sent.Count -eq 1) { $r.explorerAdmission.inputStatus=$sent[0].status }
+    Save
+  }
+}
+'''
+
 ENTRY_FUNCTIONS = r'''
 $script:expectedSession=$r.binding.session
 function HashText([string]$value) {
@@ -402,49 +497,6 @@ function NativeProcesses {
     $identity
   }
 }
-function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
-  Desktop
-  Need (SameIdentity (Foreground) $expected) 'foreground-process-changed'
-  Need ((Foreground).hwnd -eq $expected.hwnd) 'foreground-window-changed'
-  foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-already-held' }
-  $event=[pscustomobject]@{stage=$name; status='planned'; atUtc=[DateTime]::UtcNow.ToString('o'); foregroundPid=$expected.pid; foregroundStart=$expected.started; foregroundHwnd=$expected.hwnd; count=$inputs.Length}
-  $r.inputs=@($r.inputs)+@($event); Stage $name
-  if($name.StartsWith('synthetic-')) {
-    BoundWorkspaceShortcut; BoundFiles
-    Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running'
-    if($name -ceq 'synthetic-activate-shortcut') {
-      $r.launchedAfter=[DateTime]::UtcNow.ToFileTimeUtc().ToString()
-      Save
-    }
-  }
-  if($name -in @('first-open-explorer','first-activate-shortcut')) {
-    EntryBaseline
-  }
-  if($name -ceq 'first-activate-shortcut') {
-    $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc()
-    $r.firstLaunchedAfter=$script:firstStarted.ToString(); Save
-  }
-  Desktop
-  $now=Foreground
-  Need ((SameIdentity $now $expected) -and $now.hwnd -eq $expected.hwnd) 'foreground-changed-before-input'
-  foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-became-held' }
-  if($name -ceq 'synthetic-activate-shortcut') { $script:workspaceWatch=[Diagnostics.Stopwatch]::StartNew() }
-  if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
-  $sent=[EntryInput]::SendInput($inputs.Length,$inputs,[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input]))
-  $event.status=if($sent -eq $inputs.Length){'sent'}else{'unknown'}; Save
-  Need ($sent -eq $inputs.Length) 'input-partially-delivered'
-}
-function Wait([string]$stage,[int]$seconds,[scriptblock]$observe) {
-  Stage $stage
-  $watch=[Diagnostics.Stopwatch]::StartNew()
-  do {
-    Desktop
-    $value=& $observe
-    if($null -ne $value) { return $value }
-    Start-Sleep -Milliseconds 250
-  } while($watch.Elapsed.TotalSeconds -lt $seconds)
-  Refuse ($stage+'-timeout')
-}
 function Visible($element) {
   $c=$element.Current; !$c.IsOffscreen -and $c.IsEnabled -and $c.BoundingRectangle.Width -gt 0 -and $c.BoundingRectangle.Height -gt 0
 }
@@ -463,28 +515,12 @@ function Click([string]$stage,$element,$expected) {
   Need (SameIdentity (Identity $id) $expected) 'click-covered-by-another-process'
   Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))
 }
-function ExplorerWindow($hwnd) {
-  $matches=@($shell.Windows() | Where-Object {[long]$_.HWND -eq $hwnd})
-  Need ($matches.Count -le 1) 'ambiguous-explorer-window'
-  if($matches.Count -eq 1) { return $matches[0] }
-  $null
-}
 function Launch([string]$phase) {
   BoundFiles
   if($phase -ceq 'first') { EntryBaseline }
   elseif($phase -ceq 'synthetic') { BoundWorkspaceShortcut; Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running' }
   else { Need ((SameIdentity (Foreground) $script:native) -and (Foreground).hwnd -eq $script:window.hwnd) 'warm-native-not-foreground' }
-  $before=@(ShellWindows)
-  Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
-  $explorer=Wait ($phase+'-explorer') 30 {
-    $f=Foreground
-    if(!(SamePath $f.image (Join-Path $env:WINDIR 'explorer.exe'))) { return $null }
-    Need ($f.hwnd -notin $before) 'explorer-reused-unowned-window'
-    $view=ExplorerWindow $f.hwnd
-    if($null -ne $view) { return $f }
-    $null
-  }
-  $script:explorers+=@($explorer)
+  $explorer=OpenExplorer $phase
   Act ($phase+'-address-bar') $explorer ([EntryInput]::Chord(@(17,76)))
   $focus=Wait ($phase+'-address-focused') 10 {
     Need ((Foreground).hwnd -eq $explorer.hwnd) 'explorer-lost-foreground'
@@ -733,7 +769,7 @@ if(!$r.ok) { exit 1 }
 GUARDED_END = r'''
 } catch { Diagnostic $_ $script:startupStage; exit 1 }
 '''
-COMMON = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIONS + ENTRY_FUNCTIONS
+COMMON = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + ENTRY_FUNCTIONS
 SCRIPT = COMMON + ENTRY + GUARDED_END
 BACKGROUND_BODY = r'''
 try {
@@ -848,6 +884,29 @@ ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'Unauthorized
 ERROR_CATEGORIES = {'SecurityError', 'ParserError', 'PermissionDenied', 'InvalidOperation', 'NotSpecified', 'unclassified'}
 
 
+def _explorer_facts(value):
+    """Fixed primitive observations, never window titles, paths or contents."""
+    counts = ('priorWindowCount', 'observations', 'explorerForegroundObservations')
+    optional_counts = ('lastShellWindowCount', 'lastMatchingShellWindows')
+    flags = ('lastForegroundIsExplorer', 'lastForegroundWasPresent')
+    if (not isinstance(value, dict) or set(value) != {
+            'phase', 'inputStatus', 'admitted', *counts, *optional_counts, *flags}
+            or not isinstance(value.get('phase'), str)
+            or value['phase'] not in {'preflight', 'first', 'warm', 'synthetic'}
+            or not isinstance(value.get('inputStatus'), str)
+            or value['inputStatus'] not in {'not-started', 'planned', 'sent', 'unknown'}
+            or type(value.get('admitted')) is not bool
+            or any(type(value.get(key)) is not int or not 0 <= value[key] < 2**31 for key in counts)
+            or any(value.get(key) is not None and (type(value[key]) is not int or not 0 <= value[key] < 2**31)
+                   for key in optional_counts)
+            or any(value.get(key) is not None and type(value[key]) is not bool for key in flags)):
+        return False
+    return (value['explorerForegroundObservations'] <= value['observations']
+            and (value['lastMatchingShellWindows'] is None
+                 or value['lastShellWindowCount'] is not None
+                 and value['lastMatchingShellWindows'] <= value['lastShellWindowCount']))
+
+
 def _closed_diagnostics(value):
     """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
     if not isinstance(value, dict):
@@ -867,6 +926,8 @@ def _closed_diagnostics(value):
         safe['stderrCategory'] = value['stderrCategory']
     if _profile_facts(value.get('profileObservation')):
         safe['profileObservation'] = dict(value['profileObservation'])
+    if _explorer_facts(value.get('explorerAdmission')):
+        safe['explorerAdmission'] = dict(value['explorerAdmission'])
     failure = value.get('failure')
     if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
             and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
@@ -955,18 +1016,66 @@ def _invoke(source, receipt, *, timeout, input=None):
             return completed.returncode, _closed_diagnostics({**facts, 'exitCode': completed.returncode})
 
 
+def _preflight_observation(receipt, initial):
+    """Validate the exact scratch binding before projecting a partial result."""
+    try:
+        if receipt.stat().st_size > 4096:
+            return None
+        value = json.loads(receipt.read_text(encoding='utf-8-sig'))
+        if not isinstance(value, dict):
+            return None
+        stage, profile = value.get('stage'), value.get('profileObservation')
+        inputs, explorer = value.get('inputs'), value.get('explorerAdmission')
+        if (stage not in {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'}
+                or profile is not None and not _profile_facts(profile)
+                or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
+                or not isinstance(inputs, list) or len(inputs) > 1
+                or value != {**initial, 'stage': stage, 'profileObservation': profile,
+                             'inputs': inputs, 'explorerAdmission': explorer}):
+            return None
+        if inputs:
+            event = inputs[0]
+            if (not isinstance(event, dict) or set(event) != {
+                    'stage', 'status', 'atUtc', 'foregroundPid', 'foregroundStart', 'foregroundHwnd', 'count'}
+                    or event.get('stage') != 'preflight-open-explorer'
+                    or event.get('status') not in {'planned', 'sent', 'unknown'}
+                    or event.get('count') != 4 or type(event['count']) is not int
+                    or type(event.get('foregroundPid')) is not int or not 0 < event['foregroundPid'] < 2**32
+                    or type(event.get('foregroundHwnd')) is not int or not 0 < event['foregroundHwnd'] < 2**64
+                    or not isinstance(event.get('foregroundStart'), str)
+                    or not re.fullmatch(r'[1-9][0-9]{0,18}', event['foregroundStart'])
+                    or not isinstance(event.get('atUtc'), str)
+                    or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z', event['atUtc'])):
+                return None
+        return value
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _preflight_diagnostics(facts, observed):
+    facts = facts if isinstance(facts, dict) else {}
+    if observed is None:
+        return facts
+    return {**facts, 'profileObservation': observed['profileObservation'],
+            'explorerAdmission': observed['explorerAdmission']}
+
+
 def preflight() -> dict:
-    """Exercise the same no-input observations before installing anything.
+    """Exercise shared observations and one guarded Win+E before installation.
 
     Shared Desktop/Foreground/Shell readers observe the current signed-in session
     and Explorer window handles. The same BoundFiles check reads two owned benign
     files against independently computed Python hashes. The native profile reader
     observes one owned empty scratch directory, so owner/handle/API refusals fail
-    before installation. No input, native activation or host observation occurs;
-    installed files and native registration are not available yet.
+    before installation. The same guarded Explorer admission used by Launch then
+    opens one new Explorer window, without activating a shortcut or native app.
+    That window belongs to the disposable guest lifecycle, not a cleanup claim.
+    Installed files and native registration are not available yet.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
+        raise RuntimeError("Explorer preflight input requires the disposable hosted desktop")
     program = HEADER + DIAGNOSTICS + PERSISTENCE + r'''
 try {
   $script:startupStage='syntax'
@@ -978,7 +1087,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Desktop
@@ -991,6 +1100,7 @@ $facts=[EntryInput+ProfileFacts]::new()
 try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
 finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
+[void](OpenExplorer 'preflight')
 Stage 'startup-ready'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
@@ -1021,6 +1131,7 @@ Stage 'startup-ready'
         normalization = {'spellingChanged': str(profile) != str(lexical_profile), 'identityPreserved': True}
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'profileProbePath': str(profile), 'profileObservation': None,
+                   'inputs': [], 'explorerAdmission': None,
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1031,29 +1142,32 @@ Stage 'startup-ready'
                                   input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT,
                                                     'workspaceScript': WORKSPACE_SCRIPT}).encode())
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise PreflightFailure(getattr(error, 'entry_diagnostics', None)) from None
-        try:
-            if receipt.stat().st_size > 4096:
-                raise ValueError('Oversized startup receipt')
-            observed = json.loads(receipt.read_text(encoding='utf-8-sig'))
-        except (OSError, ValueError):
-            observed = None
+            facts = getattr(error, 'entry_diagnostics', {})
+            raise PreflightFailure(_preflight_diagnostics(facts, _preflight_observation(receipt, initial))) from None
+        observed = _preflight_observation(receipt, initial)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
+        explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         if (code != 0 or 'failure' in facts or not _profile(profile_facts)
                 or profile_facts.get('disposition') != 'empty'
-                or observed != {**initial, 'stage': 'startup-ready', 'profileObservation': profile_facts}):
-            if (isinstance(observed, dict) and observed.get('stage') in {'not-started', 'startup-ready'}
-                    and observed == {**initial, 'stage': observed['stage'], 'profileObservation': profile_facts}):
-                facts = {**facts, 'profileObservation': profile_facts}
-            raise PreflightFailure(facts)
+                or observed['stage'] != 'startup-ready' or not _explorer_facts(explorer)
+                or explorer['inputStatus'] != 'sent' or explorer['admitted'] is not True
+                or explorer['observations'] < 1 or explorer['explorerForegroundObservations'] < 1
+                or explorer['lastForegroundIsExplorer'] is not True
+                or explorer['lastForegroundWasPresent'] is not False
+                or explorer['lastMatchingShellWindows'] != 1
+                or len(observed['inputs']) != 1 or observed['inputs'][0]['status'] != 'sent'):
+            raise PreflightFailure(_preflight_diagnostics(facts, observed))
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
             'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
             'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
             "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
             'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
             'profileProbeNormalization': normalization,
+            'desktopInputVerified': True, 'explorerAdmission': explorer,
+            'explorerWindowRetainedForGuestTeardown': True,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
-            "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
+            "scope": "shared startup/owned-file/directory checks and one guarded Win+E opening Explorer before install; "
+                     "desktop input availability only, no app launch; Explorer window belongs to disposable guest lifecycle"}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:
@@ -1251,7 +1365,7 @@ def _binding(shortcut, executable, session, receipt):
 
 def _initial(binding, purpose):
     return {"schema": 1, "binding": binding, "scope": SCOPE, 'purpose': purpose, "ok": False,
-              "stage": "not-started", "inputs": [], "native": None, "first": None, "warm": None,
+              "stage": "not-started", "inputs": [], 'explorerAdmission': None, "native": None, "first": None, "warm": None,
               'background': None, 'backgroundVerified': False,
               'baseline': None, 'baselineObservation': None, 'firstLaunchedAfter': None,
               'profile': None, 'profileObservation': None,
@@ -1390,7 +1504,7 @@ def workspace_self_test(shortcut: Path, executable: Path, session: int, receipt:
                        argument='--workspace-self-test', workingDirectory=str(executable.parent))
         result = {'schema': 1, 'binding': binding, 'purpose': 'workspace-self-test', 'scope': WORKSPACE_SCOPE,
                   'scriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
-                  'ok': False, 'stage': 'not-started', 'inputs': [], 'native': None, 'foreground': None,
+                  'ok': False, 'stage': 'not-started', 'inputs': [], 'explorerAdmission': None, 'native': None, 'foreground': None,
                   'launchedAfter': None, 'exited': False, 'exitCode': None, 'shortcutRemoved': False,
                   'failureKind': None, 'failureStage': None, 'failureHResult': None,
                   'explorerWindowsRetainedForGuestTeardown': []}
