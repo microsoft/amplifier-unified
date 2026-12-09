@@ -64,6 +64,10 @@ SESSION_READS = {
 
 
 def guard_action(service, action, args, origin, caller):
+    from .conversation_library import SHARE_ACTIONS
+    if action in SHARE_ACTIONS:
+        service.conversation_library.guard(action, args, origin, caller)
+        return
     key = SESSION_READS.get(action)
     if key is None or origin in {'ui', 'user'} and 'scope' not in args:
         return

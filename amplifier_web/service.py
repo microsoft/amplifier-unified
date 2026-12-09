@@ -2869,6 +2869,7 @@ class AppService:
         if action == 'session.sharePreview':
             from .conversation_export import messages, snapshot
             async with self.lock:
+                self.conversation_library.guard(action, args, origin, caller_session_id)
                 previous = self.db.execute('SELECT fingerprint,receipt FROM commands WHERE id=?', (command_id,)).fetchone() if command_id else None
                 if previous:
                     if previous[0] != fingerprint:
@@ -2961,6 +2962,7 @@ class AppService:
                 raise AppError(str(exc), 409) from None
         pending = []
         async with self.shell.action_lock(self.lock, action, args, command_id), AsyncExitStack() as recovery_boundary:
+            self.conversation_library.guard(action, args, origin, caller_session_id)
             if action.startswith('question.attachment.'):
                 self.questions.attachment_scope(args, origin)
             if action == 'session.select' and 'peerPreview' in args:
@@ -3146,7 +3148,8 @@ class AppService:
                 self.state['instanceBranding'] = diagnostic_result
             elif action in LIBRARY_ACTIONS:
                 try:
-                    diagnostic_result = self.conversation_library.perform(action, args, prepared_share)
+                    diagnostic_result = self.conversation_library.perform(
+                        action, args, prepared_share, origin=origin, caller=caller_session_id)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from exc
             elif action == 'diagnostics.export':
@@ -6713,7 +6716,11 @@ class AppService:
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Publishing actions must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
-            if args['action'] in {'canvas.show','smartTools.call','smartTools.open','runtime.dependencies','session.sharePreview','session.shareList'}:
+            if args['action'] in {'session.sharePreview', 'session.shareList'}:
+                if action_args.get('sessionId', session_id) != session_id:
+                    raise AppError('Shares must target the calling conversation.', 409)
+                action_args['sessionId'] = session_id
+            if args['action'] in {'canvas.show','smartTools.call','smartTools.open','runtime.dependencies'}:
                 action_args.setdefault('sessionId',session_id)
             if args['action'] in {'session.export', 'session.exportDeliver', 'feedback.excerpt.review', 'feedback.excerpt.stage'}:
                 if action_args.get('id', session_id) != session_id:

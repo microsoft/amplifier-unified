@@ -236,3 +236,106 @@ async def test_denied_dispatch_does_not_admit_dormant_target(app, monkeypatch):
     with pytest.raises(AppError, match='scope'):
         await app.app_bridge('dispatch', {'action':'session.inspect','args':{'id':other['id']}}, owner['id'])
     assert [row['id'] for row in app.state['sessions']] == [owner['id']]
+
+
+SHARE_ACTIONS = ['session.sharePreview', 'session.shareList', 'session.shareRead',
+                 'session.shareCreate', 'session.shareRevoke']
+
+
+def share_args(name, preview):
+    if name in {'session.sharePreview', 'session.shareList'}:
+        return {'sessionId': preview['sessionId']}
+    args = {'id': preview['id']}
+    if name == 'session.shareCreate':
+        args.update(contentHash=preview['contentHash'], visibility='anyone_with_link')
+    return args
+
+
+@pytest.mark.parametrize('name', SHARE_ACTIONS)
+@pytest.mark.parametrize('target', [1, 2], ids=['same-workspace', 'other-workspace'])
+@pytest.mark.parametrize('route', ['bridge', 'dispatch'])
+async def test_agent_share_actions_keep_the_calling_owner(app, monkeypatch, name, target, route):
+    owner = app.state['sessions'][0]
+    peer = app.state['sessions'][target]
+    preview = (await app.dispatch('session.sharePreview', {'sessionId': peer['id']}))['result']
+    before = app.db.execute('SELECT id,token,value FROM conversation_shares').fetchall()
+    app._save()
+    app.state['sessions'] = [owner]
+    monkeypatch.setattr(app, '_admit_session', lambda *a, **kw: pytest.fail('share read admitted another owner'))
+    args = share_args(name, preview)
+    with pytest.raises(AppError) as refused:
+        if route == 'bridge':
+            await action(app, name, args)
+        else:
+            await app.dispatch(name, args, origin='agent', caller_session_id=owner['id'])
+    assert refused.value.status in {403, 409}
+    assert app.db.execute('SELECT id,token,value FROM conversation_shares').fetchall() == before
+    assert app.state['selectedSessionId'] == owner['id']
+    assert not app.runtime.sent
+
+
+@pytest.mark.parametrize('name', SHARE_ACTIONS)
+async def test_agent_share_actions_require_a_current_caller(app, name):
+    owner = app.state['sessions'][0]
+    preview = (await app.dispatch('session.sharePreview', {'sessionId': owner['id']}))['result']
+    with pytest.raises(AppError) as refused:
+        await app.dispatch(name, share_args(name, preview), origin='agent')
+    assert refused.value.status == 403
+
+
+@pytest.mark.parametrize('name', ['session.shareRead', 'session.shareCreate', 'session.shareRevoke'])
+async def test_agent_share_actions_report_unavailable_snapshots(app, name):
+    args = share_args(name, {'id': 'missing-snapshot', 'contentHash': '0' * 64})
+    with pytest.raises(AppError, match='Snapshot is unavailable') as refused:
+        await action(app, name, args)
+    assert refused.value.status == 404
+
+
+async def test_agent_share_round_trip_keeps_ui_selection_and_pages(app):
+    owner, _, other = app.state['sessions']
+    app.state['selectedSessionId'] = other['id']
+    preview = (await action(app, 'session.sharePreview', {}))['result']
+    assert preview['sessionId'] == owner['id'] and preview['status'] == 'preview'
+    page = (await action(app, 'session.shareRead', {'id': preview['id'], 'limit': 10}))['result']
+    assert page['text'] == preview['text'][:10] and page['nextOffset'] == 10
+    shared = (await action(app, 'session.shareCreate', share_args('session.shareCreate', preview)))['result']
+    token = shared['path'].split('/')[-1]
+    assert app.conversation_library.public_snapshot(token)
+    listed = (await action(app, 'session.shareList', {}))['result']
+    assert [row['id'] for row in listed['items']] == [preview['id']]
+    await action(app, 'session.shareRevoke', {'id': preview['id']})
+    assert app.conversation_library.public_snapshot(token) is None
+    assert app.state['selectedSessionId'] == other['id']
+    assert not app.runtime.sent
+
+
+@pytest.mark.parametrize('name', SHARE_ACTIONS)
+async def test_share_retry_rechecks_current_owner_after_lock_wait(app, name):
+    owner = app.state['sessions'][0]
+    preview = (await action(app, 'session.sharePreview', {}))['result']
+    args = share_args(name, preview)
+    async def invoke():
+        return await app.dispatch(name, args, origin='agent', caller_session_id=owner['id'],
+                                  command_id='share-retry', include_state=False)
+    await invoke()
+    async with app.lock:
+        pending = asyncio.create_task(invoke())
+        await asyncio.sleep(0)
+        assert not pending.done()
+        owner['_deleting'] = True
+    try:
+        with pytest.raises(AppError, match='being deleted'):
+            await pending
+    finally:
+        owner.pop('_deleting', None)
+
+
+async def test_user_share_actions_keep_explicit_library_selection(app):
+    owner, _, other = app.state['sessions']
+    preview = (await app.dispatch('session.sharePreview', {'sessionId': other['id']}))['result']
+    assert (await app.dispatch('session.shareRead', {'id': preview['id']}))['result']['text'] == preview['text']
+    shared = (await app.dispatch('session.shareCreate', share_args('session.shareCreate', preview)))['result']
+    assert shared['status'] == 'shared'
+    assert (await app.dispatch('session.shareList', {'sessionId': other['id']}))['result']['items'][0]['id'] == preview['id']
+    assert (await app.dispatch('session.shareRevoke', {'id': preview['id']}))['result']['status'] == 'revoked'
+    assert app.state['selectedSessionId'] == owner['id']

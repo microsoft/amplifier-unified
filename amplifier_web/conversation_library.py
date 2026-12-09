@@ -9,6 +9,10 @@ import time
 import uuid
 
 
+SHARE_ACTIONS = {'session.sharePreview', 'session.shareList', 'session.shareRead',
+                 'session.shareCreate', 'session.shareRevoke'}
+
+
 def definitions(schema, string):
     identity = string(200)
     ids = {'type': 'array', 'maxItems': 10000, 'uniqueItems': True, 'items': identity}
@@ -65,6 +69,28 @@ class ConversationLibrary:
             raise ValueError('Snapshot is unavailable.')
         return row[0], json.loads(row[1])
 
+    def guard(self, action, args, origin, caller):
+        if action not in SHARE_ACTIONS or origin in {'ui', 'user'}:
+            return
+        from .errors import AppError
+        from .owned_history import metadata
+        if not caller:
+            raise AppError('Shares require a registered calling conversation.', 403)
+        source = metadata(self.service, caller)
+        if action in {'session.sharePreview', 'session.shareList'}:
+            owner = args.get('sessionId') or caller
+        else:
+            try:
+                _, row = self.snapshot(args['id'])
+            except ValueError as exc:
+                raise AppError(str(exc), 404) from None
+            owner = row['sessionId']
+        # Snapshot IDs retain their source owner. History read scope does not
+        # grant another conversation's share-management authority.
+        target = metadata(self.service, owner)
+        if source['id'] != target['id'] or source['workspace'] != target['workspace']:
+            raise AppError('Shares must target the calling conversation.', 403)
+
     def save(self, row, token=None):
         self.service.db.execute('INSERT OR REPLACE INTO conversation_shares VALUES (?,?,?,?,?)',
             (row['id'], token, row['sessionId'], row['createdAt'], json.dumps(row)))
@@ -77,7 +103,8 @@ class ConversationLibrary:
             result['path'] = '/share/' + token
         return result
 
-    def perform(self, action, args, prepared=None):
+    def perform(self, action, args, prepared=None, *, origin, caller):
+        self.guard(action, args, origin, caller)
         state, db = self.service.state, self.service.db
         value = organization(state)
         if action == 'session.markUnread':
