@@ -186,7 +186,7 @@ RECORDED = {'id': '9fc14bcae44f428f93fc8399421b7cb2', 'attemptId': 'b1766b6a409c
                       'elapsedMs': 16757, 'profileIndex': 3}}
 SETUP_RECORD = {'setupRecord': True, 'packageCount': 5}
 COULD_NOT_FINISH = 'Update could not finish'
-NO_OUTCOME = 'The prior attempt has no applicable verified outcome. Current installation is retained; inspect diagnostics before retrying.'
+NO_OUTCOME = 'The update did not finish. Your current installation is kept. Check for updates to try again.'
 # The record keeps its own text. The missing connection is named after it, because a retry cannot start without one.
 NAMES_CONNECTION = ' No AI connection is set up yet. A component update starts only after you set one up in Settings.'
 
@@ -222,30 +222,27 @@ TODAY = {'no connection': NEEDED, 'connected': CONNECTED, 'other profile': OTHER
 
 @pytest.mark.parametrize('today', TODAY)
 @pytest.mark.parametrize('case', FAILURES)
-def test_an_earlier_failure_record_is_not_reclassified(case, today):
-    """A record cannot prove that only a connection was missing.
-
-    The refusal that releases before this rule recorded named no reason and covered every
-    incomplete selected profile. So no record becomes "waiting", whatever today's settings are.
-    """
+def test_an_earlier_failure_stays_in_history_while_current_connection_state_is_reported(case, today):
+    """Today's status does not reinterpret or require acknowledgment of old refusals."""
     state = recorded(FAILURES[case])
     before = copy.deepcopy(state)
     result = health.current(state, SETUP_RECORD, connection=TODAY[today])
-    assert result['actionRequired'] and result['title'] == COULD_NOT_FINISH
+    assert result['status'] == 'current' and not result['actionRequired']
+    assert 'selectedFailure' not in result
     assert state == before
-    # New components and no connection: the record keeps its priority over the waiting state.
+    # New components and no connection: the existing first-connection guard owns admission.
     available = health.current(checked(diagnostics=state['diagnostics']), SETUP_RECORD, connection=NEEDED)
-    assert available['actionRequired'] and available['title'] == COULD_NOT_FINISH
+    assert available == WAITING
 
 
-def test_the_record_of_0987_reads_as_the_clean_room_showed_it():
-    result = health.current(recorded(), SETUP_RECORD, connection=NEEDED)
+def test_a_current_failure_names_its_own_cause_and_the_current_connection_need():
+    result = health.current(recorded(phase='error'), SETUP_RECORD, connection=NEEDED)
     assert (result['title'], result['detail'], result['actionRequired']) == (
         COULD_NOT_FINISH, NO_OUTCOME + NAMES_CONNECTION, True)
     # With a connection the record reads exactly as that clean room showed it.
-    assert health.current(recorded(), SETUP_RECORD, connection=CONNECTED)['detail'] == NO_OUTCOME
+    assert health.current(recorded(phase='error'), SETUP_RECORD, connection=CONNECTED)['detail'] == NO_OUTCOME
     # A refusal that this release names carries its guidance.
-    named = health.current(recorded(NAMED), SETUP_RECORD, connection=OTHER_PROFILE)
+    named = health.current(recorded(NAMED, phase='error'), SETUP_RECORD, connection=OTHER_PROFILE)
     assert named['detail'] == failure_guidance(NAMED)
     assert named['detail'].startswith('This update needs an AI connection')
 
@@ -262,10 +259,11 @@ def test_a_later_completed_component_update_makes_the_record_history():
         plain = health.current(state, completed, connection=CONNECTED)
         assert (plain['status'], plain['title'], plain['actionRequired']) == ('current', 'You\u2019re up to date', False)
         assert state == before
-        # A qualification that predates the failure does not cover it.
+        # The installed qualification does not need to postdate every old
+        # candidate failure; it proves this installation, not those attempts.
         earlier = {**completed, 'startedAt': RECORDED['at'] - 120, 'qualifiedAt': RECORDED['at'] - 90,
                    'verifiedAt': RECORDED['at'] - 60}
-        assert health.current(state, earlier, connection=CONNECTED)['title'] == COULD_NOT_FINISH
+        assert health.current(state, earlier, connection=CONNECTED)['status'] == 'current'
 
 
 def test_unreadable_settings_make_no_claim(tmp_path):
@@ -361,7 +359,7 @@ def no_attempt(manager):
     releases = manager.directory / 'releases'
     assert manager.stages == []
     assert not releases.exists() or not list(releases.iterdir())
-    assert 'lastFailure' not in diagnostics and diagnostics['activeFailures'] == {}
+    assert 'lastFailure' not in diagnostics and not diagnostics.get('activeFailures')
     assert not [event for event in diagnostics['events'] if event['status'] in {'failed', 'interrupted'}]
     assert not [event for event in diagnostics['events'] if event['kind'] == 'ecosystem']
     assert 'retry' not in diagnostics.get('batch', {}) and 'componentPreparation' not in diagnostics
@@ -408,10 +406,11 @@ async def test_update_starts_by_itself_after_the_first_connection(manager):
     assert (failure['phase'], failure['status'], failure['errorType']) == ('ecosystem-validation', 'failed', 'TimeoutError')
     state = manager.service.state['updates']
     assert state['phase'] == 'error' and state['currentStatus']['title'] == COULD_NOT_FINISH
-    # The same connection removed again: the failed stage stays reported.
+    # A later successful check reports today's absent connection; the failed stage stays in the log.
     manager.save({})
     await manager.check()
-    assert manager.service.state['updates']['currentStatus']['title'] == COULD_NOT_FINISH
+    assert manager.service.state['updates']['currentStatus'] == WAITING
+    assert manager.diagnostics.state['lastFailure'] == failure
 
 
 async def test_the_persons_update_after_the_first_connection_checks_again(manager):
@@ -538,7 +537,7 @@ async def test_an_installation_with_the_old_record_keeps_it_and_updates_after_a_
                        lastFailure=copy.deepcopy(RECORDED),
                        batch={'attemptId': RECORDED['attemptId'], 'kind': 'ecosystem',
                               'retry': {'inputKey': 'recorded-inputs', 'mode': 'changed-inputs'}})
-    manager.diagnostics._track_failure(copy.deepcopy(RECORDED))
+    diagnostics['activeFailures'] = recorded()['diagnostics']['activeFailures']
     history = copy.deepcopy(diagnostics['activeFailures'])
     assert len(history) == 1
     # A later complete check and the verified setup inventory describe today's
@@ -552,11 +551,11 @@ async def test_an_installation_with_the_old_record_keeps_it_and_updates_after_a_
     assert 'qualified' not in state['currentStatus']['detail']
     assert update_attention(manager.service.state) == []
     assert diagnostics['activeFailures'] == history and manager.stages == []
-    # New components and still no connection: no attempt starts, and the record keeps its priority.
+    # New components and still no connection: no attempt starts, and the old record stays history.
     manager.installed = 'a' * 40
     await manager.check()
     await manager.tick()
-    assert manager.stages == [] and state['currentStatus']['title'] == COULD_NOT_FINISH
+    assert manager.stages == [] and state['currentStatus'] == WAITING
     # After the first connection the update starts by itself: the saved witness of the old inputs does not hold it.
     manager.save(providers(PROVIDER))
     await manager.tick()
@@ -581,12 +580,15 @@ async def test_a_selection_with_its_own_providers_is_qualified_and_its_refusal_i
                         'Nothing was changed. Set up an AI connection in Settings, then update again.')
     assert state['phase'] == 'error' and state['error'] == guidance
     assert (state['currentStatus']['title'], state['currentStatus']['detail']) == (COULD_NOT_FINISH, guidance)
-    # Unchanged inputs are not tried again by the owner; the record stays a failure after a check.
+    # A new check can offer an update, but unchanged inputs are not retried
+    # automatically. The refusal's retry fence and original diagnostic stay.
     await manager.check()
     await manager.tick()
     assert len(manager.stages) == 1
-    assert manager.service.state['updates']['currentStatus']['title'] == COULD_NOT_FINISH
+    assert manager.service.state['updates']['currentStatus']['status'] == 'available'
+    assert manager.diagnostics.state['lastFailure'] == failure
     # Also after the person selects the app's own profile: today's settings do not reclassify that attempt.
     manager.save({})
     await manager.check()
-    assert manager.service.state['updates']['currentStatus']['title'] == COULD_NOT_FINISH
+    assert manager.service.state['updates']['currentStatus'] == WAITING
+    assert manager.diagnostics.state['lastFailure'] == failure

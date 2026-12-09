@@ -1,5 +1,6 @@
 """Installed runtime preparation reuses its qualified complete payload."""
 import asyncio
+import copy
 import json
 from types import SimpleNamespace
 
@@ -143,11 +144,11 @@ def test_packaged_setup_health_needs_current_check_and_never_authorizes_preparat
     proof = health.setup_evidence(manager)
     assert proof.get("setupRecord") is True
     failure = {"kind": "ecosystem", "status": "failed", "at": 5, "phase": "ecosystem-validation"}
-    state = {"phase": "checked", "sequence": {"stage": "complete"},
+    state = {"phase": "checked", "sequence": {"stage": "included"},
              "application": {"status": "current"}, "items": [],
              "diagnostics": {"activeFailures": {"one": {"latest": failure}}}}
-    assert health.current(state, proof)["title"] == "Update could not finish"
-    state['lastCheck'] = 10
+    assert health.current(state, proof)["status"] == "unchecked"
+    state['sequence']['stage'] = 'complete'
     current = health.current(state, proof)
     assert current['status'] == 'current' and 'qualified' not in current['detail']
     assert failure['status'] == 'failed'
@@ -155,3 +156,51 @@ def test_packaged_setup_health_needs_current_check_and_never_authorizes_preparat
     with pytest.raises(ValueError, match="verified working component generation"):
         asyncio.run(Preparation(manager, stage, []).verify_baseline())
     assert not stage.exists() and updates.active_release(tmp_path) == {}
+
+
+@pytest.mark.parametrize('inventory', ['verified', 'changed'])
+def test_current_packaged_app_has_no_incident_from_an_old_lock_or_restart_record(
+        tmp_path, monkeypatch, selection, inventory):
+    """A no-generation .142.9 installation need not review an old failed candidate.
+
+    A stale .142.7 restart receipt is not its installation authority either.
+    The existing complete-payload reader owns what is installed now.
+    """
+    from amplifier_web.attention import snapshot
+    record, calls = selection
+    record['version'] = '0.142.9'
+    failure = {'id': '1' * 32, 'attemptId': 'bc4131dddd65496aa62046cfa5ae3ea6',
+               'kind': 'ecosystem', 'phase': 'ecosystem-runtime-lock', 'status': 'failed',
+               'at': 1796741823.152479, 'exitCode': 2, 'errorType': 'CommandFailure'}
+    diagnostics = {'events': [failure], 'lastFailure': failure,
+                   'activeFailures': {'old': {'latest': failure}},
+                   'failureDispositions': [{'status': 'acknowledged-uncertainty',
+                                            'latestFailure': failure}]}
+    state = {'phase': 'checked', 'error': None, 'release': None, 'available': 0,
+             'items': [], 'sequence': {'stage': 'complete', 'install': False},
+             'application': {'current': '0.142.9', 'latest': '0.142.9', 'status': 'current',
+                             'runningRevision': record['revision'], 'revision': record['revision']},
+             'applicationResult': {'version': '0.142.7', 'revision': 'b' * 40,
+                                   'phase': 'restart-ack', 'attemptId': '2' * 32},
+             'pendingApp': None, 'pendingRelease': None, 'pendingReplacement': None,
+             'pendingRestart': None, 'drain': {'phase': 'released'}, 'diagnostics': diagnostics}
+    before = copy.deepcopy(state)
+    manager = SimpleNamespace(home=tmp_path, service=SimpleNamespace(state={'updates': state}))
+    if inventory == 'changed':
+        def changed(home):
+            raise ValueError('Selected payload changed')
+        monkeypatch.setattr(consumer_updates, 'running_qualification', changed)
+    proof = health.setup_evidence(manager)
+    manager._active_update_evidence = proof
+    health.publish(manager)
+    current = state.pop('currentStatus')
+    assert state == before and updates.active_release(tmp_path) == {}
+    assert 'selectedFailure' not in current and 'failureDisposition' not in current
+    if inventory == 'verified':
+        assert calls == [tmp_path]
+        assert current['status'] == 'current' and not current['actionRequired']
+        assert 'installed as recorded' in current['detail'] and 'qualified' not in current['detail']
+        assert snapshot({'updates': {**state, 'currentStatus': current}})['badgeUnread'] == 0
+    else:
+        assert not proof and current['status'] == 'unverified' and current['actionRequired']
+        assert current['title'] == 'Component verification is incomplete'

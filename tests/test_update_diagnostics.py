@@ -70,11 +70,10 @@ async def test_catalog_category_survives_saved_export_without_splitting_by_timin
                 "ok": False, "stage": "prepare", "decisionCatalog": {
                     "category": "timeout", "elapsedMs": elapsed, "stdoutBytes": size,
                     "stderr": "/private/credential"}})
-        groups = manager.diagnostics.state["activeFailures"]
-        assert len(groups) == 1
-        group = next(iter(groups.values()))
-        assert group["occurrences"] == 2
-        exported = event(group["latest"])
+        assert 'activeFailures' not in manager.diagnostics.state
+        originals = [row for row in manager.diagnostics.state['events'] if row['status'] == 'failed']
+        assert len(originals) == 2
+        exported = event(originals[-1])
         assert exported["probe"]["decisionCatalog"] == {
             "category": "timeout", "elapsedMs": 500, "stdoutBytes": 900}
         assert "/private" not in json.dumps(manager.diagnostics.state)

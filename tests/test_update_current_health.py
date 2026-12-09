@@ -79,17 +79,9 @@ def test_app_success_and_selected_component_attention_are_distinct(case):
         state['application'].update(current='0.100.3', runningRevision='3' * 40)
     before = copy.deepcopy(state)
     result = health.current(state, proof)
-    assert result['actionRequired'] and result['status'] != 'current'
-    if case in {'old', 'activation', 'config'}:
-        assert result['failureAttemptId'] == selected['attemptId']
-        assert result['failurePhase'] == selected['phase']
-        assert result['failureAt'] == selected['at']
-        assert result['failureKind'] == 'ecosystem'
-        assert result['selectedFailure'] == selected
-        assert result['title'] == 'Application updated; earlier component issue needs review'
-        assert '0.100.2' in result['detail'] and '2026-11-' in result['detail']
-    else:
-        assert result['title'] != 'Application updated; earlier component issue needs review'
+    assert result['status'] == ('unverified' if case == 'graph' else 'unchecked')
+    assert result['actionRequired'] is (case == 'graph')
+    assert 'selectedFailure' not in result
     if proof:
         assert result['proofLimitation']['activationUnknown'] is True
     assert state == before
@@ -110,8 +102,9 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
 def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(boundary):
     from amplifier_web.consumer_runtime import PREBUILT_UNAVAILABLE
     state, proof = acknowledged_app_with_old_component_history()
-    if boundary != 'failed-operation':
-        state['diagnostics']['activeFailures'] = {}
+    if boundary == 'failed-operation':
+        state.update(phase='error', error='A current failure.')
+        state['diagnostics']['lastFailure'] = state['diagnostics']['activeFailures']['3']['latest']
     state['items'] = [{'id': 'custom', 'kind': 'bundle / module', 'status': 'unavailable',
                        'current': 'old-qualified', 'prebuiltUnavailable': True}]
     if boundary == 'pending-replacement':
@@ -137,57 +130,6 @@ def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(
     assert state == before
 
 
-@pytest.mark.parametrize('phase', ['restart-superseded', 'restart-reconcile'])
-@pytest.mark.parametrize('case', ['verified', 'different-attempt', 'different-target', 'different-result',
-    'later-app', 'later-app-without-component-proof',
-    'missing-reconciliation', 'missing-result', 'later-failure',
-    'unordered-result', 'unknown-time', 'malformed-reconciliation', 'contradictory-target',
-    'feature-request', 'pending-restart', 'pending-replacement', 'current-error'])
-def test_current_repair_uses_its_durable_reconciliation_not_a_fabricated_restart_batch(phase, case):
-    # The readiness owner deliberately keeps the original restart failed and
-    # records current verification separately, without a completed restart-ack.
-    target, running = ('a' * 40, 'b' * 40) if phase == 'restart-superseded' else ('b' * 40, 'b' * 40)
-    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': target,
-        'kind': 'application', 'phase': 'restart-readiness', 'status': 'failed', 'at': 10,
-        'applicationExtras': []}
-    state = {'phase': 'checked', 'sequence': {'stage': 'complete'},
-        'application': {'status': 'current', 'current': '0.141.8', 'runningRevision': running},
-        'applicationResult': {'phase': phase, 'attemptId': '2' * 32, 'version': '0.141.8',
-                              'revision': running, 'verifiedAt': 21},
-        'reconciliation': {'attemptId': '2' * 32, 'version': '0.141.8', 'revision': running, 'verifiedAt': 20},
-        'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}},
-                        'events': [], 'completedBatches': []}}
-    if phase == 'restart-superseded':
-        state['reconciliation']['supersedes'] = {'version': '0.138.12', 'revision': target}
-    if case == 'different-attempt':failure['attemptId'] = '3' * 32
-    elif case == 'different-target':failure['revision'] = 'c' * 40
-    elif case == 'different-result':state['applicationResult']['revision'] = 'c' * 40
-    elif case in {'later-app', 'later-app-without-component-proof'}:
-        state['application'].update(current='0.141.24', revision='c' * 40, runningRevision='c' * 40)
-    elif case == 'missing-reconciliation':state.pop('reconciliation')
-    elif case == 'missing-result':state.pop('applicationResult')
-    elif case == 'later-failure':failure['at'] = 22
-    elif case == 'unordered-result':state['applicationResult']['verifiedAt'] = 19
-    elif case == 'unknown-time':state['reconciliation']['verifiedAt'] = 'unknown'
-    elif case == 'malformed-reconciliation':state['reconciliation'] = ['unreadable']
-    elif case == 'contradictory-target':state['reconciliation']['supersedes'] = {'version': '0.141.9', 'revision': target}
-    elif case == 'feature-request':failure['applicationExtras'] = ['decisions-jev']
-    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
-    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
-    elif case == 'current-error':state['error'] = 'A current operation failed.'
-    before = copy.deepcopy(state)
-    proof = {} if case == 'later-app-without-component-proof' else {'setupRecord': True, 'packageCount': 3}
-    value = health.current(state, proof)
-    assert (value['status'] == 'current') is (case in {'verified', 'later-app'})
-    assert value['actionRequired'] is (case not in {'verified', 'later-app'})
-    if case in {'later-app', 'later-app-without-component-proof'}:
-        assert 'selectedFailure' not in value
-        assert 'restart was verified' not in value['detail']
-    if case == 'later-app-without-component-proof':
-        assert value['status'] == 'unverified'
-        assert value['title'] == 'Component verification is incomplete'
-    assert state == before and not state['diagnostics']['completedBatches']
-    assert failure['status'] == 'failed'
 
 
 async def test_setup_health_reuses_the_checked_configuration_witness_before_retiring_old_attention(
@@ -212,7 +154,8 @@ async def test_setup_health_reuses_the_checked_configuration_witness_before_reti
     assert health.projection(manager)['status'] == 'unchecked'
     failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-validation', 'at': 5}
     state['diagnostics'] = {'lastFailure': failure}
-    assert health.projection(manager)['selectedFailure'] == failure
+    assert health.projection(manager)['status'] == 'unchecked'
+    assert 'selectedFailure' not in health.projection(manager)
     # An ordinary fresh check restamps this exact witness; no generation or
     # provider call is needed to establish which desired settings were checked.
     manager.inventory[0]['appSelection'] = app_selection(setup_record.home)['witness']
@@ -220,71 +163,6 @@ async def test_setup_health_reuses_the_checked_configuration_witness_before_reti
     assert health.projection(manager)['status'] == 'current'
 
 
-@pytest.mark.parametrize('case', [
-    'withdrawn', 'post-check-idle', 'component-installed',
-    'attempt', 'revision', 'drain-attempt', 'waiting', 'installed',
-    'missing-drain', 'current-target', 'check-failed', 'check-revision',
-    'missing-check-revision', 'not-checked', 'current-error', 'interrupted',
-    'install-failure', 'component-failure', 'other-failure', 'missing-components',
-    'pending-app', 'pending-restart', 'pending-replacement',
-])
-def test_withdrawn_application_attempt_is_history_not_current_install_verification(case):
-    # A normal manual upgrade has no updater restart-ack for its new payload.
-    # The old wait ended through its owner, then an ordinary check found the
-    # running replacement current. Neither fact rewrites the failed attempt.
-    failure = {'id': 'f' * 32, 'attemptId': 'a' * 32, 'revision': 'b' * 40,
-               'kind': 'application', 'phase': 'background-update', 'status': 'failed',
-               'errorType': 'Exception', 'at': 20, 'applicationExtras': []}
-    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
-             'sequence': {'stage': 'complete', 'install': False},
-             'application': {'status': 'current', 'current': '0.140.2',
-                             'revision': 'c' * 40, 'runningRevision': 'c' * 40},
-             'applicationResult': {'phase': 'restart-ack', 'attemptId': 'd' * 32,
-                                   'revision': 'e' * 40, 'version': '0.140.0'},
-             'drain': {'phase': 'released', 'result': 'withdrawn', 'attemptId': 'a' * 32,
-                       'target': {'attemptId': 'a' * 32, 'revision': 'b' * 40}},
-             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
-    evidence = {'generation': '1' * 32, 'startedAt': 10, 'verifiedAt': 11, 'packages': set()}
-    if case == 'attempt':failure['attemptId'] = '2' * 32
-    elif case == 'revision':failure['revision'] = '2' * 40
-    elif case == 'drain-attempt':state['drain']['attemptId'] = '2' * 32
-    elif case == 'waiting':state['drain']['phase'] = 'waiting'
-    elif case == 'installed':state['drain']['result'] = 'installed'
-    elif case == 'missing-drain':state.pop('drain')
-    elif case == 'current-target':state['application'].update(revision='b' * 40, runningRevision='b' * 40)
-    elif case == 'check-failed':state['application']['status'] = 'check_failed'
-    elif case == 'check-revision':state['application']['revision'] = '2' * 40
-    elif case == 'missing-check-revision':state['application'].pop('revision')
-    elif case == 'not-checked':state['application']['status'] = 'not_checked'
-    elif case == 'post-check-idle':state['phase'] = 'idle'
-    elif case == 'component-installed':state['phase'] = 'installed'
-    elif case == 'current-error':state['error'] = 'A current operation failed.'
-    elif case == 'interrupted':failure['status'] = 'interrupted'
-    elif case == 'install-failure':failure['phase'] = 'replacement-install'
-    elif case == 'component-failure':failure['kind'] = 'ecosystem'
-    elif case == 'other-failure':
-        state['diagnostics']['activeFailures']['component'] = {'latest': {
-            'id': '3' * 32, 'attemptId': '4' * 32, 'kind': 'ecosystem',
-            'phase': 'ecosystem-validation', 'status': 'failed', 'at': 30}}
-    elif case == 'missing-components':evidence = {}
-    elif case == 'pending-app':state['pendingApp'] = {'revision': '5' * 40}
-    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
-    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
-    before = copy.deepcopy(state)
-    value = health.current(state, evidence)
-    settled = case in {'withdrawn', 'post-check-idle', 'component-installed'}
-    assert (value['status'] == 'current') is settled
-    if settled:
-        assert not value['actionRequired'] and 'selectedFailure' not in value
-        assert not any(item['id'] == 'updates:current' for item in snapshot({
-            'updates': {**state, 'currentStatus': value}})['items'])
-    elif case == 'other-failure':
-        assert value['failureKind'] == 'ecosystem' and value['failureAttemptId'] == '4' * 32
-    elif case == 'missing-components':
-        assert value['status'] == 'unverified' and value['actionRequired']
-    elif case not in {'pending-app', 'pending-restart', 'pending-replacement'}:
-        assert value['actionRequired'] and value['failureAttemptId'] == failure['attemptId']
-    assert state == before
 
 
 @pytest.mark.parametrize('failed_phase', [
@@ -357,15 +235,18 @@ def test_candidate_history_does_not_hide_an_unresolved_or_uncertain_outcome(case
     else:failure['phase'] = case
     before = copy.deepcopy(state)
     value = health.current(state, evidence)
-    assert value['status'] != 'current'
     if case in {'pending-replacement', 'missing-components'}:
         assert value['status'] == 'unverified'
     elif case == 'pending-app':
         assert value['status'] == 'waiting'
     elif case == 'working':
         assert value['status'] == 'working'
-    else:
+    elif case in {'error', 'interrupted-state', 'failed-check', 'pending-restart'}:
         assert value['actionRequired']
+    elif case == 'unchecked':
+        assert value['status'] == 'unchecked'
+    else:
+        assert value['status'] == 'current' and 'selectedFailure' not in value
     assert state == before
 
 
@@ -375,7 +256,7 @@ def test_current_app_revision_does_not_prove_failed_optional_features(extras):
                'kind': 'application', 'phase': 'candidate-dependencies', 'status': 'failed', 'at': 10}
     if extras is not None:
         failure['applicationExtras'] = extras
-    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+    state = {'phase': 'error', 'error': 'The requested feature was not installed.', 'available': 0, 'items': [],
              'sequence': {'stage': 'complete'},
              'application': {'status': 'current', 'revision': 'b' * 40, 'runningRevision': 'b' * 40},
              'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}}}}
@@ -457,8 +338,11 @@ def test_current_unknown_or_new_problem_is_not_hidden_by_old_success(tmp_path,mo
     elif case=='app-unverified':u['pendingReplacement']={'unqualified':True}
     elif case=='rollback':u['pendingRollback']='c'*32;u['phase']='error';u['error']='Rollback not confirmed'
     status=health.current(u,health.active_evidence(m))
-    assert status['status']!='current'
-    if case not in {'partial','staged','unknown-activation'}:assert status['actionRequired']
+    if case in {'newer', 'unrelated-domain'}:
+        assert status['status']=='current' and not status['actionRequired']
+    else:
+        assert status['status']!='current'
+        if case not in {'partial','staged','unknown-activation'}:assert status['actionRequired']
 
 
 def test_render_projection_does_no_filesystem_work_and_config_revision_invalidates(tmp_path,monkeypatch):
@@ -634,124 +518,10 @@ def test_later_complete_verified_graph_is_current_for_older_preparation_failures
     assert m.diagnostics.state==before
 
 
-@pytest.mark.parametrize('case',['covered','unknown-features','missing-feature','retired-feature','newer','later-installation'])
-def test_application_result_covers_old_generic_candidate_failure_with_completed_scope(case):
-    u={'phase':'checked','sequence':{'stage':'complete'},'application':{'status':'current','current':'0.60.1','runningRevision':'a'*40},
-       'applicationResult':{'phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'version':'0.60.1','verifiedAt':30},
-       'diagnostics':{'completedBatches':[{'kind':'application','phase':'restart-ack','attemptId':'a'*32,'revision':'a'*40,'startedAt':20,'completedAt':31,'applicationExtras':['decisions-jev']}],
-         'activeFailures':{'old':{'latest':{'kind':'application','status':'failed','phase':'candidate-install','at':10,'applicationExtras':[]}}}}}
-    failure=u['diagnostics']['activeFailures']['old']['latest']
-    if case=='unknown-features':failure.pop('applicationExtras')
-    elif case=='missing-feature':failure['applicationExtras']=['tui']
-    elif case=='retired-feature':u['diagnostics']['completedBatches'][0]['applicationExtras']=['managed-browser']
-    elif case=='newer':failure['at']=32
-    elif case=='later-installation':u['application'].update(current='0.60.2',runningRevision='b'*40)
-    value=health.current(u,{'generation':'c'*32,'startedAt':20,'verifiedAt':31,'packages':{'example'}})
-    assert (value['status']=='current')==(case in {'covered','later-installation'})
 
 
-@pytest.mark.parametrize('case', [
-    'external-installation', 'wrong-attempt', 'wrong-revision', 'missing-batch',
-    'missing-result-attempt', 'invalid-result-version', 'invalid-result-revision',
-    'unconfirmed-restart', 'completion-order', 'later-failure', 'during-completion',
-    'unknown-features', 'uncovered-feature', 'current-error', 'interrupted',
-    'pending-restart', 'pending-replacement', 'pending-app',
-    'component-failure', 'missing-component-proof',
-])
-def test_external_installation_keeps_only_proven_earlier_application_failures_in_history(case):
-    # Spark-2: an older update completed after a background failure. External
-    # setup later changed the running app, without changing that original result.
-    failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'revision': 'a' * 40,
-               'kind': 'application', 'phase': 'background-update', 'status': 'failed',
-               'at': 10, 'applicationExtras': []}
-    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
-             'sequence': {'stage': 'complete', 'install': False},
-             'application': {'status': 'current', 'current': '0.141.4',
-                             'revision': 'c' * 40, 'runningRevision': 'c' * 40},
-             'applicationResult': {'phase': 'restart-ack', 'attemptId': '3' * 32,
-                 'revision': 'b' * 40, 'version': '0.141.2', 'verifiedAt': 30},
-             'diagnostics': {'lastFailure': failure, 'activeFailures': {'old': {'latest': failure}},
-                 'completedBatches': [{'kind': 'application', 'phase': 'restart-ack',
-                     'attemptId': '3' * 32, 'revision': 'b' * 40,
-                     'startedAt': 20, 'completedAt': 31, 'applicationExtras': []}]}}
-    evidence = {'generation': '4' * 32, 'startedAt': 1, 'verifiedAt': 2, 'packages': set()}
-    batch = state['diagnostics']['completedBatches'][0]
-    if case == 'wrong-attempt':batch['attemptId'] = '5' * 32
-    elif case == 'wrong-revision':batch['revision'] = 'd' * 40
-    elif case == 'missing-batch':state['diagnostics']['completedBatches'] = []
-    elif case == 'missing-result-attempt':state['applicationResult'].pop('attemptId')
-    elif case == 'invalid-result-version':state['applicationResult']['version'] = 'unknown'
-    elif case == 'invalid-result-revision':
-        state['applicationResult']['revision'] = batch['revision'] = 'unknown'
-    elif case == 'unconfirmed-restart':state['applicationResult']['phase'] = 'restart-request'
-    elif case == 'completion-order':batch['completedAt'] = 29
-    elif case == 'later-failure':failure['at'] = 32
-    elif case == 'during-completion':failure['at'] = 25
-    elif case == 'unknown-features':failure.pop('applicationExtras')
-    elif case == 'uncovered-feature':failure['applicationExtras'] = ['tui']
-    elif case == 'current-error':state['error'] = 'A current operation failed.'
-    elif case == 'interrupted':state['phase'] = 'interrupted'
-    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
-    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
-    elif case == 'pending-app':state['pendingApp'] = {'revision': 'd' * 40}
-    elif case == 'component-failure':failure.update(kind='ecosystem', phase='ecosystem-activation')
-    elif case == 'missing-component-proof':evidence = {}
-    before = copy.deepcopy(state)
-    value = health.current(state, evidence)
-    assert (value['status'] == 'current') is (case == 'external-installation')
-    if case == 'external-installation':
-        assert not value['actionRequired'] and 'selectedFailure' not in value
-        assert 'restart was verified' not in value['detail']
-        assert not any(item['id'] == 'updates:current' for item in snapshot({
-            'updates': {**state, 'currentStatus': value}})['items'])
-    elif case == 'missing-component-proof':
-        assert value['status'] == 'unverified' and 'selectedFailure' not in value
-    elif case not in {'pending-app', 'pending-restart', 'pending-replacement'}:
-        assert value['actionRequired']
-    assert state == before
 
 
-@pytest.mark.parametrize('case', [
-    'discovery', 'restart-capability', 'missing-proof', 'wrong-proof',
-    'wrong-revision', 'wrong-version', 'unknown-extras', 'missing-feature', 'retired-feature',
-    'later', 'unknown-time', 'invalid-refusal-time', 'interrupted',
-    'candidate-install', 'activation', 'pending-replacement', 'pending-restart',
-])
-def test_verified_manual_payload_covers_only_older_pre_effect_same_scope_refusals(case):
-    failure = {'kind': 'application', 'status': 'failed', 'phase': 'target-discovery',
-               'at': 10, 'applicationExtras': []}
-    refusal = {'kind': 'application', 'status': 'failed', 'phase': 'restart-capability',
-               'at': 20, 'applicationExtras': ['decisions-jev']}
-    manual = {'phase': 'manual-handoff-reconciled', 'requestId': 'manual-current',
-              'revision': 'a' * 40, 'version': '0.76.3', 'verifiedAt': 30,
-              'refusal': refusal}
-    state = {'phase': 'installed', 'error': None, 'available': 0,
-             'application': {'status': 'current', 'current': '0.76.3', 'runningRevision': 'a' * 40},
-             'sequence': {'stage': 'complete'}, 'manualHandoff': manual,
-             'diagnostics': {'activeFailures': {'old': {'latest': failure},
-                                                 'manual': {'latest': refusal}}}}
-    verified = 'manual-current'
-    if case == 'restart-capability':failure['phase'] = 'restart-capability'
-    elif case == 'missing-proof':verified = None
-    elif case == 'wrong-proof':verified = 'other-request'
-    elif case == 'wrong-revision':manual['revision'] = 'b' * 40
-    elif case == 'wrong-version':manual['version'] = '0.76.2'
-    elif case == 'unknown-extras':failure.pop('applicationExtras')
-    elif case == 'missing-feature':failure['applicationExtras'] = ['tui']
-    elif case == 'retired-feature':refusal['applicationExtras'] = ['managed-browser']
-    elif case == 'later':failure['at'] = 21
-    elif case == 'unknown-time':failure.pop('at')
-    elif case == 'invalid-refusal-time':refusal['at'] = 31
-    elif case == 'interrupted':failure['status'] = 'interrupted'
-    elif case == 'candidate-install':failure['phase'] = 'candidate-install'
-    elif case == 'activation':failure['phase'] = 'activation'
-    elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
-    elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
-    original = copy.deepcopy(state)
-    evidence = {'generation': 'c' * 32, 'startedAt': 40, 'verifiedAt': 50, 'packages': {'example'}}
-    result = health.current(state, evidence, manual_verified=verified)
-    assert (result['status'] == 'current') == (case in {'discovery', 'restart-capability'})
-    assert state == original  # Historical failures and exact manual receipt stay byte-equivalent.
 
 
 @pytest.mark.parametrize('automatic',[True,False])
@@ -780,8 +550,8 @@ def test_custom_source_is_information_without_hiding_current_conflicts(tmp_path,
     elif case=='new-conflict':
         next(iter(u['diagnostics']['activeFailures'].values()))['latest']['at']=10**11
     m._active_update_evidence=health.active_evidence(m);health.publish(m)
-    assert u['currentStatus']['actionRequired']==(case!='local-only')
-    if case=='local-only':
+    assert u['currentStatus']['actionRequired']==(case not in {'local-only','new-conflict'})
+    if case in {'local-only','new-conflict'}:
         assert u['currentStatus']['status']=='unchecked'
         notices=snapshot(m.service.state)
         assert notices['pages'].get('updates',0)==0
@@ -813,7 +583,7 @@ def test_history_retention_is_not_activation_authority(tmp_path,monkeypatch,case
     value=health.current(u,evidence)
     if case=='legacy-event':
         assert value['status']=='current'
-    elif case in {'evicted','legacy-missing','activation-failure','outside-graph'}:
+    elif case in {'evicted','legacy-missing','activation-failure','outside-graph','newer'}:
         assert value['status']=='unchecked' and not value['actionRequired']
         assert 'activation receipt' in value['detail']
         assert evidence['activationUnknown']
@@ -878,7 +648,7 @@ async def test_changed_configuration_does_not_resurrect_a_covered_source_conflic
     await health.refresh(m)
     health.publish(m)
     status = u['currentStatus']
-    if case in {'changed', 'outside-graph'}:
+    if case in {'changed', 'outside-graph', 'newer'}:
         # The older conflict stays history, and settings with another key are no alarm.
         assert (status['status'], status['title'], status['detail']) == NEW_CHECK
         assert status['component'] is None
@@ -890,7 +660,7 @@ async def test_changed_configuration_does_not_resurrect_a_covered_source_conflic
         assert status['status'] == 'waiting'
     else:
         assert status['actionRequired'] and status['status'] != 'current'
-        assert status['title'] != 'Component verification is incomplete'
+        assert 'selectedFailure' not in status
     assert m.diagnostics.state == before
 
 
@@ -940,8 +710,8 @@ def test_explained_configuration_change_stays_neutral_during_next_revalidation(t
     before = copy.deepcopy(m.diagnostics.state)
     m.service.state['configurationRevision'] = 2
     health.publish(m)
-    assert (u['currentStatus']['title'] == 'Checking current configuration') == (case == 'quiet')
-    assert u['currentStatus']['actionRequired'] == (case != 'quiet')
+    assert (u['currentStatus']['title'] == 'Checking current configuration') == (case in {'quiet', 'newer'})
+    assert u['currentStatus']['actionRequired'] == (case not in {'quiet', 'newer'})
     assert m.diagnostics.state == before
 
 
@@ -1110,7 +880,7 @@ def test_the_states_beside_it_keep_their_text_and_their_mark(neighbour):
         'no-proof': (settled(), {}, ('unverified', 'Component verification is incomplete',
             'The active component graph or configuration could not be verified. Current components are kept. '
             'Check for updates and inspect diagnostics if this remains.'), True, 'check'),
-        'receipt-gone': (settled(), receipt_gone(), ('unchecked', 'Current components kept',
+        'receipt-gone': (settled(), receipt_gone(), ('unchecked', 'Application is up to date',
             'The installed graph matches its recorded qualification. Its older activation receipt is no longer '
             'retained, so full activation verification is unavailable. No reinstall is requested.'), False, None),
         'local-source': (settled(items=[dict(LOCAL_SOURCE)]), generation_proof(), ('unchecked', 'Custom sources kept',
@@ -1121,8 +891,7 @@ def test_the_states_beside_it_keep_their_text_and_their_mark(neighbour):
             'No newer version of the app or its components was found. The components that setup recorded are '
             'installed as recorded.'), False, None),
         'settings-equal': (settled(), generation_proof(), ('current', 'You\u2019re up to date',
-            'The current application and qualified components are ready. Earlier attempts remain in history; '
-            'configured fixed versions are kept.'), False, None),
+            'The current application and qualified components are ready.'), False, None),
         # A listed update ends the state. (The journey case below takes the row from the real inventory.)
         'a-listed-update': (settled(available=1, items=[dict(QUALIFY_ROW)]),
                             generation_proof(configurationChanged=True),
@@ -1132,12 +901,10 @@ def test_the_states_beside_it_keep_their_text_and_their_mark(neighbour):
         'not-checked': (settled(sequence={}), generation_proof(configurationChanged=True), ('unchecked',
             'Check for updates', 'The full desired component state has not been checked.'), False, 'check'),
         # A component failure after the activation is not covered by the proof, with changed settings or without.
-        'later-failure': (settled(diagnostics=component_failure(at=30)), generation_proof(configurationChanged=True),
-            ('action-required', 'Update could not finish', 'The prior attempt has no applicable verified outcome. '
-             'Current installation is retained; inspect diagnostics before retrying.'), True, 'diagnostics'),
-        'later-failure-no-proof': (settled(diagnostics=component_failure(at=30)), {},
-            ('action-required', 'Update could not finish', 'The prior attempt has no applicable verified outcome. '
-             'Current installation is retained; inspect diagnostics before retrying.'), True, 'diagnostics'),
+        'later-failure': (settled(phase='error', diagnostics=component_failure(at=30)), generation_proof(configurationChanged=True),
+            ('action-required', 'Update could not finish', 'The update did not finish. Your current installation is kept. Check for updates to try again.'), True, 'diagnostics'),
+        'later-failure-no-proof': (settled(phase='error', diagnostics=component_failure(at=30)), {},
+            ('action-required', 'Update could not finish', 'The update did not finish. Your current installation is kept. Check for updates to try again.'), True, 'diagnostics'),
     }[neighbour]
     value = health.current(state, proof)
     assert (value['status'], value['title'], value['detail']) == expected
@@ -1155,14 +922,11 @@ def test_the_states_beside_it_keep_their_text_and_their_mark(neighbour):
         assert (off['pages']['updates'], off['settingsUnread']) == (1, 1)
 
 
-def test_an_earlier_component_issue_keeps_its_own_sentence_about_the_settings():
-    """The other place that reads the limit. Its text has a mark for the earlier issue, and stays."""
+def test_earlier_component_history_does_not_override_current_settings_limitation():
     state, proof = acknowledged_app_with_old_component_history()
     value = health.current(state, {**proof, 'configurationChanged': True})
-    assert value['title'] == 'Application updated; earlier component issue needs review'
-    assert value['actionRequired'] and value['status'] != 'unchecked'
-    assert 'The current source configuration also differs from that qualification. ' in value['detail']
-    assert NEW_CHECK[1] not in value['title'] and NEW_CHECK[2] not in value['detail']
+    assert (value['status'], value['title'], value['detail']) == NEW_CHECK
+    assert not value['actionRequired'] and 'selectedFailure' not in value
 
 
 async def test_a_second_ai_connection_gives_the_quiet_text_until_an_update_is_listed(tmp_path, monkeypatch):
@@ -1510,7 +1274,7 @@ async def test_manual_fresh_candidate_requires_actual_settled_copy_and_unchanged
         assert m.diagnostics.state['revision']!=proof['candidate']
         assert set(releases.iterdir())-existing=={releases/m.diagnostics.state['revision']}
         assert any(row['phase']=='ecosystem-preparation-reconciled' for row in m.diagnostics.state['events'])
-        assert any(group.get('latest')==failure for group in m.diagnostics.state['activeFailures'].values())
+        assert failure['id'] in m.diagnostics.path.read_text()
     else:
         before=copy.deepcopy(m.diagnostics.state)
         with pytest.raises(ValueError,match='no proof'):await UpdateManager.install(m)
@@ -1652,7 +1416,8 @@ async def test_a_changed_or_missing_recorded_package_ends_the_health_proof_besid
     status = u['currentStatus']
     assert m._active_update_evidence == {}
     assert status['status'] != 'current' and status['actionRequired']
-    assert status['failureAttemptId'] == newest['attemptId']
+    assert status['title'] == 'Component verification is incomplete'
+    assert 'selectedFailure' not in status
     assert any(item.get('id') == 'updates:current' for item in snapshot(m.service.state)['items'])
 
 
@@ -1670,7 +1435,7 @@ async def test_a_switch_publishes_no_earlier_failure_before_the_proof_of_the_new
     app.state['updates']['application']['status'] = 'current'
     manager.diagnostics.begin('ecosystem', components=['repo'])
     failure = manager.diagnostics.record('ecosystem-runtime-lock', 'failed', errorType='CommandFailure')
-    await manager.publish()
+    await manager.publish(phase='error', error='Component preparation failed.')
     assert app.state['updates']['currentStatus']['title'] == 'Update could not finish'
     assert app.state['updates']['currentStatus']['failureAttemptId'] == failure['attemptId']
     reads = []
@@ -1716,17 +1481,18 @@ async def test_a_switch_publishes_no_earlier_failure_before_the_proof_of_the_new
     assert (last['status'], last['title'], last['actionRequired']) == ('current', 'You’re up to date', False)
     # The earlier attempt stays in the record.
     assert failure in manager.diagnostics.state['events']
-    assert [group['latest'] for group in manager.diagnostics.state['activeFailures'].values()] == [failure]
+    assert failure['id'] in manager.diagnostics.path.read_text()
 
 
 @pytest.mark.parametrize('case', ['record', 'source-record', 'after-app-update', 'error', 'phase-error',
                                   'phase-interrupted', 'application-record', 'no-record'])
-def test_an_unread_proof_holds_back_only_a_result_from_an_earlier_component_record(case):
+def test_an_unread_proof_holds_back_quiet_health_but_not_current_operations(case):
     failure = {'id': '1' * 32, 'attemptId': '2' * 32, 'kind': 'ecosystem', 'status': 'failed',
                'phase': 'ecosystem-runtime-lock', 'at': 10}
     state = {'phase': 'installed', 'error': None, 'release': 'a' * 32, 'available': 0, 'items': [],
              'sequence': {'stage': 'complete', 'install': False}, 'application': {'status': 'current'},
-             'diagnostics': {'activeFailures': {'ecosystem:' + 'f' * 64: {'latest': failure}}}}
+             'diagnostics': {'lastFailure': failure,
+                 'activeFailures': {'ecosystem:' + 'f' * 64: {'latest': failure}}}}
     evidence = {}
     if case == 'source-record':
         failure['reason'] = 'runtime-source-conflict'
@@ -1746,16 +1512,17 @@ def test_an_unread_proof_holds_back_only_a_result_from_an_earlier_component_reco
     manager = SimpleNamespace(service=SimpleNamespace(state={'updates': state}), _active_update_evidence=evidence)
     health.publish(manager)
     plain = copy.deepcopy(state['currentStatus'])
-    assert plain['title'] == {'source-record': 'Component source needs review', 'no-record': 'Updates available',
-        'after-app-update': 'Application updated; earlier component issue needs review'}.get(
-            case, 'Update could not finish')
-    assert plain.get('failureKind') == {'no-record': None, 'application-record': 'application'}.get(case, 'ecosystem')
+    present_failure = case in {'error', 'phase-error', 'phase-interrupted'}
+    assert plain['title'] == ('Update could not finish' if present_failure else {
+        'no-record': 'Updates available', 'after-app-update': 'Application is up to date'
+    }.get(case, 'Component verification is incomplete'))
+    assert plain.get('failureKind') == ('ecosystem' if present_failure else None)
     manager._update_proof_unread = True
     health.publish(manager)
-    if case in {'record', 'source-record', 'after-app-update'}:
+    if not present_failure and case != 'no-record':
         assert state['currentStatus'] == CHECKING_COMPONENTS
     else:
-        # A failure of the operation itself, and a result from no component record, stay.
+        # A current failure or an available update has its own result.
         assert state['currentStatus'] == plain
     # The support report's selection is the same with the mark.
     assert health.projection(manager) == plain
@@ -1783,11 +1550,7 @@ async def test_a_health_read_does_not_end_the_unread_mark(tmp_path, monkeypatch,
     assert m._update_proof_unread is True
     health.publish(m)
     status = u['currentStatus']
-    if read == 'proof':
-        # A result that comes from no failure record is published as it is.
-        assert (status['status'], status['title']) == ('current', 'You’re up to date')
-    else:
-        assert status == CHECKING_COMPONENTS
+    assert status == CHECKING_COMPONENTS
 
 
 async def earlier_failed_attempt(app, repo):
@@ -1801,14 +1564,14 @@ async def earlier_failed_attempt(app, repo):
     app.state['updates']['application']['status'] = 'current'
     manager.diagnostics.begin('ecosystem', components=['repo'])
     failure = manager.diagnostics.record('ecosystem-runtime-lock', 'failed', errorType='CommandFailure')
-    await manager.publish()
+    await manager.publish(phase='error', error='Component preparation failed.')
     assert app.state['updates']['currentStatus']['title'] == 'Update could not finish'
     return manager, failure
 
 
-async def test_a_switch_whose_own_read_finds_no_proof_ends_the_mark_and_shows_the_earlier_record(
+async def test_a_switch_whose_own_read_finds_no_proof_reports_incomplete_verification(
         app, repo, monkeypatch):
-    """The mark holds a record back only until the switch's own read ends, also when that read finds nothing."""
+    """A completed switch without proof cannot claim health or select an old failure."""
     manager, failure = await earlier_failed_attempt(app, repo)
     reads = []
 
@@ -1822,8 +1585,8 @@ async def test_a_switch_whose_own_read_finds_no_proof_ends_the_mark_and_shows_th
     state = app.state['updates']
     assert state['phase'] == 'installed' and not state.get('error')
     status = state['currentStatus']
-    assert status['title'] == 'Update could not finish' and status['actionRequired']
-    assert status['failureAttemptId'] == failure['attemptId']
+    assert status['title'] == 'Component verification is incomplete' and status['actionRequired']
+    assert 'selectedFailure' not in status
 
 
 async def test_a_health_read_that_began_before_the_switch_shows_no_earlier_failure(app, repo, monkeypatch):
@@ -1949,8 +1712,9 @@ async def test_a_switch_that_is_cancelled_before_its_last_publication_leaves_the
     pass reads nothing and publishes nothing, and the page keeps "Checking
     components". Then the request is put back as the switch left it: the real
     pass makes one read and one publication. That publication is "You're up
-    to date" with a proof of the new selection, the earlier attempt without
-    one, and the failure of the switch itself in the third place.
+    to date" with a proof of the new selection, and incomplete verification
+    without one. An interrupted publication of a failed proof read does not
+    keep an incident open after the owner's next read verifies the selection.
     """
     import time
     from amplifier_web.updates import active_release
@@ -2058,15 +1822,14 @@ async def test_a_switch_that_is_cancelled_before_its_last_publication_leaves_the
     _, status, attention = after[0]
     assert status != CHECKING_COMPONENTS and app.state['updates']['currentStatus'] == status
     if where == 'the publication of its own failure':
-        # The failure of the switch itself, which its own publication did not bring to the page.
-        assert status['title'] == 'Update could not finish' and status['actionRequired']
-        assert status['failurePhase'] == 'ecosystem-activation' and 'updates:current' in attention
-    elif found == 'a proof':
+        assert any(row['phase'] == 'ecosystem-activation' and row['status'] == 'failed'
+                   for row in manager.diagnostics.state['events'])
+    if found == 'a proof':
         assert (status['status'], status['title'], status['actionRequired']) == ('current', 'You\u2019re up to date', False)
         assert 'updates:current' not in attention
     else:
-        assert status['title'] == 'Update could not finish' and status['actionRequired']
-        assert status['failureAttemptId'] == failure['attemptId']
+        assert status['title'] == 'Component verification is incomplete' and status['actionRequired']
+        assert 'selectedFailure' not in status
     # The earlier attempt stays in the record.
     assert failure in manager.diagnostics.state['events']
 
@@ -2280,7 +2043,7 @@ async def test_successor_retires_stopped_preparation_and_installs_only_a_new_can
     assert health.pointer_witness(m) == pointer
     assert not health.pending_preparation(m.diagnostics.state)
     assert {str(p.relative_to(stage)): p.read_bytes() for p in stage.rglob('*') if p.is_file()} == before
-    assert any(group.get('latest') == failure for group in m.diagnostics.state['activeFailures'].values())
+    assert failure in m.diagnostics.state['events']
 
 
 @pytest.mark.parametrize('case', [

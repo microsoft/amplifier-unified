@@ -390,8 +390,7 @@ async def test_feature_failure_receipt_requires_same_revision_feature_recovery(m
     monkeypatch.setattr(app_updates, "process", reject_install)
     with pytest.raises(RuntimeError):
         await app_updates.stage(manager, feature="decisions-openai", request_id="failed-feature")
-    failure = next(row['latest'] for row in manager.diagnostics.state['activeFailures'].values()
-                   if row['kind'] == 'application')
+    failure = manager.diagnostics.state['lastFailure']
     monkeypatch.setattr(app_updates, "process", original_process)
     if recover_feature:
         await stage_feature(managed, "matching-feature")
@@ -418,10 +417,7 @@ async def test_feature_failure_receipt_requires_same_revision_feature_recovery(m
     health = {"ok": True, "app": "amplifier-unified", "dataIdentity": data_identity(manager.home),
               **manager.running_identity}
     assert await manager.confirm_readiness(health)
-    remaining = [row for row in manager.diagnostics.state['activeFailures'].values() if row['kind'] == 'application']
-    assert len(remaining) == (0 if recover_feature else 1)
-    if remaining:
-        assert remaining[0]['latest']['id'] == failure['id']
+    assert manager.diagnostics.state['completedBatches'][-1]['applicationExtras'] == extras
     assert failure['id'] in manager.diagnostics.path.read_text()
 
 

@@ -76,9 +76,9 @@ async def test_support_report_includes_the_exact_health_selection_outside_recent
     report = await update_report.collect(m)
     assert report['lastFailure'] == {}
     assert all(row['kind'] == 'application' for row in report['events'])
-    assert report['selectedFailure'] == state['currentStatus']['selectedFailure']
-    assert report['selectedFailure']['id'] == selected['id']
-    assert report['selectedFailure']['phase'] == 'ecosystem-runtime-lock'
+    assert report['selectedFailure'] == {}
+    assert 'selectedFailure' not in state['currentStatus']
+    assert any(row['id'] == selected['id'] for row in report['activeFailures'])
     assert report['activeFailureCount'] == 6
     assert report['activeFailuresOmitted'] == 0
     assert len(report['activeFailures']) == 6
@@ -107,8 +107,8 @@ async def test_support_failure_list_is_bounded_without_changing_the_health_selec
     report = await update_report.collect(m)
     assert report['activeFailureCount'] == 40 and report['activeFailuresOmitted'] == 8
     assert len(report['activeFailures']) == 32
-    assert report['selectedFailure']['id'] == f'{39:032x}'
-    assert report['selectedFailure'] == update_health.projection(m)['selectedFailure']
+    assert report['selectedFailure'] == {}
+    assert 'selectedFailure' not in update_health.projection(m)
     assert all(value not in json.dumps(report) for value in ('SECRET', '/private/path'))
     assert state == before
 

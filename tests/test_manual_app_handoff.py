@@ -85,8 +85,8 @@ async def test_exact_refusal_retires_only_pending_app_and_preserves_truth(manage
     assert state['diagnostics'] == before['diagnostics']
     assert 'applicationResult' not in state and not updates.active_release(manager.home)
     assert state['sequence']['nextStage'] == 'included' and state['sequence']['install']
-    assert update_health.current(state)['status'] == 'action-required'
-    assert update_health.current(state, manual_verified='request-one')['status'] == 'available'
+    assert update_health.current(state)['status'] == 'available'
+    assert 'selectedFailure' not in update_health.current(state)
 
 
 async def test_historical_completed_repair_is_not_opened_by_new_host(manager, monkeypatch):

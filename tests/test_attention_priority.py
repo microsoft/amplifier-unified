@@ -9,7 +9,7 @@ import json
 from types import SimpleNamespace
 import pytest
 from amplifier_web.attention import snapshot
-from amplifier_web.update_diagnostics import UpdateDiagnostics, disposition_occurrence
+from amplifier_web.update_diagnostics import UpdateDiagnostics
 from amplifier_web import update_health
 
 
@@ -19,10 +19,6 @@ def fixture(tmp_path, updates=None):
     manager=SimpleNamespace(service=service,directory=tmp_path)
     diagnostics=UpdateDiagnostics(manager);manager.diagnostics=diagnostics
     return state,diagnostics
-
-
-def pending(diagnostics):
-    return list(diagnostics.state['activeFailures'].values())
 
 
 def project(state):
@@ -37,6 +33,7 @@ def read_all(state):
 
 def fail(diagnostics, *, component='amplifier-module-loop-live', kind='ecosystem'):
     diagnostics.begin(kind,'c'*40,components=[component],application_extras=[] if kind=='application' else None)
+    diagnostics.manager.service.state['updates'].update(phase='error', error='Current update failed.')
     return diagnostics.record(kind+'-validation','failed',component=component,
         reason='runtime-resolution-mismatch',errorType='ValueError')
 
@@ -55,7 +52,7 @@ def test_many_old_attempts_do_not_create_many_current_chores(tmp_path):
     state,d=fixture(tmp_path)
     first=fail(d)
     for i in range(35):fail(d,component=f'amplifier-component-{i}')
-    assert len(pending(d))==32 and d.state['failureOverflow']['occurrences']==4
+    assert 'activeFailures' not in d.state and 'failureOverflow' not in d.state
     result=project(state);assert result['badgeUnread']==1
     item=next(i for i in result['items'] if i.get('actionRequired'))
     assert item['id']=='updates:current' and 'runtime-resolution-mismatch' not in item['title']
@@ -64,17 +61,17 @@ def test_many_old_attempts_do_not_create_many_current_chores(tmp_path):
 
 
 def test_check_or_stage_does_not_rewrite_history_or_claim_health(tmp_path):
-    state,d=fixture(tmp_path);fail(d);before=copy.deepcopy(d.state['activeFailures'])
+    state,d=fixture(tmp_path);original=fail(d)
     d.begin('ecosystem',components=['other']);d.clear_failure();d.record('ecosystem-stage','succeeded')
-    assert project(state)['badgeUnread']==1 and d.state['activeFailures']==before
-    d.record('ecosystem-activation','succeeded')
-    assert project(state)['badgeUnread']==1 and d.state['activeFailures']==before
+    state['updates'].update(phase='checked',error=None)
+    assert project(state)['badgeUnread']==0
+    assert original['id'] in d.path.read_text()
+    assert state['updates']['currentStatus']['status']=='unchecked'
 
 
 def test_current_error_survives_read_and_old_application_success(tmp_path):
     state,d=fixture(tmp_path);fail(d);fail(d,kind='application')
     d.begin('application','c'*40,application_extras=[]);d.clear_failure();d.record('restart-ack','succeeded')
-    assert len(pending(d))==1
     read_all(state);state['updates']['error']='Application release could not be checked.'
     result=project(state);assert result['badgeUnread']==1
     assert any(i['id']=='updates:current' and i['actionRequired'] for i in result['items'])
@@ -86,43 +83,7 @@ def test_original_failure_survives_event_eviction_and_metadata_collector(tmp_pat
     for _ in range(55):d.record('ecosystem-check','succeeded')
     assert original not in d.state['events']
     assert json.loads(d.path.read_text().splitlines()[0])==original
-    assert pending(d)[0]['first']==original
-
-
-@pytest.mark.parametrize('old,new',[(None,[]),([],None),(['managed-browser'],[]),([],['managed-browser']),(['tui'],['managed-browser'])])
-def test_application_recovery_requires_same_known_feature_scope(tmp_path,old,new):
-    _,d=fixture(tmp_path);d.begin('application','a'*40,application_extras=old)
-    d.record('candidate-install','failed',reason='disk-full')
-    d.begin('application','b'*40,application_extras=new);d.record('stage','succeeded');d.record('restart-ack','succeeded')
-    assert len(pending(d))==1
-
-
-@pytest.mark.parametrize('reason',['disk-full','disk-quota-exceeded','storage-permission-denied','read-only-storage'])
-@pytest.mark.parametrize('change',[None,'no-stage','wrong-revision','late-occurrence','new-attempt'])
-def test_storage_recovery_keeps_exact_stage_and_occurrence_fence(tmp_path,reason,change):
-    _,d=fixture(tmp_path);d.begin('application','a'*40,application_extras=[])
-    old=d.record('candidate-install','failed',reason=reason)
-    attempt=d.begin('application','b'*40,application_extras=[])
-    if change!='no-stage':d.record('stage','succeeded')
-    if change=='late-occurrence':pending(d)[0]['latest']={**old,'id':'later'}
-    d.begin('application','c'*40 if change=='wrong-revision' else 'b'*40,
-            None if change=='new-attempt' else attempt,application_extras=[])
-    d.record('restart-ack','succeeded')
-    assert len(pending(d))==(0 if change is None else 1)
-    assert old['id'] in d.path.read_text()
-
-
-def test_application_unknown_scope_disposition_does_not_change_current_error(tmp_path):
-    state,d=fixture(tmp_path);d.begin('application','a'*40)
-    original=d.record('candidate-install','failed');group=pending(d)[0]
-    key=next(iter(d.state['activeFailures']));identity='updates:failure:'+key
-    token=disposition_occurrence(identity,group)
-    state['updates'].update(phase='error',error='Current installation remains unverified.')
-    receipt=d.dispose(identity,token)
-    assert receipt['recoveryVerified'] is False and not pending(d)
-    assert project(state)['badgeUnread']==1 and original['id'] in d.path.read_text()
-    d.begin('application','a'*40);d.record('candidate-install','failed')
-    with pytest.raises(ValueError):d.dispose(identity,token)
+    assert d.state['lastFailure']==original
 
 
 async def test_real_read_ack_does_not_change_health_or_history(tmp_path):
@@ -132,11 +93,11 @@ async def test_real_read_ack_does_not_change_health_or_history(tmp_path):
     try:
         app.update_manager=UpdateManager(app);fail(app.update_manager.diagnostics)
         await app.update_manager.publish(phase='error',error='Current update failed.')
-        before=copy.deepcopy(app.state['updates']['diagnostics']['activeFailures'])
+        before=copy.deepcopy(app.state['updates']['diagnostics'])
         item=next(i for i in app.get_state()['attention']['items'] if i['id']=='updates:current')
         await app.dispatch('attention.read',{'ids':[item['id']],'fingerprints':{item['id']:item['fingerprint']}})
         assert app.get_state()['attention']['badgeUnread']==1
-        assert app.state['updates']['diagnostics']['activeFailures']==before
+        assert app.state['updates']['diagnostics']==before
     finally:await app.close()
 
 

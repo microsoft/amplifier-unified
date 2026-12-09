@@ -716,12 +716,6 @@ class UpdateManager:
 
     async def publish(self, **values):
         async with self.service.lock:
-            if values.get('error'):
-                group = self.diagnostics.state.get('activeFailures', {}).get(
-                    getattr(self.diagnostics, '_pending_failure', None))
-                if group:
-                    group['displayError'] = values['error']
-                self.diagnostics._pending_failure = None
             self.service.state['updates'].update(values)
             self._derive_state()
             self.service._publish_changes(globals={'updates','settings'})
@@ -1916,7 +1910,6 @@ class UpdateManager:
                 verify_pointer(self, partial)
             hot = bool(target and marker.get('generationSchema') == 1 and marker.get('workerProtocol') == 1
                        and callable(getattr(self.service.runtime, 'promote_generation', None)))
-            self.diagnostics.capture_activation_retry(target, rollback=rollback)
             async with self.service.lock:
                 if self.service.closed:
                     return

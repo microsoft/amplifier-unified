@@ -478,8 +478,7 @@ async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown
     assert recorded.get('exitCode') == (1 if failure == 'command' else None)
     assert recorded.get('errorType') == ('CommandFailure' if failure == 'command' else 'ValueError')
     if failure == 'command':
-        assert [(group['kind'], group['latest']['id'])
-                for group in manager.diagnostics.state['activeFailures'].values()] == [('ecosystem', recorded['id'])]
+        assert recorded['id'] in manager.diagnostics.path.read_text()
     # The page says that the update failed, and at which step. The earlier refusal text is gone.
     words = step.replace('-', ' ')
     text = (f'Background update failed during {words}. Review its diagnostic receipt; no work was replayed.'
