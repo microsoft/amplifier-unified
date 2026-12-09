@@ -748,9 +748,6 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         return result('action-required', 'Application check needs attention',
                       app.get('detail') or 'The application release could not be checked. Component results remain separate; check for updates again.',
                       action='check', component='Amplifier Unified')
-    if any(row.get('prebuiltUnavailable') for row in state.get('items', [])):
-        from .consumer_runtime import PREBUILT_UNAVAILABLE
-        return result('protected', 'Component update unavailable', PREBUILT_UNAVAILABLE, action='sources')
     if local_changes or desired_current:
         if evidence.get('configurationChanged'):
             # Nothing failed, and nothing is required of the person: a saved AI
@@ -774,6 +771,12 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         if local_changes:
             return result('unchecked', 'Custom sources kept',
                           'Local source changes are kept as configured and are not replaced automatically. Source details remain available; no repair is required for intentional customization.')
+        if any(row.get('prebuiltUnavailable') for row in state.get('items', [])):
+            # Coverage limits a future replacement, not the verified installation.
+            # Current failures, pending effects and missing installed proof keep
+            # their own guidance above; source rows retain their exact limitation.
+            return result('unchecked', 'Application is up to date',
+                          'Your configured components are kept. No packaged component update is available for this setup.')
         if evidence.get('setupRecord'):
             # A new installation: the check found nothing newer, and setup's
             # record still matches. Do not call these components qualified.

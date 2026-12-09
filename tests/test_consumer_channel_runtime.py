@@ -117,7 +117,7 @@ async def test_exact_captured_custom_configuration_selects_prebuilt(channel, cho
     unchanged(channel)
 
 
-@pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior'])
+@pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior', 'remote-behavior'])
 async def test_uncaptured_configuration_preserves_old_graph_without_false_current(channel, choice):
     uri = channel.runtime.sources[0]['uri']
     if choice in {'source-pin', 'missing-alias'}:
@@ -125,6 +125,9 @@ async def test_uncaptured_configuration_preserves_old_graph_without_false_curren
             'e' * 40 if choice == 'source-pin' else 'uncaptured-branch')
     elif choice == 'profile':
         channel.config.settings['bundle'] = {'added': {'custom': 'git+https://example.invalid/custom@main'}}
+    elif choice == 'remote-behavior':
+        channel.config.settings['bundle'] = {'app': [
+            'git+https://example.invalid/custom@main#subdirectory=behaviors/support.yaml']}
     else:
         channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
     settings = copy.deepcopy(channel.config.settings)
@@ -136,7 +139,10 @@ async def test_uncaptured_configuration_preserves_old_graph_without_false_curren
     assert rows[0]['current'] == '1.0.0'  # Never substituted with the unrelated 2.0.0 bundle.
     assert all(not row.get('channelManaged') and not row['eligible'] for row in rows)
     assert rows[0]['status'] == 'unavailable'
-    assert update_sequence.summary(rows)['status'] == 'attention'
+    # The source remains unavailable, not substituted with the channel's graph.
+    # No eligible replacement or failed check requires attention in this summary.
+    assert update_sequence.summary(rows) == {
+        'status': 'current', 'available': 0, 'missing': 0, 'protected': 0, 'issues': 0}
     assert channel.config.settings == settings
     unchanged(channel)
 
