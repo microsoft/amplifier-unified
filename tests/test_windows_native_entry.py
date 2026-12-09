@@ -471,24 +471,44 @@ def test_background_observation_is_read_only_and_bound_to_same_installed_process
     assert len(calls) == 1
 
 
-def absent_baseline(value, registration='absent'):
+def uninitialized_profile(*, empty=False, owner='S-1-5-21-123'):
+    return {'disposition': 'empty' if empty else 'absent', 'expectedOwnerSid': owner,
+            'ownerSid': owner if empty else None, 'volume': '42' if empty else None,
+            'fileId': '73' if empty else None, 'exists': empty, 'empty': True if empty else None,
+            'plainDirectory': empty, 'finalPathVerified': empty, 'enumerationComplete': empty}
+
+
+def absent_baseline(value, registration='absent', *, empty=False, owner='S-1-5-21-123'):
     baseline = {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0,
                 'registration': registration}
+    profile = uninitialized_profile(empty=empty, owner=owner) if registration == 'absent' else None
     value.update(baseline=baseline, baselineObservation=dict(baseline), background=None, native=None,
-                 nativeProfileRetainedForGuestTeardown=registration == 'verified')
+                 profile=profile, profileObservation=dict(profile) if profile is not None else None,
+                 nativeProfileRetainedForGuestTeardown=empty or registration == 'verified')
 
 
-@pytest.mark.parametrize('registration', ['absent', 'verified'])
+@pytest.mark.parametrize('registration,empty,owner', [
+    ('absent', False, 'S-1-5-21-123'), ('absent', True, 'S-1-5-21-123'),
+    ('absent', True, 'S-1-5-32-544'), ('verified', False, 'S-1-5-21-123'),
+])
 def test_entry_accepts_positive_absence_then_new_workspace_without_claiming_background(
-        entry, paths, monkeypatch, registration):
+        entry, paths, monkeypatch, registration, empty, owner):
     monkeypatch.setattr(entry, '_verify_background', lambda *a: pytest.fail('absence is not background'))
     calls = fake_helper(entry, monkeypatch, paths, lambda value: successful(entry, value),
-                        background_change=lambda value: absent_baseline(value, registration))
+                        background_change=lambda value: absent_baseline(value, registration, empty=empty, owner=owner))
     result = entry.run(*paths)
     assert result['ok'] and len(calls) == 2
     assert result['baseline'] == {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0,
                                   'registration': registration}
     assert result['background'] is None and result['backgroundVerified'] is False
+    assert result['profile'] == result['profileObservation']
+    if registration == 'absent':
+        assert result['profile'] == uninitialized_profile(empty=empty, owner=owner)
+        # TokenOwner controls directory ownership; native process identity still
+        # uses TokenUser, including when an elevated token creates the folder.
+        assert result['native']['accountSid'] == result['binding']['accountSid'] == 'S-1-5-21-123'
+    else:
+        assert result['profile'] is None
     assert result['scope']['freshWebViewProfileQualified'] is False
     assert int(result['native']['started']) >= int(result['firstLaunchedAfter'])
     assert result['sameWindowAndAccessiblePage'] and result['nativeQuitVerified'] and result['cleanupQualified']
@@ -496,6 +516,88 @@ def test_entry_accepts_positive_absence_then_new_workspace_without_claiming_back
     with pytest.raises(FileExistsError):
         entry.run(*paths)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('empty,change', [
+    (True, lambda value: value.update(profile=None)),
+    (True, lambda value: value['profile'].pop('fileId')),
+    (True, lambda value: value['profile'].update(extra='untrusted')),
+    (True, lambda value: value['profile'].update(disposition='unknown')),
+    (True, lambda value: value['profile'].update(disposition='nonempty', empty=False)),
+    (True, lambda value: value['profile'].update(disposition='unknown', enumerationComplete=False, empty=None)),
+    (True, lambda value: value['profile'].update(disposition='path-refused', plainDirectory=False)),
+    (True, lambda value: value['profile'].update(finalPathVerified=False)),
+    (True, lambda value: value['profile'].update(ownerSid='S-1-5-21-999')),
+    (True, lambda value: value['profile'].update(ownerSid='S-1-5-32-544')),
+    (True, lambda value: value['profile'].update(expectedOwnerSid='S-1-5-21-999')),
+    (True, lambda value: value['profile'].update(expectedOwnerSid='not-a-sid', ownerSid='not-a-sid')),
+    (True, lambda value: value['profile'].update(expectedOwnerSid=None, ownerSid=None)),
+    (True, lambda value: value['profile'].update(exists=1)),
+    (True, lambda value: value['profile'].update(empty=1)),
+    (True, lambda value: value['profile'].update(plainDirectory=1)),
+    (True, lambda value: value['profile'].update(finalPathVerified=1)),
+    (True, lambda value: value['profile'].update(enumerationComplete=1)),
+    (True, lambda value: value['profile'].update(volume='4294967296')),
+    (True, lambda value: value['profile'].update(volume='-1')),
+    (True, lambda value: value['profile'].update(volume='042')),
+    (True, lambda value: value['profile'].update(fileId='0')),
+    (True, lambda value: value['profile'].update(fileId='18446744073709551616')),
+    (True, lambda value: value['profile'].update(fileId='073')),
+    (True, lambda value: value['profile'].update(fileId='７３')),
+    (False, lambda value: value['profile'].update(expectedOwnerSid=None)),
+    (False, lambda value: value['profile'].update(ownerSid='S-1-5-21-123')),
+    (False, lambda value: value['profile'].update(volume='42', fileId='73')),
+    (False, lambda value: value['profile'].update(empty=True)),
+    (False, lambda value: value['profile'].update(plainDirectory=True)),
+    (False, lambda value: value['profile'].update(finalPathVerified=True)),
+    (False, lambda value: value['profile'].update(enumerationComplete=True)),
+    (False, lambda value: value['profile'].update(exists=0)),
+])
+def test_uninitialized_profile_requires_complete_owned_identity_before_input(entry, paths, monkeypatch, empty, change):
+    def altered(value):
+        absent_baseline(value, empty=empty)
+        change(value)
+        profile = value.get('profile')
+        value['profileObservation'] = dict(profile) if isinstance(profile, dict) else profile
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=altered)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
+    assert result['nativeQuitVerified'] is result['cleanupQualified'] is False
+    assert not entry.cleanup_input_safe([paths[3]])
+
+
+@pytest.mark.parametrize('field,changed', [
+    ('ownerSid', 'S-1-5-21-999'), ('expectedOwnerSid', 'S-1-5-21-999'),
+    ('volume', '43'), ('fileId', '74'), ('empty', False), ('exists', False),
+    ('enumerationComplete', False),
+])
+def test_changed_profile_observation_is_not_admitted_as_a_baseline(entry, paths, monkeypatch, field, changed):
+    def altered(value):
+        absent_baseline(value, empty=True)
+        value['profileObservation'][field] = changed
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=altered)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['profile'][field] != result['profileObservation'][field]
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
+    assert not result['cleanupQualified'] and not entry.cleanup_input_safe([paths[3]])
+
+
+@pytest.mark.parametrize('kind', ['absent', 'background'])
+def test_verified_registration_cannot_also_claim_uninitialized_profile(entry, paths, monkeypatch, kind):
+    def altered(value):
+        if kind == 'absent':
+            absent_baseline(value, registration='verified')
+        value['profile'] = uninitialized_profile(empty=True)
+        value['profileObservation'] = dict(value['profile'])
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=altered)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['failureKind'] == 'native-baseline-unconfirmed' and not result['cleanupQualified']
 
 
 @pytest.mark.parametrize('change', [
@@ -597,6 +699,68 @@ def test_appearance_before_first_input_preserves_planned_action_and_never_replay
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize('stage', ['first-open-explorer', 'first-activate-shortcut'])
+@pytest.mark.parametrize('field,changed', [
+    ('ownerSid', 'S-1-5-21-999'), ('fileId', '74'), ('empty', False),
+])
+def test_profile_change_at_input_guard_keeps_refusal_and_never_replays(
+        entry, paths, monkeypatch, stage, field, changed):
+    def refused(value):
+        value['profileObservation'][field] = changed
+        value.update(stage=stage, failureStage=stage, failureKind='native-profile-changed',
+                     inputs=[{'stage': stage, 'status': 'planned'}])
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, refused, code=1,
+                        background_change=lambda value: absent_baseline(value, empty=True))
+    result = entry.run(*paths)
+    assert not result['ok'] and len(calls) == 2
+    assert result['profile'][field] != result['profileObservation'][field]
+    assert result['inputs'] == [{'stage': stage, 'status': 'planned'}]
+    assert result['failureKind'] == 'native-profile-changed'
+    assert result['native'] is result['first'] is result['warm'] is None
+    assert result['nativeQuitVerified'] is result['cleanupQualified'] is False
+    assert not entry.cleanup_input_safe([paths[3]])
+    with pytest.raises(FileExistsError):
+        entry.run(*paths)
+    assert len(calls) == 2
+
+
+def test_changed_profile_cannot_be_hidden_by_a_successful_entry_receipt(entry, paths, monkeypatch):
+    def changed(value):
+        successful(entry, value)
+        value['profileObservation']['fileId'] = '74'
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, changed,
+                        background_change=lambda value: absent_baseline(value, empty=True))
+    with pytest.raises(RuntimeError, match='lacks its ordinary-entry'):
+        entry.run(*paths)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('profile', [
+    {**uninitialized_profile(), 'disposition': 'unknown', 'exists': None},
+    {**uninitialized_profile(empty=True), 'disposition': 'nonempty', 'empty': False, 'enumerationComplete': False},
+    {**uninitialized_profile(empty=True), 'disposition': 'path-refused', 'plainDirectory': False,
+     'empty': None, 'enumerationComplete': False},
+    {**uninitialized_profile(empty=True), 'disposition': 'owner-refused', 'ownerSid': 'S-1-5-32-544',
+     'empty': None, 'enumerationComplete': False},
+])
+def test_failed_profile_read_keeps_last_metadata_without_admission_or_cleanup(entry, paths, monkeypatch, profile):
+    def refused(value):
+        value.update(stage='native-baseline', baseline=None, profile=None, profileObservation=profile,
+                     baselineObservation={'kind': 'absent', 'enumerationComplete': True,
+                                          'processCount': 0, 'registration': 'unobserved'},
+                     background=None, native=None, failureKind='native-uninitialized-profile-refused',
+                     failureStage='native-baseline')
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=refused, background_code=1)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['profileObservation'] == profile and result['profile'] is result['baseline'] is None
+    assert result['nativeQuitVerified'] is result['cleanupQualified'] is False
+    assert not entry.cleanup_input_safe([paths[3]])
+
+
 def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inputs(entry):
     # Portable source-boundary checks; native PowerShell/UI execution is separate.
     enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Act(', 1)[0]
@@ -607,11 +771,14 @@ def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inp
     assert "Need (SamePath $identity.image $r.binding.executable)" in enumeration
     assert 'if(@($remaining | Where-Object {$_.Id -eq $p.Id}).Count -eq 0) { continue }' in enumeration
     baseline = entry.ENTRY_FUNCTIONS.split('function Baseline(', 1)[1].split('function Workspace', 1)[0]
-    assert '$prefs=Registration $false' in baseline  # Existing partial/foreign profile refuses.
+    assert '$prefs=Registration $false' in baseline  # Registration and uninitialized profile are both observed.
     assert "$observation.kind='unready'; return $null" in baseline
     assert baseline.index("'background-has-visible-window'") < baseline.index('$prefs=Registration $true')
     assert '$r.baselineObservation=$observation; Save' in baseline
     assert '$observed.baseline.registration -ceq $r.baseline.registration' in baseline
+    assert "'native-profile-changed'" in baseline
+    for field in ('ownerSid', 'expectedOwnerSid', 'volume', 'fileId', 'empty', 'enumerationComplete'):
+        assert f"'{field}'" in baseline
     assert "if($phase -ceq 'first') { EntryBaseline }" in entry.ENTRY_FUNCTIONS
     assert entry.ENTRY.index('EntryBaseline') < entry.ENTRY.index("Launch 'first'")
     act = entry.ENTRY_FUNCTIONS.split('function Act(', 1)[1].split('function Wait(', 1)[0]
@@ -815,8 +982,13 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
             contents.append(bound_file.read_bytes())
             assert contents[-1] and hashlib.sha256(contents[-1]).hexdigest() == binding[role + "Sha256"]
         assert contents[0] != contents[1]
+        profile_probe = Path(initial['profileProbePath'])
+        assert profile_probe.is_absolute() and profile_probe.parent == receipt.parent
+        assert profile_probe.name == 'uninitialized-profile' and profile_probe.is_dir()
+        assert not profile_probe.is_symlink() and list(profile_probe.iterdir()) == []
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
+                           'profileProbePath': str(profile_probe), 'profileObservation': None,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                            'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
                            'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest()}
@@ -842,6 +1014,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "New-Object -ComObject Shell.Application" in entry.OBSERVATIONS
         assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
         assert re.search(r"^BoundFiles$", observations, re.MULTILINE)
+        assert '[EntryInput]::UninitializedProfile($r.profileProbePath,' in observations
         assert "function BoundFiles" not in entry.ENTRY
         # The shared hash reader does not require an optional PowerShell module.
         # These source-boundary checks do not substitute for native execution.
@@ -858,6 +1031,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "ExecutionPolicy" not in " ".join(argv)
         assert options["timeout"] == 60 and options["check"] is False and isinstance(options["input"], bytes)
         assert set(options) == {"input", "stdout", "stderr", "timeout", "check"}
+        initial['profileObservation'] = uninitialized_profile(empty=True)
         value = outcome(initial)
         if value is None:
             receipt.unlink()
@@ -881,14 +1055,16 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
                       'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
                       "fileBindingsVerified": True,
+                      'uninitializedProfileReaderVerified': True,
+                      'profileProbe': uninitialized_profile(empty=True),
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
                           "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
+                      "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
     assert len(calls) == 1
     argv, options = calls[-1]
     assert options["stdout"].closed and options["stderr"].closed
     assert not Path(argv[6]).exists() and not Path(argv[8]).exists()
-    assert not Path(argv[8]).parent.exists()  # Includes both benign binding files.
+    assert not Path(argv[8]).parent.exists()  # Includes benign files and the owned empty directory.
     assert not paths[3].exists()
     assert paths[0].exists() and paths[1].exists()
 
@@ -903,6 +1079,56 @@ def test_preflight_does_not_accept_changed_binding_even_with_ready_receipt(entry
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][8]).parent.exists()
     assert "PRIVATE" not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
+
+
+@pytest.mark.parametrize('profile', [
+    None,
+    uninitialized_profile(),  # Missing directory does not qualify the reader's empty case.
+    {**uninitialized_profile(empty=True), 'disposition': 'unknown', 'enumerationComplete': False, 'empty': None},
+    {**uninitialized_profile(empty=True), 'disposition': 'nonempty', 'empty': False},
+    {**uninitialized_profile(empty=True), 'ownerSid': 'S-1-5-21-999'},
+    {**uninitialized_profile(empty=True), 'disposition': 'path-refused', 'plainDirectory': False},
+    {**uninitialized_profile(empty=True), 'finalPathVerified': False},
+])
+def test_preflight_refuses_unconfirmed_empty_directory_without_input_or_install(entry, paths, monkeypatch, profile):
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: {**value, 'stage': 'startup-ready', 'profileObservation': profile})
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    if profile is not None:
+        assert entry.preflight_failure(error.value)['profileObservation'] == profile
+    else:
+        assert 'profileObservation' not in entry.preflight_failure(error.value)
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+    assert paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize('change', [
+    {'ownerSid': 'PRIVATE owner text'}, {'disposition': 'PRIVATE refusal text'},
+    {'fileId': 'PRIVATE filename'}, {'enumerationComplete': 1}, {'extra': 'PRIVATE contents'},
+])
+def test_preflight_refusal_diagnostics_drop_unbounded_profile_fields(entry, paths, monkeypatch, change):
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: {
+        **value, 'profileObservation': {**uninitialized_profile(empty=True), **change}},
+        code=1, stdout=diagnostic(stage='native-uninitialized-profile', errorType='Win32Exception', nativeErrorCode=5))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert len(calls) == 1 and 'profileObservation' not in report and 'PRIVATE' not in json.dumps(report)
+    assert report['failure']['stage'] == 'native-uninitialized-profile'
+    assert report['failure']['nativeErrorCode'] == 5
+    assert not Path(calls[0][0][8]).parent.exists() and not paths[3].exists()
+
+
+def test_preflight_requires_its_exact_owned_directory_binding(entry, paths, monkeypatch):
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: {**value, 'stage': 'startup-ready', 'profileProbePath': str(paths[0].parent)})
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+    assert paths[0].exists() and paths[1].exists()
 
 
 def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, paths, monkeypatch):

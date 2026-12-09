@@ -134,6 +134,110 @@ public static class EntryInput {
   static extern bool GetProcessTimes(IntPtr handle,out long created,out long exited,out long kernel,out long user);
   [DllImport("advapi32.dll",SetLastError=true)]
   static extern bool OpenProcessToken(IntPtr handle,uint access,out IntPtr token);
+  [StructLayout(LayoutKind.Sequential)] struct FileInfo {
+    public uint Attributes,CreatedLow,CreatedHigh,AccessLow,AccessHigh,WrittenLow,WrittenHigh;
+    public uint Volume,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+  }
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+  static extern IntPtr CreateFileW(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+  [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetFileInformationByHandle(IntPtr handle,out FileInfo info);
+  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+  static extern uint GetFinalPathNameByHandleW(IntPtr handle,StringBuilder path,uint length,uint flags);
+  [DllImport("kernel32.dll",SetLastError=true)]
+  static extern bool GetFileInformationByHandleEx(IntPtr handle,int kind,[Out] byte[] info,uint length);
+  [DllImport("advapi32.dll",SetLastError=true)]
+  static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr info,uint length,out uint needed);
+  [DllImport("advapi32.dll")] static extern uint GetSecurityInfo(IntPtr handle,int kind,uint requested,
+    out IntPtr owner,IntPtr group,IntPtr dacl,IntPtr sacl,out IntPtr descriptor);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr memory);
+  public sealed class ProfileFacts {
+    public string disposition="unknown", expectedOwnerSid, ownerSid, volume, fileId;
+    public bool? exists, empty;
+    public bool plainDirectory, finalPathVerified, enumerationComplete;
+  }
+  static string DefaultOwner() {
+    using(var account=System.Security.Principal.WindowsIdentity.GetCurrent()) {
+      uint needed;
+      if(GetTokenInformation(account.Token,4,IntPtr.Zero,0,out needed) || Marshal.GetLastWin32Error()!=122 || needed==0 || needed>4096)
+        throw new InvalidOperationException();
+      var buffer=Marshal.AllocHGlobal((int)needed);
+      try {
+        if(!GetTokenInformation(account.Token,4,buffer,needed,out needed)) throw new System.ComponentModel.Win32Exception();
+        return new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+      } finally { Marshal.FreeHGlobal(buffer); }
+    }
+  }
+  static string FileOwner(IntPtr handle) {
+    IntPtr owner,descriptor;
+    uint error=GetSecurityInfo(handle,1,1,out owner,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,out descriptor);
+    if(error!=0) throw new System.ComponentModel.Win32Exception((int)error);
+    try { return new System.Security.Principal.SecurityIdentifier(owner).Value; }
+    finally { LocalFree(descriptor); }
+  }
+  static bool ExactDirectory(IntPtr handle,string path,out FileInfo info) {
+    if(!GetFileInformationByHandle(handle,out info)) throw new System.ComponentModel.Win32Exception();
+    var actual=new StringBuilder(32768);
+    uint count=GetFinalPathNameByHandleW(handle,actual,32768,0);
+    if(count==0 || count>=32768) throw new System.ComponentModel.Win32Exception();
+    string named=actual.ToString();
+    if(named.StartsWith(@"\\?\",StringComparison.Ordinal)) named=named.Substring(4);
+    return named.Length>=3 && path.Length>=3 &&
+      String.Equals(named.Substring(0,2),path.Substring(0,2),StringComparison.OrdinalIgnoreCase) &&
+      String.Equals(named.Substring(2),path.Substring(2),StringComparison.Ordinal);
+  }
+  static bool EmptyDirectory(IntPtr handle) {
+    // FILE_FULL_DIR_INFO, directly from this handle: no recursion or file reads.
+    // At most two batches: only . and .. can precede an empty result.
+    var buffer=new byte[4096];
+    for(int batch=0;batch<2;batch++) {
+      if(!GetFileInformationByHandleEx(handle,batch==0?15:14,buffer,(uint)buffer.Length)) {
+        int error=Marshal.GetLastWin32Error();
+        if(error==18) return true; // ERROR_NO_MORE_FILES, never access denied.
+        throw new System.ComponentModel.Win32Exception(error);
+      }
+      int offset=0;
+      while(true) {
+        if(offset<0 || offset>buffer.Length-68) throw new InvalidOperationException();
+        uint next=BitConverter.ToUInt32(buffer,offset), length=BitConverter.ToUInt32(buffer,offset+60);
+        if(length!=2 && length!=4) return false;
+        if(offset+68+length>buffer.Length) throw new InvalidOperationException();
+        string name=Encoding.Unicode.GetString(buffer,offset+68,(int)length);
+        if(name!="." && name!="..") return false;
+        if(next==0) break;
+        if(next<68 || next>buffer.Length-offset) throw new InvalidOperationException();
+        offset+=(int)next;
+      }
+    }
+    throw new InvalidOperationException(); // No complete empty result within bound.
+  }
+  public static void UninitializedProfile(string path,ProfileFacts facts) {
+    facts.expectedOwnerSid=DefaultOwner();
+    // Read/list/control only; OPEN_EXISTING and OPEN_REPARSE_POINT. No ACL edits.
+    var handle=CreateFileW(path,0x20081,7,IntPtr.Zero,3,0x2200000,IntPtr.Zero);
+    if(handle==new IntPtr(-1)) {
+      int error=Marshal.GetLastWin32Error();
+      if(error==2 || error==3) { facts.exists=false; facts.disposition="absent"; return; }
+      throw new System.ComponentModel.Win32Exception(error);
+    }
+    try {
+      facts.exists=true;
+      FileInfo before;
+      facts.finalPathVerified=ExactDirectory(handle,path,out before);
+      facts.plainDirectory=(before.Attributes&0x400)==0 && (before.Attributes&0x10)!=0;
+      facts.volume=before.Volume.ToString(System.Globalization.CultureInfo.InvariantCulture);
+      facts.fileId=(((ulong)before.IndexHigh<<32)|before.IndexLow).ToString(System.Globalization.CultureInfo.InvariantCulture);
+      facts.ownerSid=FileOwner(handle);
+      if(!facts.plainDirectory || !facts.finalPathVerified) { facts.disposition="path-refused"; return; }
+      if(facts.ownerSid!=facts.expectedOwnerSid) { facts.disposition="owner-refused"; return; }
+      facts.empty=EmptyDirectory(handle); facts.enumerationComplete=facts.empty.Value;
+      FileInfo after;
+      if(!ExactDirectory(handle,path,out after) || before.Volume!=after.Volume || before.IndexHigh!=after.IndexHigh ||
+         before.IndexLow!=after.IndexLow || before.Attributes!=after.Attributes || facts.ownerSid!=FileOwner(handle)) {
+        facts.disposition="changed"; return;
+      }
+      facts.disposition=facts.empty.Value?"empty":"nonempty";
+    } finally { CloseHandle(handle); }
+  }
   public static string Name(IntPtr h) {
     var text=new StringBuilder(512); uint needed;
     if(h==IntPtr.Zero || !GetUserObjectInformation(h,2,text,1024,out needed))
@@ -426,7 +530,13 @@ function Registration([bool]$waitForRegistration) {
   # Preserve those settings; this is not a fresh-cache test.
   $preferences=Join-Path $nativeProfile 'preferences.json'
   if(!(Test-Path -LiteralPath $preferences)) {
-    if(!$waitForRegistration) { Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-registration-missing' }
+    if(!$waitForRegistration) {
+      $script:startupStage='native-uninitialized-profile'
+      $facts=[EntryInput+ProfileFacts]::new()
+      try { [EntryInput]::UninitializedProfile($nativeProfile,$facts) }
+      finally { $r.profileObservation=$facts; Save }
+      Need ($facts.disposition -cin @('absent','empty')) 'native-uninitialized-profile-refused'
+    }
     return $null
   }
   Need ((Get-Item -LiteralPath $preferences).Length -le 65536) 'native-preferences-too-large'
@@ -485,6 +595,10 @@ function EntryBaseline {
     $observed=Baseline $true
     Need ($null -ne $observed -and $observed.baseline.kind -ceq 'absent' -and
           $observed.baseline.registration -ceq $r.baseline.registration) 'absent-baseline-changed'
+    foreach($key in @('disposition','expectedOwnerSid','ownerSid','volume','fileId','exists','empty',
+                     'plainDirectory','finalPathVerified','enumerationComplete')) {
+      Need ($r.profileObservation.$key -ceq $r.profile.$key) 'native-profile-changed'
+    }
   } else {
     Need ($r.baseline.kind -ceq 'background' -and $r.backgroundVerified -eq $true -and $null -ne $script:native) 'background-not-admitted'
     Need (SameIdentity (Background) $script:native) 'background-shell-changed'
@@ -627,6 +741,7 @@ try {
   Desktop; BoundFiles
   $observed=Wait 'native-baseline' 45 { Baseline ($r.purpose -ceq 'entry') }
   $r.baseline=$observed.baseline
+  $r.profile=$r.profileObservation
   $r.background=$observed.native; $r.native=$observed.native
   $r.nativeProfileRetainedForGuestTeardown=Test-Path -LiteralPath $nativeProfile
   Stage 'baseline-observed'
@@ -724,7 +839,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
-                  'native-processes', 'native-registration'}
+                  'native-processes', 'native-registration', 'native-uninitialized-profile'}
 ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'UnauthorizedAccessException',
                'InvalidOperationException', 'PSSecurityException', 'ParseException', 'RuntimeException',
                'MethodInvocationException', 'TypeInitializationException', 'Win32Exception', 'Other',
@@ -750,6 +865,8 @@ def _closed_diagnostics(value):
         safe['spawnErrno'] = value['spawnErrno']
     if isinstance(value.get('stderrCategory'), str) and value['stderrCategory'] in ERROR_CATEGORIES:
         safe['stderrCategory'] = value['stderrCategory']
+    if _profile_facts(value.get('profileObservation')):
+        safe['profileObservation'] = dict(value['profileObservation'])
     failure = value.get('failure')
     if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
             and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
@@ -843,9 +960,10 @@ def preflight() -> dict:
 
     Shared Desktop/Foreground/Shell readers observe the current signed-in session
     and Explorer window handles. The same BoundFiles check reads two owned benign
-    files against independently computed Python hashes. No input, native
-    activation or host observation occurs; installed files and native
-    registration are not available yet.
+    files against independently computed Python hashes. The native profile reader
+    observes one owned empty scratch directory, so owner/handle/API refusals fail
+    before installation. No input, native activation or host observation occurs;
+    installed files and native registration are not available yet.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -868,6 +986,11 @@ BoundFiles
 [void](Foreground)
 PrepareShell
 [void](ShellWindows)
+$script:startupStage='native-uninitialized-profile'
+$facts=[EntryInput+ProfileFacts]::new()
+try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
+finally { $r.profileObservation=$facts; Save }
+Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 Stage 'startup-ready'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
@@ -880,7 +1003,10 @@ Stage 'startup-ready'
             path.write_bytes(content)
             path, digest = _file(path, suffix)
             binding[role], binding[role + 'Sha256'] = str(path), digest
+        profile = Path(temporary) / 'uninitialized-profile'
+        profile.mkdir()
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
+                   'profileProbePath': str(profile), 'profileObservation': None,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
                    'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()}
@@ -897,14 +1023,21 @@ Stage 'startup-ready'
             observed = json.loads(receipt.read_text(encoding='utf-8-sig'))
         except (OSError, ValueError):
             observed = None
-        if code != 0 or 'failure' in facts or observed != {**initial, 'stage': 'startup-ready'}:
+        profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
+        if (code != 0 or 'failure' in facts or not _profile(profile_facts)
+                or profile_facts.get('disposition') != 'empty'
+                or observed != {**initial, 'stage': 'startup-ready', 'profileObservation': profile_facts}):
+            if (isinstance(observed, dict) and observed.get('stage') in {'not-started', 'startup-ready'}
+                    and observed == {**initial, 'stage': observed['stage'], 'profileObservation': profile_facts}):
+                facts = {**facts, 'profileObservation': profile_facts}
             raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
             'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
             'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
             "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
+            'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
-            "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
+            "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file/directory checks only; no input/install"}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:
@@ -935,6 +1068,50 @@ def _same_native(left, right):
             and str(left.get('image', '')).casefold() == str(right.get('image', '')).casefold())
 
 
+def _profile_facts(value):
+    """Closed metadata, including incomplete/refused reads; no names or content."""
+    if (not isinstance(value, dict) or set(value) != {
+            'disposition', 'expectedOwnerSid', 'ownerSid', 'volume', 'fileId',
+            'exists', 'empty', 'plainDirectory', 'finalPathVerified', 'enumerationComplete'}):
+        return False
+    if (value['disposition'] not in ('unknown', 'absent', 'empty', 'nonempty', 'path-refused', 'owner-refused', 'changed')
+            or any(value[key] is not None and type(value[key]) is not bool for key in ('exists', 'empty'))
+            or any(type(value[key]) is not bool for key in ('plainDirectory', 'finalPathVerified', 'enumerationComplete'))):
+        return False
+    for key in ('expectedOwnerSid', 'ownerSid'):
+        owner = value[key]
+        if owner is None:
+            continue
+        if not isinstance(owner, str) or not re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', owner):
+            return False
+        if any(str(int(number)) != number or int(number) >= 2**(48 if index == 0 else 32)
+               for index, number in enumerate(owner.split('-')[2:])):
+            return False
+    return all(value[key] is None or isinstance(value[key], str)
+               and re.fullmatch(r'0|[1-9][0-9]{0,19}', value[key]) and int(value[key]) < 2**bits
+               for key, bits in (('volume', 32), ('fileId', 64)))
+
+
+def _profile(value):
+    """Admit only the native constructor's absent or exact empty directory.
+
+    TokenOwner is the creator's default owner, distinct from the desktop's
+    TokenUser. This is not the Python application's private ACL policy.
+    """
+    if not _profile_facts(value) or value['expectedOwnerSid'] is None:
+        return False
+    if value['disposition'] == 'absent':
+        return (value['exists'] is False
+                and all(value[key] is None for key in ('ownerSid', 'volume', 'fileId', 'empty'))
+                and all(value[key] is False for key in
+                        ('plainDirectory', 'finalPathVerified', 'enumerationComplete')))
+    if (value['disposition'] != 'empty' or value['ownerSid'] != value['expectedOwnerSid']
+            or not all(value[key] is True for key in
+                       ('exists', 'empty', 'plainDirectory', 'finalPathVerified', 'enumerationComplete'))):
+        return False
+    return value['volume'] is not None and value['fileId'] is not None and int(value['fileId']) > 0
+
+
 def _baseline(value, binding, purpose, *, verified=True):
     observed = value.get('baseline')
     if (not isinstance(observed, dict)
@@ -946,9 +1123,14 @@ def _baseline(value, binding, purpose, *, verified=True):
     if observed.get('kind') == 'absent':
         return (purpose == 'entry' and observed['processCount'] == 0
                 and observed.get('registration') in {'absent', 'verified'}
+                and (_profile(value.get('profile')) and _profile(value.get('profileObservation'))
+                     and value['profileObservation'] == value['profile']
+                     if observed.get('registration') == 'absent'
+                     else value.get('profile') is None and value.get('profileObservation') is None)
                 and value.get('background') is None and value.get('backgroundVerified') is False)
     return (observed.get('kind') == 'background' and observed['processCount'] == 1
             and observed.get('registration') == 'verified'
+            and value.get('profile') is None and value.get('profileObservation') is None
             and _native(value.get('background'), binding)
             and value.get('backgroundVerified') is verified)
 
@@ -1056,6 +1238,7 @@ def _initial(binding, purpose):
               "stage": "not-started", "inputs": [], "native": None, "first": None, "warm": None,
               'background': None, 'backgroundVerified': False,
               'baseline': None, 'baselineObservation': None, 'firstLaunchedAfter': None,
+              'profile': None, 'profileObservation': None,
               "nativeQuitVerified": False, "sameWindowAndAccessiblePage": False,
               "failureKind": None, "failureStage": None, "failureHResult": None,
               "cleanupFailureKind": None, "cleanupQualified": False,
