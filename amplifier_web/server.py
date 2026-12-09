@@ -766,7 +766,17 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     async def peer_preview(request):
         return web.json_response(await service.peer_preview.read(dict(request.query)))
 
+    async def thread_list(request):
+        from .thread_preview import threads
+        return web.json_response(await threads(service, dict(request.query)))
+
+    async def thread_preview(request):
+        from .thread_preview import preview
+        return web.json_response(await preview(service, dict(request.query)))
+
     app.router.add_get("/api/peer/preview", peer_preview)
+    app.router.add_get("/api/threads", thread_list)
+    app.router.add_get("/api/thread-preview", thread_preview)
     app.router.add_get("/api/conversation/detail", conversation_detail)
     app.router.add_get("/api/conversation/provider-recording", provider_recording)
     app.router.add_get("/api/conversation/navigation", conversation_navigation)

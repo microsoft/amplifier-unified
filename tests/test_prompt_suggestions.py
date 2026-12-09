@@ -2775,6 +2775,203 @@ class Integration(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(db.execute(
                     'SELECT legacy,command_floor FROM suggestion_cache_policy').fetchone(), (1, floor))
 
+    async def test_focus_preference_defaults_syncs_reopens_and_preserves_other_state(self):
+        from amplifier_web.service import AppService
+        self.assertIs(self.app.state['settings']['focusOnMyChats'], False)
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 0)
+        streams = {}
+        for identity in ('one', 'two'):
+            self.app.clients.attach(identity, kind='web')
+            with self.app.clients.bind(identity):
+                await self.app.dispatch('view.update', {'patch': {'draft': 'Private ' + identity}},
+                                        include_state=False)
+                self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], False)
+                streams[identity] = self.app.subscribe()
+                while not streams[identity].empty():
+                    streams[identity].get_nowait()
+        before = copy.deepcopy(self.app.state['settings'])
+        drafts = {key: copy.deepcopy(row['drafts']) for key, row in self.app.clients.records.items()}
+        with patch.object(self.app.prompt_suggestions, 'invalidate') as invalidate:
+            with self.app.clients.bind('one'):
+                receipt = await self.app.dispatch('settings.update', {
+                    'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 0},
+                    command_id='focus-on', include_state=False)
+            self.assertEqual(receipt['result'], {'scope': 'installation-owner',
+                'settings': {'focusOnMyChats': True, 'focusOnMyChatsRevision': 1}})
+            for identity, queue in streams.items():
+                self.assertFalse(queue.empty())
+                while not queue.empty():
+                    published = queue.get_nowait()
+                self.assertIs(published['settings']['focusOnMyChats'], True)
+                self.assertEqual(published['settings']['focusOnMyChatsRevision'], 1)
+                self.assertEqual(published['client']['id'], identity)
+                self.assertEqual(published['view']['draft'], 'Private ' + identity)
+                self.app.unsubscribe(queue)
+                with self.app.clients.bind(identity):
+                    self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], True)
+            self.app.clients.attach('third', kind='web')
+            with self.app.clients.bind('third'):
+                self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], True)
+            self.assertEqual({key: row['drafts'] for key, row in self.app.clients.records.items()
+                              if key in drafts}, drafts)
+            self.assertEqual(self.app.state['settings'], {
+                **before, 'focusOnMyChats': True, 'focusOnMyChatsRevision': 1})
+            invalidate.assert_not_called()
+        await self.app.close()
+        self.app = AppService(self.root / 'app', self.runtime, workspace=self.root)
+        self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], True)
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 1)
+        with patch.object(self.app.prompt_suggestions, 'invalidate') as invalidate:
+            await self.app.dispatch('settings.update', {
+                'patch': {'focusOnMyChats': False}, 'expectedFocusOnMyChatsRevision': 1},
+                include_state=False)
+            invalidate.assert_not_called()
+        await self.app.close()
+        self.app = AppService(self.root / 'app', self.runtime, workspace=self.root)
+        self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], False)
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 2)
+        self.runtime.start.assert_not_called()
+        self.runtime.send.assert_not_called()
+
+    async def test_focus_preference_validates_single_setting_authority_and_independent_cas(self):
+        from amplifier_web.service import AppError
+        args = {'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 0}
+        before = copy.deepcopy(self.app.state['settings'])
+        revision = self.app.state['revision']
+        for invalid in ('true', 1, None, {}, []):
+            with self.subTest(value=invalid), self.assertRaises(Exception):
+                await self.app.dispatch('settings.update', {**args, 'patch': {'focusOnMyChats': invalid}},
+                                        include_state=False)
+        for invalid in (-1, True, '0', None, 0.0, 0.5):
+            with self.subTest(revision=invalid), self.assertRaises(Exception):
+                await self.app.dispatch('settings.update', {**args, 'expectedFocusOnMyChatsRevision': invalid},
+                                        include_state=False)
+        for extra in ({'voiceName': 'marin'}, {'suggestedMessages': False}, {'focusOnMyChatsRevision': 7}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(AppError, 'one boolean'):
+                await self.app.dispatch('settings.update', {**args, 'patch': {**args['patch'], **extra}},
+                                        include_state=False)
+        with self.assertRaisesRegex(AppError, 'requires expectedFocusOnMyChatsRevision'):
+            await self.app.dispatch('settings.update', {'patch': {'focusOnMyChats': True}}, include_state=False)
+        for other in ({}, {'notifications': {}}, {'suggestedMessages': False}):
+            with self.assertRaisesRegex(AppError, 'requires focusOnMyChats'):
+                await self.app.dispatch('settings.update', {**args, 'patch': other}, include_state=False)
+        with self.assertRaisesRegex(AppError, 'requires suggestedMessages'):
+            await self.app.dispatch('settings.update', {**args, 'expectedSuggestedMessagesRevision': 0},
+                                    include_state=False)
+        with self.assertRaises(AppError):
+            await self.app.dispatch('settings.update', args, origin='agent', include_state=False)
+        with self.assertRaisesRegex(ValueError, 'revoked'):
+            await self.app.dispatch('settings.update', args, include_state=False,
+                admission_check=lambda: (_ for _ in ()).throw(ValueError('revoked')))
+        self.assertEqual(self.app.state['settings'], before)
+        self.assertEqual(self.app.state['revision'], revision)
+        saved = await self.app.dispatch('settings.update', args, command_id='focus-on', include_state=False)
+        # An explicit same-value choice still supersedes a captured choice.
+        await self.app.dispatch('settings.update', {**args, 'expectedFocusOnMyChatsRevision': 1},
+                                command_id='focus-on-newer', include_state=False)
+        with self.assertRaisesRegex(AppError, 'Focus on my chats changed'):
+            await self.app.dispatch('settings.update', args, command_id='focus-stale', include_state=False)
+        self.assertIsNone(self.app.db.execute("SELECT 1 FROM commands WHERE id='focus-stale'").fetchone())
+        replay = await self.app.dispatch('settings.update', args, command_id='focus-on', include_state=False)
+        self.assertTrue(replay['duplicate'])
+        self.assertEqual(replay['result'], saved['result'])
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 2)
+        with self.assertRaisesRegex(AppError, 'different contents'):
+            await self.app.dispatch('settings.update', {**args, 'patch': {'focusOnMyChats': False}},
+                                    command_id='focus-on', include_state=False)
+        await self.app.dispatch('settings.update', {'patch': {'suggestedMessages': False},
+            'expectedSuggestedMessagesRevision': before['suggestedMessagesRevision']}, include_state=False)
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 2)
+        await self.app.dispatch('settings.update', {
+            'patch': {'focusOnMyChats': False}, 'expectedFocusOnMyChatsRevision': 2}, include_state=False)
+        self.assertEqual(self.app.state['settings']['suggestedMessagesRevision'],
+                         before['suggestedMessagesRevision'] + 1)
+
+    async def test_focus_preference_failed_commit_rolls_back_and_postcommit_failure_retains_receipt(self):
+        args = {'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 0}
+        before = copy.deepcopy(self.app.state['settings'])
+        revision = self.app.state['revision']
+        self.app.db.execute('''CREATE TRIGGER reject_focus_setting BEFORE UPDATE ON state_records
+            WHEN NEW.kind='global' AND NEW.id='settings'
+            BEGIN SELECT RAISE(ABORT,'synthetic settings commit failure'); END''')
+        self.app.db.commit()
+        try:
+            with self.assertRaises(sqlite3.Error):
+                await self.app.dispatch('settings.update', args, command_id='focus-save', include_state=False)
+            self.assertEqual(self.app.state['settings'], before)
+            self.assertEqual(self.app.state['revision'], revision)
+            self.assertIsNone(self.app.db.execute("SELECT 1 FROM commands WHERE id='focus-save'").fetchone())
+        finally:
+            self.app.db.execute('DROP TRIGGER reject_focus_setting')
+            self.app.db.commit()
+        await self.app.dispatch('settings.update', args, command_id='focus-save', include_state=False)
+        off = {'patch': {'focusOnMyChats': False}, 'expectedFocusOnMyChatsRevision': 1}
+        with patch.object(self.app.prompt_suggestions, 'invalidate') as invalidate, \
+                patch.object(self.app, 'status_emitter',
+                             SimpleNamespace(publish=Mock(side_effect=OSError('projection failed')))):
+            with self.assertRaisesRegex(OSError, 'projection failed'):
+                await self.app.dispatch('settings.update', off, command_id='focus-off', include_state=False)
+            invalidate.assert_not_called()
+        durable = json.loads(self.app.db.execute(
+            "SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()[0])['value']
+        self.assertEqual(durable, self.app.state['settings'])
+        self.assertIs(durable['focusOnMyChats'], False)
+        self.assertEqual(durable['focusOnMyChatsRevision'], 2)
+        replay = await self.app.dispatch('settings.update', off, command_id='focus-off', include_state=True)
+        self.assertTrue(replay['duplicate'])
+        self.assertEqual(replay['result']['settings'], {'focusOnMyChats': False, 'focusOnMyChatsRevision': 2})
+        self.assertIs(replay['state']['settings']['focusOnMyChats'], False)
+        self.assertIs(replay['state']['settings']['suggestedMessages'], True)
+
+    async def test_focus_preference_old_settings_get_default_without_changing_other_settings(self):
+        from amplifier_web.service import AppService
+        self.app.state['settings'].pop('focusOnMyChats')
+        self.app.state['settings'].pop('focusOnMyChatsRevision')
+        self.app._save_changes(globals={'settings'})
+        before = copy.deepcopy(self.app.state['settings'])
+        await self.app.close()
+        self.app = AppService(self.root / 'app', self.runtime, workspace=self.root)
+        self.assertEqual(self.app.state['settings'], {
+            **before, 'focusOnMyChats': False, 'focusOnMyChatsRevision': 0})
+
+    @unittest.skipIf(os.name == 'nt', 'Preference reset is not supported on Windows')
+    async def test_focus_preference_reset_checks_review_and_preserves_preimage(self):
+        import tarfile
+        from amplifier_web.management import Management
+        from amplifier_web.recovery import _preference_snapshot
+        from amplifier_web.service import AppError
+        self.app.management = Management(self.app)
+        manager = self.app.management
+        source = {'clientId': 'one', 'origin': 'ui', 'callerSessionId': None}
+        self.app.clients.attach('one', kind='web')
+        await self.app.dispatch('settings.update', {
+            'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 0}, include_state=False)
+        await manager.perform('maintenance.reset', {'parts': ['preferences']}, source=source)
+        review = self.app.state['maintenance']['resetPreview']
+        self.assertIn('Focus on my chats', review['changes'])
+        args = {'parts': ['preferences'], 'apply': True, 'confirmation': 'RESET',
+                'confirmationToken': review['confirmationToken']}
+        await self.app.dispatch('settings.update', {
+            'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 1}, include_state=False)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            await manager.perform('maintenance.reset', args, command_id='stale-reset', source=source)
+        self.assertFalse((self.app.data_dir / 'backups').exists())
+        await manager.perform('maintenance.reset', {'parts': ['preferences']}, source=source)
+        args['confirmationToken'] = self.app.state['maintenance']['resetPreview']['confirmationToken']
+        before = _preference_snapshot(manager)['focusOnMyChats']
+        self.assertTrue(await manager.perform('maintenance.reset', args, command_id='focus-reset', source=source))
+        self.assertIs(self.app.state['settings']['focusOnMyChats'], False)
+        self.assertEqual(self.app.state['settings']['focusOnMyChatsRevision'], 3)
+        with self.app.clients.bind('one'):
+            self.assertIs(self.app.browser_state()['settings']['focusOnMyChats'], False)
+        operation = self.app.state['maintenance']['operationId']
+        with tarfile.open(self.app.data_dir / 'backups' / operation / 'private-state.tar.gz') as archive:
+            preimage = json.load(archive.extractfile('preferences.json'))['before']['focusOnMyChats']
+        self.assertEqual(preimage, before)
+        with self.assertRaisesRegex(AppError, 'Focus on my chats changed'):
+            await self.app.dispatch('settings.update', {
+                'patch': {'focusOnMyChats': True}, 'expectedFocusOnMyChatsRevision': 2}, include_state=False)
+
     async def test_synced_preference_default_off_two_browsers_new_client_and_restart_same_owner(self):
         from amplifier_web.service import AppService
         await self.app.close()

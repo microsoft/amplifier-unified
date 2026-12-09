@@ -1,6 +1,6 @@
 """Bounded arrival views over the canonical chat catalog; no runtime hydration."""
 
-WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages', 'navAge')
+WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages', 'navAge', 'navThreadMode')
 BUNDLED_WORK_QUERY_FIELDS = ('workSurface', 'workWorkspaceId', 'workWorkspaceChats')
 STATUS_RESOURCES = {
     'workStatusAttention': 'attention', 'workStatusUnread': 'unread',
@@ -20,6 +20,7 @@ def work_home_inputs(state, *, pinned_workspace_id=None, workspace_chats=False):
         return ({**state, 'view': {'workHomeScope': workspace_id,
                                   'workHomeQuery': request.get('query'),
                                   'workHomePages': request.get('pages'),
+                                  'navThreadMode': request.get('mode', 'primary'),
                                   'navAge': view.get('navAge', 'all')}},
                 workspace_id)
     return state, pinned_workspace_id
@@ -47,6 +48,7 @@ def status_page(service, state, context, status, *, query='', index=0):
                'navLocationFilter': 'managed' if scope == 'managed' else 'all',
                'navFilter': query, 'navArchive': 'active', 'navSort': 'activity',
                'navShowAgentCreated': True, 'navStatusFilter': status,
+               'navThreadMode': state.get('view',{}).get('navThreadMode','primary'),
                'navAge': state.get('view', {}).get('navAge', 'all')}
     scoped = {**state, 'selectedWorkspaceId': workspace['id'] if workspace else None}
     page = service.projections.chats({**scoped, 'view': filters}, section='recent')
@@ -73,6 +75,8 @@ def work_home(service, state, *, pinned_workspace_id=None):
                                 index=(view.get('workHomePages') or {}).get(status, 0))
              for status in STATUS_RESOURCES.values()}
     return {**context,
+            'focusOnMyChats': state.get('settings',{}).get('focusOnMyChats') is True,
+            'mode': view.get('navThreadMode','primary'),
             'age': view.get('navAge', 'all'),
             'query': query, 'requestedPages': view.get('workHomePages') or {},
             'groups': pages,

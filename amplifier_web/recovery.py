@@ -405,7 +405,7 @@ def _preference_reset_owner(service, source):
 
 
 def _preference_snapshot(manager):
-    """Only three bounded preference owners; never a conversation census."""
+    """Only bounded preference owners; never a conversation census."""
     service = manager.service
     from .staged_sources import owned_path
     home = service.data_dir
@@ -430,10 +430,15 @@ def _preference_snapshot(manager):
     value, revision = settings.get('suggestedMessages', False), settings.get('suggestedMessagesRevision', 0)
     if type(value) is not bool or type(revision) is not int or revision < 0:
         raise ValueError('Suggested-message preferences are invalid. Nothing was reset.')
+    focus, focus_revision = settings.get('focusOnMyChats', False), settings.get('focusOnMyChatsRevision', 0)
+    if type(focus) is not bool or type(focus_revision) is not int or focus_revision < 0:
+        raise ValueError('Focus on my chats preferences are invalid. Nothing was reset.')
     return {'home': identity,
             'appearance': service.appearance.reset_snapshot(),
             'suggestions': {'enabled': value, 'revision': revision,
                 'present': {key: key in settings for key in ('suggestedMessages', 'suggestedMessagesRevision')}},
+            'focusOnMyChats': {'enabled': focus, 'revision': focus_revision,
+                'present': {key: key in settings for key in ('focusOnMyChats', 'focusOnMyChatsRevision')}},
             'notifications': manager.notifications.reset_snapshot()}
 
 
@@ -498,7 +503,7 @@ async def _reset_preferences(manager, args, command_id, source):
                       'before': snapshot}
             service.state['maintenance'] = {'resetPreview': {
                 'parts': ['preferences'], 'confirmationToken': review['token'],
-                'changes': ['Global appearance', 'Suggested messages', 'Notification presentation'],
+                'changes': ['Global appearance', 'Suggested messages', 'Focus on my chats', 'Notification presentation'],
                 'retained': list(PREFERENCE_RETAINED)},
                 'detail': 'Restore everyday preferences. Chats, connections and installation settings will be kept.'}
             service._publish_changes(globals={'maintenance'})

@@ -93,12 +93,17 @@ def _base(directory, state, *, archive=None, public_ids=None, root_workspace=Fal
 
 def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     from .history_directory import PUBLIC_ID_BATCH
+    from .thread_navigation import enabled, expanded, ctes
+    focused = enabled(state)
     pins = state.get('pinnedSessionIds', [])
     # Exact public IDs preserve canonical overlays and suppression. Larger pin
     # sets keep the original globally ordered query rather than page per batch.
-    public_ids = pins if section == 'pinned' and len(pins) <= PUBLIC_ID_BATCH else None
+    public_ids = pins if not focused and section == 'pinned' and len(pins) <= PUBLIC_ID_BATCH else None
     sql, params, workspaces = _base(directory, state, public_ids=public_ids,
-                                   root_workspace=state.get('view', {}).get('navChatScope') != 'all')
+                                   root_workspace=not focused and state.get('view', {}).get('navChatScope') != 'all')
+    if focused:
+        sql, params = ctes(sql, params, state, source='navigation_rows', rollup=True)
+    activity_field = 'thread_activity_kind' if focused and not expanded(state, section) else 'activity_kind'
     view = state.get('view', {})
     by_id = {row['id']: row for row in workspaces}
     selected = by_id.get(state.get('selectedWorkspaceId'))
@@ -107,6 +112,8 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     query = query if isinstance(query, str) else ''
     scope = {'mode': mode, 'workspaceId': selected['id'] if mode == 'workspace' and selected else None,
              'filter': query, 'selectedSessionId': state.get('selectedSessionId')}
+    if focused:
+        scope.update(focusOnMyChats=True, threadMode='all' if expanded(state, section) else 'primary')
     sort = view.get('navSort', 'activity')
     if sort != 'activity': scope['sort'] = sort
     location = view.get('navLocationFilter', 'all') if mode == 'all' else 'all'
@@ -121,7 +128,8 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     scope['age'] = age
     if grouped:
         scope['group'] = group
-    where = ["session_kind='root'", '(resolved_workspace_id IS NOT NULL OR managed)']
+    where = (["1" if expanded(state, section) else 'thread_primary'] if focused else ["session_kind='root'"])
+    where += ['(resolved_workspace_id IS NOT NULL OR managed)']
     if mode == 'workspace':
         where += ['NOT managed', 'resolved_workspace_id=?']
         params.append(selected['id'] if selected else None)
@@ -137,20 +145,20 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
         scope['section'] = section
         if section == 'pinned':
             where.append('pin_position IS NOT NULL')
-        if section in {'recent', 'shortcuts', 'search'}:
+        if not focused and section in {'recent', 'shortcuts', 'search'}:
             scope['showAgentCreated'] = view.get('navShowAgentCreated') is True
             if not scope['showAgentCreated']:
                 where.append('(NOT agent_created OR id=?)')
                 params.append(state.get('selectedSessionId'))
-    sql += ', eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(where) + ')'
+    sql += ', eligible AS (SELECT * FROM ' + ('thread_display' if focused else 'navigation_rows') + ' WHERE ' + ' AND '.join(where) + ')'
     counts = dict.fromkeys(('attention', 'working', 'unread', 'idle'), 0)
     total = 0
     if activity_counts:
-        for kind, count in directory.db.execute(sql + ' SELECT activity_kind,COUNT(*) FROM eligible GROUP BY activity_kind', params):
+        for kind, count in directory.db.execute(sql + f' SELECT {activity_field},COUNT(*) FROM eligible GROUP BY {activity_field}', params):
             counts[kind] = count
             if status == 'all' or kind == status: total += count
     if status != 'all':
-        sql += ', filtered AS (SELECT * FROM eligible WHERE activity_kind=?)'
+        sql += f', filtered AS (SELECT * FROM eligible WHERE {activity_field}=?)'
         params.append(status)
     else:
         sql += ', filtered AS (SELECT * FROM eligible)'
@@ -163,14 +171,14 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
             lambda pin, recent, workspace, name, kind:
                 list_group(group, pin is not None, recent, workspace, name, kind, now)[2],
             deterministic=True)
-        prefix = 'directory_group_rank(pin_position,recent,resolved_workspace_id,workspace_name,activity_kind)'
+        prefix = f'directory_group_rank(pin_position,recent,resolved_workspace_id,workspace_name,{activity_field})'
         if group == 'workspace':
             prefix += ",CASE WHEN pin_position IS NULL THEN directory_lower(workspace_name) END,CASE WHEN pin_position IS NULL THEN COALESCE(resolved_workspace_id,'') END"
         order = prefix + ',' + order
     return sql, params, scope, counts, order, workspaces, total
 
 
-def _chat_row(directory, row, labels):
+def _chat_row(directory, row, labels, *, focused=False):
     row = dict(row)
     metadata = directory.decode(row)
     managed = bool(row['managed'])
@@ -180,7 +188,8 @@ def _chat_row(directory, row, labels):
               'status': row['status'] or 'idle', 'workspace': row['resolved_workspace'],
               'workspaceId': row['resolved_workspace_id'], 'workspaceName': row['workspace_name'],
               'workspaceLabel': 'No workspace' if managed else labels[row['resolved_workspace']],
-              'activity': {'kind': row['activity_kind'], 'label': row['activity_label']},
+              'activity': {'kind': row.get('thread_activity_kind', row['activity_kind']) if focused else row['activity_kind'],
+                           'label': row.get('thread_activity_label', row['activity_label']) if focused else row['activity_label']},
               'runtimeSessionId': metadata.get('runtimeSessionId') or metadata.get('nativeIdentity'),
               'createdAt': row['created'], 'pinned': row['pin_position'] is not None,
               'agentCreated': bool(row['agent_created']), 'recentActivityAt': row['recent'] or 0}
@@ -218,7 +227,11 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         result = {'total':total,'index':index,'pages':pages,'start':start,'end':end,'scope':scope,'activityCounts':counts,'items':[]}
     labels = path_labels(row['path'] for row in workspaces)
     rows = _rows(directory, sql + f' SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?', [*params,end-start,start])
-    result['items'] = [_chat_row(directory,row,labels) for row in rows]
+    from .thread_navigation import enabled, expanded, descriptors
+    result['items'] = [_chat_row(directory,row,labels, focused=enabled(state) and not expanded(state,section)) for row in rows]
+    if enabled(state):
+        threads = descriptors(directory, state, [row['id'] for row in result['items']])
+        result['items'] = [{**row, 'thread': threads[row['id']]} for row in result['items']]
     if section in {'search', 'workspace'}:
         result['items'] = [group_row(row, scope['group'], now) for row in result['items']]
     return result
@@ -226,13 +239,19 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
 
 def workspace_counts(directory, state, archive='active'):
     sql, params, _ = _base(directory, state, archive=archive)
+    from .thread_navigation import enabled, ctes
+    focused = enabled(state)
+    if focused:
+        sql, params = ctes(sql, params, state, source='navigation_rows', rollup=True)
     from .chat_navigation import age_scope
     age, now = age_scope(state)
     predicate = ''
     if age in AGE_SECONDS:
         predicate = ' AND (pin_position IS NOT NULL OR (recent>0 AND recent>=?))'
         params.append(now - AGE_SECONDS[age])
-    sql += " SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label FROM navigation_rows WHERE session_kind='root' AND NOT archived AND resolved_workspace_id IS NOT NULL" + predicate + " GROUP BY resolved_workspace,activity_kind,activity_label"
+    kind, label = ('thread_activity_kind','thread_activity_label') if focused else ('activity_kind','activity_label')
+    source, membership = ('thread_display','thread_primary') if focused else ('navigation_rows',"session_kind='root'")
+    sql += f" SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),{kind},{label} FROM {source} WHERE {membership} AND NOT archived AND resolved_workspace_id IS NOT NULL" + predicate + f" GROUP BY resolved_workspace,{kind},{label}"
     result = {}
     for path, count, unread, recent, kind, label in directory.db.execute(sql, params):
         entry = result.setdefault(path, {'chatCount':0,'unread':0,'recentActivityAt':0,
@@ -297,7 +316,11 @@ def pinned_navigation(directory, state, workspaces):
     chat_ids = [key[len('session:'):] for key in ids if key.startswith('session:')]
     labels = path_labels(row['path'] for row in registrations)
     rows = _rows(directory, sql+' SELECT * FROM filtered WHERE id IN (SELECT value FROM json_each(?))',[*params,json.dumps(chat_ids)])
-    chats = {f'session:{row["id"]}':_chat_row(directory,row,labels) for row in rows}
+    from .thread_navigation import enabled, descriptors
+    chats = {f'session:{row["id"]}':_chat_row(directory,row,labels,focused=enabled(state)) for row in rows}
+    if enabled(state):
+        threads = descriptors(directory,state,chat_ids)
+        chats = {key:{**row,'thread':threads[row['id']]} for key,row in chats.items()}
     return {'items':[{'id':key,'kind':key.split(':',1)[0],'row':chats[key] if key in chats else workspace_rows[key]} for key in ids],
             'total':total,'index':index,'pages':pages,'start':start,'end':end}
 

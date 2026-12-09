@@ -162,7 +162,8 @@ def navigation(state, *, chats: Callable[[dict[str, Any]], ChatPage] = chat_snap
     header_view['navChatPage'] = {**scope, 'index': 0}
     header = chats({**state, 'view': header_view})
     selected = index.by_id.get(state.get('selectedSessionId'))
-    if selected and is_top_level(selected) and selected.get('workspaceId') == scope['workspaceId'] and all(row['id'] != selected['id'] for row in header['items']):
+    from .thread_navigation import enabled, primary
+    if selected and (primary(state,selected) if enabled(state) else is_top_level(selected)) and selected.get('workspaceId') == scope['workspaceId'] and all(row['id'] != selected['id'] for row in header['items']):
         header = {**header, 'items': header['items'][:99] + [{**summary(selected), 'pinned': selected['id'] in state.get('pinnedSessionIds', [])}]}
     workers = subagent_navigation(state, index=index, directory=directory)
     return {'chatNavigation': chat, 'headerChatNavigation': {'items': header['items'], 'total': header['total']},
@@ -256,6 +257,13 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     result['sessions'] = [{**((row if row['id']==session_id else detail_project(row)) if row['id'] in full and row['id'] in index.by_id else summary(row)),
                            **({'subagentCount': selected_children} if row['id'] == selected and count_requested else {})}
                           for row in (visible_rows[key] for key in sorted(visible & visible_rows.keys(), key=lambda key: (index.positions.get(key, len(index.positions)), key)))]
+    from .thread_navigation import enabled, descriptors, memory_descriptors
+    if enabled(state):
+        threads = descriptors(directory,state,[row['id'] for row in result['sessions']]) if directory else memory_descriptors(state)
+        result['sessions'] = [{**row, **({'thread':threads[row['id']],
+            **({'historyReadOnlyReason':row.get('historyReadOnlyReason') or threads[row['id']]['readOnlyReason']}
+               if threads[row['id']].get('readOnlyReason') else {})} if row['id'] in threads else {})}
+            for row in result['sessions']]
     from .conversation_library import projection as organization_projection
     result['conversationOrganization'] = organization_projection(state, visible, directory=directory)
     # Report history is read through bounded coordination cursors, never copied

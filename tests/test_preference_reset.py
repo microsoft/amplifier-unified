@@ -46,7 +46,8 @@ def nondefaults(app):
     app.appearance.update({'scope': 'shared', 'expectedRevision': app.appearance.shared()['revision'],
         'patch': {'scheme': 'dark', 'accent': '#123456', 'executionVisibility': {'step': False},
                   'density': 'compact'}}, None)
-    app.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=8)
+    app.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=8,
+                                focusOnMyChats=True, focusOnMyChatsRevision=5)
     app.management.notifications.save({'preview': True, 'completionBadge': True, 'needsInput': True,
         'desktop': False, 'enabled': True, 'server': 'https://notify.example.com',
         'topic': 'keep-topic', 'token': 'keep-private-token'})
@@ -113,7 +114,8 @@ async def test_reset_scopes_preimages_and_preserves_running_work_and_other_owner
     assert await apply(app, await preview(app)) is True
     after = app.appearance.shared()['values']
     assert after == {**DEFAULTS, 'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
-    assert app.state['settings'] == {**old_settings, 'suggestedMessages': False, 'suggestedMessagesRevision': 9}
+    assert app.state['settings'] == {**old_settings, 'suggestedMessages': False, 'suggestedMessagesRevision': 9,
+                                    'focusOnMyChats': False, 'focusOnMyChatsRevision': 6}
     notification = app.management.notifications.read()
     assert all(notification[key] == value for key, value in PRESENTATION_DEFAULTS.items())
     assert notification['enabled'] is True and notification['token'] == 'keep-private-token'
@@ -164,7 +166,7 @@ async def test_default_absence_is_retained(app):
     assert preimage['presentation'] == {key: {'present': False} for key in PRESENTATION_DEFAULTS}
 
 
-@pytest.mark.parametrize('change', ['appearance', 'suggestions', 'notifications', 'notification-absence',
+@pytest.mark.parametrize('change', ['appearance', 'suggestions', 'focus', 'notifications', 'notification-absence',
                                   'client', 'origin', 'caller', 'restart', 'home-mode', 'token', 'confirmation'])
 async def test_stale_or_unconfirmed_preview_refuses_before_recovery_creation(app, change):
     args = await preview(app)
@@ -173,6 +175,8 @@ async def test_stale_or_unconfirmed_preview_refuses_before_recovery_creation(app
         app.appearance.update({'scope': 'shared', 'expectedRevision': 0, 'patch': {'scheme': 'dark'}}, None)
     elif change == 'suggestions':
         app.state['settings']['suggestedMessagesRevision'] = 1
+    elif change == 'focus':
+        app.state['settings']['focusOnMyChatsRevision'] = 1
     elif change == 'notifications':
         app.management.notifications.save({'preview': True})
     elif change == 'notification-absence':
@@ -240,11 +244,15 @@ async def test_database_failure_distinguishes_durable_outcome(app, monkeypatch, 
         assert durable(app, 'maintenance')['phase'] == 'ready'
         assert ledger(app)['operations'][app.state['maintenance']['operationId']]['state'] == 'successful'
         assert app.state['settings']['suggestedMessages'] is False
+        assert app.state['settings']['focusOnMyChats'] is False
+        assert app.state['settings']['focusOnMyChatsRevision'] == 6
     else:
         with pytest.raises(OSError, match='database/publication'):
             await apply(app, args)
         assert app.appearance.reset_snapshot() == old
         assert app.state['settings']['suggestedMessages'] is True
+        assert app.state['settings']['focusOnMyChats'] is True
+        assert app.state['settings']['focusOnMyChatsRevision'] == 5
         assert app.state['maintenance']['phase'] == 'unknown'
         assert durable(app, 'managementResults') is None or 'preference-reset' not in durable(app, 'managementResults')
         # A successful file participant is retained, not silently rolled back.
@@ -279,6 +287,18 @@ async def test_archive_await_rechecks_owner_inputs(app, monkeypatch):
     with pytest.raises(ValueError, match='changed'):
         await apply(app, args)
     assert next(iter(ledger(app)['operations'].values()))['preferenceEffect'] == 'none'
+
+
+@pytest.mark.parametrize('key,value', [
+    ('focusOnMyChats', 1), ('focusOnMyChats', None),
+    ('focusOnMyChatsRevision', True), ('focusOnMyChatsRevision', -1),
+])
+async def test_invalid_focus_preference_refuses_reset_without_recovery(app, key, value):
+    app.state['settings'][key] = value
+    with pytest.raises(ValueError, match='Focus on my chats preferences are invalid'):
+        await preview(app)
+    assert not (app.data_dir / 'backups').exists()
+    assert not (app.data_dir / 'reset-recovery').exists()
 
 
 async def test_public_queue_captures_client_and_duplicate_does_not_repeat(app):

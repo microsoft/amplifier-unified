@@ -26,7 +26,8 @@ COLUMNS = ('id', 'native_id', 'native_project', 'parent_id', 'native_parent_id',
            'status', 'agent_created', 'activity_kind', 'activity_label', 'unread',
            'execution', 'preparing', 'loading', 'summary', 'source', 'alias_id', 'hidden_id',
            'notice_count', 'base_activity_kind', 'base_activity_label',
-           'history_managed', 'title_source', 'name_source', 'auto_name', 'name_revision', 'name_policy_revision')
+           'history_managed', 'title_source', 'name_source', 'auto_name', 'name_revision', 'name_policy_revision',
+           'creator_id')
 FIELDS = {
     'id', 'title', 'titleSource', 'nativeNameSource', 'nativeNameRevision', 'nativeNamePolicyRevision', 'autoName', 'naming',
     'description', 'bundle', 'workspace', 'workspaceId', 'workspaceAvailable',
@@ -37,7 +38,7 @@ FIELDS = {
     'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
     'historyReadOnlyReason', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
     'preparation', 'pendingConfiguration', 'ownership', 'completion', 'manualUnread', 'unreadCompletion',
-    'error', 'errorAt', 'approvals', 'questions', 'collaboration', 'coordinationReference',
+    'error', 'errorAt', 'approvals', 'questions', 'collaboration', 'coordinationReference', 'threadCreation', 'scheduledOrigin',
     '_catalogId', '_catalogRecentAt', '_deleting', '_navigationInput', '_navigationWaiting', '_navigationEndedGeneration',
 }
 PUBLIC_ID_BATCH = 128
@@ -61,6 +62,16 @@ def initialize(db):
         for name in COLUMNS)
     db.execute(f'CREATE TABLE IF NOT EXISTS history_local_rows ({columns}, '
                'startup INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))')
+    if 'creator_id' not in {row[1] for row in db.execute('PRAGMA table_info(history_local_rows)')}:
+        # Rebuildable scalar provenance, not a new relationship/history authority.
+        db.execute('ALTER TABLE history_local_rows ADD COLUMN creator_id TEXT')
+        db.execute("UPDATE history_local_rows SET creator_id=json_extract(summary,'$.collaboration.creatorSessionId') WHERE agent_created")
+        db.execute("""UPDATE history_local_rows SET creator_id=json_extract(summary,'$.scheduledOrigin.sessionId')
+            WHERE session_kind='root' AND creator_id IS NULL
+            AND length(trim(json_extract(summary,'$.scheduledOrigin.sessionId')))>0
+            AND length(trim(json_extract(summary,'$.scheduledOrigin.scheduleId')))>0
+            AND length(trim(json_extract(summary,'$.scheduledOrigin.runId')))>0""")
+    db.execute('CREATE INDEX IF NOT EXISTS history_local_creator ON history_local_rows(creator_id)')
     db.execute('CREATE INDEX IF NOT EXISTS history_local_native ON history_local_rows(native_project,native_id)')
     db.execute('CREATE INDEX IF NOT EXISTS history_local_identity ON history_local_rows(native_id)')
     db.execute('CREATE INDEX IF NOT EXISTS history_local_alias ON history_local_rows(alias_id)')
@@ -126,7 +137,7 @@ def notices(row, state):
 def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None):
     from .chat_navigation import navigation_activity, timestamp
     from .session_identity import native_id, project
-    from .session_navigation import is_top_level, is_agent_created
+    from .session_navigation import is_top_level, is_agent_created, display_creator
     from .session_activity import activity_flags
     from .managed_chats import is_managed
     from .navigation_summary import activity, task_blocked
@@ -166,7 +177,8 @@ def _scalars(row, state, ordinal, *, dormant_task_active=None, db=None):
         uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-native:{project(row)}/{native_id(row)}').hex,
         len(notice_rows), base['kind'], base['label'], int(bool(row.get('historyManaged'))),
         row.get('titleSource'), row.get('nativeNameSource'), row.get('autoName'),
-        row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0))
+        row.get('nativeNameRevision', 0), row.get('nativeNamePolicyRevision', 0),
+        display_creator(row))
     generation = row.get('collaborationGeneration') or {}
     # Prior-host authority must be retired before passive attention queries can
     # expose it. Admit only pending owners, not the dormant conversation library.
@@ -481,7 +493,7 @@ class HistoryDirectory:
             marks = ','.join('?' for _ in range(len(COLUMNS) + 1))
             from .history_directory_observations import sync as observation_sync
             observation_sync(self, row, state=state)
-            self.db.execute(f'INSERT OR REPLACE INTO history_local_rows VALUES({marks})', (*values, startup))
+            self.db.execute(f'INSERT OR REPLACE INTO history_local_rows ({",".join(COLUMNS)},startup) VALUES({marks})', (*values, startup))
             self.db.execute('DELETE FROM history_directory_notices WHERE owner=?', (row['id'],))
             self.db.executemany('INSERT INTO history_directory_notices VALUES(?,?,?,?,?,?)', notices(row, state))
             changed = True
@@ -559,7 +571,7 @@ class HistoryDirectory:
             encoded[include_summary] = json.dumps(rows, separators=(',', ':'))
         return encoded[include_summary], prior[3]
 
-    def effective(self, state=None, *, identity=None, public_ids=None, children_of=None, native_root_workspace=None, exact_parent=None, fields=None, notice_values=False, local_only=False):
+    def effective(self, state=None, *, identity=None, public_ids=None, children_of=None, native_root_workspace=None, exact_parent=None, fields=None, notice_values=False, local_only=False, thread_scope=None):
         """Return effective rows with optional alias, exact-ID or child scope.
 
         exact_parent uses the child candidate indexes but preserves the agent
@@ -573,7 +585,7 @@ class HistoryDirectory:
         owners, but excludes native-only rows. Notices belong to local owners;
         joining them must not materialize unrelated native catalog rows first.
         """
-        if sum(value is not None for value in (identity, public_ids, children_of, exact_parent)) > 1:
+        if sum(value is not None for value in (identity, public_ids, children_of, exact_parent, thread_scope)) > 1:
             raise ValueError('Use one directory source scope per query.')
         requested_fields = set(COLUMNS if fields is None else fields)
         if not requested_fields or not requested_fields.issubset(COLUMNS):
@@ -595,11 +607,15 @@ class HistoryDirectory:
         prefix = "lookup_input AS (SELECT ? AS requested)," if identity is not None else ''
         scope_params = [identity] if identity is not None else []
         live_lookup = stored_lookup = lookup if identity is not None else None
-        if public_ids is not None:
+        if public_ids is not None or thread_scope is not None:
             # Candidate pruning is distinct from alias resolution. Exact
             # public IDs are matched only after canonical overlays below.
-            prefix = 'requested_ids AS (SELECT value id FROM json_each(?)),'
-            scope_params = [json.dumps(public_ids, separators=(',', ':'))]
+            if thread_scope is not None:
+                from .thread_navigation import candidates
+                prefix, scope_params = candidates(thread_scope, state, self._native_namespace)
+            else:
+                prefix = 'requested_ids AS (SELECT value id FROM json_each(?)),'
+                scope_params = [json.dumps(public_ids, separators=(',', ':'))]
             live_lookup = 'id IN (SELECT id FROM requested_ids)'
             owners = ''
             if self._native_path:
@@ -622,7 +638,7 @@ class HistoryDirectory:
         elif children_of is not None or exact_parent is not None:
             parent = children_of if children_of is not None else {'id': exact_parent}
             prefix, scope_params, live_lookup, stored_lookup = _child_candidates(parent, self._native_namespace)
-        scoped = any(value is not None for value in (identity, public_ids, children_of, exact_parent))
+        scoped = any(value is not None for value in (identity, public_ids, children_of, exact_parent, thread_scope))
         if scoped and native_root_workspace is not None:
             raise ValueError('Workspace candidates cannot replace an exact source scope.')
         # Extract the admitted scalar overlay once per statement. Inlining it
@@ -708,7 +724,8 @@ class HistoryDirectory:
                     'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
                     n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
                     0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
-                    1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
+                    1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision,
+                    NULL AS creator_id
                 FROM history_native.native_rows n WHERE n.namespace=?
                 AND (n.project IS NULL OR n.identity IS NULL OR json_array(n.project,n.identity) NOT IN (
                     SELECT json_array(CAST(native_project AS TEXT),CAST(native_id AS TEXT)) FROM stored_local_rows
@@ -740,7 +757,7 @@ class HistoryDirectory:
                     "(SELECT value FROM json_each(?)) AND kind='root' AND NOT directory_known_workspace(workspace_id))")
                 parameters.extend((self._native_namespace, workspace_id, self._native_namespace,
                                    json.dumps(fallback_paths, separators=(',', ':'))))
-            elif public_ids is not None or children_of is not None or exact_parent is not None:
+            elif public_ids is not None or children_of is not None or exact_parent is not None or thread_scope is not None:
                 native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
                     'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? '
                     'AND n.rowid IN (SELECT rowid FROM native_candidates)')
@@ -752,8 +769,8 @@ class HistoryDirectory:
         hidden_workspaces = state.get('hiddenNativeWorkspaces', [])
         from .managed_deletion import CatalogSuppression
         deleted = CatalogSuppression(self.db)
-        filters = ['r.id IN (SELECT id FROM requested_ids)'] if public_ids is not None else []
-        if public_ids is not None:
+        filters = ['r.id IN (SELECT id FROM requested_ids)'] if public_ids is not None or thread_scope is not None else []
+        if public_ids is not None or thread_scope is not None:
             required_fields.add('id')
         if children_of is not None:
             required_fields.update(('session_kind', 'id', 'parent_id', 'native_parent_id', 'native_project', 'workspace'))

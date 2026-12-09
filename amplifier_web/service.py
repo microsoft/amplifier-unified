@@ -29,6 +29,11 @@ from .action_schema import schema, string
 
 _STOP_OBSERVATION = ContextVar('unified_stop_observation', default=None)
 
+_SYNCED_BOOLEAN_SETTINGS = {
+    'suggestedMessages': ('expectedSuggestedMessagesRevision', 'Suggested messages'),
+    'focusOnMyChats': ('expectedFocusOnMyChatsRevision', 'Focus on my chats'),
+}
+
 
 def settle_stream(session):
     """Preserve interrupted display text without claiming a completed response."""
@@ -257,7 +262,7 @@ ACTION_DEFINITIONS = {
     "updates.install": ("Stage and validate available application or ecosystem updates; activate when idle. Application updates restart the host.", schema()),
     "updates.reconcileManualHandoff": ("Verify an already completed manual Windows app handoff against the exact retained pre-effect refusal and the actual installed official wheel, owner, launcher, dependencies and pinned listener. Does not install, restart or promote. Preserves existing whole-sequence Install intent. Read updates.manualHandoffResults for the durable result; never replay an unknown request.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(32)}, ["hostInstanceId","revision","generation","attemptId"])),
     "updates.rollback": ("Restore the previous ecosystem version when idle", schema()),
-    "settings.update": ("Change installation-owner preferences, voice, workspace or update defaults. suggestedMessages is a synced boolean, submitted alone; expectedSuggestedMessagesRevision protects a captured choice. Update checks support intervalHours 1, 4, 8 or 24.", schema({"patch": {"type": "object", "properties": {"suggestedMessages": {"type": "boolean"}}}, "expectedSuggestedMessagesRevision": {"type": "integer", "minimum": 0}}, ["patch"])),
+    "settings.update": ("Change installation-owner preferences, voice, workspace or update defaults. suggestedMessages and focusOnMyChats are synced booleans, each submitted alone. expectedSuggestedMessagesRevision protects a captured suggestion choice; focusOnMyChats requires expectedFocusOnMyChatsRevision. Update checks support intervalHours 1, 4, 8 or 24.", schema({"patch": {"type": "object", "properties": {"suggestedMessages": {"type": "boolean"}, "focusOnMyChats": {"type": "boolean"}}}, "expectedSuggestedMessagesRevision": {"type": "integer", "minimum": 0}, "expectedFocusOnMyChatsRevision": {"type": "integer", "minimum": 0}}, ["patch"])),
     "state.export": ("Export app state and attached device views", schema()),
     "notification.request": ("Request notification permission on this device", schema()),
     "call.start": ("Start a realtime voice call on the connected browser", schema({"attemptId": string(200)}, [])),
@@ -634,10 +639,6 @@ class AppService:
             "view": {"setupJourney":"welcome", "mode": "chat", "panel": None, "draft": "", "scheme": "system", "layout": "balanced"},
             "voice": {"status": "disconnected"}, "runtime": {"available": runtime is not None}, "devices": {}, "events": [],
         }
-        # Synced for the current installation owner, not a browser-local
-        # consent value. Never infer opt-in from previous browser storage.
-        self.state['settings'].setdefault('suggestedMessages', False)
-        self.state['settings'].setdefault('suggestedMessagesRevision', 0)
         from .managed_deletion import recover as recover_managed_deletions
         # Confirmed deletion recovery is an explicit offline reconciliation of
         # complete durable state. Ordinary warm starts admit only selected or
@@ -649,6 +650,11 @@ class AppService:
         recover_managed_deletions(self.data_dir, self.db, self.state)
         if recovering_deletion and self._directory_migrated:
             self.state = load_working(self.db)
+        # Synced for the current installation owner, not a browser-local
+        # consent value. Never infer opt-in from previous browser storage.
+        for setting in _SYNCED_BOOLEAN_SETTINGS:
+            self.state['settings'].setdefault(setting, False)
+            self.state['settings'].setdefault(setting + 'Revision', 0)
         from .deployment import DEFAULT_SERVER
         self.instance_branding = InstanceBranding(self.data_dir, server_config or DEFAULT_SERVER)
         self.state['instanceBranding'] = self.instance_branding.snapshot()
@@ -2024,6 +2030,9 @@ class AppService:
             if settings.get('suggestedMessages', False):
                 settings.update(suggestedMessages=False,
                     suggestedMessagesRevision=expected['suggestions']['revision'] + 1)
+            if settings.get('focusOnMyChats', False):
+                settings.update(focusOnMyChats=False,
+                    focusOnMyChatsRevision=expected['focusOnMyChats']['revision'] + 1)
             self.state['notificationSettings'] = notification_settings
             if scope == 'cleanStart':
                 self._shared_preferences_stamp = None
@@ -2063,12 +2072,16 @@ class AppService:
             # Transient cancellation cannot undo the committed reset outcome.
             logging.getLogger(__name__).warning('Transient suggestion cleanup after preference reset failed')
 
-    async def _update_suggestion_setting(self, args, origin, command_id, expected_revision,
-                                         include_state, caller, admission_check, authority):
+    async def _update_synced_boolean_setting(self, setting, args, origin, command_id, expected_revision,
+                                             include_state, caller, admission_check, authority):
         """Use the existing owner settings record and ordinary publication transaction."""
         patch = args['patch']
-        if set(patch) != {'suggestedMessages'} or type(patch['suggestedMessages']) is not bool:
-            raise AppError('Submit suggestedMessages as one boolean setting.')
+        expected_key, label = _SYNCED_BOOLEAN_SETTINGS[setting]
+        revision_key = setting + 'Revision'
+        if set(patch) != {setting} or type(patch[setting]) is not bool:
+            raise AppError(f'Submit {setting} as one boolean setting.')
+        if setting == 'focusOnMyChats' and type(args.get(expected_key)) is not int:
+            raise AppError(f'{setting} requires {expected_key} as an integer.')
         fingerprint = command_fingerprint('settings.update', args, origin, self.clients.current.get(),
                                           caller_session_id=caller)
         async with self.lock:
@@ -2089,16 +2102,14 @@ class AppService:
             if expected_revision is not None and expected_revision != self.state['revision']:
                 raise AppError('Settings changed. Read the current state before saving.', 409)
             settings = self._state['settings']
-            previous = settings.get('suggestedMessages', False)
-            setting_revision = settings.get('suggestedMessagesRevision', 0)
+            previous = settings.get(setting, False)
+            setting_revision = settings.get(revision_key, 0)
             if (type(setting_revision) is not int or setting_revision < 0
-                    or ('expectedSuggestedMessagesRevision' in args
-                        and args['expectedSuggestedMessagesRevision'] != setting_revision)):
-                raise AppError('Suggested messages changed. Review the current choice before saving.', 409)
-            enabled = patch['suggestedMessages']
+                    or (expected_key in args and args[expected_key] != setting_revision)):
+                raise AppError(f'{label} changed. Review the current choice before saving.', 409)
+            enabled = patch[setting]
             receipt = {'accepted': True, 'revision': self.state['revision'] + 1, 'effects': [],
-                       'result': {'settings': {'suggestedMessages': enabled,
-                                               'suggestedMessagesRevision': setting_revision + 1},
+                       'result': {'settings': {setting: enabled, revision_key: setting_revision + 1},
                                   'scope': 'installation-owner'}}
             settings.update(receipt['result']['settings'])
             try:
@@ -2113,19 +2124,19 @@ class AppService:
                 # setting/revision before deciding whether memory may roll back.
                 row = self.db.execute("SELECT value FROM state_records WHERE kind='global' AND id='settings'").fetchone()
                 durable = json.loads(row[0])['value'] if row else {}
-                committed = (durable.get('suggestedMessages') is enabled
-                             and durable.get('suggestedMessagesRevision') == setting_revision + 1)
+                committed = (durable.get(setting) is enabled
+                             and durable.get(revision_key) == setting_revision + 1)
                 if committed:
                     settings.update(receipt['result']['settings'])
                     self._state['revision'] = max(self._state['revision'], receipt['revision'])
                     self._client_snapshots.clear()
                     self._browser_snapshot = None
-                    if not enabled:
+                    if setting == 'suggestedMessages' and not enabled:
                         self.prompt_suggestions.invalidate(clear_cache=False)
                 else:
-                    settings.update(suggestedMessages=previous, suggestedMessagesRevision=setting_revision)
+                    settings.update({setting: previous, revision_key: setting_revision})
                 raise
-            if not enabled:
+            if setting == 'suggestedMessages' and not enabled:
                 # Cancel occupied utility work, but preserve saved successful
                 # assistance and irreversible paid claims for later opt-in.
                 self.prompt_suggestions.invalidate(clear_cache=False)
@@ -2403,11 +2414,14 @@ class AppService:
             if retained is not None:
                 return retained
         configuration_authority = self.configuration_authority.capture(action, args, origin, caller_session_id)
-        if action == 'settings.update' and 'suggestedMessages' in args.get('patch', {}):
-            return await self._update_suggestion_setting(args, origin, command_id, expected_revision,
-                include_state, caller_session_id, admission_check, configuration_authority)
-        if action == 'settings.update' and 'expectedSuggestedMessagesRevision' in args:
-            raise AppError('expectedSuggestedMessagesRevision requires suggestedMessages.')
+        if action == 'settings.update':
+            for setting, (expected_key, _) in _SYNCED_BOOLEAN_SETTINGS.items():
+                if expected_key in args and setting not in args['patch']:
+                    raise AppError(f'{expected_key} requires {setting}.')
+            for setting in _SYNCED_BOOLEAN_SETTINGS:
+                if setting in args['patch']:
+                    return await self._update_synced_boolean_setting(setting, args, origin, command_id,
+                        expected_revision, include_state, caller_session_id, admission_check, configuration_authority)
         if action in {'providers.suggestionModels', 'providers.configureSuggestions'}:
             async with self.lock:
                 if admission_check:
@@ -3445,6 +3459,12 @@ class AppService:
                     if too_long:
                         raise ValueError(too_long + ' No chat was started.')
                     handoff = self.handoffs.execution(action, args, origin, command_id, caller_session_id)
+                    if handoff is not None:
+                        # An agent entry can be an explicitly requested independent
+                        # chat. Its transport origin alone cannot prove delegation.
+                        session['threadCreation'] = {
+                            'origin': 'system' if origin == 'system' else 'user' if origin in {'ui','user'} else 'unknown',
+                            'creatorSessionId': handoff['sourceSessionId'], 'requestId': handoff['requestId']}
                     if handoff is not None and handoff['mode'] == 'full':
                         # Input attribution applies to every direct handoff;
                         # standing-access inheritance belongs only to Full.
