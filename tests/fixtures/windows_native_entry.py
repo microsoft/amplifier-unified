@@ -1027,9 +1027,10 @@ function OpenExplorer([string]$phase,[bool]$fromStart=$false) {
 }
 '''
 
-START_PACKAGE_FAMILY = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+START_PACKAGE_FAMILY = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
 # Only the initial hosted preflight uses Start. Later ordinary entry/warm paths
 # keep their existing gestures and the same new-Explorer admission owner.
+# The observed pinned entry's owner is SearchHost in this system package.
 START_ENTRY = r'''
 function StartCheck([string]$check) { $r.startEntry.ownerCheck=$check; Save }
 function StartOwner($owner) {
@@ -1061,7 +1062,7 @@ function StartOwner($owner) {
   }
   StartCheck 'identity'
   Need ((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) 'start-owner-unverified'
-  $image=Join-Path $env:WINDIR 'SystemApps\__START_FAMILY__\StartMenuExperienceHost.exe'
+  $image=Join-Path $env:WINDIR 'SystemApps\__START_FAMILY__\SearchHost.exe'
   StartCheck 'image'
   Need (SamePath $owner.image $image) 'start-owner-unverified'
   StartCheck 'package-status'
@@ -1069,7 +1070,7 @@ function StartOwner($owner) {
   StartCheck 'package-family'
   Need ($package[2] -ceq '__START_FAMILY__') 'start-owner-unverified'
   StartCheck 'package-name'
-  Need ($package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
+  Need ($package[1] -cmatch '^MicrosoftWindows\.Client\.CBS_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
   StartCheck 'verified'
   $package
 }
@@ -1656,11 +1657,11 @@ def _start_facts(value):
                 or not re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', owner['accountSid'])
                 or not isinstance(owner['image'], str) or len(owner['image']) > 32767
                 or not owner['image'].replace('\\', '/').lower().endswith(
-                    '/systemapps/' + START_PACKAGE_FAMILY.lower() + '/startmenuexperiencehost.exe')
+                    '/systemapps/' + START_PACKAGE_FAMILY.lower() + '/searchhost.exe')
                 or not isinstance(owner['integrity'], str) or owner['integrity'] not in INTEGRITY_LEVELS
                 or owner['packageFamilyName'] != START_PACKAGE_FAMILY
                 or not isinstance(owner['packageFullName'], str) or len(owner['packageFullName']) > 512
-                or not re.fullmatch(r'Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy', owner['packageFullName'])):
+                or not re.fullmatch(r'MicrosoftWindows\.Client\.CBS_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy', owner['packageFullName'])):
             return False
     if control is not None:
         if (not isinstance(control, dict) or set(control) != {'name', 'processId', 'controlType', 'automationId',

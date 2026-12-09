@@ -1192,26 +1192,26 @@ def preflight_input(**change):
 
 
 def start_owner_observation(**change):
-    family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
     return {'pid': 2234, 'session': 3, 'started': '7654321', 'hwnd': 789,
             'integrity': 'high',
-            'systemImage': 'SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
+            'systemImage': 'SystemApps\\' + family + '\\SearchHost.exe',
             'packageStatus': 'packaged',
-            'packageFullName': 'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy',
+            'packageFullName': 'MicrosoftWindows.Client.CBS_1000.26100.385.0_arm64__cw5n1h2txyewy',
             'packageFamilyName': family, **change}
 
 
 def start_entry(**change):
     # Synthetic UIA properties exercise the closed receipt; they are not an
     # observation or a required type/automation ID for the native Start tile.
-    family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
     return {'status': 'verified', 'ownerCheck': 'verified',
             'ownerObservation': start_owner_observation(),
             'owner': {'pid': 2234, 'session': 3,
-                      'image': 'C:\\Windows\\SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
+                      'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
                       'started': '7654321', 'accountSid': 'S-1-5-21-123',
                       'integrity': 'high', 'hwnd': 789,
-                      'packageFullName': 'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy',
+                      'packageFullName': 'MicrosoftWindows.Client.CBS_1000.26100.385.0_arm64__cw5n1h2txyewy',
                       'packageFamilyName': family},
             'matches': 1,
             'control': {'name': 'File Explorer', 'processId': 2234, 'controlType': 50000,
@@ -1335,7 +1335,7 @@ def test_start_entry_owner_observation_refuses_private_unbounded_or_inconsistent
     ('owner', 'accountSid', 'PRIVATE'), ('owner', 'integrity', 'PRIVATE'),
     ('owner', 'hwnd', 0), ('owner', 'packageFamilyName', 'Other.StartPackage'),
     ('owner', 'packageFullName', 'Other.StartPackage_1_neutral_neutral_private'),
-    ('owner', 'image', 'C:\\private\\StartMenuExperienceHost.exe'),
+    ('owner', 'image', 'C:\\private\\SearchHost.exe'),
     ('owner', 'extra', 'PRIVATE'),
     ('control', 'name', 'Other item'), ('control', 'processId', True),
     ('control', 'processId', 2235),
@@ -1378,6 +1378,18 @@ def test_start_entry_verified_requires_one_current_owned_control(entry, change):
     assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
 
+def test_start_entry_rejects_prior_system_owner_even_with_complete_guard_facts(entry):
+    facts = start_entry()
+    family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    facts['owner'].update(
+        image='C:\\Windows\\SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
+        packageFamilyName=family,
+        packageFullName='Microsoft.Windows.StartMenuExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy')
+    assert all(facts[key] for key in ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
 def test_start_entry_observes_one_current_system_control_before_any_input(entry):
     # Source guard checks only; the actual Windows UIA observation is separate.
     source = entry.START_ENTRY
@@ -1386,7 +1398,8 @@ def test_start_entry_observes_one_current_system_control_before_any_input(entry)
     assert '$r.currentSession.identityVerified' in owner
     assert '(SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd' in owner
     assert 'Need (SamePath $owner.image $image)' in owner
-    assert 'SystemApps\\' + entry.START_PACKAGE_FAMILY + '\\StartMenuExperienceHost.exe' in owner
+    assert entry.START_PACKAGE_FAMILY == 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
+    assert 'SystemApps\\' + entry.START_PACKAGE_FAMILY + '\\SearchHost.exe' in owner
     assert '[EntryInput]::PackageIdentity($now.pid)' in owner
     assert "$package[0] -ceq 'packaged'" in owner
     assert "$package[2] -ceq '" + entry.START_PACKAGE_FAMILY + "'" in owner
