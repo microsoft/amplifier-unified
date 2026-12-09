@@ -1,10 +1,12 @@
-"""One ordinary Explorer cold launch and warm reopen on an owned Windows desktop.
+"""One process-cold Explorer launch and warm reopen on an owned Windows desktop.
 
 The caller owns the disposable desktop, verified shortcut/native inventory and a
 trusted running local host. This helper never starts the native exe itself. It
 uses Windows input and reads Windows accessibility; it is not a generic input
 bridge. A failed or interrupted input is never replayed. Native preferences and
 WebView2 data are left for disposal of the guest, not recursively deleted here.
+Normal installation registration may already have created native preferences;
+process-cold entry does not assert an empty WebView2 profile or cache.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ SCOPE = {
     "noReloadQualified": False,
     "modelQualified": False,
     "uiAuthenticationQualified": False,
+    "entryTemperature": "process-cold",
+    "freshWebViewProfileQualified": False,
     "visiblePageWitness": "workspace-and-document-accessible-names",
 }
 ENTRY_INPUTS = tuple(f"{phase}-{step}" for phase in ("cold", "warm") for step in (
@@ -49,13 +53,19 @@ $script:startupStage='starting'
 function Diagnostic($record,[string]$stage) {
   if($script:diagnosticSent) { return }
   $script:diagnosticSent=$true
-  $exception=$record.Exception
-  for($i=0;$i -lt 2 -and $null -ne $exception.InnerException;$i++) { $exception=$exception.InnerException }
-  $kind=$exception.GetType().Name
-  if($kind -cnotin @('ArgumentException','COMException','IOException','UnauthorizedAccessException',
-      'InvalidOperationException','PSSecurityException','ParseException','RuntimeException',
-      'MethodInvocationException','TypeInitializationException')) { $kind='Other' }
-  [Console]::Out.WriteLine('NATIVE_ENTRY_DIAGNOSTIC='+(@{schema=1;stage=$stage;errorType=$kind;hresult=[int]$exception.HResult} | ConvertTo-Json -Compress))
+  try {
+    $exception=$record.Exception
+    for($i=0;$i -lt 2 -and $null -ne $exception.InnerException;$i++) { $exception=$exception.InnerException }
+    $kind=$exception.GetType().Name
+    if($kind -cnotin @('ArgumentException','COMException','IOException','UnauthorizedAccessException',
+        'InvalidOperationException','PSSecurityException','ParseException','RuntimeException',
+        'MethodInvocationException','TypeInitializationException','Win32Exception')) { $kind='Other' }
+    $facts=@{schema=1;stage=$stage;errorType=$kind;hresult=[int]$exception.HResult}
+    if($exception -is [System.ComponentModel.Win32Exception] -and $exception.NativeErrorCode -ge 0) {
+      $facts.nativeErrorCode=[int]$exception.NativeErrorCode
+    }
+    [Console]::Out.WriteLine('NATIVE_ENTRY_DIAGNOSTIC='+($facts | ConvertTo-Json -Compress))
+  } catch {} # Optional fixed diagnostics never replace the original failure.
 }
 '''
 PERSISTENCE = r'''
@@ -100,8 +110,8 @@ public static class EntryInput {
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
   [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr desktop);
-  [DllImport("user32.dll")] public static extern IntPtr GetThreadDesktop(uint thread);
-  [DllImport("user32.dll")] public static extern IntPtr GetProcessWindowStation();
+  [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr GetThreadDesktop(uint thread);
+  [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr GetProcessWindowStation();
   [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
   static extern bool GetUserObjectInformation(IntPtr h,int index,StringBuilder text,uint length,out uint needed);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -117,6 +127,15 @@ public static class EntryInput {
       throw new System.ComponentModel.Win32Exception();
     return text.ToString();
   }
+  // Capture a failed handle lookup's error in managed code immediately, before
+  // returning to PowerShell or making another native observation.
+  static IntPtr Handle(IntPtr h) {
+    if(h==IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    return h;
+  }
+  public static IntPtr InputDesktop() { return Handle(OpenInputDesktop(0,false,1)); }
+  public static string ThreadDesktopName() { return Name(Handle(GetThreadDesktop(GetCurrentThreadId()))); }
+  public static string StationName() { return Name(Handle(GetProcessWindowStation())); }
   public static string[] Identity(uint pid) {
     var h=OpenProcess(0x1000,false,pid);
     if(h==IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
@@ -167,28 +186,30 @@ $descendants = [Windows.Automation.TreeScope]::Descendants
 $script:startupStage='entry-body'
 '''
 
-ENTRY = r'''
+OBSERVATIONS = r'''
 function Refuse([string]$why) { $script:reason=$why; throw [InvalidOperationException]::new($why) }
 function Need($yes,[string]$why) { if (!$yes) { Refuse $why } }
 function SamePath([string]$a,[string]$b) { [string]::Equals($a,$b,[StringComparison]::OrdinalIgnoreCase) }
-function HashText([string]$value) {
-  $sha=[Security.Cryptography.SHA256]::Create()
-  try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value)) | ForEach-Object {$_.ToString('x2')}) }
-  finally { $sha.Dispose() }
-}
 function Desktop {
+  $script:startupStage='desktop-session'
   Need ($budget.Elapsed.TotalSeconds -lt 890) 'entry-budget-exhausted'
-  Need ((Get-Process -Id $PID).SessionId -eq $r.binding.session -and $r.binding.session -gt 0) 'wrong-session'
-  $inputDesktop=[EntryInput]::OpenInputDesktop(0,$false,1)
+  Need ((Get-Process -Id $PID).SessionId -eq $script:expectedSession -and $script:expectedSession -gt 0) 'wrong-session'
+  $script:startupStage='desktop-open'
+  $inputDesktop=[EntryInput]::InputDesktop()
   try {
+    $script:startupStage='desktop-input-name'
     Need ([EntryInput]::Name($inputDesktop) -ceq 'Default') 'input-desktop-not-default'
-    Need ([EntryInput]::Name([EntryInput]::GetThreadDesktop([EntryInput]::GetCurrentThreadId())) -ceq 'Default') 'thread-desktop-not-default'
-    Need ([EntryInput]::Name([EntryInput]::GetProcessWindowStation()) -ceq 'WinSta0') 'not-interactive-window-station'
+    $script:startupStage='desktop-thread-name'
+    Need ([EntryInput]::ThreadDesktopName() -ceq 'Default') 'thread-desktop-not-default'
+    $script:startupStage='desktop-station-name'
+    Need ([EntryInput]::StationName() -ceq 'WinSta0') 'not-interactive-window-station'
   } finally { if($inputDesktop -ne [IntPtr]::Zero) { [void][EntryInput]::CloseDesktop($inputDesktop) } }
 }
 function Identity([int]$id) {
+  $script:startupStage='process-session'
   $process=Get-Process -Id $id -ErrorAction Stop
-  Need ($process.SessionId -eq $r.binding.session) 'process-session-changed'
+  Need ($process.SessionId -eq $script:expectedSession) 'process-session-changed'
+  $script:startupStage='process-image'
   $identity=[EntryInput]::Identity($id)
   @{pid=$id; session=$process.SessionId; image=$identity[0]; started=$identity[1]}
 }
@@ -196,12 +217,32 @@ function SameIdentity($a,$b) {
   $a.pid -eq $b.pid -and $a.session -eq $b.session -and $a.started -ceq $b.started -and (SamePath $a.image $b.image)
 }
 function Foreground {
+  $script:startupStage='foreground-window'
   $hwnd=[EntryInput]::GetForegroundWindow(); [uint32]$id=0
   Need ($hwnd -ne [IntPtr]::Zero) 'no-foreground-window'
+  $script:startupStage='foreground-process'
   [void][EntryInput]::GetWindowThreadProcessId($hwnd,[ref]$id)
   $value=Identity $id; $value.hwnd=$hwnd.ToInt64(); $value
 }
+function PrepareShell {
+  $script:startupStage='shell-create'
+  $script:shell=New-Object -ComObject Shell.Application
+}
+function ShellWindows {
+  $script:startupStage='shell-windows'
+  @($shell.Windows() | ForEach-Object {[long]$_.HWND})
+}
+'''
+
+ENTRY = r'''
+$script:expectedSession=$r.binding.session
+function HashText([string]$value) {
+  $sha=[Security.Cryptography.SHA256]::Create()
+  try { -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value)) | ForEach-Object {$_.ToString('x2')}) }
+  finally { $sha.Dispose() }
+}
 function NativeProcesses {
+  $script:startupStage='native-processes'
   foreach($p in @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($r.binding.executable)) -ErrorAction SilentlyContinue)) {
     if($p.SessionId -eq $r.binding.session) {
       try { $identity=Identity $p.Id }
@@ -217,6 +258,7 @@ function NativeProcesses {
   }
 }
 function BoundFiles {
+  $script:startupStage='bound-files'
   foreach($item in @(@($r.binding.shortcut,$r.binding.shortcutSha256),@($r.binding.executable,$r.binding.executableSha256))) {
     Need ((Get-FileHash -LiteralPath $item[0] -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $item[1]) 'bound-file-changed'
   }
@@ -234,7 +276,7 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
   foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-became-held' }
   if($name -in @('cold-open-explorer','cold-activate-shortcut')) {
     Need (@(NativeProcesses).Count -eq 0) 'native-app-appeared-before-input'
-    Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-profile-appeared-before-input'
+    [void](Registration $false)
   }
   if($name -ceq 'cold-activate-shortcut') { $script:coldStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
@@ -279,9 +321,9 @@ function ExplorerWindow($hwnd) {
 }
 function Launch([string]$phase) {
   BoundFiles
-  if($phase -ceq 'cold') { Need (@(NativeProcesses).Count -eq 0) 'native-app-already-running'; Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-profile-already-exists' }
+  if($phase -ceq 'cold') { Need (@(NativeProcesses).Count -eq 0) 'native-app-already-running'; [void](Registration $false) }
   else { Need ((SameIdentity (Foreground) $script:native) -and (Foreground).hwnd -eq $script:window.hwnd) 'warm-native-not-foreground' }
-  $before=@($shell.Windows() | ForEach-Object {[long]$_.HWND})
+  $before=@(ShellWindows)
   Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
   $explorer=Wait ($phase+'-explorer') 30 {
     $f=Foreground
@@ -331,6 +373,30 @@ function Launch([string]$phase) {
   BoundFiles
   Act ($phase+'-activate-shortcut') $explorer ([EntryInput]::Chord(@(13)))
 }
+function Registration([bool]$waitForRegistration) {
+  $script:startupStage='native-registration'
+  # Supervised host startup may register the exact installed owner before this
+  # process-cold entry. Preserve those settings; this is not a fresh-cache test.
+  $preferences=Join-Path $nativeProfile 'preferences.json'
+  if(!(Test-Path -LiteralPath $preferences)) {
+    if(!$waitForRegistration) { Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-registration-missing' }
+    return $null
+  }
+  Need ((Get-Item -LiteralPath $preferences).Length -le 65536) 'native-preferences-too-large'
+  $prefs=Get-Content -LiteralPath $preferences -Raw -Encoding UTF8 | ConvertFrom-Json
+  $services=@($prefs.services)
+  Need ($prefs.version -eq 1 -and $services.Count -eq 1 -and $prefs.localInstallation.registrationId -ceq $services[0].id) 'native-local-registration-ambiguous'
+  Need (!$prefs.preferredId -or $prefs.preferredId -ceq $services[0].id) 'another-computer-selected'
+  $desktopDirectory=[IO.Path]::GetDirectoryName($r.binding.executable)
+  $binDirectory=[IO.Path]::GetDirectoryName($desktopDirectory)
+  Need (([IO.Path]::GetFileName($desktopDirectory) -ieq 'desktop') -and ([IO.Path]::GetFileName($binDirectory) -ieq 'bin')) 'unexpected-native-install-layout'
+  $installedRoot=[IO.Path]::GetDirectoryName($binDirectory)
+  Need ((SamePath $prefs.localInstallation.root $installedRoot) -and (SamePath $prefs.localInstallation.launcher (Join-Path $binDirectory 'amplifier-unified.exe'))) 'native-installed-owner-differs'
+  $origin=[Uri]$prefs.localInstallation.origin
+  Need ($origin.IsAbsoluteUri -and $origin.Scheme -ceq 'https' -and !$origin.UserInfo -and $origin.AbsolutePath -ceq '/' -and !$origin.Query -and !$origin.Fragment) 'native-origin-not-https'
+  Need ($origin.AbsoluteUri -ceq ([Uri]$services[0].address).AbsoluteUri) 'native-registration-origin-differs'
+  $prefs
+}
 function Workspace {
   $processes=@(NativeProcesses)
   if($processes.Count -eq 0) { return $null }
@@ -345,21 +411,10 @@ function Workspace {
   # The normal launcher synchronously registers this installation with a short-
   # lived native process before starting/forwarding the ordinary invocation.
   # Only a rendered workspace can choose the native process identity below.
-  $preferences=Join-Path $nativeProfile 'preferences.json'
-  if(!(Test-Path -LiteralPath $preferences)) { return $null }
-  Need ((Get-Item -LiteralPath $preferences).Length -le 65536) 'native-preferences-too-large'
-  $prefs=Get-Content -LiteralPath $preferences -Raw -Encoding UTF8 | ConvertFrom-Json
+  $prefs=Registration $true
+  if($null -eq $prefs) { return $null }
   $services=@($prefs.services)
-  Need ($prefs.version -eq 1 -and $services.Count -eq 1 -and $prefs.localInstallation.registrationId -ceq $services[0].id) 'native-local-registration-ambiguous'
-  Need (!$prefs.preferredId -or $prefs.preferredId -ceq $services[0].id) 'another-computer-selected'
-  $desktopDirectory=[IO.Path]::GetDirectoryName($r.binding.executable)
-  $binDirectory=[IO.Path]::GetDirectoryName($desktopDirectory)
-  Need (([IO.Path]::GetFileName($desktopDirectory) -ieq 'desktop') -and ([IO.Path]::GetFileName($binDirectory) -ieq 'bin')) 'unexpected-native-install-layout'
-  $installedRoot=[IO.Path]::GetDirectoryName($binDirectory)
-  Need ((SamePath $prefs.localInstallation.root $installedRoot) -and (SamePath $prefs.localInstallation.launcher (Join-Path $binDirectory 'amplifier-unified.exe'))) 'native-installed-owner-differs'
-  $origin=[Uri]$prefs.localInstallation.origin
-  Need ($origin.IsAbsoluteUri -and $origin.Scheme -ceq 'https' -and !$origin.UserInfo -and $origin.AbsolutePath -ceq '/' -and !$origin.Query -and !$origin.Fragment) 'native-origin-not-https'
-  Need ($origin.AbsoluteUri -ceq ([Uri]$services[0].address).AbsoluteUri) 'native-registration-origin-differs'
+  $script:startupStage='entry-body'
   $name='Amplifier workspace on '+$services[0].label
   $windows=@($root.FindAll($children,$all) | Where-Object {$_.Current.ProcessId -in @($processes | ForEach-Object {$_.pid}) -and (Visible $_)})
   $matches=@()
@@ -433,9 +488,9 @@ function Quit {
 try {
   Stage 'preflight'
   Desktop; BoundFiles
-  Need (!(Test-Path -LiteralPath $nativeProfile)) 'native-profile-already-exists'
   Need (@(NativeProcesses).Count -eq 0) 'native-app-already-running'
-  $shell=New-Object -ComObject Shell.Application
+  [void](Registration $false)
+  PrepareShell
   Launch 'cold'
   $cold=Wait 'cold-workspace' 360 { Workspace }
   $script:window=$cold
@@ -448,6 +503,7 @@ try {
   BoundFiles
   $r.ok=$true; Stage 'complete'
 } catch {
+  Diagnostic $_ $script:startupStage
   $r.ok=$false; $r.failureKind=$script:reason; $r.failureStage=$r.stage
   $r.failureHResult=$_.Exception.HResult; Save
 } finally {
@@ -466,15 +522,19 @@ if(!$r.ok) { exit 1 }
 GUARDED_END = r'''
 } catch { Diagnostic $_ $script:startupStage; exit 1 }
 '''
-SCRIPT = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + ENTRY + GUARDED_END
+SCRIPT = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIONS + ENTRY + GUARDED_END
 
 
 OUTPUT_LIMIT = 4096
 FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input', 'reading-receipt',
-                  'profile-path', 'automation-root', 'automation-conditions', 'entry-body', 'writing-receipt'}
+                  'profile-path', 'automation-root', 'automation-conditions', 'entry-body', 'writing-receipt',
+                  'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
+                  'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
+                  'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
+                  'native-processes', 'native-registration'}
 ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'UnauthorizedAccessException',
                'InvalidOperationException', 'PSSecurityException', 'ParseException', 'RuntimeException',
-               'MethodInvocationException', 'TypeInitializationException', 'Other'}
+               'MethodInvocationException', 'TypeInitializationException', 'Win32Exception', 'Other'}
 ERROR_CATEGORIES = {'SecurityError', 'ParserError', 'PermissionDenied', 'InvalidOperation', 'NotSpecified', 'unclassified'}
 
 
@@ -501,6 +561,9 @@ def _closed_diagnostics(value):
             and failure['errorType'] in ERROR_TYPES and type(failure.get('hresult')) is int
             and -(2**31) <= failure['hresult'] < 2**31):
         safe['failure'] = {key: failure[key] for key in ('stage', 'errorType', 'hresult')}
+        if (failure['errorType'] == 'Win32Exception' and type(failure.get('nativeErrorCode')) is int
+                and 0 <= failure['nativeErrorCode'] < 2**31):
+            safe['failure']['nativeErrorCode'] = failure['nativeErrorCode']
     return safe
 
 
@@ -577,10 +640,11 @@ def _invoke(source, receipt, *, timeout, input=None):
 
 
 def preflight() -> dict:
-    """Exercise exact startup and receipt writing before installing anything.
+    """Exercise the same no-input observations before installing anything.
 
-    The shared startup reads UI Automation's root, but never enumerates windows,
-    sends input, activates native entry or observes a host. Those remain unqualified.
+    Shared Desktop/Foreground/Shell readers observe the current signed-in session
+    and Explorer window handles. No input, native activation or host observation
+    occurs; installed files and native registration are not available yet.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -591,7 +655,15 @@ try {
   $tokens=$null; $errors=$null
   [void][Management.Automation.Language.Parser]::ParseInput($source.script,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + "\nStage 'startup-ready'\n" + GUARDED_END
+''' + STARTUP + OBSERVATIONS + r'''
+$script:startupStage='desktop-session'
+$script:expectedSession=(Get-Process -Id $PID).SessionId
+Desktop
+[void](Foreground)
+PrepareShell
+[void](ShellWindows)
+Stage 'startup-ready'
+''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
         initial = {'schema': 1, 'stage': 'not-started', 'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest()}
@@ -609,8 +681,8 @@ try {
         if code != 0 or 'failure' in facts or observed != {**initial, 'stage': 'startup-ready'}:
             raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-            "startupAndReceiptVerified": True, "helperDiagnostics": facts,
-            "scope": "syntax/startup/receipt only; no input/install"}
+            "startupAndReceiptVerified": True, "desktopAndShellVerified": True, "helperDiagnostics": facts,
+            "scope": "syntax/startup/receipt/desktop/foreground/shell observations only; no input/install"}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:

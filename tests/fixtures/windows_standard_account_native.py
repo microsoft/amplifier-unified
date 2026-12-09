@@ -3098,6 +3098,7 @@ def delete_everything(again, root, notices, *, report=None):
     from amplifier_web import windows_consumer, windows_installation, windows_removal, windows_uninstall
     message, question = windows_installation.owner_notice, windows_uninstall.question
     finish = windows_removal.finish_after_exit
+    temporary = {name: os.environ.get(name) for name in ("TEMP", "TMP")}
 
     def note(text, *, confirm=False):
         notices.append({"kind": "message", "confirm": confirm, "message": text})
@@ -3125,6 +3126,13 @@ def delete_everything(again, root, notices, *, report=None):
         finally:
             windows_installation.owner_notice, windows_uninstall.question = message, question
             windows_removal.finish_after_exit = finish
+            # Maintenance normally ends its process. This fixture instead
+            # observes certificate removal afterwards, outside the deleted root.
+            for name, value in temporary.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def _after_exit_diagnostics(value, retained_left):

@@ -82,6 +82,7 @@ def test_one_fixed_system_powershell_program_and_finite_scoped_success(entry, pa
         "draftPreservationQualified": False, "noReloadQualified": False, "modelQualified": False,
         "uiAuthenticationQualified": False,
         "visiblePageWitness": "workspace-and-document-accessible-names",
+        "entryTemperature": "process-cold", "freshWebViewProfileQualified": False,
     }
     assert len(calls) == 1
     argv, options = calls[0]
@@ -140,6 +141,24 @@ def test_receipt_write_failure_keeps_last_input_and_failure_facts(entry, paths, 
     assert result["nativeQuitVerified"] is result["cleanupQualified"] is False
 
 
+def test_observation_substage_does_not_replace_original_receipt_failure(entry, paths, monkeypatch):
+    def failed(value):
+        value.update(stage="preflight", failureKind="unexpected-observation-error",
+                     failureStage="preflight", failureHResult=-2146233087)
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, failed, code=1,
+                        stdout=diagnostic(stage="shell-windows"))
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False
+    assert result["stage"] == result["failureStage"] == "preflight"
+    assert result["failureKind"] == "unexpected-observation-error"
+    assert result["failureHResult"] == -2146233087 and result["inputs"] == []
+    assert result["helperDiagnostics"]["failure"] == {
+        "stage": "shell-windows", "errorType": "COMException", "hresult": -2147467259}
+    assert result["native"] is result["cold"] is result["warm"] is None
+    assert result["nativeQuitVerified"] is result["cleanupQualified"] is False
+
+
 def test_optional_output_failure_keeps_original_failed_exit_and_receipt(entry, paths, monkeypatch):
     def failed(value):
         value.update(stage="cold-activate-shortcut", failureKind="input-partially-delivered",
@@ -190,6 +209,26 @@ def test_finite_diagnostic_discards_private_extra_fields(entry, paths, monkeypat
     assert len(calls) == 1
     assert result["helperDiagnostics"]["failure"] == {
         "stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("error_type, code, retained", [
+    ("Win32Exception", 0, True), ("Win32Exception", 5, True), ("Win32Exception", 2**31 - 1, True),
+    ("Win32Exception", -1, False), ("Win32Exception", 2**31, False),
+    ("Win32Exception", True, False), ("Win32Exception", "PRIVATE", False),
+    ("COMException", 5, False),
+])
+def test_native_error_code_is_bounded_and_belongs_only_to_win32_failure(
+        entry, paths, monkeypatch, error_type, code, retained):
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
+        stdout=diagnostic(stage="desktop-open", errorType=error_type, nativeErrorCode=code,
+                          message="PRIVATE Windows error", path="PRIVATE desktop"))
+    result = entry.run(*paths)
+    expected = {"stage": "desktop-open", "errorType": error_type, "hresult": -2147467259}
+    if retained:
+        expected["nativeErrorCode"] = code
+    assert len(calls) == 1 and result["ok"] is False
+    assert result["helperDiagnostics"]["failure"] == expected
     assert "PRIVATE" not in json.dumps(result)
 
 
@@ -308,6 +347,18 @@ def test_success_requires_both_bound_entries_and_normal_quit(entry, paths, monke
         entry.run(*paths)
 
 
+@pytest.mark.parametrize("claim", [{"entryTemperature": "profile-fresh"}, {"freshWebViewProfileQualified": True}])
+def test_process_cold_entry_cannot_be_reported_as_fresh_profile(entry, paths, monkeypatch, claim):
+    def overstated(value):
+        successful(entry, value)
+        value["scope"].update(claim)
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, overstated)
+    with pytest.raises(RuntimeError, match="binding changed"):
+        entry.run(*paths)
+    assert len(calls) == 1
+
+
 def test_native_input_boundary_stays_one_fixed_sendinput_route(entry):
     # This checks the permitted native API surface, not whether Windows executed
     # it successfully. Actual Explorer/WebView2 accessibility remains unrun here.
@@ -324,7 +375,7 @@ def test_native_input_boundary_stays_one_fixed_sendinput_route(entry):
     before_send = act.split("[EntryInput]::SendInput", 1)[0]
     assert before_send.index("Stage $name") < before_send.index("foreground-changed-before-input")
     assert "native-app-appeared-before-input" in before_send
-    assert "native-profile-appeared-before-input" in before_send
+    assert "Registration $false" in before_send
     assert "input-became-held" in before_send
 
 
@@ -347,12 +398,22 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert program.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n")
         assert entry.STARTUP in program and entry.ENTRY not in program
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
+        assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
+        assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
+        assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
+            "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows"}
         assert "ParseInput($source.script" in program
         assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
         assert "AutomationElement]::RootElement" in entry.STARTUP
         assert "[IO.File]::Replace($temp,$Receipt,[System.Management.Automation.Language.NullString]::Value)" in entry.PERSISTENCE
         assert "Diagnostic $_ 'writing-receipt'" in entry.PERSISTENCE
-        assert not re.search(r"\]::(?:OpenInputDesktop|SendInput)\(|function (?:Act|Launch|Quit)\b", program)
+        observations = program.split(entry.OBSERVATIONS, 1)[1]
+        assert "Desktop" in observations and "[void](Foreground)" in observations
+        assert "New-Object -ComObject Shell.Application" in entry.OBSERVATIONS
+        assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
+        assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
+        assert not re.search(r"\]::SendInput\(|function (?:Act|Launch|Quit|Workspace|Registration|NativeProcesses|BoundFiles)\b", program)
+        assert "Get-FileHash" not in program and "Get-Content -LiteralPath $preferences" not in program
         assert "Invoke-Expression" not in program and "scriptblock" not in program.lower()
         assert "ExecutionPolicy" not in " ".join(argv)
         assert options["timeout"] == 60 and options["check"] is False and isinstance(options["input"], bytes)
@@ -376,10 +437,10 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: {**value, "stage": "startup-ready"})
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
-                      "startupAndReceiptVerified": True,
+                      "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
                           "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": "syntax/startup/receipt only; no input/install"}
+                      "scope": "syntax/startup/receipt/desktop/foreground/shell observations only; no input/install"}
     assert len(calls) == 1
     argv, options = calls[0]
     assert options["stdout"].closed and options["stderr"].closed

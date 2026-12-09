@@ -3077,6 +3077,60 @@ def test_delete_report_hook_refuses_other_paths_before_maintenance_and_restores(
     assert (windows_installation.owner_notice, windows_uninstall.question, windows_removal.finish_after_exit) == original
 
 
+@pytest.mark.parametrize("prior", [
+    {"TEMP": "original-temp", "TMP": "original-tmp"},
+    {"TEMP": None, "TMP": ""},
+    {"TEMP": "", "TMP": None},
+])
+@pytest.mark.parametrize("fails", [False, True])
+def test_delete_choice_restores_temporary_environment_before_certificate_observer(
+        case, monkeypatch, tmp_path, prior, fails):
+    from amplifier_web import windows_consumer
+    root = tmp_path / "installation"
+    for name, value in prior.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    monkeypatch.setenv("UV_NO_CONFIG", "before-maintenance")
+
+    async def maintenance(folder, operation):
+        assert folder == root and operation == "uninstall"
+        # The real in-process owner selects the installation's environment.
+        case.os.environ.update(TEMP=str(root / "temp"), TMP=str(root / "temp"), UV_NO_CONFIG="1")
+        if fails:
+            raise OSError("owned uninstall refusal")
+        return {"ok": True}
+
+    monkeypatch.setattr(windows_consumer, "maintenance", maintenance)
+    @contextmanager
+    def no_message_box():
+        yield
+    again = SimpleNamespace(no_message_box=no_message_box)
+    if fails:
+        with pytest.raises(OSError, match="owned uninstall refusal"):
+            case.delete_everything(again, root, [])
+    else:
+        assert case.delete_everything(again, root, []) == {"ok": True}
+    assert case.os.environ["UV_NO_CONFIG"] == "1"  # Restore only the two temporary-folder names.
+
+    real_run, inherited = case.subprocess.run, []
+    def observer(argv, *, env=None, **options):
+        assert Path(argv[0]).name == "powershell.exe"
+        # Run a real child with the existing observer's inheritance; no Windows
+        # store or installation is touched by this portable discriminator.
+        child = real_run([sys.executable, "-I", "-S", "-c",
+                          "import json,os; print(json.dumps({n:os.environ.get(n) for n in ('TEMP','TMP')}))"],
+                         env=env, capture_output=True, text=True, check=True, timeout=10)
+        inherited.append(json.loads(child.stdout))
+        return SimpleNamespace(returncode=0, stdout='{"found":0}', stderr="")
+    monkeypatch.setattr(case.subprocess, "run", observer)
+    assert case.windows_root_has("A" * 40) is False
+    assert inherited == [prior]
+    assert not root.exists()
+
+
 def helper_report(**changes):
     return json.dumps({"passes": 3, "left": ["PRIVATE/path"], "leftCount": 1, "elapsed": 60.2,
                        "folderRemoved": False, "reason": "PRIVATE exception", **changes}).encode("utf-8-sig")
