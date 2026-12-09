@@ -159,6 +159,55 @@ def test_observation_substage_does_not_replace_original_receipt_failure(entry, p
     assert result["nativeQuitVerified"] is result["cleanupQualified"] is False
 
 
+@pytest.mark.parametrize("stage, error_type", [
+    ("bound-shortcut-read", "CommandNotFoundException"),
+    ("bound-shortcut-result", "CmdletInvocationException"),
+    ("bound-shortcut-compare", "ActionPreferenceStopException"),
+    ("bound-executable-read", "ParameterBindingException"),
+    ("bound-executable-result", "ParameterBindingValidationException"),
+    ("bound-executable-compare", "ParentContainsErrorRecordException"),
+])
+def test_bound_file_stages_and_powershell_exception_kinds_survive_without_error_text(
+        entry, paths, monkeypatch, stage, error_type):
+    def failed(value):
+        value.update(stage="preflight", failureKind="unexpected-observation-error",
+                     failureStage="preflight", failureHResult=-2146233087)
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, failed, code=1,
+        stdout=diagnostic(stage=stage, errorType=error_type, hresult=-2146233087,
+                          message="PRIVATE message", path="PRIVATE filename"))
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False and result["inputs"] == []
+    assert result["native"] is result["cold"] is result["warm"] is None
+    assert result["helperDiagnostics"]["failure"] == {
+        "stage": stage, "errorType": error_type, "hresult": -2146233087}
+    assert result["failureKind"] == "unexpected-observation-error"
+    assert result["nativeQuitVerified"] is result["cleanupQualified"] is False
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("wrappers, retained", [
+    (["CmdletInvocationException"], True),
+    (["ActionPreferenceStopException", "ParentContainsErrorRecordException"], True),
+    (["Other", "RuntimeException"], True),
+    ([], False), (["RuntimeException"] * 3, False),
+    ("CmdletInvocationException", False), ([True], False),
+    (["PRIVATE type"], False), ([{"errorType": "RuntimeException"}], False),
+])
+def test_diagnostic_keeps_only_two_fixed_wrapper_kinds_and_preserves_inner_failure(
+        entry, paths, monkeypatch, wrappers, retained):
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
+        stdout=diagnostic(stage="bound-shortcut-read", errorType="Other", hresult=-2146233087,
+                          wrapperTypes=wrappers, message="PRIVATE message", path="PRIVATE filename"))
+    result = entry.run(*paths)
+    expected = {"stage": "bound-shortcut-read", "errorType": "Other", "hresult": -2146233087}
+    if retained:
+        expected["wrapperTypes"] = wrappers
+    assert len(calls) == 1 and result["ok"] is False
+    assert result["helperDiagnostics"]["failure"] == expected
+    assert "PRIVATE" not in json.dumps(result)
+
+
 def test_optional_output_failure_keeps_original_failed_exit_and_receipt(entry, paths, monkeypatch):
     def failed(value):
         value.update(stage="cold-activate-shortcut", failureKind="input-partially-delivered",
@@ -393,7 +442,19 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         initial = json.loads(receipt.read_text())
         payload = json.loads(options["input"])
         assert payload["script"] == entry.SCRIPT
+        binding = initial["binding"]
+        assert set(binding) == {"shortcut", "shortcutSha256", "executable", "executableSha256"}
+        contents = []
+        for role, suffix in (("shortcut", ".lnk"), ("executable", ".exe")):
+            bound_file = Path(binding[role])
+            assert bound_file.is_absolute() and bound_file.parent == receipt.parent
+            assert bound_file.suffix == suffix and not bound_file.is_symlink()
+            assert bound_file not in paths[:2]  # Only the preflight's benign files are read.
+            contents.append(bound_file.read_bytes())
+            assert contents[-1] and hashlib.sha256(contents[-1]).hexdigest() == binding[role + "Sha256"]
+        assert contents[0] != contents[1]
         assert initial == {"schema": 1, "stage": "not-started",
+                           "binding": binding,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest()}
         assert program.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n")
         assert entry.STARTUP in program and entry.ENTRY not in program
@@ -401,7 +462,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
-            "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows"}
+            "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows",
+            "BoundFiles"}
         assert "ParseInput($source.script" in program
         assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
         assert "AutomationElement]::RootElement" in entry.STARTUP
@@ -411,9 +473,13 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "Desktop" in observations and "[void](Foreground)" in observations
         assert "New-Object -ComObject Shell.Application" in entry.OBSERVATIONS
         assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
+        assert re.search(r"^BoundFiles$", observations, re.MULTILINE)
+        assert "function BoundFiles" not in entry.ENTRY
+        assert entry.OBSERVATIONS.count("Get-FileHash") == 1
+        assert "Get-FileHash" not in observations  # The call uses the shared function above.
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
-        assert not re.search(r"\]::SendInput\(|function (?:Act|Launch|Quit|Workspace|Registration|NativeProcesses|BoundFiles)\b", program)
-        assert "Get-FileHash" not in program and "Get-Content -LiteralPath $preferences" not in program
+        assert not re.search(r"\]::SendInput\(|function (?:Act|Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
+        assert "Get-Content -LiteralPath $preferences" not in program
         assert "Invoke-Expression" not in program and "scriptblock" not in program.lower()
         assert "ExecutionPolicy" not in " ".join(argv)
         assert options["timeout"] == 60 and options["check"] is False and isinstance(options["input"], bytes)
@@ -438,14 +504,44 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
+                      "fileBindingsVerified": True,
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
                           "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
-                      "scope": "syntax/startup/receipt/desktop/foreground/shell observations only; no input/install"}
+                      "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
     assert len(calls) == 1
     argv, options = calls[0]
     assert options["stdout"].closed and options["stderr"].closed
     assert not Path(argv[6]).exists() and not Path(argv[8]).exists()
+    assert not Path(argv[8]).parent.exists()  # Includes both benign binding files.
     assert not paths[3].exists()
+    assert paths[0].exists() and paths[1].exists()
+
+
+@pytest.mark.parametrize("field", ["shortcut", "shortcutSha256", "executable", "executableSha256"])
+def test_preflight_does_not_accept_changed_binding_even_with_ready_receipt(entry, paths, monkeypatch, field):
+    def changed(value):
+        return {**value, "stage": "startup-ready", "binding": {**value["binding"], field: "PRIVATE changed"}}
+    calls = fake_preflight(entry, paths, monkeypatch, changed)
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+    assert "PRIVATE" not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
+
+
+def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, paths, monkeypatch):
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: value, code=1,
+        stdout=diagnostic(stage="bound-executable-compare", errorType="InvalidOperationException",
+                          wrapperTypes=["RuntimeException"], message="PRIVATE path"))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+    assert entry.preflight_failure(error.value)["failure"] == {
+        "stage": "bound-executable-compare", "errorType": "InvalidOperationException",
+        "hresult": -2147467259, "wrapperTypes": ["RuntimeException"]}
+    assert not Path(calls[0][0][8]).parent.exists()
+    assert paths[0].exists() and paths[1].exists()
+    assert "PRIVATE" not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
 
 
 @pytest.mark.parametrize("code, outcome, output", [
@@ -466,6 +562,7 @@ def test_preflight_refuses_failed_or_unconfirmed_startup_receipt_without_entry_o
         entry.preflight()
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][6]).exists() and not Path(calls[0][0][8]).exists()
+    assert not Path(calls[0][0][8]).parent.exists()
     assert "PRIVATE" not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
 
 

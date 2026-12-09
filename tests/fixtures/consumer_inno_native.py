@@ -1639,7 +1639,17 @@ def current_uninstall(stage, prepared, steps):
     """Only the admitted fresh installation; keep the runner account and profile."""
     from amplifier_web.windows_consumer_paths import defaults
     current_identity(stage, prepared)
-    root, paths = bound_host(prepared)
+    temporary = {name: os.environ.get(name) for name in ("TEMP", "TMP")}
+    try:
+        root, paths = bound_host(prepared)
+    finally:
+        # Binding selects the installed environment before delete_everything
+        # captures it. Keep later fixture observers outside the removed root.
+        for name, value in temporary.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
     account.need(paths == defaults(root), "Never delete adopted or foreign data")
     if INSTALLERS[prepared["target"]].get("desktop"):
         native_absent(root)

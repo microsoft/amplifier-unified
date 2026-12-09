@@ -55,12 +55,20 @@ function Diagnostic($record,[string]$stage) {
   $script:diagnosticSent=$true
   try {
     $exception=$record.Exception
-    for($i=0;$i -lt 2 -and $null -ne $exception.InnerException;$i++) { $exception=$exception.InnerException }
-    $kind=$exception.GetType().Name
-    if($kind -cnotin @('ArgumentException','COMException','IOException','UnauthorizedAccessException',
-        'InvalidOperationException','PSSecurityException','ParseException','RuntimeException',
-        'MethodInvocationException','TypeInitializationException','Win32Exception')) { $kind='Other' }
+    $chain=@()
+    for($i=0;$i -le 2;$i++) {
+      $kind=$exception.GetType().Name
+      if($kind -cnotin @('ArgumentException','COMException','IOException','UnauthorizedAccessException',
+          'InvalidOperationException','PSSecurityException','ParseException','RuntimeException',
+          'MethodInvocationException','TypeInitializationException','Win32Exception',
+          'CommandNotFoundException','CmdletInvocationException','ActionPreferenceStopException',
+          'ParameterBindingException','ParameterBindingValidationException','ParentContainsErrorRecordException')) { $kind='Other' }
+      $chain+=@($kind)
+      if($i -eq 2 -or $null -eq $exception.InnerException) { break }
+      $exception=$exception.InnerException
+    }
     $facts=@{schema=1;stage=$stage;errorType=$kind;hresult=[int]$exception.HResult}
+    if($chain.Count -gt 1) { $facts.wrapperTypes=@($chain[0..($chain.Count-2)]) }
     if($exception -is [System.ComponentModel.Win32Exception] -and $exception.NativeErrorCode -ge 0) {
       $facts.nativeErrorCode=[int]$exception.NativeErrorCode
     }
@@ -232,6 +240,18 @@ function ShellWindows {
   $script:startupStage='shell-windows'
   @($shell.Windows() | ForEach-Object {[long]$_.HWND})
 }
+function BoundFiles {
+  $script:startupStage='bound-files'
+  foreach($item in @(@($r.binding.shortcut,$r.binding.shortcutSha256,'shortcut'),
+                     @($r.binding.executable,$r.binding.executableSha256,'executable'))) {
+    $script:startupStage='bound-'+$item[2]+'-read'
+    $result=Get-FileHash -LiteralPath $item[0] -Algorithm SHA256
+    $script:startupStage='bound-'+$item[2]+'-result'
+    $hash=$result.Hash.ToLowerInvariant()
+    $script:startupStage='bound-'+$item[2]+'-compare'
+    Need ($hash -ceq $item[1]) 'bound-file-changed'
+  }
+}
 '''
 
 ENTRY = r'''
@@ -255,12 +275,6 @@ function NativeProcesses {
       Need (SamePath $identity.image $r.binding.executable) 'another-native-image-in-session'
       $identity
     }
-  }
-}
-function BoundFiles {
-  $script:startupStage='bound-files'
-  foreach($item in @(@($r.binding.shortcut,$r.binding.shortcutSha256),@($r.binding.executable,$r.binding.executableSha256))) {
-    Need ((Get-FileHash -LiteralPath $item[0] -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $item[1]) 'bound-file-changed'
   }
 }
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -531,10 +545,14 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
+                  'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
+                  'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration'}
 ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'UnauthorizedAccessException',
                'InvalidOperationException', 'PSSecurityException', 'ParseException', 'RuntimeException',
-               'MethodInvocationException', 'TypeInitializationException', 'Win32Exception', 'Other'}
+               'MethodInvocationException', 'TypeInitializationException', 'Win32Exception', 'Other',
+               'CommandNotFoundException', 'CmdletInvocationException', 'ActionPreferenceStopException',
+               'ParameterBindingException', 'ParameterBindingValidationException', 'ParentContainsErrorRecordException'}
 ERROR_CATEGORIES = {'SecurityError', 'ParserError', 'PermissionDenied', 'InvalidOperation', 'NotSpecified', 'unclassified'}
 
 
@@ -561,6 +579,10 @@ def _closed_diagnostics(value):
             and failure['errorType'] in ERROR_TYPES and type(failure.get('hresult')) is int
             and -(2**31) <= failure['hresult'] < 2**31):
         safe['failure'] = {key: failure[key] for key in ('stage', 'errorType', 'hresult')}
+        wrappers = failure.get('wrapperTypes')
+        if (isinstance(wrappers, list) and 1 <= len(wrappers) <= 2
+                and all(isinstance(kind, str) and kind in ERROR_TYPES for kind in wrappers)):
+            safe['failure']['wrapperTypes'] = list(wrappers)
         if (failure['errorType'] == 'Win32Exception' and type(failure.get('nativeErrorCode')) is int
                 and 0 <= failure['nativeErrorCode'] < 2**31):
             safe['failure']['nativeErrorCode'] = failure['nativeErrorCode']
@@ -643,8 +665,10 @@ def preflight() -> dict:
     """Exercise the same no-input observations before installing anything.
 
     Shared Desktop/Foreground/Shell readers observe the current signed-in session
-    and Explorer window handles. No input, native activation or host observation
-    occurs; installed files and native registration are not available yet.
+    and Explorer window handles. The same BoundFiles check reads two owned benign
+    files against independently computed Python hashes. No input, native
+    activation or host observation occurs; installed files and native
+    registration are not available yet.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -659,6 +683,7 @@ try {
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Desktop
+BoundFiles
 [void](Foreground)
 PrepareShell
 [void](ShellWindows)
@@ -666,7 +691,16 @@ Stage 'startup-ready'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
-        initial = {'schema': 1, 'stage': 'not-started', 'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest()}
+        binding = {}
+        for role, suffix, content in (
+                ('shortcut', '.lnk', b'Native entry preflight shortcut: benign bytes only.\n'),
+                ('executable', '.exe', b'Native entry preflight image: benign bytes only.\n')):
+            path = Path(temporary) / ('preflight-' + role + suffix)
+            path.write_bytes(content)
+            path, digest = _file(path, suffix)
+            binding[role], binding[role + 'Sha256'] = str(path), digest
+        initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
+                   'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest()}
         receipt.write_text(json.dumps(initial), encoding='utf-8')
         try:
             code, facts = _invoke(program, receipt, timeout=60, input=json.dumps({'script': SCRIPT}).encode())
@@ -681,8 +715,9 @@ Stage 'startup-ready'
         if code != 0 or 'failure' in facts or observed != {**initial, 'stage': 'startup-ready'}:
             raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-            "startupAndReceiptVerified": True, "desktopAndShellVerified": True, "helperDiagnostics": facts,
-            "scope": "syntax/startup/receipt/desktop/foreground/shell observations only; no input/install"}
+            "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
+            "fileBindingsVerified": True, "helperDiagnostics": facts,
+            "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:

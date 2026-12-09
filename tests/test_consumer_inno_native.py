@@ -2138,6 +2138,87 @@ def test_current_uninstall_never_overwrites_a_prior_report_or_repeats_delete(cur
     assert c.private["after-exit.json"] == b"original"
 
 
+@pytest.mark.parametrize("prior", [
+    {"TEMP": "runner-temp", "TMP": "runner-tmp"},
+    {"TEMP": None, "TMP": ""},
+    {"TEMP": "", "TMP": None},
+])
+@pytest.mark.parametrize("failure", [None, "binding", "uninstall"])
+def test_current_uninstall_keeps_observer_temporary_paths_outside_bound_installation(
+        current_case, monkeypatch, prior, failure):
+    from amplifier_web import windows_consumer, windows_consumer_paths, windows_consumer_payload, windows_uninstall
+    c, events, inherited = current_case, [], []
+    case.current_fresh(c.prepared)
+    for name, value in prior.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SystemRoot", str(c.stage / "Windows"))
+    monkeypatch.setenv("UV_NO_CONFIG", "before-binding")
+    receipt = {key: c.prepared[key] for key in ("version", "revision")}
+    receipt["delivery"] = {"target": c.prepared["target"]}
+    paths = {"home": c.root / "app"}
+    monkeypatch.setattr(windows_consumer_payload, "installation", lambda root: (root, receipt))
+    def environment(root, selected):
+        assert root == c.root and selected is receipt
+        return {"TEMP": str(root / "temp"), "TMP": str(root / "temp"), "UV_NO_CONFIG": "1"}
+    monkeypatch.setattr(windows_consumer, "environment", environment)
+    def bound_paths(root, selected):
+        assert root == c.root and selected is receipt
+        assert case.os.environ["TEMP"] == str(root / "temp")
+        events.append("binding")
+        if failure == "binding":
+            raise OSError("binding refused")
+        return paths
+    monkeypatch.setattr(windows_consumer_paths, "paths", bound_paths)
+    monkeypatch.setattr(windows_consumer_paths, "defaults", lambda root: paths)
+    monkeypatch.setattr(case, "native_absent", lambda root: None)
+    monkeypatch.setattr(case, "certificate_for_cleanup", lambda *a, **kw: ["owned root", "A" * 40])
+    @contextmanager
+    def no_message_box():
+        yield
+    monkeypatch.setattr(case.account, "load", lambda *a: SimpleNamespace(no_message_box=no_message_box))
+    @contextmanager
+    def answering(steps, asked, *args):
+        asked.append({"theQuestion": True, "answer": "yes"})
+        yield
+    monkeypatch.setattr(case.account, "answering", answering)
+    async def maintenance(root, operation):
+        assert root == c.root and operation == "uninstall"
+        events.append("uninstall")
+        case.os.environ.update(environment(root, receipt))
+        if failure == "uninstall":
+            raise OSError("uninstall refused")
+        windows_uninstall.question(
+            "Uninstall Amplifier? Select Yes to delete them, together with the program files.", cancel=True)
+        windows_uninstall.question("Delete everything that Amplifier keeps in this folder? "
+                                   + str(root) + " This cannot be undone.")
+        return {"ok": True, "userDataRetained": False, "kept": [], "afterExit": True,
+                "programLeft": [], "certificate": "removed"}
+    monkeypatch.setattr(windows_consumer, "maintenance", maintenance)
+    real_run = case.subprocess.run
+    def observer(argv, *, env=None, **options):
+        assert Path(argv[0]).name == "powershell.exe"
+        child = real_run([sys.executable, "-I", "-S", "-c",
+                          "import json,os; print(json.dumps({n:os.environ.get(n) for n in ('TEMP','TMP')}))"],
+                         env=env, capture_output=True, text=True, check=True, timeout=10)
+        inherited.append(json.loads(child.stdout))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"found": int("uninstall" not in events)}), stderr="")
+    monkeypatch.setattr(case.subprocess, "run", observer)
+    if failure:
+        with pytest.raises(OSError, match=failure + " refused"):
+            case.current_uninstall(c.stage, c.prepared, None)
+        # A later failure observer inherits the same runner environment too.
+        case.account.windows_root_has("A" * 40)
+    else:
+        assert case.current_uninstall(c.stage, c.prepared, None)["certificateAbsent"] is True
+    assert events == (["binding"] if failure == "binding" else ["binding", "uninstall"])
+    assert inherited == [prior] * (1 if failure == "binding" else 2)
+    assert {name: case.os.environ.get(name) for name in prior} == prior
+    assert case.os.environ["UV_NO_CONFIG"] == "1"  # Other installed settings are not reset.
+
+
 def test_current_child_retains_failed_phase_without_printing_private_subprocess_output(current_case, monkeypatch):
     c = current_case
     case.current_fresh(c.prepared)
