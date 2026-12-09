@@ -37,7 +37,7 @@ def entry(monkeypatch, tmp_path):
     def owned_preflight(**options):
         options.setdefault('current_session', lambda: {
             'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'})
-        options.setdefault('desktop_image', tmp_path / 'inno-entry-privacy-current.png')
+        options.setdefault('desktop_image', tmp_path / 'inno-entry-privacy-after.png')
         return preflight(**options)
     module.preflight = owned_preflight
     return module
@@ -1216,7 +1216,7 @@ def desktop_observation(**change):
 def test_desktop_projection_keeps_closed_outcome_separate_from_publication(entry, status):
     facts = desktop_observation(status=status)
     assert entry._desktop_facts(facts)
-    visual = visual_observation(status='observing', image=facts)
+    visual = visual_observation(status='observing', after=facts)
     assert entry._closed_diagnostics({'visualObservation': visual, 'raw': 'PRIVATE'}) == {'visualObservation': visual}
 
 
@@ -1248,12 +1248,12 @@ def test_desktop_projection_preserves_attempt_not_completed(entry):
     facts = desktop_observation(status='observing', captureAttempted=False, shellIdentityVerified=False,
                                 shellIdentityRechecked=False, width=0, height=0, bytes=0, sha256=None)
     assert entry._desktop_facts(facts)
-    visual = visual_observation(status='observing', image=facts)
+    visual = visual_observation(status='observing', after=facts)
     assert entry._closed_diagnostics({'visualObservation': visual}) == {'visualObservation': visual}
 
 
 def test_desktop_png_is_published_exactly_once_without_reencoding(entry, tmp_path):
-    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-current.png'
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-after.png'
     source.write_bytes(desktop_png())
     assert entry._publish_desktop_image(source, target, desktop_observation()) is None
     assert target.read_bytes() == source.read_bytes() == desktop_png()
@@ -1282,7 +1282,7 @@ def test_desktop_publication_rejects_header_or_receipt_disagreement(entry, tmp_p
         facts['bytes'] += 1
     if damage in {'signature', 'ihdr-length', 'ihdr-type', 'short'}:
         facts.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-current.png'
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-after.png'
     source.write_bytes(raw)
     with pytest.raises(ValueError):
         entry._publish_desktop_image(source, target, facts)
@@ -1291,7 +1291,7 @@ def test_desktop_publication_rejects_header_or_receipt_disagreement(entry, tmp_p
 
 @pytest.mark.parametrize('kind', ['missing', 'directory', 'symlink', 'oversized', 'reparse', 'changed-identity'])
 def test_desktop_publication_refuses_untrusted_source_before_read(entry, tmp_path, monkeypatch, kind):
-    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-current.png'
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-after.png'
     if kind == 'directory':
         source.mkdir()
     elif kind == 'symlink':
@@ -1322,10 +1322,10 @@ def test_desktop_publication_refuses_untrusted_source_before_read(entry, tmp_pat
 
 @pytest.mark.parametrize('kind', ['relative', 'wrong-name', 'missing-parent', 'file-parent', 'alias-parent', 'existing', 'symlink'])
 def test_desktop_destination_refuses_aliases_or_replacement_before_read(entry, tmp_path, monkeypatch, kind):
-    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-current.png'
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-privacy-after.png'
     source.write_bytes(desktop_png())
     if kind == 'relative':
-        target = Path('inno-entry-privacy-current.png')
+        target = Path('inno-entry-privacy-after.png')
     elif kind == 'wrong-name':
         target = target.with_name('other.png')
     elif kind in {'missing-parent', 'file-parent', 'alias-parent'}:
@@ -1355,21 +1355,111 @@ def test_desktop_destination_refuses_aliases_or_replacement_before_read(entry, t
 
 PRIVACY_PACKAGE_FULL = 'Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy'
 PRIVACY_PACKAGE_FAMILY = 'Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy'
+PRIVACY_PANEL_SHA256 = '4a9cb7c1c07a369b494d80fed69528825eb358a767c03581a801450c842b8a38'
+
+
+def panel_observation(**change):
+    return {'x': 530, 'y': 96, 'width': 421, 'height': 601, 'format': 'top-down-bgra32',
+            'bytes': 1012084, 'stride': 4096, 'sha256': PRIVACY_PANEL_SHA256, **change}
+
+
 def visual_observation(**change):
-    image = desktop_png(1024, 768)
-    return {'scope': 'privacy-current-screen-no-input', 'status': 'captured',
+    after = desktop_png(1024, 768)
+    return {'scope': 'privacy-location-exact-panel-once', 'status': 'captured',
             'foregroundIdentityVerified': True, 'foregroundIdentityRechecked': True,
-            'packageVerified': True, 'geometryVerified': True,
-            'image': desktop_observation(width=1024, height=768, bytes=len(image),
-                                         sha256=hashlib.sha256(image).hexdigest()), **change}
+            'packageVerified': True, 'geometryVerified': True, 'panelMatched': True,
+            'pointOwnerVerified': True, 'passiveDelayComplete': True,
+            'before': desktop_observation(width=1024, height=768, bytes=len(after),
+                                          sha256=hashlib.sha256(after).hexdigest()),
+            'panel': panel_observation(),
+            'after': desktop_observation(width=1024, height=768, bytes=len(after),
+                                         sha256=hashlib.sha256(after).hexdigest()), **change}
+
+
+def privacy_input(**change):
+    return preflight_input(**{'stage': 'privacy-location', 'count': 3, **change})
 
 
 def preflight_ready(value, **change):
     Path(value['desktopImagePath']).write_bytes(desktop_png(1024, 768))
-    return {**value, 'stage': 'privacy-screen-complete', 'inputs': [],
+    return {**value, 'stage': 'privacy-visual-complete', 'inputs': [privacy_input()],
             'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
             'explorerAdmission': None, 'desktopShell': desktop_shell(),
             'visualObservation': visual_observation(), **change}
+
+
+@pytest.mark.parametrize('stride', [1684, 1688, 4092, 4096])
+def test_privacy_panel_facts_accept_only_complete_fixed_rectangle(entry, stride):
+    facts = panel_observation(stride=stride)
+    assert entry._panel_facts(facts)
+    assert entry._visual_facts(visual_observation(panel=facts))
+
+
+@pytest.mark.parametrize('change', [
+    {'x': 529}, {'x': True}, {'y': 95}, {'width': 420}, {'height': 600},
+    {'format': 'rgba32'}, {'format': 'bottom-up-bgra32'},
+    {'bytes': 1012083}, {'bytes': 1012085}, {'bytes': True},
+    {'stride': -1684}, {'stride': 0}, {'stride': 1680}, {'stride': 1685},
+    {'stride': 4100}, {'stride': True}, {'stride': '4096'},
+    {'sha256': 'A' * 64}, {'sha256': 'a' * 63}, {'sha256': None},
+    {'path': 'PRIVATE'},
+])
+def test_privacy_panel_facts_reject_partial_ambiguous_or_unbounded_layout(entry, change):
+    facts = panel_observation(**change)
+    assert not entry._panel_facts(facts)
+    assert not entry._visual_facts(visual_observation(panel=facts))
+    assert entry._closed_diagnostics({'visualObservation': visual_observation(panel=facts)}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(panel_observation()))
+def test_privacy_panel_requires_every_layout_and_digest_field(entry, field):
+    facts = panel_observation()
+    del facts[field]
+    assert not entry._panel_facts(facts)
+
+
+@pytest.mark.parametrize('png_change', [{'sha256': 'f' * 64}, {'bytes': 178598},
+                                       {'bytes': 190001, 'sha256': 'e' * 64}])
+def test_privacy_preflight_accepts_different_full_png_with_same_exact_panel(entry, paths, monkeypatch, png_change):
+    observation = visual_observation()
+    observation['before'].update(png_change)
+    assert entry._visual_facts(observation)
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, visualObservation=observation))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['refusalReason'] == 'privacy-visual-complete'
+    assert report['privacyInputStatus'] == 'sent'
+    assert report['visualObservation']['panel'] == panel_observation()
+    assert (paths[0].parent / 'inno-entry-privacy-after.png').read_bytes() == desktop_png(1024, 768)
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('claimed_match', [False, True])
+def test_privacy_panel_mismatch_never_publishes_after_image_or_admits_install(entry, paths, monkeypatch, claimed_match):
+    panel = panel_observation(sha256='f' * 64)
+    observation = visual_observation(panel=panel) if claimed_match else visual_observation(
+        status='refused', panel=panel, panelMatched=False, pointOwnerVerified=False,
+        passiveDelayComplete=False, foregroundIdentityRechecked=False, after=None)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='privacy-before-image', visualObservation=observation,
+        inputs=[privacy_input()] if claimed_match else []),
+        stdout=diagnostic(stage='privacy-visual', refusalReason='privacy-panel-mismatch'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['refusalReason'] == 'privacy-visual-incomplete'
+    if claimed_match:
+        assert report['receiptProjection'] == 'binding-or-shape'
+        assert 'visualObservation' not in report and 'privacyInputStatus' not in report
+    else:
+        assert report['receiptProjection'] == 'accepted'
+        assert report['privacyInputStatus'] == 'not-started'
+        assert report['visualObservation']['panel']['sha256'] == 'f' * 64
+        assert not report['visualObservation']['panelMatched']
+    assert not (paths[0].parent / 'inno-entry-privacy-after.png').exists()
+    assert len(calls) == 1 and not paths[3].exists()
 
 
 @pytest.mark.parametrize('status', ['observing', 'captured', 'refused', 'changed', 'unreadable'])
@@ -1379,20 +1469,23 @@ def test_privacy_visual_projection_keeps_only_declared_outcomes(entry, status):
     report = entry._closed_diagnostics({'visualObservation': facts, 'message': 'PRIVATE'})
     assert report == {'visualObservation': facts}
     assert report['visualObservation'] is not facts
-    assert report['visualObservation']['image'] is not facts['image']
+    assert report['visualObservation']['before'] is not facts['before']
+    assert report['visualObservation']['after'] is not facts['after']
+    assert report['visualObservation']['panel'] is not facts['panel']
 
 
 @pytest.mark.parametrize('change', [
     {'scope': 'PRIVATE'}, {'status': 'complete'}, {'status': []}, {'title': 'PRIVATE'},
     {'foregroundIdentityVerified': 1}, {'foregroundIdentityRechecked': None},
-    {'packageVerified': 'yes'}, {'geometryVerified': 0},
-    {'image': None}, {'image': {}}, {'image': {'path': 'PRIVATE'}},
+    {'packageVerified': 'yes'}, {'geometryVerified': 0}, {'panelMatched': []},
+    {'pointOwnerVerified': 'yes'}, {'passiveDelayComplete': None},
+    {'before': None}, {'after': None}, {'before': {}}, {'after': {'path': 'PRIVATE'}},
+    {'panel': None}, {'panel': {}}, {'panel': {'path': 'PRIVATE'}}, {'beforeMatched': True},
     {'foregroundIdentityVerified': False}, {'foregroundIdentityRechecked': False},
-    {'packageVerified': False}, {'geometryVerified': False},
-    {'beforeMatched': True}, {'pointOwnerVerified': True}, {'passiveDelayComplete': True},
-    {'before': None}, {'after': None},
+    {'packageVerified': False}, {'geometryVerified': False}, {'panelMatched': False},
+    {'pointOwnerVerified': False}, {'passiveDelayComplete': False},
 ])
-def test_privacy_visual_projection_rejects_private_or_superseded_facts(entry, change):
+def test_privacy_visual_projection_rejects_private_or_inconsistent_facts(entry, change):
     facts = visual_observation(**change)
     assert not entry._visual_facts(facts)
     assert entry._closed_diagnostics({'visualObservation': facts}) == {}
@@ -1405,13 +1498,15 @@ def test_privacy_visual_projection_requires_all_fields(entry, field):
     assert not entry._visual_facts(facts)
 
 
-@pytest.mark.parametrize('change', [
-    {'width': 1023}, {'height': 767}, {'status': 'refused'},
-    {'shellIdentityRechecked': False}, {'captureAttempted': False},
+@pytest.mark.parametrize('phase,change', [
+    ('before', {'width': 1023}), ('before', {'height': 767}),
+    ('before', {'status': 'refused'}), ('before', {'shellIdentityRechecked': False}),
+    ('after', {'width': 1023}), ('after', {'height': 767}),
+    ('after', {'status': 'refused'}), ('after', {'shellIdentityRechecked': False}),
 ])
-def test_privacy_visual_capture_requires_bounded_confirmed_image(entry, change):
+def test_privacy_visual_capture_requires_confirmed_full_image_geometry(entry, phase, change):
     facts = visual_observation()
-    facts['image'].update(change)
+    facts[phase].update(change)
     assert not entry._visual_facts(facts)
     assert entry._closed_diagnostics({'visualObservation': facts}) == {}
 
@@ -1419,26 +1514,34 @@ def test_privacy_visual_capture_requires_bounded_confirmed_image(entry, change):
 @pytest.mark.parametrize('change', [
     {}, {'foregroundIdentityVerified': True, 'packageVerified': True, 'geometryVerified': True},
     {'foregroundIdentityVerified': True, 'packageVerified': True, 'geometryVerified': True,
-     'image': visual_observation()['image']},
+     'before': visual_observation()['before'], 'panel': panel_observation(), 'panelMatched': True},
+    {'foregroundIdentityVerified': True, 'packageVerified': True, 'geometryVerified': True,
+     'before': visual_observation()['before'], 'panel': panel_observation(), 'panelMatched': True, 'pointOwnerVerified': True},
 ])
 def test_privacy_visual_preserves_partial_progress_without_claiming_capture(entry, change):
-    facts = {'scope': 'privacy-current-screen-no-input', 'status': 'observing',
+    facts = {'scope': 'privacy-location-exact-panel-once', 'status': 'observing',
              'foregroundIdentityVerified': False, 'foregroundIdentityRechecked': False,
-             'packageVerified': False, 'geometryVerified': False, 'image': None, **change}
+             'packageVerified': False, 'geometryVerified': False, 'panelMatched': False,
+             'pointOwnerVerified': False, 'passiveDelayComplete': False,
+             'before': None, 'after': None, 'panel': None, **change}
     assert entry._visual_facts(facts)
     assert entry._closed_diagnostics({'visualObservation': facts}) == {'visualObservation': facts}
 
 
-@pytest.mark.parametrize('field', ['packageVerified', 'geometryVerified', 'foregroundIdentityVerified'])
-def test_privacy_visual_partial_image_still_requires_owner_admission(entry, field):
-    facts = visual_observation(status='refused', **{field: False})
+@pytest.mark.parametrize('change', [
+    {'panelMatched': False}, {'pointOwnerVerified': False}, {'passiveDelayComplete': False},
+    {'packageVerified': False}, {'geometryVerified': False}, {'foregroundIdentityVerified': False},
+])
+def test_privacy_visual_partial_status_does_not_waive_observation_dependencies(entry, change):
+    facts = visual_observation(status='refused', **change)
     assert not entry._visual_facts(facts)
 
 
 @pytest.mark.parametrize('status', ['not-started', 'planned', 'sent', 'unknown', 'PRIVATE', None, True])
-def test_privacy_input_status_projection_has_no_input_outcome(entry, status):
+def test_privacy_input_status_projection_is_closed(entry, status):
     result = entry._closed_diagnostics({'privacyInputStatus': status})
-    assert result == ({'privacyInputStatus': status} if status == 'not-started' else {})
+    assert result == ({'privacyInputStatus': status}
+                      if status in ('not-started', 'planned', 'sent', 'unknown') else {})
 
 
 @pytest.mark.parametrize('credential', ['', 'owned-synthetic-secret'])
@@ -1451,37 +1554,70 @@ def test_privacy_preflight_refuses_model_key_presence_before_session_or_scratch(
     assert not paths[3].exists()
 
 
-def test_privacy_visual_source_captures_exact_owner_page_once_without_input(entry):
+def test_privacy_visual_source_requires_exact_panel_and_owner_before_one_click(entry):
     source = entry.PRIVACY_VISUAL
     statements = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
     assert PRIVACY_PACKAGE_FULL in source and PRIVACY_PACKAGE_FAMILY in source
+    assert entry.PRIVACY_PANEL_SHA256 == PRIVACY_PANEL_SHA256 and PRIVACY_PANEL_SHA256 in source
+    assert '$facts.before.sha256 -ceq' not in source and '$facts.before.bytes -eq' not in source
     assert "GetSystemMetrics(76) -eq 0" in source and "GetSystemMetrics(77) -eq 0" in source
     assert "GetSystemMetrics(78) -eq 1024" in source and "GetSystemMetrics(79) -eq 768" in source
-    assert "GetSystemMetrics(0) -eq 1024" in source and "GetSystemMetrics(1) -eq 768" in source
     assert "$now.hwnd -eq $owner.hwnd" in source and 'SameIdentity $now $owner' in source
-    assert '[EntryInput]::PackageIdentity($owner.pid)' in source
-    assert source.count('PrivacyImage $owner') == 1 and source.count('CopyFromScreen(') == 1
-    assert source.index('Need (@($r.inputs).Count -eq 0)') < source.index('PrivacyImage $owner')
-    assert not re.search(r'\b(?:Act|Wait|Click|SendInput|OpenExplorer)\b|\.Invoke\(|\.Toggle\(|\.Select\(|'
-                         r'\.SetFocus\(|SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|'
-                         r'SetWindowPos|SendKeys|ShellExecute|Start-Process|Process\.Start', statements)
-    assert not re.search(r'beforeMatched|pointOwnerVerified|passiveDelayComplete|sha256\s+-ceq', statements)
+    assert '[EntryInput]::WindowFromPoint($point)' in source
+    assert 'SameIdentity (Identity $hitPid) $owner' in source
+    assert '[EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd' in source
+    action = source.index("Act 'privacy-location' $owner ([EntryInput]::Click(571,375))")
+    assert source.index("$facts.panel.bytes -eq 1012084") < source.index("$facts.panelMatched=$true") < action
+    assert source.index('GetAncestor($hit,2)') < source.index('$facts.pointOwnerVerified=$true') < action
+    assert source.index('Need (@($r.inputs).Count -eq 0)') < action
+    assert len(re.findall(r"^\s*Act\s", source, re.MULTILINE)) == 1
+    assert source.count('[EntryInput]::Click(') == 1
+    assert not re.search(r'\.Invoke\(|\.Toggle\(|\.Select\(|\.SetFocus\(|SetForegroundWindow|'
+                         r'AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|SendKeys|OpenExplorer|'
+                         r'ShellExecute|Start-Process|Process\.Start', statements)
     assert entry.PRIVACY_VISUAL not in entry.SCRIPT
     assert entry.PRIVACY_VISUAL not in entry.WORKSPACE_SCRIPT
     assert entry.PRIVACY_VISUAL not in entry.BACKGROUND_SCRIPT
 
 
-def test_privacy_visual_source_rechecks_before_retaining_one_bounded_png(entry):
+def test_privacy_native_panel_hash_uses_all_top_down_pixels_and_excludes_stride_padding(entry):
     source = entry.PRIVACY_VISUAL
-    capture = source.split('function PrivacyImage($owner) {', 1)[1].split('function ObservePrivacyVisual', 1)[0]
-    assert capture.count('PrivacyOwner $owner') == 3
-    assert capture.index('PrivacyOwner $owner') < capture.index('CopyFromScreen(')
-    assert capture.rindex('PrivacyOwner $owner') > capture.index('CopyFromScreen(')
-    assert capture.rindex('SameIdentity (Identity $shellPid) $shellOwner') < capture.index('[IO.File]::Open(')
-    assert "$r.currentSession.state -ceq 'active' -and $r.currentSession.identityVerified" in capture
-    assert '$memory.Length -le 16777216' in capture
-    assert '[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew' in capture
-    assert capture.count('[IO.File]::Open(') == 1
+    native = source.split('public static class EntryPrivacyPanel {', 1)[1].split("'@", 1)[0]
+    assert '!BitConverter.IsLittleEndian' in native
+    assert 'bitmap.Width!=1024' in native and 'bitmap.Height!=768' in native
+    assert 'bitmap.PixelFormat!=PixelFormat.Format32bppArgb' in native
+    assert 'new Rectangle(530,96,421,601),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb' in native
+    assert 'const int rowBytes=421*4;' in native
+    assert 'data.Width!=421' in native and 'data.Height!=601' in native
+    assert 'data.PixelFormat!=PixelFormat.Format32bppArgb' in native
+    assert 'data.Scan0==IntPtr.Zero' in native and 'data.Stride<rowBytes' in native
+    assert 'data.Stride>4096' in native and 'data.Stride%4!=0' in native
+    assert 'new byte[rowBytes*601]' in native and 'row<601' in native
+    assert 'Marshal.Copy(IntPtr.Add(data.Scan0,checked(row*data.Stride)),pixels,row*rowBytes,rowBytes)' in native
+    assert 'hash.ComputeHash(pixels)' in native
+    assert 'finally { bitmap.UnlockBits(data); }' in native
+    assert native.index('data.Stride<rowBytes') < native.index('Marshal.Copy(') < native.index('hash.ComputeHash(pixels)')
+    assert source.count('[EntryPrivacyPanel]::Hash($bitmap)') == 1
+    assert "if($phase -ceq 'before') { $panel=[EntryPrivacyPanel]::Hash($bitmap) }" in source
+
+
+def test_privacy_visual_source_keeps_before_in_memory_and_observes_after_once(entry):
+    source = entry.PRIVACY_VISUAL
+    assert source.count('CopyFromScreen(') == 1
+    assert source.count("PrivacyImage $owner 'before'") == source.count("PrivacyImage $owner 'after'") == 1
+    retained = source.split("if($phase -ceq 'after') {", 1)[1].split("$facts.bytes=", 1)[0]
+    assert '[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew' in retained
+    assert source.count('[IO.File]::Open(') == 1
+    assert "$r.inputs[0].status -ceq 'sent'" in retained
+    assert "$r.inputs[0].stage -ceq 'privacy-location'" in retained
+    assert '$memory.Length -le 16777216' in source
+    delayed = source.split("Wait 'privacy-after-delay' 3 {", 1)[1].split('})', 1)[0]
+    assert 'PrivacyOwner $owner' in delayed and '$delay.Elapsed.TotalMilliseconds -ge 750' in delayed
+    assert not re.search(r'Act|Click|Invoke|Toggle|Select|SendInput', delayed)
+    assert source.index("Act 'privacy-location'") < source.index("Wait 'privacy-after-delay'") < source.index("PrivacyImage $owner 'after'")
+    act = entry.EXPLORER_ADMISSION.split('function Act(', 1)[1].split('function ', 1)[0]
+    assert act.index("status='planned'") < act.index('SendInput(')
+    assert act.index('Save') < act.index('SendInput(')
 
 
 
@@ -1521,7 +1657,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         current_session = initial['currentSession']
         assert current_session == {'state': 'active', 'identityVerified': False}
         image_path = Path(initial['desktopImagePath'])
-        assert image_path.name == 'current.png' and image_path.parent.samefile(receipt.parent)
+        assert image_path.name == 'after.png' and image_path.parent.samefile(receipt.parent)
         assert image_path.is_absolute() and not image_path.exists()
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
@@ -1537,8 +1673,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         assert entry.STARTUP in program and entry.ENTRY not in program
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert program.count(entry.OBSERVATIONS) == entry.SCRIPT.count(entry.OBSERVATIONS) == 1
-        assert entry.EXPLORER_ADMISSION not in program
-        assert entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
+        assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS)
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows", 'ProcessRole',
@@ -1567,7 +1702,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
         assert "finally { $stream.Dispose() }" in entry.OBSERVATIONS
         assert "ComputeHash" not in observations.split(entry.PRIVACY_VISUAL, 1)[0]
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
-        assert not re.search(r'\]::SendInput\(', program)
+        assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
         assert "OpenExplorer 'preflight'" not in observations
         assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
@@ -1592,7 +1727,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, s
             receipt.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
         output = stdout
         if output is None:
-            output = (diagnostic(stage='privacy-screen', refusalReason='privacy-screen-complete')
+            output = (diagnostic(stage='privacy-visual', refusalReason='privacy-visual-complete')
                       if isinstance(value, dict) and (value.get('visualObservation') or {}).get('status') == 'captured'
                       else b'')
         options["stdout"].write(output)
@@ -1613,8 +1748,8 @@ def test_privacy_preflight_always_stops_before_install(entry, paths, monkeypatch
     result = entry.preflight_failure(caught.value)
     assert result['receiptProjection'] == 'accepted'
     assert result['visualObservation'] == visual_observation()
-    assert result['privacyInputStatus'] == 'not-started'
-    target = paths[0].parent / 'inno-entry-privacy-current.png'
+    assert result['privacyInputStatus'] == 'sent'
+    target = paths[0].parent / 'inno-entry-privacy-after.png'
     assert target.exists() is (code == 1)
     if code == 1:
         assert target.read_bytes() == desktop_png(1024, 768)
@@ -1622,8 +1757,8 @@ def test_privacy_preflight_always_stops_before_install(entry, paths, monkeypatch
     assert result['currentSession'] == {'state': 'active', 'identityVerified': True}
     assert result['profileObservation'] == uninitialized_profile(empty=True)
     assert result['exitCode'] == code and result['stderrBytes'] == 0
-    assert result['stdoutBytes'] == len(diagnostic(stage='privacy-screen', refusalReason='privacy-screen-complete'))
-    assert (result.get('refusalReason') == 'privacy-screen-complete') is (code == 1)
+    assert result['stdoutBytes'] == len(diagnostic(stage='privacy-visual', refusalReason='privacy-visual-complete'))
+    assert (result.get('refusalReason') == 'privacy-visual-complete') is (code == 1)
     assert 'ok' not in result and 'desktopInputVerified' not in result and 'explorerAdmission' not in result
     assert len(calls) == 1
     argv, options = calls[-1]
@@ -1633,26 +1768,52 @@ def test_privacy_preflight_always_stops_before_install(entry, paths, monkeypatch
     assert not paths[3].exists() and paths[0].exists() and paths[1].exists()
 
 
+@pytest.mark.parametrize('status', ['planned', 'sent', 'unknown'])
+def test_privacy_preflight_keeps_partial_input_without_after_publication(entry, paths, monkeypatch, status):
+    observation = visual_observation(status='refused', foregroundIdentityRechecked=False,
+                                     passiveDelayComplete=False, after=None)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='privacy-location', visualObservation=observation, inputs=[privacy_input(status=status)]))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted'
+    assert report['privacyInputStatus'] == status
+    assert report['visualObservation'] == observation
+    assert report['refusalReason'] == 'privacy-visual-incomplete'
+    assert not (paths[0].parent / 'inno-entry-privacy-after.png').exists()
+    assert len(calls) == 1 and not paths[3].exists()
 
 
+@pytest.mark.parametrize('inputs', [[], [privacy_input(status='planned')], [privacy_input(status='unknown')]])
+def test_privacy_preflight_requires_sent_input_for_any_after_observation(entry, paths, monkeypatch, inputs):
+    calls = fake_preflight(entry, paths, monkeypatch,
+                           lambda value: preflight_ready(value, inputs=inputs))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'binding-or-shape'
+    assert 'visualObservation' not in report and 'privacyInputStatus' not in report
+    assert not (paths[0].parent / 'inno-entry-privacy-after.png').exists()
+    assert len(calls) == 1 and not paths[3].exists()
 
 
 @pytest.mark.parametrize('code,output,timeout', [
     (0, None, False), (2, None, False), (1, b'', False), (1, b'PRIVATE stdout', False),
-    (1, diagnostic(stage='privacy-screen', refusalReason='privacy-screen-incomplete'), False),
-    (1, diagnostic(stage='privacy-screen'), False),
-    (1, diagnostic(stage='writing-receipt', refusalReason='privacy-screen-complete'), False),
+    (1, diagnostic(stage='privacy-visual', refusalReason='privacy-visual-incomplete'), False),
+    (1, diagnostic(stage='privacy-visual'), False),
+    (1, diagnostic(stage='writing-receipt', refusalReason='privacy-visual-complete'), False),
     (1, None, True),
 ])
-def test_privacy_current_image_requires_exact_terminal_and_no_timeout(entry, paths, monkeypatch, code, output, timeout):
+def test_privacy_after_image_requires_exact_terminal_and_no_timeout(entry, paths, monkeypatch, code, output, timeout):
     calls = fake_preflight(entry, paths, monkeypatch, preflight_ready,
                            code=code, stdout=output, timeout=timeout)
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     report = entry.preflight_failure(caught.value)
     assert report['visualObservation']['status'] == 'captured'
-    assert report.get('refusalReason') != 'privacy-screen-complete'
-    assert not (paths[0].parent / 'inno-entry-privacy-current.png').exists()
+    assert report.get('refusalReason') != 'privacy-visual-complete'
+    assert not (paths[0].parent / 'inno-entry-privacy-after.png').exists()
     assert len(calls) == 1 and not paths[3].exists()
     assert 'PRIVATE' not in json.dumps(report)
 
@@ -1667,7 +1828,7 @@ def test_privacy_preflight_never_claims_incomplete_or_malformed_binding(entry, p
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     report = entry.preflight_failure(caught.value)
-    assert report.get('refusalReason') != 'privacy-screen-complete'
+    assert report.get('refusalReason') != 'privacy-visual-complete'
     assert 'PRIVATE' not in json.dumps(report)
     assert len(calls) == 1 and not paths[3].exists()
 
@@ -1704,13 +1865,13 @@ def test_privacy_preflight_rechecks_exact_current_session_before_completion(entr
             raise changed
         return changed
     calls = fake_preflight(entry, paths, monkeypatch, preflight_ready, code=1,
-        stdout=diagnostic(stage='privacy-screen', refusalReason='privacy-screen-complete'))
+        stdout=diagnostic(stage='privacy-visual', refusalReason='privacy-visual-complete'))
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight(current_session=session)
     report = entry.preflight_failure(caught.value)
-    assert report.get('refusalReason') != 'privacy-screen-complete'
+    assert report.get('refusalReason') != 'privacy-visual-complete'
     assert len(reads) == 2 and len(calls) == 1 and not paths[3].exists()
-    assert not (paths[0].parent / 'inno-entry-privacy-current.png').exists()
+    assert not (paths[0].parent / 'inno-entry-privacy-after.png').exists()
     assert 'PRIVATE' not in json.dumps(report)
 
 
@@ -1799,7 +1960,7 @@ def test_ready_preflight_cannot_invent_current_session_confirmation(entry, paths
         lambda initial: preflight_ready(initial, currentSession={'state': 'active', 'identityVerified': False}))
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
-    assert entry.preflight_failure(caught.value).get('refusalReason') != 'privacy-screen-complete'
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'privacy-visual-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -2009,10 +2170,8 @@ def test_privacy_preflight_rejects_any_explorer_admission(entry, paths, monkeypa
     [preflight_input()], [preflight_input(status='planned')], [preflight_input(status='unknown')],
     [preflight_input(stage='first-open-explorer')], [preflight_input(count=2)],
     [preflight_input(), preflight_input()], [preflight_input(extra='PRIVATE')],
-    *[[preflight_input(stage='privacy-location', count=3, status=status)]
-      for status in ('planned', 'sent', 'unknown')],
 ])
-def test_privacy_preflight_rejects_all_current_input_receipts(entry, paths, monkeypatch, inputs):
+def test_privacy_preflight_rejects_nonprivacy_or_malformed_input_receipts(entry, paths, monkeypatch, inputs):
     calls = fake_preflight(entry, paths, monkeypatch,
                            lambda value: preflight_ready(value, inputs=inputs))
     with pytest.raises(entry.PreflightFailure) as error:
