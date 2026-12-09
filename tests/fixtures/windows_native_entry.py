@@ -245,9 +245,14 @@ function BoundFiles {
   foreach($item in @(@($r.binding.shortcut,$r.binding.shortcutSha256,'shortcut'),
                      @($r.binding.executable,$r.binding.executableSha256,'executable'))) {
     $script:startupStage='bound-'+$item[2]+'-read'
-    $result=Get-FileHash -LiteralPath $item[0] -Algorithm SHA256
+    $stream=[IO.File]::OpenRead($item[0])
+    try {
+      $sha=[Security.Cryptography.SHA256]::Create()
+      try { $result=$sha.ComputeHash($stream) }
+      finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
     $script:startupStage='bound-'+$item[2]+'-result'
-    $hash=$result.Hash.ToLowerInvariant()
+    $hash=-join ($result | ForEach-Object {$_.ToString('x2')})
     $script:startupStage='bound-'+$item[2]+'-compare'
     Need ($hash -ceq $item[1]) 'bound-file-changed'
   }

@@ -475,8 +475,14 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "PrepareShell" in observations and "[void](ShellWindows)" in observations
         assert re.search(r"^BoundFiles$", observations, re.MULTILINE)
         assert "function BoundFiles" not in entry.ENTRY
-        assert entry.OBSERVATIONS.count("Get-FileHash") == 1
-        assert "Get-FileHash" not in observations  # The call uses the shared function above.
+        # The shared hash reader does not require an optional PowerShell module.
+        # These source-boundary checks do not substitute for native execution.
+        assert "Get-FileHash" not in entry.SCRIPT
+        assert entry.OBSERVATIONS.count("[IO.File]::OpenRead(") == 1
+        assert "ComputeHash($stream)" in entry.OBSERVATIONS
+        assert "finally { $sha.Dispose() }" in entry.OBSERVATIONS
+        assert "finally { $stream.Dispose() }" in entry.OBSERVATIONS
+        assert "ComputeHash" not in observations  # Both phases call the shared reader.
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
         assert not re.search(r"\]::SendInput\(|function (?:Act|Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
         assert "Get-Content -LiteralPath $preferences" not in program
