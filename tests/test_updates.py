@@ -55,7 +55,7 @@ async def test_busy_settlement_runs_after_idle_without_waiting_for_storage_hour(
     app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
     app.state['updates'].update(phase='available', application={'waitingForSettlement': True})
     calls, work = [], []
-    monkeypatch.setattr(manager, 'blockers', lambda: work)
+    monkeypatch.setattr(manager, 'app_blockers', lambda: work)
     async def settle(owner):
         calls.append('consumer')
         return False
@@ -105,7 +105,7 @@ async def test_settlement_reconsiders_work_that_arrived_during_preparation(app, 
     (manager.directory / 'application-active.json').touch()
     app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
     calls, work = [], []
-    monkeypatch.setattr(manager, 'blockers', lambda: work)
+    monkeypatch.setattr(manager, 'app_blockers', lambda: work)
     async def settle(owner):
         return False
     async def settle_uv(owner):
@@ -168,7 +168,7 @@ async def test_settlement_without_application_pointer_does_no_work_scan(app, mon
         pytest.fail('No launcher transition: do not scan work or invoke settlement')
     async def cleanup():
         calls.append('cleanup')
-    monkeypatch.setattr(manager, 'blockers', unexpected)
+    monkeypatch.setattr(manager, 'app_blockers', unexpected)
     monkeypatch.setattr(consumer_setup_operations, 'settle_running', unexpected)
     monkeypatch.setattr(app_updates, 'settle_uv_running', unexpected)
     monkeypatch.setattr(manager, 'retire_storage', cleanup)

@@ -453,6 +453,16 @@ replacement or restart is never automatically repeated. Explicit stopped recover
 restores only its exact software bindings and clears only its own restart intent,
 keeping the earlier failure and all chats, Stop state, queues and settings.
 
+App activation and stable settlement share the current-dependency rule for old
+operation outcomes. Only an observed end of the exact runtime owner, absence of
+current observations or preparation, and native writer exclusion can remove an
+app-replacement dependency. Final admission rechecks the captured operation and
+configuration bindings and holds both original and current native identities
+through asynchronous replacement, verification and restart. The unknown outcome
+and its history are unchanged; ordinary and component admission remain
+conservative. A launcher-settlement wait publishes its actual blockers without
+inventing a prepared app candidate or offering that candidate's controls.
+
 A later supported repair can also supersede an older pending app restart. The
 readiness owner verifies the exact installed release's public delivery, package
 graph, import probe and authenticated listener before retiring that wait. For a

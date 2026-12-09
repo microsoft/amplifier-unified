@@ -2435,7 +2435,9 @@ def test_the_workflow_runs_every_case_of_this_file_and_a_case_that_did_not_run_f
     assert others == []  # When another workflow names the file, change the sentences here and in the workflow.
     job = workflow["jobs"]["portable-checks"]
     assert job["runs-on"] == "ubuntu-latest"
-    assert all(key not in part for part in (job, *job["steps"]) for key in ("if", "continue-on-error", "needs"))
+    assert "if" not in job
+    assert all(key not in part for part in (job, *job["steps"]) for key in ("continue-on-error", "needs"))
+    assert all("if" not in step for step in job["steps"])
     checkout, python, _, install, run = job["steps"]
     # The candidate of a pull request, not its merge with main, as in the other job; the Python of CI.
     assert checkout["with"]["ref"] == "${{ github.event.pull_request.head.sha || github.sha }}"
@@ -3421,6 +3423,50 @@ def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case,
     result = case.after_exit_projection(raw)
     assert result["status"] == "unconfirmed" and "PRIVATE" not in json.dumps(result)
     assert "pending" not in json.dumps(result)
+
+
+def after_exit_facts():
+    return {"left": [{"class": "parked-entry", "disposition": "delete-failed"}],
+            "failures": [{"class": "parked-entry", "operation": "file-delete", "category": "win32",
+                          "hresult": -2147024864, "nativeCode": 32}],
+            "finalPass": {"alive": 0, "inside": 0, "rest": 1, "named": 0, "done": False, "idle": False},
+            "loopEnd": "deadline", "rootRemoval": "incomplete"}
+
+
+def test_after_exit_projection_keeps_failure_class_without_private_path(case):
+    facts = after_exit_facts()
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result["status"] == "observed" and result["folderRemoved"] is False
+    assert result["diagnostics"] == facts
+    assert "PRIVATE" not in json.dumps(result)
+    # A failure during a pass does not claim that this item still remains at exit.
+    facts["left"] = []
+    facts["rootRemoval"] = "removed"
+    result = case.after_exit_projection(helper_report(left=[], leftCount=0, folderRemoved=True, diagnostics=facts))
+    assert result["status"] == "observed" and result["diagnostics"]["failures"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(extra="PRIVATE"),
+    lambda d: d["left"][0].update(path="PRIVATE"),
+    lambda d: d["left"][0].update(disposition="PRIVATE"),
+    lambda d: d.update(left=[]),
+    lambda d: d["failures"][0].update(message="PRIVATE"),
+    lambda d: d["failures"][0].update(category={"PRIVATE": 1}),
+    lambda d: d["failures"][0].update(nativeCode=True),
+    lambda d: d["failures"][0].update(hresult=2**31),
+    lambda d: d["failures"][0].update(category="io", nativeCode=32),
+    lambda d: d.update(failures=d["failures"] * 21),
+    lambda d: d["finalPass"].update(alive=True),
+    lambda d: d["finalPass"].update(done=1),
+    lambda d: d.update(loopEnd="PRIVATE"),
+    lambda d: d.update(rootRemoval="PRIVATE"),
+])
+def test_after_exit_projection_rejects_unbounded_or_private_diagnostics(case, change):
+    facts = after_exit_facts()
+    change(facts)
+    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    assert result == {"status": "unconfirmed", "code": "invalid-report"}
 
 
 def test_after_exit_collector_reads_once_and_removes_only_same_private_bytes_identity(case, after_exit_files):

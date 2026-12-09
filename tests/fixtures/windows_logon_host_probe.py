@@ -10,7 +10,6 @@ import argparse
 import asyncio
 from dataclasses import asdict
 import hashlib
-import importlib.metadata as metadata
 import json
 import os
 from pathlib import Path
@@ -20,7 +19,6 @@ import time
 
 
 PUBLIC = set("SYSTEMROOT WINDIR SYSTEMDRIVE COMSPEC PATHEXT OS COMPUTERNAME USERNAME USERDOMAIN USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA PROGRAMDATA PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER NUMBER_OF_PROCESSORS".split())
-
 
 def environment(root, old):
     env = {k: v for k, v in os.environ.items() if k.upper() in PUBLIC}
@@ -291,11 +289,13 @@ def replacement_flow(root, old):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["install", "exercise", "continue-exercise", "setup-flow", "replacement-flow"])
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--old", type=Path, required=True)
+    parser.add_argument("--root", type=Path)
+    parser.add_argument("--old", type=Path)
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--sha256")
     args = parser.parse_args()
+    if args.root is None or args.old is None:
+        parser.error("The legacy probe requires --root and --old.")
     assert sys.platform == "win32" and sys.version_info[:2] == (3, 13)
     if args.operation == "install":
         asyncio.run(install(args.root, args.old, args.wheel, args.sha256))

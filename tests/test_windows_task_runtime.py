@@ -579,7 +579,7 @@ def private_files(monkeypatch):
 def test_failure_record_keeps_only_sentences_that_the_product_wrote(private_files):
     from amplifier_web.windows_service import WindowsServiceError
     assert runtime.last_failure(spec()) is None
-    runtime.record_failure(spec(), WindowsServiceError("The host  did not\nstart."), "host")
+    assert runtime.record_failure(spec(), WindowsServiceError("The host  did not\nstart."), "host") is True
     saved = runtime.last_failure(spec())
     assert saved["source"] == "host" and saved["errorType"] == "WindowsServiceError"
     assert saved["message"] == "The host did not start."
@@ -682,8 +682,8 @@ def test_early_failure_details_preserve_newer_host_reason_and_start_precedence(p
     monkeypatch.setattr(runtime, "time", SimpleNamespace(time=lambda: now[0]))
     runtime.record_failure(spec(), WindowsServiceError("The host's own reason."), "host")
     original = private_files[runtime.FAILURE]
-    runtime.record_failure(spec(), OSError(13, "private"), "launcher",
-                           unless_since=now[0], stage="workspace")
+    assert runtime.record_failure(spec(), OSError(13, "private"), "launcher",
+                                  unless_since=now[0], stage="workspace") is True
     assert private_files[runtime.FAILURE] == original
     now[0] += 1
     runtime.record_failure(spec(), OSError(13, "private"), "launcher",
@@ -732,7 +732,7 @@ def test_saving_a_failure_never_raises(monkeypatch):
 
     monkeypatch.setattr(windows_files, "address", PureWindowsPath)
     monkeypatch.setattr(windows_files, "directory", refused)
-    runtime.record_failure(spec(), RuntimeError("anything"), "host")
+    assert runtime.record_failure(spec(), RuntimeError("anything"), "host") is False
     assert runtime.last_failure(spec()) is None
 
 

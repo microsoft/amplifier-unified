@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import asyncio
 import copy
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -197,9 +198,10 @@ async def settle_running(manager):
     from . import application_generations as generations, update_retention as retention
     from .runtime_environment_retention import references_unchanged
     from . import app_updates, consumer_adoption as adoption
+    from .update_blockers import operation_holds, retain_operation_holds
     if (sys.platform not in {"linux", "darwin"} or not os.path.lexists(manager.home / installation.BINDING)
             or not os.path.lexists(manager.home / "updates/application-active.json")
-            or retention.maintenance_blocked(manager) or manager.blockers()):
+            or retention.maintenance_blocked(manager) or manager.app_blockers()):
         return False
     identity = dict(manager.running_identity)
     result = manager.service.state["updates"].get("applicationResult") or {}
@@ -208,6 +210,10 @@ async def settle_running(manager):
         return False
     admitted, saved, root = False, None, None
     try:
+        async with manager.service.lock:
+            if manager.app_blockers():
+                return False
+            held_configuration = operation_holds(manager.service)
         original, selected, _, _ = await _settled_thread(installation.running_selection, manager.home, identity)
         root = Path(original["root"])
         prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
@@ -221,7 +227,7 @@ async def settle_running(manager):
         references = await retention._probe("application-references", query, timeout=45)
         if references["protected"]:
             return False
-        with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
+        with ExitStack() as holds, FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
             current = read(root / RECORD) if os.path.lexists(root / RECORD) else None
             if current != prior:
                 return False
@@ -244,7 +250,7 @@ async def settle_running(manager):
             saved = prepared
             async with manager.service.runtime_lifecycle():
                 async with manager.lock:
-                    if retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers():
+                    if retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers():
                         raise _SettlementDeferred("Work or another update started during preparation.")
                     if not references_unchanged(references) or retention.workspace_paths(manager) != workspaces:
                         raise _SettlementDeferred("The old program is still referenced; its files were kept.")
@@ -269,11 +275,15 @@ async def settle_running(manager):
                             if processes or retention.workspace_paths(manager) != workspaces:
                                 raise _SettlementDeferred("The old program is still referenced; its files were kept.")
                             installation.settlement_unchanged(root, repair, selected, identity)
-                            if (retention.maintenance_blocked(manager, owned_lock=True) or manager.blockers()
+                            if (retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers()
                                     or manager.running_identity != identity or not references_unchanged(references)
                                     or not references_unchanged(admission)
                                     or generations.binding_bytes(manager.home) != bytes.fromhex(repair["pointerBytes"])):
                                 raise _SettlementDeferred("The installation changed before restart admission.")
+                            try:
+                                retain_operation_holds(manager.service, held_configuration, holds)
+                            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+                                raise _SettlementDeferred("Earlier work has not confirmed its native writer boundary.") from None
                             repair["expectedRestart"] = copy.deepcopy(marker)
                             saved.update(phase="activating", message="Finishing the application update.")
                             _save(root, saved)

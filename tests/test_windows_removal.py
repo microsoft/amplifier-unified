@@ -555,7 +555,9 @@ def test_finish_static_program_and_stdin_only_payload(finish_start):
     args, options = calls[0]
     assert args[1:5] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
     assert base64.b64decode(args[-1]).decode("utf-16-le") == removal.FINISH_SCRIPT
-    assert len(removal.FINISH_SCRIPT) < 9000
+    # The static report code still fits CreateProcess's command-line limit,
+    # including UTF-16/base64 expansion, the executable and all fixed options.
+    assert len(subprocess.list2cmdline(args)) + 1 < 32767
     code = "\n".join(line.split("#", 1)[0] for line in removal.FINISH_SCRIPT.splitlines())
     assert "-recurse" not in code.lower()
     assert not re.search(r"Remove-Item[^\n]*-Force", code, re.I)
@@ -761,7 +763,7 @@ def test_step_after_exit_keeps_both_inherited_files_open_until_path_deletion_is_
     # A parked file has a number as its name. The step deletes nothing else in the flat folder.
     assert ("                if ($entry.PSIsContainer -or $entry.Name -cnotmatch '^[0-9]+$' -or\n"
             "                    \"$($entry.Attributes)\" -match 'ReparsePoint|ReadOnly|Hidden|System') {\n"
-            "                    Keep $entry.FullName\n") in script
+            "                    Keep $entry.FullName 'parked-entry' 'protected-or-foreign'\n") in script
     start = script.split("Write-Host 'ready'")[0]
     assert "$handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle -ArgumentList ([IntPtr][long]$_), $true" in start
     assert "New-Object System.IO.FileStream -ArgumentList $handle, ([System.IO.FileAccess]'Write')" in start
@@ -771,7 +773,8 @@ def test_step_after_exit_keeps_both_inherited_files_open_until_path_deletion_is_
     assert "$own = $p.token + '.hold'" in start
     # The wait ends when waiting cannot help: no program left, no parked file, no named folder.
     assert "$idle = (-not $alive.Count -and -not $inside.Count -and -not $named.Count)" in script
-    assert "if ($idle -or (Get-Date) -ge $until) { break }" in script
+    decision = script.split("if ($idle -or (Get-Date) -ge $until) {")[1].split("Start-Sleep")[0]
+    assert "break" in decision and "Get-Date" not in decision
     tail, order = script.split("} while ((Get-Date) -lt $until)")[1], [0]
     for part in (
             # Both records are checked before anything of the end happens.
@@ -1013,10 +1016,45 @@ def _finish_report(path, *, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
+            report = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             time.sleep(0.1)
+            continue
+        _assert_finish_diagnostics(report)
+        return report
     pytest.fail("The after-exit helper wrote no complete report within its time budget.")
+
+
+def _assert_finish_diagnostics(report):
+    """The optional diagnostic projection contains no names, paths or error text."""
+    facts = report["diagnostics"]
+    assert set(facts) == {"left", "failures", "finalPass", "loopEnd", "rootRemoval"}
+    kinds = {"parked-entry", "named-root-entry", "other-root-entry", "park-directory",
+             "installation-root", "journal"}
+    assert len(facts["left"]) == len(report["left"]) <= 20
+    for item in facts["left"]:
+        assert set(item) == {"class", "disposition"}
+        assert item["class"] in kinds
+        assert item["disposition"] in {"remaining", "later-created", "protected-or-foreign",
+                                        "plain-file", "delete-failed"}
+    assert len(facts["failures"]) <= 20
+    for error in facts["failures"]:
+        assert set(error) == {"class", "operation", "category", "hresult", "nativeCode"}
+        assert error["class"] in kinds
+        assert error["operation"] in {"file-delete", "directory-delete"}
+        assert error["category"] in {"win32", "access", "io", "other"}
+        for key in ("hresult", "nativeCode"):
+            assert error[key] is None or type(error[key]) is int and -(2**31) <= error[key] < 2**31
+        assert error["nativeCode"] is None or error["category"] == "win32"
+    if facts["finalPass"] is not None:
+        final = facts["finalPass"]
+        assert set(final) == {"alive", "inside", "rest", "named", "done", "idle"}
+        assert all(type(final[key]) is int and 0 <= final[key] < 2**31
+                   for key in ("alive", "inside", "rest", "named"))
+        assert type(final["done"]) is bool and type(final["idle"]) is bool
+    assert facts["loopEnd"] in {"not-started", "unconfirmed", "idle", "deadline"}
+    assert facts["rootRemoval"] in {"not-reached", "unconfirmed", "incomplete", "parent-protected",
+                                     "attempted", "removed", "retained"}
 
 
 def _finish_options(tree):
@@ -1460,6 +1498,9 @@ def test_native_finish_keeps_the_folders_above_the_installation_in_place(tmp_pat
             sleeper.wait(timeout=10)
         result = _finish_report(report)
         assert result["reason"] == "" and result["folderRemoved"] is sibling, result
+        assert result["diagnostics"]["rootRemoval"] == ("removed" if sibling else "parent-protected")
+        assert result["diagnostics"]["left"] == result["diagnostics"]["failures"] == []
+        assert result["diagnostics"]["loopEnd"] == "idle"
         _wait_until_gone(root / (TOKEN + ".hold"))
         if sibling:
             assert not root.exists() and (above / "mine.txt").read_text() == "not the installation"
@@ -1516,6 +1557,20 @@ def test_native_finish_keeps_entries_that_are_not_free_old_plain_files(finish_tr
         assert not (root / PARK / (TOKEN + ".hold")).exists()
         assert not (root / PARK / "8").exists()
         assert str(entry) in result["left"] and result["leftCount"] >= 1
+        detail = dict(zip(result["left"], result["diagnostics"]["left"]))[str(entry)]
+        assert detail == {"class": "parked-entry", "disposition": {
+            "held": "remaining", "later": "later-created",
+        }.get(kind, "protected-or-foreign")}
+        assert result["diagnostics"]["loopEnd"] == "deadline"
+        assert result["diagnostics"]["finalPass"]["alive"] == 1
+        assert result["diagnostics"]["finalPass"]["inside"] >= 1
+        assert result["diagnostics"]["rootRemoval"] == "incomplete"
+        file_errors = [item for item in result["diagnostics"]["failures"] if item["operation"] == "file-delete"]
+        if kind == "held":
+            assert len(file_errors) == 1 and file_errors[0]["class"] == "parked-entry"
+            assert type(file_errors[0]["hresult"]) is int and file_errors[0]["hresult"] != 0
+        else:
+            assert not file_errors
         if kind == "folder":
             assert (entry / "inside.txt").read_text() == "must not enter"
         elif kind in {"held", "later", "readonly", "readme"}:
@@ -1751,6 +1806,16 @@ def test_native_finish_removes_named_folders_but_never_a_file_or_nonempty_folder
     assert (root / "plain.txt").read_text() == "named file"
     assert (root / "nonempty" / "inside.txt").read_text() == "not entered"
     assert set(result["left"]) == {str(root / "nonempty"), str(root / "plain.txt")}
+    details = dict(zip(result["left"], result["diagnostics"]["left"]))
+    assert details[str(root / "nonempty")] == {"class": "named-root-entry", "disposition": "delete-failed"}
+    assert details[str(root / "plain.txt")] == {"class": "named-root-entry", "disposition": "plain-file"}
+    errors = result["diagnostics"]["failures"]
+    assert len(errors) == 1 and errors[0]["class"] == "named-root-entry"
+    assert errors[0]["operation"] == "directory-delete" and errors[0]["hresult"] != 0
+    assert type(errors[0]["hresult"]) is int
+    assert result["diagnostics"]["loopEnd"] == "deadline"
+    assert result["diagnostics"]["finalPass"] == {
+        "alive": 0, "inside": 0, "rest": 2, "named": 2, "done": False, "idle": False}
     _assert_outside_unchanged(tree)
     print("AFTER_EXIT_NAMED " + json.dumps(result))
 
@@ -1769,6 +1834,10 @@ def test_native_finish_leaves_a_foreign_top_level_entry(finish_tree):
     assert sorted(os.listdir(root)) == ["mine.txt", COMPLETE, "unified-uninstall.json"]
     assert (root / "mine.txt").read_text() == "not Amplifier's"
     assert result["left"] == [str(root / "mine.txt")] and result["leftCount"] == 1
+    assert result["diagnostics"] == {
+        "left": [{"class": "other-root-entry", "disposition": "remaining"}], "failures": [],
+        "finalPass": {"alive": 0, "inside": 0, "rest": 1, "named": 0, "done": False, "idle": True},
+        "loopEnd": "idle", "rootRemoval": "incomplete"}
     _wait_until_gone(root / PARK / (TOKEN + ".hold"))
     assert {name: (root / name).read_bytes() for name in records} == records
     assert not (root / PARK).exists() and not (root / PARK / TOKEN).exists()
@@ -1776,6 +1845,31 @@ def test_native_finish_leaves_a_foreign_top_level_entry(finish_tree):
     print("AFTER_EXIT_JOURNAL_KEPT " + json.dumps({
         "journalUnchanged": True, "completeUnchanged": True, "holdGone": True,
         "flatGone": True, "anchorGone": True, "report": result}, separators=(",", ":")))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Real PowerShell bounds leftover errors without entering nonempty folders")
+def test_native_finish_bounds_private_leftover_classification(finish_tree):
+    tree, root = finish_tree, finish_tree["root"]
+    names = [f"private-left-{number}" for number in range(25)]
+    for name in names:
+        (root / name).mkdir()
+        (root / name / "private.txt").write_text("private content")
+    with removal.folder(root) as owned:
+        with owned.aside(PARK, TOKEN) as park:
+            removal.finish_after_exit(root, TOKEN, keep=park.keep, **{
+                **_finish_options(tree), "folders": names, "seconds": 0})
+    result = _finish_report(tree["report"])
+    facts = result["diagnostics"]
+    assert result["reason"] == "" and result["leftCount"] == 25
+    assert facts["left"] == [{"class": "named-root-entry", "disposition": "delete-failed"}] * 20
+    assert len(facts["failures"]) == 20 and facts["finalPass"]["rest"] == 25
+    assert all(error["operation"] == "directory-delete" and type(error["hresult"]) is int
+               and error["hresult"] != 0 for error in facts["failures"])
+    assert facts["loopEnd"] == "deadline" and facts["rootRemoval"] == "incomplete"
+    assert "private" not in json.dumps(facts) and str(root) not in json.dumps(facts)
+    assert all((root / name / "private.txt").read_text() == "private content" for name in names)
+    _wait_until_gone(root / (TOKEN + ".hold"))
+    _assert_outside_unchanged(tree)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Real PowerShell refuses a damaged completion record")

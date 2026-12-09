@@ -732,7 +732,8 @@ class UpdateManager:
         fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction')
         before = tuple(state.get(key) for key in fields)
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
-        state['blockers'] = (self.app_blockers() if state.get('pendingApp')
+        from .update_blockers import app_replacement_wait
+        state['blockers'] = (self.app_blockers() if app_replacement_wait(state)
                              else self.blockers()) if self.requires_idle(state) else []
         state['activation'] = activation(self)
         if (state['activation'] in {'starting', 'waiting'}
@@ -788,7 +789,8 @@ class UpdateManager:
 
     @staticmethod
     def requires_idle(state):
-        return bool(state.get('pendingApp') or state.get('pendingRelease') or any(
+        return bool(state.get('pendingApp') or state.get('pendingRelease')
+            or state.get('application', {}).get('waitingForSettlement') or any(
             not item.get('runnerSource') and not item.get('failure') for item in state.get('pendingSmartTools', [])))
 
     def blockers(self):
@@ -802,7 +804,8 @@ class UpdateManager:
         return bool(self.app_blockers())
 
     def app_blockers(self):
-        return self.blockers()
+        from .update_blockers import blockers
+        return blockers(self.service, app_replacement=True)
 
     async def inventory_sources(self, *, indexed=False):
         """Checks use the app index; an explicit audit also inspects saved scopes."""
@@ -2187,20 +2190,25 @@ class UpdateManager:
             from .update_retention import maintenance_blocked
             if sys.platform not in {'linux', 'darwin'} or not os.path.lexists(self.directory / 'application-active.json'):
                 self._settlement_due = False  # No POSIX candidate needs this owner.
-            elif not maintenance_blocked(self) and not self.blockers():
-                self._settlement_due = False
-                # Spend the opportunity only after transient work clears. A
-                # retained reference or qualification refusal keeps the hourly
-                # cadence; ordinary publications never repeat its disk scans.
-                from .consumer_setup_operations import settle_running
-                if await settle_running(self):
-                    return  # The existing restart owner now fences maintenance.
-                from .app_updates import settle_uv_running
-                if await settle_uv_running(self):
-                    return
-                # Work can arrive during either owner's read-only preparation.
-                if maintenance_blocked(self) or self.blockers():
-                    self._settlement_due = True
+            elif not maintenance_blocked(self):
+                async with self.service.lock:
+                    operations = getattr(self.service, 'operations', None)
+                    if operations is not None:
+                        operations.reconcile_app_dependencies()
+                    blocked = self.app_busy()
+                if not blocked:
+                    self._settlement_due = False
+                    # Spend the opportunity only after current work clears. A
+                    # retained reference or qualification refusal keeps the hourly
+                    # cadence; publication never repeats native ownership scans.
+                    from .consumer_setup_operations import settle_running
+                    if await settle_running(self):
+                        return  # The existing restart owner now fences maintenance.
+                    from .app_updates import settle_uv_running
+                    if await settle_uv_running(self):
+                        return
+                    if maintenance_blocked(self) or self.app_busy():
+                        self._settlement_due = True
         if storage_due:
             self.cleanup_task = asyncio.create_task(self.retire_storage())
         usage = getattr(self.service.runtime, 'generation_usage', lambda: [])()
@@ -2210,7 +2218,8 @@ class UpdateManager:
                 if not self.cleanup_task or self.cleanup_task.done():
                     self.cleanup_task = asyncio.create_task(self.retire_storage())
             await self.publish(adoption=adoption)
-        blockers = (self.app_blockers() if state.get('pendingApp')
+        from .update_blockers import app_replacement_wait
+        blockers = (self.app_blockers() if app_replacement_wait(state)
                     else self.blockers()) if self.requires_idle(state) else []
         if state.get('blockers', []) != blockers:
             await self.publish(blockers=blockers)

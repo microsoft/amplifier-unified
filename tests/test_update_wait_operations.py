@@ -48,11 +48,30 @@ async def legacy_ended(app, native=None):
     return sid
 
 
+@pytest.fixture(params=['pending-app', 'stable-settlement'])
+def replacement_state(prepared, request):
+    if request.param == 'stable-settlement':
+        state = prepared.state['updates']
+        state.pop('pendingApp')
+        state.update(phase='installed', application={'waitingForSettlement': True})
+    return prepared
+
+
+async def reconcile_replacement(app):
+    pending = app.state['updates'].get('pendingApp')
+    if pending is not None:
+        return await update_drain.prepare(app.update_manager, pending)
+    # Stable settlement uses the same owner without inventing a staged app.
+    async with app.lock:
+        app.operations.reconcile_app_dependencies()
+    return not app.update_manager.app_busy()
+
+
 async def test_legacy_ended_owner_releases_only_app_dependency_and_retains_original_bytes(
-        prepared, native_dependency, monkeypatch):
+        replacement_state, native_dependency, monkeypatch):
     from amplifier_foundation.session import SharedSessionStore, SessionBusyError
     from amplifier_web.update_blockers import operation_holds, retain_operation_holds
-    app = prepared
+    app = replacement_state
     original = '0000000000000000-13f9bf2b91564d9f_self'
     sid = await legacy_ended(app, original)
     saved = journal_bytes(app)
@@ -60,8 +79,11 @@ async def test_legacy_ended_owner_releases_only_app_dependency_and_retains_origi
     assert status['state'] == 'outcome_unknown' and status['returncode'] is None
     assert not status['controlAvailable'] and 'hostRuntimeOwnerId' not in status
     assert app.update_manager.app_busy()
-    assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    assert await reconcile_replacement(app)
     assert not app.update_manager.app_busy()
+    assert app.operations.active_session_ids(app_replacement=True) == set()
+    assert app.operations.active_session_ids() == {sid}
+    assert app.update_manager.busy()  # Component admission retains the unknown outcome.
     assert journal_bytes(app) == saved
     assert app.operations.status(sid, 'p1') == status
 
@@ -87,19 +109,19 @@ async def test_legacy_ended_owner_releases_only_app_dependency_and_retains_origi
         for _ in range(3):
             app.update_manager._derive_state()
             assert not app.update_manager.app_busy()
+            assert app.update_manager.busy()
     finally:
         app.operations.journal.db.set_authorizer(None)
     assert journal_bytes(app) == saved
-    pending = app.state['updates'].pop('pendingApp')
     assert app.operations.active_session_ids() == {sid}  # No blanket outcome reclassification.
-    app.state['updates']['pendingApp'] = pending
 
 
 @pytest.mark.parametrize('guard', ['worker', 'preparation', 'lock', 'current-native',
                                    'original-native', 'failed-observation', 'missing-observer'])
-async def test_ended_owner_needs_current_and_original_writer_exclusion(prepared, native_dependency, monkeypatch, guard):
+async def test_ended_owner_needs_current_and_original_writer_exclusion(
+        replacement_state, native_dependency, monkeypatch, guard):
     from amplifier_foundation.session import SharedSessionStore
-    app = prepared
+    app = replacement_state
     original = 'original-child'
     sid = await legacy_ended(app, original)
     saved = journal_bytes(app)
@@ -119,8 +141,9 @@ async def test_ended_owner_needs_current_and_original_writer_exclusion(prepared,
     else:
         monkeypatch.setattr(native_dependency, 'stopped_boundary', None)
     try:
-        assert not await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+        assert not await reconcile_replacement(app)
         assert app.operations.active_session_ids() == {sid}
+        assert app.operations.active_session_ids(app_replacement=True) == {sid}
         assert journal_bytes(app) == saved
     finally:
         if held:
@@ -128,12 +151,14 @@ async def test_ended_owner_needs_current_and_original_writer_exclusion(prepared,
 
 
 @pytest.mark.parametrize('change', ['worker', 'preparation', 'current-native', 'original-native'])
-async def test_ended_dependency_final_admission_rechecks_after_candidate_awaits(prepared, native_dependency, change):
+async def test_ended_dependency_final_admission_rechecks_after_candidate_awaits(
+        replacement_state, native_dependency, change):
     from amplifier_foundation.session import SharedSessionStore
     from amplifier_web.update_blockers import operation_holds, retain_operation_holds
-    app = prepared
+    app = replacement_state
     sid = await legacy_ended(app, 'original-child')
-    assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    saved = journal_bytes(app)
+    assert await reconcile_replacement(app)
     expected = operation_holds(app)
     held = None
     if change == 'worker':
@@ -150,26 +175,48 @@ async def test_ended_dependency_final_admission_rechecks_after_candidate_awaits(
     finally:
         if held:
             held.release()
+    assert journal_bytes(app) == saved
 
 
-async def test_bound_original_requires_its_own_end_not_successor(prepared, native_dependency):
-    app = prepared
+async def test_bound_original_requires_its_own_end_not_successor(replacement_state, native_dependency):
+    app = replacement_state
     sid = app._session()['id']
     await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
     app.operations.interrupted(sid, runtime_owner_id='successor')
-    assert not await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    assert not await reconcile_replacement(app)
     assert 'hostLifecycleRelease' not in app.operations.status(sid, 'p1')
     app.operations.interrupted(sid, runtime_owner_id='original')
     saved = journal_bytes(app)
     assert app.operations.status(sid, 'p1')['hostLifecycleRelease'] == {
         'runtimeOwnerId': 'original', 'kind': 'runtime-observer-ended'}
-    assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    assert await reconcile_replacement(app)
     assert app.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
     assert journal_bytes(app) == saved
     await app.operations.close()
     app.operations = Operations(app)
     assert app.update_manager.app_busy()  # Restart must reacquire native exclusion.
-    assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    assert await reconcile_replacement(app)
+    assert journal_bytes(app) == saved
+
+
+async def test_host_reopen_without_owner_end_cannot_release_app_dependency(
+        replacement_state, native_dependency):
+    app = replacement_state
+    sid = app._session()['id']
+    await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
+    await app.operations.observe(sid, sid, output(), runtime_owner_id='original')
+    await app.operations.close()
+    app.operations = Operations(app)
+    status = app.operations.status(sid, 'p1')
+    saved = journal_bytes(app)
+    assert status['state'] == 'outcome_unknown' and status['returncode'] is None
+    assert not status['controlAvailable'] and 'hostLifecycleRelease' not in status
+    assert not await reconcile_replacement(app)
+    assert app.operations.app_dependency_holds() == {}
+    assert app.operations.active_session_ids(app_replacement=True) == {sid}
+    assert app.operations.active_session_ids() == {sid}
+    assert app.update_manager.app_busy() and app.update_manager.busy()
+    assert app.operations.status(sid, 'p1') == status
     assert journal_bytes(app) == saved
 
 
@@ -191,11 +238,39 @@ async def test_ordinary_pending_update_reaches_reconciliation_while_initially_bu
     assert not manager.app_busy()
 
 
-async def test_current_observation_after_ended_owner_reblocks_without_reviving_history(
+async def test_stable_settlement_reaches_reconciliation_without_pending_app(
         prepared, native_dependency, monkeypatch):
-    app = prepared
+    app, manager = prepared, prepared.update_manager
     sid = await legacy_ended(app)
-    assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+    saved = journal_bytes(app)
+    state = app.state['updates']
+    state.pop('pendingApp')
+    state.update(phase='installed', application={'waitingForSettlement': True})
+    (manager.directory / 'application-active.json').write_text('{}')
+    manager._update_health_initial = manager._storage_policy_due = False
+    manager._settlement_due = True
+    manager._storage_last_pass = time.time()
+    monkeypatch.setattr(manager, 'check_due', lambda: None)
+    monkeypatch.setattr('amplifier_web.manual_app_handoff.awaiting_verification', lambda manager: False)
+    reached = []
+    async def settlement(owner):
+        assert owner is manager and 'pendingApp' not in state
+        assert not owner.app_busy()
+        reached.append(True)
+        return True
+    monkeypatch.setattr('amplifier_web.consumer_setup_operations.settle_running', settlement)
+    await manager.tick()
+    assert reached == [True]
+    assert app.operations.active_session_ids() == {sid}
+    assert manager.busy()  # Ordinary/component admission still owns this uncertainty.
+    assert journal_bytes(app) == saved
+
+
+async def test_current_observation_after_ended_owner_reblocks_without_reviving_history(
+        replacement_state, native_dependency, monkeypatch):
+    app = replacement_state
+    sid = await legacy_ended(app)
+    assert await reconcile_replacement(app)
     original = app.operations.status(sid, 'p1')
     entered, release = asyncio.Event(), asyncio.Event()
     thread = asyncio.to_thread
@@ -208,13 +283,14 @@ async def test_current_observation_after_ended_owner_reblocks_without_reviving_h
     await entered.wait()
     try:
         assert app.update_manager.app_busy()
-        assert not await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
+        assert not await reconcile_replacement(app)
     finally:
         release.set()
         await observation
     assert app.update_manager.app_busy()  # Actual admitted process, not just its callback.
     await app.operations.observe(sid, sid, final('current', sequence=2), runtime_owner_id='current')
     assert not app.update_manager.app_busy()
+    assert app.operations.active_session_ids() == {sid} and app.update_manager.busy()
     assert app.operations.status(sid, 'p1') == original
 
 

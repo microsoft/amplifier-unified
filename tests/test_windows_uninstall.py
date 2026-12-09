@@ -2461,11 +2461,11 @@ def test_design_entry_on_the_journal_names_what_the_cases_above_show():
         assert stated in entry, stated
     # What the step after exit compares in the journal, and the journal that it refuses by its time.
     for compared in ("$record.schema -eq 1", "$record.choice -ceq $p.choice", "$record.token -ceq $p.token",
-                     "(Later $journal)", "$entry.CreationTimeUtc -gt $startedUtc"):
+                     "(Later $journal 'journal')", "$entry.CreationTimeUtc -gt $startedUtc"):
         assert compared in removal.FINISH_SCRIPT, compared
     # It looks at the entry (its creation time) first, and reads the text by the path afterwards.
     authorized = removal.FINISH_SCRIPT.split("function Authorized {", 1)[1].split("\nfunction ", 1)[0]
-    assert authorized.index("(Later $journal)") < authorized.index("Get-Content -LiteralPath $journal.FullName")
+    assert authorized.index("(Later $journal 'journal')") < authorized.index("Get-Content -LiteralPath $journal.FullName")
     # The two texts as the entry describes them are the texts that the product has for this step.
     first, second = consumer._UNFINISHED["journal"], consumer._UNFINISHED["removal"]
     # Which text: what this uninstall saw (`earlier` in `_delete`), not what is in the folder at the write.
@@ -3280,8 +3280,8 @@ def test_the_lock_is_this_persons_own_and_has_one_name_for_every_sign_in_session
 def test_step_after_exit_removes_only_empty_named_folders():
     # There is no tree walk after exit. A non-empty folder must stay.
     script = removal.FINISH_SCRIPT
-    body = script.split("function Clear-Folder($entry) {")[1].split("function Get-Record")[0]
-    assert "if ($entry.PSIsContainer) { $entry.Delete() } else { Keep $entry.FullName }" in body
+    body = script.split("function Clear-Folder($entry, $kind) {")[1].split("function Get-Record")[0]
+    assert "if ($entry.PSIsContainer) { $entry.Delete() } else { Keep $entry.FullName $kind 'plain-file' }" in body
     assert "Get-ChildItem" not in body and "Remove-Item" not in body
     assert "Clear-File" not in body
 

@@ -86,6 +86,7 @@ async def running(current, tmp_path, monkeypatch):
         running_identity={"version": "99.0.1", "revision": "f" * 40, "instanceId": "original-B"},
         blockers=lambda: [], _derive_state=lambda: None,
         diagnostics=SimpleNamespace(begin=lambda *a, **k: None))
+    manager.app_blockers = lambda: manager.blockers()
     manager.awaiting_restart = lambda: bool(state["updates"].get("pendingRestart"))
     async def publish(**values):
         async with service.lock:
@@ -120,6 +121,136 @@ def assert_retained(case):
     for path, raw in case.before.items():
         if path.name != "app.sqlite3":
             assert path.read_bytes() == raw
+
+
+@pytest.fixture
+async def ended_owner(running):
+    """Add the real operation/native owners to the existing packaged fixture."""
+    from amplifier_foundation.session import SharedSessionStore
+    from amplifier_web.operations import Operations
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.update_blockers import blockers
+    from test_operations import event, output
+    from test_update_wait_operations import journal_bytes
+    case, service = running, running.manager.service
+    session = service.state['sessions'][0]
+    session.update(workspace=str(case.root / 'workspace'), runtimeSessionId='current-child')
+    service.data_dir = case.home
+    service.db = sqlite3.connect(case.home / 'app.sqlite3')
+    service.db.execute('CREATE TABLE commands(id TEXT PRIMARY KEY, action TEXT, receipt TEXT)')
+    service.db.execute("UPDATE state_records SET value=? WHERE kind='session' AND id=?",
+                       (json.dumps(session), session['id']))
+    service.db.commit()
+    case.retained_session = copy.deepcopy(session)
+    service._session = lambda sid=None, hydrate=False: session if sid in {None, session['id']} else None
+    service.runtime = RuntimeManager(command=['unused'])
+    service.runtime.home = case.home
+    service.operations = Operations(service)
+    case.manager.app_blockers = lambda: blockers(service, app_replacement=True)
+    case.manager.blockers = lambda: blockers(service)
+    await service.operations.observe(session['id'], 'original-child', event())
+    await service.operations.observe(session['id'], 'original-child', output())
+    service.operations.interrupted(session['id'])
+    await service.operations.close()
+    service.operations = Operations(service)
+    case.operation_before = journal_bytes(service)
+    assert case.manager.app_blockers()
+    async with service.lock:
+        service.operations.reconcile_app_dependencies()
+    assert not case.manager.app_blockers() and case.manager.blockers()
+    assert not service.state['updates'].get('pendingApp')
+    case.native_stores = [SharedSessionStore(session['workspace'], native)
+                          for native in ('current-child', 'original-child')]
+    try:
+        yield case
+    finally:
+        await service.operations.close()
+        service.db.close()
+
+
+@pytest.mark.parametrize('outcome', ['success', 'swap-error', 'cancel', 'restart-error'])
+async def test_ended_owner_keeps_native_writers_excluded_through_settlement(ended_owner, monkeypatch, outcome):
+    from amplifier_foundation.session import SessionBusyError
+    from test_update_wait_operations import journal_bytes
+    case, service = ended_owner, ended_owner.manager.service
+    observed = []
+    def excluded():
+        for store in case.native_stores:
+            with pytest.raises(SessionBusyError):
+                store.acquire(app='competing-settlement-writer')
+    settled, restart = operations._settled_thread, app_updates.request_managed_restart
+    async def delayed(function, *args):
+        if function is installation._replace_payload:
+            excluded()
+            await asyncio.sleep(0)
+            excluded()
+            observed.append('swap')
+            if outcome == 'cancel':
+                raise asyncio.CancelledError()
+            if outcome == 'swap-error':
+                raise OSError('unknown swap outcome')
+        return await settled(function, *args)
+    async def restarted(manager):
+        excluded()
+        await asyncio.sleep(0)
+        excluded()
+        observed.append('restart')
+        if outcome == 'restart-error':
+            raise RuntimeError('unknown restart outcome')
+        await restart(manager)
+    monkeypatch.setattr(operations, '_settled_thread', delayed)
+    monkeypatch.setattr(app_updates, 'request_managed_restart', restarted)
+    if outcome == 'cancel':
+        with pytest.raises(asyncio.CancelledError):
+            await operations.settle_running(case.manager)
+    else:
+        assert await operations.settle_running(case.manager)
+    assert observed == (['swap', 'restart'] if outcome in {'success', 'restart-error'} else ['swap'])
+    assert saved(case)['phase'] == ('activating' if outcome == 'success' else 'unknown')
+    assert service.state['updates']['pendingRestart']
+    for store in case.native_stores:
+        store.acquire(app='after-settlement-attempt').release()
+    assert journal_bytes(service) == case.operation_before
+    assert service.operations.active_session_ids() == {case.retained_session['id']}
+    assert_retained(case)
+    assert not await operations.settle_running(case.manager)
+    assert observed == (['swap', 'restart'] if outcome in {'success', 'restart-error'} else ['swap'])
+
+
+@pytest.mark.parametrize('change', ['current-native', 'original-native', 'identity', 'observation'])
+async def test_ended_owner_final_settlement_rechecks_after_preparation(ended_owner, monkeypatch, change):
+    from test_update_wait_operations import journal_bytes
+    case, service = ended_owner, ended_owner.manager.service
+    probe = update_retention._probe
+    held = None
+    async def changed(kind, values, **kwargs):
+        nonlocal held
+        result = await probe(kind, values, **kwargs)
+        if kind == 'application-processes':
+            if change.endswith('-native'):
+                held = case.native_stores[0 if change == 'current-native' else 1].acquire(app='late-writer')
+            elif change == 'identity':
+                service.state['sessions'][0]['runtimeSessionId'] = 'replacement-child'
+            else:
+                service.operations._activity_unknown.add((case.retained_session['id'], 'new-observation', 'new-owner'))
+        return result
+    monkeypatch.setattr(update_retention, '_probe', changed)
+    original = (case.root / installation.RECORD).read_bytes()
+    pointer = generations.binding_bytes(case.home)
+    try:
+        assert not await operations.settle_running(case.manager)
+        assert saved(case)['phase'] == 'waiting'
+        assert (case.root / installation.RECORD).read_bytes() == original
+        assert generations.binding_bytes(case.home) == pointer
+        assert not service.state['updates'].get('pendingRestart')
+        assert not case.observations['restarts']
+        assert journal_bytes(service) == case.operation_before
+        assert_retained(case)
+    finally:
+        if held:
+            held.release()
+    for store in case.native_stores:
+        store.acquire(app='after-deferred-attempt').release()
 
 
 async def test_stable_slot_waits_for_dormant_package_then_settles_after_owner_completion(running, monkeypatch):

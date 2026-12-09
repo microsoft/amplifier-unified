@@ -6,6 +6,13 @@ import time
 from .execution_working_set import current as current_execution
 
 
+def app_replacement_wait(state):
+    """Select the existing visible gate, without granting replacement admission."""
+    return bool(state.get('pendingApp') or (
+        state.get('application', {}).get('waitingForSettlement')
+        and not any(state.get(key) for key in ('pendingRelease', 'pendingRollback', 'pendingSmartTools'))))
+
+
 def _hold(reason, label, scope='session', *, quiescent=False):
     return {'quiescent': quiescent, 'reasonCode': reason, 'label': label, 'scope': scope}
 
@@ -158,7 +165,7 @@ def working_sessions(service):
                for row in service.state.get('sessions', []))
 
 
-def assess(service, *, session_id=None):
+def assess(service, *, session_id=None, app_replacement=False):
     """One synchronous gate evaluation; diagnostic detail never grants recovery."""
     state = service.state
     observed_at = time.time()
@@ -214,7 +221,7 @@ def assess(service, *, session_id=None):
             add('runtime', 'Preparing or finishing background runtime work')
     operation_owner = getattr(service, 'operations', None)
     if operation_owner is not None:
-        for sid in sorted(operation_owner.active_session_ids()):
+        for sid in sorted(operation_owner.active_session_ids(app_replacement=app_replacement)):
             add('operation', 'Background command or computation has not finished', sid)
     activity = _configuration_activity(service, runtime_observation) if any(
         _configuration_owner(row) for row in sessions.values()) else None
@@ -264,5 +271,5 @@ def assess(service, *, session_id=None):
     return {'blockers': result, 'observation': observation, 'selectedHold': selected_hold}
 
 
-def blockers(service):
-    return assess(service)['blockers']
+def blockers(service, *, app_replacement=False):
+    return assess(service, app_replacement=app_replacement)['blockers']
