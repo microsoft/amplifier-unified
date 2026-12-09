@@ -1941,7 +1941,11 @@ def test_privacy_native_masks_have_only_fixed_measured_color_regions(entry):
     assert 'inkingLabel=HashRegion(bitmap,new Rectangle(548,489,107,16),0)' in native
     assert 'inkingYesToggle=HashRegion(bitmap,new Rectangle(548,569,76,24),1)' in native
     assert 'next=HashRegion(bitmap,new Rectangle(803,636,128,40),2)' in native
-    assert 'personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,355,126,16),0)' in native
+    offers_masks = native.split('public static Result OffersMasks(', 1)[1].split('public static Result AcceptMasks(', 1)[0]
+    accept_masks = native.split('public static Result AcceptMasks(', 1)[1].split('private static string HashRegion(', 1)[0]
+    assert 'personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,355,126,16),0)' in offers_masks
+    assert 'personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,424,126,16),0)' in accept_masks
+    assert offers_masks.count('personalizedOffersLabel=') == accept_masks.count('personalizedOffersLabel=') == 1
     assert 'personalizedOffersYes=HashRegion(bitmap,new Rectangle(548,487,76,24),1)' in native
     assert 'personalizedOffersNo=HashRegion(bitmap,new Rectangle(600,487,24,24),0)' in native
     assert 'accept=HashRegion(bitmap,new Rectangle(803,636,128,40),3)' in native

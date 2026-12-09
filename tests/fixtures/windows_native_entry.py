@@ -572,7 +572,7 @@ public static class EntryPrivacyPage {
     Check(bitmap);
     return new Result {
       title=HashRegion(bitmap,new Rectangle(548,110,384,51),0),
-      personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,355,126,16),0),
+      personalizedOffersLabel=HashRegion(bitmap,new Rectangle(548,424,126,16),0),
       // Only this current control position is admitted. Reflow refuses rather
       // than searching for another No or inferring its state from input.
       personalizedOffersNo=HashRegion(bitmap,new Rectangle(600,487,24,24),0),
