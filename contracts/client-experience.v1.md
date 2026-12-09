@@ -82,10 +82,13 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    state immediately. Routine background refresh retains useful content silently
    and preserves layout. Initial loading and failures remain distinguishable and actionable.
    Dialogs dismiss by outside click and Escape, preserving recoverable drafts; dismissal never approves, cancels accepted work or bypasses a blocking state. Feedback is keyboard-accessible and not color-only.
-   A person can explicitly mark an eligible, settled historical update issue as
-   reviewed without claiming recovery. Its notice clears while original failure
-   evidence remains inspectable; current errors, uncertain effects and new
-   occurrences retain their own attention and recovery requirements.
+   Update status describes the current installation, current operation and
+   currently checked update. Historical failures never require acknowledgment
+   or create a queue of notices to clear. An earlier failure matters to the
+   next action only when its owner establishes a current dependency, such as an
+   unfinished replacement or uncertain effects. Original outcomes remain in
+   deliberate diagnostics; a healthy current installation does not turn an
+   earlier unsuccessful attempt into a success.
    Successful retry replaces the corresponding failed state in ordinary chat,
    banners and badges. Earlier diagnostic details remain in logs or deliberate
    reporting views, without another dismissal task for the person. During a
