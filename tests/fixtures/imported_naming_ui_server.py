@@ -19,10 +19,20 @@ async def main(home):
     (directory / 'transcript.jsonl').write_text(transcript)
     (directory / 'metadata.json').write_text(json.dumps({'session_id': 'imported-report', 'working_dir': str(workspace),
         'name': '', 'name_source': 'fallback', 'created': '2026-01-01T12:00:00Z', 'turn_count': 1}))
-    await service.history.refresh()
     # Discovery keeps unselected native chats in the indexed directory. Resolve
     # this exact owner without loading its transcript or selecting it in the UI.
-    source = service.directory.resolve('imported-report', project_slug(workspace))
+    # Discovery indexes a new folder in bounded recovery slices, 25 ms a scan
+    # (RECOVERY_SLICE_SECONDS). On a loaded machine one refresh can return
+    # before the chat is indexed; the next one continues.
+    loop, source = asyncio.get_running_loop(), None
+    deadline = loop.time() + 15
+    while source is None:
+        await service.history.refresh()
+        source = service.directory.resolve('imported-report', project_slug(workspace))
+        if source is None:
+            if loop.time() >= deadline:
+                raise RuntimeError('Native discovery did not index the imported chat within 15 seconds')
+            await asyncio.sleep(0.05)
     release = asyncio.Event()
     calls = []
     original_probe = fixture.SetupManager.probe
