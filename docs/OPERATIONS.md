@@ -147,6 +147,16 @@ runtime cannot. External side effects may have happened even when outcome is
 unknown. This is durable observation, not a broker that keeps a process alive
 through host death.
 
+App replacement asks a separate question: does the operation still depend on the
+running app? The existing operation owner checks current observations, runtime
+workers and preparations, and obtains native writer exclusion for the recorded
+and current runtime identities. Final activation rechecks and holds that exclusion
+after candidate validation. An old `outcome_unknown` receipt needs no historical
+runtime-end marker once these current dependencies are absent. Live or uncertain
+current activity still blocks. The receipt, output and unknown outcome remain
+unchanged; replacement neither repeats the command nor claims that it completed.
+No acknowledgment of historical operations is required from the person.
+
 Output completeness has three separate fields:
 
 - `streamComplete`: the producer drained its streams.
