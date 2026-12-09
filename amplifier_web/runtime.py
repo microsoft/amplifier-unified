@@ -414,7 +414,7 @@ class RuntimeManager:
         self.retention = WorkerRetention(self, retention)
 
     async def bind_ephemeral_mcp(self, session_id, attachment_id, servers):
-        """Bind one trusted attachment without starting or replacing execution."""
+        """Bind one trusted attachment after any required native retirement."""
         # Copy only this attachment's descriptors; callers cannot mutate mounted
         # credentials later. No history/state snapshot or persisted config changes.
         if not isinstance(servers, dict):
@@ -437,7 +437,13 @@ class RuntimeManager:
                             raise ValueError("The existing worker still owns another MCP attachment; wait for its retirement before reattaching")
                         retiring = self.retention.schedule(session_id, row)
                     elif servers:
-                        raise ValueError("MCP attachment requires a fresh native worker; existing work was not stopped")
+                        # An attachment can add tools to a saved conversation
+                        # whose settled worker was created without MCP. Use the
+                        # same acknowledged retirement as a released binding;
+                        # never Stop busy work or replace its native identity.
+                        if prior or not self.retention.eligible(row) or self.retention.protected(session_id):
+                            raise ValueError("MCP attachment requires a fresh native worker; existing work was not stopped")
+                        retiring = self.retention.schedule(session_id, row)
                 if retiring is None or row is None:
                     if prior and prior[0] != attachment_id:
                         raise ValueError("This native session already has an MCP attachment")
