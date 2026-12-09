@@ -98,7 +98,7 @@ try{
  const draft='Keep this synthetic next thought unsent.';
  const original=page.locator('.a-user').filter({hasText:'Recover this synthetic saved request exactly once.'});
  const savedRetry=original.getByRole('button',{name:'Retry',exact:true});
- const banner=page.getByRole('alert').filter({hasText:'Chat could not start.'});
+ const banner=page.getByRole('alert').filter({hasText:'The conversation worker could not start.'});
  const savedUser=()=>page.evaluate(sid=>{
   const state=window.amplifier.getState();
   if(state.selectedSessionId!==sid)throw Error('Message recovery changed selected chat');
@@ -139,7 +139,8 @@ try{
  await messageCheckpoint('failed saved input and absent duplicate banner action');
  await page.screenshot({path:output+'/saved-message-failure-desktop.png'});
  result.phase='message-recovery: review error details';
- await banner.getByRole('button',{name:'View error details',exact:true}).click();
+ await banner.locator('summary').filter({hasText:'Details & reporting'}).click();
+ await banner.getByRole('button',{name:'Technical details',exact:true}).click();
  const details=page.getByRole('dialog',{name:'Error details',exact:true});
  await expect(details).toBeVisible();
  await expect(page.getByRole('button',{name:'Continue conversation',exact:true})).toHaveCount(0);
@@ -185,9 +186,20 @@ try{
  assert.equal((await (await page.request.get(boot.url+'/fixture/current-update')).json()).originalHistoryUnchanged,true);
  await page.screenshot({path:output+'/current-desktop.png'});
  await page.setViewportSize({width:390,height:844});await expect(status).toContainText('You’re up to date');await page.screenshot({path:output+'/current-mobile.png'});
- await panel.locator('[data-part="ecosystem-update-details"]>summary').click();await panel.locator('[data-part="update-attempt-history"]>summary').click();await expect(panel).toContainText('No earlier attempt is rewritten as successful.');await expect(panel).toContainText('amplifier-foundation');
+ await expect(panel.locator('[data-part="ecosystem-update-details"]')).not.toHaveAttribute('open','');
+ await expect(panel.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0);
+ await panel.locator('[data-part="ecosystem-update-details"]>summary').click();
+ const logPanel=panel.locator('[data-part="update-diagnostics"]');
+ await expect(logPanel.locator('.a-update-diagnostic-details')).toHaveCount(0);
+ await logPanel.getByRole('button',{name:'View update log',exact:true}).click();
+ await panel.locator('[data-part="update-attempt-history"]>summary').click();
+ await expect(panel).toContainText('Earlier failures do not describe the current installation.');
+ await expect(panel).toContainText('amplifier-foundation');
  await page.reload();await page.waitForSelector('#amp-one');if(!await status.isVisible())await openSettingsPage(page,'updates');await expect(status).toContainText('You’re up to date');
- const failed=await transition('failure');assert.equal(failed.historyPreserved,true);await expect(status).toContainText('Component source needs review');await expect(panel.getByRole('button',{name:'Review source details'})).toBeVisible();await expect(panel).not.toContainText('Open Updates to review');
+ const failed=await transition('failure');assert.equal(failed.historyPreserved,true);
+ await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.diagnostics.lastFailure?.status)).toBe('failed');
+ const currentFailure=await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.lastFailure);
+ assert.equal(currentFailure.status,'failed');await expect(status).toContainText('Component source needs review');await expect(panel.getByRole('button',{name:'Review source details'})).toBeVisible();await expect(panel).not.toContainText('Open Updates to review');
  await expect(status.locator('[data-part="confirmed-application-result"]')).toContainText('Application updated successfully');
  await expect(status).toContainText('Unchanged automatic attempts are paused');
  await expect(panel.locator('.a-update-current-action')).toContainText('amplifier-foundation');
@@ -202,14 +214,20 @@ try{
    await expect(advanced.locator(':scope > summary')).toBeFocused();
    // This fixture's conflict is in the recorded graph receipt, not an invented
    // cached-source row. The action must reveal that existing evidence.
-   await expect(advanced.locator('[data-part="update-diagnostics"] > .a-update-failure p')).toBeVisible();
-   await expect(advanced.locator('[data-part="update-diagnostics"] > .a-update-failure p')).toContainText('A protected package source declaration conflicts');
+   const diagnostics=advanced.locator('[data-part="update-diagnostics"]');
+   if(await diagnostics.getByRole('button',{name:'View update log',exact:true}).isVisible())
+    await diagnostics.getByRole('button',{name:'View update log',exact:true}).click();
+   await expect(diagnostics.locator('.a-update-diagnostic-details')).toBeVisible();
+   await expect(diagnostics.locator('.a-update-diagnostic-details')).toContainText('A protected package source declaration conflicts');
+   await expect(status.locator('[data-part="current-update-failure-context"]')).toHaveCount(0);
    await expect(panel.getByText('Source details opened below.',{exact:true})).toBeVisible();
   }
  }
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:output+'/blocked-mobile.png'});await page.setViewportSize({width:1280,height:950});await page.screenshot({path:output+'/blocked-desktop.png'});
  await transition('uncertain');await expect(status).toContainText('Installation needs verification');
  await transition('current');await expect(status).toContainText('You’re up to date');
+ assert.deepEqual(await page.evaluate(()=>window.amplifier.getState().updates.diagnostics.lastFailure),currentFailure);
+ await expect(panel.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0);
  const summary=panel.locator('[data-part="update-release-summary"]');
  await transition('notes-ready');
  await expect(summary).toContainText('Exact installed-version notes arrived.');

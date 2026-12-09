@@ -26,7 +26,9 @@ try{
   await control('recover');const before=await control('seed');
   await page.goto(url);await page.locator('#amp-one').waitFor();
   const activity=page.getByRole('button',{name:/^Activity(?: \d+ (?:unread items|items needing attention))?$/});
-  if(!await activity.isVisible())await page.getByRole('button',{name:'Open navigation',exact:true}).click();
+  const options=page.getByRole('button',{name:'App options',exact:true});
+  if(!await options.isVisible())await page.getByRole('button',{name:'Open navigation',exact:true}).click();
+  await options.click();
   await activity.click();const inbox=page.getByRole('region',{name:'Activity to review',exact:true});
   await expect(inbox.getByText('All caught up.',{exact:true})).toBeVisible();
   await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(0);
@@ -36,79 +38,57 @@ try{
   await expect(needs.locator('.a-attention-item')).toHaveCount(1);
   await expect(needs).toContainText('Current components remain active');
   await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(1);
-  const review=needs.getByRole('button',{name:'Mark reviewed: Component update needs attention',exact:true});
+  // Generic attention reading remains available. It never resolves a current
+  // operation, and no separate historical-failure acknowledgment is offered.
+  const review=needs.getByRole('button',{name:'Mark reviewed: Update could not finish',exact:true});
   await review.focus();await page.keyboard.press('Enter');
   await expect(needs).toContainText('Reviewed · still unresolved');
   await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(1);
-  const first=await page.evaluate(()=>window.amplifier.getState().attention.items.find(i=>i.actionRequired).fingerprint);
-  await control('fail');await expect(needs).toContainText('2 occurrences');
-  assert.equal(await page.evaluate(()=>window.amplifier.getState().attention.items.find(i=>i.actionRequired).fingerprint),first);
-  await control('check');await expect(needs).toContainText('Reviewed · still unresolved');
-  const open=needs.getByRole('button',{name:/^Component update needs attention/});
+  await expect(inbox.getByRole('button',{name:'Close unresolved notice',exact:true})).toHaveCount(0);
+  await expect(inbox.getByRole('button',{name:'Mark as reviewed',exact:true})).toHaveCount(0);
+  await control('distinct');
+  await expect(needs.locator('.a-attention-item')).toHaveCount(1);
+  const open=needs.getByRole('button',{name:/^Update could not finish/});
   if(narrow)await open.tap();else{await open.focus();await page.keyboard.press('Enter')}
-  await expect(page.locator('[data-part="updates"]')).toBeVisible();
-  await expect(page.getByRole('status',{name:'Overall update status'})).toContainText('Component update needs attention');
-  await page.reload();await expect(page.locator('[data-part="updates"]')).toContainText('Reading this does not resolve it');
+  const updates=page.locator('[data-part="updates"]');
+  await expect(updates).toBeVisible();
+  await expect(page.getByRole('status',{name:'Overall update status'})).toContainText('Update could not finish');
+  await expect(updates.locator('[data-part="current-update-failure-context"]')).toHaveCount(0);
+  await expect(updates.locator('[data-part="update-diagnostics"] .a-update-diagnostic-details')).toHaveCount(0);
   await page.screenshot({path:`${artifacts}/attention-${installed?'installed':'source'}-${narrow?'narrow':'desktop'}-updates.png`,fullPage:true});
-  // Return using the ordinary action; it neither retries updates nor navigates chats.
+  // A completed check removes the current error. The earlier events remain
+  // failed and inspectable; no review click is needed to get a quiet status.
+  const checked=await control('check');
+  assert.ok(checked.state.updates.diagnostics.events.some(event=>event.status==='failed'));
+  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.currentStatus.actionRequired)).toBe(false);
+  await expect(updates).not.toContainText('Update could not finish');
+  await page.reload();await page.locator('#amp-one').waitFor();
   await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{panel:'activity'}}));
-  await expect(needs).toBeVisible();
-  await control('distinct');await expect(needs).toContainText('amplifier-module-hooks-approval');
-  await expect(needs.locator('.a-attention-item')).toHaveCount(2);
-  await expect(needs.getByRole('button',{name:'Mark reviewed: Component update needs attention',exact:true})).toBeVisible();
+  await expect(needs).toHaveCount(0);
+  await expect(inbox.getByText('All caught up.',{exact:true})).toBeVisible();
+  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(0);
   const preference=inbox.getByRole('checkbox',{name:'Count finished responses in the app badge',exact:true});
   await preference.check();await expect(preference).toBeEnabled();await preference.uncheck();await expect(preference).toBeEnabled();
-  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(2);
-  await page.screenshot({path:`${artifacts}/attention-${installed?'installed':'source'}-${narrow?'narrow':'desktop'}-activity.png`,fullPage:true});
   assert.ok(await inbox.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
-  const recovered=await control('recover');await expect(needs).toHaveCount(0);await expect(inbox.getByText('All caught up.',{exact:true})).toBeVisible();
-  assert.ok(recovered.state.updates.diagnostics.events.some(e=>e.status==='failed'));
-  assert.equal(recovered.runtimeStarts,before.runtimeStarts);assert.equal(recovered.runtimeSends,before.runtimeSends);
-  await control('distinct');await expect(needs.getByRole('button',{name:'Mark reviewed: Component update needs attention',exact:true})).toBeVisible();
-  await control('recover');await control('uncertainty');
-  await expect(needs.locator('.a-attention-item')).toHaveCount(2);
+  // A real pending replacement is still actionable and cannot be dismissed by
+  // reading notices. History removal must not hide uncertain current effects.
+  await control('uncertainty');
+  await expect(needs.locator('.a-attention-item')).toHaveCount(1);
+  await expect(needs).toContainText('Installation needs verification');
   await inbox.getByRole('button',{name:'Mark all reviewed',exact:true}).click();
-  await expect(needs.getByText('Reviewed · still unresolved',{exact:true})).toHaveCount(2);
-  const unknown=needs.locator('.a-attention-item').filter({hasText:'Application update needs attention'});
-  const overflow=needs.locator('.a-attention-item').filter({hasText:'Additional update failures need review'});
-  const startClose=async row=>{const button=row.getByRole('button',{name:'Close unresolved notice',exact:true});if(narrow)await button.tap();else{await button.focus();await page.keyboard.press('Enter')}};
-  await startClose(unknown);
-  const confirmation=unknown.getByRole('region',{name:'Confirm uncertainty disposition',exact:true});
-  await expect(confirmation).toContainText('It does not verify recovery');
-  // Freeze the reviewed occurrence while another matching failure arrives.
-  await control('unknown-repeat');
-  await confirmation.getByRole('button',{name:'Close with recovery unverified',exact:true}).click();
-  await expect(confirmation.getByRole('alert')).toContainText('changed');
-  await expect(needs.locator('.a-attention-item')).toHaveCount(2);
-  await confirmation.getByRole('button',{name:'Cancel',exact:true}).click();
-  await startClose(unknown);
-  await page.screenshot({path:`${artifacts}/disposition-${installed?'installed':'source'}-${narrow?'narrow':'desktop'}-confirm.png`,fullPage:true});
-  await confirmation.getByRole('button',{name:'Close with recovery unverified',exact:true}).click();
-  await expect(needs.locator('.a-attention-item')).toHaveCount(1);
-  await startClose(overflow);
-  // A distinct failure after confirmation must survive closing the overflow.
-  await control('distinct');
-  await overflow.getByRole('button',{name:'Close with recovery unverified',exact:true}).click();
-  await expect(needs.locator('.a-attention-item')).toHaveCount(1);
-  await expect(needs).toContainText('amplifier-module-hooks-approval');
-  await page.reload();
-  await page.locator('#amp-one').waitFor();
-  if(!await inbox.isVisible()){
-   if(!await activity.isVisible())await page.getByRole('button',{name:'Open navigation',exact:true}).click();
-   await activity.click();
-  }
-  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().updates.diagnostics.failureDispositions.length)).toBeGreaterThanOrEqual(2);
-  const closed=inbox.locator('summary').filter({hasText:'Closed notices · recovery unverified'});
-  await closed.click();await expect(inbox).toContainText('Explicitly acknowledged uncertainty, not verified recovery.');
-  await page.screenshot({path:`${artifacts}/disposition-${installed?'installed':'source'}-${narrow?'narrow':'desktop'}-closed.png`,fullPage:true});
-  assert.ok(await inbox.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await expect(needs).toContainText('Reviewed · still unresolved');
+  await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().attention.badgeUnread)).toBe(1);
+  await expect(needs.getByRole('button',{name:'Close unresolved notice',exact:true})).toHaveCount(0);
+  await page.screenshot({path:`${artifacts}/attention-${installed?'installed':'source'}-${narrow?'narrow':'desktop'}-uncertain.png`,fullPage:true});
   const after=await control('recover');
+  await expect(needs).toHaveCount(0);
+  await expect(inbox.getByText('All caught up.',{exact:true})).toBeVisible();
+  assert.ok(after.state.updates.diagnostics.events.some(event=>event.status==='failed'));
   assert.equal(after.runtimeStarts,before.runtimeStarts);assert.equal(after.runtimeSends,before.runtimeSends);
-  assert.ok(after.state.updates.diagnostics.failureDispositions.every(r=>r.recoveryVerified===false&&r.status==='acknowledged-uncertainty'));
   await context.close();
  }
  assert.deepEqual(errors,[]);
- console.log('PASS attention priority: quiet 53 notices + 3 receipts; first/read/repeat/check/distinct/recovery/next; preferences; explicit unknown/overflow disposition; stale confirmation refusal; concurrent failure preserved; closed-history reload; keyboard + touch; desktop + narrow; '+(installed?'installed':'source')+' boundary.');
+ console.log('PASS attention priority: quiet 53 notices + 3 receipts; one current failure; generic read without resolution; completed check quiet with failed history preserved; pending replacement remains actionable; no failure-review controls; keyboard + touch; desktop + narrow; '+(installed?'installed':'source')+' boundary.');
 }catch(error){
  console.error('Browser diagnostics:',JSON.stringify({errors,failedRequests}));
  if(currentPage&&!currentPage.isClosed()){

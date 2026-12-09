@@ -194,38 +194,22 @@ async def main():
                          'message':'Feedback sent.'} for i in range(3)]
                 elif step in {'fail', 'distinct'}:
                     diagnostics.begin('ecosystem')
-                    diagnostics.record('ecosystem-validation', 'failed', reason='runtime-resolution-mismatch',
+                    diagnostics.record('ecosystem-validation', 'failed',
                         component='amplifier-module-loop-live' if step=='fail' else 'amplifier-module-hooks-approval',
                         expectedRevision='a'*40, observedRevision='b'*40, errorType='ValueError')
                     await service.update_manager.publish(phase='error', error='Component update preparation failed. Current components remain active.')
                 elif step == 'check':
-                    updates.update(phase='checked', error=None)
-                elif step in {'uncertainty', 'unknown-repeat', 'overflow-repeat'}:
-                    if step == 'uncertainty':
-                        # Real owner events: fill the bounded summary then recover
-                        # its matched groups. Overflow remains, as does unknown scope.
-                        for i in range(33):
-                            diagnostics.begin('ecosystem', components=[f'amplifier-test-{i}'])
-                            diagnostics.record('ecosystem-validation', 'failed', component=f'amplifier-test-{i}')
-                        diagnostics.begin('ecosystem', components=[f'amplifier-test-{i}' for i in range(33)])
-                        diagnostics.record('ecosystem-activation', 'succeeded')
-                    if step == 'overflow-repeat':
-                        for i in range(33):
-                            diagnostics.begin('ecosystem', components=[f'amplifier-later-{i}'])
-                            diagnostics.record('ecosystem-validation', 'failed', component=f'amplifier-later-{i}')
-                        diagnostics.begin('ecosystem', components=[f'amplifier-later-{i}' for i in range(33)])
-                        diagnostics.record('ecosystem-activation', 'succeeded')
-                    else:
-                        diagnostics.begin('application', 'a'*40)
-                        diagnostics.record('candidate-install', 'failed', errorType='ValueError')
-                    diagnostics.begin('application', 'a'*40, application_extras=[])
-                    diagnostics.record('restart-ack', 'succeeded')
-                    updates.update(phase='installed', error=None)
+                    await service.update_manager.publish(phase='checked', error=None)
+                elif step == 'uncertainty':
+                    await service.update_manager.publish(phase='activating', error=None,
+                        pendingReplacement={'attemptId': 'a'*32, 'unqualified': True})
                 elif step == 'recover':
+                    # The fixture confirms only the current synthetic outcome.
+                    # Prior failure events remain untouched, not reclassified.
                     diagnostics.begin('ecosystem', components=['amplifier-module-loop-live','amplifier-module-hooks-approval'])
-                    diagnostics.clear_failure()
                     diagnostics.record('ecosystem-activation', 'succeeded')
-                    updates.update(phase='installed', error=None)
+                    await service.update_manager.publish(phase='installed', error=None,
+                        pendingReplacement=None, pendingRestart=None)
                 service._save_changes(globals={'updates','feedback','releaseNoticeStartVersion'})
             elif op=='interim-start':
                 row=service._session(aid);now=time.time()-10
