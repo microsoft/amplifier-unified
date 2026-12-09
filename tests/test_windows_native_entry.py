@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -968,6 +969,206 @@ def test_background_guards_and_normal_quit_share_the_existing_fixed_program(entr
     assert 'process-cold' not in entry.SCRIPT and 'process-cold' not in json.dumps(entry.SCOPE)
 
 
+# Exact Windows PowerShell 5.1 ConvertTo-Json -Depth 12 output from invented
+# fixture data; this serializer-only sample made no native input or profile reads.
+# Its longest synthetic Windows file name is 259 characters.
+POWERSHELL_PREFLIGHT_JSON = r'''{
+    "schema":  1,
+    "stage":  "preflight-explorer",
+    "binding":  {
+                    "shortcut":  "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\qualification-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\native-entry-preflight-abcdefgh\\preflight-shortcut.lnk",
+                    "shortcutSha256":  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "executable":  "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\qualification-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\native-entry-preflight-abcdefgh\\preflight-executable.exe",
+                    "executableSha256":  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+    "profileProbePath":  "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\qualification-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\native-entry-preflight-abcdefgh\\uninitialized-profile",
+    "profileObservation":  {
+                               "disposition":  "empty",
+                               "expectedOwnerSid":  "S-1-5-32-544",
+                               "ownerSid":  "S-1-5-32-544",
+                               "volume":  "4294967295",
+                               "fileId":  "18446744073709551615",
+                               "exists":  true,
+                               "empty":  true,
+                               "plainDirectory":  true,
+                               "finalPathVerified":  true,
+                               "enumerationComplete":  true
+                           },
+    "inputs":  [
+                   {
+                       "stage":  "preflight-open-explorer",
+                       "status":  "sent",
+                       "atUtc":  "2026-12-09T08:00:00.0000000Z",
+                       "foregroundPid":  1234,
+                       "foregroundStart":  "134123456789012345",
+                       "foregroundHwnd":  12587430,
+                       "count":  4
+                   }
+               ],
+    "explorerAdmission":  {
+                              "phase":  "preflight",
+                              "inputStatus":  "sent",
+                              "priorWindowCount":  1,
+                              "observations":  120,
+                              "explorerForegroundObservations":  0,
+                              "lastForegroundIsExplorer":  false,
+                              "lastForegroundWasPresent":  null,
+                              "lastForegroundRole":  "caller",
+                              "lastForegroundIntegrity":  "high",
+                              "lastShellWindowCount":  0,
+                              "lastMatchingShellWindows":  null,
+                              "newShellWindowCount":  0,
+                              "verifiedNewExplorerWindowCount":  0,
+                              "shellWindowObservation":  "complete",
+                              "admitted":  false
+                          },
+    "desktopShell":  {
+                         "shellPresent":  true,
+                         "identityVerified":  true,
+                         "shellIsExplorer":  true,
+                         "foregroundIsShell":  false,
+                         "pointerSize":  8,
+                         "inputSize":  40,
+                         "keySize":  24,
+                         "mouseSize":  32,
+                         "callerIntegrity":  "high",
+                         "foregroundIntegrity":  "high",
+                         "foregroundRole":  "caller"
+                     },
+    "profileProbeNormalization":  {
+                                      "spellingChanged":  false,
+                                      "identityPreserved":  true
+                                  },
+    "scriptSha256":  "425e6124b33b64044d47c4a21a23c3f7fa17f1729a7c26b22513a3f7804a149f",
+    "observationScriptSha256":  "052cf5097198c3dd23bc323ee785d804816c077ab29b34f4722532b5a863dd61",
+    "workspaceScriptSha256":  "f2bebf870183281e958cab236121ab3a1218ae911cef8d88b3b3590d8e94a7f6",
+    "sessionBinding":  {
+                           "session":  1,
+                           "accountSid":  "S-1-5-21-1234567890-2345678901-3456789012-1001"
+                       },
+    "currentSession":  {
+                           "state":  "active",
+                           "identityVerified":  true
+                       }
+}'''.replace('\n', '\r\n').encode('ascii')
+
+
+def powershell_preflight_receipt():
+    value = json.loads(POWERSHELL_PREFLIGHT_JSON)
+    initial = {**value, 'stage': 'not-started', 'profileObservation': None, 'inputs': [],
+               'explorerAdmission': None, 'desktopShell': None,
+               'currentSession': {'state': 'active', 'identityVerified': False}}
+    return initial, value
+
+
+def test_preflight_reader_keeps_actual_windows_powershell_pretty_receipt(entry, tmp_path):
+    assert len(POWERSHELL_PREFLIGHT_JSON) == 4740
+    assert hashlib.sha256(POWERSHELL_PREFLIGHT_JSON).hexdigest() == 'e349823e77e82c59b549bea642fbc90ebf0aa70d3d3555bac2681c76c7711000'
+    initial, value = powershell_preflight_receipt()
+    assert max(len(initial['binding'][key]) for key in ('shortcut', 'executable')) == 259
+    receipt = tmp_path / 'native-pretty.json'
+    receipt.write_bytes(POWERSHELL_PREFLIGHT_JSON)
+    projection = {}
+    assert entry._preflight_observation(receipt, initial, projection=projection) == value
+    assert projection == {'receiptProjection': 'accepted'}
+    report = entry._closed_diagnostics(entry._preflight_diagnostics({}, value, projection))
+    assert report == {'receiptProjection': 'accepted', 'profileObservation': value['profileObservation'],
+                      'explorerAdmission': value['explorerAdmission'], 'desktopShell': value['desktopShell'],
+                      'currentSession': value['currentSession']}
+    assert report['explorerAdmission']['admitted'] is False  # Readable diagnostics do not change failed input admission.
+
+
+@pytest.mark.parametrize('changed', [
+    {'binding': {'shortcut': 'PRIVATE replacement'}},
+    {'sessionBinding': {'session': 99, 'accountSid': 'S-1-5-21-123'}},
+    {'extra': 'PRIVATE contents'},
+    {'stage': 'PRIVATE stage'},
+    {'currentSession': {'state': 'active', 'identityVerified': 1}},
+    {'inputs': powershell_preflight_receipt()[1]['inputs'] * 2},
+])
+def test_larger_preflight_bound_keeps_exact_binding_and_closed_shape(entry, tmp_path, changed):
+    initial, value = powershell_preflight_receipt()
+    receipt = tmp_path / 'refused.json'
+    receipt.write_text(json.dumps({**value, **changed}))
+    projection = {}
+    assert entry._preflight_observation(receipt, initial, projection=projection) is None
+    assert projection == {'receiptProjection': 'binding-or-shape'}
+    report = entry._closed_diagnostics(entry._preflight_diagnostics({}, None, projection))
+    assert report == projection and 'PRIVATE' not in json.dumps(report)
+
+
+@pytest.mark.parametrize('body,category', [(b'invalid PRIVATE JSON', 'malformed'), (b'\xff', 'malformed'),
+                                        (b'[]', 'binding-or-shape'), (b'null', 'binding-or-shape')])
+def test_preflight_reader_names_malformed_data_without_exporting_it(entry, tmp_path, body, category):
+    initial, _ = powershell_preflight_receipt()
+    receipt = tmp_path / 'invalid.json'
+    receipt.write_bytes(body)
+    projection = {}
+    assert entry._preflight_observation(receipt, initial, projection=projection) is None
+    assert projection == {'receiptProjection': category}
+    assert 'PRIVATE' not in json.dumps(projection)
+
+
+@pytest.mark.parametrize('error,category', [(FileNotFoundError(2, 'PRIVATE path'), 'missing'),
+                                          (PermissionError(13, 'PRIVATE path'), 'unreadable')])
+def test_preflight_reader_names_closed_read_error_without_content(entry, error, category):
+    class Unreadable:
+        def open(self, *args, **kwargs):
+            raise error
+    initial, _ = powershell_preflight_receipt()
+    projection = {}
+    assert entry._preflight_observation(Unreadable(), initial, projection=projection) is None
+    assert projection == {'receiptProjection': category}
+
+
+def test_preflight_oversized_stream_reads_only_the_owned_limit_plus_one(entry):
+    reads = []
+    stream = io.BytesIO(b'x' * (entry.NATIVE_RECEIPT_LIMIT + 4096))
+    class Bounded:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self, size=-1):
+            reads.append(size)
+            return stream.read(size)
+    class Receipt:
+        def open(self, *args, **kwargs):
+            assert args == ('rb',) and not kwargs
+            return Bounded()
+    initial, _ = powershell_preflight_receipt()
+    projection = {}
+    try:
+        assert entry._preflight_observation(Receipt(), initial, projection=projection) is None
+        assert reads == [entry.NATIVE_RECEIPT_LIMIT + 1]
+        assert stream.tell() == entry.NATIVE_RECEIPT_LIMIT + 1
+        assert projection == {'receiptProjection': 'oversized'}
+    finally:
+        stream.close()
+
+
+@pytest.mark.parametrize('extra', [0, 1])
+def test_preflight_reader_limit_is_inclusive_and_keeps_valid_receipt_whitespace(entry, tmp_path, extra):
+    initial, value = powershell_preflight_receipt()
+    receipt = tmp_path / 'bounded.json'
+    receipt.write_bytes(POWERSHELL_PREFLIGHT_JSON + b' ' * (
+        entry.NATIVE_RECEIPT_LIMIT - len(POWERSHELL_PREFLIGHT_JSON) + extra))
+    projection = {}
+    observed = entry._preflight_observation(receipt, initial, projection=projection)
+    assert observed == (None if extra else value)
+    assert projection == {'receiptProjection': 'oversized' if extra else 'accepted'}
+
+
+@pytest.mark.parametrize('category', ['accepted', 'missing', 'oversized', 'unreadable', 'malformed', 'binding-or-shape'])
+def test_receipt_projection_keeps_only_declared_categories(entry, category):
+    assert entry._closed_diagnostics({'receiptProjection': category, 'message': 'PRIVATE'}) == {'receiptProjection': category}
+
+
+@pytest.mark.parametrize('category', ['PRIVATE contents', '', None, {}, [], True])
+def test_receipt_projection_drops_unknown_values(entry, category):
+    assert entry._closed_diagnostics({'receiptProjection': category}) == {}
+
+
 def explorer_admission(**change):
     return {'phase': 'preflight', 'inputStatus': 'sent', 'priorWindowCount': 1,
             'observations': 2, 'explorerForegroundObservations': 1,
@@ -1727,7 +1928,7 @@ def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, p
     (0, lambda value: preflight_ready(value, workspaceScriptSha256="0" * 64), b""),
     (0, lambda value: preflight_ready(value, extra="PRIVATE"), b""),
     (0, lambda value: b"invalid PRIVATE JSON", b""),
-    (0, lambda value: b"x" * 4097, b""),
+    (0, lambda value: b"x" * 65537, b""),
     (0, lambda value: None, b""),
     (0, lambda value: preflight_ready(value), diagnostic(stage="writing-receipt")),
 ])
@@ -1774,7 +1975,8 @@ def test_preflight_setup_error_keeps_original_context_and_unconfirmed_current_se
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     assert calls == [True] and not paths[3].exists()
-    assert entry.preflight_failure(caught.value) == {'currentSession': {'state': 'active', 'identityVerified': False}}
+    assert entry.preflight_failure(caught.value) == {'currentSession': {'state': 'active', 'identityVerified': False},
+                                                    'receiptProjection': 'accepted'}
     assert caught.value.__context__ is original and caught.value.__suppress_context__ is True
     assert not hasattr(original, "entry_diagnostics")
     assert "PRIVATE" not in str(caught.value)

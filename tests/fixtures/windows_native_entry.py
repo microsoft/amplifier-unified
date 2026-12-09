@@ -981,6 +981,11 @@ WORKSPACE_SCRIPT = COMMON + WORKSPACE_BODY + GUARDED_END
 
 
 OUTPUT_LIMIT = 4096
+# The same finite ceiling used by ordinary native/background/workspace receipts.
+# Windows PowerShell 5.1's formatted preflight receipt exceeds the output-log
+# limit even though its validated fields and private file bindings are small.
+NATIVE_RECEIPT_LIMIT = 65536
+RECEIPT_PROJECTIONS = {'accepted', 'missing', 'oversized', 'unreadable', 'malformed', 'binding-or-shape'}
 FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input', 'reading-receipt',
                   'profile-path', 'automation-root', 'automation-conditions', 'entry-body', 'writing-receipt',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
@@ -1087,6 +1092,8 @@ def _closed_diagnostics(value):
         safe['currentSession'] = dict(value['currentSession'])
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
+    if isinstance(value.get('receiptProjection'), str) and value['receiptProjection'] in RECEIPT_PROJECTIONS:
+        safe['receiptProjection'] = value['receiptProjection']
     failure = value.get('failure')
     if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
             and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
@@ -1177,12 +1184,28 @@ def _invoke(source, receipt, *, timeout, input=None):
             return completed.returncode, _closed_diagnostics({**facts, 'exitCode': completed.returncode})
 
 
-def _preflight_observation(receipt, initial):
+def _preflight_observation(receipt, initial, *, projection=None):
     """Validate the exact scratch binding before projecting a partial result."""
+    projection = projection if isinstance(projection, dict) else {}
     try:
-        if receipt.stat().st_size > 4096:
-            return None
-        value = json.loads(receipt.read_text(encoding='utf-8-sig'))
+        with receipt.open('rb') as source:
+            raw = source.read(NATIVE_RECEIPT_LIMIT + 1)
+    except FileNotFoundError:
+        projection['receiptProjection'] = 'missing'
+        return None
+    except OSError:
+        projection['receiptProjection'] = 'unreadable'
+        return None
+    if len(raw) > NATIVE_RECEIPT_LIMIT:
+        projection['receiptProjection'] = 'oversized'
+        return None
+    try:
+        value = json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeError, ValueError):
+        projection['receiptProjection'] = 'malformed'
+        return None
+    projection['receiptProjection'] = 'binding-or-shape'
+    try:
         if not isinstance(value, dict):
             return None
         stage, profile = value.get('stage'), value.get('profileObservation')
@@ -1212,13 +1235,15 @@ def _preflight_observation(receipt, initial):
                     or not isinstance(event.get('atUtc'), str)
                     or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z', event['atUtc'])):
                 return None
+        projection['receiptProjection'] = 'accepted'
         return value
     except (OSError, ValueError, TypeError):
         return None
 
 
-def _preflight_diagnostics(facts, observed):
+def _preflight_diagnostics(facts, observed, projection=None):
     facts = facts if isinstance(facts, dict) else {}
+    facts = {**facts, **_closed_diagnostics(projection)}
     if observed is None:
         return facts
     return {**facts, 'profileObservation': observed['profileObservation'],
@@ -1331,14 +1356,16 @@ Stage 'startup-ready'
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
                    'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()}
         receipt.write_text(json.dumps(initial), encoding='utf-8')
+        projection = {}
         try:
             code, facts = _invoke(program, receipt, timeout=60,
                                   input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT,
                                                     'workspaceScript': WORKSPACE_SCRIPT}).encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             facts = getattr(error, 'entry_diagnostics', {})
-            raise PreflightFailure(_preflight_diagnostics(facts, _preflight_observation(receipt, initial))) from None
-        observed = _preflight_observation(receipt, initial)
+            observed = _preflight_observation(receipt, initial, projection=projection)
+            raise PreflightFailure(_preflight_diagnostics(facts, observed, projection)) from None
+        observed = _preflight_observation(receipt, initial, projection=projection)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
         explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
@@ -1354,7 +1381,7 @@ Stage 'startup-ready'
                 or explorer['lastForegroundWasPresent'] is not False
                 or explorer['lastMatchingShellWindows'] != 1
                 or len(observed['inputs']) != 1 or observed['inputs'][0]['status'] != 'sent'):
-            raise PreflightFailure(_preflight_diagnostics(facts, observed))
+            raise PreflightFailure(_preflight_diagnostics(facts, observed, projection))
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
             'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
             'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
@@ -1466,7 +1493,7 @@ def _baseline(value, binding, purpose, *, verified=True):
 
 
 def _read(receipt: Path, binding: dict, purpose: str) -> dict:
-    if receipt.stat().st_size > 65536:
+    if receipt.stat().st_size > NATIVE_RECEIPT_LIMIT:
         raise RuntimeError("Native entry receipt exceeds its finite bound")
     value = json.loads(receipt.read_text(encoding="utf-8-sig"))
     if (value.get("schema") != 1 or value.get("binding") != binding or value.get("scope") != SCOPE
@@ -1656,7 +1683,7 @@ def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
 
 
 def _workspace_result(receipt, binding):
-    if receipt.stat().st_size > 65536:
+    if receipt.stat().st_size > NATIVE_RECEIPT_LIMIT:
         raise RuntimeError('Workspace launch receipt exceeds its finite bound')
     value = json.loads(receipt.read_text(encoding='utf-8-sig'))
     actual = value.get('binding', {})
@@ -1763,7 +1790,7 @@ def cleanup_input_safe(receipts, *, current: dict | None = None) -> bool:
         if not os.path.lexists(path):
             continue
         try:
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 65536:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > NATIVE_RECEIPT_LIMIT:
                 return False
             row = json.loads(path.read_text(encoding='utf-8-sig'))
             if row.get('purpose') not in {'entry', 'quit'}:
