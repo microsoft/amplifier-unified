@@ -314,3 +314,22 @@ def test_ordinary_focused_navigation_sql_is_not_all_pairs(tmp_path):
     # unrelated metadata must not multiply work by nine as the OR self-join did.
     assert readings[-1][1] < 3.5*readings[1][1]
     assert readings[-1][1] < 10_000_000
+
+
+async def test_promoted_native_worker_stays_nonwritable_and_history_unchanged(tmp_path,app_factory):
+    from test_automatic_history import native_session, native_rows, files_snapshot, select
+    from amplifier_web.errors import AppError
+    directory=native_session(tmp_path/'native','root_foundation:explorer',metadata={'parent_id':'parent-root'})
+    original=files_snapshot(directory)
+    app=app_factory()
+    await app.history.refresh()
+    row=native_rows(app)[0]
+    await app.dispatch('settings.update',{'patch':{'focusOnMyChats':True},'expectedFocusOnMyChatsRevision':0})
+    await app.dispatch('session.threadDisplay',{'id':row['id'],'mode':'primary','expectedRevision':0})
+    loaded=await select(app,row['id'])
+    assert loaded['sessionKind']=='worker' and loaded['historyReadOnlyReason']
+    assert threads.describe(app.directory,app.state,row['id'])['role']=='primary'
+    with pytest.raises(AppError):
+        await app.dispatch('conversation.send',{'sessionId':row['id'],'text':'Must not execute'})
+    assert not app.runtime.started and not app.runtime.sent
+    assert files_snapshot(directory)==original
