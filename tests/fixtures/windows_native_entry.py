@@ -63,7 +63,8 @@ function Save {
   try {
     $temp=$Receipt+'.writing'
     [IO.File]::WriteAllText($temp,($r | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
-    [IO.File]::Replace($temp,$Receipt,$null)
+    # Pass an actual CLR null backup path, not PowerShell's empty-string conversion.
+    [IO.File]::Replace($temp,$Receipt,[System.Management.Automation.Language.NullString]::Value)
   } catch { Diagnostic $_ 'writing-receipt'; throw }
 }
 function Stage([string]$name) { $r.stage=$name; Save }

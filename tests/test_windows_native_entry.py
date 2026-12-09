@@ -350,7 +350,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "ParseInput($source.script" in program
         assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
         assert "AutomationElement]::RootElement" in entry.STARTUP
-        assert "[IO.File]::Replace" in entry.PERSISTENCE
+        assert "[IO.File]::Replace($temp,$Receipt,[System.Management.Automation.Language.NullString]::Value)" in entry.PERSISTENCE
         assert "Diagnostic $_ 'writing-receipt'" in entry.PERSISTENCE
         assert not re.search(r"\]::(?:OpenInputDesktop|SendInput)\(|function (?:Act|Launch|Quit)\b", program)
         assert "Invoke-Expression" not in program and "scriptblock" not in program.lower()
