@@ -409,22 +409,23 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
-        # This source candidate observes one privacy-screen binding and always
-        # refuses before input or installation. Preserve the existing one-claim
-        # boundary even if the bounded read is interrupted.
+        # This source candidate permits one exact-image-matched Location click,
+        # then always refuses before installation/model. Preserve the one-claim
+        # boundary even if the input or its after-image is interrupted.
         account.evidence().mkdir(parents=True, exist_ok=True)
         with (account.evidence() / "inno-entry-preflight.json").open("x", encoding="utf-8") as claim:
             json.dump({"ok": False, "phase": "preflight-started",
-                       "scope": "read-only privacy binding; no input, installation, app launch or model"}, claim)
+                       "scope": "exact-image Location click once; no installation, app launch or model"}, claim)
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
-            preflight = helper.preflight(current_session=current_session)
+            preflight = helper.preflight(current_session=current_session,
+                                         desktop_image=account.evidence() / "inno-entry-privacy-after.png")
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
             report = {"ok": False, **failure(error),
-                      "scope": "read-only privacy binding; no input, installation, app launch or model"}
+                      "scope": "exact-image Location click once; no installation, app launch or model"}
             try:
                 diagnostics = helper.preflight_failure(error) if helper is not None else None
                 if diagnostics is not None:

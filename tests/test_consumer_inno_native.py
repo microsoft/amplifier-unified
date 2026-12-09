@@ -2930,8 +2930,9 @@ def entry_preflight_evidence(tmp_path, monkeypatch):
 
 def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch, entry_preflight_evidence):
     saved = {}
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
         raise RuntimeError('private compiler message')
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=refused))
     monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
@@ -2954,8 +2955,8 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
              "stderrTruncated": False, "exitCode": 1,
              "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}}
     if kind.startswith("privacy-"):
-        facts["failure"] = {"stage": "privacy-binding", "errorType": "InvalidOperationException",
-                            "hresult": -2146233079, "refusalReason": kind.replace("privacy-", "privacy-binding-")}
+        facts["failure"] = {"stage": "privacy-visual", "errorType": "InvalidOperationException",
+                            "hresult": -2146233079, "refusalReason": kind.replace("privacy-", "privacy-visual-")}
         facts["refusalReason"] = facts["failure"]["refusalReason"]
     original = RuntimeError("PRIVATE") if kind == "foreign" else helper.PreflightFailure(facts)
     original.entry_diagnostics = {**facts, "stdout": "PRIVATE"}
@@ -2964,8 +2965,9 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
         def broken(error):
             raise ValueError("PRIVATE projection")
         monkeypatch.setattr(helper, "preflight_failure", broken)
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
         raise original
     monkeypatch.setattr(helper, "preflight", refused)
     saved = {}
@@ -2981,7 +2983,7 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
     assert raised.value is original
     report = saved["inno-entry-preflight.json"]
     assert report["ok"] is False and report["errorType"] == type(original).__name__
-    assert report["scope"] == "read-only privacy binding; no input, installation, app launch or model"
+    assert report["scope"] == "exact-image Location click once; no installation, app launch or model"
     if kind == "recognized" or kind.startswith("privacy-"):
         assert report["helperDiagnostics"] == facts
     else:
@@ -2993,8 +2995,9 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
 def test_entry_certificate_preflight_checks_read_capability_not_membership(
         monkeypatch, entry_preflight_evidence, membership):
     events, saved = [], {}
-    def preflight(*, current_session):
+    def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
         return {'ok': True}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     monkeypatch.setattr(case.account, 'windows_root_has', lambda thumbprint: events.append(('certificate', thumbprint)) or membership)
@@ -3014,8 +3017,9 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(
 
 def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch, entry_preflight_evidence):
     calls, saved = [], {}
-    def preflight(*, current_session):
+    def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
         return {'ok': True}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     original = AssertionError('PRIVATE')
@@ -3056,8 +3060,9 @@ def test_existing_preflight_receipt_never_replays_desktop_input(monkeypatch, ent
 
 def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, entry_preflight_evidence):
     calls = []
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
+        assert desktop_image == entry_preflight_evidence / "inno-entry-privacy-after.png"
         receipt = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
         assert receipt['phase'] == 'preflight-started' and receipt['ok'] is False
         calls.append('one-desktop-attempt')
