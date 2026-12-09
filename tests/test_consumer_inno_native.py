@@ -1731,6 +1731,110 @@ def test_current_account_requires_native_interactive_identity(monkeypatch, chang
     assert guarded == [True]
 
 
+@pytest.fixture
+def session_observer(monkeypatch):
+    calls, native_sid = [], object()
+    monkeypatch.setattr(case.account, "require_disposable_runner", lambda: calls.append("runner-guard"))
+    monkeypatch.setattr(case.account, "token_facts", lambda: dict(CURRENT))
+    def name(sid):
+        assert sid == CURRENT["sid"]
+        return "PRIVATE account name"
+    def resolve(name):
+        assert name == "PRIVATE account name"
+        return native_sid
+    def text(sid):
+        assert sid is native_sid
+        return CURRENT["sid"]
+    def observe(name, *, tries):
+        assert name == "PRIVATE account name" and tries == 1
+        calls.append("session-query")
+        return 2, "Active"
+    monkeypatch.setattr(case.account, "sid_name", name)
+    monkeypatch.setattr(case.account, "account_sid", resolve)
+    monkeypatch.setattr(case.account, "sid_text", text)
+    monkeypatch.setattr(case.account, "session_of", observe)
+    for method in ("create_signed_in_account", "sign_in", "sign_out", "create_user", "remove_account", "remove_profile"):
+        monkeypatch.setattr(case.account, method, lambda *args, **kwargs: pytest.fail("Session observation changed an account"))
+    return SimpleNamespace(calls=calls, native_sid=native_sid)
+
+
+@pytest.mark.parametrize("native_state, expected", [
+    ("Active", "active"), ("Disc", "disconnected"),
+    *((state, "other") for state in ("Conn", "ConnQ", "Listen", "Idle", "Down", "Init", "Reset", "Shadow")),
+    ("PRIVATE unfamiliar state", "unknown"), (None, "unknown"),
+])
+def test_current_session_observation_is_bounded_and_keeps_only_closed_identity(
+        session_observer, monkeypatch, native_state, expected):
+    def observe(name, *, tries):
+        assert name == "PRIVATE account name" and tries == 1
+        session_observer.calls.append("session-query")
+        return 2, native_state
+    monkeypatch.setattr(case.account, "session_of", observe)
+    result = case.current_session()
+    assert result == {"session": 2, "accountSid": CURRENT["sid"], "state": expected}
+    assert session_observer.calls == ["runner-guard", "session-query", "runner-guard"]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_absent_or_unreadable_session_is_unknown_not_active(session_observer, monkeypatch, unreadable):
+    def observe(name, *, tries):
+        assert name == "PRIVATE account name" and tries == 1
+        session_observer.calls.append("session-query")
+        if unreadable:
+            raise AssertionError("PRIVATE session listing")
+        return None
+    monkeypatch.setattr(case.account, "session_of", observe)
+    assert case.current_session() == {"session": 2, "accountSid": CURRENT["sid"], "state": "unknown"}
+    assert session_observer.calls == ["runner-guard", "session-query", "runner-guard"]
+
+
+@pytest.mark.parametrize("failure", ["name-missing", "lookup-missing", "foreign-sid", "identity-unreadable"])
+def test_unconfirmed_account_name_refuses_before_session_query(session_observer, monkeypatch, failure):
+    if failure == "name-missing":
+        monkeypatch.setattr(case.account, "sid_name", lambda sid: None)
+    elif failure == "lookup-missing":
+        monkeypatch.setattr(case.account, "account_sid", lambda name: None)
+    elif failure == "foreign-sid":
+        monkeypatch.setattr(case.account, "sid_text", lambda sid: "S-1-5-21-4-5-6-500")
+    else:
+        def unreadable(sid):
+            raise OSError("PRIVATE account lookup")
+        monkeypatch.setattr(case.account, "sid_name", unreadable)
+    with pytest.raises((AssertionError, OSError)):
+        case.current_session()
+    assert session_observer.calls == ["runner-guard"]
+
+
+@pytest.mark.parametrize("change", [{"sid": "S-1-5-21-4-5-6-500"}, {"desktopSession": 3}])
+def test_changed_current_token_refuses_after_one_session_observation(session_observer, monkeypatch, change):
+    tokens = iter([dict(CURRENT), {**CURRENT, **change}])
+    monkeypatch.setattr(case.account, "token_facts", lambda: next(tokens))
+    with pytest.raises(AssertionError, match="account or session changed"):
+        case.current_session()
+    assert session_observer.calls == ["runner-guard", "session-query", "runner-guard"]
+
+
+@pytest.mark.parametrize("changed", [None, "S-1-5-21-4-5-6-500"])
+def test_account_name_rebinding_during_observation_refuses(session_observer, monkeypatch, changed):
+    if changed is None:
+        lookups = iter([session_observer.native_sid, None])
+        monkeypatch.setattr(case.account, "account_sid", lambda name: next(lookups))
+    else:
+        sids = iter([CURRENT["sid"], changed])
+        monkeypatch.setattr(case.account, "sid_text", lambda sid: next(sids))
+    with pytest.raises(AssertionError, match="account or session changed"):
+        case.current_session()
+    assert session_observer.calls == ["runner-guard", "session-query", "runner-guard"]
+
+
+@pytest.mark.parametrize("observed_session", [3, 0, True, "2"])
+def test_foreign_or_invalid_listed_session_is_not_current_unknown(session_observer, monkeypatch, observed_session):
+    monkeypatch.setattr(case.account, "session_of", lambda name, *, tries: (observed_session, "Active"))
+    with pytest.raises(AssertionError, match="listed session does not identify"):
+        case.current_session()
+
+
 def test_native_private_probe_runs_in_preparation_without_api_credential(current_case):
     c = current_case
     assert "CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in case.os.environ
@@ -2826,7 +2930,8 @@ def entry_preflight_evidence(tmp_path, monkeypatch):
 
 def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch, entry_preflight_evidence):
     saved = {}
-    def refused():
+    def refused(*, current_session):
+        assert current_session is case.current_session
         raise RuntimeError('private compiler message')
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=refused))
     monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
@@ -2855,7 +2960,8 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
         def broken(error):
             raise ValueError("PRIVATE projection")
         monkeypatch.setattr(helper, "preflight_failure", broken)
-    def refused():
+    def refused(*, current_session):
+        assert current_session is case.current_session
         raise original
     monkeypatch.setattr(helper, "preflight", refused)
     saved = {}
@@ -2882,7 +2988,10 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
 def test_entry_certificate_preflight_checks_read_capability_not_membership(
         monkeypatch, entry_preflight_evidence, membership):
     events, saved = [], {}
-    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
+    def preflight(*, current_session):
+        assert current_session is case.current_session
+        return {'ok': True}
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     monkeypatch.setattr(case.account, 'windows_root_has', lambda thumbprint: events.append(('certificate', thumbprint)) or membership)
     monkeypatch.setattr(case.account, 'save', lambda name, value: saved.__setitem__(name, value))
     def folders():
@@ -2900,7 +3009,10 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(
 
 def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch, entry_preflight_evidence):
     calls, saved = [], {}
-    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=lambda: {'ok': True}))
+    def preflight(*, current_session):
+        assert current_session is case.current_session
+        return {'ok': True}
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
     original = AssertionError('PRIVATE')
     original.certificate_query = {'category': 'process-exit', 'exitCode': 1,
         'diagnostic': {'stage': 'load-provider', 'category': 'object-not-found', 'code': 'drive-not-found'}}
@@ -2939,7 +3051,8 @@ def test_existing_preflight_receipt_never_replays_desktop_input(monkeypatch, ent
 
 def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, entry_preflight_evidence):
     calls = []
-    def refused():
+    def refused(*, current_session):
+        assert current_session is case.current_session
         receipt = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
         assert receipt['phase'] == 'preflight-started' and receipt['ok'] is False
         calls.append('one-desktop-attempt')

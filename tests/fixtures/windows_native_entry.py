@@ -50,6 +50,18 @@ HEADER = r'''
 param([Parameter(Mandatory=$true)][string]$Receipt)
 $ErrorActionPreference = 'Stop'
 '''
+REFUSAL_REASONS = frozenset({
+    'unexpected-observation-error', 'entry-budget-exhausted', 'wrong-session',
+    'input-desktop-not-default', 'thread-desktop-not-default', 'not-interactive-window-station',
+    'process-session-changed', 'process-account-changed', 'no-foreground-window',
+    'desktop-shell-absent', 'desktop-shell-changed', 'preflight-session-changed',
+    'preflight-session-unverified', 'preflight-session-unreadable', 'preflight-session-not-active',
+    'foreground-process-changed', 'foreground-window-changed', 'input-already-held',
+    'foreground-changed-before-input', 'input-became-held', 'input-partially-delivered',
+    'ambiguous-explorer-window', 'explorer-reused-unowned-window', 'bound-file-changed',
+    'native-uninitialized-profile-refused',
+    *(phase + '-explorer-timeout' for phase in ('preflight', 'first', 'warm', 'synthetic')),
+})
 DIAGNOSTICS = r'''
 $script:diagnosticSent=$false
 $script:startupStage='starting'
@@ -71,6 +83,7 @@ function Diagnostic($record,[string]$stage) {
       $exception=$exception.InnerException
     }
     $facts=@{schema=1;stage=$stage;errorType=$kind;hresult=[int]$exception.HResult}
+    if($script:reason -cin @(__REFUSAL_REASONS__)) { $facts.refusalReason=$script:reason }
     if($chain.Count -gt 1) { $facts.wrapperTypes=@($chain[0..($chain.Count-2)]) }
     if($exception -is [System.ComponentModel.Win32Exception] -and $exception.NativeErrorCode -ge 0) {
       $facts.nativeErrorCode=[int]$exception.NativeErrorCode
@@ -78,7 +91,7 @@ function Diagnostic($record,[string]$stage) {
     [Console]::Out.WriteLine('NATIVE_ENTRY_DIAGNOSTIC='+($facts | ConvertTo-Json -Compress))
   } catch {} # Optional fixed diagnostics never replace the original failure.
 }
-'''
+'''.replace('__REFUSAL_REASONS__', ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)))
 PERSISTENCE = r'''
 function Save {
   try {
@@ -254,6 +267,30 @@ public static class EntryInput {
   public static IntPtr InputDesktop() { return Handle(OpenInputDesktop(0,false,1)); }
   public static string ThreadDesktopName() { return Name(Handle(GetThreadDesktop(GetCurrentThreadId()))); }
   public static string StationName() { return Name(Handle(GetProcessWindowStation())); }
+  static string Integrity(IntPtr token) {
+    // Optional fixed label from the same already-open process token. A failed
+    // diagnostic read neither substitutes an identity nor grants input.
+    try {
+      uint needed;
+      if(GetTokenInformation(token,25,IntPtr.Zero,0,out needed) || Marshal.GetLastWin32Error()!=122 || needed==0 || needed>4096)
+        return "unknown";
+      var buffer=Marshal.AllocHGlobal((int)needed);
+      try {
+        if(!GetTokenInformation(token,25,buffer,needed,out needed)) return "unknown";
+        string sid=new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+        switch(sid) {
+          case "S-1-16-0": return "untrusted";
+          case "S-1-16-4096": return "low";
+          case "S-1-16-8192": return "medium";
+          case "S-1-16-8448": return "medium-plus";
+          case "S-1-16-12288": return "high";
+          case "S-1-16-16384": return "system";
+          case "S-1-16-20480": return "protected";
+          default: return "unknown";
+        }
+      } finally { Marshal.FreeHGlobal(buffer); }
+    } catch { return "unknown"; }
+  }
   public static string[] Identity(uint pid) {
     var h=OpenProcess(0x1000,false,pid);
     if(h==IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
@@ -265,7 +302,7 @@ public static class EntryInput {
       if(!OpenProcessToken(h,8,out token)) throw new System.ComponentModel.Win32Exception();
       try {
         using(var account=new System.Security.Principal.WindowsIdentity(token)) {
-          return new[]{path.ToString(),start.ToString(System.Globalization.CultureInfo.InvariantCulture),account.User.Value};
+          return new[]{path.ToString(),start.ToString(System.Globalization.CultureInfo.InvariantCulture),account.User.Value,Integrity(token)};
         }
       } finally { CloseHandle(token); }
     } finally { CloseHandle(h); }
@@ -336,7 +373,14 @@ function Identity([int]$id) {
   $script:startupStage='process-image'
   $identity=[EntryInput]::Identity($id)
   Need ($identity[2] -ceq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) 'process-account-changed'
-  @{pid=$id; session=$process.SessionId; image=$identity[0]; started=$identity[1]; accountSid=$identity[2]}
+  @{pid=$id; session=$process.SessionId; image=$identity[0]; started=$identity[1]; accountSid=$identity[2]; integrity=$identity[3]}
+}
+function ProcessRole($identity) {
+  if(SamePath $identity.image (Join-Path $env:WINDIR 'explorer.exe')) { return 'explorer' }
+  if($identity.pid -eq $PID) { return 'caller' }
+  if((SamePath $identity.image (Join-Path $env:WINDIR 'System32\conhost.exe')) -or
+     (SamePath $identity.image (Join-Path $env:WINDIR 'System32\OpenConsole.exe'))) { return 'console-host' }
+  'other'
 }
 function SameIdentity($a,$b) {
   $a.pid -eq $b.pid -and $a.session -eq $b.session -and $a.started -ceq $b.started -and $a.accountSid -ceq $b.accountSid -and (SamePath $a.image $b.image)
@@ -377,6 +421,7 @@ function BoundFiles {
 function ObserveDesktopShell {
   $r.desktopShell=[pscustomobject]@{
     shellPresent=$null; identityVerified=$false; shellIsExplorer=$null; foregroundIsShell=$null
+    callerIntegrity='unknown'; foregroundIntegrity='unknown'; foregroundRole='other'
     pointerSize=[IntPtr]::Size
     inputSize=[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input])
     keySize=[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Key])
@@ -392,11 +437,15 @@ function ObserveDesktopShell {
     [uint32]$id=0
     [void][EntryInput]::GetWindowThreadProcessId($hwnd,[ref]$id)
     $owner=Identity $id
+    $caller=Identity $PID
     $foreground=Foreground
     Need (([EntryInput]::GetShellWindow() -eq $hwnd) -and (SameIdentity (Identity $id) $owner)) 'desktop-shell-changed'
     # Windows permits another shell. Its image role is diagnostic, not admission.
     $r.desktopShell.shellIsExplorer=SamePath $owner.image (Join-Path $env:WINDIR 'explorer.exe')
     $r.desktopShell.foregroundIsShell=($foreground.hwnd -eq $hwnd) -and (SameIdentity $foreground $owner)
+    $r.desktopShell.callerIntegrity=$caller.integrity
+    $r.desktopShell.foregroundIntegrity=$foreground.integrity
+    $r.desktopShell.foregroundRole=ProcessRole $foreground
     $r.desktopShell.identityVerified=$true
   } finally { Save }
 }
@@ -460,6 +509,38 @@ function ExplorerWindow($hwnd,$facts=$null) {
   if($matches.Count -eq 1) { return $matches[0] }
   $null
 }
+function ObserveExplorerWindows($before,$facts) {
+  # Diagnostic only: keep foreground admission below unchanged. Never collect
+  # titles, paths, document contents, or make another window foreground.
+  $stage=$script:startupStage; $reason=$script:reason
+  $facts.newShellWindowCount=$null; $facts.verifiedNewExplorerWindowCount=$null
+  $facts.shellWindowObservation='unreadable'
+  try {
+    $views=@(ShellWindows)
+    if($views.Count -gt 64) { return }
+    $facts.lastShellWindowCount=$views.Count
+    $new=@($views | Where-Object {$_ -notin $before})
+    $facts.newShellWindowCount=$new.Count
+    $verified=0
+    foreach($hwnd in $new) {
+      [uint32]$id=0
+      [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$id)
+      $owner=Identity $id
+      [uint32]$again=0
+      [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$again)
+      if($again -ne $id -or !(SameIdentity (Identity $id) $owner)) {
+        $facts.shellWindowObservation='changed'; return
+      }
+      if((ProcessRole $owner) -ceq 'explorer') { $verified++ }
+    }
+    $facts.verifiedNewExplorerWindowCount=$verified
+    $facts.shellWindowObservation='complete'
+  } catch {
+    if($script:reason -cin @('process-session-changed','process-account-changed')) {
+      $facts.shellWindowObservation='foreign'
+    }
+  } finally { $script:startupStage=$stage; $script:reason=$reason }
+}
 function OpenExplorer([string]$phase) {
   $before=@(ShellWindows)
   $r.explorerAdmission=[pscustomobject]@{
@@ -467,6 +548,8 @@ function OpenExplorer([string]$phase) {
     observations=0; explorerForegroundObservations=0
     lastForegroundIsExplorer=$null; lastForegroundWasPresent=$null
     lastShellWindowCount=$null; lastMatchingShellWindows=$null; admitted=$false
+    lastForegroundRole=$null; lastForegroundIntegrity=$null
+    newShellWindowCount=$null; verifiedNewExplorerWindowCount=$null; shellWindowObservation='unknown'
   }
   Save
   try {
@@ -476,8 +559,11 @@ function OpenExplorer([string]$phase) {
       $facts=$r.explorerAdmission
       $facts.observations++
       $facts.lastForegroundIsExplorer=SamePath $f.image (Join-Path $env:WINDIR 'explorer.exe')
+      $facts.lastForegroundRole=ProcessRole $f
+      $facts.lastForegroundIntegrity=$f.integrity
       $facts.lastForegroundWasPresent=$null
       $facts.lastShellWindowCount=$null; $facts.lastMatchingShellWindows=$null
+      ObserveExplorerWindows $before $facts
       if(!$facts.lastForegroundIsExplorer) { return $null }
       $facts.explorerForegroundObservations++
       $facts.lastForegroundWasPresent=$f.hwnd -in $before
@@ -910,15 +996,20 @@ ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'Unauthorized
                'CommandNotFoundException', 'CmdletInvocationException', 'ActionPreferenceStopException',
                'ParameterBindingException', 'ParameterBindingValidationException', 'ParentContainsErrorRecordException'}
 ERROR_CATEGORIES = {'SecurityError', 'ParserError', 'PermissionDenied', 'InvalidOperation', 'NotSpecified', 'unclassified'}
+INTEGRITY_LEVELS = {'untrusted', 'low', 'medium', 'medium-plus', 'high', 'system', 'protected', 'unknown'}
+PROCESS_ROLES = {'explorer', 'caller', 'console-host', 'other'}
+SESSION_STATES = {'active', 'disconnected', 'other', 'unknown'}
 
 
 def _explorer_facts(value):
     """Fixed primitive observations, never window titles, paths or contents."""
     counts = ('priorWindowCount', 'observations', 'explorerForegroundObservations')
-    optional_counts = ('lastShellWindowCount', 'lastMatchingShellWindows')
+    optional_counts = ('lastShellWindowCount', 'lastMatchingShellWindows',
+                       'newShellWindowCount', 'verifiedNewExplorerWindowCount')
     flags = ('lastForegroundIsExplorer', 'lastForegroundWasPresent')
     if (not isinstance(value, dict) or set(value) != {
-            'phase', 'inputStatus', 'admitted', *counts, *optional_counts, *flags}
+            'phase', 'inputStatus', 'admitted', *counts, *optional_counts, *flags,
+            'lastForegroundRole', 'lastForegroundIntegrity', 'shellWindowObservation'}
             or not isinstance(value.get('phase'), str)
             or value['phase'] not in {'preflight', 'first', 'warm', 'synthetic'}
             or not isinstance(value.get('inputStatus'), str)
@@ -927,12 +1018,22 @@ def _explorer_facts(value):
             or any(type(value.get(key)) is not int or not 0 <= value[key] < 2**31 for key in counts)
             or any(value.get(key) is not None and (type(value[key]) is not int or not 0 <= value[key] < 2**31)
                    for key in optional_counts)
-            or any(value.get(key) is not None and type(value[key]) is not bool for key in flags)):
+            or any(value.get(key) is not None and type(value[key]) is not bool for key in flags)
+            or value.get('lastForegroundRole') is not None and (
+                not isinstance(value['lastForegroundRole'], str) or value['lastForegroundRole'] not in PROCESS_ROLES)
+            or value.get('lastForegroundIntegrity') is not None and (
+                not isinstance(value['lastForegroundIntegrity'], str) or value['lastForegroundIntegrity'] not in INTEGRITY_LEVELS)
+            or not isinstance(value.get('shellWindowObservation'), str)
+            or value['shellWindowObservation'] not in {'complete', 'unreadable', 'foreign', 'changed', 'unknown'}):
         return False
     return (value['explorerForegroundObservations'] <= value['observations']
             and (value['lastMatchingShellWindows'] is None
                  or value['lastShellWindowCount'] is not None
-                 and value['lastMatchingShellWindows'] <= value['lastShellWindowCount']))
+                 and value['lastMatchingShellWindows'] <= value['lastShellWindowCount'])
+            # ExplorerWindow may take a later snapshot for actual admission;
+            # its lastShellWindowCount need not equal the diagnostic sample.
+            and (value['verifiedNewExplorerWindowCount'] is None or value['newShellWindowCount'] is not None
+                 and value['verifiedNewExplorerWindowCount'] <= value['newShellWindowCount']))
 
 
 def _shell_facts(value):
@@ -940,13 +1041,23 @@ def _shell_facts(value):
     flags = ('shellPresent', 'shellIsExplorer', 'foregroundIsShell')
     sizes = ('inputSize', 'keySize', 'mouseSize')
     return (isinstance(value, dict)
-            and set(value) == {'identityVerified', 'pointerSize', *flags, *sizes}
+            and set(value) == {'identityVerified', 'pointerSize', *flags, *sizes,
+                               'callerIntegrity', 'foregroundIntegrity', 'foregroundRole'}
             and type(value.get('identityVerified')) is bool
             and all(value.get(key) is None or type(value[key]) is bool for key in flags)
             and (not value['identityVerified'] or value['shellPresent'] is True
                  and type(value['shellIsExplorer']) is bool and type(value['foregroundIsShell']) is bool)
             and type(value.get('pointerSize')) is int and value['pointerSize'] in {4, 8}
-            and all(type(value.get(key)) is int and 0 < value[key] < 65536 for key in sizes))
+            and all(type(value.get(key)) is int and 0 < value[key] < 65536 for key in sizes)
+            and all(isinstance(value.get(key), str) and value[key] in INTEGRITY_LEVELS
+                    for key in ('callerIntegrity', 'foregroundIntegrity'))
+            and isinstance(value.get('foregroundRole'), str) and value['foregroundRole'] in PROCESS_ROLES)
+
+
+def _session_facts(value):
+    return (isinstance(value, dict) and set(value) == {'state', 'identityVerified'}
+            and isinstance(value.get('state'), str) and value['state'] in SESSION_STATES
+            and type(value.get('identityVerified')) is bool)
 
 
 def _closed_diagnostics(value):
@@ -972,12 +1083,18 @@ def _closed_diagnostics(value):
         safe['explorerAdmission'] = dict(value['explorerAdmission'])
     if _shell_facts(value.get('desktopShell')):
         safe['desktopShell'] = dict(value['desktopShell'])
+    if _session_facts(value.get('currentSession')):
+        safe['currentSession'] = dict(value['currentSession'])
+    if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
+        safe['refusalReason'] = value['refusalReason']
     failure = value.get('failure')
     if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
             and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
             and failure['errorType'] in ERROR_TYPES and type(failure.get('hresult')) is int
             and -(2**31) <= failure['hresult'] < 2**31):
         safe['failure'] = {key: failure[key] for key in ('stage', 'errorType', 'hresult')}
+        if isinstance(failure.get('refusalReason'), str) and failure['refusalReason'] in REFUSAL_REASONS:
+            safe['failure']['refusalReason'] = failure['refusalReason']
         wrappers = failure.get('wrapperTypes')
         if (isinstance(wrappers, list) and 1 <= len(wrappers) <= 2
                 and all(isinstance(kind, str) and kind in ERROR_TYPES for kind in wrappers)):
@@ -1070,13 +1187,16 @@ def _preflight_observation(receipt, initial):
             return None
         stage, profile = value.get('stage'), value.get('profileObservation')
         inputs, explorer, shell = value.get('inputs'), value.get('explorerAdmission'), value.get('desktopShell')
+        session = value.get('currentSession')
         if (stage not in {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'}
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
                 or shell is not None and not _shell_facts(shell)
+                or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > 1
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
-                             'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell}):
+                             'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
+                             'currentSession': session}):
             return None
         if inputs:
             event = inputs[0]
@@ -1102,10 +1222,11 @@ def _preflight_diagnostics(facts, observed):
     if observed is None:
         return facts
     return {**facts, 'profileObservation': observed['profileObservation'],
-            'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell']}
+            'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
+            'currentSession': observed['currentSession']}
 
 
-def preflight() -> dict:
+def preflight(*, current_session=None) -> dict:
     """Exercise shared observations and one guarded Win+E before installation.
 
     Shared Desktop/Foreground/Shell readers observe the current signed-in session
@@ -1123,6 +1244,27 @@ def preflight() -> dict:
         raise RuntimeError("Native entry helper compilation requires Windows")
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise RuntimeError("Explorer preflight input requires the disposable hosted desktop")
+    # Reuse the caller's existing account/session reader. Its raw names/listing
+    # never enter the artifact. Unknown connection state is not positive absence;
+    # the same existing native desktop/account guards remain mandatory below.
+    session_facts = {'state': 'unknown', 'identityVerified': False}
+    if not callable(current_session):
+        raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unverified'})
+    try:
+        session = current_session()
+    except Exception:
+        raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unreadable'}) from None
+    if (not isinstance(session, dict) or set(session) != {'session', 'accountSid', 'state'}
+            or type(session.get('session')) is not int or not 0 < session['session'] < 2**32
+            or not isinstance(session.get('accountSid'), str)
+            or re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', session['accountSid']) is None
+            or not isinstance(session.get('state'), str) or session['state'] not in SESSION_STATES):
+        raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unverified'})
+    session_facts['state'] = session['state']
+    if session['state'] in {'disconnected', 'other'}:
+        raise PreflightFailure({'currentSession': {**session_facts, 'identityVerified': True},
+                                'refusalReason': 'preflight-session-not-active'})
+    session_binding = {key: session[key] for key in ('session', 'accountSid')}
     program = HEADER + DIAGNOSTICS + PERSISTENCE + r'''
 try {
   $script:startupStage='syntax'
@@ -1137,6 +1279,9 @@ try {
 ''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
+Need ($script:expectedSession -eq $r.sessionBinding.session -and
+      [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ceq $r.sessionBinding.accountSid) 'preflight-session-changed'
+$r.currentSession.identityVerified=$true; Save
 Desktop
 BoundFiles
 [void](Foreground)
@@ -1178,6 +1323,7 @@ Stage 'startup-ready'
             raise PreflightFailure({})
         normalization = {'spellingChanged': str(profile) != str(lexical_profile), 'identityPreserved': True}
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
+                   'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
                    'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
                    'profileProbeNormalization': normalization,
@@ -1196,9 +1342,11 @@ Stage 'startup-ready'
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
         explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
+        observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
         if (code != 0 or 'failure' in facts or not _profile(profile_facts)
                 or profile_facts.get('disposition') != 'empty'
                 or not _shell_facts(shell) or shell['shellPresent'] is not True or shell['identityVerified'] is not True
+                or not _session_facts(observed_session) or observed_session['identityVerified'] is not True
                 or observed['stage'] != 'startup-ready' or not _explorer_facts(explorer)
                 or explorer['inputStatus'] != 'sent' or explorer['admitted'] is not True
                 or explorer['observations'] < 1 or explorer['explorerForegroundObservations'] < 1
@@ -1215,6 +1363,7 @@ Stage 'startup-ready'
             'profileProbeNormalization': normalization,
             'desktopInputVerified': True, 'explorerAdmission': explorer,
             'desktopShell': shell,
+            'currentSession': observed_session,
             'explorerWindowRetainedForGuestTeardown': True,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
             "scope": "shared startup/owned-file/directory checks and one guarded Win+E opening Explorer before install; "

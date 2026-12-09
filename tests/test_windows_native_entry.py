@@ -29,6 +29,12 @@ def entry(monkeypatch):
         'accountSid': 'S-1-5-21-123', 'registryKey': 'AmplifierUnified-' + 'a' * 16})
     module.verify_background = module._verify_background
     monkeypatch.setattr(module, '_verify_background', lambda *args: None)
+    preflight = module.preflight
+    def owned_preflight(**options):
+        options.setdefault('current_session', lambda: {
+            'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'})
+        return preflight(**options)
+    module.preflight = owned_preflight
     return module
 
 
@@ -966,7 +972,10 @@ def explorer_admission(**change):
     return {'phase': 'preflight', 'inputStatus': 'sent', 'priorWindowCount': 1,
             'observations': 2, 'explorerForegroundObservations': 1,
             'lastForegroundIsExplorer': True, 'lastForegroundWasPresent': False,
+            'lastForegroundRole': 'explorer', 'lastForegroundIntegrity': 'high',
             'lastShellWindowCount': 2, 'lastMatchingShellWindows': 1,
+            'newShellWindowCount': 1, 'verifiedNewExplorerWindowCount': 1,
+            'shellWindowObservation': 'complete',
             'admitted': True, **change}
 
 
@@ -979,11 +988,13 @@ def preflight_input(**change):
 def desktop_shell(**change):
     return {'shellPresent': True, 'identityVerified': True, 'shellIsExplorer': True,
             'foregroundIsShell': False, 'pointerSize': 8, 'inputSize': 40,
-            'keySize': 24, 'mouseSize': 32, **change}
+            'keySize': 24, 'mouseSize': 32, 'callerIntegrity': 'high',
+            'foregroundIntegrity': 'high', 'foregroundRole': 'other', **change}
 
 
 def preflight_ready(value, **change):
     return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
+            'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
             'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(), **change}
 
 
@@ -1019,8 +1030,13 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert not profile_probe.is_symlink() and list(profile_probe.iterdir()) == []
         normalization = {'spellingChanged': str(profile_probe) != str(receipt.parent / 'uninitialized-profile'),
                          'identityPreserved': True}
+        assert initial['sessionBinding'] == {'session': 3, 'accountSid': 'S-1-5-21-123'}
+        current_session = initial['currentSession']
+        assert current_session in ({'state': 'active', 'identityVerified': False},
+                                   {'state': 'unknown', 'identityVerified': False})
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
+                           'sessionBinding': initial['sessionBinding'], 'currentSession': current_session,
                            'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
@@ -1034,7 +1050,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert program.count(entry.EXPLORER_ADMISSION) == entry.SCRIPT.count(entry.EXPLORER_ADMISSION) == 1
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
-            "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows",
+            "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows", 'ProcessRole',
             "BoundFiles", "ObserveDesktopShell"}
         assert "ParseInput($source.script" in program
         assert "ParseInput($source.backgroundScript" in program
@@ -1103,6 +1119,7 @@ def test_preflight_requires_one_shared_guarded_explorer_admission_before_install
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
                       'desktopInputVerified': True, 'explorerWindowRetainedForGuestTeardown': True,
                       'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(),
+                      'currentSession': {'state': 'active', 'identityVerified': True},
                       "fileBindingsVerified": True,
                       'uninitializedProfileReaderVerified': True,
                       'profileProbe': uninitialized_profile(empty=True),
@@ -1129,6 +1146,117 @@ def test_preflight_refuses_non_hosted_input_before_scratch_or_helper(entry, path
     with pytest.raises(RuntimeError):
         entry.preflight()
     assert not paths[3].exists()
+
+
+@pytest.mark.parametrize('collector', [
+    None, {}, lambda: None, lambda: [], lambda: {},
+    lambda: {'session': 0, 'accountSid': 'S-1-5-21-123', 'state': 'active'},
+    lambda: {'session': True, 'accountSid': 'S-1-5-21-123', 'state': 'active'},
+    lambda: {'session': 3, 'accountSid': 'PRIVATE account', 'state': 'active'},
+    lambda: {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'PRIVATE state'},
+    lambda: {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active', 'raw': 'PRIVATE output'},
+])
+def test_preflight_requires_finite_current_session_before_scratch_or_input(entry, paths, monkeypatch, collector):
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('scratch before session'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('input before session'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight(current_session=collector)
+    assert entry.preflight_failure(error.value) == {
+        'currentSession': {'state': 'unknown', 'identityVerified': False},
+        'refusalReason': 'preflight-session-unverified'}
+    assert not paths[3].exists()
+
+
+def test_preflight_session_collector_error_is_closed_and_never_retried(entry, paths, monkeypatch):
+    reads = []
+    def unreadable():
+        reads.append(True)
+        raise OSError(5, 'PRIVATE session state')
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('scratch after refusal'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('input after refusal'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight(current_session=unreadable)
+    assert entry.preflight_failure(error.value) == {
+        'currentSession': {'state': 'unknown', 'identityVerified': False},
+        'refusalReason': 'preflight-session-unreadable'}
+    assert reads == [True] and not paths[3].exists()
+    assert 'PRIVATE' not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
+
+
+@pytest.mark.parametrize('state', ['disconnected', 'other'])
+def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(entry, paths, monkeypatch, state):
+    reads = []
+    def current():
+        reads.append(True)
+        return {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state}
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('scratch after refusal'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('input after refusal'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight(current_session=current)
+    report = entry.preflight_failure(error.value)
+    assert report['currentSession'] == {'state': state, 'identityVerified': True}
+    assert report['refusalReason'] == 'preflight-session-not-active'
+    assert reads == [True] and not paths[3].exists()
+
+
+@pytest.mark.parametrize('state', ['active', 'unknown'])
+def test_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch, state):
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
+    result = entry.preflight(current_session=lambda: {
+        'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state})
+    assert len(calls) == 1 and result['currentSession'] == {'state': state, 'identityVerified': True}
+    assert result['desktopShell']['identityVerified'] and result['explorerAdmission']['admitted']
+
+
+@pytest.mark.parametrize('field,value', [('session', 4), ('accountSid', 'S-1-5-21-999')])
+def test_preflight_refuses_changed_internal_session_binding(entry, paths, monkeypatch, field, value):
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda initial: preflight_ready(initial, sessionBinding={**initial['sessionBinding'], field: value}))
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+def test_ready_preflight_cannot_invent_current_session_confirmation(entry, paths, monkeypatch):
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda initial: preflight_ready(initial, currentSession={'state': 'active', 'identityVerified': False}))
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('state', ['active', 'disconnected', 'other', 'unknown'])
+@pytest.mark.parametrize('verified', [False, True])
+def test_current_session_diagnostic_keeps_state_separate_from_identity(entry, state, verified):
+    facts = {'state': state, 'identityVerified': verified}
+    assert entry._closed_diagnostics({'currentSession': facts, 'raw': 'PRIVATE'}) == {'currentSession': facts}
+
+
+@pytest.mark.parametrize('change', [
+    {'state': 'PRIVATE desktop'}, {'state': None}, {'identityVerified': 1}, {'identityVerified': None},
+    {'session': 3}, {'accountSid': 'S-1-5-21-123'}, {'raw': 'PRIVATE'},
+])
+def test_current_session_diagnostic_rejects_unknown_fields_and_nonboolean_identity(entry, change):
+    assert entry._closed_diagnostics({'currentSession': {'state': 'active', 'identityVerified': True, **change}}) == {}
+
+
+@pytest.mark.parametrize('reason', [
+    'preflight-explorer-timeout', 'first-explorer-timeout', 'warm-explorer-timeout', 'synthetic-explorer-timeout',
+    'desktop-shell-absent', 'desktop-shell-changed', 'process-session-changed', 'process-account-changed',
+    'foreground-changed-before-input', 'input-partially-delivered', 'preflight-session-not-active',
+])
+def test_failure_diagnostics_preserve_only_fixed_refusal_reason_without_exception_text(entry, reason):
+    failure = {'stage': 'foreground-process', 'errorType': 'InvalidOperationException',
+               'hresult': -2146233079, 'refusalReason': reason}
+    assert entry._closed_diagnostics({'failure': {**failure, 'message': 'PRIVATE exception'},
+                                     'refusalReason': reason}) == {'failure': failure, 'refusalReason': reason}
+
+
+@pytest.mark.parametrize('reason', ['PRIVATE exception', 'unknown-timeout', '', [], {}, None, 1])
+def test_failure_reason_never_exports_arbitrary_values(entry, reason):
+    failure = {'stage': 'foreground-process', 'errorType': 'InvalidOperationException', 'hresult': -2146233079}
+    assert entry._closed_diagnostics({'failure': {**failure, 'refusalReason': reason},
+                                     'refusalReason': reason}) == {'failure': failure}
 
 
 @pytest.mark.parametrize('shell_is_explorer,foreground_is_shell', [(False, False), (False, True), (True, True)])
@@ -1162,6 +1290,7 @@ def test_closed_desktop_shell_facts_keep_unknown_absent_and_verified_distinct(en
     {'pointerSize': True}, {'inputSize': 0}, {'keySize': 65536}, {'mouseSize': -1},
     {'mouseSize': True}, {'inputSize': '40'}, {'image': 'PRIVATE path'},
     {'shellPresent': False}, {'shellPresent': None}, {'shellIsExplorer': None}, {'foregroundIsShell': None},
+    {'callerIntegrity': 'PRIVATE token'}, {'foregroundIntegrity': True}, {'foregroundRole': 'PRIVATE image'},
 ])
 def test_closed_desktop_shell_facts_refuse_arbitrary_or_unbounded_values(entry, change):
     facts = desktop_shell(**change)
@@ -1226,6 +1355,13 @@ def test_shell_observation_binds_existing_identity_twice_without_start_or_input(
     assert 'GetShellWindow();' in entry.STARTUP
 
 
+@pytest.mark.parametrize('integrity', ['untrusted', 'low', 'medium', 'medium-plus', 'high', 'system', 'protected', 'unknown'])
+@pytest.mark.parametrize('role', ['explorer', 'caller', 'console-host', 'other'])
+def test_closed_desktop_identity_roles_keep_only_fixed_integrity_and_image_classes(entry, integrity, role):
+    facts = desktop_shell(callerIntegrity=integrity, foregroundIntegrity=integrity, foregroundRole=role)
+    assert entry._closed_diagnostics({'desktopShell': facts, 'image': 'PRIVATE path'}) == {'desktopShell': facts}
+
+
 @pytest.mark.parametrize('phase', ['preflight', 'first', 'warm', 'synthetic'])
 @pytest.mark.parametrize('status', ['not-started', 'planned', 'sent', 'unknown'])
 def test_closed_explorer_observations_preserve_only_declared_phase_and_status(entry, phase, status):
@@ -1243,6 +1379,12 @@ def test_closed_explorer_observations_preserve_only_declared_phase_and_status(en
     {'lastForegroundWasPresent': 'PRIVATE'}, {'lastShellWindowCount': -1},
     {'lastMatchingShellWindows': True}, {'admitted': 1}, {'extra': 'PRIVATE window title'},
     {'explorerForegroundObservations': 3}, {'lastMatchingShellWindows': 3}, {'lastShellWindowCount': None},
+    {'lastForegroundRole': 'PRIVATE image'}, {'lastForegroundIntegrity': []},
+    {'newShellWindowCount': -1}, {'newShellWindowCount': True},
+    {'verifiedNewExplorerWindowCount': 2 ** 31}, {'verifiedNewExplorerWindowCount': True},
+    {'verifiedNewExplorerWindowCount': 2},
+    {'newShellWindowCount': None},
+    {'shellWindowObservation': 'PRIVATE exception'}, {'shellWindowObservation': None},
 ])
 def test_closed_explorer_observations_reject_unknown_or_unbounded_facts(entry, change):
     facts = {**explorer_admission(), **change}
@@ -1256,6 +1398,13 @@ def test_closed_explorer_observations_require_every_declared_fact(entry, field):
     del facts[field]
     assert not entry._explorer_facts(facts)
     assert entry._closed_diagnostics({'explorerAdmission': facts}) == {}
+
+
+def test_explorer_counts_from_separate_observations_are_not_compared_as_one_snapshot(entry):
+    # The independent sample can precede disappearance before foreground admission.
+    facts = explorer_admission(newShellWindowCount=3, verifiedNewExplorerWindowCount=3,
+                               lastShellWindowCount=2)
+    assert entry._closed_diagnostics({'explorerAdmission': facts}) == {'explorerAdmission': facts}
 
 
 @pytest.mark.parametrize('change', [
@@ -1291,7 +1440,8 @@ def test_ready_preflight_requires_exactly_one_confirmed_win_e_input(entry, paths
 @pytest.mark.parametrize('facts', [
     explorer_admission(admitted=False, explorerForegroundObservations=0,
                        lastForegroundIsExplorer=False, lastForegroundWasPresent=None,
-                       lastShellWindowCount=None, lastMatchingShellWindows=None),
+                       lastForegroundRole='caller', lastShellWindowCount=None, lastMatchingShellWindows=None,
+                       newShellWindowCount=None, verifiedNewExplorerWindowCount=None, shellWindowObservation='unreadable'),
     explorer_admission(admitted=False, lastMatchingShellWindows=0),
     explorer_admission(admitted=False, lastForegroundWasPresent=True),
     explorer_admission(admitted=False, lastMatchingShellWindows=2),
@@ -1316,7 +1466,9 @@ def test_preflight_timeout_keeps_owned_partial_input_observation_without_replay(
     facts = explorer_admission(inputStatus=status, admitted=False, observations=0,
                                explorerForegroundObservations=0,
                                lastForegroundIsExplorer=None, lastForegroundWasPresent=None,
-                               lastShellWindowCount=None, lastMatchingShellWindows=None)
+                               lastForegroundRole=None, lastForegroundIntegrity=None,
+                               lastShellWindowCount=None, lastMatchingShellWindows=None,
+                               newShellWindowCount=None, verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown')
     calls = fake_preflight(entry, paths, monkeypatch,
         lambda value: preflight_ready(value, stage='preflight-open-explorer',
                                      inputs=[preflight_input(status=status)], explorerAdmission=facts),
@@ -1330,6 +1482,36 @@ def test_preflight_timeout_keeps_owned_partial_input_observation_without_replay(
     assert not Path(calls[0][0][8]).parent.exists()
 
 
+@pytest.mark.parametrize('state', ['complete', 'unreadable', 'foreign', 'changed', 'unknown'])
+def test_background_explorer_diagnostics_do_not_substitute_for_foreground_or_replay_input(
+        entry, paths, monkeypatch, state):
+    facts = explorer_admission(admitted=False, explorerForegroundObservations=0,
+        lastForegroundIsExplorer=False, lastForegroundWasPresent=None, lastForegroundRole='caller',
+        lastForegroundIntegrity='high', lastMatchingShellWindows=None, shellWindowObservation=state,
+        verifiedNewExplorerWindowCount=1 if state == 'complete' else None)
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: preflight_ready(value, stage='preflight-explorer', explorerAdmission=facts),
+        code=1, stdout=diagnostic(stage='process-image', refusalReason='preflight-explorer-timeout'))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert report['explorerAdmission'] == facts
+    assert report['failure']['refusalReason'] == 'preflight-explorer-timeout'
+    assert report['currentSession'] == {'state': 'active', 'identityVerified': True}
+    assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+
+
+def test_detected_background_explorer_cannot_be_claimed_as_ready_foreground(entry, paths, monkeypatch):
+    facts = explorer_admission(lastForegroundIsExplorer=False, lastForegroundRole='caller',
+                               explorerForegroundObservations=0, lastForegroundWasPresent=None,
+                               lastMatchingShellWindows=None)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, explorerAdmission=facts))
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+
+
 def test_preflight_and_real_entry_share_one_explorer_admission_without_alternate_focus(entry):
     shared = entry.EXPLORER_ADMISSION
     assert "function OpenExplorer([string]$phase)" in shared
@@ -1341,6 +1523,17 @@ def test_preflight_and_real_entry_share_one_explorer_admission_without_alternate
     assert 'Refuse' in shared and 'explorer-reused-unowned-window' in shared
     assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
                          r'ShellExecute|Start-Process|Process\.Start|Invoke-Expression|\.Kill\(|Stop-Process', shared)
+    observer = shared.split('function ObserveExplorerWindows(', 1)[1].split('function OpenExplorer(', 1)[0]
+    assert '$views.Count -gt 64' in observer and 'SameIdentity (Identity $id) $owner' in observer
+    assert "'process-session-changed','process-account-changed'" in observer
+    assert "$facts.shellWindowObservation='foreign'" in observer
+    assert "$facts.shellWindowObservation='changed'" in observer
+    assert 'finally { $script:startupStage=$stage; $script:reason=$reason }' in observer
+    assert not re.search(r'\bAct\b|SendInput|WindowText|LocationURL|LocationName|\.Document\b', observer)
+    admission = shared.split('function OpenExplorer(', 1)[1]
+    assert admission.index('ObserveExplorerWindows $before $facts') < admission.index('if(!$facts.lastForegroundIsExplorer)')
+    assert "Need ($f.hwnd -notin $before) 'explorer-reused-unowned-window'" in admission
+    assert 'ExplorerWindow $f.hwnd $facts' in admission
 
 
 def preflight_directories(entry, monkeypatch, *, parent=None):
@@ -1571,7 +1764,7 @@ def test_preflight_failure_projection_does_not_trust_arbitrary_exception_attribu
         "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -1}}
 
 
-def test_preflight_setup_error_without_diagnostics_keeps_original_context(entry, paths, monkeypatch):
+def test_preflight_setup_error_keeps_original_context_and_unconfirmed_current_session(entry, paths, monkeypatch):
     original = OSError(13, "PRIVATE temporary script creation failure")
     calls = []
     def fail_before_capture(*args, **kwargs):
@@ -1581,7 +1774,7 @@ def test_preflight_setup_error_without_diagnostics_keeps_original_context(entry,
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     assert calls == [True] and not paths[3].exists()
-    assert entry.preflight_failure(caught.value) == {}
+    assert entry.preflight_failure(caught.value) == {'currentSession': {'state': 'active', 'identityVerified': False}}
     assert caught.value.__context__ is original and caught.value.__suppress_context__ is True
     assert not hasattr(original, "entry_diagnostics")
     assert "PRIVATE" not in str(caught.value)

@@ -418,7 +418,7 @@ def prepare(args):
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
-            preflight = helper.preflight()
+            preflight = helper.preflight(current_session=current_session)
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
@@ -504,6 +504,36 @@ def current_token():
                  and token["desktopSession"] > 0 and isinstance(token.get("sid"), str)
                  and token["sid"].startswith("S-1-5-21-"), "Use the current interactive hosted account")
     return token
+
+
+def current_session():
+    """One bounded observation of this account's session, without retaining its name."""
+    token = current_token()
+    sid, session = token["sid"], token["desktopSession"]
+    name = account.sid_name(sid)
+    account.need(isinstance(name, str) and bool(name), "The current account name could not be confirmed")
+    resolved = account.account_sid(name)
+    account.need(resolved is not None and account.sid_text(resolved) == sid,
+                 "The current account name does not identify its token")
+    try:
+        observed = account.session_of(name, tries=1)
+    except Exception:
+        observed = None  # A missing or unreadable listing is unknown, never an active-session claim.
+    after = current_token()
+    resolved = account.account_sid(name)
+    account.need(after["sid"] == sid and after["desktopSession"] == session
+                 and resolved is not None and account.sid_text(resolved) == sid,
+                 "The current account or session changed during observation")
+    state = "unknown"
+    if observed is not None:
+        observed_session, observed_state = observed
+        account.need(type(observed_session) is int and observed_session == session,
+                     "The listed session does not identify the current token")
+        state = {"active": "active", "disc": "disconnected", "conn": "other", "connq": "other",
+                 "listen": "other", "idle": "other", "down": "other", "init": "other",
+                 "reset": "other", "shadow": "other"}.get(
+                     observed_state.casefold() if isinstance(observed_state, str) else "", "unknown")
+    return {"session": session, "accountSid": sid, "state": state}
 
 
 def current_tasks(sid):
