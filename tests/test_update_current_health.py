@@ -98,15 +98,18 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
-@pytest.mark.parametrize('boundary', ['unavailable', 'failed-operation', 'pending-replacement', 'app-update', 'tool-update'])
+@pytest.mark.parametrize('boundary', ['unavailable', 'failed-operation', 'pending-replacement',
+                                     'app-update', 'tool-update', 'no-installed-proof'])
 def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(boundary):
     from amplifier_web.consumer_runtime import PREBUILT_UNAVAILABLE
     state, proof = acknowledged_app_with_old_component_history()
+    proof.pop('activationUnknown')
     if boundary == 'failed-operation':
         state.update(phase='error', error='A current failure.')
         state['diagnostics']['lastFailure'] = state['diagnostics']['activeFailures']['3']['latest']
     state['items'] = [{'id': 'custom', 'kind': 'bundle / module', 'status': 'unavailable',
-                       'current': 'old-qualified', 'prebuiltUnavailable': True}]
+                       'current': 'old-qualified', 'eligible': False,
+                       'prebuiltUnavailable': True, 'detail': PREBUILT_UNAVAILABLE}]
     if boundary == 'pending-replacement':
         state['pendingReplacement'] = {'unconfirmed': True}
     elif boundary == 'app-update':
@@ -115,18 +118,42 @@ def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(
     elif boundary == 'tool-update':
         state['available'] = 1
         state['items'].append({'id': 'tool', 'kind': 'smart tool', 'status': 'update'})
+    elif boundary == 'no-installed-proof':
+        proof = {}
     before = copy.deepcopy(state)
     result = health.current(state, proof)
     if boundary == 'unavailable':
-        assert result['status'] == 'protected'
-        assert result['title'] == 'Component update unavailable'
-        assert result['detail'] == PREBUILT_UNAVAILABLE and result['action'] == 'sources'
+        assert result['status'] == 'unchecked'
+        assert result['title'] == 'Application is up to date'
+        assert result['detail'] == ('Your configured components are kept. '
+                                    'No packaged component update is available for this setup.')
+        assert not result['actionRequired'] and result['action'] is None
+        assert settings_entry({'updates': {**state, 'currentStatus': result}}) == (0, 0, [])
     elif boundary == 'failed-operation':
         assert result.get('selectedFailure') and result['title'] != 'Component update unavailable'
     elif boundary == 'pending-replacement':
         assert result['status'] == 'unverified' and result['action'] == 'diagnostics'
+    elif boundary == 'no-installed-proof':
+        assert result['status'] == 'unverified' and result['actionRequired']
+        assert result['title'] == 'Component verification is incomplete'
     else:
         assert result['status'] == 'available' and result['action'] == 'install'
+    assert state == before
+
+
+@pytest.mark.parametrize('limitation', ['activationUnknown', 'configurationChanged'])
+def test_unavailable_package_keeps_current_installation_limits_without_attention(limitation):
+    state, proof = acknowledged_app_with_old_component_history()
+    proof.pop('activationUnknown')
+    proof[limitation] = True
+    expected = health.current(state, proof)
+    state['items'] = [{'id': 'configured-behavior', 'kind': 'bundle / module',
+                       'status': 'unavailable', 'eligible': False, 'prebuiltUnavailable': True}]
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    assert result == expected
+    assert result['proofLimitation'] == {limitation: True}
+    assert settings_entry({'updates': {**state, 'currentStatus': result}}) == (0, 0, [])
     assert state == before
 
 

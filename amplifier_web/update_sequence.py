@@ -372,8 +372,10 @@ def classify(home, rows, *, selection=None):
 
 
 def summary(rows, *, checked=True):
+    # No packaged candidate is a delivery limit, not a failed check. Unavailable
+    # rows keep that detail; this summary does not qualify the installed graph.
     return {'status': 'available' if any(row.get('status') == 'update' for row in rows) else
-            'attention' if any(row.get('prebuiltUnavailable') or row.get('status') in {'check_failed', 'local_changes'} for row in rows) else
+            'attention' if any(row.get('status') in {'check_failed', 'local_changes'} for row in rows) else
             'current' if checked else 'waiting',
             'available': sum(row.get('status') == 'update' for row in rows),
             'missing': sum(row.get('status') == 'update' and row.get('missing', False) for row in rows),

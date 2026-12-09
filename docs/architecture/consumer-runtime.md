@@ -39,7 +39,11 @@ workers even when an old component pointer remains. It neither changes that
 pointer nor switches an existing worker. An uncovered configuration may reuse
 only its existing matching qualified environment; it cannot silently enter the
 ordinary online preparation path. Missing compatible component delivery is an
-explicit unavailable outcome, not proof that the retained graph is current.
+explicit unavailable outcome in source details, not proof that the retained graph
+is current. With no offered replacement or failed operation, that delivery limit
+does not require a configuration change or an attention badge. Current status
+still verifies the installed graph and preserves actual failures and unfinished
+effects independently.
 That qualified private reuse keeps its original interpreter, lock and installed
 graph and runs with dependency installation disabled and without packaged-source
 flags. The packaged policy-version requirement applies only to a selected complete

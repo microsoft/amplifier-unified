@@ -120,6 +120,14 @@ remains to install without changing any historical outcome. With no selected
 component generation, the existing verified setup inventory describes the
 installed packages; it never claims profile qualification.
 
+An unavailable packaged replacement does not by itself make the installed app
+need attention. A completed check with no eligible update keeps the configured
+components and reports the delivery limit quietly, after the existing installed
+proof and current-operation checks. Source details keep the unavailable outcome;
+pins, eligibility and the prohibition on local consumer builds remain unchanged.
+Failed requested updates, incomplete installation proof and unfinished effects
+keep their own actionable guidance.
+
 Historical failure groups and per-occurrence review actions are not part of
 current status or admission. Original events, last-failure details and any older
 saved review data remain available in deliberate diagnostics. There is no
