@@ -16,8 +16,9 @@ its elevated-account evidence never qualifies the standard-user path.
 The retained-native mode uses only original native bytes and synthetic loopback
 pages. It needs no installation, service, account change or model credential.
 The ordinary-entry-only scope uses the current hosted account and a prepared,
-trusted installed host. It checks background-shell admission, first visible
-Explorer entry and one same-process/window reopen,
+trusted installed host. It records either verified native-process absence or an
+exact registered background shell before first visible Explorer entry and one
+same-process/window reopen,
 not document lifetime, drafts, standard-user behavior or model acceptance.
 """
 from __future__ import annotations
@@ -636,7 +637,7 @@ def run_current(*, ordinary_entry_only=False):
               "modelScope": "real OpenAI API, one fresh and one retained-chat nonce"}
     if ordinary_entry_only:
         report.update(browserScope="visible installed native workspace; UI authentication unmeasured",
-                      nativeScope="prepared trusted host, exact background shell, first visible Explorer entry and one same-process/window reopen",
+                      nativeScope="prepared trusted host; verified native-process absence or exact registered background shell; first visible Explorer entry and one same-process/window reopen",
                       modelScope="not run; no model credential", documentLifetimeMeasured=False,
                       draftContinuityTested=False, standardUserQualified=False)
     try:
@@ -1482,13 +1483,26 @@ def ordinary_entry(stage, exchange, prepared, steps):
     result = entry.run(shortcut[0], root / "bin/desktop/Amplifier.exe", identity["token"]["desktopSession"],
                        exchange / "ordinary-entry-ui.json")
     account.need(result.get("ok") is True, "The original ordinary native entry did not complete; no replay")
+    baseline = result.get("baseline")
+    account.need(isinstance(baseline, dict) and baseline.get("enumerationComplete") is True
+                 and type(baseline.get("processCount")) is int
+                 and ((baseline.get("kind") == "absent" and baseline["processCount"] == 0
+                       and baseline.get("registration") in {"absent", "verified"}
+                       and result.get("backgroundVerified") is False and result.get("background") is None)
+                      or (baseline.get("kind") == "background" and baseline["processCount"] == 1
+                          and baseline.get("registration") == "verified"
+                          and result.get("backgroundVerified") is True)),
+                 "The ordinary native entry baseline was not verified; no replay")
     native_absent(root)
     account.need(native_selection(root, prepared) == selected_desktop and ordinary_shortcut(root) == shortcut,
                  "The installed native app or shortcut changed during entry")
     bound_host(prepared)
+    baseline_scope = ("verified native-process absence" if baseline["kind"] == "absent"
+                      else "verified registered background shell")
     return {"ok": True, "desktop": selected_desktop, "ordinaryEntry": result,
             "nativeProcessesAbsent": True, "modelCredentialUsed": False,
-            "scope": "prepared trusted host; background shell to first visible workspace and same-process/window reopen",
+            "scope": f"prepared trusted host; {baseline_scope} to first visible workspace and same-process/window reopen",
+            "freshWebViewProfileQualified": False,
             "documentLifetimeMeasured": False, "draftContinuityTested": False, "standardUserQualified": False}
 
 

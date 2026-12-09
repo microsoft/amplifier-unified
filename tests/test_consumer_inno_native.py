@@ -2612,6 +2612,7 @@ def test_ordinary_entry_scope_runs_one_fresh_and_one_entry_without_secret_or_rep
     assert calls == [('fresh', 'runner-python'), ('ordinary-entry', 'installed-python')]
     result = c.saved['inno-result.json']
     assert result['documentLifetimeMeasured'] is result['draftContinuityTested'] is result['standardUserQualified'] is False
+    assert 'verified native-process absence or exact registered background shell' in result['nativeScope']
     assert result['modelScope'] == 'not run; no model credential'
     assert not any(name in result for name in ('native', 'seed', 'repair', 'retained'))
 
@@ -2713,20 +2714,33 @@ def ordinary_installed(ordinary_case, monkeypatch):
     monkeypatch.setattr(case, 'prepare_trust', lambda *a: events.append('exact-trust'))
     shortcut = (c.stage / 'Amplifier Unified.lnk', 'f' * 64)
     monkeypatch.setattr(case, 'ordinary_shortcut', lambda root: (events.append('shortcut') or shortcut))
+    c.entry_result = {'ok': True, 'backgroundVerified': True,
+                      'baseline': {'kind': 'background', 'enumerationComplete': True,
+                                   'processCount': 1, 'registration': 'verified'}}
     def entry(link, executable, session, receipt):
         assert link == shortcut[0] and executable == c.root / 'bin/desktop/Amplifier.exe'
         assert session == CURRENT['desktopSession'] and receipt == c.exchange / 'ordinary-entry-ui.json'
         events.append('ordinary-input')
-        return {'ok': True}
+        return c.entry_result
     monkeypatch.setattr(case, 'load', lambda name, path: SimpleNamespace(run=entry))
     c.events, c.steps = events, SimpleNamespace(report={}, save=lambda: events.append('save-prepared'))
     return c
 
 
-def test_ordinary_input_follows_binding_health_trust_and_never_runs_selftests(ordinary_installed):
+@pytest.mark.parametrize('kind,registration', [('absent', 'absent'), ('absent', 'verified'),
+                                              ('background', 'verified')])
+def test_ordinary_input_follows_binding_health_trust_and_never_runs_selftests(ordinary_installed, kind, registration):
     c = ordinary_installed
+    c.entry_result.update(backgroundVerified=kind == 'background',
+                          baseline={'kind': kind, 'enumerationComplete': True,
+                                    'processCount': int(kind == 'background'), 'registration': registration})
     result = case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
     assert result['ok'] and result['modelCredentialUsed'] is False
+    expected = 'verified native-process absence' if kind == 'absent' else 'verified registered background shell'
+    assert result['scope'] == f'prepared trusted host; {expected} to first visible workspace and same-process/window reopen'
+    assert result['ordinaryEntry']['baseline'] == c.entry_result['baseline']
+    assert result['freshWebViewProfileQualified'] is False
+    assert result['documentLifetimeMeasured'] is result['draftContinuityTested'] is False
     assert c.events == ['binding', 'inventory', 'absent', 'start-prepared-host', 'pinned-health',
                         'exact-trust', 'save-prepared', 'shortcut', 'ordinary-input',
                         'absent', 'inventory', 'shortcut', 'binding']
@@ -2766,11 +2780,39 @@ def test_unconfirmed_ui_result_stops_before_acceptance_without_replay(ordinary_i
     assert calls == [1] and c.events.count('inventory') == 1
 
 
+@pytest.mark.parametrize('change', [
+    {'baseline': None},
+    {'baseline': {}},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': False, 'processCount': 0, 'registration': 'absent'},
+     'backgroundVerified': False},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': True, 'processCount': False, 'registration': 'absent'},
+     'backgroundVerified': False},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': True, 'processCount': 1, 'registration': 'absent'},
+     'backgroundVerified': False},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0, 'registration': 'unready'},
+     'backgroundVerified': False},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0, 'registration': 'absent'}},
+    {'baseline': {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0, 'registration': 'absent'},
+     'backgroundVerified': False, 'background': {'pid': 1}},
+    {'baseline': {'kind': 'background', 'enumerationComplete': True, 'processCount': 0, 'registration': 'verified'}},
+    {'baseline': {'kind': 'background', 'enumerationComplete': True, 'processCount': 1, 'registration': 'absent'}},
+    {'backgroundVerified': False},
+    {'baseline': {'kind': 'unready', 'enumerationComplete': True, 'processCount': 1, 'registration': 'absent'}},
+])
+def test_unverified_ordinary_baseline_cannot_pass_or_replay(ordinary_installed, change):
+    c = ordinary_installed
+    c.entry_result.update(change)
+    with pytest.raises(AssertionError, match='baseline was not verified; no replay'):
+        case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
+    assert c.events.count('ordinary-input') == 1
+    assert c.events.count('absent') == 1 and c.events.count('inventory') == 1
+
+
 def test_changed_shortcut_after_reopen_cannot_pass(ordinary_installed, monkeypatch):
     c = ordinary_installed
     reads = iter([(c.stage / 'entry.lnk', 'a' * 64), (c.stage / 'entry.lnk', 'b' * 64)])
     monkeypatch.setattr(case, 'ordinary_shortcut', lambda *a: next(reads))
-    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(run=lambda *a: {'ok': True}))
+    monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(run=lambda *a: c.entry_result))
     with pytest.raises(AssertionError, match='shortcut changed'):
         case.ordinary_entry(c.stage, c.exchange, c.prepared, c.steps)
 

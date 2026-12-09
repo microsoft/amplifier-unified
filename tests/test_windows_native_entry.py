@@ -49,7 +49,7 @@ def successful(entry, value):
     window = {"pid": 41, "hwnd": 73, "workspaceNameSha256": "a" * 64,
               "documentNameSha256": "b" * 64}
     value.update(ok=True, stage="complete", first=window, warm=dict(window),
-                 native=native(value), background=native(value), backgroundVerified=True,
+                 native=native(value), firstLaunchedAfter='12344',
                  sameWindowAndAccessiblePage=True, nativeQuitVerified=True, cleanupQualified=True,
                  nativeProfileRetainedForGuestTeardown=True,
                  explorerWindowsRetainedForGuestTeardown=[66, 67],
@@ -71,14 +71,18 @@ def fake_helper(entry, monkeypatch, paths, outcome, *, code=0, timeout=False, st
         script = Path(argv[argv.index("-File") + 1])
         if script.read_text(encoding='utf-8-sig') == entry.BACKGROUND_SCRIPT:
             assert initial['stage'] == 'not-started'
-            initial.update(stage='background-observed', background=native(initial), native=native(initial),
+            baseline = {'kind': 'background', 'enumerationComplete': True, 'processCount': 1,
+                        'registration': 'verified'}
+            initial.update(stage='baseline-observed', background=native(initial), native=native(initial),
+                           baseline=baseline, baselineObservation=dict(baseline),
                            nativeProfileRetainedForGuestTeardown=True)
             if background_change is not None:
                 background_change(initial)
             receipt.write_text(json.dumps(initial))
             return SimpleNamespace(returncode=background_code)
         assert script.read_text(encoding="utf-8-sig") == entry.SCRIPT
-        assert initial['stage'] == 'background-observed' and initial['backgroundVerified'] is True
+        assert initial['stage'] == 'baseline-observed'
+        assert initial['backgroundVerified'] is (initial['baseline']['kind'] == 'background')
         result = outcome(initial)
         receipt.write_text(json.dumps(result))
         kwargs["stdout"].write(stdout)
@@ -102,7 +106,7 @@ def test_one_fixed_system_powershell_program_and_finite_scoped_success(entry, pa
         "draftPreservationQualified": False, "noReloadQualified": False, "modelQualified": False,
         "uiAuthenticationQualified": False,
         "visiblePageWitness": "workspace-and-document-accessible-names",
-        "entryTemperature": "background-shell-first-visible", "freshWebViewProfileQualified": False,
+        "entryTemperature": "observed-baseline-first-visible", "freshWebViewProfileQualified": False,
     }
     assert len(calls) == 2
     argv, options = calls[-1]
@@ -130,7 +134,7 @@ def test_startup_failure_supplements_unchanged_receipt_without_inventing_entry_o
                         stdout=output, stderr=b"PRIVATE error and path")
     result = entry.run(*paths)
     assert len(calls) == 2 and result["ok"] is False
-    assert result["stage"] == "background-observed" and result["inputs"] == []
+    assert result["stage"] == "baseline-observed" and result["inputs"] == []
     assert result["failureKind"] is result["failureStage"] is result["failureHResult"] is None
     assert result["nativeProfileRetainedForGuestTeardown"] is True and result["cleanupQualified"] is False
     assert result["helperDiagnostics"]["failure"] == {
@@ -307,7 +311,7 @@ def test_prescript_file_refusal_keeps_only_fixed_category_without_policy_bypass(
     calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
                         stderr=b"PRIVATE path and error\r\n    + CategoryInfo : SecurityError: (:) [], PRIVATE\r\n")
     result = entry.run(*paths)
-    assert len(calls) == 2 and result["stage"] == "background-observed"
+    assert len(calls) == 2 and result["stage"] == "baseline-observed"
     assert result["helperDiagnostics"]["stderrCategory"] == "SecurityError"
     assert "failure" not in result["helperDiagnostics"]
     assert result["failureKind"] is None and result["cleanupQualified"] is False
@@ -445,8 +449,8 @@ def test_native_input_boundary_stays_one_fixed_sendinput_route(entry):
     act = entry.SCRIPT.split("function Act(", 1)[1].split("function Wait(", 1)[0]
     before_send = act.split("[EntryInput]::SendInput", 1)[0]
     assert before_send.index("Stage $name") < before_send.index("foreground-changed-before-input")
-    assert "background-shell-changed-before-input" in before_send
-    assert "Background" in before_send
+    assert "EntryBaseline" in before_send
+    assert "if($name -in @('first-open-explorer','first-activate-shortcut'))" in before_send
     assert "input-became-held" in before_send
 
 
@@ -465,6 +469,155 @@ def test_background_observation_is_read_only_and_bound_to_same_installed_process
     with pytest.raises(FileExistsError):
         entry.observe_background(*paths)
     assert len(calls) == 1
+
+
+def absent_baseline(value, registration='absent'):
+    baseline = {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0,
+                'registration': registration}
+    value.update(baseline=baseline, baselineObservation=dict(baseline), background=None, native=None,
+                 nativeProfileRetainedForGuestTeardown=registration == 'verified')
+
+
+@pytest.mark.parametrize('registration', ['absent', 'verified'])
+def test_entry_accepts_positive_absence_then_new_workspace_without_claiming_background(
+        entry, paths, monkeypatch, registration):
+    monkeypatch.setattr(entry, '_verify_background', lambda *a: pytest.fail('absence is not background'))
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: successful(entry, value),
+                        background_change=lambda value: absent_baseline(value, registration))
+    result = entry.run(*paths)
+    assert result['ok'] and len(calls) == 2
+    assert result['baseline'] == {'kind': 'absent', 'enumerationComplete': True, 'processCount': 0,
+                                  'registration': registration}
+    assert result['background'] is None and result['backgroundVerified'] is False
+    assert result['scope']['freshWebViewProfileQualified'] is False
+    assert int(result['native']['started']) >= int(result['firstLaunchedAfter'])
+    assert result['sameWindowAndAccessiblePage'] and result['nativeQuitVerified'] and result['cleanupQualified']
+    assert entry.cleanup_input_safe([paths[3]])
+    with pytest.raises(FileExistsError):
+        entry.run(*paths)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('change', [
+    lambda value: value['baseline'].update(enumerationComplete=False),
+    lambda value: value['baseline'].update(processCount=1),
+    lambda value: value['baseline'].update(processCount=False),
+    lambda value: value['baseline'].update(registration='unobserved'),
+    lambda value: value['baseline'].update(kind='unready'),
+    lambda value: value['baseline'].update(extra='unexpected'),
+    lambda value: value.update(backgroundVerified=True),
+    lambda value: value.update(background=native(value)),
+    lambda value: value.update(baselineObservation=None),
+])
+def test_incomplete_or_contradictory_absence_refuses_before_input(entry, paths, monkeypatch, change):
+    def altered(value):
+        absent_baseline(value)
+        change(value)
+        if value['baselineObservation'] is not None:
+            value['baselineObservation'] = dict(value['baseline'])
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=altered)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
+    assert not result['cleanupQualified']
+
+
+@pytest.mark.parametrize('purpose', ['observe', 'quit'])
+def test_background_only_routes_never_accept_absent_entry_baseline(entry, paths, monkeypatch, purpose):
+    observed = paths[3].with_name('observed.json')
+    if purpose == 'quit':
+        fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'))
+        entry.observe_background(*paths[:3], observed)
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=absent_baseline)
+    result = (entry.observe_background(*paths) if purpose == 'observe'
+              else entry.quit_owned(*paths, observed=observed))
+    assert not result['ok'] and len(calls) == 1 and result['inputs'] == []
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
+    assert not result['backgroundVerified'] and not result['nativeQuitVerified']
+    assert not observed.with_name(observed.name + '.quit-claim').exists()
+
+
+@pytest.mark.parametrize('after,birth', [(None, '12345'), ('', '12345'), ('0', '12345'),
+                                      ('12346', '12345'), ('12344', '0')])
+def test_absent_entry_success_requires_new_native_birth_after_its_launch(entry, paths, monkeypatch, after, birth):
+    def incomplete(value):
+        successful(entry, value)
+        value['firstLaunchedAfter'] = after
+        value['native']['started'] = birth
+        return value
+    fake_helper(entry, monkeypatch, paths, incomplete, background_change=absent_baseline)
+    with pytest.raises(RuntimeError, match='lacks its ordinary-entry'):
+        entry.run(*paths)
+
+
+@pytest.mark.parametrize('observation,why', [
+    ({'enumerationComplete': False, 'processCount': None, 'registration': 'unobserved', 'kind': 'unknown'},
+     'unexpected-observation-error'),
+    ({'enumerationComplete': True, 'processCount': 1, 'registration': 'absent', 'kind': 'unready'},
+     'native-baseline-timeout'),
+    ({'enumerationComplete': True, 'processCount': 1, 'registration': 'unobserved', 'kind': 'unknown'},
+     'background-has-visible-window'),
+    ({'enumerationComplete': True, 'processCount': 2, 'registration': 'unobserved', 'kind': 'unknown'},
+     'multiple-background-processes'),
+    ({'enumerationComplete': True, 'processCount': 0, 'registration': 'unobserved', 'kind': 'absent'},
+     'native-installed-registration-differs'),
+])
+def test_baseline_failure_retains_last_observation_without_input_or_cleanup_claim(
+        entry, paths, monkeypatch, observation, why):
+    def refused(value):
+        value.update(stage='native-baseline', baseline=None, baselineObservation=observation,
+                     background=None, native=None, failureKind=why, failureStage='native-baseline')
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: pytest.fail('unexpected input'),
+                        background_change=refused, background_code=1)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
+    assert result['baselineObservation'] == observation and result['baseline'] is None
+    assert result['failureKind'] == why and not result['backgroundVerified']
+    assert result['nativeQuitVerified'] is result['cleanupQualified'] is False
+
+
+@pytest.mark.parametrize('stage', ['first-open-explorer', 'first-activate-shortcut'])
+def test_appearance_before_first_input_preserves_planned_action_and_never_replays(entry, paths, monkeypatch, stage):
+    def refused(value):
+        value.update(stage=stage, failureStage=stage, failureKind='absent-baseline-changed',
+                     baselineObservation={'enumerationComplete': True, 'processCount': 1,
+                                          'registration': 'verified', 'kind': 'background'},
+                     inputs=[{'stage': stage, 'status': 'planned'}])
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, refused, code=1, background_change=absent_baseline)
+    result = entry.run(*paths)
+    assert not result['ok'] and len(calls) == 2
+    assert result['inputs'] == [{'stage': stage, 'status': 'planned'}]
+    assert result['failureKind'] == 'absent-baseline-changed'
+    assert not result['nativeQuitVerified'] and not entry.cleanup_input_safe([paths[3]])
+    with pytest.raises(FileExistsError):
+        entry.run(*paths)
+    assert len(calls) == 2
+
+
+def test_native_baseline_uses_complete_enumeration_and_rechecks_before_first_inputs(entry):
+    # Portable source-boundary checks; native PowerShell/UI execution is separate.
+    enumeration = entry.ENTRY_FUNCTIONS.split('function NativeProcesses {', 1)[1].split('function Act(', 1)[0]
+    assert 'SilentlyContinue' not in enumeration and 'Get-Process -Name' not in enumeration
+    assert '$listed=@(Get-Process -ErrorAction Stop)' in enumeration
+    assert '$remaining=@(Get-Process -ErrorAction Stop)' in enumeration
+    assert enumeration.index('$listed=@(Get-Process -ErrorAction Stop)') < enumeration.index('Where-Object')
+    assert "Need (SamePath $identity.image $r.binding.executable)" in enumeration
+    assert 'if(@($remaining | Where-Object {$_.Id -eq $p.Id}).Count -eq 0) { continue }' in enumeration
+    baseline = entry.ENTRY_FUNCTIONS.split('function Baseline(', 1)[1].split('function Workspace', 1)[0]
+    assert '$prefs=Registration $false' in baseline  # Existing partial/foreign profile refuses.
+    assert "$observation.kind='unready'; return $null" in baseline
+    assert baseline.index("'background-has-visible-window'") < baseline.index('$prefs=Registration $true')
+    assert '$r.baselineObservation=$observation; Save' in baseline
+    assert '$observed.baseline.registration -ceq $r.baseline.registration' in baseline
+    assert "if($phase -ceq 'first') { EntryBaseline }" in entry.ENTRY_FUNCTIONS
+    assert entry.ENTRY.index('EntryBaseline') < entry.ENTRY.index("Launch 'first'")
+    act = entry.ENTRY_FUNCTIONS.split('function Act(', 1)[1].split('function Wait(', 1)[0]
+    assert (act.index('EntryBaseline') < act.index('$r.firstLaunchedAfter=')
+            < act.index('foreground-changed-before-input') < act.index('[EntryInput]::SendInput'))
+    assert "Baseline ($r.purpose -ceq 'entry')" in entry.BACKGROUND_BODY
 
 
 @pytest.mark.parametrize('why', [
@@ -491,7 +644,7 @@ def test_unconfirmed_private_background_argv_is_not_exported_or_used(entry, path
     monkeypatch.setattr(entry, '_verify_background', refuse)
     result = entry.run(*paths)
     assert len(calls) == 1 and not result['ok'] and result['inputs'] == []
-    assert result['failureKind'] == 'background-identity-unconfirmed'
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
     assert 'PRIVATE' not in json.dumps(result) and not result['cleanupQualified']
 
 
@@ -588,7 +741,7 @@ def test_quit_refuses_replaced_process_before_claim_or_input(entry, paths, monke
                         background_change=replaced)
     result = entry.quit_owned(*paths, observed=observed)
     assert len(calls) == 1 and result['inputs'] == [] and not result['ok']
-    assert result['failureKind'] == 'background-identity-unconfirmed'
+    assert result['failureKind'] == 'native-baseline-unconfirmed'
     assert not observed.with_name(observed.name + '.quit-claim').exists()
 
 
@@ -649,7 +802,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         receipt = Path(argv[8])
         initial = json.loads(receipt.read_text())
         payload = json.loads(options["input"])
-        assert payload == {'script': entry.SCRIPT, 'backgroundScript': entry.BACKGROUND_SCRIPT}
+        assert payload == {'script': entry.SCRIPT, 'backgroundScript': entry.BACKGROUND_SCRIPT,
+                           'workspaceScript': entry.WORKSPACE_SCRIPT}
         binding = initial["binding"]
         assert set(binding) == {"shortcut", "shortcutSha256", "executable", "executableSha256"}
         contents = []
@@ -664,7 +818,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
-                           'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest()}
+                           'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
+                           'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest()}
         assert program.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n")
         assert entry.STARTUP in program and entry.ENTRY not in program
         assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
@@ -677,6 +832,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "ParseInput($source.backgroundScript" in program
         assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
         assert program.index('ParseInput($source.backgroundScript') < program.index(entry.STARTUP)
+        assert program.index('ParseInput($source.workspaceScript') < program.index(entry.STARTUP)
+        assert program.count('if($errors.Count -ne 0)') == 3
         assert "AutomationElement]::RootElement" in entry.STARTUP
         assert "[IO.File]::Replace($temp,$Receipt,[System.Management.Automation.Language.NullString]::Value)" in entry.PERSISTENCE
         assert "Diagnostic $_ 'writing-receipt'" in entry.PERSISTENCE
@@ -721,6 +878,7 @@ def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_inp
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
                       'observationScriptSha256': hashlib.sha256(entry.BACKGROUND_SCRIPT.encode()).hexdigest(),
+                      'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
                       "fileBindingsVerified": True,
                       "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
@@ -767,6 +925,7 @@ def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, p
     (0, lambda value: value, b""),
     (0, lambda value: {**value, "stage": "startup-ready", "scriptSha256": "0" * 64}, b""),
     (0, lambda value: {**value, "stage": "startup-ready", "observationScriptSha256": "0" * 64}, b""),
+    (0, lambda value: {**value, "stage": "startup-ready", "workspaceScriptSha256": "0" * 64}, b""),
     (0, lambda value: {**value, "stage": "startup-ready", "extra": "PRIVATE"}, b""),
     (0, lambda value: b"invalid PRIVATE JSON", b""),
     (0, lambda value: b"x" * 4097, b""),

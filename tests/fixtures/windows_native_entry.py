@@ -1,13 +1,14 @@
-"""First visible Explorer entry and warm reopen of the owned background shell.
+"""First visible Explorer entry and warm reopen from an observed native baseline.
 
 The caller owns the disposable desktop, verified shortcut/native inventory and a
 trusted running local host. This helper never starts the native exe itself. It
 uses Windows input and reads Windows accessibility; it is not a generic input
 bridge. A failed or interrupted input is never replayed. Native preferences and
 WebView2 data are left for disposal of the guest, not recursively deleted here.
-Supervised host startup deliberately starts the native background shell. Its
-exact installed identity is observed before input; neither this admission nor
-first visible entry asserts an empty WebView2 profile or cache.
+Supervised host startup may start the native background shell. Entry admits
+either its exact installed identity or positively confirmed process absence;
+neither admission asserts an empty WebView2 profile or cache. Read-only
+background observation and cleanup still require the exact background shell.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ SCOPE = {
     "noReloadQualified": False,
     "modelQualified": False,
     "uiAuthenticationQualified": False,
-    "entryTemperature": "background-shell-first-visible",
+    "entryTemperature": "observed-baseline-first-visible",
     "freshWebViewProfileQualified": False,
     "visiblePageWitness": "workspace-and-document-accessible-names",
 }
@@ -279,13 +280,18 @@ function HashText([string]$value) {
 }
 function NativeProcesses {
   $script:startupStage='native-processes'
-  foreach($p in @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($r.binding.executable)) -ErrorAction SilentlyContinue)) {
+  # A failed enumeration is never evidence of absence. Enumerate completely
+  # before filtering; an empty exact-name selection is then a positive result.
+  $name=[IO.Path]::GetFileNameWithoutExtension($r.binding.executable)
+  $listed=@(Get-Process -ErrorAction Stop)
+  foreach($p in @($listed | Where-Object {$_.ProcessName -ieq $name})) {
     Need ($p.SessionId -eq $r.binding.session) 'native-process-in-another-session'
     try { $identity=Identity $p.Id }
     catch {
       # The normal registration/forwarder can exit between enumeration and
       # inspection. Confirm absence; never swallow a live-process refusal.
-      if($null -eq (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) { continue }
+      $remaining=@(Get-Process -ErrorAction Stop)
+      if(@($remaining | Where-Object {$_.Id -eq $p.Id}).Count -eq 0) { continue }
       throw
     }
     Need (SamePath $identity.image $r.binding.executable) 'another-native-image-in-session'
@@ -307,15 +313,18 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
       Save
     }
   }
+  if($name -in @('first-open-explorer','first-activate-shortcut')) {
+    EntryBaseline
+  }
+  if($name -ceq 'first-activate-shortcut') {
+    $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc()
+    $r.firstLaunchedAfter=$script:firstStarted.ToString(); Save
+  }
   Desktop
   $now=Foreground
   Need ((SameIdentity $now $expected) -and $now.hwnd -eq $expected.hwnd) 'foreground-changed-before-input'
   foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-became-held' }
-  if($name -in @('first-open-explorer','first-activate-shortcut')) {
-    Need (SameIdentity (Background) $script:native) 'background-shell-changed-before-input'
-  }
   if($name -ceq 'synthetic-activate-shortcut') { $script:workspaceWatch=[Diagnostics.Stopwatch]::StartNew() }
-  if($name -ceq 'first-activate-shortcut') { $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   $sent=[EntryInput]::SendInput($inputs.Length,$inputs,[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input]))
   $event.status=if($sent -eq $inputs.Length){'sent'}else{'unknown'}; Save
@@ -358,7 +367,7 @@ function ExplorerWindow($hwnd) {
 }
 function Launch([string]$phase) {
   BoundFiles
-  if($phase -ceq 'first') { Need (SameIdentity (Background) $script:native) 'background-shell-changed' }
+  if($phase -ceq 'first') { EntryBaseline }
   elseif($phase -ceq 'synthetic') { BoundWorkspaceShortcut; Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running' }
   else { Need ((SameIdentity (Foreground) $script:native) -and (Foreground).hwnd -eq $script:window.hwnd) 'warm-native-not-foreground' }
   $before=@(ShellWindows)
@@ -413,7 +422,7 @@ function Launch([string]$phase) {
 }
 function Registration([bool]$waitForRegistration) {
   $script:startupStage='native-registration'
-  # Supervised host startup registers the exact installed background owner.
+  # Both supervised startup and ordinary entry register this installed owner.
   # Preserve those settings; this is not a fresh-cache test.
   $preferences=Join-Path $nativeProfile 'preferences.json'
   if(!(Test-Path -LiteralPath $preferences)) {
@@ -436,16 +445,50 @@ function Registration([bool]$waitForRegistration) {
   Need ($origin.AbsoluteUri -ceq ([Uri]$services[0].address).AbsoluteUri) 'native-registration-origin-differs'
   $prefs
 }
+function Baseline([bool]$allowAbsent) {
+  $observation=[pscustomobject]@{enumerationComplete=$false;processCount=$null;registration='unobserved';kind='unknown'}
+  try {
+    $processes=@(NativeProcesses)
+    $observation.enumerationComplete=$true; $observation.processCount=$processes.Count
+    Need ($processes.Count -le 1) 'multiple-background-processes'
+    if($processes.Count -eq 0) {
+      $observation.kind='absent'
+      if(!$allowAbsent) { return $null }
+      $prefs=Registration $false
+      $observation.registration=if($null -eq $prefs){'absent'}else{'verified'}
+      return @{baseline=$observation;native=$null}
+    }
+    Need ($processes[0].accountSid -ceq $r.binding.accountSid) 'background-account-changed'
+    $windows=@($root.FindAll($children,$all) | Where-Object {$_.Current.ProcessId -eq $processes[0].pid -and (Visible $_)})
+    Need ($windows.Count -eq 0) 'background-has-visible-window'
+    $prefs=Registration $true
+    $observation.registration=if($null -eq $prefs){'absent'}else{'verified'}
+    if($null -eq $prefs) { $observation.kind='unready'; return $null }
+    $observation.kind='background'
+    return @{baseline=$observation;native=$processes[0]}
+  } finally {
+    # Keep only the last fixed facts, including an incomplete/error observation.
+    # Unchanged polling does not repeatedly write the same receipt.
+    if(($r.baselineObservation | ConvertTo-Json -Compress) -cne ($observation | ConvertTo-Json -Compress)) {
+      $r.baselineObservation=$observation; Save
+    }
+  }
+}
 function Background {
-  $processes=@(NativeProcesses)
-  Need ($processes.Count -le 1) 'multiple-background-processes'
-  if($processes.Count -eq 0) { return $null }
-  Need ($processes[0].accountSid -ceq $r.binding.accountSid) 'background-account-changed'
-  $prefs=Registration $true
-  if($null -eq $prefs) { return $null }
-  $windows=@($root.FindAll($children,$all) | Where-Object {$_.Current.ProcessId -eq $processes[0].pid -and (Visible $_)})
-  Need ($windows.Count -eq 0) 'background-has-visible-window'
-  $processes[0]
+  $observed=Baseline $false
+  if($null -ne $observed) { return $observed.native }
+  $null
+}
+function EntryBaseline {
+  if($r.baseline.kind -ceq 'absent') {
+    Need ($r.purpose -ceq 'entry' -and !$r.backgroundVerified -and $null -eq $r.background -and $null -eq $script:native) 'absent-baseline-not-admitted'
+    $observed=Baseline $true
+    Need ($null -ne $observed -and $observed.baseline.kind -ceq 'absent' -and
+          $observed.baseline.registration -ceq $r.baseline.registration) 'absent-baseline-changed'
+  } else {
+    Need ($r.baseline.kind -ceq 'background' -and $r.backgroundVerified -eq $true -and $null -ne $script:native) 'background-not-admitted'
+    Need (SameIdentity (Background) $script:native) 'background-shell-changed'
+  }
 }
 function Workspace {
   $processes=@(NativeProcesses)
@@ -540,9 +583,8 @@ ENTRY = r'''
 try {
   Stage 'preflight'
   Desktop; BoundFiles
-  Need ($r.backgroundVerified -eq $true -and $null -ne $r.background) 'background-not-admitted'
   $script:native=$r.background
-  Need (SameIdentity (Background) $script:native) 'background-shell-changed'
+  EntryBaseline
   PrepareShell
   Launch 'first'
   $first=Wait 'first-workspace' 360 { Workspace }
@@ -581,12 +623,13 @@ COMMON = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + OBSERVATIO
 SCRIPT = COMMON + ENTRY + GUARDED_END
 BACKGROUND_BODY = r'''
 try {
-  Stage 'background-observation'
+  Stage 'baseline-observation'
   Desktop; BoundFiles
-  $observed=Wait 'background-shell' 45 { Background }
-  $r.background=$observed; $r.native=$observed
+  $observed=Wait 'native-baseline' 45 { Baseline ($r.purpose -ceq 'entry') }
+  $r.baseline=$observed.baseline
+  $r.background=$observed.native; $r.native=$observed.native
   $r.nativeProfileRetainedForGuestTeardown=Test-Path -LiteralPath $nativeProfile
-  Stage 'background-observed'
+  Stage 'baseline-observed'
 } catch {
   Diagnostic $_ $script:startupStage
   $r.failureKind=$script:reason; $r.failureStage=$r.stage
@@ -815,6 +858,8 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.backgroundScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
+  [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
+  if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
 ''' + STARTUP + OBSERVATIONS + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
@@ -837,11 +882,13 @@ Stage 'startup-ready'
             binding[role], binding[role + 'Sha256'] = str(path), digest
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
-                   'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest()}
+                   'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
+                   'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()}
         receipt.write_text(json.dumps(initial), encoding='utf-8')
         try:
             code, facts = _invoke(program, receipt, timeout=60,
-                                  input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT}).encode())
+                                  input=json.dumps({'script': SCRIPT, 'backgroundScript': BACKGROUND_SCRIPT,
+                                                    'workspaceScript': WORKSPACE_SCRIPT}).encode())
         except (OSError, subprocess.TimeoutExpired) as error:
             raise PreflightFailure(getattr(error, 'entry_diagnostics', None)) from None
         try:
@@ -854,6 +901,7 @@ Stage 'startup-ready'
             raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
             'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
+            'workspaceScriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
             "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
             "scope": "syntax/startup/receipt/desktop/foreground/shell and owned-file hashes only; no input/install"}
@@ -887,6 +935,24 @@ def _same_native(left, right):
             and str(left.get('image', '')).casefold() == str(right.get('image', '')).casefold())
 
 
+def _baseline(value, binding, purpose, *, verified=True):
+    observed = value.get('baseline')
+    if (not isinstance(observed, dict)
+            or set(observed) != {'kind', 'enumerationComplete', 'processCount', 'registration'}
+            or observed.get('enumerationComplete') is not True
+            or type(observed.get('processCount')) is not int
+            or value.get('baselineObservation') != observed):
+        return False
+    if observed.get('kind') == 'absent':
+        return (purpose == 'entry' and observed['processCount'] == 0
+                and observed.get('registration') in {'absent', 'verified'}
+                and value.get('background') is None and value.get('backgroundVerified') is False)
+    return (observed.get('kind') == 'background' and observed['processCount'] == 1
+            and observed.get('registration') == 'verified'
+            and _native(value.get('background'), binding)
+            and value.get('backgroundVerified') is verified)
+
+
 def _read(receipt: Path, binding: dict, purpose: str) -> dict:
     if receipt.stat().st_size > 65536:
         raise RuntimeError("Native entry receipt exceeds its finite bound")
@@ -899,9 +965,16 @@ def _read(receipt: Path, binding: dict, purpose: str) -> dict:
         raise RuntimeError("Native entry receipt binding changed")
     if value.get("ok") is True:
         first, native, inputs = value.get("first"), value.get("native"), value.get("inputs")
-        valid = (value.get('backgroundVerified') is True and _native(value.get('background'), binding)
-                 and all(value.get(key) is None for key in ('failureKind', 'failureStage', 'failureHResult', 'cleanupFailureKind'))
-                 and _same_native(value.get('background'), native))
+        valid = (_baseline(value, binding, purpose) and _native(native, binding)
+                 and all(value.get(key) is None for key in ('failureKind', 'failureStage', 'failureHResult', 'cleanupFailureKind')))
+        if valid and value['baseline']['kind'] == 'background':
+            valid = _same_native(value['background'], native)
+        elif valid:
+            # An absent baseline must lead to a new process born after this
+            # receipt's one Explorer activation, never adoption of an older one.
+            after = value.get('firstLaunchedAfter')
+            valid = (isinstance(after, str) and after.isdigit() and int(after) > 0
+                     and int(native['started']) >= int(after))
         if purpose == 'observe':
             if not (valid and inputs == [] and value.get('stage') == 'complete'
                     and value.get('nativeQuitVerified') is False and value.get('cleanupQualified') is False
@@ -982,6 +1055,7 @@ def _initial(binding, purpose):
     return {"schema": 1, "binding": binding, "scope": SCOPE, 'purpose': purpose, "ok": False,
               "stage": "not-started", "inputs": [], "native": None, "first": None, "warm": None,
               'background': None, 'backgroundVerified': False,
+              'baseline': None, 'baselineObservation': None, 'firstLaunchedAfter': None,
               "nativeQuitVerified": False, "sameWindowAndAccessiblePage": False,
               "failureKind": None, "failureStage": None, "failureHResult": None,
               "cleanupFailureKind": None, "cleanupQualified": False,
@@ -1013,23 +1087,26 @@ def _operation(shortcut, executable, session, receipt, purpose, *, observed=None
     try:
         code, facts = _invoke(BACKGROUND_SCRIPT, receipt, timeout=60)
         result = _read(receipt, binding, purpose)
-        result['backgroundDiagnostics'] = facts
-        if code != 0 or 'failure' in facts or result.get('stage') != 'background-observed':
+        result['baselineDiagnostics'] = facts
+        if code != 0 or 'failure' in facts or result.get('stage') != 'baseline-observed':
             result.update(ok=False, helperExitCode=code)
             _save(receipt, result)
             return result
         try:
-            _verify_background(binding, result.get('background'))
+            if not _baseline(result, binding, purpose, verified=False):
+                raise ValueError('The observed native baseline is incomplete')
+            if result['baseline']['kind'] == 'background':
+                _verify_background(binding, result['background'])
             if _installed_binding(Path(binding['shortcut']), Path(binding['executable'])) != {
                     key: binding[key] for key in ('accountSid', 'registryKey')}:
                 raise ValueError('The installed registration changed during observation')
             if prior is not None and not _same_native(prior['native'], result['background']):
                 raise ValueError('The observed background process was replaced')
         except (OSError, ValueError):
-            result.update(failureKind='background-identity-unconfirmed', failureStage='background-observed')
+            result.update(failureKind='native-baseline-unconfirmed', failureStage='baseline-observed')
             _save(receipt, result)
             return result
-        result.update(backgroundVerified=True)
+        result.update(backgroundVerified=result['baseline']['kind'] == 'background')
         if purpose == 'observe':
             result.update(ok=True, stage='complete')
             _save(receipt, result)
@@ -1061,7 +1138,7 @@ def _operation(shortcut, executable, session, receipt, purpose, *, observed=None
 
 
 def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
-    """Background shell → first visible Explorer entry → warm reopen → Quit, once."""
+    """Observed native baseline → Explorer entry → warm reopen → Quit, once."""
     return _operation(shortcut, executable, session, receipt, 'entry')
 
 
