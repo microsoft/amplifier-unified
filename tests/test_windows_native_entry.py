@@ -1216,10 +1216,16 @@ def start_native_windows_observation(**change):
             'complete': True, 'win32Error': None, 'windows': [790], 'truncated': False, **change}
 
 
+def start_native_root_window(**change):
+    return {'state': 'observed', 'style': 0, 'isChild': False, 'win32Error': None,
+            'parentState': 'no-handle', 'parentHwnd': None, **change}
+
+
 def start_native_point_sample(**change):
     return {'state': 'observed', 'phase': 'complete', 'point': [750, 290],
             'hitOwner': start_target_observation(),
-            'rootOwner': start_target_observation(hwnd=800), **change}
+            'rootOwner': start_target_observation(hwnd=800),
+            'rootWindow': start_native_root_window(), **change}
 
 
 def start_native_point_bracket(**change):
@@ -1331,11 +1337,12 @@ def test_start_native_point_bracket_copies_each_endpoint_without_aliasing(entry)
     assert retained == facts and copied is not bracket
     for endpoint in ('before', 'after'):
         assert copied[endpoint] is not bracket[endpoint]
-        for field in ('point', 'hitOwner', 'rootOwner'):
+        for field in ('point', 'hitOwner', 'rootOwner', 'rootWindow'):
             assert copied[endpoint][field] is not bracket[endpoint][field]
     copied['before']['point'][0] = 1
     copied['before']['hitOwner']['pid'] = 1
     copied['after']['rootOwner']['hwnd'] = 1
+    copied['before']['rootWindow']['style'] = 1
     assert bracket == start_native_point_bracket()
     assert copied['after']['point'] == [750, 290]
     assert copied['after']['hitOwner'] == start_target_observation()
@@ -1352,10 +1359,10 @@ def test_start_native_point_bracket_keeps_missing_endpoints_unknown(entry, prese
 
 
 @pytest.mark.parametrize('state', ['changed', 'unreadable'])
-@pytest.mark.parametrize('phase', ['desktop', 'foreground', 'hit'])
+@pytest.mark.parametrize('phase', ['desktop', 'foreground', 'hit', 'window-type', 'hit-recheck'])
 def test_start_native_point_bracket_preserves_partial_endpoint_without_completion(entry, state, phase):
     sample = start_native_point_sample(state=state, phase=phase, rootOwner=None,
-        hitOwner=start_target_observation() if phase == 'hit' else None)
+        hitOwner=start_target_observation() if phase == 'hit' else None, rootWindow=None)
     bracket = start_native_point_bracket(before=sample, after=None)
     facts = start_entry(targetWindowPointObservation=bracket)
     assert entry._start_facts(facts)
@@ -1372,6 +1379,7 @@ def test_start_native_point_bracket_preserves_partial_endpoint_without_completio
     ('sample', 'point', None), ('sample', 'point', [750, 290, 0]),
     ('sample', 'title', 'PRIVATE'), ('sample', 'uiaOwner', start_target_observation()),
     ('sample', 'hitOwner', None), ('sample', 'rootOwner', None),
+    ('sample', 'rootWindow', None),
     ('sample', 'state', 'changed'), ('sample', 'state', 'unreadable'),
     ('hitOwner', 'pid', True), ('rootOwner', 'hwnd', 0),
     ('hitOwner', 'systemImage', 'C:\\Users\\Synthetic\\private.exe'),
@@ -1409,6 +1417,84 @@ def test_start_native_point_bracket_requires_the_start_entry_field_even_when_nul
     assert facts['targetWindowPointObservation'] is None and entry._start_facts(facts)
     del facts['targetWindowPointObservation']
     assert not entry._start_facts(facts) and entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('style,is_child', [(0, False), (0x80000000, False),
+                                          (0x40000000, True), (0xffffffff, True)])
+def test_start_native_window_type_preserves_unsigned_style_and_child_bit(entry, style, is_child):
+    window = start_native_root_window(style=style, isChild=is_child)
+    bracket = start_native_point_bracket(after=start_native_point_sample(rootWindow=window))
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert entry._start_facts(facts)
+    actual = entry._closed_diagnostics({'startEntry': facts})['startEntry']['targetWindowPointObservation']['after']['rootWindow']
+    assert actual == window and actual is not window
+    assert actual['parentState'] == 'no-handle' and actual['parentHwnd'] is None
+    assert set(actual) == {'state', 'style', 'isChild', 'win32Error', 'parentState', 'parentHwnd'}
+
+
+@pytest.mark.parametrize('error', [None, -(2 ** 31), 5, 2 ** 31 - 1])
+def test_start_native_window_type_keeps_unreadable_style_distinct_from_zero(entry, error):
+    window = start_native_root_window(state='unreadable', style=None, isChild=None,
+                                     win32Error=error, parentState='unreadable')
+    bracket = start_native_point_bracket(before=start_native_point_sample(rootWindow=window))
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert entry._start_facts(facts)
+    actual = entry._closed_diagnostics({'startEntry': facts})['startEntry']['targetWindowPointObservation']['before']
+    assert actual['state'] == 'observed' and actual['phase'] == 'complete'
+    assert actual['rootWindow'] == window and actual['rootWindow']['style'] is None
+    assert actual['rootWindow']['parentState'] == 'unreadable'
+
+
+@pytest.mark.parametrize('state,handle', [('returned', 1), ('returned', 2 ** 64 - 1),
+                                        ('no-handle', None), ('unreadable', None)])
+def test_start_native_window_type_retains_parent_outcome_without_parentless_claim(entry, state, handle):
+    window = start_native_root_window(parentState=state, parentHwnd=handle)
+    facts = start_entry(targetWindowPointObservation=start_native_point_bracket(
+        after=start_native_point_sample(rootWindow=window)))
+    assert entry._start_facts(facts)
+    actual = entry._closed_diagnostics({'startEntry': facts})['startEntry']['targetWindowPointObservation']['after']['rootWindow']
+    assert actual == window and actual['parentState'] == state
+    assert actual['parentHwnd'] == handle
+
+
+@pytest.mark.parametrize('change', [
+    {'state': 'PRIVATE'}, {'state': []}, {'style': -1}, {'style': 2 ** 32}, {'style': True},
+    {'style': None}, {'isChild': True}, {'isChild': 0}, {'style': 0x40000000},
+    {'win32Error': 0}, {'win32Error': 5}, {'parentState': 'parentless'},
+    {'parentState': []}, {'parentHwnd': 7}, {'parentState': 'returned'},
+    {'parentState': 'returned', 'parentHwnd': 0}, {'parentState': 'returned', 'parentHwnd': True},
+    {'parentState': 'returned', 'parentHwnd': 2 ** 64}, {'message': 'PRIVATE'},
+])
+def test_start_native_window_type_rejects_private_unbounded_or_inconsistent_values(entry, change):
+    window = start_native_root_window(**change)
+    facts = start_entry(targetWindowPointObservation=start_native_point_bracket(
+        before=start_native_point_sample(rootWindow=window)))
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('change', [
+    {'style': 0}, {'isChild': False}, {'win32Error': 0}, {'win32Error': True},
+    {'win32Error': -(2 ** 31) - 1}, {'win32Error': 2 ** 31}, {'win32Error': 'PRIVATE'},
+    {'parentState': 'no-handle'}, {'parentState': 'returned', 'parentHwnd': 1},
+])
+def test_start_native_window_type_unreadable_cannot_invent_style_or_parent(entry, change):
+    window = {**start_native_root_window(state='unreadable', style=None, isChild=None,
+        parentState='unreadable'), **change}
+    facts = start_entry(targetWindowPointObservation=start_native_point_bracket(
+        after=start_native_point_sample(rootWindow=window)))
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+def test_start_native_window_type_requires_each_closed_field(entry):
+    for field in start_native_root_window():
+        window = start_native_root_window()
+        del window[field]
+        facts = start_entry(targetWindowPointObservation=start_native_point_bracket(
+            before=start_native_point_sample(rootWindow=window)))
+        assert not entry._start_facts(facts), field
+        assert entry._closed_diagnostics({'startEntry': facts}) == {}, field
 
 
 @pytest.mark.parametrize('visited', [0, 12, 4096])
@@ -2080,13 +2166,24 @@ def test_start_native_point_bracket_wraps_one_query_and_preserves_original_failu
             '    finally { $r.startEntry.targetWindowPointObservation.after=ObserveStartNativePoint $foreground }') in target
     observe = source.split('function ObserveStartNativePoint(', 1)[1].split('function ObserveStartPoint(', 1)[0]
     statements = '\n'.join(line for line in observe.splitlines() if not line.lstrip().startswith('#'))
-    assert "state='unreadable'; phase='desktop'; point=@(750,290); hitOwner=$null; rootOwner=$null" in statements
+    assert ("state='unreadable'; phase='desktop'; point=@(750,290)\n"
+            "    hitOwner=$null; rootOwner=$null; rootWindow=$null") in statements
     assert statements.index('Desktop') < statements.index("$o.phase='foreground'") < statements.index("$o.phase='hit'")
     assert "SameIdentity $foreground $owner" in statements and '$foreground.hwnd -ne $owner.hwnd' in statements
     assert "{ $o.state='changed'; return $o }" in statements
-    assert statements.count('ReadStartPointOwners $p') == 1
+    assert statements.count('ReadStartPointOwners $p') == 2
     assert '$o.hitOwner=StartOwnerObservation $native.target $native.package' in statements
     assert '$o.rootOwner=StartOwnerObservation $native.rootOwner $native.rootPackage' in statements
+    assert "$o.phase='window-type'; $o.rootWindow=[EntryInput]::StartWindowType($native.top)" in statements
+    assert statements.index("$o.phase='window-type'") < statements.index("$o.phase='hit-recheck'")
+    recheck = statements.split("$o.phase='hit-recheck'", 1)[1]
+    assert recheck.index('$again=ReadStartPointOwners $p') < recheck.index("$o.phase='complete'")
+    assert '$null -eq $again -or $again.hit -ne $native.hit -or $again.top -ne $native.top' in recheck
+    assert '!(SameIdentity $again.target $native.target)' in recheck
+    assert '!(SameIdentity $again.rootOwner $native.rootOwner)' in recheck
+    assert "($again.package -join '|') -cne ($native.package -join '|')" in recheck
+    assert "($again.rootPackage -join '|') -cne ($native.rootPackage -join '|')" in recheck
+    assert "{ $o.state='changed'; return $o }" in recheck
     assert "$o.phase='complete'; $o.state='observed'" in statements
     assert 'catch {' in statements
     final = statements.split('finally {', 1)[1]
@@ -2097,6 +2194,27 @@ def test_start_native_point_bracket_wraps_one_query_and_preserves_original_failu
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
     assert control.index('$r.startEntry.targetWindowPointObservation=$null') < control.index('$target=StartTarget $owner')
     assert 'targetWindowPointObservation=$null' in source.split('function StartExplorer {', 1)[1]
+
+
+def test_start_native_window_type_reads_fixed_style_and_retains_unknown_parent(entry):
+    source = entry.STARTUP
+    assert ('[DllImport("user32.dll",EntryPoint="GetWindowLongPtrW",SetLastError=true)]\n'
+            '  static extern IntPtr WindowStyle(IntPtr hwnd,int index);') in source
+    read = source.split('public static WindowTypeFacts StartWindowType(', 1)[1].split(
+        'public sealed class DesktopWindowFacts', 1)[0]
+    statements = '\n'.join(line.split('//', 1)[0] for line in read.splitlines())
+    assert 'if(IntPtr.Size!=8 || hwnd.ToInt64()<=0) return facts;' in statements
+    assert re.search(r'SetLastError\(0\);\s+var style=WindowStyle\(hwnd,-16\);\s+'
+                     r'int error=Marshal.GetLastWin32Error\(\);', statements)
+    assert 'if(style==IntPtr.Zero && error!=0) { facts.win32Error=error; return facts; }' in statements
+    assert 'facts.style=unchecked((uint)style.ToInt64());' in statements
+    assert 'facts.isChild=(facts.style.Value & 0x40000000u)!=0;' in statements
+    assert 'var parent=GetAncestor(hwnd,1);' in statements
+    assert 'if(parent==IntPtr.Zero) facts.parentState="no-handle";' in statements
+    assert 'else if(parent.ToInt64()>0) { facts.parentHwnd=parent.ToInt64(); facts.parentState="returned"; }' in statements
+    assert 'catch(Exception) { }' in statements
+    assert not re.search(r'GetParent|GetWindow\(|Enum|SendInput|AutomationElement|StartWindows|'
+                         r'Thread\.Sleep|\.Message|\.ToString\(', statements)
 
 
 def test_start_native_point_bracket_shares_only_initial_native_owner_reads(entry):
@@ -3380,7 +3498,7 @@ def test_start_native_windows_refusal_preserves_query_without_sixth_input(entry,
 
 
 @pytest.mark.parametrize('case', ['stable', 'late', 'different-owners', 'changed', 'unreadable',
-                                  'missing', 'query-error'])
+                                  'missing', 'query-error', 'window-child', 'window-unreadable'])
 def test_start_native_point_bracket_cannot_replace_query_or_control_readiness(
         entry, paths, monkeypatch, case):
     bracket = start_native_point_bracket()
@@ -3391,9 +3509,16 @@ def test_start_native_point_bracket_cannot_replace_query_or_control_readiness(
     elif case in {'changed', 'unreadable', 'query-error'}:
         bracket['after'] = start_native_point_sample(
             state='changed' if case == 'changed' else 'unreadable',
-            phase='foreground' if case == 'changed' else 'hit', hitOwner=None, rootOwner=None)
+            phase='foreground' if case == 'changed' else 'hit', hitOwner=None, rootOwner=None,
+            rootWindow=None)
     elif case == 'missing':
         bracket = {'before': None, 'after': None}
+    elif case == 'window-child':
+        bracket['after']['rootWindow'] = start_native_root_window(style=0x40000000, isChild=True,
+            parentState='returned', parentHwnd=17)
+    elif case == 'window-unreadable':
+        bracket['after']['rootWindow'] = start_native_root_window(state='unreadable', style=None,
+            isChild=None, win32Error=5, parentState='unreadable')
     query = (None if case == 'query-error' else start_native_windows_observation(
         targetCount=0, visibleTargetCount=0, rootTargetCount=0, windows=[]))
     facts = start_entry(status='refused', ownerCheck='target-windows',

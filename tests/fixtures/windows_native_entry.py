@@ -161,6 +161,35 @@ public static class EntryInput {
   [return:MarshalAs(UnmanagedType.Bool)]
   static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("kernel32.dll")] static extern void SetLastError(uint error);
+  [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW",SetLastError=true)]
+  static extern IntPtr WindowStyle(IntPtr hwnd,int index);
+  public sealed class WindowTypeFacts {
+    // state describes the style read; parentState is independent and may be unknown.
+    public string state="unreadable", parentState="unreadable";
+    public uint? style=null;
+    public bool? isChild=null;
+    public int? win32Error=null;
+    public long? parentHwnd=null;
+  }
+  public static WindowTypeFacts StartWindowType(IntPtr hwnd) {
+    var facts=new WindowTypeFacts();
+    // This fixture already qualifies 64-bit x64/ARM64. No alternate ABI.
+    if(IntPtr.Size!=8 || hwnd.ToInt64()<=0) return facts;
+    try {
+      SetLastError(0);
+      var style=WindowStyle(hwnd,-16); // GWL_STYLE, a 32-bit bitfield.
+      int error=Marshal.GetLastWin32Error();
+      if(style==IntPtr.Zero && error!=0) { facts.win32Error=error; return facts; }
+      facts.style=unchecked((uint)style.ToInt64());
+      facts.isChild=(facts.style.Value & 0x40000000u)!=0; // WS_CHILD
+      facts.state="observed";
+      var parent=GetAncestor(hwnd,1); // GA_PARENT, never the owner-window link.
+      // The existing API binding does not disambiguate null from failure.
+      if(parent==IntPtr.Zero) facts.parentState="no-handle";
+      else if(parent.ToInt64()>0) { facts.parentHwnd=parent.ToInt64(); facts.parentState="returned"; }
+    } catch(Exception) { } // Keep independent fixed facts; no exception text.
+    return facts;
+  }
   public sealed class DesktopWindowFacts {
     public string state="observing", failure=null;
     public uint targetPid;
@@ -1280,7 +1309,8 @@ function ReadStartPointOwners($p) {
 function ObserveStartNativePoint($owner) {
   # Only native identity facts at one endpoint; no UIA, selection or input.
   $savedStage=$r.stage; $savedStartup=$script:startupStage; $savedReason=$script:reason
-  $o=[pscustomobject]@{state='unreadable'; phase='desktop'; point=@(750,290); hitOwner=$null; rootOwner=$null}
+  $o=[pscustomobject]@{state='unreadable'; phase='desktop'; point=@(750,290)
+    hitOwner=$null; rootOwner=$null; rootWindow=$null}
   try {
     Desktop
     $o.phase='foreground'; $foreground=Foreground
@@ -1290,6 +1320,12 @@ function ObserveStartNativePoint($owner) {
     if($null -eq $native) { return $o }
     $o.hitOwner=StartOwnerObservation $native.target $native.package
     $o.rootOwner=StartOwnerObservation $native.rootOwner $native.rootPackage
+    $o.phase='window-type'; $o.rootWindow=[EntryInput]::StartWindowType($native.top)
+    $o.phase='hit-recheck'; $again=ReadStartPointOwners $p
+    if($null -eq $again -or $again.hit -ne $native.hit -or $again.top -ne $native.top -or
+       !(SameIdentity $again.target $native.target) -or !(SameIdentity $again.rootOwner $native.rootOwner) -or
+       ($again.package -join '|') -cne ($native.package -join '|') -or
+       ($again.rootPackage -join '|') -cne ($native.rootPackage -join '|')) { $o.state='changed'; return $o }
     $o.phase='complete'; $o.state='observed'
   } catch {
     if($script:reason -cne $savedReason -and $script:reason -cin @('wrong-session','input-desktop-not-default',
@@ -2082,6 +2118,27 @@ def _start_point_observation(value):
     return value['phase'] != 'complete'
 
 
+def _start_window_type_observation(value):
+    """Style and parent-handle facts only; null parent does not prove no parent."""
+    if (not isinstance(value, dict) or set(value) != {
+            'state', 'style', 'isChild', 'win32Error', 'parentState', 'parentHwnd'}
+            or value['state'] not in ('observed', 'unreadable')
+            or value['parentState'] not in ('returned', 'no-handle', 'unreadable')
+            or value['win32Error'] is not None and (type(value['win32Error']) is not int
+                or not -(2**31) <= value['win32Error'] < 2**31 or value['win32Error'] == 0)):
+        return False
+    if value['parentState'] == 'returned':
+        if type(value['parentHwnd']) is not int or not 0 < value['parentHwnd'] < 2**64:
+            return False
+    elif value['parentHwnd'] is not None:
+        return False
+    if value['state'] == 'observed':
+        return (type(value['style']) is int and 0 <= value['style'] < 2**32
+                and type(value['isChild']) is bool and value['isChild'] == bool(value['style'] & 0x40000000)
+                and value['win32Error'] is None)
+    return (value['style'] is None and value['isChild'] is None and value['parentState'] == 'unreadable')
+
+
 def _start_window_point_observation(value):
     """Two diagnostic endpoints, not continuous-presence or discovery proof."""
     if not isinstance(value, dict) or set(value) != {'before', 'after'}:
@@ -2089,15 +2146,17 @@ def _start_window_point_observation(value):
     for sample in value.values():
         if sample is None:
             continue
-        if (not isinstance(sample, dict) or set(sample) != {'state', 'phase', 'point', 'hitOwner', 'rootOwner'}
+        if (not isinstance(sample, dict) or set(sample) != {'state', 'phase', 'point', 'hitOwner', 'rootOwner', 'rootWindow'}
                 or sample['state'] not in ('observed', 'changed', 'unreadable')
-                or sample['phase'] not in ('desktop', 'foreground', 'hit', 'complete')
+                or sample['phase'] not in ('desktop', 'foreground', 'hit', 'window-type', 'hit-recheck', 'complete')
                 or sample['point'] != [750, 290] or any(type(n) is not int for n in sample['point'])
                 or any(sample[k] is not None and not _start_owner_observation(sample[k])
-                       for k in ('hitOwner', 'rootOwner'))):
+                       for k in ('hitOwner', 'rootOwner'))
+                or sample['rootWindow'] is not None and (sample['rootOwner'] is None
+                    or not _start_window_type_observation(sample['rootWindow']))):
             return False
         if sample['state'] == 'observed':
-            if sample['phase'] != 'complete' or any(sample[k] is None for k in ('hitOwner', 'rootOwner')):
+            if sample['phase'] != 'complete' or any(sample[k] is None for k in ('hitOwner', 'rootOwner', 'rootWindow')):
                 return False
         elif sample['phase'] == 'complete':
             return False
@@ -2302,7 +2361,7 @@ def _closed_diagnostics(value):
                 } if start['targetWindowObservation'] is not None else None,
             'targetWindowPointObservation': {phase: {
                 **sample, 'point': list(sample['point']),
-                **{key: dict(sample[key]) if sample[key] is not None else None for key in ('hitOwner', 'rootOwner')}
+                **{key: dict(sample[key]) if sample[key] is not None else None for key in ('hitOwner', 'rootOwner', 'rootWindow')}
                 } if sample is not None else None for phase, sample in start['targetWindowPointObservation'].items()
                 } if start['targetWindowPointObservation'] is not None else None,
             'controlObservation': {**start['controlObservation'], 'candidates': [
