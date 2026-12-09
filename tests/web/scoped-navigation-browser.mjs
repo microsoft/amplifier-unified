@@ -177,8 +177,13 @@ try{
  await expect(body.getByRole('button',{name:'Retry chat search',exact:true})).toBeVisible();
  await expect(body.locator('[data-session-id]').getByRole('button',{name:'Scoped B chat',exact:true})).toBeVisible();
  const failedProof=await queryControl('hold'),priorEntered=failedProof.entered;
- const failedKey=failedProof.events.findLast(event=>event.targeted&&event.failureFenceCurrent===true)?.key;
- assert.ok(failedKey,'Record the exact failed current query before checking retry suppression');
+ const failedQuery=failedProof.events.findLast(event=>event.targeted&&event.failureFenceCurrent===true);
+ assert.ok(failedQuery,'Record the exact failed current query before checking retry suppression');
+ // The query key carries the list clock's wall-clock minute, so an explicit
+ // Retry in the next minute runs the same search under a new key. Identify
+ // the search by what this phase holds fixed: this client's Search demand
+ // and the data generation the failed query read.
+ const sameQuery=event=>event.targeted&&JSON.stringify([event.fence,event.interests])===JSON.stringify([failedQuery.fence,failedQuery.interests]);
  expectRetryCooldown=true;
  const rejectedRetry=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/shell/resources'&&response.request().postDataJSON()?.reason==='manual');
  await body.getByRole('button',{name:'Retry chat search',exact:true}).click();
@@ -195,14 +200,14 @@ try{
  assert.equal(heldProof.catalogPaused,true);
  assert.deepEqual(heldProof.currentFence,failedProof.currentFence,'Cooldown observes the same canonical query generation');
  assert.equal(heldProof.entered,priorEntered);
- assert.equal(heldProof.events.filter(event=>event.key===failedKey).length,1,'The failed query must not execute automatically');
+ assert.equal(heldProof.events.filter(sameQuery).length,1,'The failed query must not execute automatically');
  assert.ok(heldProof.events.some(event=>event.targeted&&event.failureFenceCurrent===true),'The failed current query must belong to the visible Chats instance');
  expectRetryCooldown=false;
  await body.getByRole('button',{name:'Retry chat search',exact:true}).click();
  await expect.poll(async()=>(await (await page.request.get(url+'/fixture/scoped-query')).json()).entered).toBeGreaterThan(priorEntered);
  const retriedProof=await queryControl('release');
  assert.equal(retriedProof.catalogPaused,false);
- assert.equal(retriedProof.events.filter(event=>event.key===failedKey).length,2,'The same query executes once more only after explicit Retry');
+ assert.equal(retriedProof.events.filter(sameQuery).length,2,'The same query executes once more only after explicit Retry');
  await waitCoverage(['sidebarSearch']);
  await expect(body.locator('[data-session-id]').getByRole('button',{name:'Scoped B refreshed',exact:true})).toBeVisible();
  await expect(body.locator('[data-session-id]').getByRole('button',{name:'Scoped B chat',exact:true})).toHaveCount(0);
