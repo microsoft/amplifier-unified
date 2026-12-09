@@ -63,6 +63,15 @@ class TaskNotConfirmed(WindowsServiceError):
         self.entry, self.retry = entry, retry
 
 
+def _definition_failure(error, detail):
+    """Annotate the same exception with only a source-owned definition boundary."""
+    try:
+        error._task_definition_detail = _TASK_DEFINITION_CODES[detail]
+    except Exception:
+        pass  # Optional attribution must never replace the original refusal.
+    return error
+
+
 def _sid(value: str) -> str:
     if (not isinstance(value, str) or not re.fullmatch(r"S-1-(?:\d+-)+\d+", value)
             or value in {"S-1-5-18", "S-1-5-19", "S-1-5-20"}):
@@ -349,7 +358,8 @@ def owned_spec(xml: str, sid: str, data_dir=None) -> TaskSpec:
     try:
         entry = task_name(sid)
     except ValueError as error:
-        raise WindowsServiceError("An owner user SID is required.") from error
+        raise _definition_failure(WindowsServiceError("An owner user SID is required."), "owner-root") from error
+    detail = "metadata"
     try:
         if not isinstance(xml, str) or len(xml.encode("utf-8")) > LIMIT or "<!" in xml:
             raise ValueError("Invalid task XML.")
@@ -358,20 +368,23 @@ def owned_spec(xml: str, sid: str, data_dir=None) -> TaskSpec:
         if not description.startswith(SOURCE + ":"):
             raise ValueError("No ownership metadata.")
         spec = TaskSpec.decode(description[len(SOURCE) + 1:])
+        detail = "owner-root"
         if spec.sid != _sid(sid) or (data_dir is not None
                                     and PureWindowsPath(spec.data_dir) != PureWindowsPath(str(data_dir))):
             raise ValueError("Task belongs to another owner/data root.")
         info = root.find(_q("RegistrationInfo"))
         for date in list(info.findall(_q("Date"))):
             info.remove(date)
+        detail = "account-refusal"
         _scheduler_defaults(root, spec.sid)
+        detail = "normalized-definition"
         if _tree(root) != _tree(ET.fromstring(task_xml(spec))):
             raise ValueError("Task definition does not match its ownership metadata.")
         return spec
     except _LookupFailed as error:
-        raise TaskNotConfirmed(entry, retry=True) from error
+        raise _definition_failure(TaskNotConfirmed(entry, retry=True), "account-retry") from error
     except (ValueError, TypeError, ET.ParseError, KeyError) as error:
-        raise TaskNotConfirmed(entry) from error
+        raise _definition_failure(TaskNotConfirmed(entry), detail) from error
 
 
 # Static source only. JSON is data on stdin, never substituted into PowerShell.
@@ -457,52 +470,66 @@ def _powershell() -> str:
 
 
 def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require_stopped=False) -> dict:
-    if _owner() != sid:
-        raise WindowsServiceError("The task owner does not match the process token.")
-    if op not in {"query", "create", "replace", "start", "remove", "retire"}:
-        raise ValueError("Unknown task operation.")
-    if type(require_stopped) is not bool or (require_stopped and op != "start"):
-        raise ValueError("A stopped task is required only for a fresh start.")
-    payload = json.dumps({"op": op, "sid": sid, "name": name or task_name(sid),
-                          "previous": previous, "xml": xml,
-                          **({"requireStopped": require_stopped} if op == "start" else {})},
-                         ensure_ascii=True).encode("ascii")
-    if len(payload) > 4 * LIMIT:
-        raise ValueError("Task request is too large.")
+    detail = "scheduler-setup"
     try:
-        result = subprocess.run(
-            [_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-             base64.b64encode(_SCRIPT.encode("utf-16-le")).decode("ascii")],
-            input=payload, capture_output=True, timeout=20, check=False, shell=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired as error:
-        raise WindowsServiceError(
-            "Task Scheduler timed out; the outcome may be unknown. Read status before any retry."
-        ) from error
-    if len(result.stdout) > 4 * LIMIT:
-        raise WindowsServiceError("Task Scheduler returned an oversized response; reconcile status.")
-    try:
-        value = json.loads(result.stdout.decode("utf-8-sig"))
-    except (ValueError, UnicodeError) as error:
-        raise WindowsServiceError("Task Scheduler returned no valid receipt; reconcile status.") from error
-    if result.returncode or not isinstance(value, dict) or "error" in value:
-        raise WindowsServiceError("Task Scheduler refused the operation. Check desktop sign-in and task policy; "
-                                  "no elevation/password fallback was attempted. Reconcile status before retrying.")
-    if type(value.get("exists")) is not bool:
-        raise WindowsServiceError("Task Scheduler returned an invalid receipt; reconcile status.")
-    if (op in {"create", "replace", "start"} and not value["exists"]
-            or op in {"remove", "retire"} and value["exists"]):
-        raise WindowsServiceError("Task Scheduler did not confirm the requested task effect; reconcile status.")
-    if value["exists"] and (
-            not isinstance(value.get("xml"), str) or len(value["xml"].encode("utf-8")) > LIMIT
-            or type(value.get("state")) is not int or value["state"] not in range(5)
-            or type(value.get("instances")) is not int or value["instances"] < 0):
-        raise WindowsServiceError("Task Scheduler returned an invalid task observation; reconcile status.")
-    return value
+        if _owner() != sid:
+            raise WindowsServiceError("The task owner does not match the process token.")
+        if op not in {"query", "create", "replace", "start", "remove", "retire"}:
+            raise ValueError("Unknown task operation.")
+        if type(require_stopped) is not bool or (require_stopped and op != "start"):
+            raise ValueError("A stopped task is required only for a fresh start.")
+        payload = json.dumps({"op": op, "sid": sid, "name": name or task_name(sid),
+                              "previous": previous, "xml": xml,
+                              **({"requireStopped": require_stopped} if op == "start" else {})},
+                             ensure_ascii=True).encode("ascii")
+        if len(payload) > 4 * LIMIT:
+            raise ValueError("Task request is too large.")
+        try:
+            result = subprocess.run(
+                [_powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+                 base64.b64encode(_SCRIPT.encode("utf-16-le")).decode("ascii")],
+                input=payload, capture_output=True, timeout=20, check=False, shell=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired as error:
+            detail = "scheduler-timeout"
+            raise WindowsServiceError(
+                "Task Scheduler timed out; the outcome may be unknown. Read status before any retry."
+            ) from error
+        detail = "scheduler-output"
+        if len(result.stdout) > 4 * LIMIT:
+            raise WindowsServiceError("Task Scheduler returned an oversized response; reconcile status.")
+        detail = "scheduler-json"
+        try:
+            value = json.loads(result.stdout.decode("utf-8-sig"))
+        except (ValueError, UnicodeError) as error:
+            raise WindowsServiceError("Task Scheduler returned no valid receipt; reconcile status.") from error
+        detail = "scheduler-refusal"
+        if result.returncode or not isinstance(value, dict) or "error" in value:
+            raise WindowsServiceError("Task Scheduler refused the operation. Check desktop sign-in and task policy; "
+                                      "no elevation/password fallback was attempted. Reconcile status before retrying.")
+        detail = "scheduler-receipt"
+        if type(value.get("exists")) is not bool:
+            raise WindowsServiceError("Task Scheduler returned an invalid receipt; reconcile status.")
+        if (op in {"create", "replace", "start"} and not value["exists"]
+                or op in {"remove", "retire"} and value["exists"]):
+            raise WindowsServiceError("Task Scheduler did not confirm the requested task effect; reconcile status.")
+        if value["exists"] and (
+                not isinstance(value.get("xml"), str) or len(value["xml"].encode("utf-8")) > LIMIT
+                or type(value.get("state")) is not int or value["state"] not in range(5)
+                or type(value.get("instances")) is not int or value["instances"] < 0):
+            raise WindowsServiceError("Task Scheduler returned an invalid task observation; reconcile status.")
+        return value
+    except Exception as error:
+        _definition_failure(error, detail)
+        raise
 
 
 def _read(data_dir=None):
-    sid = _owner()
+    try:
+        sid = _owner()
+    except Exception as error:
+        _definition_failure(error, "reader-owner")
+        raise
     value = _scheduler("query", sid)
     if value["exists"]:
         return value, owned_spec(value.get("xml"), sid, data_dir)
@@ -797,6 +824,14 @@ _TASK_ENTRY_CODES = {
     "starting-record": 15, "host-log": 16, "host-runtime": 17,
 }
 
+_TASK_DEFINITION_CODES = {
+    "scheduler-setup": 1, "scheduler-timeout": 2, "scheduler-output": 3,
+    "scheduler-json": 4, "scheduler-refusal": 5, "scheduler-receipt": 6,
+    "metadata": 7, "owner-root": 8, "account-retry": 9, "account-refusal": 10,
+    "normalized-definition": 11, "registered-absent": 12, "registered-unequal": 13,
+    "reader-owner": 14, "registered-state": 15,
+}
+
 
 @dataclass
 class _TaskEntry:
@@ -804,10 +839,14 @@ class _TaskEntry:
     stage: str = "python"
     record_failed: bool = False
 
-    def exit_code(self):
+    def exit_code(self, error=None):
         # Preserve the original failing stage when its optional private
         # diagnostic could not be published. No new file or read is needed.
-        return 0x414D0000 | _TASK_ENTRY_CODES[self.stage] | (0x100 if self.record_failed else 0)
+        detail = getattr(error, "_task_definition_detail", 0)
+        if (self.stage not in {"definition", "host-definition"} or type(detail) is not int
+                or detail not in _TASK_DEFINITION_CODES.values()):
+            detail = 0
+        return 0x414D0000 | (detail << 9) | _TASK_ENTRY_CODES[self.stage] | (0x100 if self.record_failed else 0)
 
 
 def _run(encoded: str, *, _entry=None) -> None:
@@ -822,7 +861,8 @@ def _run(encoded: str, *, _entry=None) -> None:
     entry.stage = "definition"
     value, installed = _read(spec.data_dir)
     if installed != spec:
-        raise WindowsServiceError("The running task definition does not match this host launch.")
+        raise _definition_failure(WindowsServiceError("The running task definition does not match this host launch."),
+                                  "registered-absent" if installed is None else "registered-unequal")
     # Only this exact registered task may leave a private startup diagnostic.
     # In particular, an unknown interpreter, token or task cannot create one.
     started, entry.stage = time.time(), "task-state"
@@ -1164,8 +1204,12 @@ def _serve_host(spec, *, _entry=None):
     console = ensure_hidden_console()
     entry.stage = "host-definition"
     value, installed = _read(spec.data_dir)
-    if installed != spec or value.get("state") != 4:
-        raise WindowsServiceError("The actual host differs from the owned qualified task launch.")
+    if installed != spec:
+        raise _definition_failure(WindowsServiceError("The actual host differs from the owned qualified task launch."),
+                                  "registered-absent" if installed is None else "registered-unequal")
+    if value.get("state") != 4:
+        raise _definition_failure(WindowsServiceError("The actual host differs from the owned qualified task launch."),
+                                  "registered-state")
     from .windows_task_runtime import PrivateLog, Runner
     # Starting names this native task process, not an admitted listener. Its
     # supervisor binds job membership/birth while the full inventory runs.
@@ -1233,10 +1277,10 @@ def _main(argv):
         os.chdir(spec.workspace)
         entry.stage = "host"
         raise SystemExit(_host(spec, _entry=entry))
-    except Exception:
+    except Exception as error:
         # Task Scheduler retains this even when admission or private diagnostic
         # publication failed. Direct _run/_host callers keep their exceptions.
-        raise SystemExit(entry.exit_code()) from None
+        raise SystemExit(entry.exit_code(error)) from None
 
 
 if __name__ == "__main__":

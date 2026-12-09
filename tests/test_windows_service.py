@@ -1711,7 +1711,7 @@ def test_launcher_success_keeps_legacy_and_supervised_owners(launcher_entry, mon
 
 @pytest.mark.parametrize("boundary,code", [
     ("python", 0x414D0001), ("decode", 0x414D0002), ("owner", 0x414D0003),
-    ("read", 0x414D0004), ("definition", 0x414D0004),
+    ("read", 0x414D0004), ("definition", 0x414D1A04), ("absent", 0x414D1804),
 ])
 def test_task_entry_classifies_preadmission_without_private_writes(launcher_entry, monkeypatch, boundary, code):
     launch = launcher_entry
@@ -1730,7 +1730,7 @@ def test_task_entry_classifies_preadmission_without_private_writes(launcher_entr
     elif boundary == "read":
         monkeypatch.setattr(service, "_read", refuse)
     else:
-        other = replace(launch.value, registration_id="b" * 32)
+        other = None if boundary == "absent" else replace(launch.value, registration_id="b" * 32)
         monkeypatch.setattr(service, "_read", lambda home: ({"state": 4}, other))
     with pytest.raises(SystemExit) as ended:
         service._main(["windows_service", "--run", encoded])
@@ -1874,6 +1874,200 @@ def test_task_entry_namespace_is_bounded_and_separate_from_ordinary_exits():
              for stage in service._TASK_ENTRY_CODES for refused in (False, True)}
     assert len(codes) == 34 and all(0x414D0000 < code < 0x414D0200 for code in codes)
     assert codes.isdisjoint(range(256)) and max(codes) < 2**31
+
+
+@pytest.mark.parametrize("boundary,detail", [
+    ("executable", "scheduler-setup"), ("launch", "scheduler-setup"),
+    ("timeout", "scheduler-timeout"), ("oversized", "scheduler-output"),
+    ("json", "scheduler-json"), ("encoding", "scheduler-json"),
+    ("exit", "scheduler-refusal"), ("error", "scheduler-refusal"),
+    ("not-object", "scheduler-refusal"), ("exists", "scheduler-receipt"),
+    ("effect", "scheduler-receipt"), ("observation", "scheduler-receipt"),
+])
+def test_definition_scheduler_detail_preserves_transport_and_direct_error(
+        launcher_entry, monkeypatch, boundary, detail):
+    launch = launcher_entry
+    problem = (subprocess.TimeoutExpired(["private-argument"], 20, output=b"private-output")
+               if boundary == "timeout" else OSError("private path and credential"))
+    calls = []
+    monkeypatch.setattr(service, "_powershell", lambda: "fixed-system-powershell")
+    if boundary == "executable":
+        def executable():
+            raise problem
+        monkeypatch.setattr(service, "_powershell", executable)
+    values = {"error": {"error": "private refusal"}, "not-object": [],
+              "exists": {"exists": 1}, "observation": {"exists": True}}
+    stdout = (b"x" * (4 * service.LIMIT + 1) if boundary == "oversized" else
+              b"not-json" if boundary == "json" else b"\xff" if boundary == "encoding" else
+              json.dumps(values.get(boundary, {"exists": False})).encode())
+    def run(argv, **options):
+        calls.append((argv, options))
+        if boundary in {"launch", "timeout"}:
+            raise problem
+        return SimpleNamespace(returncode=1 if boundary == "exit" else 0, stdout=stdout)
+    monkeypatch.setattr(service.subprocess, "run", run)
+    with pytest.raises(OSError if boundary in {"executable", "launch"} else service.WindowsServiceError) as caught:
+        service._scheduler("start" if boundary == "effect" else "query", SID)
+    error = caught.value
+    if boundary in {"executable", "launch"}:
+        assert error is problem and error.__cause__ is None
+    elif boundary == "timeout":
+        assert error.__cause__ is problem
+        assert str(error) == "Task Scheduler timed out; the outcome may be unknown. Read status before any retry."
+    elif boundary in {"json", "encoding"}:
+        assert isinstance(error.__cause__, (ValueError, UnicodeError))
+        assert str(error) == "Task Scheduler returned no valid receipt; reconcile status."
+    else:
+        assert error.__cause__ is None
+    assert len(calls) == (0 if boundary == "executable" else 1)
+    for _, options in calls:
+        assert options["timeout"] == 20 and options["shell"] is False and options["check"] is False
+    def read(home):
+        raise error
+    monkeypatch.setattr(service, "_read", read)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == 0x414D0004 | (service._TASK_DEFINITION_CODES[detail] << 9)
+    assert launch.saved == [] and launch.calls == []
+
+
+@pytest.mark.parametrize("boundary,detail", [
+    ("xml", "metadata"), ("decode", "metadata"), ("owner", "owner-root"),
+    ("root", "owner-root"), ("sid", "owner-root"), ("lookup", "account-retry"),
+    ("account", "account-refusal"), ("normalized", "normalized-definition"),
+])
+def test_definition_ownership_detail_retains_existing_refusal_and_cause(monkeypatch, boundary, detail):
+    value = spec()
+    xml, sid, home = service.task_xml(value), SID, value.data_dir
+    problem = service._LookupFailed("private lookup reason")
+    lookups = []
+    if boundary == "xml":
+        xml = "not XML"
+    elif boundary == "decode":
+        xml = xml.replace(value.encoded(), "!")
+    elif boundary == "owner":
+        xml = service.task_xml(spec(sid=OTHER))
+    elif boundary == "root":
+        home = r"C:\Different private root"
+    elif boundary == "sid":
+        sid = "not-a-sid"
+    elif boundary in {"lookup", "account"}:
+        xml = _trigger_xml("PRIVATE\\Owner")
+        def lookup(name):
+            lookups.append(name)
+            if boundary == "lookup":
+                raise problem
+            return OTHER, 1
+        monkeypatch.setattr(service, "_lookup", lookup)
+    else:
+        xml = xml.replace("<Hidden>false</Hidden>", "<Hidden>true</Hidden>")
+        assert xml != service.task_xml(value)
+    with pytest.raises(service.WindowsServiceError) as caught:
+        service.owned_spec(xml, sid, home)
+    error = caught.value
+    assert isinstance(error.__cause__, (ValueError, ET.ParseError, service._LookupFailed))
+    if boundary == "sid":
+        assert type(error) is service.WindowsServiceError and str(error) == "An owner user SID is required."
+    else:
+        assert type(error) is service.TaskNotConfirmed
+        assert error.entry == service.task_name(SID) and error.retry is (boundary == "lookup")
+        assert str(error) == str(service.TaskNotConfirmed(service.task_name(SID), retry=boundary == "lookup"))
+    assert lookups == (["PRIVATE\\Owner"] if boundary in {"lookup", "account"} else [])
+    if boundary == "lookup":
+        assert error.__cause__ is problem
+    assert service._TaskEntry("definition").exit_code(error) == 0x414D0004 | (service._TASK_DEFINITION_CODES[detail] << 9)
+
+
+def test_definition_reader_owner_keeps_same_exception_without_scheduler_query(monkeypatch):
+    problem = OSError("private owner lookup")
+    def refuse():
+        raise problem
+    monkeypatch.setattr(service, "_owner", refuse)
+    monkeypatch.setattr(service, "_scheduler", lambda *args: pytest.fail("No query after refused owner"))
+    with pytest.raises(OSError) as caught:
+        service._read(spec().data_dir)
+    assert caught.value is problem and problem.__cause__ is None
+    assert service._TaskEntry("definition").exit_code(problem) == 0x414D1C04
+
+
+def test_definition_refused_optional_annotation_keeps_original_exception(launcher_entry, monkeypatch):
+    class RefusedAttribute(OSError):
+        def __setattr__(self, name, value):
+            if name == "_task_definition_detail":
+                raise AttributeError("diagnostic attribute refused")
+            super().__setattr__(name, value)
+    problem = RefusedAttribute("private path and credential")
+    cause = ValueError("original private cause")
+    problem.__cause__ = cause
+    def refuse(*args):
+        raise problem
+    monkeypatch.setattr(service, "_powershell", refuse)
+    monkeypatch.setattr(service.subprocess, "run", lambda *a, **kw: pytest.fail("No launch after executable refusal"))
+    with pytest.raises(RefusedAttribute) as caught:
+        service._scheduler("query", SID)
+    assert caught.value is problem and type(caught.value) is RefusedAttribute
+    assert str(problem) == "private path and credential" and problem.__cause__ is cause
+    assert not hasattr(problem, "_task_definition_detail")
+    monkeypatch.setattr(service, "_read", refuse)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launcher_entry.value.encoded()])
+    assert ended.value.code == 0x414D0004 and ended.value.__suppress_context__
+    assert launcher_entry.saved == [] and launcher_entry.calls == []
+
+
+@pytest.mark.parametrize("boundary,detail", [("absent", "registered-absent"),
+    ("unequal", "registered-unequal"), ("stopped", "registered-state")])
+def test_definition_host_final_comparison_keeps_order_and_error(monkeypatch, boundary, detail):
+    from amplifier_web import windows_hidden_console
+    value, entry = spec(), service._TaskEntry()
+    installed = None if boundary == "absent" else replace(value, registration_id="b" * 32) if boundary == "unequal" else value
+    class State(dict):
+        def get(self, key):
+            assert boundary == "stopped"  # Preserve the original short circuit.
+            assert key == "state"
+            return 3
+    monkeypatch.setattr(windows_hidden_console, "ensure_hidden_console", lambda: {"status": "attached"})
+    monkeypatch.setattr(service, "_read", lambda home: (State(), installed))
+    with pytest.raises(service.WindowsServiceError) as caught:
+        service._serve_host(value, _entry=entry)
+    assert str(caught.value) == "The actual host differs from the owned qualified task launch."
+    assert caught.value.__cause__ is None and entry.stage == "host-definition"
+    assert entry.exit_code(caught.value) == 0x414D000E | (service._TASK_DEFINITION_CODES[detail] << 9)
+
+
+@pytest.mark.parametrize("tag", [None, False, True, 0, 16, 127, -1, 1.0, "scheduler-json", "private-value", {}])
+def test_definition_unknown_tag_preserves_generic_exit_and_direct_exception(launcher_entry, monkeypatch, capsys, tag):
+    launch = launcher_entry
+    cause = ValueError("private prior cause")
+    problem = OSError("private path argument and credential")
+    problem.__cause__ = cause
+    problem._task_definition_detail = tag
+    def refuse(home):
+        raise problem
+    monkeypatch.setattr(service, "_read", refuse)
+    with pytest.raises(OSError) as caught:
+        service._run(launch.value.encoded())
+    assert caught.value is problem and problem.__cause__ is cause
+    assert str(problem) == "private path argument and credential"
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == 0x414D0004 and ended.value.__suppress_context__
+    assert launch.calls == [] and launch.saved == [] and capsys.readouterr() == ("", "")
+
+
+def test_definition_detail_bits_are_enumerated_stage_scoped_and_keep_record_bit():
+    codes = set()
+    for detail in service._TASK_DEFINITION_CODES.values():
+        error = OSError("never encoded")
+        error._task_definition_detail = detail
+        assert service._TaskEntry("environment").exit_code(error) == 0x414D0006
+        for stage, offset in [("definition", 4), ("host-definition", 14)]:
+            for refused in (False, True):
+                code = service._TaskEntry(stage, refused).exit_code(error)
+                assert code & 0xFF == offset and bool(code & 0x100) is refused
+                assert (code >> 9) & 0x7F == detail and 0x414D0000 < code < 2**31
+                codes.add(code)
+    assert len(codes) == 4 * len(service._TASK_DEFINITION_CODES)
 
 
 def test_host_attaches_the_windowless_console_before_any_other_step(monkeypatch):

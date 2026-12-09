@@ -415,6 +415,14 @@ supervision/launcher-error publication; and 12–17 for host entry/console/
 definition/starting receipt/private log/runtime. Set bit `0x100` when
 the existing optional failure-record write was refused, retaining the original
 stage. No new read, file or pre-admission private write supplies this signal.
+For definition stages 4 and 14, bits 9–15 can also hold a fixed detail: 1–6
+identify scheduler setup, timeout, output bound, JSON, refusal or receipt;
+7–11 identify ownership metadata/decode, owner/root, account lookup retry,
+account refusal or normalized definition; 12–15 identify an absent specification,
+unequal specification, reader-owner lookup or host running state. Only these
+enumerated integers are admitted; missing, Boolean or unknown tags retain zero.
+The existing exception owner attaches this detail to the same exception. The
+historical generic `0x414D0004` stays generic; no detail is inferred for old runs.
 Direct callers retain the original exception; explicit host exits, restart 75
 and the supervisor's intentional no-replay 0 are unchanged. Interpret only the
 current source's known diagnostic range; these codes identify a failing boundary,
