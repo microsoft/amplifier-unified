@@ -225,31 +225,39 @@ def test_connection_wait_distinguishes_failed_application_check(status):
         'Nothing failed. Amplifier checks new components together with an AI connection, and none is set up yet. Set up an AI connection in Settings. The update can then start.')
 
 
-@pytest.mark.parametrize('title', ['Update could not finish', 'Component source needs review',
-                                  'Application updated; earlier component issue needs review'])
+@pytest.mark.parametrize('title', ['Update could not finish', 'Component source needs review'])
 @pytest.mark.parametrize('needed', [True, False])
-def test_component_failure_keeps_its_result_and_names_missing_connection(title, needed):
-    if title.startswith('Application updated'):
-        state, evidence = acknowledged_app_with_old_component_history()
-    else:
-        failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-stage', 'at': 1}
-        if title == 'Component source needs review':
-            failure['reason'] = 'runtime-source-conflict'
-        state, evidence = {'diagnostics': {'lastFailure': failure}}, {}
+def test_current_component_failure_keeps_its_result_and_names_missing_connection(title, needed):
+    failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-stage', 'at': 1}
+    if title == 'Component source needs review':
+        failure['reason'] = 'runtime-source-conflict'
+    state = {'phase': 'error', 'diagnostics': {'lastFailure': failure}}
     before = copy.deepcopy(state)
-    original = health.current(state, evidence)
-    result = health.current(state, evidence, connection={'needed': needed})
+    original = health.current(state)
+    result = health.current(state, connection={'needed': needed})
     assert result['title'] == title
     assert result == {**original, 'detail': original['detail'] + (CONNECTION if needed else '')}
     assert state == before
 
 
+@pytest.mark.parametrize('needed', [True, False])
+def test_old_component_history_does_not_add_connection_guidance_to_current_application(needed):
+    state, evidence = acknowledged_app_with_old_component_history()
+    before = copy.deepcopy(state)
+    result = health.current(state, evidence, connection={'needed': needed})
+    assert result == health.current(state, evidence)
+    assert result['title'] == 'Application is up to date'
+    assert result['proofLimitation'] == {'activationUnknown': True}
+    assert 'selectedFailure' not in result and CONNECTION not in result['detail']
+    assert state == before
+
+
 @pytest.mark.parametrize('where', ['reason', 'probe'])
-def test_a_record_that_names_the_connection_itself_is_not_told_twice(where):
+def test_a_current_failure_that_names_the_connection_itself_is_not_told_twice(where):
     failure = {'kind': 'ecosystem', 'status': 'failed', 'phase': 'ecosystem-stage', 'at': 1}
     failure.update({'reason': 'ai-connection-needed'} if where == 'reason'
                    else {'probe': {'reason': 'ai-connection-needed'}})
-    state = {'diagnostics': {'lastFailure': failure}}
+    state = {'phase': 'error', 'diagnostics': {'lastFailure': failure}}
     result = health.current(state, connection={'needed': True})
     assert result == health.current(state)
     assert result['detail'].startswith('This update needs an AI connection') and CONNECTION not in result['detail']
@@ -258,7 +266,7 @@ def test_a_record_that_names_the_connection_itself_is_not_told_twice(where):
 @pytest.mark.parametrize('reason', [None, 'runtime-source-conflict'])
 def test_noncomponent_failure_does_not_get_missing_connection_suffix(reason):
     failure = {'kind': 'application', 'status': 'failed', 'at': 1, 'reason': reason}
-    state = {'diagnostics': {'lastFailure': failure}}
+    state = {'phase': 'error', 'diagnostics': {'lastFailure': failure}}
     assert health.current(state, connection={'needed': True}) == health.current(state)
 
 
