@@ -104,6 +104,7 @@ PRIVACY_REFUSAL_REASONS = frozenset({
     'privacy-desktop-timeout', 'privacy-desktop-unconfirmed',
     'start-owner-unverified', 'start-entry-not-unique', 'start-entry-changed',
     'start-entry-unreadable', 'start-point-owner-changed',
+    'start-target-not-unique', 'start-target-unverified', 'start-target-changed',
     'input-element-not-visible', 'input-element-has-no-clickable-point',
     'click-covered-by-another-process',
 })
@@ -874,7 +875,7 @@ function ObservePrivacyVisual {
     '__PRIVACY_ACCEPT__', PRIVACY_ACCEPT_SHA256['accept'])
 
 EXPLORER_ADMISSION = r'''
-function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
+function Act([string]$name,$expected,[EntryInput+Input[]]$inputs,$point=$null) {
   Desktop
   Need (SameIdentity (Foreground) $expected) 'foreground-process-changed'
   Need ((Foreground).hwnd -eq $expected.hwnd) 'foreground-window-changed'
@@ -896,6 +897,10 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
   if($name -ceq 'first-activate-shortcut') {
     $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc()
     $r.firstLaunchedAfter=$script:firstStarted.ToString(); Save
+  }
+  if($name -ceq 'preflight-open-explorer' -and $null -ne $r.PSObject.Properties['startEntry']) {
+    Need ($null -ne $point) 'start-point-owner-changed'
+    StartPoint $expected $point
   }
   Desktop
   $now=Foreground
@@ -935,9 +940,13 @@ function Click([string]$stage,$element,$expected) {
   $p=[EntryInput+Point]::new(); $p.X=[int]$point.X; $p.Y=[int]$point.Y
   $hit=[EntryInput]::WindowFromPoint($p); [uint32]$id=0
   [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$id)
-  Need (SameIdentity (Identity $id) $expected) 'click-covered-by-another-process'
-  if($stage -ceq 'preflight-open-explorer') { StartPoint $expected $p }
-  Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))
+  if($stage -ceq 'preflight-open-explorer') {
+    Need (SameIdentity (Identity $id) $r.startEntry.target) 'click-covered-by-another-process'
+    Act $stage $expected ([EntryInput]::Click($p.X,$p.Y)) $p
+  } else {
+    Need (SameIdentity (Identity $id) $expected) 'click-covered-by-another-process'
+    Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))
+  }
 }
 function ExplorerWindow($hwnd,$facts=$null) {
   $views=@($shell.Windows())
@@ -1028,9 +1037,10 @@ function OpenExplorer([string]$phase,[bool]$fromStart=$false) {
 '''
 
 START_PACKAGE_FAMILY = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
+START_TARGET_FAMILY = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
 # Only the initial hosted preflight uses Start. Later ordinary entry/warm paths
 # keep their existing gestures and the same new-Explorer admission owner.
-# The observed pinned entry's owner is SearchHost in this system package.
+# SearchHost owns foreground focus; StartMenuExperienceHost owns the target root.
 START_ENTRY = r'''
 function StartCheck([string]$check) { $r.startEntry.ownerCheck=$check; Save }
 function StartOwnerObservation($now,$package=$null) {
@@ -1083,6 +1093,52 @@ function StartOwner($owner) {
   Need ($package[1] -cmatch '^MicrosoftWindows\.Client\.CBS_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
   StartCheck 'verified'
   $package
+}
+function StartTarget($foreground) {
+  [void](StartOwner $foreground)
+  StartCheck 'target-processes'
+  # Complete inventory first; the screenshot point is never discovery authority.
+  $listed=@(Get-Process -ErrorAction Stop)
+  $processes=@($listed | Where-Object {
+    $_.ProcessName -ieq 'StartMenuExperienceHost' -and $_.SessionId -eq $script:expectedSession
+  })
+  $r.startEntry.targetProcessCount=$processes.Count; Save
+  Need ($processes.Count -eq 1) 'start-target-not-unique'
+  StartCheck 'target-identity'
+  $target=Identity $processes[0].Id
+  StartCheck 'target-image'
+  Need (SamePath $target.image (Join-Path $env:WINDIR 'SystemApps\__TARGET_FAMILY__\StartMenuExperienceHost.exe')) 'start-target-unverified'
+  $package=[EntryInput]::PackageIdentity($target.pid)
+  StartCheck 'target-package-status'
+  Need ($package[0] -ceq 'packaged') 'start-target-unverified'
+  StartCheck 'target-package-family'
+  Need ($package[2] -ceq '__TARGET_FAMILY__') 'start-target-unverified'
+  StartCheck 'target-package-name'
+  Need ($package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-target-unverified'
+  StartCheck 'target-windows'
+  $windows=@($root.FindAll($children,$all))
+  Need ($windows.Count -le 4096) 'start-target-unverified'
+  $matches=@($windows | Where-Object {$_.Current.ProcessId -eq $target.pid -and (Visible $_)})
+  $r.startEntry.targetWindowCount=$matches.Count; Save
+  Need ($matches.Count -eq 1) 'start-target-not-unique'
+  StartCheck 'target-window'
+  $hwnd=[long]$matches[0].Current.NativeWindowHandle; [uint32]$id=0
+  Need ($hwnd -gt 0 -and [EntryInput]::GetAncestor([IntPtr]$hwnd,2) -eq [IntPtr]$hwnd) 'start-target-unverified'
+  [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$id)
+  Need ($id -eq $target.pid) 'start-target-unverified'
+  $target.hwnd=$hwnd; $target.packageFullName=$package[1]; $target.packageFamilyName=$package[2]
+  $r.startEntry.targetObservation=StartOwnerObservation $target $package
+  StartCheck 'target-recheck'
+  [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$id)
+  Need ($id -eq $target.pid -and [EntryInput]::GetAncestor([IntPtr]$hwnd,2) -eq [IntPtr]$hwnd -and
+        (SameIdentity (Identity $id) $target) -and
+        (([EntryInput]::PackageIdentity($id)) -join '|') -ceq ($package -join '|')) 'start-target-changed'
+  if($null -ne $r.startEntry.target) {
+    Need ((SameIdentity $target $r.startEntry.target) -and $target.hwnd -eq $r.startEntry.target.hwnd -and
+          $target.packageFullName -ceq $r.startEntry.target.packageFullName -and
+          $target.packageFamilyName -ceq $r.startEntry.target.packageFamilyName) 'start-target-changed'
+  }
+  $target
 }
 function ObserveStartControls($nodes) {
   $o=$r.startEntry.controlObservation
@@ -1199,10 +1255,19 @@ function ObserveStartPoint($owner) {
   }
 }
 function StartControl($owner) {
-  [void](StartOwner $owner)
-  $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
+  # A failed final recheck keeps the original identities, not stale verification.
+  $r.startEntry.targetVerified=$false; $r.startEntry.controlVerified=$false
+  $r.startEntry.pointOwnerVerified=$false; $r.startEntry.identityRechecked=$false
+  $r.startEntry.targetProcessCount=$null; $r.startEntry.targetWindowCount=$null; $r.startEntry.targetObservation=$null
+  $r.startEntry.matches=$null; $r.startEntry.controlObservation=$null
+  $target=StartTarget $owner
+  if($null -eq $r.startEntry.target) {
+    $r.startEntry.target=[pscustomobject]$target
+  }
+  $r.startEntry.targetVerified=$true; Save
+  $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$target.hwnd)
   StartCheck 'control-process'
-  Need ($window.Current.ProcessId -eq $owner.pid) 'start-owner-unverified'
+  Need ($window.Current.ProcessId -eq $target.pid) 'start-target-unverified'
   StartCheck 'verified'
   $r.startEntry.controlObservation=[pscustomobject]@{
     state='observing'; failedProperty=$null; descendantTotal=$null
@@ -1224,7 +1289,7 @@ function StartControl($owner) {
   $element=$items[0]; $c=$element.Current; $id=@($element.GetRuntimeId())
   $invoke=$element.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
   Need ($c.Name -ceq 'File Explorer' -and $c.IsEnabled -and !$c.IsOffscreen -and $invoke -eq $true -and
-        $c.ProcessId -eq $owner.pid -and $id.Count -gt 0 -and $id.Count -le 32 -and
+        $c.ProcessId -eq $target.pid -and $id.Count -gt 0 -and $id.Count -le 32 -and
         $c.ControlType.Id -ge 50000 -and $c.ControlType.Id -lt 51000 -and
         $c.AutomationId.Length -le 256 -and $c.AutomationId -notmatch '[\x00-\x1f\x7f]') 'start-entry-unreadable'
   $rect=$c.BoundingRectangle; $point=[Windows.Point]::new()
@@ -1251,15 +1316,18 @@ function StartPoint($owner,$point) {
   $hit=[EntryInput]::WindowFromPoint($point); [uint32]$id=0
   Need ($hit -ne [IntPtr]::Zero) 'start-point-owner-changed'
   [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$id)
-  Need ((SameIdentity (Identity $id) $owner) -and
-        [EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd) 'start-point-owner-changed'
-  $r.startEntry.pointOwnerVerified=$true; $r.startEntry.identityRechecked=$true; Save
+  Need ((SameIdentity (Identity $id) $r.startEntry.target) -and
+        [EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$r.startEntry.target.hwnd) 'start-point-owner-changed'
+  # Act has already persisted the planned input. Do not save between this last
+  # target check and its final foreground/held-input checks and one SendInput.
+  $r.startEntry.controlVerified=$true; $r.startEntry.pointOwnerVerified=$true; $r.startEntry.identityRechecked=$true
 }
 function StartExplorer {
   $r.startEntry=[pscustomobject]@{
     status='observing'; owner=$null; matches=$null; control=$null
     ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null; pointObservation=$null
-    ownerVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
+    target=$null; targetObservation=$null; targetProcessCount=$null; targetWindowCount=$null
+    ownerVerified=$false; targetVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
   try {
@@ -1277,7 +1345,7 @@ function StartExplorer {
   } catch { $r.startEntry.status='refused'; throw }
   finally { Save }
 }
-'''.replace('__START_FAMILY__', START_PACKAGE_FAMILY)
+'''.replace('__START_FAMILY__', START_PACKAGE_FAMILY).replace('__TARGET_FAMILY__', START_TARGET_FAMILY)
 
 ENTRY_FUNCTIONS = r'''
 $script:expectedSession=$r.binding.session
@@ -1745,7 +1813,9 @@ def _session_facts(value):
 
 START_OWNER_CHECKS = {'not-started', 'desktop', 'session', 'foreground', 'package-read', 'identity',
                       'image', 'package-status', 'package-family', 'package-name',
-                      'control-process', 'package-recheck', 'verified'}
+                      'control-process', 'package-recheck', 'verified', 'target-processes',
+                      'target-identity', 'target-image', 'target-package-status', 'target-package-family',
+                      'target-package-name', 'target-windows', 'target-window', 'target-recheck'}
 
 
 def _start_owner_observation(value):
@@ -1861,41 +1931,52 @@ def _start_point_observation(value):
 
 
 def _start_facts(value):
-    """Separate unverified owner observations from the exact admitted Start owner."""
-    flags = ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
+    """Distinct exact foreground/target roles; observations never grant authority."""
+    flags = ('ownerVerified', 'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
     if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
                                                     'ownerCheck', 'ownerObservation', 'controlObservation',
-                                                    'pointObservation', *flags}
+                                                    'pointObservation', 'target', 'targetObservation',
+                                                    'targetProcessCount', 'targetWindowCount', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
+            or value['targetObservation'] is not None and not _start_owner_observation(value['targetObservation'])
             or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
             or value['pointObservation'] is not None and not _start_point_observation(value['pointObservation'])
             or any(type(value[k]) is not bool for k in flags)
-            or value['matches'] is not None and (type(value['matches']) is not int or not 0 <= value['matches'] <= 4096)):
+            or any(value[k] is not None and (type(value[k]) is not int or not 0 <= value[k] <= 4096)
+                   for k in ('matches', 'targetProcessCount', 'targetWindowCount'))):
         return False
-    owner, control = value['owner'], value['control']
-    if owner is not None:
-        if (not isinstance(owner, dict) or set(owner) != {'pid', 'session', 'image', 'started', 'accountSid',
+    owner, target, control = value['owner'], value['target'], value['control']
+    # Each role has one exact image/package contract, never an interchangeable
+    # union. Both use the same closed identity fields.
+    for candidate, family, executable, package_name in (
+            (owner, START_PACKAGE_FAMILY, 'SearchHost.exe', 'MicrosoftWindows.Client.CBS'),
+            (target, START_TARGET_FAMILY, 'StartMenuExperienceHost.exe', 'Microsoft.Windows.StartMenuExperienceHost')):
+        if candidate is None:
+            continue
+        if (not isinstance(candidate, dict) or set(candidate) != {'pid', 'session', 'image', 'started', 'accountSid',
                                                        'integrity', 'hwnd', 'packageFullName', 'packageFamilyName'}
-                or any(type(owner[k]) is not int or not 0 < owner[k] < limit
+                or any(type(candidate[k]) is not int or not 0 < candidate[k] < limit
                        for k, limit in (('pid', 2**32), ('session', 2**32), ('hwnd', 2**64)))
-                or not isinstance(owner['started'], str) or not re.fullmatch(r'[1-9][0-9]{0,18}', owner['started'])
-                or not isinstance(owner['accountSid'], str)
-                or not re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', owner['accountSid'])
-                or not isinstance(owner['image'], str) or len(owner['image']) > 32767
-                or not owner['image'].replace('\\', '/').lower().endswith(
-                    '/systemapps/' + START_PACKAGE_FAMILY.lower() + '/searchhost.exe')
-                or not isinstance(owner['integrity'], str) or owner['integrity'] not in INTEGRITY_LEVELS
-                or owner['packageFamilyName'] != START_PACKAGE_FAMILY
-                or not isinstance(owner['packageFullName'], str) or len(owner['packageFullName']) > 512
-                or not re.fullmatch(r'MicrosoftWindows\.Client\.CBS_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy', owner['packageFullName'])):
+                or not isinstance(candidate['started'], str) or not re.fullmatch(r'[1-9][0-9]{0,18}', candidate['started'])
+                or not isinstance(candidate['accountSid'], str)
+                or not re.fullmatch(r'S-1-[0-9]{1,15}(?:-[0-9]{1,10}){1,15}', candidate['accountSid'])
+                or not isinstance(candidate['image'], str) or len(candidate['image']) > 32767
+                or not candidate['image'].replace('\\', '/').lower().endswith(
+                    '/systemapps/' + family.lower() + '/' + executable.lower())
+                or not isinstance(candidate['integrity'], str) or candidate['integrity'] not in INTEGRITY_LEVELS
+                or candidate['packageFamilyName'] != family
+                or not isinstance(candidate['packageFullName'], str) or len(candidate['packageFullName']) > 512
+                or not re.fullmatch(re.escape(package_name) + r'_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy', candidate['packageFullName'])):
             return False
+    if owner is not None and target is not None and (owner['pid'] == target['pid'] or owner['hwnd'] == target['hwnd']):
+        return False
     if control is not None:
         if (not isinstance(control, dict) or set(control) != {'name', 'processId', 'controlType', 'automationId',
                                                             'runtimeId', 'enabled', 'offscreen', 'invokeAvailable', 'rectangle', 'point'}
-                or owner is None or control['name'] != 'File Explorer'
-                or type(control['processId']) is not int or control['processId'] != owner['pid']
+                or target is None or control['name'] != 'File Explorer'
+                or type(control['processId']) is not int or control['processId'] != target['pid']
                 or type(control['controlType']) is not int or not 50000 <= control['controlType'] < 51000
                 or not isinstance(control['automationId'], str) or len(control['automationId']) > 256
                 or re.search(r'[\x00-\x1f\x7f]', control['automationId'])
@@ -1912,7 +1993,9 @@ def _start_facts(value):
                 and x <= px < x + width and y <= py < y + height):
             return False
     return (not value['ownerVerified'] or owner is not None) and (
-        not value['controlVerified'] or value['ownerVerified'] and control is not None and value['matches'] == 1) and (
+        not value['targetVerified'] or value['ownerVerified'] and target is not None
+        and value['targetProcessCount'] == 1 and value['targetWindowCount'] == 1) and (
+        not value['controlVerified'] or value['targetVerified'] and control is not None and value['matches'] == 1) and (
         not value['pointOwnerVerified'] or value['controlVerified']) and (
         not value['identityRechecked'] or value['pointOwnerVerified']) and (
         value['status'] != 'verified' or all(value[k] for k in flags))
@@ -2029,7 +2112,9 @@ def _closed_diagnostics(value):
         start = value['startEntry']
         safe['startEntry'] = {**start,
             'owner': dict(start['owner']) if start['owner'] is not None else None,
+            'target': dict(start['target']) if start['target'] is not None else None,
             'ownerObservation': dict(start['ownerObservation']) if start['ownerObservation'] is not None else None,
+            'targetObservation': dict(start['targetObservation']) if start['targetObservation'] is not None else None,
             'controlObservation': {**start['controlObservation'], 'candidates': [
                 dict(c)
                 for c in start['controlObservation']['candidates']]} if start['controlObservation'] is not None else None,
@@ -2192,9 +2277,9 @@ def _preflight_observation(receipt, initial, *, projection=None):
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > (6 if visual_only else 1)
                 or visual_only and (start is not None and (not _start_facts(start)
-                                        or start['owner'] is not None and any(
-                                            start['owner'][key] != initial['sessionBinding'][key]
-                                            for key in ('session', 'accountSid')))
+                                        or any(start[role] is not None and any(
+                                            start[role][key] != initial['sessionBinding'][key]
+                                            for key in ('session', 'accountSid')) for role in ('owner', 'target')))
                                      or visual is not None and not _visual_facts(visual)
                                      or inputs and visual is None
                                      or explorer is not None and (visual is None or visual['status'] != 'captured'
@@ -2225,8 +2310,9 @@ def _preflight_observation(receipt, initial, *, projection=None):
                         or any(event[k] != inputs[0][k] for k in ('foregroundPid', 'foregroundStart', 'foregroundHwnd')))):
                     return None
             elif visual_only and (visual['status'] != 'captured' or explorer is None
-                                  or start is None or not all(start[key] for key in (
-                                      'ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+                                  or start is None or any(start[k] is None for k in ('owner', 'target', 'control'))
+                                  or event['status'] != 'planned' and not all(start[key] for key in (
+                                      'ownerVerified', 'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
                                   or any(event[event_key] != start['owner'][owner_key] for event_key, owner_key in (
                                       ('foregroundPid', 'pid'), ('foregroundStart', 'started'), ('foregroundHwnd', 'hwnd')))
                                   or any(e['status'] != 'sent' for e in inputs[:5])

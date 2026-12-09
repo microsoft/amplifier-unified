@@ -1194,16 +1194,25 @@ def preflight_input(**change):
 def start_owner_observation(**change):
     family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
     return {'pid': 2234, 'session': 3, 'started': '7654321', 'hwnd': 789,
-            'integrity': 'high',
+            'integrity': 'low',
             'systemImage': 'SystemApps\\' + family + '\\SearchHost.exe',
             'packageStatus': 'packaged',
             'packageFullName': 'MicrosoftWindows.Client.CBS_1000.26100.385.0_arm64__cw5n1h2txyewy',
             'packageFamilyName': family, **change}
 
 
+def start_target_observation(**change):
+    family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    return start_owner_observation(**{
+        'pid': 2235, 'started': '7654322', 'hwnd': 790, 'integrity': 'high',
+        'systemImage': 'SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
+        'packageFullName': 'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.4768_neutral_neutral_cw5n1h2txyewy',
+        'packageFamilyName': family, **change})
+
+
 def start_candidate_observation(**change):
     return {'name': 'File Explorer', 'state': 'observed', 'failedProperty': None,
-            'processId': 2234, 'controlType': 50000, 'enabled': True, 'offscreen': False,
+            'processId': 2235, 'controlType': 50000, 'enabled': True, 'offscreen': False,
             'positiveArea': True, 'invokeAvailable': True, **change}
 
 
@@ -1229,22 +1238,31 @@ def start_entry(**change):
     # Synthetic UIA properties exercise the closed receipt; they are not an
     # observation or a required type/automation ID for the native Start tile.
     family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
+    target_family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
     return {'status': 'verified', 'ownerCheck': 'verified',
             'ownerObservation': start_owner_observation(), 'controlObservation': None,
+            'targetObservation': start_target_observation(),
             'pointObservation': None,
             'owner': {'pid': 2234, 'session': 3,
                       'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
                       'started': '7654321', 'accountSid': 'S-1-5-21-123',
-                      'integrity': 'high', 'hwnd': 789,
+                      'integrity': 'low', 'hwnd': 789,
                       'packageFullName': 'MicrosoftWindows.Client.CBS_1000.26100.385.0_arm64__cw5n1h2txyewy',
                       'packageFamilyName': family},
+            'target': {'pid': 2235, 'session': 3,
+                       'image': 'C:\\Windows\\SystemApps\\' + target_family + '\\StartMenuExperienceHost.exe',
+                       'started': '7654322', 'accountSid': 'S-1-5-21-123',
+                       'integrity': 'high', 'hwnd': 790,
+                       'packageFullName': 'Microsoft.Windows.StartMenuExperienceHost_10.0.26100.4768_neutral_neutral_cw5n1h2txyewy',
+                       'packageFamilyName': target_family},
+            'targetProcessCount': 1, 'targetWindowCount': 1,
             'matches': 1,
-            'control': {'name': 'File Explorer', 'processId': 2234, 'controlType': 50000,
-                        'automationId': 'synthetic-entry', 'runtimeId': [42, 2234, 7],
+            'control': {'name': 'File Explorer', 'processId': 2235, 'controlType': 50000,
+                        'automationId': 'synthetic-entry', 'runtimeId': [42, 2235, 7],
                         'enabled': True, 'offscreen': False, 'invokeAvailable': True,
                         'rectangle': [10, 20, 80, 60],
                         'point': [50, 50]},
-            'ownerVerified': True, 'controlVerified': True,
+            'ownerVerified': True, 'targetVerified': True, 'controlVerified': True,
             'pointOwnerVerified': True, 'identityRechecked': True, **change}
 
 
@@ -1266,8 +1284,11 @@ def test_start_entry_records_observed_uia_properties_without_a_guessed_selector(
     assert report == {'startEntry': facts}
     assert report['startEntry'] is not facts
     assert report['startEntry']['ownerObservation'] is not facts['ownerObservation']
+    assert report['startEntry']['targetObservation'] is not facts['targetObservation']
     assert report['startEntry']['owner'] is not facts['owner']
+    assert report['startEntry']['target'] is not facts['target']
     assert report['startEntry']['control'] is not facts['control']
+    assert facts['control']['processId'] == facts['target']['pid'] != facts['owner']['pid']
     for field in ('runtimeId', 'rectangle', 'point'):
         assert report['startEntry']['control'][field] is not facts['control'][field]
 
@@ -1426,6 +1447,8 @@ def test_start_control_diagnostics_require_the_closed_record(entry, scope, field
 def test_start_entry_preserves_incomplete_observation_without_claiming_verified(entry, status):
     facts = start_entry(status=status, owner=None, matches=None, control=None,
                         ownerCheck='not-started', ownerObservation=None,
+                        target=None, targetObservation=None,
+                        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
                         ownerVerified=False, controlVerified=False,
                         pointOwnerVerified=False, identityRechecked=False)
     assert entry._start_facts(facts)
@@ -1434,10 +1457,15 @@ def test_start_entry_preserves_incomplete_observation_without_claiming_verified(
 
 @pytest.mark.parametrize('stage', ['not-started', 'desktop', 'session', 'foreground', 'package-read',
                                  'identity', 'image', 'package-status', 'package-family',
-                                 'package-name', 'control-process', 'package-recheck', 'verified'])
+                                 'package-name', 'control-process', 'package-recheck', 'verified',
+                                 'target-processes', 'target-identity', 'target-image',
+                                 'target-package-status', 'target-package-family', 'target-package-name',
+                                 'target-windows', 'target-window', 'target-recheck'])
 def test_start_entry_keeps_only_the_fixed_owner_check_stage(entry, stage):
     facts = start_entry(status='refused', ownerCheck=stage, ownerObservation=None,
                         owner=None, matches=None, control=None, ownerVerified=False,
+                        target=None, targetObservation=None,
+                        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
                         controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
     assert entry._start_facts(facts)
     assert entry._closed_diagnostics({'startEntry': facts}) == {'startEntry': facts}
@@ -1459,6 +1487,8 @@ def test_start_entry_preserves_safe_wrong_owner_image_without_authorizing_it(ent
                                          packageFullName=None, packageFamilyName=None)
     facts = start_entry(status='refused', ownerCheck='image', ownerObservation=observation,
                         owner=None, matches=None, control=None, ownerVerified=False,
+                        target=None, targetObservation=None,
+                        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
                         controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
     assert entry._start_facts(facts)
     projected = entry._closed_diagnostics({'startEntry': facts})['startEntry']
@@ -1472,6 +1502,8 @@ def test_start_entry_unknown_package_observation_never_invents_names(entry, stat
     observation = start_owner_observation(packageStatus=status, packageFullName=None, packageFamilyName=None)
     facts = start_entry(status='refused', ownerCheck='package-read', ownerObservation=observation,
                         owner=None, matches=None, control=None, ownerVerified=False,
+                        target=None, targetObservation=None,
+                        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
                         controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
     assert entry._closed_diagnostics({'startEntry': facts}) == {'startEntry': facts}
     for field in ('packageFullName', 'packageFamilyName'):
@@ -1495,8 +1527,10 @@ def test_start_entry_unknown_package_observation_never_invents_names(entry, stat
     ('packageFamilyName', 'private/name'), ('packageFamilyName', 'private\nname'),
     ('packageFamilyName', {}), ('image', 'PRIVATE raw image'), ('accountSid', 'PRIVATE SID'),
 ])
-def test_start_entry_owner_observation_refuses_private_unbounded_or_inconsistent_facts(entry, field, value):
-    facts = start_entry(ownerObservation=start_owner_observation(**{field: value}))
+@pytest.mark.parametrize('role', ['ownerObservation', 'targetObservation'])
+def test_start_entry_owner_observation_refuses_private_unbounded_or_inconsistent_facts(entry, role, field, value):
+    observation = start_owner_observation if role == 'ownerObservation' else start_target_observation
+    facts = start_entry(**{role: observation(**{field: value})})
     assert not entry._start_facts(facts)
     assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
@@ -1504,7 +1538,10 @@ def test_start_entry_owner_observation_refuses_private_unbounded_or_inconsistent
 @pytest.mark.parametrize('scope,field,value', [
     (None, 'status', 'PRIVATE'), (None, 'status', []), (None, 'extra', 'PRIVATE'),
     (None, 'matches', True), (None, 'matches', -1), (None, 'matches', 2 ** 31),
-    (None, 'ownerVerified', 1), (None, 'controlVerified', None),
+    (None, 'ownerVerified', 1), (None, 'targetVerified', 1), (None, 'controlVerified', None),
+    (None, 'targetProcessCount', True), (None, 'targetProcessCount', -1),
+    (None, 'targetProcessCount', 4097), (None, 'targetWindowCount', '1'),
+    (None, 'targetWindowCount', -1), (None, 'targetWindowCount', 4097),
     (None, 'pointOwnerVerified', 'yes'), (None, 'identityRechecked', []),
     ('owner', 'pid', True), ('owner', 'session', -1), ('owner', 'started', 'not-a-birth'),
     ('owner', 'accountSid', 'PRIVATE'), ('owner', 'integrity', 'PRIVATE'),
@@ -1512,8 +1549,15 @@ def test_start_entry_owner_observation_refuses_private_unbounded_or_inconsistent
     ('owner', 'packageFullName', 'Other.StartPackage_1_neutral_neutral_private'),
     ('owner', 'image', 'C:\\private\\SearchHost.exe'),
     ('owner', 'extra', 'PRIVATE'),
+    ('target', 'pid', True), ('target', 'session', -1), ('target', 'started', 'not-a-birth'),
+    ('target', 'accountSid', 'PRIVATE'), ('target', 'integrity', 'PRIVATE'),
+    ('target', 'hwnd', 0), ('target', 'hwnd', -1),
+    ('target', 'packageFamilyName', 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'),
+    ('target', 'packageFullName', 'Other.StartPackage_1_neutral_neutral_private'),
+    ('target', 'image', 'C:\\private\\StartMenuExperienceHost.exe'),
+    ('target', 'extra', 'PRIVATE'),
     ('control', 'name', 'Other item'), ('control', 'processId', True),
-    ('control', 'processId', 2235),
+    ('control', 'processId', 2234),
     ('control', 'controlType', True), ('control', 'automationId', []),
     ('control', 'automationId', 'x' * 4097), ('control', 'runtimeId', []),
     ('control', 'runtimeId', [True]), ('control', 'runtimeId', [2 ** 63]),
@@ -1534,7 +1578,8 @@ def test_start_entry_projection_refuses_unknown_or_unbounded_facts(entry, scope,
 
 @pytest.mark.parametrize('scope,field', [
     (None, field) for field in start_entry()
-] + [(scope, field) for scope in ('owner', 'ownerObservation', 'control') for field in start_entry()[scope]])
+] + [(scope, field) for scope in ('owner', 'ownerObservation', 'target', 'targetObservation', 'control')
+     for field in start_entry()[scope]])
 def test_start_entry_projection_requires_the_entire_closed_record(entry, scope, field):
     facts = start_entry()
     del (facts if scope is None else facts[scope])[field]
@@ -1544,7 +1589,9 @@ def test_start_entry_projection_requires_the_entire_closed_record(entry, scope, 
 
 @pytest.mark.parametrize('change', [
     {'owner': None}, {'control': None}, {'matches': None}, {'matches': 0}, {'matches': 2},
-    {'ownerVerified': False}, {'controlVerified': False},
+    {'ownerVerified': False}, {'target': None}, {'targetVerified': False}, {'controlVerified': False},
+    {'targetProcessCount': None}, {'targetProcessCount': 0}, {'targetProcessCount': 2},
+    {'targetWindowCount': None}, {'targetWindowCount': 0}, {'targetWindowCount': 2},
     {'pointOwnerVerified': False}, {'identityRechecked': False},
 ])
 def test_start_entry_verified_requires_one_current_owned_control(entry, change):
@@ -1553,14 +1600,27 @@ def test_start_entry_verified_requires_one_current_owned_control(entry, change):
     assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
 
-def test_start_entry_rejects_prior_system_owner_even_with_complete_guard_facts(entry):
+def test_start_entry_cannot_substitute_target_for_the_searchhost_foreground(entry):
     facts = start_entry()
     family = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
     facts['owner'].update(
         image='C:\\Windows\\SystemApps\\' + family + '\\StartMenuExperienceHost.exe',
         packageFamilyName=family,
         packageFullName='Microsoft.Windows.StartMenuExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy')
-    assert all(facts[key] for key in ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+    assert all(facts[key] for key in ('ownerVerified', 'targetVerified', 'controlVerified',
+                                    'pointOwnerVerified', 'identityRechecked'))
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('alias', ['entire-owner', 'pid', 'hwnd'])
+def test_start_entry_cannot_borrow_foreground_as_the_startmenu_target(entry, alias):
+    facts = start_entry()
+    if alias == 'entire-owner':
+        facts['target'] = dict(facts['owner'])
+    else:
+        facts['target'][alias] = facts['owner'][alias]
+    facts['control']['processId'] = facts['target']['pid']
     assert not entry._start_facts(facts)
     assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
@@ -1568,7 +1628,7 @@ def test_start_entry_rejects_prior_system_owner_even_with_complete_guard_facts(e
 def test_start_entry_observes_one_current_system_control_before_any_input(entry):
     # Source guard checks only; the actual Windows UIA observation is separate.
     source = entry.START_ENTRY
-    owner = source.split('function StartOwner(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    owner = source.split('function StartOwner(', 1)[1].split('function StartTarget(', 1)[0]
     assert 'Desktop' in owner and "$r.currentSession.state -ceq 'active'" in owner
     assert '$r.currentSession.identityVerified' in owner
     assert '(SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd' in owner
@@ -1579,9 +1639,9 @@ def test_start_entry_observes_one_current_system_control_before_any_input(entry)
     assert "$package[0] -ceq 'packaged'" in owner
     assert "$package[2] -ceq '" + entry.START_PACKAGE_FAMILY + "'" in owner
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
-    assert '[void](StartOwner $owner)' in control
-    assert 'AutomationElement]::FromHandle([IntPtr]$owner.hwnd)' in control
-    assert '$window.Current.ProcessId -eq $owner.pid' in control
+    assert '$target=StartTarget $owner' in control
+    assert 'AutomationElement]::FromHandle([IntPtr]$target.hwnd)' in control
+    assert '$window.Current.ProcessId -eq $target.pid' in control
     assert "Name -ceq 'File Explorer' -and (Visible $_)" in control
     assert 'IsInvokePatternAvailableProperty' in control
     selector = control.split('$items=@(', 1)[1].split('$r.startEntry.matches=', 1)[0]
@@ -1589,7 +1649,7 @@ def test_start_entry_observes_one_current_system_control_before_any_input(entry)
     assert 'invokeAvailable=' in control
     assert control.index('$r.startEntry.matches=$items.Count; Save') < control.index('Need ($items.Count -eq 1)')
     assert control.index('Need ($items.Count -eq 1)') < control.index('$element=$items[0]')
-    assert '$c.ProcessId -eq $owner.pid' in control
+    assert '$c.ProcessId -eq $target.pid' in control
     assert '$element.GetRuntimeId()' in control and '$element.TryGetClickablePoint([ref]$point)' in control
     assert 'controlType=$c.ControlType.Id; automationId=$c.AutomationId' in control
     assert not re.search(r'ControlType\s*-eq|AutomationId\s*-ceq|ControlType\]::', control)
@@ -1606,7 +1666,7 @@ def test_start_entry_observes_one_current_system_control_before_any_input(entry)
 
 def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refusal(entry):
     source = entry.START_ENTRY
-    owner = source.split('function StartOwner(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    owner = source.split('function StartOwner(', 1)[1].split('function StartTarget(', 1)[0]
     positions = [owner.index(statement) for statement in (
         '$now=Foreground', '$r.startEntry.ownerObservation=', "StartCheck 'package-read'",
         '[EntryInput]::PackageIdentity($now.pid)', "StartCheck 'identity'",
@@ -1630,11 +1690,46 @@ def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refus
     assert launch.index('$r.startEntry.owner=[pscustomobject]') < launch.index('$r.startEntry.ownerVerified=$true')
 
 
+def test_start_target_is_independently_discovered_and_rechecks_its_native_root(entry):
+    target = entry.START_ENTRY.split('function StartTarget(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    assert '[void](StartOwner $foreground)' in target
+    assert target.index('$listed=@(Get-Process -ErrorAction Stop)') < target.index('Where-Object')
+    assert "ProcessName -ieq 'StartMenuExperienceHost'" in target
+    assert 'SessionId -eq $script:expectedSession' in target
+    assert 'Get-Process -Name' not in target and 'SilentlyContinue' not in target
+    assert target.index('Need ($processes.Count -eq 1)') < target.index('$target=Identity $processes[0].Id')
+    assert entry.START_TARGET_FAMILY == 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
+    assert 'SystemApps\\' + entry.START_TARGET_FAMILY + '\\StartMenuExperienceHost.exe' in target
+    assert "$package[0] -ceq 'packaged'" in target
+    assert "$package[2] -ceq '" + entry.START_TARGET_FAMILY + "'" in target
+    assert 'StartMenuExperienceHost_[0-9.]+' in target
+    assert target.count('$root.FindAll($children,$all)') == 1
+    assert target.index('Need ($windows.Count -le 4096)') < target.index('$matches=@(')
+    assert '$_.Current.ProcessId -eq $target.pid -and (Visible $_)' in target
+    assert target.index('Need ($matches.Count -eq 1)') < target.index('$matches[0].Current.NativeWindowHandle')
+    assert '$hwnd -gt 0' in target
+    assert target.count('[EntryInput]::GetAncestor([IntPtr]$hwnd,2) -eq [IntPtr]$hwnd') == 2
+    assert target.count('[EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$id)') == 2
+    initial, recheck = target.split("StartCheck 'target-recheck'", 1)
+    assert "Need ($id -eq $target.pid) 'start-target-unverified'" in initial
+    assert '$r.startEntry.targetObservation=StartOwnerObservation $target $package' in initial
+    assert '$id -eq $target.pid' in recheck and 'SameIdentity (Identity $id) $target' in recheck
+    assert '([EntryInput]::PackageIdentity($id))' in recheck
+    for comparison in ('SameIdentity $target $r.startEntry.target',
+                       '$target.hwnd -eq $r.startEntry.target.hwnd',
+                       '$target.packageFullName -ceq $r.startEntry.target.packageFullName',
+                       '$target.packageFamilyName -ceq $r.startEntry.target.packageFamilyName'):
+        assert comparison in recheck
+    assert not re.search(r'FromPoint|WindowFromPoint|750|290|EnumWindows|EnumChildWindows|'
+                         r'NativeProcesses|binding\.executable|\b(?:Click|Act|Wait)\b|SendInput|\.Invoke\(|'
+                         r'\.SetFocus\(|SetForegroundWindow', target)
+
+
 def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_selection(entry):
     source = entry.START_ENTRY
     observe = source.split('function ObserveStartControls(', 1)[1].split('function ObserveStartPoint(', 1)[0]
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
-    assert source.count('.FindAll(') == 1
+    assert control.count('.FindAll(') == 1
     assert control.index('$nodes=@($window.FindAll($descendants,$all))') < control.index('ObserveStartControls $nodes')
     assert control.index('ObserveStartControls $nodes') < control.index('$items=@($nodes | Where-Object {')
     selector = control.split('$items=@($nodes | Where-Object {', 1)[1].split('})', 1)[0]
@@ -1698,16 +1793,34 @@ def test_start_entry_rechecks_stale_foreign_and_covered_control_before_shared_in
     assert '($r.startEntry.control | ConvertTo-Json -Compress -Depth 4)' in point
     assert '$point.X -eq $current.facts.point[0] -and $point.Y -eq $current.facts.point[1]' in point
     assert '[EntryInput]::WindowFromPoint($point)' in point and '$hit -ne [IntPtr]::Zero' in point
-    assert '(SameIdentity (Identity $id) $owner)' in point
-    assert '[EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd' in point
+    assert '(SameIdentity (Identity $id) $r.startEntry.target)' in point
+    assert '[EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$r.startEntry.target.hwnd' in point
     assert point.index('GetAncestor($hit,2)') < point.index('$r.startEntry.identityRechecked=$true')
+    final_point = point.split('[EntryInput]::WindowFromPoint($point)', 1)[1]
+    statements = '\n'.join(line for line in final_point.splitlines() if not line.lstrip().startswith('#'))
+    assert not re.search(r'\b(?:Save|Stage|StartCheck|Act|Click)\b|SendInput', statements)
+    control = entry.START_ENTRY.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    for flag in ('targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'):
+        assert control.index('$r.startEntry.' + flag + '=$false') < control.index('$target=StartTarget $owner')
+    assert '$r.startEntry.target=$null' not in control and '$r.startEntry.control=$null' not in control
     shared = entry.EXPLORER_ADMISSION
     click = shared.split('function Click(', 1)[1].split('function ExplorerWindow(', 1)[0]
     assert 'Need (Visible $element)' in click and '$element.TryGetClickablePoint([ref]$point)' in click
-    assert click.index('click-covered-by-another-process') < click.index('StartPoint $expected $p')
-    assert "if($stage -ceq 'preflight-open-explorer') { StartPoint $expected $p }" in click
-    assert click.index('StartPoint $expected $p') < click.index('Act $stage $expected')
-    assert '([EntryInput]::Click($p.X,$p.Y))' in click
+    ordinary_start, other_clicks = click.split("if($stage -ceq 'preflight-open-explorer') {", 1)[1].split('} else {', 1)
+    assert 'SameIdentity (Identity $id) $r.startEntry.target' in ordinary_start
+    assert 'Act $stage $expected ([EntryInput]::Click($p.X,$p.Y)) $p' in ordinary_start
+    assert 'SameIdentity (Identity $id) $expected' in other_clicks
+    assert 'Act $stage $expected ([EntryInput]::Click($p.X,$p.Y))\n' in other_clicks
+    act = shared.split('function Act(', 1)[1].split('function Wait(', 1)[0]
+    assert '$point=$null' in act
+    assert "if($name -ceq 'preflight-open-explorer' -and $null -ne $r.PSObject.Properties['startEntry'])" in act
+    assert act.index("status='planned'") < act.index('$r.inputs=@($r.inputs)+@($event); Stage $name')
+    assert act.index('$r.inputs=@($r.inputs)+@($event); Stage $name') < act.index('StartPoint $expected $point')
+    after_target = act.split('StartPoint $expected $point', 1)[1].split('$sent=[EntryInput]::SendInput', 1)[0]
+    assert after_target.index('Desktop') < after_target.index('$now=Foreground')
+    assert after_target.index('$now=Foreground') < after_target.index('foreground-changed-before-input')
+    assert after_target.index('foreground-changed-before-input') < after_target.index('input-became-held')
+    assert not re.search(r'\bSave\b|\bStage\b|StartPoint|\.Invoke\(|\.SetFocus\(', after_target)
     for helper in ('Visible', 'Named', 'Click'):
         assert shared.count('function ' + helper + '(') == 1
         assert 'function ' + helper + '(' not in entry.ENTRY_FUNCTIONS
@@ -2774,6 +2887,8 @@ def test_start_entry_wrong_owner_diagnostic_survives_without_sixth_input_or_read
         packageStatus='unpackaged', packageFullName=None, packageFamilyName=None)
     facts = start_entry(status='refused', ownerCheck='identity', ownerObservation=observation,
         owner=None, matches=None, control=None, ownerVerified=False,
+        target=None, targetObservation=None,
+        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
         controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
     admission = explorer_admission(inputStatus='not-started', observations=0,
         explorerForegroundObservations=0, lastForegroundIsExplorer=None, lastForegroundWasPresent=None,
@@ -2803,6 +2918,8 @@ def test_start_entry_wrong_owner_diagnostic_survives_without_sixth_input_or_read
 def test_start_entry_diagnostic_matching_start_cannot_replace_verified_owner(entry, paths, monkeypatch):
     facts = start_entry(status='refused', ownerCheck='verified', owner=None, matches=None, control=None,
                         pointObservation=start_point_observation(),
+                        target=None, targetObservation=None,
+                        targetProcessCount=None, targetWindowCount=None, targetVerified=False,
                         ownerVerified=False, controlVerified=False,
                         pointOwnerVerified=False, identityRechecked=False)
     assert facts['ownerObservation'] == start_owner_observation() and entry._start_facts(facts)
@@ -2816,9 +2933,9 @@ def test_start_entry_diagnostic_matching_start_cannot_replace_verified_owner(ent
     assert len(calls) == 1 and not paths[3].exists()
 
 
-@pytest.mark.parametrize('change', ['absent', 'session', 'account',
-                                  'pid', 'birth', 'hwnd', 'keyboard-count'])
-def test_start_entry_sixth_input_requires_the_exact_verified_start_owner(
+@pytest.mark.parametrize('change', ['absent', 'session', 'account', 'target-session', 'target-account',
+                                  'pid', 'birth', 'hwnd', 'target-as-foreground', 'keyboard-count'])
+def test_start_entry_sixth_input_requires_exact_foreground_and_same_account_target(
         entry, paths, monkeypatch, change):
     def forged(value):
         result = preflight_ready(value)
@@ -2828,6 +2945,14 @@ def test_start_entry_sixth_input_requires_the_exact_verified_start_owner(
             result['startEntry']['owner']['session'] = 4
         elif change == 'account':
             result['startEntry']['owner']['accountSid'] = 'S-1-5-21-999'
+        elif change == 'target-session':
+            result['startEntry']['target']['session'] = 4
+        elif change == 'target-account':
+            result['startEntry']['target']['accountSid'] = 'S-1-5-21-999'
+        elif change == 'target-as-foreground':
+            target = result['startEntry']['target']
+            result['inputs'][5].update(foregroundPid=target['pid'], foregroundStart=target['started'],
+                                      foregroundHwnd=target['hwnd'])
         else:
             field, value = {'pid': ('foregroundPid', 2235),
                             'birth': ('foregroundStart', '7654322'),
@@ -2842,6 +2967,86 @@ def test_start_entry_sixth_input_requires_the_exact_verified_start_owner(
     assert report['receiptProjection'] == 'binding-or-shape'
     assert 'startEntry' not in report and not report.get('desktopInputVerified')
     assert not report.get('privacyScreenCompleted') and len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('case', ['no-process', 'multiple-processes', 'no-root', 'multiple-roots',
+                                  'foreign', 'stale', 'opaque'])
+def test_start_target_refusal_keeps_diagnostics_without_sixth_input_or_readiness(
+        entry, paths, monkeypatch, case):
+    process_count = 0 if case == 'no-process' else 2 if case == 'multiple-processes' else 1
+    window_count = (None if case in {'no-process', 'multiple-processes', 'foreign', 'stale'}
+                    else 0 if case == 'no-root' else 2 if case == 'multiple-roots' else 1)
+    observation = (None if case in {'no-process', 'multiple-processes'} else
+        start_target_observation(session=4) if case == 'foreign' else start_target_observation())
+    facts = start_entry(status='refused', ownerCheck='target-window' if case == 'opaque' else
+        'target-recheck' if case == 'stale' else 'target-identity' if case == 'foreign' else
+        'target-processes' if window_count is None else 'target-windows',
+        target=None, targetObservation=observation, targetProcessCount=process_count,
+        targetWindowCount=window_count, targetVerified=False,
+        matches=None, control=None, controlVerified=False,
+        pointOwnerVerified=False, identityRechecked=False)
+    # A diagnostic point sample, even one naming a native window, cannot supply
+    # the independent target/root admission that this refused attempt lacks.
+    facts['pointObservation'] = start_point_observation()
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    reason = ('start-target-changed' if case == 'stale' else 'start-target-unverified'
+              if case in {'foreign', 'opaque'} else 'start-target-not-unique')
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='preflight-open-explorer', inputs=inputs, startEntry=facts), code=0,
+        stdout=diagnostic(stage='process-image', refusalReason=reason))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['failure']['refusalReason'] == reason
+    assert report['startEntry']['ownerVerified'] and not report['startEntry']['targetVerified']
+    assert report['startEntry']['target'] is None and report['startEntry']['control'] is None
+    assert len(report['privacyInputs']) == 5 and 'explorerAdmission' not in report
+    assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('input_status', ['planned', 'sent', 'unknown'])
+def test_start_final_target_refusal_retains_planned_input_without_claiming_it_was_sent(
+        entry, paths, monkeypatch, input_status):
+    facts = start_entry(status='refused', ownerCheck='target-recheck', targetObservation=None,
+                        targetWindowCount=0, targetVerified=False, matches=None,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    # The last check retains original identities and planned intent. A refused
+    # planned event is not evidence of either successful delivery or no input.
+    assert facts['owner'] and facts['target'] and facts['control']
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent') + [start_input(status=input_status)]
+    admission = explorer_admission(inputStatus=input_status, priorWindowCount=0,
+        observations=0, explorerForegroundObservations=0, lastForegroundIsExplorer=None,
+        lastForegroundWasPresent=None, lastForegroundRole=None, lastForegroundIntegrity=None,
+        lastShellWindowCount=None, lastMatchingShellWindows=None, newShellWindowCount=None,
+        verifiedNewExplorerWindowCount=None, shellWindowObservation='unknown', admitted=False)
+    def outcome(initial):
+        failed = preflight_ready(initial, stage='preflight-open-explorer', inputs=inputs,
+                                 startEntry=facts, explorerAdmission=admission)
+        complete = {**failed, 'startEntry': {**facts, 'targetWindowCount': 1, 'matches': 1,
+            'targetVerified': True, 'controlVerified': True, 'pointOwnerVerified': True, 'identityRechecked': True}}
+        receipt = SimpleNamespace(open=lambda mode: io.BytesIO(json.dumps(complete).encode()))
+        # The same surrounding receipt accepts all three statuses with complete
+        # guards, so sent/unknown refusal below specifically proves guard loss.
+        assert entry._preflight_observation(receipt, initial) == complete
+        return failed
+
+    calls = fake_preflight(entry, paths, monkeypatch, outcome, code=1,
+        stdout=diagnostic(stage='process-image', refusalReason='start-target-changed'))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    if input_status == 'planned':
+        assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+        assert report['failure']['refusalReason'] == 'start-target-changed'
+        assert len(report['privacyInputs']) == 5
+        assert report['explorerAdmission'] == admission
+    else:
+        assert report['receiptProjection'] == 'binding-or-shape' and 'startEntry' not in report
+        assert 'explorerAdmission' not in report
+    assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
 
 
 @pytest.mark.parametrize('status', ['observing', 'refused'])
