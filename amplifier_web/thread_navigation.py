@@ -102,13 +102,15 @@ def ctes(sql, params, state, *, source='directory_rows', rollup=False):
              ELSE d.creator_id END thread_parent_requested,
         c.parent thread_chosen_parent
         FROM {source} d LEFT JOIN thread_choices c ON c.id=d.id WHERE d.session_kind!='internal'),
+      thread_aliases AS MATERIALIZED (SELECT native_project,native_id,MIN(id) id
+        FROM thread_base WHERE native_project IS NOT NULL AND native_id IS NOT NULL
+        GROUP BY native_project,native_id HAVING COUNT(*)=1),
+      thread_parents AS (SELECT d.*,COALESCE(exact.id,a.id) thread_parent_candidate
+        FROM thread_base d LEFT JOIN thread_base exact ON exact.id=d.thread_parent_requested
+        LEFT JOIN thread_aliases a ON d.session_kind='worker' AND exact.id IS NULL
+          AND a.native_project=d.native_project AND a.native_id=d.thread_parent_requested),
       thread_rows AS MATERIALIZED (SELECT d.*,p.id thread_parent,p.title thread_parent_title
-        FROM thread_base d LEFT JOIN thread_base p ON (p.id=d.thread_parent_requested
-          OR (d.session_kind='worker' AND d.native_project IS NOT NULL
-              AND p.native_project=d.native_project AND p.native_id=d.thread_parent_requested
-              AND NOT EXISTS(SELECT 1 FROM thread_base exact WHERE exact.id=d.thread_parent_requested)
-              AND (SELECT COUNT(*) FROM thread_base other WHERE other.native_project=d.native_project
-                   AND other.native_id=d.thread_parent_requested)=1)) AND p.id!=d.id
+        FROM thread_parents d LEFT JOIN thread_base p ON p.id=d.thread_parent_candidate AND p.id!=d.id
           AND (d.thread_chosen_parent IS NOT NULL OR d.session_kind!='worker'
                OR (d.native_project IS NOT NULL AND p.native_project=d.native_project)
                OR (d.native_project IS NULL AND p.workspace IS d.workspace)))'''

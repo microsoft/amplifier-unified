@@ -225,3 +225,92 @@ def test_prior_directory_schema_migrates_creator_and_keeps_column_identity(tmp_p
     directory.sync(state['sessions'],state)
     row=directory.db.execute('SELECT creator_id,startup,title FROM history_local_rows WHERE id=?',('child',)).fetchone()
     assert row==('parent',0,'After migration')
+
+
+async def test_focused_shell_context_status_workspace_all_and_worker_readonly(app_factory):
+    from test_thread_preview import family
+    app=app_factory()
+    rows=family(app)
+    rows['Grandchild']['approvals']=[{'id':'needs','status':'pending'}]
+    app._publish_full(reason='Focused shell fixture')
+    with app.clients.bind('thread-browser'):
+        client=app.shell.client('thread-browser')
+        instance={'id':'chats','package':'builtin.chats','slot':'navigation'}
+        snapshot=app.shell.navigation(client,instance,
+            navigation_resources=frozenset({'workStatusAttention','workHome'}))
+        assert snapshot['settings']['focusOnMyChats'] is True
+        assert [row['id'] for row in snapshot['workStatusAttention']['items']]==[rows['Main']['id']]
+        assert snapshot['navigationActivityById'][rows['Main']['id']]['kind']=='attention'
+        assert snapshot['workHome']['focusOnMyChats'] is True
+        workspace=app.state['selectedWorkspaceId']
+        app.state['view'].update(workSurface='workspace',workWorkspaceId=workspace,
+            workWorkspaceChats={'workspaceId':workspace,'query':'','pages':{},'mode':'all'})
+        all_rows=app.shell.navigation(client,instance,
+            navigation_resources=frozenset({'workHome'}))['workHome']
+        assert rows['Worker']['id'] in ids(all_rows)
+        assert all_rows['groups']['idle']['scope']['threadMode']=='all'
+        await app.dispatch('session.threadDisplay',{'id':rows['Worker']['id'],'mode':'primary','expectedRevision':0})
+        # UI projection never turns a promoted worker into an execution root.
+        await app.dispatch('session.select',{'id':rows['Worker']['id']})
+        selected=next(row for row in app.browser_state()['sessions'] if row['id']==rows['Worker']['id'])
+        assert selected['sessionKind']=='worker'
+        assert selected['historyReadOnlyReason'] and selected['thread']['role']=='primary'
+
+
+from test_automatic_history import app_factory
+
+
+def test_project_only_change_refreshes_cached_attention_and_hierarchy_revision(tmp_path):
+    state,directory=directory_fixture(tmp_path,0)
+    state['settings']={'focusOnMyChats':True}
+    state['sessions']=[{'id':key,'title':key,'workspace':'/projects/alpha','workspaceId':'a',
+        'nativeProject':project,'runtimeSessionId':'same-native','sessionKind':'root'}
+        for key,project in [('p1','project1'),('p2','project2')]]
+    worker={'id':'w','title':'w','workspace':'/projects/alpha','workspaceId':'a',
+        'nativeProject':'project1','nativeParentId':'same-native','sessionKind':'worker',
+        'approvals':[{'id':'decision','status':'pending'}]}
+    state['sessions'].append(worker)
+    directory.sync(state['sessions'],state)
+    projections=StateProjections(service=SimpleNamespace(directory=directory))
+    def attention():
+        return {row['id'] for row in projections.chats(state)['items'] if row['activity']['kind']=='attention'}
+    assert attention()=={'p1'}
+    before=threads.page_revision(directory,state,'p1','p1','')
+    worker['nativeProject']='project2'
+    directory.sync([worker],state)
+    assert attention()=={'p2'}
+    assert threads.page_revision(directory,state,'p1','p1','')!=before
+    assert threads.describe(directory,state,'w')['parentId']=='p2'
+
+
+def test_ordinary_focused_navigation_sql_is_not_all_pairs(tmp_path):
+    import time
+    readings=[]
+    for size in [100,1000,3000]:
+        home=tmp_path/str(size);home.mkdir()
+        state,directory=directory_fixture(home,0)
+        state.update(settings={'focusOnMyChats':True},pinnedSessionIds=[])
+        state['view']['navChatScope']='workspace'
+        state['sessions']=[{'id':'root','title':'root','workspace':'/projects/alpha','workspaceId':'a','sessionKind':'root'},
+            {'id':'worker','title':'worker','workspace':'/projects/alpha','workspaceId':'a','sessionKind':'worker',
+             'parentId':'root','approvals':[{'id':'needs','status':'pending'}]}]
+        directory.sync(state['sessions']+[{'id':f'unrelated{i}','title':'u','sessionKind':'worker','parentId':'elsewhere',
+            'workspace':'/projects/beta','workspaceId':'b'} for i in range(size)],state)
+        directory.db.commit()
+        steps=[0]
+        def progress():
+            steps[0]+=1000
+            return int(steps[0]>20_000_000)
+        directory.db.set_progress_handler(progress,1000)
+        start=time.perf_counter()
+        assert ids(chats(directory,state,section='recent'))=={'root'}
+        assert ids(chats(directory,{**state,'view':{'navChatScope':'all'}},section='recent'))=={'root'}
+        assert workspace_counts(directory,state)['/projects/alpha']['activityCounts']['attention']==1
+        elapsed=time.perf_counter()-start
+        directory.db.set_progress_handler(None,0)
+        readings.append((size,steps[0],elapsed))
+    print('ordinary focused SQL (Browse/Home/counts)',readings)
+    # Scalar count/order is linear in the catalog, not constant-time. Tripling
+    # unrelated metadata must not multiply work by nine as the OR self-join did.
+    assert readings[-1][1] < 3.5*readings[1][1]
+    assert readings[-1][1] < 10_000_000

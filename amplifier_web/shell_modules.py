@@ -646,6 +646,7 @@ class ShellModules:
         # Only summaries and the selected registration leave this query. No
         # transcripts, draft text, credentials, runtime mounts or full catalog.
         result = {} if _page_only else {'view': view, 'viewRevision': client['views'].get(instance['id'], {}).get('viewRevision', 0),
+                'focusOnMyChats': state.get('settings',{}).get('focusOnMyChats') is True,
                 'recentScope': recent_scope,
                 'workHomePinnedScope': workspace_id if pinned_scope else None,
                 'workHomeContext': work_home_context(work_state, pinned_workspace_id=work_pin),

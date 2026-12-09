@@ -10,7 +10,7 @@ COLLECTIONS = ('sessions', 'attention', 'activity', 'navigation', 'workspace', '
 NAVIGATION_FIELDS = ('id','title','description','status','workspace','workspaceId','location',
     'titleSource','nativeNameSource','autoName','naming','configurationBusy',
     'runtimeSessionId','nativeIdentity','createdAt','sessionKind','parentId',
-    'nativeParentId','historyManaged','workspaceAvailable','nativeAvailable','_threadCreator')
+    'nativeParentId','historyManaged','workspaceAvailable','nativeAvailable','_threadCreator','nativeProject')
 
 
 def initialize(db):
