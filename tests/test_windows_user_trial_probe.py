@@ -2350,7 +2350,7 @@ def test_reset_adapter_only_collects_exact_seven_combined_cases_and_keeps_eviden
     assert "pathlib.Path(sys.prefix).resolve() == pathlib.Path('.native-test-venv').resolve()" in dependency['run']
     assert dependency['run'].count('$LASTEXITCODE -ne 0') == 2
     lock = tomllib.loads((ROOT / 'uv.lock').read_text())
-    assert next(row['version'] for row in lock['package'] if row['name'] == 'filelock') == '4.2.1'
+    assert next(row['version'] for row in lock['package'] if row['name'] == 'filelock') == '4.3.3'
     # No later opt-in step may replace the locked graph. The old focused and
     # Foundation installs remain byte-for-byte default-path preparation only.
     for item in job['steps'][job['steps'].index(dependency) + 1:]:
