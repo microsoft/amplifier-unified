@@ -1031,22 +1031,54 @@ START_PACKAGE_FAMILY = 'Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy'
 # Only the initial hosted preflight uses Start. Later ordinary entry/warm paths
 # keep their existing gestures and the same new-Explorer admission owner.
 START_ENTRY = r'''
+function StartCheck([string]$check) { $r.startEntry.ownerCheck=$check; Save }
 function StartOwner($owner) {
+  StartCheck 'desktop'
   Desktop
+  StartCheck 'session'
   Need ($r.currentSession.state -ceq 'active' -and $r.currentSession.identityVerified) 'preflight-session-not-active'
+  StartCheck 'foreground'
   $now=Foreground
+  # Keep observation separate from the verified owner. A wrong system process
+  # must stay refused without discarding the facts explaining that refusal.
+  $systemImage=$null; $prefix=$env:WINDIR.TrimEnd([char]'\')+'\'
+  if($now.image.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+    $relative=$now.image.Substring($prefix.Length)
+    if($relative.Length -le 512 -and
+       $relative -match '^(?:explorer\.exe|(?:System32|SystemApps)\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+\.exe)$' -and
+       @($relative.Split([char]'\') | Where-Object {$_ -in @('.','..')}).Count -eq 0) { $systemImage=$relative }
+  }
+  $r.startEntry.ownerObservation=[pscustomobject]@{
+    pid=$now.pid; session=$now.session; started=$now.started; hwnd=$now.hwnd; integrity=$now.integrity
+    systemImage=$systemImage; packageStatus='unobserved'; packageFullName=$null; packageFamilyName=$null
+  }
+  StartCheck 'package-read'
+  $package=[EntryInput]::PackageIdentity($now.pid)
+  $r.startEntry.ownerObservation.packageStatus=$package[0]
+  if($package[0] -ceq 'packaged') {
+    $r.startEntry.ownerObservation.packageFullName=$package[1]
+    $r.startEntry.ownerObservation.packageFamilyName=$package[2]
+  }
+  StartCheck 'identity'
   Need ((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) 'start-owner-unverified'
   $image=Join-Path $env:WINDIR 'SystemApps\__START_FAMILY__\StartMenuExperienceHost.exe'
+  StartCheck 'image'
   Need (SamePath $owner.image $image) 'start-owner-unverified'
-  $package=[EntryInput]::PackageIdentity($owner.pid)
-  Need ($package[0] -ceq 'packaged' -and $package[2] -ceq '__START_FAMILY__' -and
-        $package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
+  StartCheck 'package-status'
+  Need ($package[0] -ceq 'packaged') 'start-owner-unverified'
+  StartCheck 'package-family'
+  Need ($package[2] -ceq '__START_FAMILY__') 'start-owner-unverified'
+  StartCheck 'package-name'
+  Need ($package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-owner-unverified'
+  StartCheck 'verified'
   $package
 }
 function StartControl($owner) {
   [void](StartOwner $owner)
   $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
+  StartCheck 'control-process'
   Need ($window.Current.ProcessId -eq $owner.pid) 'start-owner-unverified'
+  StartCheck 'verified'
   $items=@($window.FindAll($descendants,$all) | Where-Object {
     $_.Current.Name -ceq 'File Explorer' -and (Visible $_) -and
     $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
@@ -1074,6 +1106,7 @@ function StartControl($owner) {
 }
 function StartPoint($owner,$point) {
   $package=StartOwner $owner
+  StartCheck 'package-recheck'
   Need ($package[1] -ceq $r.startEntry.owner.packageFullName) 'start-owner-unverified'
   $current=StartControl $owner
   Need (($current.facts | ConvertTo-Json -Compress -Depth 4) -ceq
@@ -1089,6 +1122,7 @@ function StartPoint($owner,$point) {
 function StartExplorer {
   $r.startEntry=[pscustomobject]@{
     status='observing'; owner=$null; matches=$null; control=$null
+    ownerCheck='not-started'; ownerObservation=$null
     ownerVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
@@ -1573,11 +1607,41 @@ def _session_facts(value):
             and type(value.get('identityVerified')) is bool)
 
 
+START_OWNER_CHECKS = {'not-started', 'desktop', 'session', 'foreground', 'package-read', 'identity',
+                      'image', 'package-status', 'package-family', 'package-name',
+                      'control-process', 'package-recheck', 'verified'}
+
+
+def _start_owner_observation(value):
+    """Bounded diagnostics only; never authority to select or click an owner."""
+    if (not isinstance(value, dict) or set(value) != {'pid', 'session', 'started', 'hwnd', 'integrity',
+            'systemImage', 'packageStatus', 'packageFullName', 'packageFamilyName'}
+            or any(type(value[k]) is not int or not 0 < value[k] < limit
+                   for k, limit in (('pid', 2**32), ('session', 2**32), ('hwnd', 2**64)))
+            or not isinstance(value['started'], str) or not re.fullmatch(r'[1-9][0-9]{0,18}', value['started'])
+            or not isinstance(value['integrity'], str) or value['integrity'] not in INTEGRITY_LEVELS
+            or not isinstance(value['packageStatus'], str)
+            or value['packageStatus'] not in {'unobserved', 'packaged', 'unpackaged', 'unreadable'}):
+        return False
+    image = value['systemImage']
+    if image is not None and (not isinstance(image, str) or len(image) > 512
+            or not re.fullmatch(r'(?:explorer\.exe|(?:System32|SystemApps)\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+\.exe)',
+                                image, flags=re.IGNORECASE)
+            or any(part in {'.', '..'} for part in image.split('\\'))):
+        return False
+    names = (value['packageFullName'], value['packageFamilyName'])
+    return (all(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,512}', name) for name in names)
+            if value['packageStatus'] == 'packaged' else all(name is None for name in names))
+
+
 def _start_facts(value):
-    """Only the system Start owner and its selected File Explorer control."""
+    """Separate unverified owner observations from the exact admitted Start owner."""
     flags = ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
-    if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control', *flags}
+    if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
+                                                    'ownerCheck', 'ownerObservation', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
+            or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
+            or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
             or any(type(value[k]) is not bool for k in flags)
             or value['matches'] is not None and (type(value['matches']) is not int or not 0 <= value['matches'] <= 4096)):
         return False
@@ -1736,6 +1800,7 @@ def _closed_diagnostics(value):
         start = value['startEntry']
         safe['startEntry'] = {**start,
             'owner': dict(start['owner']) if start['owner'] is not None else None,
+            'ownerObservation': dict(start['ownerObservation']) if start['ownerObservation'] is not None else None,
             'control': {**start['control'], **{key: list(start['control'][key])
                        for key in ('runtimeId', 'rectangle', 'point')}} if start['control'] is not None else None}
     if _visual_facts(value.get('visualObservation')):
