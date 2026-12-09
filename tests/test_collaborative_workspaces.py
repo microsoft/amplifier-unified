@@ -148,6 +148,14 @@ async def test_foreign_organization_actions_through_app_bridge_do_not_execute_pe
         SessionStore.for_app(app.data_dir, peer["workspace"]).save(peer["id"],
             [{"role": "user", "content": message["text"]}], {"working_dir": peer["workspace"]})
     try:
+        if action == "session.sharePreview":
+            with pytest.raises(AppError, match="calling conversation"):
+                await app.app_bridge("dispatch", {"action": action, "args": args,
+                    "_runtimeSessionId": source["id"]}, source["id"])
+            assert app.db.execute("SELECT token FROM conversation_shares").fetchall() == []
+            assert peer["messages"] == messages
+            assert app.runtime.inputs == []
+            return
         result = await app.app_bridge("dispatch", {"action": action, "args": args,
             "_runtimeSessionId": source["id"]}, source["id"])
         assert result["accepted"]
@@ -161,9 +169,6 @@ async def test_foreign_organization_actions_through_app_bridge_do_not_execute_pe
             assert peer["id"] not in app.state["conversationOrganization"]["archived"]
         elif action == "session.rename":
             assert peer["title"] == "Organized peer"
-        elif action == "session.sharePreview":
-            assert result["result"]["status"] == "preview"
-            assert app.db.execute("SELECT token FROM conversation_shares").fetchall() == [(None,)]
         elif action == "message.copy":
             assert any(effect["type"] == "message.copy" for effect in result["effects"])
         elif action == "history.export":
