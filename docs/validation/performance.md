@@ -474,6 +474,15 @@ fixed failure/disposition categories and `ownerWaitMs` after transport completes
 That wait is included in `readMs`; do not add the two or interpret either as worker
 CPU time. These checks do not establish a bound on unrelated host persistence work.
 
+Shell query admission follows the data generation and requested view, independently
+of the minute used for relative ages and date grouping. A clock tick neither replays
+a failed read nor duplicates pending work; the existing one delayed source-change
+retry and explicit Retry remain the only retries of that request. Completed results
+retain their exact captured clock. While a current-clock result is pending, the
+same view keeps its previous page with the pending marker; changing its filters,
+scope or descriptor drops incompatible coverage. Clock-boundary regressions check
+worker counts, unchanged source fences, fresh age/date results and immutable pages.
+
 ## Keep qualification proportional to risk
 
 Follow the [fast publication policy](release-qualification.md#qualification-policy).

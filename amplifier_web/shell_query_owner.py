@@ -165,7 +165,8 @@ class ShellQueryOwner:
     @contextmanager
     def resource(self, identity, instance, name, key):
         previous = self.context
-        self.context = (identity, self.resources.clients[identity], instance, name, key)
+        self.context = (identity, self.resources.clients[identity], instance, name,
+                        self.resources.request_key(name, key))
         try:
             yield
         finally:
@@ -175,7 +176,8 @@ class ShellQueryOwner:
         identity, registration, instance, name, key = interest
         if self.resources.clients.get(identity) is not registration:
             return False
-        if registration.get('keys', {}).get(instance, {}).get(name) != key:
+        current = registration.get('keys', {}).get(instance, {}).get(name)
+        if current is None or self.resources.request_key(name, current) != key:
             return False
         from .shell_resources import scope_for
         if identity not in self.service.clients.records:
@@ -201,10 +203,12 @@ class ShellQueryOwner:
                 [file_id(self.service.data_dir / 'app.sqlite3'),
                  file_id(directory._native_path) if directory._native_path else None])
 
-    def read(self, key, operation, state, args):
+    def read(self, cache_key, operation, state, args, *, request_key):
         if self.closed:
             raise PendingQuery(30000)
-        now = time.monotonic()
+        # The captured minute belongs to result validity. It does not grant a
+        # fresh attempt, duplicate in-flight work or expire an observed failure.
+        key = request_key
         failure = self.failures.get(key)
         retry = self.retries.get(key)
         if retry is not None:
@@ -241,7 +245,7 @@ class ShellQueryOwner:
         except InputLimit:
             self._fail(key, 5000, { (interest[0], interest[2], interest[3]): interest })
             raise PendingQuery(5000) from None
-        self.jobs[key] = {'inputs': inputs, 'fence': fence, 'queued_at': time.monotonic(),
+        self.jobs[key] = {'cache_key': cache_key, 'inputs': inputs, 'fence': fence, 'queued_at': time.monotonic(),
             'interests': {(interest[0], interest[2], interest[3]): interest}}
         count(self.service, 'shell.query.queued')
         if self.idle is not None:
@@ -327,7 +331,7 @@ class ShellQueryOwner:
                 try:
                     with measure(self.service, 'shell.query.read'):
                         result = await self.projector.project(job['inputs'],
-                            key=hashlib.sha256(repr(key).encode()).hexdigest())
+                            key=hashlib.sha256(repr(job['cache_key']).encode()).hexdigest())
                 except asyncio.CancelledError:
                     if self.closed or asyncio.current_task().cancelling():
                         raise
@@ -371,7 +375,7 @@ class ShellQueryOwner:
                         values = self.service.projections.values
                         if len(values) >= 256:
                             values.clear()
-                        values[key] = result['value']
+                        values[job['cache_key']] = result['value']
                         self.auto_retried.pop(key, None)
                         count(self.service, 'shell.query.completed')
                         for field in ('vmSteps', 'decodedRows'):

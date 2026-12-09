@@ -147,10 +147,10 @@ class StateProjections:
             self.values[key] = build()
         return self.values[key]
 
-    def directory_read(self, key, operation, state, args, build):
+    def directory_read(self, key, operation, state, args, build, *, request_key):
         owner = getattr(getattr(getattr(self.service, 'shell', None), 'resources', None), 'queries', None)
         if key not in self.values and owner is not None and owner.enabled and owner.context is not None:
-            return owner.read(key, operation, state, args)
+            return owner.read(key, operation, state, args, request_key=request_key)
         return self.get(key, build)
 
     def sessions(self, state):
@@ -251,7 +251,8 @@ class StateProjections:
         key = ('workspace-index', archive, age, clock, *self.workspace_dependencies(state)) if directory else ('workspace-index', archive, age, clock)
         def build():
             aggregates = self.directory_read(('workspace-counts', *key[1:]), 'workspace_counts', state,
-                {'archive': archive}, lambda: directory.workspace_counts(state, archive=archive)) if directory else None
+                {'archive': archive}, lambda: directory.workspace_counts(state, archive=archive),
+                request_key=('workspace-counts', archive, age, *key[4:])) if directory else None
             return _index(state, aggregates=aggregates)
         return self.get(key, build)
 
@@ -324,8 +325,10 @@ class StateProjections:
         if directory is not None:
             dependencies = self.root_navigation_dependencies(state)
             scope = self.navigation_page_scope(state, section=section)
-            page = self.directory_read(('directory-chats', *dependencies, section, *scope, clock),
-                'chats', state, {'section': section}, lambda: directory.chats(state, section=section))
+            request_key = ('directory-chats', *dependencies, section, *scope)
+            page = self.directory_read((*request_key, clock),
+                'chats', state, {'section': section}, lambda: directory.chats(state, section=section),
+                request_key=request_key)
             if section in {'shortcuts', 'pinned'} and page['scope']['selectedSessionId'] != state.get('selectedSessionId'):
                 # Selection is a receipt, except for the selected agent-created
                 # root admitted by the Recent filter. Never mutate a shared page.
@@ -380,7 +383,8 @@ class StateProjections:
             if key is None:
                 return pinned_navigation(self.directory, state, rows)
             return self.directory_read(key, 'pinned_navigation', state, {'workspaces': rows},
-                lambda: pinned_navigation(self.directory, state, rows))
+                lambda: pinned_navigation(self.directory, state, rows),
+                request_key=(*key[:-1], key[-1][0]))
         return snapshot(state, self.chat_catalog(state, section='pinned')[0], rows)
 
     def workspace_shortcuts(self, state, *, workspace_id=None, exclude_pinned=False):

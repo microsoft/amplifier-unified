@@ -296,6 +296,16 @@ class ShellResources:
         from .chat_navigation import age_scope
         return age_scope(state)[1]
 
+    @staticmethod
+    def request_key(resource, key):
+        """Keep demand stable across clock refreshes, not data/view changes."""
+        if resource == 'workspaceOverview':
+            return key  # This page has no age or grouping clock.
+        bootstrap, page = key
+        # _page_key ends with its clock; Recent adds its compact-wire flag.
+        query = page[:-2] + page[-1:] if resource == 'recentNavigation' else page[:-1]
+        return bootstrap, query
+
     def _reading_key(self, resource, scoped, instance, bootstrap):
         """Quiet-sidebar reading identity, not an exact catalog-page key.
 
@@ -475,8 +485,10 @@ class ShellResources:
                             # Retain only a value for the same query/descriptor.
                             # Its explicit pending marker distinguishes old facts
                             # from a newly completed exact count/page.
+                            old_request = self.request_key(resource, old_key) if old_key else None
+                            request = self.request_key(resource, key)
                             if (resource in previous and old_key and old_key[0] == key[0]
-                                    and old_key[1][2:] == key[1][2:]):
+                                    and old_request[1][2:] == request[1][2:]):
                                 own[resource] = previous[resource]
                 # Keep only the most recent bounded page's IDs per interested
                 # quiet-sidebar resource. Never carry old activity, counts or
