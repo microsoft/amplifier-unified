@@ -1859,9 +1859,10 @@ class Management:
                 self.service.state.setdefault('maintenance',{})['repairInfo']=result
                 self.service._publish_changes(globals={'maintenance'})
         elif action=='maintenance.backup':
-            from .recovery import backup
+            from .recovery import backup, publish_backup
             result=await backup(self.service)
-            await self.publish(maintenance=result)
+            async with self.service.lock:
+                publish_backup(self.service, result)
         elif action=='maintenance.reset':
             from .recovery import reset
             return await reset(self,args,command_id=command_id,source=source)

@@ -105,6 +105,81 @@ async def test_full_backup_and_selected_reset_are_private_and_reversible(tmp_pat
     await service.close()
 
 
+@pytest.mark.parametrize('failure', [False, True], ids=['completed', 'failed'])
+async def test_backup_keeps_current_repair_read_through_work_and_completion(tmp_path, monkeypatch, failure):
+    import asyncio
+    import copy
+    import threading
+    from pathlib import Path
+    from amplifier_web import consumer_setup_operations, recovery
+
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    manager = Management(service)
+    service.management = manager
+    entered, release = threading.Event(), threading.Event()
+    task = None
+    reads, publications = [], []
+    archive = recovery._backup_files
+    publish = service._publish_changes
+
+    def inspect(home):
+        reads.append(home)
+        return {'schemaVersion': 1, 'status': 'unverified', 'message': 'Use this computer’s installer.'}
+
+    def held_archive(*args):
+        entered.set()
+        if not release.wait(5):
+            raise AssertionError('Test did not release backup writer')
+        if failure:
+            raise OSError('Controlled archive failure')
+        return archive(*args)
+
+    def published(*args, **kwargs):
+        if 'maintenance' in kwargs.get('globals', ()):
+            publications.append(copy.deepcopy(service.state['maintenance']))
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(consumer_setup_operations, 'repair_info', inspect)
+    monkeypatch.setattr(recovery, '_backup_files', held_archive)
+    monkeypatch.setattr(service, '_publish_changes', published)
+    try:
+        await manager.perform('maintenance.repairInfo', {}, command_id='initial-read')
+        initial = copy.deepcopy(service.state['maintenance']['repairInfo'])
+        service.state['maintenance']['resetPreview'] = {'parts': ['settings']}
+        task = asyncio.create_task(manager.perform('maintenance.backup', {}))
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert service.state['maintenance']['phase'] == 'backing-up'
+        assert service.state['maintenance']['repairInfo'] == initial
+        assert 'resetPreview' not in service.state['maintenance']
+
+        # Publish a later assessment while the file worker is held. Completion
+        # must preserve this result, not restore the snapshot from backup start.
+        await manager.perform('maintenance.repairInfo', {}, command_id='later-read')
+        current = copy.deepcopy(service.state['maintenance']['repairInfo'])
+        assert current['commandId'] == 'later-read' and current['hostInstanceId'] == service.instance_id
+        release.set()
+        if failure:
+            with pytest.raises(OSError, match='Controlled archive failure'):
+                await task
+            assert service.state['maintenance']['phase'] == 'error'
+            assert 'backup' not in service.state['maintenance']
+        else:
+            await task
+            assert service.state['maintenance']['phase'] == 'ready'
+            with tarfile.open(Path(service.state['maintenance']['backup'])) as output:
+                assert 'app.sqlite3' in output.getnames()
+        assert service.state['maintenance']['repairInfo'] == current
+        assert [value['repairInfo']['commandId'] for value in publications] == [
+            'initial-read', 'initial-read', 'later-read', 'later-read']
+        assert reads == [service.data_dir, service.data_dir]
+        assert service.backup_in_progress is False
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await service.close()
+
+
 async def test_settings_reset_restores_default_runtime_retention(tmp_path):
     original = RuntimeManager(retention={**DEFAULT_RETENTION, 'max_warm_workers': 0,
                                          'idle_timeout_hours': 0, 'prewarm_on_select': False})
@@ -233,6 +308,9 @@ async def test_backup_path_failure_releases_in_progress_flag(tmp_path, monkeypat
     from amplifier_web import recovery, session_files
     service=AppService(tmp_path/'app',Runtime(),workspace=tmp_path)
     await service.dispatch('session.create',{})
+    repair_info = {'schemaVersion': 1, 'status': 'unverified',
+                   'hostInstanceId': service.instance_id, 'commandId': 'prior-read'}
+    service.state['maintenance'] = {'repairInfo': repair_info}
     def broken(_):raise OSError('Fixture path unavailable')
     with monkeypatch.context() as patch:
         patch.setattr(session_files,'sessions_dir',broken)
@@ -241,6 +319,7 @@ async def test_backup_path_failure_releases_in_progress_flag(tmp_path, monkeypat
     assert service.backup_in_progress is False
     assert service.state['maintenance']['phase']=='error'
     assert 'did not finish' in service.state['maintenance']['detail']
+    assert service.state['maintenance']['repairInfo'] == repair_info
     await recovery.backup(service)
     await service.close()
 

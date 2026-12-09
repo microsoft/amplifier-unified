@@ -303,6 +303,14 @@ def _backup_files(data_dir, session_paths, publishing=None, publishing_captures=
     return {'backup':str(archive),'phase':'ready','detail':'Private backup includes app-owned shared session files, attachments, artifacts, configuration and saved credentials. Keep it private; it is not encrypted.'}
 
 
+def publish_backup(service, result):
+    """With service.lock held, replace backup status but keep Repair's own read."""
+    current = service.state.get('maintenance', {})
+    repair = {key: current[key] for key in ('repairInfo',) if key in current}
+    service.state['maintenance'] = {**result, **repair}
+    service._publish_changes(globals={'maintenance'})
+
+
 async def backup(service, *, publishing_locked=False, operation_id=None):
     if not publishing_locked:
         async with service.publishing.lock:
@@ -313,8 +321,7 @@ async def backup(service, *, publishing_locked=False, operation_id=None):
             if getattr(service,'backup_in_progress',False):raise ValueError('A backup is already running.')
             service.backup_in_progress=True
             started=True
-            service.state['maintenance']={'phase':'backing-up','detail':'Creating a private backup in the background.'}
-            service._publish_changes(globals={'maintenance'})
+            publish_backup(service, {'phase':'backing-up','detail':'Creating a private backup in the background.'})
             from .session_files import capture_dir, sessions_dir, validate_id
             from .shared_settings import settings_paths
             from .session_files import amplifier_home
@@ -352,8 +359,7 @@ async def backup(service, *, publishing_locked=False, operation_id=None):
     except (Exception, asyncio.CancelledError):
         if started:
             async with service.lock:
-                service.state['maintenance'] = {'phase':'error', 'detail':'The backup did not finish. Review the error and retry when ready.'}
-                service._publish_changes(globals={'maintenance'})
+                publish_backup(service, {'phase':'error', 'detail':'The backup did not finish. Review the error and retry when ready.'})
         raise
     finally:
         if started:service.backup_in_progress=False
