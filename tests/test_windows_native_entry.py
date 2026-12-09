@@ -1994,7 +1994,12 @@ def test_privacy_visual_source_retains_outcomes_without_replaying_or_reusing_old
     after_accept = source.split("Act 'privacy-accept' $owner ([EntryInput]::Click(867,656))", 1)[1]
     assert not re.search(r'\b(?:PrivacyOwner|PrivacyDelay|Act)\b|::Click\(', after_accept)
     assert '$now=Foreground' in after_accept and '(SameIdentity $now $owner)' in after_accept
-    assert '(ProcessRole $desktop)' in after_accept and 'desktopTransitionVerified=$true' in after_accept
+    assert 'ProcessRole' not in after_accept and 'foregroundRole' not in after_accept
+    assert 'desktopTransitionVerified=$true' in after_accept
+    transition = after_accept.split("Wait 'privacy-desktop' 15 {", 1)[1].split('\n    }', 1)[0]
+    assert 'SameIdentity $now $owner' in transition and '$now.hwnd -eq $owner.hwnd' not in transition
+    assert "PrivacyImageOwner $now 'acceptAfter'" in transition
+    assert '$r.desktopShell.identityVerified' in after_accept and '$r.desktopShell.shellIsExplorer' in after_accept
     rebound = source.split('function PrivacyImageOwner(', 1)[1].split('function PrivacyImage(', 1)[0]
     assert "if($phase -cne 'acceptAfter') { PrivacyOwner $owner; return }" in rebound
     assert 'Desktop' in rebound and '$now=Foreground' in rebound and 'PrivacyGeometry' in rebound
@@ -2144,6 +2149,8 @@ def test_privacy_preflight_requires_complete_desktop_and_explorer_before_install
                    'uninitializedProfileReaderVerified', 'desktopInputVerified', 'fileBindingsVerified'))
         assert result['visualObservation'] == visual_observation()
         assert result['explorerAdmission'] == explorer_admission()
+        assert result['desktopShell']['foregroundRole'] == 'other'
+        assert result['explorerAdmission']['lastForegroundRole'] == 'explorer'
         assert result['scope'] == 'guarded privacy completion and same-account Explorer admission before installation; no model'
         report = result['helperDiagnostics']
     else:
@@ -2176,7 +2183,7 @@ def test_privacy_zero_exit_cannot_substitute_for_final_admission(entry, paths, m
     def incomplete(value):
         result = preflight_ready(value)
         if missing == 'explorer':
-            result.update(inputs=result['inputs'][:5], explorerAdmission=None)
+            result.update(stage='privacy-acceptAfter-image', inputs=result['inputs'][:5], explorerAdmission=None)
         elif missing == 'confirmed-input':
             result['inputs'][5]['status'] = 'unknown'
             result['explorerAdmission'].update(inputStatus='unknown', admitted=False)
@@ -2189,6 +2196,10 @@ def test_privacy_zero_exit_cannot_substitute_for_final_admission(entry, paths, m
     report = entry.preflight_failure(caught.value)
     assert report['exitCode'] == 0 and not report.get('privacyScreenCompleted')
     assert not report.get('desktopInputVerified') and len(calls) == 1 and not paths[3].exists()
+    if missing == 'explorer':
+        assert report['visualObservation']['desktopTransitionVerified'] is True
+        assert report['visualObservation']['status'] == 'captured'
+        assert (paths[0].parent / 'inno-entry-privacy-desktop.png').exists()
 
 
 @pytest.mark.parametrize('status', ['planned', 'sent', 'unknown'])

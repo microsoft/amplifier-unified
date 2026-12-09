@@ -834,13 +834,10 @@ function ObservePrivacyVisual {
       $desktop=Wait 'privacy-desktop' 15 {
         if([EntryInput]::GetForegroundWindow() -eq [IntPtr]::Zero) { return $null }
         $now=Foreground
-        if((SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd) { return $null }
-        # A different transition window is not a ready desktop. Wait passively
-        # for the ordinary same-account Explorer identity within this bound.
-        if((ProcessRole $now) -cne 'explorer') { return $null }
-        ObserveDesktopShell
-        if(!$r.desktopShell.identityVerified -or !$r.desktopShell.shellIsExplorer -or
-           $r.desktopShell.foregroundRole -cne 'explorer') { return $null }
+        if(SameIdentity $now $owner) { return $null }
+        # Windows may leave Start in front after Accept. This bound observes
+        # departure from the privacy owner, not readiness for installation.
+        # The original Explorer preflight still admits one new window.
         PrivacyImageOwner $now 'acceptAfter'
         $now
       }
@@ -854,8 +851,7 @@ function ObservePrivacyVisual {
     }
     PrivacyImage $desktop 'acceptAfter'
     ObserveDesktopShell
-    Need ((ProcessRole $desktop) -ceq 'explorer' -and $r.desktopShell.identityVerified -and
-          $r.desktopShell.shellIsExplorer -and $r.desktopShell.foregroundRole -ceq 'explorer') 'privacy-desktop-unconfirmed'
+    Need ($r.desktopShell.identityVerified -and $r.desktopShell.shellIsExplorer) 'privacy-desktop-unconfirmed'
     PrivacyImageOwner $desktop 'acceptAfter'
     $facts.desktopTransitionVerified=$true; $facts.status='captured'
   } catch { $facts.status='refused'; throw }
