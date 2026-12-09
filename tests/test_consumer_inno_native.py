@@ -2930,7 +2930,7 @@ def entry_preflight_evidence(tmp_path, monkeypatch):
 
 def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkeypatch, entry_preflight_evidence):
     saved = {}
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
         raise RuntimeError('private compiler message')
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=refused))
@@ -2960,7 +2960,7 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
         def broken(error):
             raise ValueError("PRIVATE projection")
         monkeypatch.setattr(helper, "preflight_failure", broken)
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
         raise original
     monkeypatch.setattr(helper, "preflight", refused)
@@ -2988,7 +2988,7 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
 def test_entry_certificate_preflight_checks_read_capability_not_membership(
         monkeypatch, entry_preflight_evidence, membership):
     events, saved = [], {}
-    def preflight(*, current_session):
+    def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
         return {'ok': True}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
@@ -3009,7 +3009,7 @@ def test_entry_certificate_preflight_checks_read_capability_not_membership(
 
 def test_entry_certificate_refusal_precedes_any_stage_or_install_effect(monkeypatch, entry_preflight_evidence):
     calls, saved = [], {}
-    def preflight(*, current_session):
+    def preflight(*, current_session, desktop_image):
         assert current_session is case.current_session
         return {'ok': True}
     monkeypatch.setattr(case, 'load', lambda *a: SimpleNamespace(preflight=preflight))
@@ -3051,7 +3051,7 @@ def test_existing_preflight_receipt_never_replays_desktop_input(monkeypatch, ent
 
 def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, entry_preflight_evidence):
     calls = []
-    def refused(*, current_session):
+    def refused(*, current_session, desktop_image):
         assert current_session is case.current_session
         receipt = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
         assert receipt['phase'] == 'preflight-started' and receipt['ok'] is False
@@ -3073,7 +3073,7 @@ def test_failed_preflight_keeps_original_and_blocks_second_input(monkeypatch, en
 
 
 @pytest.mark.parametrize('outcome', ['zero-exit', 'observation-error', 'watchdog'])
-def test_taskbar_diagnostic_actual_helper_always_stops_prepare_before_install(
+def test_desktop_diagnostic_actual_helper_always_stops_prepare_before_install(
         monkeypatch, entry_preflight_evidence, outcome):
     helper = case.load('inno_taskbar_stop_test', ROOT / 'tests/fixtures/windows_native_entry.py')
     monkeypatch.setattr(helper, 'sys', SimpleNamespace(platform='win32'))
@@ -3090,7 +3090,8 @@ def test_taskbar_diagnostic_actual_helper_always_stops_prepare_before_install(
         calls.append(timeout)
         initial = json.loads(receipt.read_text())
         assert initial['inputs'] == [] and initial['explorerAdmission'] is None
-        assert initial['taskbarObservation'] is None
+        assert initial['taskbarObservation'] is None and initial['desktopObservation'] is None
+        assert Path(initial['desktopImagePath']).name == 'desktop.png'
         if outcome == 'watchdog':
             raise helper.subprocess.TimeoutExpired('owned PowerShell observer', timeout)
         return (0 if outcome == 'zero-exit' else 1), {'exitCode': 0 if outcome == 'zero-exit' else 1}
@@ -3100,7 +3101,7 @@ def test_taskbar_diagnostic_actual_helper_always_stops_prepare_before_install(
     with pytest.raises(helper.PreflightFailure):
         case.prepare(args)
     report = json.loads((entry_preflight_evidence / 'inno-entry-preflight.json').read_text())
-    assert report['ok'] is False and 'diagnostic-only taskbar metadata' in report['scope']
+    assert report['ok'] is False and 'diagnostic-only hosted desktop image' in report['scope']
     assert report['helperDiagnostics']['receiptProjection'] == 'accepted'
     assert calls == [60]
     with pytest.raises(FileExistsError):

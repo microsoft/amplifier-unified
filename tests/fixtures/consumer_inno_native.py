@@ -409,21 +409,22 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
-        # Diagnostic-only branch: claim once, observe system taskbar metadata,
+        # Diagnostic-only branch: claim once, capture one native desktop image,
         # then always refuse before any gesture, staging or installation.
         account.evidence().mkdir(parents=True, exist_ok=True)
         with (account.evidence() / "inno-entry-preflight.json").open("x", encoding="utf-8") as claim:
             json.dump({"ok": False, "phase": "preflight-started",
-                       "scope": "diagnostic-only taskbar metadata; no input or install; not entry acceptance"}, claim)
+                       "scope": "diagnostic-only hosted desktop image; no input or install; not entry acceptance"}, claim)
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
-            preflight = helper.preflight(current_session=current_session)
+            preflight = helper.preflight(current_session=current_session,
+                                         desktop_image=account.evidence() / 'inno-entry-desktop.png')
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
             report = {"ok": False, **failure(error),
-                      "scope": "diagnostic-only taskbar metadata; no input or install; not entry acceptance"}
+                      "scope": "diagnostic-only hosted desktop image; no input or install; not entry acceptance"}
             try:
                 diagnostics = helper.preflight_failure(error) if helper is not None else None
                 if diagnostics is not None:

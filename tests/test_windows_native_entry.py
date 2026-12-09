@@ -9,7 +9,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
+import zlib
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -17,7 +19,7 @@ import pytest
 
 
 @pytest.fixture
-def entry(monkeypatch):
+def entry(monkeypatch, tmp_path):
     path = Path(__file__).parent / "fixtures/windows_native_entry.py"
     spec = importlib.util.spec_from_file_location("windows_native_entry_case", path)
     module = importlib.util.module_from_spec(spec)
@@ -25,6 +27,7 @@ def entry(monkeypatch):
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("RUNNER_ENVIRONMENT", "github-hosted")
+    monkeypatch.delenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', raising=False)
     module.installed_binding = module._installed_binding
     monkeypatch.setattr(module, '_installed_binding', lambda *args: {
         'accountSid': 'S-1-5-21-123', 'registryKey': 'AmplifierUnified-' + 'a' * 16})
@@ -34,6 +37,7 @@ def entry(monkeypatch):
     def owned_preflight(**options):
         options.setdefault('current_session', lambda: {
             'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'})
+        options.setdefault('desktop_image', tmp_path / 'inno-entry-desktop.png')
         return preflight(**options)
     module.preflight = owned_preflight
     return module
@@ -1206,12 +1210,173 @@ def taskbar_observation(**change):
             'nodes': 1, 'candidates': [taskbar_candidate()], **change}
 
 
+def desktop_png(width=1, height=1):
+    """One real transparent pixel, with independently constructed PNG framing."""
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(b'\0\0\0\0\0')) + chunk(b'IEND', b''))
+
+
+def desktop_observation(**change):
+    return {'scope': 'disposable-hosted-default-desktop', 'status': 'captured',
+            'captureAttempted': True, 'shellIdentityVerified': True, 'shellIdentityRechecked': True,
+            'width': 1, 'height': 1, 'bytes': len(desktop_png()),
+            'sha256': hashlib.sha256(desktop_png()).hexdigest(), **change}
+
+
 def preflight_ready(value, **change):
-    """Completed metadata observation, deliberately never ordinary-entry readiness."""
-    return {**value, 'stage': 'taskbar-metadata-complete', 'inputs': [],
+    """A diagnostic capture is never ordinary-entry readiness."""
+    if 'desktopObservation' not in value:
+        return {**value, 'stage': 'taskbar-metadata-complete', 'inputs': [],
+                'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
+                'explorerAdmission': None, 'desktopShell': desktop_shell(),
+                'taskbarObservation': taskbar_observation(), **change}
+    Path(value['desktopImagePath']).write_bytes(desktop_png())
+    return {**value, 'stage': 'desktop-image-complete', 'inputs': [],
             'currentSession': {'state': value['currentSession']['state'], 'identityVerified': True},
             'explorerAdmission': None, 'desktopShell': desktop_shell(),
-            'taskbarObservation': taskbar_observation(), **change}
+            'desktopObservation': desktop_observation(), **change}
+
+
+@pytest.mark.parametrize('status', ['observing', 'captured', 'refused', 'changed', 'unreadable'])
+def test_desktop_projection_keeps_closed_outcome_separate_from_publication(entry, status):
+    facts = desktop_observation(status=status)
+    assert entry._desktop_facts(facts)
+    assert entry._closed_diagnostics({'desktopObservation': facts, 'raw': 'PRIVATE'}) == {'desktopObservation': facts}
+    assert entry._closed_diagnostics({'desktopImagePublished': False}) == {'desktopImagePublished': False}
+
+
+@pytest.mark.parametrize('change', [
+    {'scope': 'PRIVATE desktop'}, {'status': 'PRIVATE refusal'}, {'status': []},
+    {'captureAttempted': False}, {'captureAttempted': 1},
+    {'shellIdentityVerified': False}, {'shellIdentityVerified': 1},
+    {'shellIdentityRechecked': False}, {'shellIdentityRechecked': None},
+    {'width': 0}, {'width': -1}, {'width': 4097}, {'width': True},
+    {'height': 0}, {'height': 2161}, {'height': '1'}, {'width': 4096, 'height': 2160},
+    {'bytes': 0}, {'bytes': -1}, {'bytes': 16777217}, {'bytes': True},
+    {'sha256': None}, {'sha256': 'A' * 64}, {'sha256': '0' * 63}, {'sha256': []},
+    {'title': 'PRIVATE'}, {'path': 'PRIVATE'}, {'accountSid': 'PRIVATE'},
+])
+def test_desktop_projection_refuses_unbounded_or_unconfirmed_capture(entry, change):
+    facts = desktop_observation(**change)
+    assert not entry._desktop_facts(facts)
+    assert entry._closed_diagnostics({'desktopObservation': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(desktop_observation()))
+def test_desktop_projection_requires_every_fixed_field(entry, field):
+    facts = desktop_observation()
+    del facts[field]
+    assert not entry._desktop_facts(facts)
+
+
+def test_desktop_projection_preserves_attempt_not_completed(entry):
+    facts = desktop_observation(status='observing', captureAttempted=False, shellIdentityVerified=False,
+                                shellIdentityRechecked=False, width=0, height=0, bytes=0, sha256=None)
+    assert entry._desktop_facts(facts)
+    assert entry._closed_diagnostics({'desktopObservation': facts}) == {'desktopObservation': facts}
+
+
+def test_desktop_png_is_published_exactly_once_without_reencoding(entry, tmp_path):
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-desktop.png'
+    source.write_bytes(desktop_png())
+    assert entry._publish_desktop_image(source, target, desktop_observation()) is None
+    assert target.read_bytes() == source.read_bytes() == desktop_png()
+    with pytest.raises((OSError, ValueError)):
+        entry._publish_desktop_image(source, target, desktop_observation())
+    assert target.read_bytes() == desktop_png()
+
+
+@pytest.mark.parametrize('damage', ['signature', 'ihdr-length', 'ihdr-type', 'short', 'width', 'height', 'digest', 'bytes'])
+def test_desktop_publication_rejects_header_or_receipt_disagreement(entry, tmp_path, damage):
+    raw = desktop_png()
+    facts = desktop_observation()
+    if damage == 'signature':
+        raw = b'NOTPNG!!' + raw[8:]
+    elif damage == 'ihdr-length':
+        raw = raw[:8] + struct.pack('>I', 12) + raw[12:]
+    elif damage == 'ihdr-type':
+        raw = raw[:12] + b'IDAT' + raw[16:]
+    elif damage == 'short':
+        raw = raw[:32]
+    elif damage in {'width', 'height'}:
+        facts[damage] = 2
+    elif damage == 'digest':
+        facts['sha256'] = 'f' * 64
+    else:
+        facts['bytes'] += 1
+    if damage in {'signature', 'ihdr-length', 'ihdr-type', 'short'}:
+        facts.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-desktop.png'
+    source.write_bytes(raw)
+    with pytest.raises(ValueError):
+        entry._publish_desktop_image(source, target, facts)
+    assert not target.exists() and source.read_bytes() == raw
+
+
+@pytest.mark.parametrize('kind', ['missing', 'directory', 'symlink', 'oversized', 'reparse', 'changed-identity'])
+def test_desktop_publication_refuses_untrusted_source_before_read(entry, tmp_path, monkeypatch, kind):
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-desktop.png'
+    if kind == 'directory':
+        source.mkdir()
+    elif kind == 'symlink':
+        original = tmp_path / 'not-owned.png'
+        original.write_bytes(desktop_png())
+        source.symlink_to(original)
+    elif kind != 'missing':
+        source.write_bytes(desktop_png())
+    original_lstat, original_open = Path.lstat, Path.open
+    def metadata(path, *args, **kwargs):
+        info = original_lstat(path, *args, **kwargs)
+        if path != source or kind not in {'oversized', 'reparse'}:
+            return info
+        return SimpleNamespace(st_mode=info.st_mode, st_size=16777217 if kind == 'oversized' else info.st_size,
+                               st_file_attributes=0x400 if kind == 'reparse' else 0)
+    def guarded_open(path, *args, **kwargs):
+        if path == source and kind != 'changed-identity':
+            pytest.fail('Refused source was read')
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'lstat', metadata)
+    monkeypatch.setattr(Path, 'open', guarded_open)
+    if kind == 'changed-identity':
+        monkeypatch.setattr(entry.os.path, 'samestat', lambda *args: False)
+    with pytest.raises((OSError, ValueError)):
+        entry._publish_desktop_image(source, target, desktop_observation())
+    assert not target.exists()
+
+
+@pytest.mark.parametrize('kind', ['relative', 'wrong-name', 'missing-parent', 'file-parent', 'alias-parent', 'existing', 'symlink'])
+def test_desktop_destination_refuses_aliases_or_replacement_before_read(entry, tmp_path, monkeypatch, kind):
+    source, target = tmp_path / 'desktop.png', tmp_path / 'inno-entry-desktop.png'
+    source.write_bytes(desktop_png())
+    if kind == 'relative':
+        target = Path('inno-entry-desktop.png')
+    elif kind == 'wrong-name':
+        target = target.with_name('other.png')
+    elif kind in {'missing-parent', 'file-parent', 'alias-parent'}:
+        parent = tmp_path / 'destination'
+        if kind == 'file-parent':
+            parent.write_bytes(b'owned sentinel')
+        elif kind == 'alias-parent':
+            physical = tmp_path / 'physical'
+            physical.mkdir()
+            parent.symlink_to(physical, target_is_directory=True)
+        target = parent / target.name
+    elif kind == 'existing':
+        target.write_bytes(b'owned sentinel')
+    else:
+        target.symlink_to(source)
+    original_open = Path.open
+    def guarded_open(path, *args, **kwargs):
+        if path == source:
+            pytest.fail('No image read for refused destination')
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', guarded_open)
+    with pytest.raises((OSError, ValueError)):
+        entry._publish_desktop_image(source, target, desktop_observation())
+    if kind == 'existing':
+        assert target.read_bytes() == b'owned sentinel'
 
 
 @pytest.mark.parametrize('status', [
@@ -1328,7 +1493,7 @@ def test_maximum_taskbar_receipt_fits_existing_bound_with_pretty_format_margin(e
     assert projection == {'receiptProjection': 'accepted'}
 
 
-def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
+def fake_preflight(entry, paths, monkeypatch, outcome, *, code=1, stdout=None, stderr=b"", timeout=False):
     calls = []
 
     def execute(argv, **options):
@@ -1362,13 +1527,16 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
                          'identityPreserved': True}
         assert initial['sessionBinding'] == {'session': 3, 'accountSid': 'S-1-5-21-123'}
         current_session = initial['currentSession']
-        assert current_session in ({'state': 'active', 'identityVerified': False},
-                                   {'state': 'unknown', 'identityVerified': False})
+        assert current_session == {'state': 'active', 'identityVerified': False}
+        image_path = Path(initial['desktopImagePath'])
+        assert image_path.name == 'desktop.png' and image_path.parent.samefile(receipt.parent)
+        assert image_path.is_absolute() and not image_path.exists()
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
                            'sessionBinding': initial['sessionBinding'], 'currentSession': current_session,
                            'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
                            'taskbarObservation': None,
+                           'desktopImagePath': str(image_path), 'desktopObservation': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
@@ -1405,19 +1573,17 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert "ComputeHash($stream)" in entry.OBSERVATIONS
         assert "finally { $sha.Dispose() }" in entry.OBSERVATIONS
         assert "finally { $stream.Dispose() }" in entry.OBSERVATIONS
-        assert "ComputeHash" not in observations  # Both phases call the shared reader.
         assert "$script:expectedSession" in observations and "Get-Process -Id $PID" in observations
         assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
         assert "OpenExplorer 'preflight'" not in observations
-        assert "ObserveTaskbarMetadata" in observations
-        assert "Refuse 'taskbar-observation-complete'" in observations
+        assert "ObserveDesktopImage" in observations
         assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
-                < observations.rindex('ObserveDesktopShell') < observations.rindex('ObserveTaskbarMetadata'))
-        assert observations.index('BoundFiles') < observations.rindex('ObserveTaskbarMetadata')
+                < observations.rindex('ObserveDesktopShell') < observations.rindex('ObserveDesktopImage'))
+        assert observations.index('BoundFiles') < observations.rindex('ObserveDesktopImage')
         terminal = program.split("\n$script:startupStage='desktop-session'\n$script:expectedSession=", 1)[1]
-        assert re.search(r'^ObserveTaskbarMetadata\s*$', terminal, re.MULTILINE)
-        assert "Refuse 'taskbar-observation-complete'" in terminal
+        assert re.search(r'^ObserveDesktopImage\s*$', terminal, re.MULTILINE)
+        assert not re.search(r'^ObserveTaskbarMetadata\s*$', terminal, re.MULTILINE)
         assert not re.search(r'\b(?:OpenExplorer|Act|Launch|Click|SendInput|PrepareShell|ShellWindows)\b|'
                              r'\.Invoke\(|\.Select\(|\.SetFocus\(|New-Object\s+-ComObject', terminal)
         assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
@@ -1433,7 +1599,12 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
             receipt.unlink()
         else:
             receipt.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
-        options["stdout"].write(stdout)
+        output = stdout
+        if output is None:
+            output = (diagnostic(stage='desktop-capture', refusalReason='desktop-observation-complete')
+                      if isinstance(value, dict) and (value.get('desktopObservation') or {}).get('status') == 'captured'
+                      else b'')
+        options["stdout"].write(output)
         options["stderr"].write(stderr)
         if timeout:
             raise subprocess.TimeoutExpired(argv, options["timeout"])
@@ -1443,23 +1614,25 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
     return calls
 
 
-@pytest.mark.parametrize('code', [0, 1])
-def test_preflight_metadata_completion_always_stops_before_input_or_install(entry, paths, monkeypatch, code):
+def test_preflight_image_completion_always_stops_before_input_or_install(entry, paths, monkeypatch):
     normalized = {}
     def ready(value):
         normalized.update(value['profileProbeNormalization'])
         return preflight_ready(value)
-    calls = fake_preflight(entry, paths, monkeypatch, ready, code=code)
+    calls = fake_preflight(entry, paths, monkeypatch, ready)
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     result = entry.preflight_failure(caught.value)
     assert result['receiptProjection'] == 'accepted'
-    assert result['refusalReason'] == 'taskbar-observation-complete'
-    assert result['taskbarObservation'] == taskbar_observation()
+    assert result['refusalReason'] == 'desktop-observation-complete'
+    assert result['desktopImagePublished'] is True
+    assert result['desktopObservation'] == desktop_observation()
+    assert (paths[0].parent / 'inno-entry-desktop.png').read_bytes() == desktop_png()
     assert result['desktopShell'] == desktop_shell()
     assert result['currentSession'] == {'state': 'active', 'identityVerified': True}
     assert result['profileObservation'] == uninitialized_profile(empty=True)
-    assert result['exitCode'] == code and result['stdoutBytes'] == result['stderrBytes'] == 0
+    assert result['exitCode'] == 1 and result['stderrBytes'] == 0
+    assert result['stdoutBytes'] == len(diagnostic(stage='desktop-capture', refusalReason='desktop-observation-complete'))
     assert 'explorerAdmission' not in result and 'desktopInputVerified' not in result
     assert normalized['identityPreserved'] is True
     assert len(calls) == 1
@@ -1471,19 +1644,18 @@ def test_preflight_metadata_completion_always_stops_before_input_or_install(entr
     assert paths[0].exists() and paths[1].exists()
 
 
-@pytest.mark.parametrize('status', ['not-started', 'observing', 'limit', 'unreadable', 'foreign', 'changed', 'not-explorer'])
-def test_partial_taskbar_metadata_retains_its_refusal_without_completion_or_input(entry, paths, monkeypatch, status):
-    metadata = taskbar_observation(status=status)
+@pytest.mark.parametrize('status', ['observing', 'refused', 'changed', 'unreadable'])
+def test_partial_desktop_image_retains_refusal_without_publication_or_input(entry, paths, monkeypatch, status):
+    observation = desktop_observation(status=status)
     calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, taskbarObservation=metadata), code=1,
-        stdout=diagnostic(stage='taskbar-observation', refusalReason='taskbar-observation-incomplete'))
+        lambda value: preflight_ready(value, desktopObservation=observation), code=1)
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     report = entry.preflight_failure(caught.value)
     assert report['receiptProjection'] == 'accepted'
-    assert report['taskbarObservation'] == metadata
-    assert report.get('refusalReason') != 'taskbar-observation-complete'
-    assert report['failure']['refusalReason'] == 'taskbar-observation-incomplete'
+    assert report['desktopObservation'] == observation
+    assert report.get('refusalReason') != 'desktop-observation-complete'
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
     assert 'explorerAdmission' not in report and len(calls) == 1 and not paths[3].exists()
 
 
@@ -1499,7 +1671,7 @@ def test_new_metadata_preflight_cannot_downgrade_to_a_retained_input_receipt(ent
     report = entry.preflight_failure(caught.value)
     assert report['receiptProjection'] == 'binding-or-shape'
     assert 'taskbarObservation' not in report and 'explorerAdmission' not in report
-    assert report.get('refusalReason') != 'taskbar-observation-complete'
+    assert report.get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1523,6 +1695,104 @@ def test_taskbar_metadata_source_uses_bounded_shell_owned_reads_and_never_input(
     assert entry.TASKBAR_METADATA not in entry.SCRIPT
     assert entry.TASKBAR_METADATA not in entry.WORKSPACE_SCRIPT
     assert entry.TASKBAR_METADATA not in entry.BACKGROUND_SCRIPT
+
+
+def test_desktop_capture_is_single_bounded_and_guarded_without_activation(entry):
+    source = entry.DESKTOP_IMAGE
+    statements = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
+    assert statements.count('.CopyFromScreen(') == 1
+    before, after = statements.split('.CopyFromScreen(', 1)
+    assert before.count('    Desktop') >= 2 and '    Desktop' in after
+    assert 'SameIdentity (Identity $shellPid) $owner' in before and 'SameIdentity (Identity $shellPid) $owner' in after
+    assert before.index('$width -gt 4096') < before.index('[Drawing.Bitmap]::new(')
+    assert '$height -gt 2160' in before and '[long]$width*$height -gt 8388608' in before
+    assert "$r.currentSession.state -ceq 'active'" in before
+    assert before.index("Join-Path $env:WINDIR 'explorer.exe'") < before.index('[Drawing.Bitmap]::new(')
+    assert '$memory.Length -gt 16777216' in after
+    assert after.index('$facts.shellIdentityRechecked=$true') < after.index('[IO.File]::Open(')
+    assert '[IO.FileMode]::CreateNew' in after
+    assert '$graphics.Dispose()' in source
+    assert '$bitmap.Dispose()' in source and '$memory.Dispose()' in source
+    assert not re.search(r'\b(?:Act|OpenExplorer|SendInput|Launch|Click|PrintWindow|PrepareShell)\b|'
+                         r'\.Invoke\(|\.Select\(|\.SetFocus\(|SetForegroundWindow|AllowSetForegroundWindow|'
+                         r'AttachThreadInput|SetWindowPos|ShellExecute|Start-Process|Process\.Start|Clipboard', statements)
+    assert entry.DESKTOP_IMAGE not in entry.SCRIPT
+    assert entry.DESKTOP_IMAGE not in entry.WORKSPACE_SCRIPT
+    assert entry.DESKTOP_IMAGE not in entry.BACKGROUND_SCRIPT
+
+
+@pytest.mark.parametrize('credential', ['', 'owned-synthetic-secret'])
+def test_desktop_preflight_refuses_model_key_presence_before_session_or_scratch(entry, paths, monkeypatch, credential):
+    monkeypatch.setenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', credential)
+    monkeypatch.setattr(entry.tempfile, 'TemporaryDirectory', lambda **kwargs: pytest.fail('scratch with model key'))
+    monkeypatch.setattr(entry, '_invoke', lambda *args, **kwargs: pytest.fail('capture with model key'))
+    with pytest.raises(RuntimeError):
+        entry.preflight(current_session=lambda: pytest.fail('session read with model key'))
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
+
+
+@pytest.mark.parametrize('changed', [
+    {'session': 4, 'accountSid': 'S-1-5-21-123', 'state': 'active'},
+    {'session': 3, 'accountSid': 'S-1-5-21-999', 'state': 'active'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'disconnected'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'unknown'},
+    {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active', 'extra': 'PRIVATE'},
+    None,
+])
+def test_desktop_capture_is_not_published_after_current_session_changes(entry, paths, monkeypatch, changed):
+    reads = []
+    def session():
+        reads.append(True)
+        return {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'} if len(reads) == 1 else changed
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight(current_session=session)
+    report = entry.preflight_failure(caught.value)
+    assert report['desktopObservation']['status'] == 'captured'
+    assert report.get('desktopImagePublished') is not True
+    assert len(reads) == 2 and len(calls) == 1
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
+    assert 'PRIVATE' not in json.dumps(report)
+
+
+def test_desktop_capture_is_not_published_after_session_reader_fails(entry, paths, monkeypatch):
+    reads = []
+    def session():
+        reads.append(True)
+        if len(reads) == 2:
+            raise OSError(5, 'PRIVATE current session')
+        return {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'}
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight(current_session=session)
+    assert len(reads) == 2 and len(calls) == 1
+    assert entry.preflight_failure(caught.value).get('desktopImagePublished') is not True
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
+
+
+@pytest.mark.parametrize('code,output,error,timeout', [
+    (0, None, b'', False), (2, None, b'', False), (1, b'', b'', False),
+    (1, b'PRIVATE stdout', b'', False),
+    (1, diagnostic(stage='desktop-capture', refusalReason='desktop-observation-incomplete'), b'', False),
+    (1, diagnostic(stage='desktop-capture'), b'', False),
+    (1, diagnostic(stage='writing-receipt', refusalReason='desktop-observation-complete'), b'', False),
+    (1, None, b'PRIVATE stderr', False), (1, None, b'', True),
+])
+def test_captured_png_is_not_published_without_exact_native_terminal(entry, paths, monkeypatch, code, output, error, timeout):
+    reads = []
+    def session():
+        reads.append(True)
+        return {'session': 3, 'accountSid': 'S-1-5-21-123', 'state': 'active'}
+    calls = fake_preflight(entry, paths, monkeypatch, preflight_ready,
+                           code=code, stdout=output, stderr=error, timeout=timeout)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight(current_session=session)
+    report = entry.preflight_failure(caught.value)
+    assert report['desktopObservation']['status'] == 'captured'
+    assert report.get('desktopImagePublished') is not True
+    assert len(reads) == 1 and len(calls) == 1
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
+    assert 'PRIVATE' not in json.dumps(report)
 
 
 @pytest.mark.parametrize('field', ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT'])
@@ -1570,7 +1840,7 @@ def test_preflight_session_collector_error_is_closed_and_never_retried(entry, pa
     assert 'PRIVATE' not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
 
 
-@pytest.mark.parametrize('state', ['disconnected', 'other'])
+@pytest.mark.parametrize('state', ['unknown', 'disconnected', 'other'])
 def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(entry, paths, monkeypatch, state):
     reads = []
     def current():
@@ -1586,16 +1856,16 @@ def test_preflight_stops_on_current_noninteractive_session_before_any_scratch(en
     assert reads == [True] and not paths[3].exists()
 
 
-@pytest.mark.parametrize('state', ['active', 'unknown'])
-def test_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch, state):
+def test_preflight_still_requires_native_identity_confirmation_for_current_session(entry, paths, monkeypatch):
+    state = 'active'
     calls = fake_preflight(entry, paths, monkeypatch, preflight_ready)
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight(current_session=lambda: {
             'session': 3, 'accountSid': 'S-1-5-21-123', 'state': state})
     result = entry.preflight_failure(caught.value)
     assert len(calls) == 1 and result['currentSession'] == {'state': state, 'identityVerified': True}
-    assert result['desktopShell']['identityVerified'] and result['taskbarObservation']['shellIdentityRechecked']
-    assert result['refusalReason'] == 'taskbar-observation-complete'
+    assert result['desktopShell']['identityVerified'] and result['desktopObservation']['shellIdentityRechecked']
+    assert result['refusalReason'] == 'desktop-observation-complete'
 
 
 @pytest.mark.parametrize('field,value', [('session', 4), ('accountSid', 'S-1-5-21-999')])
@@ -1606,7 +1876,7 @@ def test_preflight_refuses_changed_internal_session_binding(entry, paths, monkey
         entry.preflight()
     report = entry.preflight_failure(caught.value)
     assert report['receiptProjection'] == 'binding-or-shape'
-    assert report.get('refusalReason') != 'taskbar-observation-complete'
+    assert report.get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1615,7 +1885,7 @@ def test_ready_preflight_cannot_invent_current_session_confirmation(entry, paths
         lambda initial: preflight_ready(initial, currentSession={'state': 'active', 'identityVerified': False}))
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
-    assert entry.preflight_failure(caught.value).get('refusalReason') != 'taskbar-observation-complete'
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1663,7 +1933,7 @@ def test_preflight_shell_identity_does_not_require_explorer_or_shell_foreground(
     result = entry.preflight_failure(caught.value)
     assert result['desktopShell'] == facts
     assert 'desktopInputVerified' not in result and 'explorerAdmission' not in result
-    assert (result.get('refusalReason') == 'taskbar-observation-complete') is shell_is_explorer
+    assert (result.get('refusalReason') == 'desktop-observation-complete') is shell_is_explorer
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1734,7 +2004,7 @@ def test_ready_preflight_cannot_pass_without_present_verified_shell(entry, paths
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
-    assert entry.preflight_failure(caught.value).get('refusalReason') != 'taskbar-observation-complete'
+    assert entry.preflight_failure(caught.value).get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
 
 
@@ -1821,7 +2091,7 @@ def test_metadata_preflight_rejects_any_explorer_admission(entry, paths, monkeyp
     report = entry.preflight_failure(caught.value)
     assert report['receiptProjection'] == 'binding-or-shape'
     assert 'taskbarObservation' not in report and 'explorerAdmission' not in report
-    assert report.get('refusalReason') != 'taskbar-observation-complete'
+    assert report.get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][8]).parent.exists()
 
@@ -1838,7 +2108,7 @@ def test_metadata_preflight_rejects_all_input_even_confirmed_delivery(entry, pat
         entry.preflight()
     report = entry.preflight_failure(error.value)
     assert report['receiptProjection'] == 'binding-or-shape'
-    assert 'taskbarObservation' not in report and report.get('refusalReason') != 'taskbar-observation-complete'
+    assert 'taskbarObservation' not in report and report.get('refusalReason') != 'desktop-observation-complete'
     assert len(calls) == 1 and not paths[3].exists()
     assert 'PRIVATE' not in json.dumps(entry.preflight_failure(error.value))
 
@@ -1975,7 +2245,7 @@ def test_preflight_canonicalizes_owned_parent_spelling_without_changing_director
             entry.preflight()
         result = entry.preflight_failure(caught.value)
         assert result['profileObservation'] == uninitialized_profile(empty=True)
-        assert result['refusalReason'] == 'taskbar-observation-complete'
+        assert result['refusalReason'] == 'desktop-observation-complete'
         assert len(calls) == len(created) == len(probes) == 1
         assert not created[0].exists() and not probes[0].exists()
         assert list(physical.iterdir()) == [] and not paths[3].exists()
@@ -2071,7 +2341,7 @@ def test_preflight_refuses_unconfirmed_empty_directory_without_install(entry, pa
         lambda value: preflight_ready(value, profileObservation=profile))
     with pytest.raises(entry.PreflightFailure) as error:
         entry.preflight()
-    assert entry.preflight_failure(error.value).get('refusalReason') != 'taskbar-observation-complete'
+    assert entry.preflight_failure(error.value).get('refusalReason') != 'desktop-observation-complete'
     if profile is not None:
         assert entry.preflight_failure(error.value)['profileObservation'] == profile
     else:
@@ -2098,14 +2368,16 @@ def test_preflight_refusal_diagnostics_drop_unbounded_profile_fields(entry, path
     assert not Path(calls[0][0][8]).parent.exists() and not paths[3].exists()
 
 
-def test_preflight_requires_its_exact_owned_directory_binding(entry, paths, monkeypatch):
+@pytest.mark.parametrize('field', ['profileProbePath', 'desktopImagePath'])
+def test_preflight_requires_its_exact_owned_directory_binding(entry, paths, monkeypatch, field):
     calls = fake_preflight(entry, paths, monkeypatch,
-        lambda value: preflight_ready(value, profileProbePath=str(paths[0].parent)))
+        lambda value: preflight_ready(value, **{field: str(paths[0].parent)}))
     with pytest.raises(entry.PreflightFailure):
         entry.preflight()
     assert len(calls) == 1 and not paths[3].exists()
     assert not Path(calls[0][0][8]).parent.exists()
     assert paths[0].exists() and paths[1].exists()
+    assert not (paths[0].parent / 'inno-entry-desktop.png').exists()
 
 
 def test_preflight_hash_mismatch_stays_refused_with_no_input_or_install(entry, paths, monkeypatch):

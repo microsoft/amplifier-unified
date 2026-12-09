@@ -61,6 +61,8 @@ REFUSAL_REASONS = frozenset({
     'ambiguous-explorer-window', 'explorer-reused-unowned-window', 'bound-file-changed',
     'native-uninitialized-profile-refused',
     'taskbar-observation-complete', 'taskbar-observation-incomplete',
+    'desktop-observation-complete', 'desktop-observation-incomplete', 'preflight-model-credential-present',
+    'preflight-image-session-changed',
     *(phase + '-explorer-timeout' for phase in ('preflight', 'first', 'warm', 'synthetic')),
 })
 DIAGNOSTICS = r'''
@@ -569,6 +571,67 @@ function ObserveTaskbarMetadata {
       $facts.shellIdentityRechecked=$same
       if(!$same) { $facts.status='changed' }
     } catch { $facts.status='changed' }
+    Save
+  }
+}
+'''
+
+DESKTOP_IMAGE = r'''
+function ObserveDesktopImage {
+  Stage 'desktop-image'
+  $script:startupStage='desktop-capture'
+  $facts=[pscustomobject]@{
+    scope='disposable-hosted-default-desktop'; status='observing'; captureAttempted=$false
+    shellIdentityVerified=$false; shellIdentityRechecked=$false
+    width=0; height=0; bytes=0; sha256=$null
+  }
+  $r.desktopObservation=$facts; Save
+  $bitmap=$null; $graphics=$null; $memory=$null
+  try {
+    Desktop
+    Need ($r.currentSession.state -ceq 'active' -and $r.currentSession.identityVerified) 'preflight-session-not-active'
+    $shellHwnd=[EntryInput]::GetShellWindow(); [uint32]$shellPid=0
+    Need ($shellHwnd -ne [IntPtr]::Zero) 'desktop-shell-absent'
+    [void][EntryInput]::GetWindowThreadProcessId($shellHwnd,[ref]$shellPid)
+    $owner=Identity $shellPid
+    Need (SamePath $owner.image (Join-Path $env:WINDIR 'explorer.exe')) 'desktop-shell-changed'
+    $facts.shellIdentityVerified=$true; Save
+    $left=[EntryInput]::GetSystemMetrics(76); $top=[EntryInput]::GetSystemMetrics(77)
+    $width=[EntryInput]::GetSystemMetrics(78); $height=[EntryInput]::GetSystemMetrics(79)
+    if($width -le 0 -or $height -le 0 -or $width -gt 4096 -or $height -gt 2160 -or
+       [long]$width*$height -gt 8388608) { $facts.status='refused'; return }
+    $facts.width=$width; $facts.height=$height; Save
+    Add-Type -AssemblyName System.Drawing
+    $bitmap=[Drawing.Bitmap]::new($width,$height,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    # The only capture. No foreground change, PrintWindow, clipboard or app open.
+    Desktop
+    Need ([EntryInput]::GetShellWindow() -eq $shellHwnd -and (SameIdentity (Identity $shellPid) $owner)) 'desktop-shell-changed'
+    $facts.captureAttempted=$true; Save
+    $graphics.CopyFromScreen($left,$top,0,0,$bitmap.Size,[Drawing.CopyPixelOperation]::SourceCopy)
+    $memory=[IO.MemoryStream]::new()
+    $bitmap.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
+    if($memory.Length -le 0 -or $memory.Length -gt 16777216) { $facts.status='refused'; return }
+    Desktop
+    if([EntryInput]::GetShellWindow() -ne $shellHwnd -or !(SameIdentity (Identity $shellPid) $owner) -or
+       [EntryInput]::GetSystemMetrics(76) -ne $left -or [EntryInput]::GetSystemMetrics(77) -ne $top -or
+       [EntryInput]::GetSystemMetrics(78) -ne $width -or [EntryInput]::GetSystemMetrics(79) -ne $height) {
+      $facts.status='changed'; return
+    }
+    $facts.shellIdentityRechecked=$true
+    $memory.Position=0; $hash=[Security.Cryptography.SHA256]::Create()
+    try { $digest=-join ($hash.ComputeHash($memory) | ForEach-Object {$_.ToString('x2')}) }
+    finally { $hash.Dispose() }
+    $memory.Position=0
+    $file=[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $memory.CopyTo($file) } finally { $file.Dispose() }
+    $facts.bytes=[int]$memory.Length; $facts.sha256=$digest; $facts.status='captured'
+  } catch {
+    $facts.status='unreadable'; Diagnostic $_ 'desktop-capture'
+  } finally {
+    if($null -ne $graphics) { $graphics.Dispose() }
+    if($null -ne $bitmap) { $bitmap.Dispose() }
+    if($null -ne $memory) { $memory.Dispose() }
     Save
   }
 }
@@ -1114,7 +1177,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
-                  'shell-window', 'shell-process', 'taskbar-observation',
+                  'shell-window', 'shell-process', 'taskbar-observation', 'desktop-capture',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -1220,6 +1283,66 @@ def _taskbar_facts(value):
     return not value['candidates'] or value['shellIdentityVerified'] and value['taskbarRoots'] > 0
 
 
+DESKTOP_IMAGE_LIMIT = 16 * 1024 * 1024
+
+
+def _desktop_facts(value):
+    if (not isinstance(value, dict) or set(value) != {
+            'scope', 'status', 'captureAttempted', 'shellIdentityVerified', 'shellIdentityRechecked',
+            'width', 'height', 'bytes', 'sha256'}
+            or value.get('scope') != 'disposable-hosted-default-desktop'
+            or not isinstance(value.get('status'), str)
+            or value['status'] not in {'observing', 'captured', 'refused', 'changed', 'unreadable'}
+            or any(type(value.get(key)) is not bool for key in (
+                'captureAttempted', 'shellIdentityVerified', 'shellIdentityRechecked'))
+            or any(type(value.get(key)) is not int or not 0 <= value[key] <= cap
+                   for key, cap in (('width', 4096), ('height', 2160), ('bytes', DESKTOP_IMAGE_LIMIT)))
+            or value['width'] * value['height'] > 8388608
+            or value.get('sha256') is not None and (not isinstance(value['sha256'], str)
+                or re.fullmatch(r'[a-f0-9]{64}', value['sha256']) is None)):
+        return False
+    return value['status'] != 'captured' or (
+        value['captureAttempted'] and value['shellIdentityVerified'] and value['shellIdentityRechecked']
+        and value['width'] > 0 and value['height'] > 0 and value['bytes'] > 0 and value['sha256'] is not None)
+
+
+def _desktop_destination(destination):
+    path = Path(destination) if destination is not None else Path()
+    if (not path.is_absolute() or path.name != 'inno-entry-desktop.png'
+            or os.path.lexists(path)):
+        raise ValueError('Use the one new diagnostic desktop image')
+    info = path.parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or getattr(info, 'st_file_attributes', 0) & 0x400
+            or path.parent.resolve(strict=True) != path.parent):
+        raise ValueError('Use the existing plain diagnostic evidence directory')
+    return path
+
+
+def _publish_desktop_image(source, destination, facts):
+    """Publish only this observer's verified native PNG; never reconstruct it."""
+    if not _desktop_facts(facts) or facts['status'] != 'captured':
+        raise ValueError('The desktop capture is unconfirmed')
+    destination = _desktop_destination(destination)
+    info = source.lstat()
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or getattr(info, 'st_file_attributes', 0) & 0x400
+            or not 0 < info.st_size == facts['bytes'] <= DESKTOP_IMAGE_LIMIT):
+        raise ValueError('The desktop capture file changed')
+    with source.open('rb') as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError('The desktop capture identity changed')
+        raw = stream.read(DESKTOP_IMAGE_LIMIT + 1)
+    if (len(raw) != facts['bytes'] or len(raw) < 33
+            or raw[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+            or int.from_bytes(raw[16:20], 'big') != facts['width']
+            or int.from_bytes(raw[20:24], 'big') != facts['height']
+            or hashlib.sha256(raw).hexdigest() != facts['sha256']):
+        raise ValueError('The native PNG does not match its closed receipt')
+    with destination.open('xb') as output:
+        output.write(raw)
+
+
 def _closed_diagnostics(value):
     """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
     if not isinstance(value, dict):
@@ -1228,7 +1351,7 @@ def _closed_diagnostics(value):
     for key in ('stdoutBytes', 'stderrBytes'):
         if type(value.get(key)) is int and 0 <= value[key] <= 2**63 - 1:
             safe[key] = value[key]
-    for key in ('stdoutTruncated', 'stderrTruncated', 'timedOut'):
+    for key in ('stdoutTruncated', 'stderrTruncated', 'timedOut', 'desktopImagePublished'):
         if type(value.get(key)) is bool:
             safe[key] = value[key]
     if type(value.get('exitCode')) is int and -(2**31) <= value['exitCode'] <= 2**32 - 1:
@@ -1248,6 +1371,8 @@ def _closed_diagnostics(value):
     if _taskbar_facts(value.get('taskbarObservation')):
         safe['taskbarObservation'] = {**value['taskbarObservation'],
                                       'candidates': [dict(item) for item in value['taskbarObservation']['candidates']]}
+    if _desktop_facts(value.get('desktopObservation')):
+        safe['desktopObservation'] = dict(value['desktopObservation'])
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
     if isinstance(value.get('receiptProjection'), str) and value['receiptProjection'] in RECEIPT_PROJECTIONS:
@@ -1370,10 +1495,15 @@ def _preflight_observation(receipt, initial, *, projection=None):
         inputs, explorer, shell = value.get('inputs'), value.get('explorerAdmission'), value.get('desktopShell')
         session = value.get('currentSession')
         metadata_only = 'taskbarObservation' in initial
+        visual_only = 'desktopObservation' in initial
         taskbar = value.get('taskbarObservation')
-        stages = ({'not-started', 'taskbar-metadata', 'taskbar-metadata-complete'} if metadata_only else
+        desktop = value.get('desktopObservation')
+        stages = ({'not-started', 'desktop-image', 'desktop-image-complete'} if visual_only else
+                  {'not-started', 'taskbar-metadata', 'taskbar-metadata-complete'} if metadata_only else
                   {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
         extra = {'taskbarObservation': taskbar} if metadata_only else {}
+        if visual_only:
+            extra['desktopObservation'] = desktop
         if (stage not in stages
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
@@ -1382,6 +1512,7 @@ def _preflight_observation(receipt, initial, *, projection=None):
                 or not isinstance(inputs, list) or len(inputs) > 1
                 or metadata_only and (inputs != [] or explorer is not None
                                       or taskbar is not None and not _taskbar_facts(taskbar))
+                or visual_only and (taskbar is not None or desktop is not None and not _desktop_facts(desktop))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
                              'currentSession': session, **extra}):
@@ -1414,14 +1545,15 @@ def _preflight_diagnostics(facts, observed, projection=None):
     return {**facts, 'profileObservation': observed['profileObservation'],
             'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell'],
             'currentSession': observed['currentSession'],
-            **({'taskbarObservation': observed['taskbarObservation']} if 'taskbarObservation' in observed else {})}
+            **({'taskbarObservation': observed['taskbarObservation']} if 'taskbarObservation' in observed else {}),
+            **({'desktopObservation': observed['desktopObservation']} if 'desktopObservation' in observed else {})}
 
 
-def preflight(*, current_session=None) -> dict:
-    """DIAGNOSTIC-ONLY branch: observe taskbar metadata, always stop before input.
+def preflight(*, current_session=None, desktop_image=None) -> dict:
+    """DIAGNOSTIC-ONLY branch: one native desktop image, always stop before input.
 
     Not an entry acceptance or merge candidate. Shared desktop/identity/owned
-    scratch readers remain unchanged. The bounded taskbar snapshot cannot start
+    scratch readers remain unchanged. The bounded native capture cannot start
     an app or admit a gesture; even complete metadata always raises, preventing
     the existing caller from staging or installing anything. Existing gesture
     definitions are compiled but never called. No model credential is needed.
@@ -1429,7 +1561,10 @@ def preflight(*, current_session=None) -> dict:
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
-        raise RuntimeError("Taskbar metadata requires the disposable hosted desktop")
+        raise RuntimeError("Desktop observation requires the disposable hosted desktop")
+    if 'CONSUMER_QUALIFICATION_OPENAI_API_KEY' in os.environ:
+        raise PreflightFailure({'refusalReason': 'preflight-model-credential-present'})
+    destination = _desktop_destination(desktop_image)
     # Reuse the caller's existing account/session reader. Its raw names/listing
     # never enter the artifact. Unknown connection state is not positive absence;
     # the same existing native desktop/account guards remain mandatory below.
@@ -1447,7 +1582,7 @@ def preflight(*, current_session=None) -> dict:
             or not isinstance(session.get('state'), str) or session['state'] not in SESSION_STATES):
         raise PreflightFailure({'currentSession': session_facts, 'refusalReason': 'preflight-session-unverified'})
     session_facts['state'] = session['state']
-    if session['state'] in {'disconnected', 'other'}:
+    if session['state'] != 'active':
         raise PreflightFailure({'currentSession': {**session_facts, 'identityVerified': True},
                                 'refusalReason': 'preflight-session-not-active'})
     session_binding = {key: session[key] for key in ('session', 'accountSid')}
@@ -1462,7 +1597,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + TASKBAR_METADATA + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + DESKTOP_IMAGE + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1477,11 +1612,11 @@ try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
 finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
-ObserveTaskbarMetadata
-Stage 'taskbar-metadata-complete'
-$script:startupStage='taskbar-observation'
-if($r.taskbarObservation.status -ceq 'complete') { Refuse 'taskbar-observation-complete' }
-Refuse 'taskbar-observation-incomplete'
+ObserveDesktopImage
+Stage 'desktop-image-complete'
+$script:startupStage='desktop-capture'
+if($r.desktopObservation.status -ceq 'captured') { Refuse 'desktop-observation-complete' }
+Refuse 'desktop-observation-incomplete'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1513,6 +1648,7 @@ Refuse 'taskbar-observation-incomplete'
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
                    'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'taskbarObservation': None,
+                   'desktopImagePath': str(Path(temporary) / 'desktop.png'), 'desktopObservation': None,
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1531,13 +1667,31 @@ Refuse 'taskbar-observation-incomplete'
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
         shell = observed.get('desktopShell') if isinstance(observed, dict) else None
         observed_session = observed.get('currentSession') if isinstance(observed, dict) else None
-        taskbar = observed.get('taskbarObservation') if isinstance(observed, dict) else None
-        if (code in (0, 1) and _profile(profile_facts) and profile_facts['disposition'] == 'empty'
+        desktop = observed.get('desktopObservation') if isinstance(observed, dict) else None
+        facts = {**facts, 'desktopImagePublished': False}
+        failure = facts.get('failure', {})
+        if (code == 1 and failure.get('stage') == 'desktop-capture'
+                and failure.get('refusalReason') == 'desktop-observation-complete'
+                and facts.get('stdoutTruncated') is False and facts.get('stderrTruncated') is False
+                and facts.get('stderrBytes') == 0 and not facts.get('timedOut')
+                and _profile(profile_facts) and profile_facts['disposition'] == 'empty'
                 and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
                 and shell['shellIsExplorer'] is True and _session_facts(observed_session)
-                and observed_session['identityVerified'] is True and _taskbar_facts(taskbar)
-                and taskbar['status'] == 'complete' and observed['stage'] == 'taskbar-metadata-complete'):
-            facts = {**facts, 'refusalReason': 'taskbar-observation-complete'}
+                and observed_session['identityVerified'] is True and observed_session['state'] == 'active'
+                and _desktop_facts(desktop) and desktop['status'] == 'captured'
+                and observed['stage'] == 'desktop-image-complete'):
+            try:
+                if current_session() != session:
+                    raise ValueError('The current session changed')
+            except Exception:
+                facts['refusalReason'] = 'preflight-image-session-changed'
+            else:
+                try:
+                    _publish_desktop_image(Path(initial['desktopImagePath']), destination, desktop)
+                except (OSError, ValueError):
+                    facts['refusalReason'] = 'desktop-observation-incomplete'
+                else:
+                    facts.update(desktopImagePublished=True, refusalReason='desktop-observation-complete')
         # Unconditional: valid metadata or an exit status can never authorize
         # installation. The caller retains the report and normal cleanup path.
         raise PreflightFailure(_preflight_diagnostics(facts, observed, projection))
