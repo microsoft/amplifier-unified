@@ -95,6 +95,16 @@ function Diagnostic($record,[string]$stage) {
   } catch {} # Optional fixed diagnostics never replace the original failure.
 }
 '''.replace('__REFUSAL_REASONS__', ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)))
+# Keep the ordinary entry/background/workspace programs byte-identical. Only
+# this bounded privacy preflight admits its additional fixed diagnostic reasons.
+PRIVACY_REFUSAL_REASONS = frozenset({
+    'privacy-visual-complete', 'privacy-visual-incomplete', 'privacy-controls-mismatch',
+    'privacy-point-owner-changed', 'privacy-after-delay-timeout',
+})
+PRIVACY_DIAGNOSTICS = DIAGNOSTICS.replace(
+    ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS)),
+    ','.join("'" + reason + "'" for reason in sorted(REFUSAL_REASONS | PRIVACY_REFUSAL_REASONS)))
+REFUSAL_REASONS |= PRIVACY_REFUSAL_REASONS
 PERSISTENCE = r'''
 function Save {
   try {
@@ -475,6 +485,14 @@ function ObserveDesktopShell {
 
 PRIVACY_PACKAGE_FULL = 'Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy'
 PRIVACY_PACKAGE_FAMILY = 'Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy'
+# Three retained ordinary first-sign-in captures have these exact opaque
+# foreground masks despite different translucent backdrops. These bind the
+# privacy title, Location label and its Yes toggle, not a general image match.
+PRIVACY_MASK_SHA256 = {
+    'title': 'f53bfe670d548065b950c9312138edc685e148a7a73fc54eac01540981556f4a',
+    'locationLabel': '10ca0a9aaccb6df5cc7d80227df0d1f1edbe9b251b03d682b1986898c1b0709d',
+    'locationYesToggle': '331eaa9d43d7071c0a41a8d44fcc1b6c474ab96288c952cae804924433eb23c7',
+}
 PRIVACY_VISUAL = r'''
 $script:startupStage='privacy-pixels'
 Add-Type -AssemblyName System.Drawing
@@ -484,25 +502,40 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-public static class EntryPrivacyPanel {
-  public sealed class Result { public string sha256; public int stride; }
-  public static Result Hash(Bitmap bitmap) {
+public static class EntryPrivacyPage {
+  public sealed class Result { public string title; public string locationLabel; public string locationYesToggle; }
+  public static Result Masks(Bitmap bitmap) {
     // Format32bppArgb in this little-endian process is byte order B,G,R,A.
     if(!BitConverter.IsLittleEndian || bitmap.Width!=1024 || bitmap.Height!=768 ||
        bitmap.PixelFormat!=PixelFormat.Format32bppArgb) throw new InvalidOperationException();
-    var data=bitmap.LockBits(new Rectangle(530,96,421,601),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+    return new Result {
+      title=HashRegion(bitmap,new Rectangle(548,110,384,51),false),
+      locationLabel=HashRegion(bitmap,new Rectangle(548,267,77,16),false),
+      locationYesToggle=HashRegion(bitmap,new Rectangle(548,363,76,24),true)
+    };
+  }
+  private static string HashRegion(Bitmap bitmap,Rectangle region,bool toggle) {
+    var data=bitmap.LockBits(region,ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
     try {
-      const int rowBytes=421*4;
-      if(data.Width!=421 || data.Height!=601 || data.PixelFormat!=PixelFormat.Format32bppArgb ||
+      int rowBytes=region.Width*4;
+      if(data.Width!=region.Width || data.Height!=region.Height || data.PixelFormat!=PixelFormat.Format32bppArgb ||
          data.Scan0==IntPtr.Zero || data.Stride<rowBytes || data.Stride>4096 || data.Stride%4!=0)
         throw new InvalidOperationException();
-      // Positive stride: top-down rows. A subrectangle may retain the full
-      // bitmap's stride; hash only the panel pixels, never intervening padding.
-      var pixels=new byte[rowBytes*601];
-      for(int row=0;row<601;row++)
-        Marshal.Copy(IntPtr.Add(data.Scan0,checked(row*data.Stride)),pixels,row*rowBytes,rowBytes);
+      // Exact categories at every position; no counts, tolerance, rescaling or
+      // OCR. Only the demonstrated backdrop/antialias colors are ignored.
+      var pixels=new byte[rowBytes];
+      var mask=new byte[region.Width*region.Height];
+      for(int row=0;row<region.Height;row++) {
+        Marshal.Copy(IntPtr.Add(data.Scan0,checked(row*data.Stride)),pixels,0,rowBytes);
+        for(int x=0;x<region.Width;x++) {
+          int offset=x*4; byte b=pixels[offset],g=pixels[offset+1],r=pixels[offset+2];
+          mask[row*region.Width+x]=(byte)(r==0 && g==0 && b==0 ? 1 :
+            toggle && r==0 && g==120 && b==215 ? 2 :
+            toggle && r==255 && g==255 && b==255 ? 3 : 0);
+        }
+      }
       using(var hash=SHA256.Create()) {
-        return new Result{stride=data.Stride,sha256=BitConverter.ToString(hash.ComputeHash(pixels)).Replace("-","").ToLowerInvariant()};
+        return BitConverter.ToString(hash.ComputeHash(mask)).Replace("-","").ToLowerInvariant();
       }
     } finally { bitmap.UnlockBits(data); }
   }
@@ -520,14 +553,14 @@ function PrivacyOwner($owner) {
         [EntryInput]::GetSystemMetrics(78) -eq 1024 -and [EntryInput]::GetSystemMetrics(79) -eq 768 -and
         [EntryInput]::GetSystemMetrics(0) -eq 1024 -and [EntryInput]::GetSystemMetrics(1) -eq 768) 'privacy-geometry-changed'
 }
-function PrivacyImage($owner) {
-  Stage 'privacy-screen-image'; $script:startupStage='privacy-capture'
+function PrivacyImage($owner,[string]$phase) {
+  Stage ('privacy-'+$phase+'-image'); $script:startupStage='privacy-capture'
   $facts=[pscustomobject]@{
     scope='disposable-hosted-default-desktop'; status='observing'; captureAttempted=$false
     shellIdentityVerified=$false; shellIdentityRechecked=$false
     width=0; height=0; bytes=0; sha256=$null
   }
-  $r.visualObservation.image=$facts; Save
+  $r.visualObservation.$phase=$facts; Save
   $bitmap=$null; $graphics=$null; $memory=$null
   try {
     PrivacyOwner $owner
@@ -554,16 +587,23 @@ function PrivacyImage($owner) {
     $memory.Position=0; $hash=[Security.Cryptography.SHA256]::Create()
     try { $digest=-join ($hash.ComputeHash($memory) | ForEach-Object {$_.ToString('x2')}) }
     finally { $hash.Dispose() }
-    $panel=[EntryPrivacyPanel]::Hash($bitmap)
-    # Exactly one current OS page image, bound to the same known package and
-    # foreground before/after capture. No input or image interpretation.
-    $memory.Position=0
-    $file=[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-    try { $memory.CopyTo($file) } finally { $file.Dispose() }
+    $masks=$null
+    if($phase -ceq 'before') { $masks=[EntryPrivacyPage]::Masks($bitmap) }
+    # Before-image pixels never leave memory. Only the single after-image is
+    # retained, after the exact title/label/Yes-state masks and recorded input.
+    if($phase -ceq 'after') {
+      Need ($r.visualObservation.controlsMatched -and $r.visualObservation.pointOwnerVerified -and
+            $r.visualObservation.passiveDelayComplete -and @($r.inputs).Count -eq 1 -and
+            $r.inputs[0].stage -ceq 'privacy-location' -and $r.inputs[0].status -ceq 'sent') 'privacy-image-unconfirmed'
+      $memory.Position=0
+      $file=[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+      try { $memory.CopyTo($file) } finally { $file.Dispose() }
+    }
     $facts.bytes=[int]$memory.Length; $facts.sha256=$digest; $facts.status='captured'
-    $r.visualObservation.panel=[pscustomobject]@{
-      x=530; y=96; width=421; height=601; format='top-down-bgra32'
-      bytes=1012084; stride=$panel.stride; sha256=$panel.sha256
+    if($phase -ceq 'before') {
+      $r.visualObservation.masks=[pscustomobject]@{
+        title=$masks.title; locationLabel=$masks.locationLabel; locationYesToggle=$masks.locationYesToggle
+      }
     }
   } catch { $facts.status='unreadable'; throw }
   finally {
@@ -574,25 +614,52 @@ function PrivacyImage($owner) {
   }
 }
 function ObservePrivacyVisual {
-  Stage 'privacy-screen'; $script:startupStage='privacy-screen'
+  Stage 'privacy-visual'; $script:startupStage='privacy-visual'
   $facts=[pscustomobject]@{
-    scope='privacy-current-screen-pixels-no-input'; status='observing'
+    scope='privacy-location-opaque-controls-once'; status='observing'
     foregroundIdentityVerified=$false; foregroundIdentityRechecked=$false
-    packageVerified=$false; geometryVerified=$false; image=$null; panel=$null
+    packageVerified=$false; geometryVerified=$false; controlsMatched=$false
+    pointOwnerVerified=$false; passiveDelayComplete=$false; before=$null; after=$null; masks=$null
   }
   $r.visualObservation=$facts; Save; $owner=$null
   try {
     Desktop; $owner=Foreground
     PrivacyOwner $owner
     $facts.foregroundIdentityVerified=$true; $facts.packageVerified=$true; $facts.geometryVerified=$true; Save
+    PrivacyImage $owner 'before'
+    Need ($facts.before.status -ceq 'captured' -and
+          $facts.masks.title -ceq '__PRIVACY_TITLE__' -and
+          $facts.masks.locationLabel -ceq '__PRIVACY_LOCATION__' -and
+          $facts.masks.locationYesToggle -ceq '__PRIVACY_YES__') 'privacy-controls-mismatch'
+    $facts.controlsMatched=$true; Save
+    PrivacyOwner $owner
+    $point=[EntryInput+Point]::new(); $point.X=571; $point.Y=375
+    $hit=[EntryInput]::WindowFromPoint($point); [uint32]$hitPid=0
+    Need ($hit -ne [IntPtr]::Zero) 'privacy-point-owner-changed'
+    [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
+    Need ((SameIdentity (Identity $hitPid) $owner) -and
+          [EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd) 'privacy-point-owner-changed'
+    $facts.pointOwnerVerified=$true; Save
     Need (@($r.inputs).Count -eq 0) 'privacy-input-already-recorded'
-    PrivacyImage $owner
+    Act 'privacy-location' $owner ([EntryInput]::Click(571,375))
+    # Passive repaint opportunity only, never a toggle-state interpretation.
+    $delay=[Diagnostics.Stopwatch]::StartNew()
+    [void](Wait 'privacy-after-delay' 3 {
+      PrivacyOwner $owner
+      if($delay.Elapsed.TotalMilliseconds -ge 750) { return $true }
+      $null
+    })
+    $facts.passiveDelayComplete=$true; Save
+    PrivacyImage $owner 'after'
     PrivacyOwner $owner
     $facts.foregroundIdentityRechecked=$true; $facts.status='captured'
   } catch { $facts.status='refused'; throw }
   finally { Save }
 }
-'''.replace('__PRIVACY_FULL__', PRIVACY_PACKAGE_FULL).replace('__PRIVACY_FAMILY__', PRIVACY_PACKAGE_FAMILY)
+'''.replace('__PRIVACY_FULL__', PRIVACY_PACKAGE_FULL).replace('__PRIVACY_FAMILY__', PRIVACY_PACKAGE_FAMILY).replace(
+    '__PRIVACY_TITLE__', PRIVACY_MASK_SHA256['title']).replace(
+    '__PRIVACY_LOCATION__', PRIVACY_MASK_SHA256['locationLabel']).replace(
+    '__PRIVACY_YES__', PRIVACY_MASK_SHA256['locationYesToggle'])
 
 EXPLORER_ADMISSION = r'''
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -1134,7 +1201,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
-                  'shell-window', 'shell-process', 'privacy-screen', 'privacy-capture', 'privacy-pixels',
+                  'shell-window', 'shell-process', 'privacy-visual', 'privacy-capture', 'privacy-pixels',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -1231,34 +1298,37 @@ def _desktop_facts(value):
         and value['width'] > 0 and value['height'] > 0 and value['bytes'] > 0 and value['sha256'] is not None)
 
 
-def _panel_facts(value):
-    expected = {'x': 530, 'y': 96, 'width': 421, 'height': 601, 'bytes': 1012084}
-    return (isinstance(value, dict) and set(value) == {*expected, 'format', 'stride', 'sha256'}
-            and all(type(value.get(k)) is int and value[k] == v for k, v in expected.items())
-            and value.get('format') == 'top-down-bgra32'
-            and type(value.get('stride')) is int and 1684 <= value['stride'] <= 4096 and value['stride'] % 4 == 0
-            and isinstance(value.get('sha256'), str) and re.fullmatch(r'[a-f0-9]{64}', value['sha256']) is not None)
+def _privacy_mask_facts(value):
+    return (isinstance(value, dict) and set(value) == set(PRIVACY_MASK_SHA256)
+            and all(isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest) is not None
+                    for digest in value.values()))
 
 
 def _visual_facts(value):
-    """One exact-package current-screen observation, never input authority."""
-    flags = ('foregroundIdentityVerified', 'foregroundIdentityRechecked', 'packageVerified', 'geometryVerified')
-    if (not isinstance(value, dict) or set(value) != {'scope', 'status', 'image', 'panel', *flags}
-            or value.get('scope') != 'privacy-current-screen-pixels-no-input'
+    """One fixed page/control mask admission, with no inferred toggle outcome."""
+    flags = ('foregroundIdentityVerified', 'foregroundIdentityRechecked', 'packageVerified',
+             'geometryVerified', 'controlsMatched', 'pointOwnerVerified', 'passiveDelayComplete')
+    if (not isinstance(value, dict) or set(value) != {'scope', 'status', 'before', 'after', 'masks', *flags}
+            or value.get('scope') != 'privacy-location-opaque-controls-once'
             or not isinstance(value.get('status'), str)
             or value['status'] not in {'observing', 'refused', 'changed', 'unreadable', 'captured'}
             or any(type(value.get(k)) is not bool for k in flags)
-            or value.get('image') is not None and not _desktop_facts(value['image'])
-            or value.get('panel') is not None and not _panel_facts(value['panel'])):
+            or any(value.get(k) is not None and not _desktop_facts(value[k]) for k in ('before', 'after'))
+            or value.get('masks') is not None and not _privacy_mask_facts(value['masks'])):
         return False
-    image, panel = value['image'], value['panel']
+    before, after, masks = value['before'], value['after'], value['masks']
     admitted = all(value[k] for k in ('foregroundIdentityVerified', 'packageVerified', 'geometryVerified'))
-    if (image is not None and not admitted
-            or panel is not None and (image is None or image['status'] != 'captured')):
+    captured = (before is not None and before['status'] == 'captured' and before['width'] == 1024 and before['height'] == 768)
+    matched = captured and masks == PRIVACY_MASK_SHA256
+    if (before is not None and not admitted
+            or masks is not None and not captured
+            or value['controlsMatched'] and not (admitted and matched)
+            or value['pointOwnerVerified'] and not value['controlsMatched']
+            or value['passiveDelayComplete'] and not value['pointOwnerVerified']
+            or after is not None and not value['passiveDelayComplete']):
         return False
-    return value['status'] != 'captured' or (all(value[k] for k in flags)
-        and image is not None and image['status'] == 'captured' and image['width'] == 1024 and image['height'] == 768
-        and panel is not None)
+    return value['status'] != 'captured' or (all(value[k] for k in flags) and matched
+        and after is not None and after['status'] == 'captured' and after['width'] == 1024 and after['height'] == 768)
 
 
 def _closed_diagnostics(value):
@@ -1289,8 +1359,9 @@ def _closed_diagnostics(value):
     if _visual_facts(value.get('visualObservation')):
         safe['visualObservation'] = {**value['visualObservation'], **{
             key: dict(value['visualObservation'][key]) if value['visualObservation'][key] is not None else None
-            for key in ('image', 'panel')}}
-    if value.get('privacyInputStatus') == 'not-started':
+            for key in ('before', 'after', 'masks')}}
+    if (isinstance(value.get('privacyInputStatus'), str)
+            and value['privacyInputStatus'] in {'not-started', 'planned', 'sent', 'unknown'}):
         safe['privacyInputStatus'] = value['privacyInputStatus']
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
@@ -1415,7 +1486,8 @@ def _preflight_observation(receipt, initial, *, projection=None):
         session = value.get('currentSession')
         visual_only = 'visualObservation' in initial
         visual = value.get('visualObservation')
-        stages = ({'not-started', 'privacy-screen', 'privacy-screen-image', 'privacy-screen-complete'} if visual_only else
+        stages = ({'not-started', 'privacy-visual', 'privacy-before-image', 'privacy-location',
+                   'privacy-after-delay', 'privacy-after-image', 'privacy-visual-complete'} if visual_only else
                   {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
         extra = {'visualObservation': visual} if visual_only else {}
         if (stage not in stages
@@ -1424,8 +1496,8 @@ def _preflight_observation(receipt, initial, *, projection=None):
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > 1
-                or visual_only and (inputs != [] or explorer is not None
-                                     or visual is not None and not _visual_facts(visual))
+                or visual_only and (explorer is not None or visual is not None and not _visual_facts(visual)
+                                     or inputs and (visual is None or not visual['pointOwnerVerified']))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
                              'currentSession': session, **extra}):
@@ -1434,15 +1506,18 @@ def _preflight_observation(receipt, initial, *, projection=None):
             event = inputs[0]
             if (not isinstance(event, dict) or set(event) != {
                     'stage', 'status', 'atUtc', 'foregroundPid', 'foregroundStart', 'foregroundHwnd', 'count'}
-                    or event.get('stage') != 'preflight-open-explorer'
+                    or event.get('stage') != ('privacy-location' if visual_only else 'preflight-open-explorer')
                     or event.get('status') not in {'planned', 'sent', 'unknown'}
-                    or event.get('count') != 4 or type(event['count']) is not int
+                    or event.get('count') != (3 if visual_only else 4) or type(event['count']) is not int
                     or type(event.get('foregroundPid')) is not int or not 0 < event['foregroundPid'] < 2**32
                     or type(event.get('foregroundHwnd')) is not int or not 0 < event['foregroundHwnd'] < 2**64
                     or not isinstance(event.get('foregroundStart'), str)
                     or not re.fullmatch(r'[1-9][0-9]{0,18}', event['foregroundStart'])
                     or not isinstance(event.get('atUtc'), str)
                     or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z', event['atUtc'])):
+                return None
+        if visual_only and visual is not None and visual['after'] is not None:
+            if not inputs or inputs[0]['status'] != 'sent':
                 return None
         projection['receiptProjection'] = 'accepted'
         return value
@@ -1465,7 +1540,7 @@ def _preflight_diagnostics(facts, observed, projection=None):
 
 def _desktop_destination(destination):
     path = Path(destination) if destination is not None else Path()
-    if (not path.is_absolute() or path.name != 'inno-entry-privacy-current.png'
+    if (not path.is_absolute() or path.name != 'inno-entry-privacy-after.png'
             or os.path.lexists(path)):
         raise ValueError('Use the one new diagnostic desktop image')
     info = path.parent.lstat()
@@ -1501,10 +1576,11 @@ def _publish_desktop_image(source, destination, facts):
 
 
 def preflight(*, current_session=None, desktop_image=None) -> dict:
-    """Capture one exact-package privacy page and same-image panel hash, then refuse.
+    """Match the fixed privacy title, Location label and Yes state, click once, then refuse.
 
-    The screenshot and native pixel hash permit independent comparison. This source
-    has no privacy input route and never admits installation or model access.
+    Only source-fixed opaque foreground masks and live package/foreground/point ownership
+    authorize input. The after-image is evidence for human visual inspection,
+    never a claim about the toggle state or permission to install or use a model.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -1533,7 +1609,7 @@ def preflight(*, current_session=None, desktop_image=None) -> dict:
         raise PreflightFailure({'currentSession': {**session_facts, 'identityVerified': True},
                                 'refusalReason': 'preflight-session-not-active'})
     session_binding = {key: session[key] for key in ('session', 'accountSid')}
-    program = HEADER + DIAGNOSTICS + PERSISTENCE + r'''
+    program = HEADER + PRIVACY_DIAGNOSTICS + PERSISTENCE + r'''
 try {
   $script:startupStage='syntax'
   $source=[Console]::In.ReadToEnd() | ConvertFrom-Json
@@ -1544,7 +1620,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + PRIVACY_VISUAL + r'''
+''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + PRIVACY_VISUAL + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1560,8 +1636,8 @@ finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
 ObservePrivacyVisual
-Stage 'privacy-screen-complete'; $script:startupStage='privacy-screen'
-Refuse 'privacy-screen-complete'
+Stage 'privacy-visual-complete'; $script:startupStage='privacy-visual'
+Refuse 'privacy-visual-complete'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1593,7 +1669,7 @@ Refuse 'privacy-screen-complete'
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
                    'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'visualObservation': None,
-                   'desktopImagePath': str(Path(temporary) / 'current.png'),
+                   'desktopImagePath': str(Path(temporary) / 'after.png'),
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1619,23 +1695,23 @@ Refuse 'privacy-screen-complete'
         except Exception:
             stable_session = False
         terminal = facts.get('failure', {}) if isinstance(facts, dict) else {}
-        complete = (code == 1 and terminal.get('stage') == 'privacy-screen'
-                    and terminal.get('refusalReason') == 'privacy-screen-complete'
+        complete = (code == 1 and terminal.get('stage') == 'privacy-visual'
+                    and terminal.get('refusalReason') == 'privacy-visual-complete'
                     and not facts.get('stdoutTruncated', False) and not facts.get('stderrTruncated', False)
                     and stable_session and _profile(profile_facts) and profile_facts.get('disposition') == 'empty'
                     and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
                     and _session_facts(observed_session) and observed_session['identityVerified'] is True
-                    and observed_session['state'] == 'active' and observed['stage'] == 'privacy-screen-complete'
+                    and observed_session['state'] == 'active' and observed['stage'] == 'privacy-visual-complete'
                     and _visual_facts(visual) and visual['status'] == 'captured'
-                    and observed['inputs'] == [])
+                    and len(observed['inputs']) == 1 and observed['inputs'][0]['status'] == 'sent')
         if complete:
             try:
-                _publish_desktop_image(Path(initial['desktopImagePath']), destination, visual['image'])
+                _publish_desktop_image(Path(initial['desktopImagePath']), destination, visual['after'])
             except (OSError, ValueError):
                 complete = False
-        diagnostics['refusalReason'] = ('privacy-screen-complete' if complete else
-                                        'preflight-session-changed' if not stable_session else 'privacy-screen-incomplete')
-        # Even a zero exit or a complete, correctly bound current image cannot
+        diagnostics['refusalReason'] = ('privacy-visual-complete' if complete else
+                                        'preflight-session-changed' if not stable_session else 'privacy-visual-incomplete')
+        # Even a zero exit or a complete, correctly bound after-image cannot
         # cross this diagnostic candidate's installation/model boundary.
         raise PreflightFailure(diagnostics)
 
