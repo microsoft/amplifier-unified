@@ -106,6 +106,9 @@ jobs:
           TARGET: ${{ inputs.target }}
         run: |
           if ($env:ONLINE_INSTALLER -eq 'true' -or $env:TARGET -ne 'windows-aarch64') { throw 'Select only the explicit ARM task-entry diagnostic.' }
+      - name: Keep the repository's line ends in the checkout
+        timeout-minutes: 1
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         timeout-minutes: 2
         with:

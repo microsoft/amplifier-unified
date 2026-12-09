@@ -86,6 +86,61 @@ def test_candidate_identity_is_new_source_without_relabeling_original(case, tmp_
         case.candidate_identity(tmp_path, git)
 
 
+@pytest.mark.parametrize("crlf", [False, True])
+def test_candidate_worker_must_match_selected_git_bytes_without_normalization(case, monkeypatch, tmp_path, crlf):
+    name = "amplifier_web/runtime_deps/pyproject.toml"
+    path = tmp_path / name
+    path.parent.mkdir(parents=True)
+    selected = b'[project]\ndependencies=["worker==2.0.0"]\n'
+    actual = selected.replace(b"\n", b"\r\n") if crlf else selected
+    path.write_bytes(actual)
+    calls = []
+    def read(argv, **options):
+        calls.append((argv, options))
+        return selected
+    monkeypatch.setattr(case.subprocess, "check_output", read)
+    evidence = tmp_path / "evidence"
+    if crlf:
+        with pytest.raises(ValueError, match="bytes differ from the selected Git source"):
+            case.task_worker_source(tmp_path, "b" * 40, evidence)
+    else:
+        case.task_worker_source(tmp_path, "b" * 40, evidence)
+    assert calls == [(["git", "show", "b" * 40 + ":" + name], {"cwd": tmp_path, "timeout": 30})]
+    assert path.read_bytes() == actual
+    assert json.loads((evidence / "worker-source.json").read_text()) == {
+        "revision": "b" * 40, "path": name, "matches": not crlf,
+        "selectedSha256": hashlib.sha256(selected).hexdigest(),
+        "checkoutSha256": hashlib.sha256(actual).hexdigest()}
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_candidate_contract_is_retained_before_canonical_compatibility_refusal(case, tmp_path, mismatch):
+    from tests.test_consumer_composition import application, selected, asset
+    from amplifier_web import consumer_composition as composition
+    _, runtime, _, _, _, _ = selected(tmp_path, target="windows-aarch64")
+    original = runtime.read_bytes()
+    worker = b'[project]\ndependencies=["worker==2.0.0"]\n'
+    candidate, descriptor = application(tmp_path, version="1.0.1", revision="b" * 40,
+                                        worker=worker.replace(b"\n", b"\r\n") if mismatch else worker)
+    _, original_descriptor = composition._read_runtime_manifest(runtime)
+    evidence, destination = tmp_path / "evidence", tmp_path / "selection"
+    args = {"application_contract": descriptor["contract"], "evidence": evidence,
+            "application_url": asset(candidate)["url"], "runtime_url": asset(runtime)["url"],
+            "manifest_url": composition.RELEASE_URL + "v1.0.1/manifest.json",
+            "runtime_input_sha256": original_descriptor["composition"]["inputSha256"], "sequence": 2}
+    if mismatch:
+        with pytest.raises(ValueError, match="Application dependencies require a different runtime"):
+            case.task_release(candidate, runtime, destination, **args)
+        assert not list(destination.glob("amplifier-release-*.json"))
+    else:
+        assert case.task_release(candidate, runtime, destination, **args)["status"] == "prepared"
+    assert json.loads((evidence / "application-contracts.json").read_text()) == {
+        "application": descriptor["contract"],
+        "runtime": original_descriptor["composition"]["applicationContract"]}
+    assert (descriptor["contract"] != original_descriptor["composition"]["applicationContract"]) == mismatch
+    assert runtime.read_bytes() == original
+
+
 @dataclass
 class Task:
     sid: str
@@ -222,6 +277,8 @@ def test_workflow_dispatch_is_exclusive_and_has_no_credentials_or_installation_m
     assert "setup extension" not in text and "firewall" not in text
     assert job["steps"][0]["env"]["TARGET"] == "${{ inputs.target }}"
     commands = [step.get("run", "") for step in job["steps"]]
+    checkout = next(index for index, step in enumerate(job["steps"]) if step.get("uses", "").startswith("actions/checkout@"))
+    assert commands[checkout - 1] == "git config --global core.autocrlf false"
     assert sum(".py task-entry" in command for command in commands) == 1
     assert sum(".py task-cleanup" in command for command in commands) == 1
     assert job["steps"][-2]["if"] == "always()" and job["steps"][-1]["if"] == "always()"

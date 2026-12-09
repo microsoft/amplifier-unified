@@ -100,6 +100,29 @@ def checked_command(argv, *, cwd, env=None, timeout=180):
     return result
 
 
+def task_worker_source(root, revision, output):
+    """Require source bytes, including line ends, to match the selected Git blob."""
+    name = "amplifier_web/runtime_deps/pyproject.toml"
+    selected = subprocess.check_output(["git", "show", revision + ":" + name], cwd=root, timeout=30)
+    actual = (root / name).read_bytes()
+    save(output / "worker-source.json", {"revision": revision, "path": name,
+        "selectedSha256": hashlib.sha256(selected).hexdigest(),
+        "checkoutSha256": hashlib.sha256(actual).hexdigest(), "matches": actual == selected})
+    if actual != selected:
+        raise ValueError("The worker declaration bytes differ from the selected Git source.")
+
+
+def task_release(application, runtime, destination, *, application_contract, evidence, **selection):
+    """Retain the exact small contracts before the unchanged canonical admission."""
+    from amplifier_web import consumer_composition as composition
+    _, original = composition._read_runtime_manifest(runtime)
+    save(evidence / "application-contracts.json", {
+        "application": application_contract,
+        "runtime": original["composition"]["applicationContract"]})
+    packager = load("arm_task_composition", ROOT / "scripts/package_consumer_composition.py")
+    return packager.release(application, runtime, destination, **selection)
+
+
 def task_entry():
     """One native task, without Inno, account changes, trust installation or a model."""
     task_guard()
@@ -136,23 +159,26 @@ def task_entry():
             own = json.loads(ownership.read_text())
             own["candidate"] = candidate
             save(ownership, own)
-            report["stage"] = "candidate-wheel"
+            report["stage"] = "candidate-source"
             release = load("arm_task_release", ROOT / "scripts/release.py")
             release.stage_source(ROOT, "microsoft/amplifier-unified", candidate["revision"], candidate["version"])
+            task_worker_source(ROOT, candidate["revision"], output)
+            report["stage"] = "candidate-wheel"
             uv = shutil.which("uv")
             if not uv:
                 raise ValueError("Use the workflow's existing uv builder.")
             checked_command([uv, "build", "--wheel", "--out-dir", root / "wheel"], cwd=ROOT, timeout=300)
             wheel = root / "wheel" / f"amplifier_unified-{candidate['version']}-py3-none-any.whl"
             application = root / "application.zip"
-            composition.package_application(wheel, application, version=candidate["version"], revision=candidate["revision"])
-            packager = load("arm_task_composition", ROOT / "scripts/package_consumer_composition.py")
+            descriptor = composition.package_application(wheel, application, version=candidate["version"], revision=candidate["revision"])
             original_manifest = json.loads((inputs / "manifest.json").read_bytes())
             closure = original_manifest["composition"]["runtimeInputSha256"]
             # Explicit unpublished identities for this new local combination. No
             # original URL or receipt is replaced and no publication is performed.
             base = composition.RELEASE_URL + "task-entry-candidate-" + candidate["revision"] + "/"
-            prepared = packager.release(application, inputs / "runtime.zip", root / "selection",
+            report["stage"] = "candidate-contract"
+            prepared = task_release(application, inputs / "runtime.zip", root / "selection",
+                application_contract=descriptor["contract"], evidence=output,
                 application_url=base + "application.zip", runtime_url=recipe["runtime"]["url"],
                 manifest_url=base + "manifest.json", runtime_input_sha256=closure, sequence=recipe["sequence"])
             selected = json.loads(Path(prepared["recipe"]["path"]).read_bytes())
