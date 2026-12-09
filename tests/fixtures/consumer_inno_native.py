@@ -46,6 +46,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF = "tests/fixtures/consumer_inno_native.py"
+# Status + rendering + guarded Explorer/workspace helper, then finite result
+# projection and process-absence bookkeeping. The native assertion stays 180s.
+NATIVE_PHASE_TIMEOUT = 30 + 60 + 300 + 30
 INSTALLERS = {
     "windows-x86_64": {
         "version": "0.141.4",
@@ -596,7 +599,7 @@ def current_child(prepared, program, phase, *, timeout):
         if value is not None:
             name = "inno-cleanup-child.json" if phase == "cleanup" else "inno-" + phase + ".json"
             account.save(name, value)
-        names = (("native-checks", "native-selection") if phase == "native" else
+        names = (("native-checks", "native-selection", "native-workspace-launch") if phase == "native" else
                  ("ordinary-entry-ui", "ordinary-entry-selection") if phase == "ordinary-entry" else
                  (phase + "-native-background", phase + "-native-quit")
                  if phase in {"seed", "retained", "cleanup"} else ())
@@ -657,7 +660,7 @@ def run_current(*, ordinary_entry_only=False):
             # UI sequence. Its bounds follow the installed owners, not the
             # independent synthetic workspace check's 180-second deadline.
             report[phase] = current_child(prepared, program, phase,
-                timeout=20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native"
+                timeout=20 * 60 if phase in {"fresh", "repair"} else NATIVE_PHASE_TIMEOUT if phase == "native"
                 else 25 * 60 if phase == "ordinary-entry" else 10 * 60)
             if phase == "seed":
                 remove_current_secret(stage)
@@ -714,7 +717,7 @@ def run(*, account_only=False):
                                   "productType": sys.getwindowsversion().product_type}
             for phase in phases(prepared):
                 program = prepared["python"] if phase in {"fresh", "repair"} else report["fresh"]["python"]
-                limit = 20 * 60 if phase in {"fresh", "repair"} else 6 * 60 if phase == "native" else 10 * 60
+                limit = 20 * 60 if phase in {"fresh", "repair"} else NATIVE_PHASE_TIMEOUT if phase == "native" else 10 * 60
                 value = account.in_session(sid, program, phase, stage, exchange, timeout=limit, fixture=SELF)
                 report[phase] = value
                 account.save("inno-result.json", report)
@@ -1116,14 +1119,26 @@ def native_checks(root, prepared, exchange):
             report["phase"] = argument
             path.write_text(json.dumps(report), encoding="utf-8")
             try:
-                result = subprocess.run([str(executable), argument], cwd=executable.parent,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
-                report["commands"].append({"argument": argument, "exitCode": result.returncode, "exited": True})
+                if argument == "--workspace-self-test":
+                    entry = load("inno_workspace_entry", Path(__file__).with_name("windows_native_entry.py"))
+                    launch = entry.workspace_self_test(ordinary_shortcut(root)[0], executable,
+                        account.token_facts()["desktopSession"], exchange / "native-workspace-launch.json")
+                    report["workspaceLaunch"] = {key: launch.get(key) for key in
+                        ("ok", "exited", "exitCode", "shortcutRemoved", "helperTimedOut", "outcome")}
+                    if launch.get("exited") is True:
+                        report["commands"].append({"argument": argument, "exitCode": launch["exitCode"], "exited": True})
+                    account.need(launch.get("ok") is True, "The installed native self-test did not succeed through foreground entry")
+                    returncode = launch["exitCode"]
+                else:
+                    result = subprocess.run([str(executable), argument], cwd=executable.parent,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=limit)
+                    returncode = result.returncode
+                    report["commands"].append({"argument": argument, "exitCode": returncode, "exited": True})
             finally:
                 if argument in receipts:
                     name, key, required = receipts[argument]
                     report[key] = native_result(results / name, required, source=selected_desktop["source"])
-            account.need(result.returncode == 0, "The installed native self-test did not succeed")
+            account.need(returncode == 0, "The installed native self-test did not succeed")
             if argument in receipts:
                 account.need(report[key]["resultStatus"] == "read", "Missing bounded native result")
                 account.need(all(report[key].get(field) is True for field in required),

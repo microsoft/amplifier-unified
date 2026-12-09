@@ -1040,10 +1040,30 @@ def installed_native(tmp_path, monkeypatch):
             assert command[1] == "--webview2-status"
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(case.subprocess, "run", run)
+    workspace_calls = []
+    def workspace_entry(shortcut, selected_executable, session, receipt):
+        workspace_calls.append((shortcut, selected_executable, session, receipt))
+        assert selected_executable == executable and session == 3
+        try:
+            completed = case.subprocess.run([str(executable), '--workspace-self-test'], cwd=executable.parent,
+                stdout=case.subprocess.DEVNULL, stderr=case.subprocess.DEVNULL, timeout=180)
+            value = {'ok': completed.returncode == 0, 'exited': True, 'exitCode': completed.returncode,
+                     'shortcutRemoved': True}
+        except case.subprocess.TimeoutExpired:
+            value = {'ok': False, 'exited': False, 'exitCode': None, 'shortcutRemoved': False,
+                     'helperTimedOut': True, 'outcome': 'unknown'}
+        receipt.write_text(json.dumps(value))
+        return value
+    original_load = case.load
+    monkeypatch.setattr(case, 'load', lambda name, path: SimpleNamespace(workspace_self_test=workspace_entry)
+        if name == 'inno_workspace_entry' else original_load(name, path))
+    monkeypatch.setattr(case, 'ordinary_shortcut', lambda selected_root: (root / 'Amplifier Unified.lnk', 'a' * 64))
+    monkeypatch.setattr(case.account, 'token_facts', lambda: {'desktopSession': 3})
     prepared = {"target": "windows-aarch64", **ARM_APPLICATION, "channel": "preview", "desktop": dict(ARM_DESKTOP)}
     return SimpleNamespace(root=root, exchange=exchange, executable=executable, results=results,
         prepared=prepared, calls=calls, verification=verification, references=references,
-        descriptor=descriptor, desktop=desktop, rendering=rendering, workspace=workspace, run=run)
+        descriptor=descriptor, desktop=desktop, rendering=rendering, workspace=workspace, run=run,
+        workspace_calls=workspace_calls)
 
 
 def test_installed_arm_checks_use_verified_bytes_and_exit_before_normal_tray_entry(installed_native):
@@ -1052,6 +1072,9 @@ def test_installed_arm_checks_use_verified_bytes_and_exit_before_normal_tray_ent
     assert n.verification == [(n.root, ARM_DESKTOP)]
     assert [command[1:] for command, _ in n.calls] == [["--webview2-status"], ["--self-test"], ["--workspace-self-test"]]
     assert [options["timeout"] for _, options in n.calls] == [30, 60, 180]
+    assert n.workspace_calls == [(n.root / 'Amplifier Unified.lnk', n.executable, 3,
+                                  n.exchange / 'native-workspace-launch.json')]
+    assert result['workspaceLaunch']['ok'] and result['workspaceLaunch']['shortcutRemoved']
     assert result["ok"] is True and result["machine"] == "ARM64"
     assert result["nativeProcessesAbsent"] is True
     assert all(command["exited"] is True and command["exitCode"] == 0 for command in result["commands"])
@@ -1784,6 +1807,27 @@ def test_current_account_finishes_model_and_repair_before_native_without_account
     report = c.saved["inno-result.json"]
     assert report["identity"]["token"]["elevated"] is True and "not standard-user" in report["scope"]
     assert "private-test-key" not in json.dumps(c.saved)
+
+
+@pytest.mark.parametrize('current', [True, False])
+def test_native_phase_budget_contains_all_child_ceilings_in_both_account_routes(current_case, monkeypatch, current):
+    c, limits = current_case, {}
+    monkeypatch.setenv('CONSUMER_QUALIFICATION_OPENAI_API_KEY', 'private-test-key')
+    def child(prepared, program, phase, *, timeout):
+        limits[phase] = timeout
+        return {'ok': True, 'python': 'installed-python'}
+    if current:
+        assert case.prepare_current(c.prepared)
+        monkeypatch.setattr(case, 'current_child', child)
+        assert case.run_current()
+    else:
+        monkeypatch.setattr(case.account, 'create_signed_in_account', lambda *a: ('owned', 'private', 'sid', None, 2))
+        monkeypatch.setattr(case.account, 'in_session', lambda sid, program, phase, stage, exchange, *, timeout, fixture:
+                            child(c.prepared, program, phase, timeout=timeout))
+        assert case.run()
+    assert limits['native'] == case.NATIVE_PHASE_TIMEOUT == 30 + 60 + 300 + 30
+    assert limits['fresh'] == limits['repair'] == 1200
+    assert limits['seed'] == limits['retained'] == 600
 
 
 def test_late_native_failure_keeps_completed_journey_receipts_and_scoped_key_absent(current_case, monkeypatch):

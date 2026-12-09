@@ -299,6 +299,14 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
   foreach($key in @(1,2,4,16,17,18,91,92)) { Need (([EntryInput]::GetAsyncKeyState($key) -band 0x8000) -eq 0) 'input-already-held' }
   $event=[pscustomobject]@{stage=$name; status='planned'; atUtc=[DateTime]::UtcNow.ToString('o'); foregroundPid=$expected.pid; foregroundStart=$expected.started; foregroundHwnd=$expected.hwnd; count=$inputs.Length}
   $r.inputs=@($r.inputs)+@($event); Stage $name
+  if($name.StartsWith('synthetic-')) {
+    BoundWorkspaceShortcut; BoundFiles
+    Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running'
+    if($name -ceq 'synthetic-activate-shortcut') {
+      $r.launchedAfter=[DateTime]::UtcNow.ToFileTimeUtc().ToString()
+      Save
+    }
+  }
   Desktop
   $now=Foreground
   Need ((SameIdentity $now $expected) -and $now.hwnd -eq $expected.hwnd) 'foreground-changed-before-input'
@@ -306,6 +314,7 @@ function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
   if($name -in @('first-open-explorer','first-activate-shortcut')) {
     Need (SameIdentity (Background) $script:native) 'background-shell-changed-before-input'
   }
+  if($name -ceq 'synthetic-activate-shortcut') { $script:workspaceWatch=[Diagnostics.Stopwatch]::StartNew() }
   if($name -ceq 'first-activate-shortcut') { $script:firstStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   if($name -ceq 'warm-activate-shortcut') { $script:warmStarted=[DateTime]::UtcNow.ToFileTimeUtc() }
   $sent=[EntryInput]::SendInput($inputs.Length,$inputs,[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input]))
@@ -350,6 +359,7 @@ function ExplorerWindow($hwnd) {
 function Launch([string]$phase) {
   BoundFiles
   if($phase -ceq 'first') { Need (SameIdentity (Background) $script:native) 'background-shell-changed' }
+  elseif($phase -ceq 'synthetic') { BoundWorkspaceShortcut; Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running' }
   else { Need ((SameIdentity (Foreground) $script:native) -and (Foreground).hwnd -eq $script:window.hwnd) 'warm-native-not-foreground' }
   $before=@(ShellWindows)
   Act ($phase+'-open-explorer') (Foreground) ([EntryInput]::Chord(@(91,69)))
@@ -585,6 +595,82 @@ try {
 }
 '''
 BACKGROUND_SCRIPT = COMMON + BACKGROUND_BODY + GUARDED_END
+
+# This is the installed executable's existing disposable-page check, not ordinary
+# app entry. Only its launch uses the same guarded foreground Explorer input.
+WORKSPACE_SCOPE = {'syntheticWorkspace': True, 'ordinaryEntryQualified': False,
+                   'modelQualified': False, 'standardUserQualified': False}
+WORKSPACE_INPUTS = tuple('synthetic-' + step.removeprefix('first-') for step in ENTRY_INPUTS[:6])
+WORKSPACE_BODY = r'''
+function BoundWorkspaceShortcut {
+  Need ($r.purpose -ceq 'workspace-self-test') 'wrong-synthetic-purpose'
+  Need ($r.binding.argument -ceq '--workspace-self-test' -and
+        (SamePath $r.binding.workingDirectory ([IO.Path]::GetDirectoryName($r.binding.executable)))) 'synthetic-command-changed'
+  $link=(New-Object -ComObject WScript.Shell).CreateShortcut($r.binding.shortcut)
+  Need ((SamePath $link.TargetPath $r.binding.executable) -and $link.Arguments -ceq '--workspace-self-test' -and
+        (SamePath $link.WorkingDirectory ([IO.Path]::GetDirectoryName($r.binding.executable)))) 'synthetic-shortcut-changed'
+}
+try {
+  Stage 'synthetic-preflight'; Desktop
+  Need (@(NativeProcesses).Count -eq 0) 'synthetic-process-already-running'
+  Need (!(Test-Path -LiteralPath $r.binding.shortcut)) 'synthetic-shortcut-already-exists'
+  $link=(New-Object -ComObject WScript.Shell).CreateShortcut($r.binding.shortcut)
+  $link.TargetPath=$r.binding.executable
+  $link.Arguments='--workspace-self-test'
+  $link.WorkingDirectory=[IO.Path]::GetDirectoryName($r.binding.executable)
+  $link.Save()
+  BoundWorkspaceShortcut
+  $stream=[IO.File]::OpenRead($r.binding.shortcut)
+  try {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $r.binding.shortcutSha256=-join ($sha.ComputeHash($stream) | ForEach-Object {$_.ToString('x2')}) }
+    finally { $sha.Dispose() }
+  } finally { $stream.Dispose() }
+  Save; PrepareShell; Launch 'synthetic'
+  Stage 'synthetic-workspace'
+  $process=$null
+  try {
+    do {
+      Desktop
+      if($null -eq $process) {
+        $found=@(NativeProcesses)
+        Need ($found.Count -le 1) 'synthetic-process-ambiguous'
+        if($found.Count -eq 1) {
+          $script:native=$found[0]
+          Need ([long]$script:native.started -ge [long]$r.launchedAfter) 'synthetic-process-predates-input'
+          $process=[Diagnostics.Process]::GetProcessById($script:native.pid)
+          [void]$process.Handle
+          Need (SameIdentity (Identity $process.Id) $script:native) 'synthetic-process-changed'
+          $r.native=$script:native; Save
+        }
+      }
+      if($null -ne $process) {
+        if($process.HasExited) {
+          $r.exited=$true; $r.exitCode=$process.ExitCode; Save; break
+        }
+        Need (SameIdentity (Identity $process.Id) $script:native) 'synthetic-process-changed'
+        $foreground=Foreground
+        if(SameIdentity $foreground $script:native) { $r.foreground=$foreground; Save }
+      }
+      Start-Sleep -Milliseconds 50
+    } while($script:workspaceWatch.Elapsed.TotalSeconds -lt 180)
+  } finally { if($null -ne $process) { $process.Dispose() } }
+  Need ($r.exited -eq $true) 'synthetic-exit-unknown'
+  Need ($null -ne $r.foreground) 'synthetic-foreground-not-observed'
+  Need ($r.exitCode -eq 0) 'synthetic-check-failed'
+  BoundFiles; BoundWorkspaceShortcut
+  $r.ok=$true; Stage 'complete'
+} catch {
+  Diagnostic $_ $script:startupStage
+  $r.ok=$false; $r.failureKind=$script:reason; $r.failureStage=$r.stage
+  $r.failureHResult=$_.Exception.HResult; Save
+} finally {
+  $r.explorerWindowsRetainedForGuestTeardown=@($script:explorers | ForEach-Object {$_.hwnd})
+  Save
+}
+if(!$r.ok) { exit 1 }
+'''
+WORKSPACE_SCRIPT = COMMON + WORKSPACE_BODY + GUARDED_END
 
 
 OUTPUT_LIMIT = 4096
@@ -977,6 +1063,93 @@ def _operation(shortcut, executable, session, receipt, purpose, *, observed=None
 def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
     """Background shell → first visible Explorer entry → warm reopen → Quit, once."""
     return _operation(shortcut, executable, session, receipt, 'entry')
+
+
+def _workspace_result(receipt, binding):
+    if receipt.stat().st_size > 65536:
+        raise RuntimeError('Workspace launch receipt exceeds its finite bound')
+    value = json.loads(receipt.read_text(encoding='utf-8-sig'))
+    actual = value.get('binding', {})
+    digest = actual.get('shortcutSha256')
+    expected = {**binding, 'shortcutSha256': digest}
+    if (actual != expected or value.get('schema') != 1 or value.get('scope') != WORKSPACE_SCOPE
+            or value.get('purpose') != 'workspace-self-test'
+            or value.get('scriptSha256') != hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest()):
+        raise RuntimeError('Workspace launch binding changed')
+    if digest is not None and _file(Path(binding['shortcut']), '.lnk')[1] != digest:
+        raise RuntimeError('The owned workspace shortcut changed')
+    inputs = value.get('inputs')
+    if (not isinstance(inputs, list) or len(inputs) > len(WORKSPACE_INPUTS)
+            or any(not isinstance(item, dict) for item in inputs)
+            or tuple(item.get('stage') for item in inputs) != WORKSPACE_INPUTS[:len(inputs)]
+            or any(item.get('status') != 'sent' for item in inputs[:-1])
+            or inputs and inputs[-1].get('status') not in {'planned', 'sent', 'unknown'}):
+        raise RuntimeError('Workspace launch input evidence changed')
+    if value.get('exited') is True:
+        if (not _native(value.get('native'), binding) or type(value.get('exitCode')) is not int
+                or not -(2**31) <= value['exitCode'] < 2**32
+                or not isinstance(value.get('launchedAfter'), str) or not value['launchedAfter'].isdigit()
+                or int(value['native']['started']) < int(value['launchedAfter'])):
+            raise RuntimeError('Workspace process exit lacks exact identity')
+    foreground = value.get('foreground')
+    if foreground is not None and (not _same_native(foreground, value.get('native'))
+            or type(foreground.get('hwnd')) is not int or foreground['hwnd'] == 0):
+        raise RuntimeError('Workspace foreground identity changed')
+    if value.get('ok') is True and not (
+            value.get('stage') == 'complete' and value.get('exited') is True and value.get('exitCode') == 0
+            and foreground is not None and digest is not None and len(inputs) == len(WORKSPACE_INPUTS)
+            and all(item['status'] == 'sent' for item in inputs)
+            and all(value.get(key) is None for key in ('failureKind', 'failureStage', 'failureHResult'))):
+        raise RuntimeError('Workspace success lacks foreground launch and exit evidence')
+    return value
+
+
+def workspace_self_test(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
+    """One foreground launch of the unchanged installed synthetic check; no Quit/input retry."""
+    binding, receipt = _binding(shortcut, executable, session, receipt)
+    with receipt.open('x', encoding='utf-8') as output:
+        folder = Path(tempfile.mkdtemp(prefix='workspace-shortcut-', dir=receipt.parent))
+        binding.update(installedShortcut=binding['shortcut'], installedShortcutSha256=binding['shortcutSha256'],
+                       shortcut=str(folder / 'Amplifier workspace check.lnk'), shortcutSha256=None,
+                       argument='--workspace-self-test', workingDirectory=str(executable.parent))
+        result = {'schema': 1, 'binding': binding, 'purpose': 'workspace-self-test', 'scope': WORKSPACE_SCOPE,
+                  'scriptSha256': hashlib.sha256(WORKSPACE_SCRIPT.encode()).hexdigest(),
+                  'ok': False, 'stage': 'not-started', 'inputs': [], 'native': None, 'foreground': None,
+                  'launchedAfter': None, 'exited': False, 'exitCode': None, 'shortcutRemoved': False,
+                  'failureKind': None, 'failureStage': None, 'failureHResult': None,
+                  'explorerWindowsRetainedForGuestTeardown': []}
+        json.dump(result, output, indent=2)
+    try:
+        # Explorer admission has its existing short bounds. The executable gets
+        # the same 180 seconds from Enter, observed through its held process handle.
+        code, facts = _invoke(WORKSPACE_SCRIPT, receipt, timeout=300)
+    except subprocess.TimeoutExpired as error:
+        result = _workspace_result(receipt, binding)
+        result.update(ok=False, helperTimedOut=True, outcome='unknown',
+                      helperDiagnostics=_closed_diagnostics(getattr(error, 'entry_diagnostics', None)))
+        _save(receipt, result)
+        return result  # Retain shortcut/owner evidence; never kill the native process.
+    result = _workspace_result(receipt, binding)
+    result['helperDiagnostics'] = facts
+    if code != 0 or 'failure' in facts:
+        result.update(ok=False, helperExitCode=code)
+    # No tree walk: remove only our exact shortcut after an observed exit, or a
+    # confirmed helper refusal before its launch input. Unknown launch stays held.
+    launched = any(item['stage'] == WORKSPACE_INPUTS[-1] for item in result['inputs'])
+    if result['exited'] or not launched:
+        path = Path(binding['shortcut'])
+        try:
+            if path.exists():
+                if result['binding']['shortcutSha256'] is None:
+                    raise RuntimeError('Incomplete owned shortcut creation remains unconfirmed')
+                path.unlink()
+            folder.rmdir()
+            result['shortcutRemoved'] = True
+        except (OSError, RuntimeError):
+            result.update(ok=False, shortcutCleanupUnconfirmed=True)
+    result['ok'] = result['ok'] and result['shortcutRemoved']
+    _save(receipt, result)
+    return result
 
 
 def observe_background(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:

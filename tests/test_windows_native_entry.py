@@ -842,3 +842,131 @@ def test_optional_output_failure_never_masks_original_invocation_error(entry, pa
     assert len(streams) == 2 and all(stream.closed for stream in streams)
     assert not Path(calls[0][6]).exists() and not paths[3].exists()
     assert "PRIVATE" not in json.dumps(original.entry_diagnostics)
+
+
+def fake_workspace(entry, paths, monkeypatch, change=lambda value: None, *, code=0, timeout=False):
+    calls = []
+    def execute(argv, **options):
+        calls.append(argv)
+        assert Path(argv[6]).read_text(encoding='utf-8-sig') == entry.WORKSPACE_SCRIPT
+        assert options['timeout'] == 300 and options['stdin'] == subprocess.DEVNULL
+        value = json.loads(paths[3].read_text())
+        link = Path(value['binding']['shortcut'])
+        assert not link.exists() and value['binding']['shortcutSha256'] is None
+        assert value['binding']['installedShortcut'] == str(paths[0])
+        assert value['binding']['installedShortcutSha256'] == hashlib.sha256(paths[0].read_bytes()).hexdigest()
+        assert value['binding']['argument'] == '--workspace-self-test'
+        assert value['binding']['workingDirectory'] == str(paths[1].parent)
+        link.write_bytes(b'exact owned synthetic shortcut')
+        value['binding']['shortcutSha256'] = hashlib.sha256(link.read_bytes()).hexdigest()
+        value.update(ok=True, stage='complete', native=native(value), foreground={**native(value), 'hwnd': 73},
+                     launchedAfter='12344', exited=True, exitCode=0,
+                     inputs=[{'stage': stage, 'status': 'sent'} for stage in entry.WORKSPACE_INPUTS])
+        change(value)
+        paths[3].write_text(json.dumps(value))
+        if timeout:
+            raise subprocess.TimeoutExpired(argv, options['timeout'])
+        return SimpleNamespace(returncode=code)
+    monkeypatch.setattr(entry.subprocess, 'run', execute)
+    return calls
+
+
+def test_workspace_uses_one_fixed_explorer_launch_and_removes_only_its_shortcut(entry, paths, monkeypatch):
+    calls = fake_workspace(entry, paths, monkeypatch)
+    result = entry.workspace_self_test(*paths)
+    assert result['ok'] and result['exited'] and result['exitCode'] == 0 and result['shortcutRemoved']
+    assert result['scope'] == {'syntheticWorkspace': True, 'ordinaryEntryQualified': False,
+                               'modelQualified': False, 'standardUserQualified': False}
+    assert len(calls) == 1 and not Path(result['binding']['shortcut']).parent.exists()
+    assert paths[0].read_bytes() == b'the independently verified installed shortcut'
+    assert paths[1].read_bytes() == b'the independently verified native image'
+    with pytest.raises(FileExistsError):
+        entry.workspace_self_test(*paths)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('field,value', [
+    ('argument', '--self-test'), ('workingDirectory', 'C:/other'),
+    ('executableSha256', 'f' * 64), ('installedShortcutSha256', 'e' * 64), ('session', 9),
+])
+def test_workspace_binding_change_is_not_accepted(entry, paths, monkeypatch, field, value):
+    fake_workspace(entry, paths, monkeypatch, lambda result: result['binding'].update({field: value}))
+    with pytest.raises(RuntimeError, match='binding changed'):
+        entry.workspace_self_test(*paths)
+
+
+@pytest.mark.parametrize('change', [
+    lambda r: r.update(foreground=None),
+    lambda r: r['foreground'].update(pid=42),
+    lambda r: r['foreground'].update(started='12346'),
+    lambda r: r['native'].update(session=5),
+    lambda r: r.update(launchedAfter='12346'),
+    lambda r: r['inputs'][-1].update(status='unknown'),
+    lambda r: r['inputs'].pop(),
+    lambda r: r.update(exited=False),
+])
+def test_workspace_success_requires_real_bound_foreground_and_terminal_evidence(entry, paths, monkeypatch, change):
+    fake_workspace(entry, paths, monkeypatch, change)
+    with pytest.raises(RuntimeError):
+        entry.workspace_self_test(*paths)
+
+
+@pytest.mark.parametrize('timeout', [False, True])
+def test_workspace_unknown_launch_is_not_replayed_or_cleaned(entry, paths, monkeypatch, timeout):
+    def incomplete(value):
+        value.update(ok=False, stage='synthetic-workspace', exited=False, exitCode=None,
+                     native=None, foreground=None)
+        value['inputs'][-1]['status'] = 'unknown'
+    calls = fake_workspace(entry, paths, monkeypatch, incomplete, code=1, timeout=timeout)
+    result = entry.workspace_self_test(*paths)
+    assert not result['ok'] and not result['exited'] and not result['shortcutRemoved']
+    assert Path(result['binding']['shortcut']).exists()
+    if timeout:
+        assert result['helperTimedOut'] and result['outcome'] == 'unknown'
+    with pytest.raises(FileExistsError):
+        entry.workspace_self_test(*paths)
+    assert len(calls) == 1
+
+
+def test_workspace_failed_exit_is_preserved_after_exact_shortcut_cleanup(entry, paths, monkeypatch):
+    fake_workspace(entry, paths, monkeypatch, lambda r: r.update(ok=False, exitCode=1,
+                   failureKind='synthetic-check-failed', failureStage='synthetic-workspace'), code=1)
+    result = entry.workspace_self_test(*paths)
+    assert not result['ok'] and result['exited'] and result['exitCode'] == 1 and result['shortcutRemoved']
+    assert not Path(result['binding']['shortcut']).exists()
+
+
+def test_workspace_prelaunch_refusal_removes_only_unissued_owned_shortcut(entry, paths, monkeypatch):
+    def refused(value):
+        value.update(ok=False, exited=False, exitCode=None, native=None, foreground=None,
+                     inputs=value['inputs'][:2], stage='synthetic-address-bar')
+    fake_workspace(entry, paths, monkeypatch, refused, code=1)
+    result = entry.workspace_self_test(*paths)
+    assert not result['ok'] and not result['exited'] and result['shortcutRemoved']
+    assert paths[0].exists() and paths[1].exists()
+
+
+def test_workspace_cleanup_refusal_cannot_leave_a_success_claim(entry, paths, monkeypatch):
+    fake_workspace(entry, paths, monkeypatch)
+    def refuse(path):
+        raise PermissionError('private cleanup error')
+    monkeypatch.setattr(entry.Path, 'unlink', refuse)
+    result = entry.workspace_self_test(*paths)
+    assert not result['ok'] and not result['shortcutRemoved'] and result['shortcutCleanupUnconfirmed']
+    assert result['exited'] and result['exitCode'] == 0
+    assert 'private cleanup error' not in paths[3].read_text()
+
+
+def test_workspace_reuses_guarded_input_without_forced_focus_or_native_kill(entry):
+    assert entry.WORKSPACE_SCRIPT.count(entry.ENTRY_FUNCTIONS) == 1
+    assert len(re.findall(r'\]::SendInput\(', entry.WORKSPACE_SCRIPT)) == 1
+    assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
+                         r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', entry.WORKSPACE_SCRIPT)
+    assert "Launch 'synthetic'" in entry.WORKSPACE_BODY
+    assert "Elapsed.TotalSeconds -lt 180" in entry.WORKSPACE_BODY
+    assert '$process.Handle' in entry.WORKSPACE_BODY and '$process.Dispose()' in entry.WORKSPACE_BODY
+    assert 'synthetic-process-predates-input' in entry.WORKSPACE_BODY
+    assert 'synthetic-foreground-not-observed' in entry.WORKSPACE_BODY
+    act = entry.ENTRY_FUNCTIONS.split('function Act(', 1)[1].split('function Wait(', 1)[0]
+    assert act.index('BoundWorkspaceShortcut; BoundFiles') < act.index('foreground-changed-before-input')
+    assert "--workspace-self-test" not in entry.SCRIPT  # Ordinary entry remains a different scope.
