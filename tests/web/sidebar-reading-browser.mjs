@@ -31,11 +31,18 @@ try{
  const recent=page.locator('.a-recent-shortcuts');
  const focusStyles=[];
  for(const scheme of ['light','dark']){
-  await page.evaluate(async scheme=>{
+  const revision=await page.evaluate(async scheme=>{
    const shell=window.amplifier.getShellState(),clientId=window.amplifier.shellClientId;
    const prepared=await window.amplifier.dispatch('shell.changes.prepare',{clientId,expectedRevision:shell.revision,composition:{...shell.effectiveComposition,presentation:{...shell.effectiveComposition.presentation,scheme}}});
    await window.amplifier.dispatch('shell.changes.apply',{clientId,expectedRevision:shell.revision,changeId:prepared.result.id});
+   return shell.revision;
   },scheme);
+  // A presentation change is complete only after this page acknowledges
+  // browser storage; the next revision then arrives with the shell state.
+  // The page is already light before the first change, so the scheme
+  // attribute cannot stand for that, and the next pass prepares against
+  // the revision it reads here.
+  await expect.poll(()=>page.evaluate(()=>window.amplifier.getShellState().revision)).toBe(revision+1);
   await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme',scheme);
   await page.keyboard.press('Tab');await recent.focus();
   await expect(recent).toBeFocused();
