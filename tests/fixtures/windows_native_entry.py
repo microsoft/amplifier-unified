@@ -114,6 +114,7 @@ public static class EntryInput {
   [StructLayout(LayoutKind.Sequential)] public struct Input { public uint Type; public Body Body; }
   [DllImport("user32.dll",SetLastError=true)] public static extern uint SendInput(uint n, Input[] inputs, int size);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
@@ -372,6 +373,32 @@ function BoundFiles {
     $script:startupStage='bound-'+$item[2]+'-compare'
     Need ($hash -ceq $item[1]) 'bound-file-changed'
   }
+}
+function ObserveDesktopShell {
+  $r.desktopShell=[pscustomobject]@{
+    shellPresent=$null; identityVerified=$false; shellIsExplorer=$null; foregroundIsShell=$null
+    pointerSize=[IntPtr]::Size
+    inputSize=[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Input])
+    keySize=[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Key])
+    mouseSize=[Runtime.InteropServices.Marshal]::SizeOf([type][EntryInput+Mouse])
+  }
+  Save
+  try {
+    $script:startupStage='shell-window'
+    $hwnd=[EntryInput]::GetShellWindow()
+    $r.desktopShell.shellPresent=$hwnd -ne [IntPtr]::Zero
+    Need ($r.desktopShell.shellPresent) 'desktop-shell-absent'
+    $script:startupStage='shell-process'
+    [uint32]$id=0
+    [void][EntryInput]::GetWindowThreadProcessId($hwnd,[ref]$id)
+    $owner=Identity $id
+    $foreground=Foreground
+    Need (([EntryInput]::GetShellWindow() -eq $hwnd) -and (SameIdentity (Identity $id) $owner)) 'desktop-shell-changed'
+    # Windows permits another shell. Its image role is diagnostic, not admission.
+    $r.desktopShell.shellIsExplorer=SamePath $owner.image (Join-Path $env:WINDIR 'explorer.exe')
+    $r.desktopShell.foregroundIsShell=($foreground.hwnd -eq $hwnd) -and (SameIdentity $foreground $owner)
+    $r.desktopShell.identityVerified=$true
+  } finally { Save }
 }
 '''
 
@@ -873,6 +900,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
+                  'shell-window', 'shell-process',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -907,6 +935,20 @@ def _explorer_facts(value):
                  and value['lastMatchingShellWindows'] <= value['lastShellWindowCount']))
 
 
+def _shell_facts(value):
+    """Fixed desktop-shell observations; unobserved roles remain unknown."""
+    flags = ('shellPresent', 'shellIsExplorer', 'foregroundIsShell')
+    sizes = ('inputSize', 'keySize', 'mouseSize')
+    return (isinstance(value, dict)
+            and set(value) == {'identityVerified', 'pointerSize', *flags, *sizes}
+            and type(value.get('identityVerified')) is bool
+            and all(value.get(key) is None or type(value[key]) is bool for key in flags)
+            and (not value['identityVerified'] or value['shellPresent'] is True
+                 and type(value['shellIsExplorer']) is bool and type(value['foregroundIsShell']) is bool)
+            and type(value.get('pointerSize')) is int and value['pointerSize'] in {4, 8}
+            and all(type(value.get(key)) is int and 0 < value[key] < 65536 for key in sizes))
+
+
 def _closed_diagnostics(value):
     """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
     if not isinstance(value, dict):
@@ -928,6 +970,8 @@ def _closed_diagnostics(value):
         safe['profileObservation'] = dict(value['profileObservation'])
     if _explorer_facts(value.get('explorerAdmission')):
         safe['explorerAdmission'] = dict(value['explorerAdmission'])
+    if _shell_facts(value.get('desktopShell')):
+        safe['desktopShell'] = dict(value['desktopShell'])
     failure = value.get('failure')
     if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
             and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
@@ -1025,13 +1069,14 @@ def _preflight_observation(receipt, initial):
         if not isinstance(value, dict):
             return None
         stage, profile = value.get('stage'), value.get('profileObservation')
-        inputs, explorer = value.get('inputs'), value.get('explorerAdmission')
+        inputs, explorer, shell = value.get('inputs'), value.get('explorerAdmission'), value.get('desktopShell')
         if (stage not in {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'}
                 or profile is not None and not _profile_facts(profile)
                 or explorer is not None and (not _explorer_facts(explorer) or explorer['phase'] != 'preflight')
+                or shell is not None and not _shell_facts(shell)
                 or not isinstance(inputs, list) or len(inputs) > 1
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
-                             'inputs': inputs, 'explorerAdmission': explorer}):
+                             'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell}):
             return None
         if inputs:
             event = inputs[0]
@@ -1057,7 +1102,7 @@ def _preflight_diagnostics(facts, observed):
     if observed is None:
         return facts
     return {**facts, 'profileObservation': observed['profileObservation'],
-            'explorerAdmission': observed['explorerAdmission']}
+            'explorerAdmission': observed['explorerAdmission'], 'desktopShell': observed['desktopShell']}
 
 
 def preflight() -> dict:
@@ -1069,6 +1114,8 @@ def preflight() -> dict:
     observes one owned empty scratch directory, so owner/handle/API refusals fail
     before installation. The same guarded Explorer admission used by Launch then
     opens one new Explorer window, without activating a shortcut or native app.
+    First, the documented desktop-shell handle must have a stable owner in this
+    account/session; another shell image is recorded but is not refused as such.
     That window belongs to the disposable guest lifecycle, not a cleanup claim.
     Installed files and native registration are not available yet.
     """
@@ -1100,6 +1147,7 @@ $facts=[EntryInput+ProfileFacts]::new()
 try { [EntryInput]::UninitializedProfile($r.profileProbePath,$facts) }
 finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
+ObserveDesktopShell
 [void](OpenExplorer 'preflight')
 Stage 'startup-ready'
 ''' + GUARDED_END
@@ -1131,7 +1179,7 @@ Stage 'startup-ready'
         normalization = {'spellingChanged': str(profile) != str(lexical_profile), 'identityPreserved': True}
         initial = {'schema': 1, 'stage': 'not-started', 'binding': binding,
                    'profileProbePath': str(profile), 'profileObservation': None,
-                   'inputs': [], 'explorerAdmission': None,
+                   'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1147,8 +1195,10 @@ Stage 'startup-ready'
         observed = _preflight_observation(receipt, initial)
         profile_facts = observed.get('profileObservation') if isinstance(observed, dict) else None
         explorer = observed.get('explorerAdmission') if isinstance(observed, dict) else None
+        shell = observed.get('desktopShell') if isinstance(observed, dict) else None
         if (code != 0 or 'failure' in facts or not _profile(profile_facts)
                 or profile_facts.get('disposition') != 'empty'
+                or not _shell_facts(shell) or shell['shellPresent'] is not True or shell['identityVerified'] is not True
                 or observed['stage'] != 'startup-ready' or not _explorer_facts(explorer)
                 or explorer['inputStatus'] != 'sent' or explorer['admitted'] is not True
                 or explorer['observations'] < 1 or explorer['explorerForegroundObservations'] < 1
@@ -1164,6 +1214,7 @@ Stage 'startup-ready'
             'uninitializedProfileReaderVerified': True, 'profileProbe': profile_facts,
             'profileProbeNormalization': normalization,
             'desktopInputVerified': True, 'explorerAdmission': explorer,
+            'desktopShell': shell,
             'explorerWindowRetainedForGuestTeardown': True,
             "fileBindingsVerified": True, "helperDiagnostics": facts,
             "scope": "shared startup/owned-file/directory checks and one guarded Win+E opening Explorer before install; "

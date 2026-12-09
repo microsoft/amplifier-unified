@@ -976,9 +976,15 @@ def preflight_input(**change):
             'foregroundStart': '12345', 'foregroundHwnd': 73, 'count': 4, **change}
 
 
+def desktop_shell(**change):
+    return {'shellPresent': True, 'identityVerified': True, 'shellIsExplorer': True,
+            'foregroundIsShell': False, 'pointerSize': 8, 'inputSize': 40,
+            'keySize': 24, 'mouseSize': 32, **change}
+
+
 def preflight_ready(value, **change):
     return {**value, 'stage': 'startup-ready', 'inputs': [preflight_input()],
-            'explorerAdmission': explorer_admission(), **change}
+            'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(), **change}
 
 
 def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
@@ -1015,7 +1021,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
                          'identityPreserved': True}
         assert initial == {"schema": 1, "stage": "not-started",
                            "binding": binding,
-                           'inputs': [], 'explorerAdmission': None,
+                           'inputs': [], 'explorerAdmission': None, 'desktopShell': None,
                            'profileProbePath': str(profile_probe), 'profileObservation': None,
                            'profileProbeNormalization': normalization,
                            "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
@@ -1029,7 +1035,7 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert program.index(entry.STARTUP) < program.index(entry.OBSERVATIONS) < program.index("Stage 'startup-ready'")
         assert set(re.findall(r"^function (\w+)\b", entry.OBSERVATIONS, re.MULTILINE)) == {
             "Refuse", "Need", "SamePath", "Desktop", "Identity", "SameIdentity", "Foreground", "PrepareShell", "ShellWindows",
-            "BoundFiles"}
+            "BoundFiles", "ObserveDesktopShell"}
         assert "ParseInput($source.script" in program
         assert "ParseInput($source.backgroundScript" in program
         assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
@@ -1058,7 +1064,8 @@ def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", st
         assert len(re.findall(r'\]::SendInput\(', program)) == 1
         assert not re.search(r"function (?:Launch|Quit|Workspace|Registration|NativeProcesses)\b", program)
         assert "OpenExplorer 'preflight'" in observations
-        assert observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,') < observations.index("OpenExplorer 'preflight'")
+        assert (observations.index('[EntryInput]::UninitializedProfile($r.profileProbePath,')
+                < observations.index('ObserveDesktopShell') < observations.index("OpenExplorer 'preflight'"))
         assert observations.index('BoundFiles') < observations.index("OpenExplorer 'preflight'")
         assert not re.search(r'SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|SetWindowPos|'
                              r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', program)
@@ -1095,7 +1102,7 @@ def test_preflight_requires_one_shared_guarded_explorer_admission_before_install
                       'workspaceScriptSha256': hashlib.sha256(entry.WORKSPACE_SCRIPT.encode()).hexdigest(),
                       "startupAndReceiptVerified": True, "desktopAndShellVerified": True,
                       'desktopInputVerified': True, 'explorerWindowRetainedForGuestTeardown': True,
-                      'explorerAdmission': explorer_admission(),
+                      'explorerAdmission': explorer_admission(), 'desktopShell': desktop_shell(),
                       "fileBindingsVerified": True,
                       'uninitializedProfileReaderVerified': True,
                       'profileProbe': uninitialized_profile(empty=True),
@@ -1122,6 +1129,101 @@ def test_preflight_refuses_non_hosted_input_before_scratch_or_helper(entry, path
     with pytest.raises(RuntimeError):
         entry.preflight()
     assert not paths[3].exists()
+
+
+@pytest.mark.parametrize('shell_is_explorer,foreground_is_shell', [(False, False), (False, True), (True, True)])
+def test_preflight_shell_identity_does_not_require_explorer_or_shell_foreground(
+        entry, paths, monkeypatch, shell_is_explorer, foreground_is_shell):
+    facts = desktop_shell(shellIsExplorer=shell_is_explorer, foregroundIsShell=foreground_is_shell)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
+    result = entry.preflight()
+    assert result['ok'] and result['desktopShell'] == facts
+    assert result['explorerAdmission']['admitted'] is True
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('facts', [
+    desktop_shell(shellPresent=None, identityVerified=False, shellIsExplorer=None, foregroundIsShell=None),
+    desktop_shell(shellPresent=False, identityVerified=False, shellIsExplorer=None, foregroundIsShell=None),
+    desktop_shell(shellPresent=True, identityVerified=False, shellIsExplorer=None, foregroundIsShell=None),
+    desktop_shell(shellIsExplorer=False, foregroundIsShell=True),
+    desktop_shell(pointerSize=4, inputSize=28, keySize=16, mouseSize=24),
+])
+def test_closed_desktop_shell_facts_keep_unknown_absent_and_verified_distinct(entry, facts):
+    assert entry._shell_facts(facts)
+    result = entry._closed_diagnostics({'desktopShell': facts, 'message': 'PRIVATE'})
+    assert result == {'desktopShell': facts}
+    assert result['desktopShell'] is not facts
+
+
+@pytest.mark.parametrize('change', [
+    {'shellPresent': 1}, {'identityVerified': None}, {'identityVerified': 1},
+    {'shellIsExplorer': 'PRIVATE'}, {'foregroundIsShell': {}}, {'pointerSize': 16},
+    {'pointerSize': True}, {'inputSize': 0}, {'keySize': 65536}, {'mouseSize': -1},
+    {'mouseSize': True}, {'inputSize': '40'}, {'image': 'PRIVATE path'},
+    {'shellPresent': False}, {'shellPresent': None}, {'shellIsExplorer': None}, {'foregroundIsShell': None},
+])
+def test_closed_desktop_shell_facts_refuse_arbitrary_or_unbounded_values(entry, change):
+    facts = desktop_shell(**change)
+    assert not entry._shell_facts(facts)
+    assert entry._closed_diagnostics({'desktopShell': facts}) == {}
+
+
+@pytest.mark.parametrize('field', tuple(desktop_shell()))
+def test_closed_desktop_shell_facts_require_all_fixed_fields(entry, field):
+    facts = desktop_shell()
+    del facts[field]
+    assert not entry._shell_facts(facts)
+    assert entry._closed_diagnostics({'desktopShell': facts}) == {}
+
+
+@pytest.mark.parametrize('shell_present,stage', [(None, 'shell-window'), (False, 'shell-window'),
+                                                (True, 'shell-process')])
+def test_preflight_shell_refusal_retains_partial_facts_before_any_input(
+        entry, paths, monkeypatch, shell_present, stage):
+    facts = desktop_shell(shellPresent=shell_present, identityVerified=False,
+                          shellIsExplorer=None, foregroundIsShell=None)
+    observed = []
+    def refused(value):
+        assert value['inputs'] == [] and value['explorerAdmission'] is None
+        observed.append(value)
+        return {**value, 'desktopShell': facts}
+    calls = fake_preflight(entry, paths, monkeypatch, refused, code=1, stdout=diagnostic(stage=stage))
+    with pytest.raises(entry.PreflightFailure) as error:
+        entry.preflight()
+    report = entry.preflight_failure(error.value)
+    assert report['desktopShell'] == facts and report['failure']['stage'] == stage
+    assert 'explorerAdmission' not in report
+    assert len(calls) == len(observed) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][8]).parent.exists()
+
+
+@pytest.mark.parametrize('facts', [
+    None,
+    desktop_shell(shellPresent=None, identityVerified=False, shellIsExplorer=None, foregroundIsShell=None),
+    desktop_shell(shellPresent=False, identityVerified=False, shellIsExplorer=None, foregroundIsShell=None),
+    desktop_shell(identityVerified=False),
+])
+def test_ready_preflight_cannot_pass_without_present_verified_shell(entry, paths, monkeypatch, facts):
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(value, desktopShell=facts))
+    with pytest.raises(entry.PreflightFailure):
+        entry.preflight()
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+def test_shell_observation_binds_existing_identity_twice_without_start_or_input(entry):
+    # This source-boundary check does not establish an actual native shell.
+    shell = entry.OBSERVATIONS.split('function ObserveDesktopShell {', 1)[1]
+    assert shell.count('[EntryInput]::GetShellWindow()') == 2
+    assert shell.count('Identity $id') == 2
+    assert "'desktop-shell-absent'" in shell and "'desktop-shell-changed'" in shell
+    assert "SameIdentity (Identity $id) $owner" in shell
+    assert "($foreground.hwnd -eq $hwnd) -and (SameIdentity $foreground $owner)" in shell
+    assert shell.index("'desktop-shell-changed'") < shell.index('$r.desktopShell.identityVerified=$true')
+    assert 'Need ($r.desktopShell.shellIsExplorer)' not in shell
+    assert not re.search(r'SendInput|SetForegroundWindow|AllowSetForegroundWindow|AttachThreadInput|'
+                         r'ShellExecute|Start-Process|Process\.Start|\.Kill\(|Stop-Process', shell)
+    assert 'GetShellWindow();' in entry.STARTUP
 
 
 @pytest.mark.parametrize('phase', ['preflight', 'first', 'warm', 'synthetic'])
