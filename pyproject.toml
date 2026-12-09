@@ -20,7 +20,7 @@ dependencies = [
     "tinycss2>=1.4,<2",
     "tzdata; sys_platform == 'win32'",
     "pyyaml>=6.0.3,<7",
-    "filelock>=4.2.1,<5",
+    "filelock>=4.3.3,<5",
     "qrcode>=8.2,<9",
     "Pillow>=13,<14",
     "watchfiles>=1.1,<2",

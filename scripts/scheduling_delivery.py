@@ -137,6 +137,12 @@ def verify(root, *, component="scheduling"):
             if embedded not in required:
                 raise ValueError("Portability must retain its exact worktrees requirement")
             required.remove(embedded)
+    # These reviewed component bounds allow Unified's stronger security floor.
+    # Keep their published metadata intact; only the host comparison changes.
+    prior_filelock = requirement_key("filelock>=4.2.1,<5")
+    if component in {"worktrees", "portability"} and prior_filelock in required:
+        required.remove(prior_filelock)
+        required.add(requirement_key("filelock>=4.3.3,<5"))
     if not required <= declared:
         raise ValueError("Unified omits a selected component runtime requirement")
     return record
