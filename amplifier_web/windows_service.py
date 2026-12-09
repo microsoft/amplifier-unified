@@ -399,13 +399,17 @@ try { [Console]::Error.WriteLine('amplifier-scheduler:streams-ready') } catch {}
 try {
     $request = [Console]::In.ReadToEnd()
     try { [Console]::Error.WriteLine('amplifier-scheduler:input-read') } catch {}
-    $p = $request | ConvertFrom-Json
+    # Use the Utility module shipped with this PowerShell, independent of
+    # module-discovery paths inherited through another PowerShell or Python.
+    $null = Microsoft.PowerShell.Core\Import-Module -Name "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" -ErrorAction Stop
+    try { [Console]::Error.WriteLine('amplifier-scheduler:utility-loaded') } catch {}
+    $p = $request | Microsoft.PowerShell.Utility\ConvertFrom-Json
     try { [Console]::Error.WriteLine('amplifier-scheduler:input-decoded') } catch {}
     if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne $p.sid) {
         throw 'Owner SID mismatch'
     }
     try { [Console]::Error.WriteLine('amplifier-scheduler:owner-verified') } catch {}
-    $scheduler = New-Object -ComObject 'Schedule.Service'
+    $scheduler = Microsoft.PowerShell.Utility\New-Object -ComObject 'Schedule.Service'
     try { [Console]::Error.WriteLine('amplifier-scheduler:com-created') } catch {}
     $scheduler.Connect()
     try { [Console]::Error.WriteLine('amplifier-scheduler:connected') } catch {}
@@ -466,19 +470,20 @@ try {
           lastResult=$lastResult; instances=$instanceCount}
     }
     try { [Console]::Error.WriteLine('amplifier-scheduler:snapshot-complete') } catch {}
-    $snapshot | ConvertTo-Json -Compress
+    $snapshot | Microsoft.PowerShell.Utility\ConvertTo-Json -Compress
     try { [Console]::Error.WriteLine('amplifier-scheduler:serialized') } catch {}
 } catch {
-    # No localized/secret-bearing error dump on the protocol channel.
-    @{error='Task Scheduler operation failed; policy, identity or definition needs attention';
-      hresult=$_.Exception.HResult} | ConvertTo-Json -Compress
+    # This closed receipt must also work when the Utility import failed.
+    # Never resolve its serializer again or include localized/private errors.
+    $hresult = ([int]$_.Exception.HResult).ToString([Globalization.CultureInfo]::InvariantCulture)
+    [Console]::Out.WriteLine('{"error":"Task Scheduler operation failed; policy, identity or definition needs attention","hresult":' + $hresult + '}')
     exit 1
 }
 """
 
 
 _SCHEDULER_PROGRESS_STAGES = (
-    "entered", "streams-ready", "input-read", "input-decoded", "owner-verified",
+    "entered", "streams-ready", "input-read", "utility-loaded", "input-decoded", "owner-verified",
     "com-created", "connected", "folder-read", "task-read", "xml-read", "state-read",
     "last-result-read", "instances-read", "snapshot-complete", "serialized",
 )

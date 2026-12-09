@@ -830,11 +830,11 @@ def test_bridge_uses_static_encoded_script_and_json_stdin_not_interpolation(monk
 
 def test_scheduler_script_progress_is_fixed_guarded_stderr_at_existing_boundaries():
     stages = (
-        "entered", "streams-ready", "input-read", "input-decoded", "owner-verified",
+        "entered", "streams-ready", "input-read", "utility-loaded", "input-decoded", "owner-verified",
         "com-created", "connected", "folder-read", "task-read", "xml-read", "state-read",
         "last-result-read", "instances-read", "snapshot-complete", "serialized",
     )
-    lines = [line.strip() for line in service._SCRIPT.splitlines() if "WriteLine" in line]
+    lines = [line.strip() for line in service._SCRIPT.splitlines() if "Error.WriteLine" in line]
     assert lines == [
         "try { [Console]::Error.WriteLine('amplifier-scheduler:" + stage + "') } catch {}"
         for stage in stages
@@ -845,9 +845,10 @@ def test_scheduler_script_progress_is_fixed_guarded_stderr_at_existing_boundarie
         "amplifier-scheduler:entered", "[Console]::InputEncoding =",
         "[Console]::OutputEncoding =", "amplifier-scheduler:streams-ready",
         "$request = [Console]::In.ReadToEnd()", "amplifier-scheduler:input-read",
-        "$p = $request | ConvertFrom-Json",
+        "Microsoft.PowerShell.Core\\Import-Module", "amplifier-scheduler:utility-loaded",
+        "$p = $request | Microsoft.PowerShell.Utility\\ConvertFrom-Json",
         "amplifier-scheduler:input-decoded", "throw 'Owner SID mismatch'",
-        "amplifier-scheduler:owner-verified", "New-Object -ComObject 'Schedule.Service'",
+        "amplifier-scheduler:owner-verified", "Microsoft.PowerShell.Utility\\New-Object -ComObject 'Schedule.Service'",
         "amplifier-scheduler:com-created", "$scheduler.Connect()",
         "amplifier-scheduler:connected", "$scheduler.GetFolder('\\')",
         "amplifier-scheduler:folder-read", "$folder.GetTask($p.name)",
@@ -856,7 +857,7 @@ def test_scheduler_script_progress_is_fixed_guarded_stderr_at_existing_boundarie
         "$taskState = [int]$task.State", "amplifier-scheduler:state-read",
         "$lastResult = [long]$task.LastTaskResult", "amplifier-scheduler:last-result-read",
         "$instanceCount = [int]($task.GetInstances(0).Count)", "amplifier-scheduler:instances-read",
-        "amplifier-scheduler:snapshot-complete", "$snapshot | ConvertTo-Json -Compress",
+        "amplifier-scheduler:snapshot-complete", "$snapshot | Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress",
         "amplifier-scheduler:serialized",
     )
     positions = [service._SCRIPT.index(boundary) for boundary in boundaries]
@@ -869,6 +870,36 @@ def test_scheduler_script_progress_is_fixed_guarded_stderr_at_existing_boundarie
         assert snapshot.count(expression) == 1
     capture = "\r\n".join("amplifier-scheduler:" + stage for stage in stages) + "\r\n"
     assert service._scheduler_progress(capture) == stages
+
+
+def test_scheduler_imports_only_its_own_utility_manifest_without_path_search_or_environment_changes():
+    assert (r'$null = Microsoft.PowerShell.Core\Import-Module -Name '
+            r'"$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1" '
+            '-ErrorAction Stop') in service._SCRIPT
+    assert service._SCRIPT.count("Import-Module") == 1
+    for command in ("ConvertFrom-Json", "ConvertTo-Json", "New-Object"):
+        assert service._SCRIPT.count(command) == 1
+        assert "Microsoft.PowerShell.Utility\\" + command in service._SCRIPT
+    assert "$Env:" not in service._SCRIPT and "$env:" not in service._SCRIPT
+    assert "PSModuleAutoLoadingPreference" not in service._SCRIPT
+
+
+@pytest.mark.parametrize("hresult", [-2147024894, -2147467259, 0, 2147483647])
+def test_scheduler_import_failure_receipt_is_fixed_json_without_utility_dependency(hresult):
+    failure = service._SCRIPT.rsplit("} catch {", 1)[1].strip()
+    prefix = ('{"error":"Task Scheduler operation failed; policy, identity or definition '
+              'needs attention","hresult":')
+    assert failure == (
+        '# This closed receipt must also work when the Utility import failed.\n'
+        '    # Never resolve its serializer again or include localized/private errors.\n'
+        '    $hresult = ([int]$_.Exception.HResult).ToString([Globalization.CultureInfo]::InvariantCulture)\n'
+        "    [Console]::Out.WriteLine('" + prefix + "' + $hresult + '}')\n"
+        '    exit 1\n}'
+    )
+    assert json.loads(prefix + str(hresult) + "}") == {
+        "error": "Task Scheduler operation failed; policy, identity or definition needs attention",
+        "hresult": hresult,
+    }
 
 
 @pytest.mark.parametrize("as_text", [False, True])
