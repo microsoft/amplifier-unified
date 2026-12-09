@@ -10,11 +10,31 @@ from amplifier_web.update_blockers import blockers
 def test_background_worker_links_parent_and_blocked_task_is_not_active():
     service = SimpleNamespace(state={'sessions': [
         {'id': 'parent', 'title': 'My chat', 'status': 'idle', 'task': {'status': 'blocked'}},
-        {'id': 'worker', 'parentId': 'parent', 'status': 'working'}]})
+        {'id': 'worker', 'parentId': 'parent', 'sessionKind': 'worker', 'status': 'working'}]})
     assert blockers(service) == [{'kind': 'conversation', 'label': 'Conversation work is running or finishing',
                                    'sessionId': 'parent', 'title': 'My chat'}]
     service.state['sessions'][1]['status'] = 'idle'
     assert blockers(service) == []
+
+
+@pytest.mark.parametrize('classification,target', [
+    ({'sessionKind': 'root', 'nativeParentId': 'parent'}, 'fork'),
+    ({'forkTranscript': {'sourceSessionId': 'parent'}}, 'fork'),
+    ({}, 'fork'),  # A UI parent link alone is fork lineage.
+    ({'sessionKind': 'worker', 'nativeParentId': 'parent'}, 'parent'),
+    ({'nativeParentId': 'parent'}, 'parent'),
+])
+def test_operation_warning_links_independent_fork_or_delegated_parent(classification, target):
+    service = SimpleNamespace(
+        state={'sessions': [
+            {'id': 'parent', 'title': 'Completed parent', 'status': 'idle'},
+            {'id': 'fork', 'title': 'Independent fork', 'parentId': 'parent',
+             'status': 'idle', **classification}]},
+        operations=SimpleNamespace(active_session_ids=lambda **kwargs: {'fork'}))
+    rows = blockers(service, app_replacement=True)
+    assert rows == [{'kind': 'operation', 'label': 'Background command or computation has not finished',
+                     'sessionId': target,
+                     'title': 'Independent fork' if target == 'fork' else 'Completed parent'}]
 
 
 def test_persistent_idle_worker_and_nonchat_activity_are_explicit():
@@ -42,19 +62,48 @@ def legacy_service():
                                 stopped_boundary=lambda: None))
 
 
-def test_legacy_hold_global_wait_is_not_attributed_to_old_chat():
-    """Old-code falsifier: the old gate calls this 'settings are being applied'."""
+@pytest.mark.parametrize('identified', [False, True])
+def test_runtime_wait_has_one_explanation_and_keeps_private_configuration_hold(identified):
+    from amplifier_web.update_blockers import assess
+    service = legacy_service()
+    calls = []
+    service.runtime.has_pending_operations = lambda: calls.append('runtime') or True
+    service.runtime.pending_session_ids = lambda: ['other-chat'] if identified else []
+    service.state['sessions'].append({'id': 'other-chat', 'title': 'Other work', 'status': 'idle'})
+    observed = assess(service, session_id='old-chat')
+    assert calls == ['runtime']
+    rows = observed['blockers']
+    assert len(rows) == 1 and rows[0]['kind'] == 'runtime'
+    assert rows[0].get('sessionId') == ('other-chat' if identified else None)
+    hold = observed['selectedHold']
+    assert hold['reasonCode'] == 'runtime-operations-pending'
+    assert hold['scope'] == 'global' and not hold['quiescent']
+    detail = observed['observation']
+    assert detail['blocked'] and detail['configurationHoldCount'] == 1
+    assert detail['configurationReasonCounts'] == {'runtime-operations-pending': 1}
+    assert detail['configurationHolds'][0]['reasonCode'] == hold['reasonCode']
+
+
+def test_preparation_without_pending_runtime_sample_keeps_its_configuration_blocker():
+    service = legacy_service()
+    service.runtime._preparations['old-chat'] = object()
+    rows = blockers(service)
+    assert len(rows) == 1 and rows[0]['kind'] == 'configuration'
+    assert rows[0]['reasonCode'] == 'runtime-operations-pending'
+
+
+@pytest.mark.parametrize('kind', ['lock', 'task'])
+def test_pending_runtime_does_not_hide_independent_configuration_activity(kind):
     service = legacy_service()
     service.runtime.has_pending_operations = lambda: True
-    service.runtime.pending_session_ids = lambda: ['other-chat']
-    service.state['sessions'].append({'id': 'other-chat', 'title': 'Other work', 'status': 'idle'})
+    if kind == 'lock':
+        service.management.lock.locked = lambda: True
+    else:
+        service.management.pending_config_tasks['old-chat'] = SimpleNamespace(done=lambda: False)
     rows = blockers(service)
-    runtime = next(row for row in rows if row['kind'] == 'runtime')
-    hold = next(row for row in rows if row['kind'] == 'configuration')
-    assert runtime['sessionId'] == 'other-chat'
-    assert hold.get('reasonCode') == 'runtime-operations-pending', rows
-    assert hold['scope'] == 'global' and 'sessionId' not in hold
-    assert 'being applied' not in hold['label']
+    assert [row['kind'] for row in rows] == ['runtime', 'configuration']
+    assert rows[1]['reasonCode'] == (
+        'management-lock-held' if kind == 'lock' else 'configuration-task-pending')
 
 
 def test_configuration_gate_depends_on_activity_not_saved_recovery():

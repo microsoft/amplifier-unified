@@ -195,12 +195,19 @@ Current attention asks whether an earlier attempt still affects today's work.
 After an ordinary check confirms the running app, a failed preparation for a
 different app revision is history: `candidate-*` and the pre-replacement
 validation phases never changed the serving installation. They need no surviving
-drain or fabricated restart receipt. A generic background failure does not prove
-that boundary; its exact maintenance owner's terminal withdrawal does. Neither
-rule calls the failed attempt successful or removes its diagnostics. Current
-targets, interrupted or uncertain replacement outcomes, and component problems
-keep their existing precedence. Normal host shutdown ends the update loop; its
-typed closed-admission refusal is not a new update failure.
+drain or fabricated restart receipt. A generic background failure alone does not
+prove what changed; any current replacement or continuation retains its own
+ownership fence. No earlier attempt becomes successful or loses its diagnostics.
+Current targets, interrupted or uncertain replacement outcomes, and component
+problems keep their existing precedence. Normal host shutdown ends the update
+loop; its typed closed-admission refusal is not a new update failure.
+
+App replacement also separates an earlier command or computation's unknown outcome
+from its current dependency. The existing [operation owner](../OPERATIONS.md#truthful-completion-and-limitations)
+checks current activity and retains exact native writer exclusions through
+replacement; it needs no historical runtime-end marker. Live or uncertain current
+activity still blocks. The original operation remains unknown in its log and
+history, with no replay, invented completion or acknowledgment task for the person.
 
 The adapter binds either an immutable qualified component generation or the exact
 installed package. Package identity comes from the existing application-generation

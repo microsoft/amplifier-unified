@@ -178,45 +178,55 @@ async def test_ended_dependency_final_admission_rechecks_after_candidate_awaits(
     assert journal_bytes(app) == saved
 
 
-async def test_bound_original_requires_its_own_end_not_successor(replacement_state, native_dependency):
+async def test_current_writer_blocks_even_when_another_owner_ended(replacement_state, native_dependency):
     app = replacement_state
     sid = app._session()['id']
     await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
+    native_dependency.workers[sid] = {'runtimeOwnerId': 'original'}
     app.operations.interrupted(sid, runtime_owner_id='successor')
-    assert not await reconcile_replacement(app)
-    assert 'hostLifecycleRelease' not in app.operations.status(sid, 'p1')
-    app.operations.interrupted(sid, runtime_owner_id='original')
     saved = journal_bytes(app)
-    assert app.operations.status(sid, 'p1')['hostLifecycleRelease'] == {
-        'runtimeOwnerId': 'original', 'kind': 'runtime-observer-ended'}
-    assert await reconcile_replacement(app)
-    assert app.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
-    assert journal_bytes(app) == saved
-    await app.operations.close()
-    app.operations = Operations(app)
-    assert app.update_manager.app_busy()  # Restart must reacquire native exclusion.
-    assert await reconcile_replacement(app)
-    assert journal_bytes(app) == saved
-
-
-async def test_host_reopen_without_owner_end_cannot_release_app_dependency(
-        replacement_state, native_dependency):
-    app = replacement_state
-    sid = app._session()['id']
-    await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
-    await app.operations.observe(sid, sid, output(), runtime_owner_id='original')
-    await app.operations.close()
-    app.operations = Operations(app)
     status = app.operations.status(sid, 'p1')
+    assert status['state'] == 'outcome_unknown' and 'hostLifecycleRelease' not in status
+    assert not await reconcile_replacement(app)
+    native_dependency.workers.pop(sid)
+    # The current writer's absence releases the app dependency, without claiming
+    # that the original command completed or adopting a successor's receipt.
+    assert await reconcile_replacement(app)
+    assert app.operations.status(sid, 'p1') == status
+    assert journal_bytes(app) == saved
+    await app.operations.close()
+    app.operations = Operations(app)
+    assert app.update_manager.app_busy()  # Reopening must reacquire native exclusion.
+    assert await reconcile_replacement(app)
+    assert journal_bytes(app) == saved
+
+
+@pytest.mark.parametrize('session_kind', ['root', 'worker'])
+async def test_recovered_unknown_child_releases_only_current_app_dependency(
+        replacement_state, native_dependency, session_kind):
+    app = replacement_state
+    parent = await legacy_ended(app)
+    await app.dispatch('session.create', {'title': 'Historical background task'})
+    child = app._session()
+    child.update(parentId=parent, sessionKind=session_kind, status='idle')
+    sid = child['id']
+    await app.operations.observe(sid, sid, event('child-op'))
+    await app.operations.observe(sid, sid, output('child-op'))
+    await app.operations.close()
+    app.operations = Operations(app)
+    status = app.operations.status(sid, 'child-op')
     saved = journal_bytes(app)
     assert status['state'] == 'outcome_unknown' and status['returncode'] is None
+    assert status['interruptionReason'] == 'The host restarted; work was not replayed.'
     assert not status['controlAvailable'] and 'hostLifecycleRelease' not in status
-    assert not await reconcile_replacement(app)
-    assert app.operations.app_dependency_holds() == {}
-    assert app.operations.active_session_ids(app_replacement=True) == {sid}
-    assert app.operations.active_session_ids() == {sid}
-    assert app.update_manager.app_busy() and app.update_manager.busy()
-    assert app.operations.status(sid, 'p1') == status
+    # A root fork keeps its own navigation; a true worker points at its parent.
+    blockers = [row for row in app.update_manager.app_blockers() if row['kind'] == 'operation']
+    assert {row['sessionId'] for row in blockers} == ({parent, sid} if session_kind == 'root' else {parent})
+    assert await reconcile_replacement(app)
+    assert app.operations.active_session_ids(app_replacement=True) == set()
+    assert app.operations.active_session_ids() == {parent, sid}
+    assert not app.update_manager.app_busy() and app.update_manager.busy()
+    assert app.operations.status(sid, 'child-op') == status
     assert journal_bytes(app) == saved
 
 
@@ -392,43 +402,48 @@ async def test_missing_start_and_failed_observation_never_infer_completion(prepa
     assert not app.update_manager.app_busy()
 
 
-async def test_real_detached_process_survives_host_journal_reopen_until_its_final_event(prepared):
-    BashTool = pytest.importorskip('amplifier_module_tool_bash').BashTool
-    app = prepared
+async def test_current_native_writer_survives_journal_reopen_then_releases_app_dependency(
+        replacement_state, native_dependency):
+    app = replacement_state
     sid = app._session()['id']
-    app._session()['status'] = 'ready'
-    app.runtime.has_pending_operations = lambda: False
-    tool = BashTool({'managed_processes': True, 'managed_stdin': True, 'safety_profile': 'unrestricted'})
-    tool._processes.observer = lambda: lambda value: app.operations.observe(
-        sid, sid, value, runtime_owner_id='original-runtime')
+    original_native = 'detached-original'
+    # This independent process retains the actual native writer lock. Reopening
+    # the operation journal neither terminates it nor proves that it ended.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-u', '-c',
+        "from amplifier_foundation.session import SharedSessionStore\n"
+        "import sys\n"
+        "held = SharedSessionStore(sys.argv[1], sys.argv[2]).acquire(app='detached-native-writer')\n"
+        "try:\n"
+        "    print('writer-held', flush=True)\n"
+        "    sys.stdin.readline()\n"
+        "finally:\n"
+        "    held.release()\n",
+        app._session()['workspace'], original_native,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
-        command = f'{shlex.quote(sys.executable)} -u -c ' + shlex.quote('import sys; sys.stdin.readline()')
-        result = await tool.execute({'action': 'start', 'command': command})
-        assert result.success
-        identity = result.output['process_id']
-        before = list(app.operations.journal.db.execute('SELECT * FROM operation_events'))
+        assert await asyncio.wait_for(process.stdout.readline(), 10) == b'writer-held\n'
+        await app.operations.observe(sid, original_native, event(), runtime_owner_id='original-runtime')
+        await app.operations.observe(sid, original_native, output(), runtime_owner_id='original-runtime')
         await app.operations.close()
         app.operations = Operations(app)
-        assert app.operations.journal.status(sid, identity)['state'] == 'outcome_unknown'
-        assert app.operations.active_session_ids() == {sid}
-        await wait(app)
-        assert not await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
-        # An authenticated successor process ending does not own the original
-        # command; even a real containment proof for it cannot clear that work.
-        app.operations.interrupted(sid, runtime_owner_id='successor-runtime', owned_operations_released=True)
-        assert app.update_manager.app_busy()
-        assert list(app.operations.journal.db.execute('SELECT * FROM operation_events')) == before
-        await tool.execute({'action': 'write', 'process_id': identity, 'stdin': 'finish\n'})
-        async with asyncio.timeout(5):
-            while app.operations.active_session_ids():
-                changed = app.operations.changed
-                if app.operations.active_session_ids():
-                    await changed.wait()
-        assert app.operations.journal.status(sid, identity)['returncode'] == 0
-        assert await update_drain.prepare(app.update_manager, app.state['updates']['pendingApp'])
-        assert not app.runtime.sent and not app.runtime.stopped
+        status = app.operations.status(sid, 'p1')
+        saved = journal_bytes(app)
+        assert status['state'] == 'outcome_unknown' and not status['controlAvailable']
+        assert process.returncode is None
+        assert not await reconcile_replacement(app)
+        assert app.operations.active_session_ids(app_replacement=True) == {sid}
+        process.stdin.write(b'finish\n')
+        await process.stdin.drain()
+        assert await asyncio.wait_for(process.wait(), 10) == 0
+        assert await reconcile_replacement(app)
+        assert not app.update_manager.app_busy() and app.update_manager.busy()
+        assert app.operations.status(sid, 'p1') == status  # No invented final event.
+        assert journal_bytes(app) == saved
     finally:
-        await tool.close()
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
 
 
 async def test_containment_release_is_bound_to_host_owner_and_preserves_unknown_evidence(prepared):

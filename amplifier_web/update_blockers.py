@@ -4,6 +4,7 @@ import hashlib
 import time
 
 from .execution_working_set import current as current_execution
+from .session_navigation import is_top_level
 
 
 def app_replacement_wait(state):
@@ -179,7 +180,7 @@ def assess(service, *, session_id=None, app_replacement=False):
 
     def add(kind, label, sid=None, **detail):
         session = sessions.get(sid, {})
-        target = session.get('parentId') or sid
+        target = sid if is_top_level(session) else session.get('parentId') or sid
         parent = sessions.get(target, session)
         row = {'kind': kind, 'label': label, **detail}
         if target:
@@ -242,7 +243,11 @@ def assess(service, *, session_id=None, app_replacement=False):
                 add('checkout-handoff', 'Checkout handoff needs inspection; restarting will not resolve it', sid)
             else:
                 hold = _settings_hold(service, session, activity=activity)
-                if not hold['quiescent']:
+                # The sampled runtime already has its public reason. Keep this
+                # configuration observation below without another warning/count.
+                if not hold['quiescent'] and not (
+                        runtime_observation == 'pending' and hold['scope'] == 'global'
+                        and hold['reasonCode'] == 'runtime-operations-pending'):
                     add('configuration', hold['label'], sid if hold['scope'] == 'session' else None,
                         reasonCode=hold['reasonCode'], scope=hold['scope'])
             hold_count += 1

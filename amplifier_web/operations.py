@@ -15,10 +15,7 @@ from amplifier_operations.journal import ACTIVE, SETTLED
 from .errors import AppError
 
 
-# These are the existing host-owned interruption records, including an observer
-# that finished writing after its runtime ended. A host restart alone is not one.
 RUNTIME_ENDED = "The owning runtime ended; outcome was not observed and work was not replayed."
-RUNTIME_ENDED_REASONS = {RUNTIME_ENDED, "The owning runtime ended; work was not replayed."}
 
 
 def definitions():
@@ -125,7 +122,7 @@ class Operations:
         result = {}
         current = {}
         for (sid, identity), row in self._activity.items():
-            if not row.get('endedOwnerObserved'):
+            if not row.get('appWriterAbsent'):
                 continue
             if sid not in current:
                 current[sid] = self._current_dependency(sid)
@@ -138,18 +135,14 @@ class Operations:
         """Observe current native writers, never settle historical command effects.
 
         Called under the service lock at app replacement or stable settlement. The
-        original owner-ended record is necessary: a journal reopen alone can
-        leave a detached supervisor alive. Native ownership is reacquired and
-        held at final activation, across the asynchronous candidate checks.
+        retained outcome does not decide whether a writer is still present.
+        Current observers and original/current native ownership do; that ownership
+        is reacquired at final activation across asynchronous candidate checks.
         """
         candidates = {}
         for (sid, identity), row in self._activity.items():
-            owner = row.get('hostRuntimeOwnerId')
-            ended = (row.get('hostLifecycleRelease') == {
-                'runtimeOwnerId': owner, 'kind': 'runtime-observer-ended'}) if isinstance(owner, str) and owner else (
-                owner is None and row.get('interruptionReason') in RUNTIME_ENDED_REASONS)
-            if (not row.get('endedOwnerObserved') and row['state'] == 'outcome_unknown'
-                    and row.get('controlAvailable') is False and ended):
+            if (not row.get('appWriterAbsent') and row['state'] == 'outcome_unknown'
+                    and row.get('controlAvailable') is False):
                 candidates.setdefault(sid, []).append(row)
         # A maintenance pass is bounded; publications use only this projection.
         for sid, rows in list(candidates.items())[:128]:
@@ -173,7 +166,7 @@ class Operations:
                         holds.enter_context(self.service.runtime.stopped_boundary(
                             {**session, 'runtimeSessionId': native_id}))
                     for row in rows:
-                        row['endedOwnerObserved'] = True
+                        row['appWriterAbsent'] = True
             except (AppError, OSError, ValueError, KeyError, TypeError, RuntimeError):
                 continue  # Uncertain native ownership remains a current hold.
 
@@ -189,7 +182,7 @@ class Operations:
     def _activity_row(value):
         return {name: value.get(name) for name in (
             'sessionId', 'runtimeSessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease',
-            'controlAvailable', 'interruptionReason')}
+            'controlAvailable')}
 
     def _restore_activity(self, session_id=None):
         """Bounded metadata pages at startup or authenticated owner settlement."""
@@ -199,18 +192,17 @@ class Operations:
             rows = self.journal.db.execute(
                 "SELECT id, session_id, json_extract(value,'$.revision'), json_extract(value,'$.state'), "
                 "json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.hostLifecycleRelease'), "
-                "json_extract(value,'$.controlAvailable'), json_extract(value,'$.interruptionReason'), "
+                "json_extract(value,'$.controlAvailable'), "
                 "json_extract(value,'$.runtimeSessionId') "
                 "FROM operations WHERE json_extract(value,'$.state') NOT IN ('completed','failed','cancelled')"
                 + (' AND session_id=?' if session_id is not None else ''),
                 (session_id,) if session_id is not None else ())
             while page := rows.fetchmany(128):
-                for identity, sid, revision, state, owner, release, controls, reason, native in page:
+                for identity, sid, revision, state, owner, release, controls, native in page:
                     value = {'sessionId': sid, 'runtimeSessionId': native, 'revision': revision, 'state': state,
                              'hostRuntimeOwnerId': owner,
                              'hostLifecycleRelease': json.loads(release) if release else None,
-                             'controlAvailable': bool(controls) if controls is not None else None,
-                             'interruptionReason': reason}
+                             'controlAvailable': bool(controls) if controls is not None else None}
                     if not self._released(value):
                         self._activity[(sid, identity)] = value
             if session_id is not None:
