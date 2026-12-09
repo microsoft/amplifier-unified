@@ -148,9 +148,80 @@ public static class EntryInput {
   [DllImport("user32.dll",SetLastError=true)] public static extern uint SendInput(uint n, Input[] inputs, int size);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+  [DllImport("user32.dll",SetLastError=true)] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
   [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
   [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
+  [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+  [return:MarshalAs(UnmanagedType.Bool)]
+  delegate bool DesktopWindowCallback(IntPtr hwnd,IntPtr parameter);
+  [DllImport("user32.dll",SetLastError=true)]
+  [return:MarshalAs(UnmanagedType.Bool)]
+  static extern bool EnumDesktopWindows(IntPtr desktop,DesktopWindowCallback callback,IntPtr parameter);
+  [DllImport("user32.dll")]
+  [return:MarshalAs(UnmanagedType.Bool)]
+  static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("kernel32.dll")] static extern void SetLastError(uint error);
+  public sealed class DesktopWindowFacts {
+    public string state="observing", failure=null;
+    public uint targetPid;
+    public int visitedCount, targetCount, visibleTargetCount, rootTargetCount;
+    public bool complete, truncated;
+    public int? win32Error=null;
+    public long[] windows=new long[0];
+  }
+  public static DesktopWindowFacts StartWindows(IntPtr desktop,uint targetPid) {
+    if(desktop==IntPtr.Zero || targetPid==0) throw new ArgumentException();
+    var facts=new DesktopWindowFacts{targetPid=targetPid};
+    var windows=new List<long>();
+    DesktopWindowCallback visit=delegate(IntPtr hwnd,IntPtr parameter) {
+      // Never unwind an exception through the native callback. An incomplete
+      // enumeration is diagnostic only, including its partial counts.
+      try {
+        facts.visitedCount++;
+        if(facts.visitedCount>4096) {
+          facts.state="limited"; facts.failure="limit"; return false;
+        }
+        if(hwnd.ToInt64()<=0) {
+          facts.state="unreadable"; facts.failure="window-handle"; return false;
+        }
+        uint owner;
+        if(GetWindowThreadProcessId(hwnd,out owner)==0 || owner==0) {
+          facts.win32Error=Marshal.GetLastWin32Error();
+          facts.state="unreadable"; facts.failure="window-owner"; return false;
+        }
+        if(owner!=targetPid) return true;
+        facts.targetCount++;
+        if(!IsWindowVisible(hwnd)) return true;
+        facts.visibleTargetCount++;
+        var root=GetAncestor(hwnd,2);
+        if(root==IntPtr.Zero) {
+          facts.state="unreadable"; facts.failure="root-handle"; return false;
+        }
+        if(root!=hwnd) return true;
+        facts.rootTargetCount++;
+        if(windows.Count<8) windows.Add(hwnd.ToInt64());
+        else facts.truncated=true;
+        return true;
+      } catch(Exception) {
+        facts.state="unreadable"; facts.failure="callback"; facts.win32Error=null; return false;
+      }
+    };
+    try {
+      SetLastError(0);
+      bool returned=EnumDesktopWindows(desktop,visit,IntPtr.Zero);
+      int error=Marshal.GetLastWin32Error();
+      if(facts.state=="observing") {
+        if(returned) { facts.state="observed"; facts.complete=true; }
+        else { facts.state="unreadable"; facts.failure="enumeration"; facts.win32Error=error; }
+      }
+    } catch(Exception) {
+      facts.state="unreadable"; facts.failure="enumeration-call"; facts.win32Error=null;
+    } finally {
+      GC.KeepAlive(visit);
+      facts.windows=windows.ToArray();
+    }
+    return facts;
+  }
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
   [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
   [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
@@ -1116,14 +1187,20 @@ function StartTarget($foreground) {
   StartCheck 'target-package-name'
   Need ($package[1] -cmatch '^Microsoft\.Windows\.StartMenuExperienceHost_[0-9.]+_(?:arm64|x64|neutral)_[A-Za-z0-9.]*_cw5n1h2txyewy$') 'start-target-unverified'
   StartCheck 'target-windows'
-  $windows=@($root.FindAll($children,$all))
-  Need ($windows.Count -le 4096) 'start-target-unverified'
-  ObserveStartTargets $windows $target
-  $matches=@($windows | Where-Object {$_.Current.ProcessId -eq $target.pid -and (Visible $_)})
-  $r.startEntry.targetWindowCount=$matches.Count; Save
-  Need ($matches.Count -eq 1) 'start-target-not-unique'
+  # Query only the already-qualified Default input desktop, with read access.
+  # EnumWindows excludes some system-app windows; no alternate desktop/route.
+  $inputDesktop=[EntryInput]::OpenInputDesktop(0,$false,1)
+  Need ($inputDesktop -ne [IntPtr]::Zero) 'start-target-unverified'
+  try {
+    Need ([EntryInput]::Name($inputDesktop) -ceq 'Default') 'input-desktop-not-default'
+    $observed=[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid)
+  } finally { [void][EntryInput]::CloseDesktop($inputDesktop) }
+  $r.startEntry.targetWindowObservation=$observed; Save
+  Need ($observed.complete -and $observed.state -ceq 'observed') 'start-target-unverified'
+  $r.startEntry.targetWindowCount=$observed.rootTargetCount; Save
+  Need ($observed.rootTargetCount -eq 1 -and !$observed.truncated -and $observed.windows.Count -eq 1) 'start-target-not-unique'
   StartCheck 'target-window'
-  $hwnd=[long]$matches[0].Current.NativeWindowHandle; [uint32]$id=0
+  $hwnd=[long]$observed.windows[0]; [uint32]$id=0
   Need ($hwnd -gt 0 -and [EntryInput]::GetAncestor([IntPtr]$hwnd,2) -eq [IntPtr]$hwnd) 'start-target-unverified'
   [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$id)
   Need ($id -eq $target.pid) 'start-target-unverified'
@@ -1140,77 +1217,6 @@ function StartTarget($foreground) {
           $target.packageFamilyName -ceq $r.startEntry.target.packageFamilyName) 'start-target-changed'
   }
   $target
-}
-function ObserveStartTargets($windows,$target) {
-  # Reuse the selector's one shallow enumeration. These facts never select a
-  # target, substitute a provider identity, or authorize input.
-  $counts=@('uiaTargetMatches','uiaTargetEnabledMatches','uiaTargetOnscreenMatches',
-    'uiaTargetPositiveAreaMatches','uiaTargetVisibleMatches','positiveNativeHwndMatches',
-    'nativeTargetMatches','rootTargetMatches','nativeTargetRootMatches',
-    'nativeTargetVisibleRootMatches','candidateMatches')
-  $o=[pscustomobject]@{state='observing'; failedProperty=$null; targetPid=$target.pid
-    rootTotal=$windows.Count; candidatesTruncated=$false; candidates=@()}
-  foreach($key in $counts) { $o | Add-Member -NotePropertyName $key -NotePropertyValue $null }
-  $r.startEntry.targetWindowObservation=$o; Save
-  $property='provider-process'
-  try {
-    foreach($key in $counts) { $o.$key=0 }
-    foreach($node in $windows) {
-      $property='provider-process'; $c=$node.Current; $provider=$c.ProcessId
-      if($provider -lt 0) { throw [InvalidOperationException]::new() }
-      $property='control-type'; $type=$c.ControlType.Id
-      if($type -lt 50000 -or $type -ge 51000) { throw [InvalidOperationException]::new() }
-      $property='native-window'; $hwnd=[long]$c.NativeWindowHandle
-      if($hwnd -lt 0) { throw [InvalidOperationException]::new() }
-      [uint32]$nativePid=0; [uint32]$rootPid=0; [long]$top=0
-      if($hwnd -gt 0) {
-        $property='native-owner'
-        [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$hwnd,[ref]$nativePid)
-        $property='root-handle'; $top=[EntryInput]::GetAncestor([IntPtr]$hwnd,2).ToInt64()
-        if($top -lt 0) { throw [InvalidOperationException]::new() }
-        if($top -gt 0) {
-          $property='root-owner'
-          [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$top,[ref]$rootPid)
-        }
-      }
-      $property='enabled'; $enabled=$c.IsEnabled
-      $property='offscreen'; $offscreen=$c.IsOffscreen
-      $property='rectangle'; $rect=$c.BoundingRectangle
-      $area=$rect.Width -gt 0 -and $rect.Height -gt 0
-      $visible=$enabled -and !$offscreen -and $area
-      $uiaTarget=$provider -eq $target.pid
-      $nativeTarget=$hwnd -gt 0 -and $nativePid -eq $target.pid
-      $rootTarget=$top -gt 0 -and $rootPid -eq $target.pid
-      $nativeRoot=$hwnd -gt 0 -and $top -eq $hwnd
-      if($uiaTarget) {
-        $o.uiaTargetMatches++
-        if($enabled) { $o.uiaTargetEnabledMatches++ }
-        if(!$offscreen) { $o.uiaTargetOnscreenMatches++ }
-        if($area) { $o.uiaTargetPositiveAreaMatches++ }
-        if($visible) { $o.uiaTargetVisibleMatches++ }
-      }
-      if($hwnd -gt 0) { $o.positiveNativeHwndMatches++ }
-      if($nativeTarget) { $o.nativeTargetMatches++ }
-      if($rootTarget) { $o.rootTargetMatches++ }
-      if($nativeTarget -and $rootTarget -and $nativeRoot) {
-        $o.nativeTargetRootMatches++
-        if($visible) { $o.nativeTargetVisibleRootMatches++ }
-      }
-      if($uiaTarget -or $nativeTarget -or $rootTarget) {
-        $o.candidateMatches++
-        if($o.candidates.Count -lt 8) {
-          $o.candidates+=@([pscustomobject]@{uiaProcessId=$provider; controlType=$type
-            nativeHwnd=$hwnd; nativeOwnerPid=$nativePid; rootHwnd=$top; rootOwnerPid=$rootPid
-            enabled=$enabled; offscreen=$offscreen; positiveArea=$area
-            uiaTarget=$uiaTarget; nativeTarget=$nativeTarget; rootTarget=$rootTarget; nativeRoot=$nativeRoot})
-        } else { $o.candidatesTruncated=$true }
-      }
-    }
-    $o.state='observed'
-  } catch {
-    $o.state='unreadable'; $o.failedProperty=$property
-    foreach($key in $counts) { $o.$key=$null }
-  } finally { Save }
 }
 function ObserveStartControls($nodes) {
   $o=$r.startEntry.controlObservation
@@ -1914,95 +1920,38 @@ def _start_owner_observation(value):
             if value['packageStatus'] == 'packaged' else all(name is None for name in names))
 
 
-START_TARGET_WINDOW_COUNTS = (
-    'uiaTargetMatches', 'uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches',
-    'uiaTargetPositiveAreaMatches', 'uiaTargetVisibleMatches', 'positiveNativeHwndMatches',
-    'nativeTargetMatches', 'rootTargetMatches', 'nativeTargetRootMatches',
-    'nativeTargetVisibleRootMatches', 'candidateMatches')
-START_TARGET_WINDOW_FAILURES = {
-    'provider-process', 'control-type', 'native-window', 'native-owner', 'root-handle',
-    'root-owner', 'enabled', 'offscreen', 'rectangle'}
-
-
-def _start_target_windows_observation(value):
-    """Shallow UIA/native ownership diagnostics; never substitute target authority."""
+def _start_native_windows_observation(value):
+    """Only a complete exact-desktop query can count windows for selection."""
+    counts = ('visitedCount', 'targetCount', 'visibleTargetCount', 'rootTargetCount')
+    failures = {'enumeration', 'enumeration-call', 'window-handle', 'window-owner', 'root-handle', 'callback', 'limit'}
     if (not isinstance(value, dict) or set(value) != {
-            'state', 'failedProperty', 'targetPid', 'rootTotal', 'candidatesTruncated',
-            'candidates', *START_TARGET_WINDOW_COUNTS}
-            or value['state'] not in ('observing', 'observed', 'unreadable')
-            or value['failedProperty'] is not None and (not isinstance(value['failedProperty'], str)
-                or value['failedProperty'] not in START_TARGET_WINDOW_FAILURES)
+            'state', 'failure', 'targetPid', *counts, 'complete', 'truncated', 'win32Error', 'windows'}
+            or value['state'] not in ('observed', 'unreadable', 'limited')
+            or value['failure'] is not None and (not isinstance(value['failure'], str) or value['failure'] not in failures)
             or type(value['targetPid']) is not int or not 0 < value['targetPid'] < 2**32
-            or type(value['rootTotal']) is not int or not 0 <= value['rootTotal'] <= 4096
-            or any(value[k] is not None and (type(value[k]) is not int
-                or not 0 <= value[k] <= value['rootTotal']) for k in START_TARGET_WINDOW_COUNTS)
-            or type(value['candidatesTruncated']) is not bool
-            or not isinstance(value['candidates'], list)
-            or len(value['candidates']) > min(8, value['rootTotal'])):
+            or any(type(value[k]) is not int or not 0 <= value[k] <= 4097 for k in counts)
+            or type(value['complete']) is not bool or type(value['truncated']) is not bool
+            or value['win32Error'] is not None and (type(value['win32Error']) is not int
+                or not -(2**31) <= value['win32Error'] < 2**31)
+            or not isinstance(value['windows'], list) or len(value['windows']) > 8
+            or any(type(hwnd) is not int or not 0 < hwnd < 2**64 for hwnd in value['windows'])
+            or len(set(value['windows'])) != len(value['windows'])):
         return False
-    flags = ('enabled', 'offscreen', 'positiveArea', 'uiaTarget', 'nativeTarget', 'rootTarget', 'nativeRoot')
-    for candidate in value['candidates']:
-        if (not isinstance(candidate, dict) or set(candidate) != {
-                'uiaProcessId', 'controlType', 'nativeHwnd', 'nativeOwnerPid', 'rootHwnd', 'rootOwnerPid', *flags}
-                or any(type(candidate[k]) is not int or not 0 <= candidate[k] < limit for k, limit in (
-                    ('uiaProcessId', 2**32), ('nativeOwnerPid', 2**32), ('rootOwnerPid', 2**32),
-                    ('nativeHwnd', 2**64), ('rootHwnd', 2**64)))
-                or type(candidate['controlType']) is not int or not 50000 <= candidate['controlType'] < 51000
-                or any(type(candidate[k]) is not bool for k in flags)):
-            return False
-        hwnd, top = candidate['nativeHwnd'], candidate['rootHwnd']
-        if (candidate['uiaTarget'] != (candidate['uiaProcessId'] == value['targetPid'])
-                or candidate['nativeTarget'] != (hwnd > 0 and candidate['nativeOwnerPid'] == value['targetPid'])
-                or candidate['rootTarget'] != (top > 0 and candidate['rootOwnerPid'] == value['targetPid'])
-                or candidate['nativeRoot'] != (hwnd > 0 and top == hwnd)
-                or not any(candidate[k] for k in ('uiaTarget', 'nativeTarget', 'rootTarget'))
-                or hwnd == 0 and any(candidate[k] != 0 for k in ('nativeOwnerPid', 'rootHwnd', 'rootOwnerPid'))
-                or top == 0 and candidate['rootOwnerPid'] != 0):
-            return False
-    if value['state'] != 'observed':
-        if any(value[k] is not None for k in START_TARGET_WINDOW_COUNTS):
-            return False
-        if value['state'] == 'unreadable':
-            return value['failedProperty'] is not None and (
-                not value['candidatesTruncated'] or len(value['candidates']) == 8 and value['rootTotal'] > 8)
-        return value['failedProperty'] is None and not value['candidates'] and not value['candidatesTruncated']
-    if value['failedProperty'] is not None or any(value[k] is None for k in START_TARGET_WINDOW_COUNTS):
+    if (not value['rootTargetCount'] <= value['visibleTargetCount'] <= value['targetCount']
+            <= min(value['visitedCount'], 4096)
+            or len(value['windows']) != min(value['rootTargetCount'], 8)
+            or value['truncated'] != (value['rootTargetCount'] > 8)):
         return False
-    uia = value['uiaTargetMatches']
-    native = value['nativeTargetMatches']
-    roots = value['rootTargetMatches']
-    count = value['candidateMatches']
-    if (any(value[k] > uia for k in ('uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches',
-                                    'uiaTargetPositiveAreaMatches', 'uiaTargetVisibleMatches'))
-            or value['uiaTargetVisibleMatches'] > min(value[k] for k in (
-                'uiaTargetEnabledMatches', 'uiaTargetOnscreenMatches', 'uiaTargetPositiveAreaMatches'))
-            or max(native, roots) > value['positiveNativeHwndMatches']
-            or value['nativeTargetRootMatches'] > min(native, roots)
-            or value['nativeTargetVisibleRootMatches'] > value['nativeTargetRootMatches']
-            or not max(uia, native, roots) <= count <= uia + native + roots
-            or len(value['candidates']) != min(count, 8)
-            or value['candidatesTruncated'] != (count > 8)):
+    if value['state'] == 'observed':
+        return (value['complete'] and value['failure'] is None and value['win32Error'] is None
+                and value['visitedCount'] <= 4096)
+    if value['complete']:
         return False
-    observed = dict.fromkeys(START_TARGET_WINDOW_COUNTS, 0)
-    for candidate in value['candidates']:
-        visible = candidate['enabled'] and not candidate['offscreen'] and candidate['positiveArea']
-        if candidate['uiaTarget']:
-            observed['uiaTargetMatches'] += 1
-            observed['uiaTargetEnabledMatches'] += candidate['enabled']
-            observed['uiaTargetOnscreenMatches'] += not candidate['offscreen']
-            observed['uiaTargetPositiveAreaMatches'] += candidate['positiveArea']
-            observed['uiaTargetVisibleMatches'] += visible
-        observed['positiveNativeHwndMatches'] += candidate['nativeHwnd'] > 0
-        observed['nativeTargetMatches'] += candidate['nativeTarget']
-        observed['rootTargetMatches'] += candidate['rootTarget']
-        if candidate['nativeTarget'] and candidate['rootTarget'] and candidate['nativeRoot']:
-            observed['nativeTargetRootMatches'] += 1
-            observed['nativeTargetVisibleRootMatches'] += visible
-        observed['candidateMatches'] += 1
-    # Positive handles also count noncandidates, so their total may be larger.
-    return all(observed[k] <= value[k] and (value['candidatesTruncated']
-               or k == 'positiveNativeHwndMatches' or observed[k] == value[k])
-               for k in START_TARGET_WINDOW_COUNTS)
+    if value['state'] == 'limited':
+        return value['failure'] == 'limit' and value['win32Error'] is None and value['visitedCount'] == 4097
+    return (value['failure'] in failures - {'limit'} and value['visitedCount'] <= 4096
+            and (value['win32Error'] is not None if value['failure'] in {'enumeration', 'window-owner'}
+                 else value['win32Error'] is None))
 
 
 START_CONTROL_COUNTS = ('nameMatches', 'enabledMatches', 'onscreenMatches', 'positiveAreaMatches',
@@ -2106,7 +2055,7 @@ def _start_facts(value):
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
             or value['targetObservation'] is not None and not _start_owner_observation(value['targetObservation'])
-            or value['targetWindowObservation'] is not None and not _start_target_windows_observation(value['targetWindowObservation'])
+            or value['targetWindowObservation'] is not None and not _start_native_windows_observation(value['targetWindowObservation'])
             or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
             or value['pointObservation'] is not None and not _start_point_observation(value['pointObservation'])
             or any(type(value[k]) is not bool for k in flags)
@@ -2160,7 +2109,12 @@ def _start_facts(value):
             return False
     return (not value['ownerVerified'] or owner is not None) and (
         not value['targetVerified'] or value['ownerVerified'] and target is not None
-        and value['targetProcessCount'] == 1 and value['targetWindowCount'] == 1) and (
+        and value['targetProcessCount'] == 1 and value['targetWindowCount'] == 1
+        and value['targetWindowObservation'] is not None
+        and value['targetWindowObservation']['complete']
+        and value['targetWindowObservation']['targetPid'] == target['pid']
+        and value['targetWindowObservation']['rootTargetCount'] == 1
+        and value['targetWindowObservation']['windows'] == [target['hwnd']]) and (
         not value['controlVerified'] or value['targetVerified'] and control is not None and value['matches'] == 1) and (
         not value['pointOwnerVerified'] or value['controlVerified']) and (
         not value['identityRechecked'] or value['pointOwnerVerified']) and (
@@ -2281,8 +2235,8 @@ def _closed_diagnostics(value):
             'target': dict(start['target']) if start['target'] is not None else None,
             'ownerObservation': dict(start['ownerObservation']) if start['ownerObservation'] is not None else None,
             'targetObservation': dict(start['targetObservation']) if start['targetObservation'] is not None else None,
-            'targetWindowObservation': {**start['targetWindowObservation'], 'candidates': [
-                dict(c) for c in start['targetWindowObservation']['candidates']]
+            'targetWindowObservation': {**start['targetWindowObservation'],
+                'windows': list(start['targetWindowObservation']['windows'])
                 } if start['targetWindowObservation'] is not None else None,
             'controlObservation': {**start['controlObservation'], 'candidates': [
                 dict(c)
