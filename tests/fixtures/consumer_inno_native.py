@@ -409,13 +409,13 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
-        # This source candidate permits one exact opaque-control-matched Location click,
-        # then always refuses before installation/model. Preserve the one-claim
-        # boundary even if the input or its after-image is interrupted.
+        # Three fixed first-page inputs only: Location, Inking, Next. Preserve
+        # the one-claim boundary even if an input or capture is interrupted;
+        # this source always refuses before Accept/installation/model.
         account.evidence().mkdir(parents=True, exist_ok=True)
         with (account.evidence() / "inno-entry-preflight.json").open("x", encoding="utf-8") as claim:
             json.dump({"ok": False, "phase": "preflight-started",
-                       "scope": "opaque-control Location click once; no installation, app launch or model"}, claim)
+                       "scope": "observed first privacy page only; no Accept, installation, app launch or model"}, claim)
         helper = None
         try:
             helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
@@ -425,7 +425,7 @@ def prepare(args):
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
             report = {"ok": False, **failure(error),
-                      "scope": "opaque-control Location click once; no installation, app launch or model"}
+                      "scope": "observed first privacy page only; no Accept, installation, app launch or model"}
             try:
                 diagnostics = helper.preflight_failure(error) if helper is not None else None
                 if diagnostics is not None:

@@ -2983,7 +2983,7 @@ def test_entry_preflight_retains_only_helper_projected_facts_without_masking_ori
     assert raised.value is original
     report = saved["inno-entry-preflight.json"]
     assert report["ok"] is False and report["errorType"] == type(original).__name__
-    assert report["scope"] == "opaque-control Location click once; no installation, app launch or model"
+    assert report["scope"] == "observed first privacy page only; no Accept, installation, app launch or model"
     if kind == "recognized" or kind.startswith("privacy-"):
         assert report["helperDiagnostics"] == facts
     else:
