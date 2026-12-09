@@ -1193,7 +1193,12 @@ function StartTarget($foreground) {
   Need ($inputDesktop -ne [IntPtr]::Zero) 'start-target-unverified'
   try {
     Need ([EntryInput]::Name($inputDesktop) -ceq 'Default') 'input-desktop-not-default'
-    $observed=[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid)
+    # Endpoint observations diagnose timing only, never select a window. Even
+    # matching endpoints cannot establish continuous presence during the query.
+    $r.startEntry.targetWindowPointObservation=[pscustomobject]@{before=$null; after=$null}
+    $r.startEntry.targetWindowPointObservation.before=ObserveStartNativePoint $foreground
+    try { $observed=[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid) }
+    finally { $r.startEntry.targetWindowPointObservation.after=ObserveStartNativePoint $foreground }
   } finally { [void][EntryInput]::CloseDesktop($inputDesktop) }
   $r.startEntry.targetWindowObservation=$observed; Save
   Need ($observed.complete -and $observed.state -ceq 'observed') 'start-target-unverified'
@@ -1260,6 +1265,41 @@ function ObserveStartControls($nodes) {
     foreach($key in $counts) { $o.$key=$null }
   } finally { Save }
 }
+function ReadStartPointOwners($p) {
+  $hit=[EntryInput]::WindowFromPoint($p); $top=[EntryInput]::GetAncestor($hit,2)
+  [uint32]$hitPid=0; [uint32]$rootPid=0
+  [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
+  [void][EntryInput]::GetWindowThreadProcessId($top,[ref]$rootPid)
+  if($hit -eq [IntPtr]::Zero -or $top -eq [IntPtr]::Zero -or $hitPid -eq 0 -or $rootPid -eq 0) { return $null }
+  $target=Identity $hitPid; $target.hwnd=$hit.ToInt64()
+  $rootOwner=Identity $rootPid; $rootOwner.hwnd=$top.ToInt64()
+  $package=[EntryInput]::PackageIdentity($hitPid); $rootPackage=[EntryInput]::PackageIdentity($rootPid)
+  @{hit=$hit; top=$top; hitPid=$hitPid; rootPid=$rootPid
+    target=$target; rootOwner=$rootOwner; package=$package; rootPackage=$rootPackage}
+}
+function ObserveStartNativePoint($owner) {
+  # Only native identity facts at one endpoint; no UIA, selection or input.
+  $savedStage=$r.stage; $savedStartup=$script:startupStage; $savedReason=$script:reason
+  $o=[pscustomobject]@{state='unreadable'; phase='desktop'; point=@(750,290); hitOwner=$null; rootOwner=$null}
+  try {
+    Desktop
+    $o.phase='foreground'; $foreground=Foreground
+    if(!(SameIdentity $foreground $owner) -or $foreground.hwnd -ne $owner.hwnd) { $o.state='changed'; return $o }
+    $o.phase='hit'; $p=[EntryInput+Point]::new(); $p.X=750; $p.Y=290
+    $native=ReadStartPointOwners $p
+    if($null -eq $native) { return $o }
+    $o.hitOwner=StartOwnerObservation $native.target $native.package
+    $o.rootOwner=StartOwnerObservation $native.rootOwner $native.rootPackage
+    $o.phase='complete'; $o.state='observed'
+  } catch {
+    if($script:reason -cne $savedReason -and $script:reason -cin @('wrong-session','input-desktop-not-default',
+        'thread-desktop-not-default','not-interactive-window-station','process-session-changed',
+        'process-account-changed','no-foreground-window')) { $o.state='changed' }
+  } finally {
+    $r.stage=$savedStage; $script:startupStage=$savedStartup; $script:reason=$savedReason
+  }
+  $o
+}
 function ObserveStartPoint($owner) {
   # One screenshot-directed observation only. This point never selects a
   # control or supplies Click/Act; the original selector still refuses below.
@@ -1272,14 +1312,11 @@ function ObserveStartPoint($owner) {
     $o.phase='foreground-before'; $before=Foreground
     if(!(SameIdentity $before $owner) -or $before.hwnd -ne $owner.hwnd) { $o.state='changed'; return }
     $o.phase='hit-before'; $p=[EntryInput+Point]::new(); $p.X=750; $p.Y=290
-    $hit=[EntryInput]::WindowFromPoint($p); $top=[EntryInput]::GetAncestor($hit,2)
-    [uint32]$hitPid=0; [uint32]$rootPid=0
-    [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
-    [void][EntryInput]::GetWindowThreadProcessId($top,[ref]$rootPid)
-    if($hit -eq [IntPtr]::Zero -or $top -eq [IntPtr]::Zero -or $hitPid -eq 0 -or $rootPid -eq 0) { return }
-    $target=Identity $hitPid; $target.hwnd=$hit.ToInt64()
-    $rootOwner=Identity $rootPid; $rootOwner.hwnd=$top.ToInt64()
-    $package=[EntryInput]::PackageIdentity($hitPid); $rootPackage=[EntryInput]::PackageIdentity($rootPid)
+    $native=ReadStartPointOwners $p
+    if($null -eq $native) { return }
+    $hit=$native.hit; $top=$native.top; $hitPid=$native.hitPid; $rootPid=$native.rootPid
+    $target=$native.target; $rootOwner=$native.rootOwner
+    $package=$native.package; $rootPackage=$native.rootPackage
     $o.hitOwner=StartOwnerObservation $target $package
     $o.rootOwner=StartOwnerObservation $rootOwner $rootPackage
     $o.phase='uia'; $element=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new(750,290))
@@ -1338,7 +1375,7 @@ function StartControl($owner) {
   $r.startEntry.targetVerified=$false; $r.startEntry.controlVerified=$false
   $r.startEntry.pointOwnerVerified=$false; $r.startEntry.identityRechecked=$false
   $r.startEntry.targetProcessCount=$null; $r.startEntry.targetWindowCount=$null; $r.startEntry.targetObservation=$null
-  $r.startEntry.targetWindowObservation=$null
+  $r.startEntry.targetWindowObservation=$null; $r.startEntry.targetWindowPointObservation=$null
   $r.startEntry.matches=$null; $r.startEntry.controlObservation=$null
   $target=StartTarget $owner
   if($null -eq $r.startEntry.target) {
@@ -1407,7 +1444,7 @@ function StartExplorer {
     status='observing'; owner=$null; matches=$null; control=$null
     ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null; pointObservation=$null
     target=$null; targetObservation=$null; targetProcessCount=$null; targetWindowCount=$null
-    targetWindowObservation=$null
+    targetWindowObservation=$null; targetWindowPointObservation=$null
     ownerVerified=$false; targetVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
@@ -2045,18 +2082,42 @@ def _start_point_observation(value):
     return value['phase'] != 'complete'
 
 
+def _start_window_point_observation(value):
+    """Two diagnostic endpoints, not continuous-presence or discovery proof."""
+    if not isinstance(value, dict) or set(value) != {'before', 'after'}:
+        return False
+    for sample in value.values():
+        if sample is None:
+            continue
+        if (not isinstance(sample, dict) or set(sample) != {'state', 'phase', 'point', 'hitOwner', 'rootOwner'}
+                or sample['state'] not in ('observed', 'changed', 'unreadable')
+                or sample['phase'] not in ('desktop', 'foreground', 'hit', 'complete')
+                or sample['point'] != [750, 290] or any(type(n) is not int for n in sample['point'])
+                or any(sample[k] is not None and not _start_owner_observation(sample[k])
+                       for k in ('hitOwner', 'rootOwner'))):
+            return False
+        if sample['state'] == 'observed':
+            if sample['phase'] != 'complete' or any(sample[k] is None for k in ('hitOwner', 'rootOwner')):
+                return False
+        elif sample['phase'] == 'complete':
+            return False
+    return True
+
+
 def _start_facts(value):
     """Distinct exact foreground/target roles; observations never grant authority."""
     flags = ('ownerVerified', 'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
     if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
                                                     'ownerCheck', 'ownerObservation', 'controlObservation',
                                                     'pointObservation', 'target', 'targetObservation', 'targetWindowObservation',
+                                                    'targetWindowPointObservation',
                                                     'targetProcessCount', 'targetWindowCount', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
             or value['targetObservation'] is not None and not _start_owner_observation(value['targetObservation'])
             or value['targetWindowObservation'] is not None and not _start_native_windows_observation(value['targetWindowObservation'])
+            or value['targetWindowPointObservation'] is not None and not _start_window_point_observation(value['targetWindowPointObservation'])
             or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
             or value['pointObservation'] is not None and not _start_point_observation(value['pointObservation'])
             or any(type(value[k]) is not bool for k in flags)
@@ -2239,6 +2300,11 @@ def _closed_diagnostics(value):
             'targetWindowObservation': {**start['targetWindowObservation'],
                 'windows': list(start['targetWindowObservation']['windows'])
                 } if start['targetWindowObservation'] is not None else None,
+            'targetWindowPointObservation': {phase: {
+                **sample, 'point': list(sample['point']),
+                **{key: dict(sample[key]) if sample[key] is not None else None for key in ('hitOwner', 'rootOwner')}
+                } if sample is not None else None for phase, sample in start['targetWindowPointObservation'].items()
+                } if start['targetWindowPointObservation'] is not None else None,
             'controlObservation': {**start['controlObservation'], 'candidates': [
                 dict(c)
                 for c in start['controlObservation']['candidates']]} if start['controlObservation'] is not None else None,

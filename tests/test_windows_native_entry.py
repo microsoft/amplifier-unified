@@ -1216,6 +1216,16 @@ def start_native_windows_observation(**change):
             'complete': True, 'win32Error': None, 'windows': [790], 'truncated': False, **change}
 
 
+def start_native_point_sample(**change):
+    return {'state': 'observed', 'phase': 'complete', 'point': [750, 290],
+            'hitOwner': start_target_observation(),
+            'rootOwner': start_target_observation(hwnd=800), **change}
+
+
+def start_native_point_bracket(**change):
+    return {'before': start_native_point_sample(), 'after': start_native_point_sample(), **change}
+
+
 def start_candidate_observation(**change):
     return {'name': 'File Explorer', 'state': 'observed', 'failedProperty': None,
             'processId': 2235, 'controlType': 50000, 'enabled': True, 'offscreen': False,
@@ -1249,6 +1259,7 @@ def start_entry(**change):
             'ownerObservation': start_owner_observation(), 'controlObservation': None,
             'targetObservation': start_target_observation(),
             'targetWindowObservation': start_native_windows_observation(),
+            'targetWindowPointObservation': None,
             'pointObservation': None,
             'owner': {'pid': 2234, 'session': 3,
                       'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
@@ -1309,6 +1320,95 @@ def test_start_native_windows_observation_keeps_complete_query_and_copies_handle
     assert retained['targetWindowObservation']['windows'] is not observation['windows']
     retained['targetWindowObservation']['windows'].append(791)
     assert observation['windows'] == [790]
+
+
+def test_start_native_point_bracket_copies_each_endpoint_without_aliasing(entry):
+    bracket = start_native_point_bracket()
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert entry._start_window_point_observation(bracket) and entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts, 'message': 'PRIVATE'})['startEntry']
+    copied = retained['targetWindowPointObservation']
+    assert retained == facts and copied is not bracket
+    for endpoint in ('before', 'after'):
+        assert copied[endpoint] is not bracket[endpoint]
+        for field in ('point', 'hitOwner', 'rootOwner'):
+            assert copied[endpoint][field] is not bracket[endpoint][field]
+    copied['before']['point'][0] = 1
+    copied['before']['hitOwner']['pid'] = 1
+    copied['after']['rootOwner']['hwnd'] = 1
+    assert bracket == start_native_point_bracket()
+    assert copied['after']['point'] == [750, 290]
+    assert copied['after']['hitOwner'] == start_target_observation()
+
+
+@pytest.mark.parametrize('present', ['none', 'neither', 'before', 'after'])
+def test_start_native_point_bracket_keeps_missing_endpoints_unknown(entry, present):
+    bracket = (None if present == 'none' else start_native_point_bracket(
+        before=start_native_point_sample() if present == 'before' else None,
+        after=start_native_point_sample() if present == 'after' else None))
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {'startEntry': facts}
+
+
+@pytest.mark.parametrize('state', ['changed', 'unreadable'])
+@pytest.mark.parametrize('phase', ['desktop', 'foreground', 'hit'])
+def test_start_native_point_bracket_preserves_partial_endpoint_without_completion(entry, state, phase):
+    sample = start_native_point_sample(state=state, phase=phase, rootOwner=None,
+        hitOwner=start_target_observation() if phase == 'hit' else None)
+    bracket = start_native_point_bracket(before=sample, after=None)
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert entry._start_facts(facts)
+    projected = entry._closed_diagnostics({'startEntry': facts})['startEntry']['targetWindowPointObservation']
+    assert projected == bracket and projected['before']['state'] == state
+    assert projected['before']['rootOwner'] is None and projected['after'] is None
+
+
+@pytest.mark.parametrize('scope,field,value', [
+    ('bracket', 'extra', 'PRIVATE'), ('bracket', 'before', []), ('bracket', 'after', 'PRIVATE'),
+    ('sample', 'state', 'PRIVATE'), ('sample', 'state', []), ('sample', 'phase', 'PRIVATE'),
+    ('sample', 'phase', 'hit'), ('sample', 'phase', {}), ('sample', 'point', [751, 290]),
+    ('sample', 'point', [750.0, 290]), ('sample', 'point', [750, True]),
+    ('sample', 'point', None), ('sample', 'point', [750, 290, 0]),
+    ('sample', 'title', 'PRIVATE'), ('sample', 'uiaOwner', start_target_observation()),
+    ('sample', 'hitOwner', None), ('sample', 'rootOwner', None),
+    ('sample', 'state', 'changed'), ('sample', 'state', 'unreadable'),
+    ('hitOwner', 'pid', True), ('rootOwner', 'hwnd', 0),
+    ('hitOwner', 'systemImage', 'C:\\Users\\Synthetic\\private.exe'),
+    ('rootOwner', 'accountSid', 'PRIVATE'), ('rootOwner', 'packageFullName', 'private/name'),
+])
+def test_start_native_point_bracket_rejects_private_unknown_or_inconsistent_facts(
+        entry, scope, field, value):
+    bracket = start_native_point_bracket()
+    target = (bracket if scope == 'bracket' else bracket['before'] if scope == 'sample'
+              else bracket['before'][scope])
+    target[field] = value
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert not entry._start_window_point_observation(bracket)
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('scope,field', [
+    ('bracket', 'before'), ('bracket', 'after'),
+    *[('sample', field) for field in start_native_point_sample()],
+    ('hitOwner', 'pid'), ('rootOwner', 'packageStatus'),
+])
+def test_start_native_point_bracket_requires_every_declared_field(entry, scope, field):
+    bracket = start_native_point_bracket()
+    target = (bracket if scope == 'bracket' else bracket['after'] if scope == 'sample'
+              else bracket['after'][scope])
+    del target[field]
+    facts = start_entry(targetWindowPointObservation=bracket)
+    assert not entry._start_window_point_observation(bracket)
+    assert not entry._start_facts(facts) and entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+def test_start_native_point_bracket_requires_the_start_entry_field_even_when_null(entry):
+    facts = start_entry()
+    assert facts['targetWindowPointObservation'] is None and entry._start_facts(facts)
+    del facts['targetWindowPointObservation']
+    assert not entry._start_facts(facts) and entry._closed_diagnostics({'startEntry': facts}) == {}
 
 
 @pytest.mark.parametrize('visited', [0, 12, 4096])
@@ -1826,7 +1926,10 @@ def test_start_target_is_independently_discovered_and_rechecks_its_native_root(e
     positions = [target.index(statement) for statement in (
         '[EntryInput]::OpenInputDesktop(0,$false,1)',
         "Need ([EntryInput]::Name($inputDesktop) -ceq 'Default')",
+        '$r.startEntry.targetWindowPointObservation=[pscustomobject]@{before=$null; after=$null}',
+        '$r.startEntry.targetWindowPointObservation.before=ObserveStartNativePoint $foreground',
         '[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid)',
+        'finally { $r.startEntry.targetWindowPointObservation.after=ObserveStartNativePoint $foreground }',
         'finally { [void][EntryInput]::CloseDesktop($inputDesktop) }',
         '$r.startEntry.targetWindowObservation=$observed; Save',
         "Need ($observed.complete -and $observed.state -ceq 'observed')",
@@ -1906,7 +2009,7 @@ def test_start_native_windows_query_is_one_bounded_read_only_desktop_enumeration
 
 def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_selection(entry):
     source = entry.START_ENTRY
-    observe = source.split('function ObserveStartControls(', 1)[1].split('function ObserveStartPoint(', 1)[0]
+    observe = source.split('function ObserveStartControls(', 1)[1].split('function ReadStartPointOwners(', 1)[0]
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
     assert control.count('.FindAll(') == 1
     assert control.index('$nodes=@($window.FindAll($descendants,$all))') < control.index('ObserveStartControls $nodes')
@@ -1928,6 +2031,7 @@ def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_
 def test_start_point_sample_is_passive_bounded_and_preserves_the_original_refusal(entry):
     source = entry.START_ENTRY
     observe = source.split('function ObserveStartPoint(', 1)[1].split('function StartControl(', 1)[0]
+    read = source.split('function ReadStartPointOwners(', 1)[1].split('function ObserveStartNativePoint(', 1)[0]
     statements = '\n'.join(line for line in observe.splitlines() if not line.lstrip().startswith('#'))
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
     assert source.count('ObserveStartPoint $owner') == 1
@@ -1936,8 +2040,12 @@ def test_start_point_sample_is_passive_bounded_and_preserves_the_original_refusa
     assert control.index(guard) < control.index("Need ($items.Count -eq 1) 'start-entry-not-unique'")
     assert 'point=@(750,290)' in statements
     assert statements.count('AutomationElement]::FromPoint([Windows.Point]::new(750,290))') == 1
-    assert statements.count('[EntryInput]::WindowFromPoint(') == 2
-    assert statements.count('[EntryInput]::GetAncestor(') == 2
+    assert statements.count('ReadStartPointOwners $p') == 1
+    assert statements.count('[EntryInput]::WindowFromPoint(') == read.count('[EntryInput]::WindowFromPoint(') == 1
+    assert statements.count('[EntryInput]::GetAncestor(') == read.count('[EntryInput]::GetAncestor(') == 1
+    assert '$hit=$native.hit; $top=$native.top; $hitPid=$native.hitPid; $rootPid=$native.rootPid' in statements
+    assert '$target=$native.target; $rootOwner=$native.rootOwner' in statements
+    assert '$package=$native.package; $rootPackage=$native.rootPackage' in statements
     assert statements.index("$o.phase='hit-before'") < statements.index("$o.phase='uia'")
     assert statements.index("$o.phase='uia'") < statements.index("$o.phase='hit-after'")
     assert statements.index("$o.phase='uia-after'") < statements.index("$o.phase='complete'; $o.state='observed'")
@@ -1961,6 +2069,48 @@ def test_start_point_sample_is_passive_bounded_and_preserves_the_original_refusa
                          r'TryGetClickablePoint|GetCurrentPattern|\.Invoke\(|\.SetFocus\(|SetForegroundWindow', statements)
     assert not re.search(r'\$r\.inputs|controlVerified|ownerVerified|pointOwnerVerified|identityRechecked|'
                          r'\$r\.startEntry\.(?:matches|owner|control)=', statements)
+
+
+def test_start_native_point_bracket_wraps_one_query_and_preserves_original_failure(entry):
+    source = entry.START_ENTRY
+    target = source.split('function StartTarget(', 1)[1].split('function ObserveStartControls(', 1)[0]
+    assert target.count('[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid)') == 1
+    assert target.count('ObserveStartNativePoint $foreground') == 2
+    assert ('try { $observed=[EntryInput]::StartWindows($inputDesktop,[uint32]$target.pid) }\n'
+            '    finally { $r.startEntry.targetWindowPointObservation.after=ObserveStartNativePoint $foreground }') in target
+    observe = source.split('function ObserveStartNativePoint(', 1)[1].split('function ObserveStartPoint(', 1)[0]
+    statements = '\n'.join(line for line in observe.splitlines() if not line.lstrip().startswith('#'))
+    assert "state='unreadable'; phase='desktop'; point=@(750,290); hitOwner=$null; rootOwner=$null" in statements
+    assert statements.index('Desktop') < statements.index("$o.phase='foreground'") < statements.index("$o.phase='hit'")
+    assert "SameIdentity $foreground $owner" in statements and '$foreground.hwnd -ne $owner.hwnd' in statements
+    assert "{ $o.state='changed'; return $o }" in statements
+    assert statements.count('ReadStartPointOwners $p') == 1
+    assert '$o.hitOwner=StartOwnerObservation $native.target $native.package' in statements
+    assert '$o.rootOwner=StartOwnerObservation $native.rootOwner $native.rootPackage' in statements
+    assert "$o.phase='complete'; $o.state='observed'" in statements
+    assert 'catch {' in statements
+    final = statements.split('finally {', 1)[1]
+    assert '$r.stage=$savedStage; $script:startupStage=$savedStartup; $script:reason=$savedReason' in final
+    assert not re.search(r'\b(?:Act|Click|Wait|Save|Stage|Need|Refuse)\b|SendInput|Start-Sleep|AutomationElement|'
+                         r'\.FindAll\(|TryGetClickablePoint|\.Invoke\(|\.SetFocus\(|SetForegroundWindow', statements)
+    assert not re.search(r'\$r\.inputs|Verified|Rechecked|\$r\.startEntry\.', statements)
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    assert control.index('$r.startEntry.targetWindowPointObservation=$null') < control.index('$target=StartTarget $owner')
+    assert 'targetWindowPointObservation=$null' in source.split('function StartExplorer {', 1)[1]
+
+
+def test_start_native_point_bracket_shares_only_initial_native_owner_reads(entry):
+    source = entry.START_ENTRY
+    read = source.split('function ReadStartPointOwners(', 1)[1].split('function ObserveStartNativePoint(', 1)[0]
+    assert read.count('[EntryInput]::WindowFromPoint($p)') == read.count('[EntryInput]::GetAncestor($hit,2)') == 1
+    assert read.count('[EntryInput]::GetWindowThreadProcessId(') == 2
+    assert '$hit -eq [IntPtr]::Zero -or $top -eq [IntPtr]::Zero -or $hitPid -eq 0 -or $rootPid -eq 0' in read
+    assert '$target=Identity $hitPid; $target.hwnd=$hit.ToInt64()' in read
+    assert '$rootOwner=Identity $rootPid; $rootOwner.hwnd=$top.ToInt64()' in read
+    assert '[EntryInput]::PackageIdentity($hitPid)' in read and '[EntryInput]::PackageIdentity($rootPid)' in read
+    assert source.count('$native=ReadStartPointOwners $p') == 2
+    assert not re.search(r'\$r\.|\b(?:Act|Click|Wait|Save|Stage|Need|Refuse)\b|SendInput|Start-Sleep|AutomationElement|'
+                         r'\.FindAll\(|TryGetClickablePoint|\.Invoke\(|\.SetFocus\(|SetForegroundWindow', read)
 
 
 def test_start_entry_rechecks_stale_foreign_and_covered_control_before_shared_input(entry):
@@ -3226,6 +3376,67 @@ def test_start_native_windows_refusal_preserves_query_without_sixth_input(entry,
     assert len(report['privacyInputs']) == 5 and report['startEntry']['target'] is None
     assert not report['startEntry']['targetVerified']
     assert not report.get('privacyScreenCompleted') and not report.get('desktopInputVerified')
+    assert len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('case', ['stable', 'late', 'different-owners', 'changed', 'unreadable',
+                                  'missing', 'query-error'])
+def test_start_native_point_bracket_cannot_replace_query_or_control_readiness(
+        entry, paths, monkeypatch, case):
+    bracket = start_native_point_bracket()
+    if case == 'late':
+        bracket['before'] = None
+    elif case == 'different-owners':
+        bracket['after']['hitOwner'].update(pid=2236, started='7654323', hwnd=791)
+    elif case in {'changed', 'unreadable', 'query-error'}:
+        bracket['after'] = start_native_point_sample(
+            state='changed' if case == 'changed' else 'unreadable',
+            phase='foreground' if case == 'changed' else 'hit', hitOwner=None, rootOwner=None)
+    elif case == 'missing':
+        bracket = {'before': None, 'after': None}
+    query = (None if case == 'query-error' else start_native_windows_observation(
+        targetCount=0, visibleTargetCount=0, rootTargetCount=0, windows=[]))
+    facts = start_entry(status='refused', ownerCheck='target-windows',
+        targetWindowObservation=query, targetWindowPointObservation=bracket,
+        targetWindowCount=None if query is None else 0,
+        target=None, targetObservation=None, targetVerified=False, matches=None, control=None,
+        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    failure = {'stage': 'process-image', 'errorType': 'COMException', 'hresult': -2147467259,
+               'refusalReason': 'start-target-not-unique'}
+    if case == 'query-error':
+        failure.update(errorType='Win32Exception', nativeErrorCode=5, refusalReason='start-target-unverified')
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='privacy-acceptAfter-image', inputs=inputs, startEntry=facts),
+        code=1 if case == 'query-error' else 0, stdout=diagnostic(**failure))
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['failure'] == failure
+    assert report['startEntry']['targetWindowObservation'] == query
+    assert report['startEntry']['targetWindowPointObservation'] == bracket
+    assert report['startEntry']['target'] is None and report['startEntry']['control'] is None
+    assert not any(report['startEntry'][flag] for flag in (
+        'targetVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+    assert report['privacyInputs'] == [{'stage': event['stage'], 'status': 'sent', 'count': 3}
+                                       for event in inputs]
+    assert 'explorerAdmission' not in report and not report.get('privacyScreenCompleted')
+    assert not report.get('desktopInputVerified') and len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('bracket', [None, start_native_point_bracket()], ids=['not-sampled', 'sampled'])
+def test_start_native_point_bracket_preserves_independently_qualified_readiness(
+        entry, paths, monkeypatch, bracket):
+    facts = start_entry(targetWindowPointObservation=bracket)
+    calls = fake_preflight(entry, paths, monkeypatch,
+        lambda value: preflight_ready(value, startEntry=facts), code=0)
+    result = entry.preflight()
+    assert result['ok'] and result['desktopInputVerified'] and result['privacyScreenCompleted']
+    assert result['startEntry'] == facts
+    assert result['startEntry']['targetWindowObservation'] == start_native_windows_observation()
+    assert result['explorerAdmission'] == explorer_admission()
     assert len(calls) == 1 and not paths[3].exists()
 
 
