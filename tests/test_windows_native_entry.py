@@ -1202,11 +1202,16 @@ def privacy_control(**change):
             'toggleState': 'unsupported', 'selectionState': 'unsupported', **change}
 
 
+PRIVACY_PACKAGE_FULL = 'Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy'
+PRIVACY_PACKAGE_FAMILY = 'Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy'
+
+
 def privacy_observation(**change):
-    return {'scope': 'windows-first-sign-in-binding', 'status': 'complete',
+    return {'scope': 'windows-first-sign-in-binding', 'view': 'raw', 'status': 'complete',
             'foregroundIdentityVerified': True, 'foregroundIdentityRechecked': True,
             'imageLocation': 'systemapps', 'signature': 'valid', 'signer': 'microsoft-windows',
-            'packageStatus': 'unpackaged', 'packageFullName': None, 'packageFamilyName': None,
+            'packageStatus': 'packaged', 'packageFullName': PRIVACY_PACKAGE_FULL,
+            'packageFamilyName': PRIVACY_PACKAGE_FAMILY,
             'rootOwner': 'foreground', 'nodes': 2, 'controls': [privacy_control()], **change}
 
 
@@ -1229,22 +1234,42 @@ def test_privacy_projection_retains_only_declared_observation_outcomes(entry, st
 
 @pytest.mark.parametrize('status', ['unpackaged', 'unreadable', 'unknown'])
 def test_privacy_package_absence_and_read_failure_are_distinct_facts(entry, status):
-    facts = privacy_observation(packageStatus=status)
+    facts = privacy_observation(status='refused', packageStatus=status, packageFullName=None,
+                                packageFamilyName=None, controls=[], nodes=0, rootOwner='unknown')
     assert entry._privacy_facts(facts)
     assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
 
 
 @pytest.mark.parametrize('architecture', ['x86', 'x64', 'arm', 'arm64', 'neutral'])
-def test_privacy_package_names_bind_one_verified_microsoft_identity(entry, architecture):
-    facts = privacy_observation(packageStatus='packaged',
+def test_privacy_different_package_metadata_does_not_bind_control_collection(entry, architecture):
+    facts = privacy_observation(status='refused', packageStatus='packaged', controls=[], nodes=0, rootOwner='unknown',
         packageFullName=f'Microsoft.Fixture_1.2.3.4_{architecture}__123456789abcd',
         packageFamilyName='Microsoft.Fixture_123456789abcd')
     assert entry._privacy_facts(facts)
     assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
 
 
+@pytest.mark.parametrize('package', [
+    {'packageStatus': 'unpackaged', 'packageFullName': None, 'packageFamilyName': None},
+    {'packageStatus': 'unreadable', 'packageFullName': None, 'packageFamilyName': None},
+    {'packageFullName': 'Microsoft.Windows.CloudExperienceHost_10.0.26100.2_neutral_neutral_cw5n1h2txyewy'},
+    {'packageFullName': 'Microsoft.Fixture_1.2.3.4_arm64__123456789abcd',
+     'packageFamilyName': 'Microsoft.Fixture_123456789abcd'},
+])
+@pytest.mark.parametrize('traversal', [
+    {'status': 'complete', 'nodes': 1, 'rootOwner': 'foreground', 'controls': []},
+    {'status': 'refused', 'nodes': 2, 'rootOwner': 'foreground', 'controls': [privacy_control()]},
+    {'status': 'refused', 'nodes': 1, 'rootOwner': 'unknown', 'controls': []},
+    {'status': 'refused', 'nodes': 0, 'rootOwner': 'foreground', 'controls': []},
+])
+def test_privacy_raw_traversal_requires_the_exact_observed_package(entry, package, traversal):
+    facts = privacy_observation(**{**package, **traversal})
+    assert not entry._privacy_facts(facts)
+    assert entry._closed_diagnostics({'privacyObservation': facts}) == {}
+
+
 @pytest.mark.parametrize('change', [
-    {'scope': 'PRIVATE'}, {'status': []}, {'status': 'PRIVATE'},
+    {'scope': 'PRIVATE'}, {'view': 'control'}, {'view': None}, {'status': []}, {'status': 'PRIVATE'},
     {'foregroundIdentityVerified': False}, {'foregroundIdentityVerified': 1},
     {'foregroundIdentityRechecked': False}, {'foregroundIdentityRechecked': None},
     {'imageLocation': 'other'}, {'imageLocation': 'PRIVATE path'},
@@ -1253,7 +1278,7 @@ def test_privacy_package_names_bind_one_verified_microsoft_identity(entry, archi
     {'nodes': 0}, {'nodes': -1}, {'nodes': 129}, {'nodes': True}, {'nodes': '2'},
     {'controls': None}, {'controls': {}}, {'controls': [None]},
     {'controls': [privacy_control()] * 17}, {'controls': [privacy_control()] * 2},
-    {'packageStatus': 'packaged'}, {'packageStatus': 'PRIVATE status'},
+    {'packageStatus': 'unpackaged'}, {'packageStatus': 'PRIVATE status'},
     {'packageFullName': 'Microsoft.Fixture_1.2.3.4_arm64__123456789abcd'},
     {'name': 'PRIVATE UI text'}, {'image': 'PRIVATE executable'}, {'pid': 123},
 ])
@@ -1281,11 +1306,10 @@ def test_privacy_projection_requires_all_declared_fields(entry, field):
     {'packageFamilyName': 'Microsoft.Fixture_123456789abce'},
     {'packageFamilyName': None}, {'packageFullName': None},
     {'status': 'refused', 'foregroundIdentityVerified': False},
-    {'status': 'refused', 'rootOwner': 'other'},
     {'status': 'refused', 'imageLocation': 'other'},
 ])
 def test_privacy_package_projection_cannot_export_unbound_or_unverified_names(entry, change):
-    facts = privacy_observation(packageStatus='packaged',
+    facts = privacy_observation(status='refused', packageStatus='packaged', controls=[], nodes=0, rootOwner='unknown',
         packageFullName='Microsoft.Fixture_1.2.3.4_arm64__123456789abcd',
         packageFamilyName='Microsoft.Fixture_123456789abcd')
     facts.update(change)
@@ -1299,9 +1323,7 @@ def test_privacy_package_projection_cannot_export_unbound_or_unverified_names(en
 ])
 def test_privacy_signature_observation_never_blocks_bound_metadata_or_admits_input(
         entry, paths, monkeypatch, signature, signer):
-    facts = privacy_observation(signature=signature, signer=signer, packageStatus='packaged',
-        packageFullName='Microsoft.Fixture_1.2.3.4_arm64__123456789abcd',
-        packageFamilyName='Microsoft.Fixture_123456789abcd')
+    facts = privacy_observation(signature=signature, signer=signer)
     assert entry._privacy_facts(facts)
     assert entry._closed_diagnostics({'privacyObservation': facts}) == {'privacyObservation': facts}
     calls = fake_preflight(entry, paths, monkeypatch,
@@ -1371,9 +1393,7 @@ def test_privacy_preflight_refuses_model_key_presence_before_session_or_scratch(
 def test_privacy_maximum_projection_fits_existing_receipt_bound(entry, tmp_path):
     initial, original = powershell_preflight_receipt()
     initial['privacyObservation'] = None
-    facts = privacy_observation(nodes=128, packageStatus='packaged',
-        packageFullName='Microsoft.' + 'x' * 180 + '_12345.12345.12345.12345_arm64_' + 'r' * 64 + '_123456789abcd',
-        packageFamilyName='Microsoft.' + 'x' * 180 + '_123456789abcd',
+    facts = privacy_observation(nodes=128,
         controls=[privacy_control(index=index, parent=index - 1, depth=6, role='checkbox',
                                   toggleSupported=True, toggleState='indeterminate') for index in range(112, 128)])
     assert entry._privacy_facts(facts)
@@ -1402,9 +1422,14 @@ def test_privacy_binding_source_reads_one_foreground_tree_without_input(entry):
     assert "$facts.signature='unreadable'" in local_failure and "$facts.signer='unknown'" in local_failure
     assert not re.search(r'\b(?:Diagnostic|throw|Refuse|return)\b|\.Message|\.ToString\(', local_failure)
     assert "$facts.signature -cne 'valid'" not in signature_source
+    package_source = source.split('$package=[EntryInput]::PackageIdentity(', 1)[1].split(
+        '[Windows.Automation.AutomationElement]::FromHandle', 1)[0]
+    assert PRIVACY_PACKAGE_FULL in package_source and PRIVACY_PACKAGE_FAMILY in package_source
+    assert "$facts.status='refused'; return" in package_source
     assert '[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)' in source
     assert '$rootFacts.ProcessId -eq $owner.pid' in source
-    assert 'TreeWalker]::ControlViewWalker' in source
+    assert 'TreeWalker]::RawViewWalker' in source and 'ControlViewWalker' not in source
+    assert "view='raw'" in source
     assert '$facts.nodes -ge 128' in source and '$facts.controls.Count -ge 16' in source
     assert '$item.depth -ge 6' in source and '$watch.Elapsed.TotalSeconds -ge 20' in source
     assert 'TogglePattern]::Pattern' in source and 'SelectionItemPattern]::Pattern' in source

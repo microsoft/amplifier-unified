@@ -471,6 +471,8 @@ function ObserveDesktopShell {
 }
 '''
 
+PRIVACY_PACKAGE_FULL = 'Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy'
+PRIVACY_PACKAGE_FAMILY = 'Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy'
 PRIVACY_BINDING = r'''
 function PrivacyLabel([string]$name) {
   switch -CaseSensitive ($name) {
@@ -489,7 +491,7 @@ function PrivacyRole($control) {
 function ObservePrivacyBinding {
   Stage 'privacy-binding'; $script:startupStage='privacy-binding'
   $facts=[pscustomobject]@{
-    scope='windows-first-sign-in-binding'; status='observing'
+    scope='windows-first-sign-in-binding'; view='raw'; status='observing'
     foregroundIdentityVerified=$false; foregroundIdentityRechecked=$false
     imageLocation='other'; signature='unknown'; signer='unknown'
     packageStatus='unknown'; packageFullName=$null; packageFamilyName=$null
@@ -528,6 +530,10 @@ function ObservePrivacyBinding {
         $facts.packageFullName=$package[1]; $facts.packageFamilyName=$package[2]
       } else { $facts.packageStatus='unreadable' }
     }
+    # Only the exact package observed in the preceding original is eligible for
+    # this read-only view comparison. A different package is not traversed.
+    if($facts.packageStatus -cne 'packaged' -or $facts.packageFullName -cne '__PRIVACY_FULL__' -or
+       $facts.packageFamilyName -cne '__PRIVACY_FAMILY__') { $facts.status='refused'; return }
     Desktop
     $now=Foreground
     if(!(SameIdentity $now $owner) -or $now.hwnd -ne $owner.hwnd) { $facts.status='changed'; return }
@@ -535,7 +541,7 @@ function ObservePrivacyBinding {
     $rootFacts=$dialog.Current
     $facts.rootOwner=if($rootFacts.ProcessId -eq $owner.pid -and [long]$rootFacts.NativeWindowHandle -eq $owner.hwnd){'foreground'}else{'other'}
     if($facts.rootOwner -cne 'foreground') { $facts.status='refused'; return }
-    $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+    $walker=[Windows.Automation.TreeWalker]::RawViewWalker
     $pending=[Collections.Generic.Stack[object]]::new()
     $pending.Push(@{element=$dialog;depth=0;parent=-1;parentLabel='other';parentRole='other'})
     while($pending.Count -gt 0) {
@@ -591,7 +597,7 @@ function ObservePrivacyBinding {
     Save
   }
 }
-'''
+'''.replace('__PRIVACY_FULL__', PRIVACY_PACKAGE_FULL).replace('__PRIVACY_FAMILY__', PRIVACY_PACKAGE_FAMILY)
 
 EXPLORER_ADMISSION = r'''
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -1215,7 +1221,7 @@ PACKAGE_FAMILY = r'Microsoft\.[A-Za-z0-9.-]{1,180}_[a-z0-9]{13}'
 
 def _privacy_facts(value):
     """Fixed OS identity/control observations; never an input admission."""
-    fields = {'scope', 'status', 'foregroundIdentityVerified', 'foregroundIdentityRechecked', 'imageLocation',
+    fields = {'scope', 'view', 'status', 'foregroundIdentityVerified', 'foregroundIdentityRechecked', 'imageLocation',
               'signature', 'signer', 'packageStatus', 'packageFullName', 'packageFamilyName', 'rootOwner', 'nodes', 'controls'}
     enums = {'status': {'observing', 'complete', 'refused', 'unreadable', 'changed', 'limit'},
              'imageLocation': {'systemapps', 'system32', 'other'},
@@ -1224,6 +1230,7 @@ def _privacy_facts(value):
              'packageStatus': {'packaged', 'unpackaged', 'unreadable', 'unknown'},
              'rootOwner': {'foreground', 'other', 'unknown'}}
     if (not isinstance(value, dict) or set(value) != fields or value.get('scope') != 'windows-first-sign-in-binding'
+            or value.get('view') != 'raw'
             or any(not isinstance(value.get(k), str) or value[k] not in choices for k, choices in enums.items())
             or any(type(value.get(k)) is not bool for k in ('foregroundIdentityVerified', 'foregroundIdentityRechecked'))
             or type(value.get('nodes')) is not int or not 0 <= value['nodes'] <= 128
@@ -1241,7 +1248,11 @@ def _privacy_facts(value):
             return False
     elif value['packageFullName'] is not None or value['packageFamilyName'] is not None:
         return False
-    if value['status'] == 'complete' and not (scoped
+    expected_package = (value['packageStatus'] == 'packaged' and value['packageFullName'] == PRIVACY_PACKAGE_FULL
+                        and value['packageFamilyName'] == PRIVACY_PACKAGE_FAMILY)
+    if not expected_package and (value['nodes'] != 0 or value['rootOwner'] != 'unknown'):
+        return False
+    if value['status'] == 'complete' and not (scoped and expected_package
             and value['foregroundIdentityRechecked'] and value['rootOwner'] == 'foreground' and value['nodes'] > 0):
         return False
     previous = -1
@@ -1263,7 +1274,7 @@ def _privacy_facts(value):
                     {'selected', 'not-selected', 'unreadable'} if row['selectionSupported'] else {'unsupported'})):
             return False
         previous = row['index']
-    return not value['controls'] or scoped and value['rootOwner'] == 'foreground'
+    return not value['controls'] or scoped and expected_package and value['rootOwner'] == 'foreground'
 
 
 def _closed_diagnostics(value):
