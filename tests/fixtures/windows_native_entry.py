@@ -8,11 +8,11 @@ WebView2 data are left for disposal of the guest, not recursively deleted here.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import subprocess
@@ -39,11 +39,40 @@ CLEANUP_SCOPE = ["normal-native-quit", "native-process-absence"]
 # Explorer/folder and queued-input settlement have their own short ceilings.
 # All observations share890s inside the outer900s bound; expiration never
 # permits repeating an input or guessing that its outcome failed.
-SCRIPT = r'''
+HEADER = r'''
 param([Parameter(Mandatory=$true)][string]$Receipt)
 $ErrorActionPreference = 'Stop'
+'''
+DIAGNOSTICS = r'''
+$script:diagnosticSent=$false
+$script:startupStage='starting'
+function Diagnostic($record,[string]$stage) {
+  if($script:diagnosticSent) { return }
+  $script:diagnosticSent=$true
+  $exception=$record.Exception
+  for($i=0;$i -lt 2 -and $null -ne $exception.InnerException;$i++) { $exception=$exception.InnerException }
+  $kind=$exception.GetType().Name
+  if($kind -cnotin @('ArgumentException','COMException','IOException','UnauthorizedAccessException',
+      'InvalidOperationException','PSSecurityException','ParseException','RuntimeException',
+      'MethodInvocationException','TypeInitializationException')) { $kind='Other' }
+  [Console]::Out.WriteLine('NATIVE_ENTRY_DIAGNOSTIC='+(@{schema=1;stage=$stage;errorType=$kind;hresult=[int]$exception.HResult} | ConvertTo-Json -Compress))
+}
+'''
+PERSISTENCE = r'''
+function Save {
+  try {
+    $temp=$Receipt+'.writing'
+    [IO.File]::WriteAllText($temp,($r | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
+    [IO.File]::Replace($temp,$Receipt,$null)
+  } catch { Diagnostic $_ 'writing-receipt'; throw }
+}
+function Stage([string]$name) { $r.stage=$name; Save }
+'''
+STARTUP = r'''
 $budget=[Diagnostics.Stopwatch]::StartNew()
+$script:startupStage='loading-assemblies'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+$script:startupStage='compiling-input'
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -117,6 +146,7 @@ public static class EntryInput {
   }
 }
 '@
+$script:startupStage='reading-receipt'
 $r = Get-Content -LiteralPath $Receipt -Raw -Encoding UTF8 | ConvertFrom-Json
 $script:reason = 'unexpected-observation-error'
 $script:native = $null
@@ -125,20 +155,20 @@ $script:quitAttempted = $false
 $script:coldStarted = 0
 $script:warmStarted = 0
 $script:explorers = @()
+$script:startupStage='profile-path'
 $nativeProfile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\Amplifier for Windows'
+$script:startupStage='automation-root'
 $root = [Windows.Automation.AutomationElement]::RootElement
+$script:startupStage='automation-conditions'
 $all = [Windows.Automation.Condition]::TrueCondition
 $children = [Windows.Automation.TreeScope]::Children
 $descendants = [Windows.Automation.TreeScope]::Descendants
+$script:startupStage='entry-body'
+'''
 
+ENTRY = r'''
 function Refuse([string]$why) { $script:reason=$why; throw [InvalidOperationException]::new($why) }
 function Need($yes,[string]$why) { if (!$yes) { Refuse $why } }
-function Save {
-  $temp=$Receipt+'.writing'
-  [IO.File]::WriteAllText($temp,($r | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
-  [IO.File]::Replace($temp,$Receipt,$null)
-}
-function Stage([string]$name) { $r.stage=$name; Save }
 function SamePath([string]$a,[string]$b) { [string]::Equals($a,$b,[StringComparison]::OrdinalIgnoreCase) }
 function HashText([string]$value) {
   $sha=[Security.Cryptography.SHA256]::Create()
@@ -432,43 +462,154 @@ try {
 }
 if(!$r.ok) { exit 1 }
 '''
+GUARDED_END = r'''
+} catch { Diagnostic $_ $script:startupStage; exit 1 }
+'''
+SCRIPT = HEADER + DIAGNOSTICS + PERSISTENCE + '\ntry {\n' + STARTUP + ENTRY + GUARDED_END
+
+
+OUTPUT_LIMIT = 4096
+FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input', 'reading-receipt',
+                  'profile-path', 'automation-root', 'automation-conditions', 'entry-body', 'writing-receipt'}
+ERROR_TYPES = {'ArgumentException', 'COMException', 'IOException', 'UnauthorizedAccessException',
+               'InvalidOperationException', 'PSSecurityException', 'ParseException', 'RuntimeException',
+               'MethodInvocationException', 'TypeInitializationException', 'Other'}
+ERROR_CATEGORIES = {'SecurityError', 'ParserError', 'PermissionDenied', 'InvalidOperation', 'NotSpecified', 'unclassified'}
+
+
+def _closed_diagnostics(value):
+    """Only fixed facts; neither subprocess text nor arbitrary exception attrs."""
+    if not isinstance(value, dict):
+        return {}
+    safe = {}
+    for key in ('stdoutBytes', 'stderrBytes'):
+        if type(value.get(key)) is int and 0 <= value[key] <= 2**63 - 1:
+            safe[key] = value[key]
+    for key in ('stdoutTruncated', 'stderrTruncated', 'timedOut'):
+        if type(value.get(key)) is bool:
+            safe[key] = value[key]
+    if type(value.get('exitCode')) is int and -(2**31) <= value['exitCode'] <= 2**32 - 1:
+        safe['exitCode'] = value['exitCode']
+    if type(value.get('spawnErrno')) is int and 0 < value['spawnErrno'] <= 4096:
+        safe['spawnErrno'] = value['spawnErrno']
+    if isinstance(value.get('stderrCategory'), str) and value['stderrCategory'] in ERROR_CATEGORIES:
+        safe['stderrCategory'] = value['stderrCategory']
+    failure = value.get('failure')
+    if (isinstance(failure, dict) and isinstance(failure.get('stage'), str)
+            and failure['stage'] in FAILURE_STAGES and isinstance(failure.get('errorType'), str)
+            and failure['errorType'] in ERROR_TYPES and type(failure.get('hresult')) is int
+            and -(2**31) <= failure['hresult'] < 2**31):
+        safe['failure'] = {key: failure[key] for key in ('stage', 'errorType', 'hresult')}
+    return safe
+
+
+class PreflightFailure(RuntimeError):
+    def __init__(self, diagnostics):
+        super().__init__('Native entry helper startup or receipt preflight did not complete')
+        self._diagnostics = _closed_diagnostics(diagnostics)
+
+
+def preflight_failure(error):
+    return _closed_diagnostics(getattr(error, '_diagnostics', None)) if isinstance(error, PreflightFailure) else None
+
+
+def _output_facts(stdout, stderr):
+    """Read a bounded prefix from private transient files; export no raw text."""
+    value, prefixes = {}, {}
+    for name, stream in (('stdout', stdout), ('stderr', stderr)):
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(0)
+        prefixes[name] = stream.read(OUTPUT_LIMIT)
+        value[name + 'Bytes'] = size
+        value[name + 'Truncated'] = size > OUTPUT_LIMIT
+    records = []
+    for line in prefixes['stdout'].splitlines():
+        if not line.startswith(b'NATIVE_ENTRY_DIAGNOSTIC='):
+            continue
+        try:
+            record = json.loads(line.split(b'=', 1)[1])
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(record, dict) and type(record.get('schema')) is int and record['schema'] == 1:
+            safe = _closed_diagnostics({'failure': record})
+            if 'failure' in safe:
+                records.append(safe['failure'])
+    if len(records) == 1 and not value['stdoutTruncated']:
+        value['failure'] = records[0]
+    if value['stderrBytes']:
+        match = re.search(rb'(?m)^\s*\+\s*CategoryInfo\s*:\s*(SecurityError|ParserError|PermissionDenied|InvalidOperation|NotSpecified)\b',
+                          prefixes['stderr'])
+        value['stderrCategory'] = match.group(1).decode('ascii') if match else 'unclassified'
+    return _closed_diagnostics(value)
+
+
+def _invoke(source, receipt, *, timeout, input=None):
+    """Same file admission in preflight and real entry; never alter policy."""
+    powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    with tempfile.TemporaryDirectory(prefix='native-entry-', dir=receipt.parent) as temporary:
+        script = Path(temporary) / 'ordinary-entry.ps1'
+        script.write_text(source, encoding='utf-8-sig')
+        # File-backed output avoids unbounded pipe buffers. These owned files
+        # close/delete before return; only finite, closed projections survive.
+        with tempfile.TemporaryFile(dir=temporary) as stdout, tempfile.TemporaryFile(dir=temporary) as stderr:
+            try:
+                completed = subprocess.run(
+                    [str(powershell), '-NoLogo', '-NoProfile', '-NonInteractive', '-STA',
+                     '-File', str(script), '-Receipt', str(receipt)],
+                    **({'stdin': subprocess.DEVNULL} if input is None else {'input': input}),
+                    stdout=stdout, stderr=stderr, timeout=timeout, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                try:
+                    facts = _output_facts(stdout, stderr)
+                except Exception:
+                    facts = {}  # Optional diagnostics must not replace the original refusal.
+                facts.update({'timedOut': True} if isinstance(error, subprocess.TimeoutExpired)
+                             else {'spawnErrno': error.errno})
+                error.entry_diagnostics = _closed_diagnostics(facts)
+                raise
+            try:
+                facts = _output_facts(stdout, stderr)
+            except Exception:
+                facts = {}  # The original exit/receipt still determines the outcome.
+            return completed.returncode, _closed_diagnostics({**facts, 'exitCode': completed.returncode})
 
 
 def preflight() -> dict:
-    """Parse this exact helper and compile its static API declarations only.
+    """Exercise exact startup and receipt writing before installing anything.
 
-    Run before installing anything. This opens no desktop and performs no input,
-    native activation or host observation; native behavior remains unqualified.
+    The shared startup reads UI Automation's root, but never enumerates windows,
+    sends input, activates native entry or observes a host. Those remain unqualified.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
-    program = r'''
-$ErrorActionPreference='Stop'
+    program = HEADER + DIAGNOSTICS + PERSISTENCE + r'''
 try {
+  $script:startupStage='syntax'
   $source=[Console]::In.ReadToEnd() | ConvertFrom-Json
   $tokens=$null; $errors=$null
   [void][Management.Automation.Language.Parser]::ParseInput($source.script,[ref]$tokens,[ref]$errors)
-  if($errors.Count -ne 0) { exit 11 }
-  Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
-  Add-Type -TypeDefinition $source.declarations | Out-Null
-  [Console]::Out.Write('native-entry-preflight-ok')
-} catch { exit 12 }
-'''
-    payload = {"script": SCRIPT, "declarations": SCRIPT.split("@'\n", 1)[1].split("\n'@", 1)[0]}
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    try:
-        completed = subprocess.run(
-            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand",
-             base64.b64encode(program.encode("utf-16-le")).decode("ascii")],
-            input=json.dumps(payload), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=60, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError("Native entry helper preflight did not complete") from error
-    if completed.returncode != 0 or completed.stdout != "native-entry-preflight-ok":
-        raise RuntimeError("Native entry helper parsing or compilation failed")
+  if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
+''' + STARTUP + "\nStage 'startup-ready'\n" + GUARDED_END
+    with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
+        receipt = Path(temporary) / 'startup.json'
+        initial = {'schema': 1, 'stage': 'not-started', 'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest()}
+        receipt.write_text(json.dumps(initial), encoding='utf-8')
+        try:
+            code, facts = _invoke(program, receipt, timeout=60, input=json.dumps({'script': SCRIPT}).encode())
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise PreflightFailure(getattr(error, 'entry_diagnostics', None)) from None
+        try:
+            if receipt.stat().st_size > 4096:
+                raise ValueError('Oversized startup receipt')
+            observed = json.loads(receipt.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            observed = None
+        if code != 0 or 'failure' in facts or observed != {**initial, 'stage': 'startup-ready'}:
+            raise PreflightFailure(facts)
     return {"ok": True, "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest(),
-            "scope": "syntax/compile only; no desktop/input/install"}
+            "startupAndReceiptVerified": True, "helperDiagnostics": facts,
+            "scope": "syntax/startup/receipt only; no input/install"}
 
 
 def _file(path: Path, suffix: str) -> tuple[Path, str]:
@@ -551,26 +692,19 @@ def run(shortcut: Path, executable: Path, session: int, receipt: Path) -> dict:
               "scriptSha256": hashlib.sha256(SCRIPT.encode()).hexdigest()}
     with receipt.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2)
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    with tempfile.TemporaryDirectory(prefix="native-entry-", dir=receipt.parent) as temporary:
-        script = Path(temporary) / "ordinary-entry.ps1"
-        script.write_text(SCRIPT, encoding="utf-8-sig")
-        try:
-            completed = subprocess.run(
-                [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-STA",
-                 "-File", str(script), "-Receipt", str(receipt)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=900, check=False,
-            )
-        except subprocess.TimeoutExpired:
-            result = _read(receipt, binding)
-            result.update(ok=False, helperTimedOut=True, outcome="unknown",
-                          nativeQuitVerified=False, cleanupQualified=False)
-            receipt.write_text(json.dumps(result, indent=2), encoding="utf-8")
-            return result
-    result = _read(receipt, binding)
-    if completed.returncode != 0 or result.get("stage") == "not-started":
-        result["ok"] = False
-        result["helperExitCode"] = completed.returncode
+    try:
+        code, facts = _invoke(SCRIPT, receipt, timeout=900)
+    except subprocess.TimeoutExpired as error:
+        result = _read(receipt, binding)
+        result.update(ok=False, helperTimedOut=True, outcome="unknown",
+                      nativeQuitVerified=False, cleanupQualified=False,
+                      helperDiagnostics=_closed_diagnostics(getattr(error, 'entry_diagnostics', None)))
         receipt.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
+    result = _read(receipt, binding)
+    result['helperDiagnostics'] = facts
+    if code != 0 or result.get("stage") == "not-started" or 'failure' in facts:
+        result["ok"] = False
+        result["helperExitCode"] = code
+    receipt.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result

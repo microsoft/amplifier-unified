@@ -1835,7 +1835,7 @@ def test_current_report_uses_one_private_read_and_existing_exact_bytes_removal(c
     raw = after_exit_report(left=["PRIVATE/path"], leftCount=1, folderRemoved=False, reason="PRIVATE error")
     c.private["after-exit.json"] = raw
     (c.private_root / "after-exit.json").write_bytes(raw)
-    result = case.current_after_exit_report(c.stage)
+    result = case.current_after_exit_report(c.stage, root=c.root)
     assert result == {"scope": "after-exit helper report; process settlement unconfirmed", "status": "observed",
         "passes": 3, "leftCount": 1, "elapsed": 4.2, "folderRemoved": False,
         "reason": "unknown", "fileCleanup": "removed"}
@@ -1843,6 +1843,39 @@ def test_current_report_uses_one_private_read_and_existing_exact_bytes_removal(c
         ("report-read", 16384), ("report-remove", case.hashlib.sha256(raw).hexdigest())]
     assert "after-exit.json" not in c.private and "identity.json" in c.private
     assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("removal_refused", [False, True])
+def test_cleanup_verifier_retains_fixed_name_before_root_refusal_and_does_not_query_tasks(
+        current_cleanup_action, monkeypatch, removal_refused):
+    c = current_cleanup_action
+    facts = {"left": [{"class": "named-root-entry", "disposition": "later-created"}],
+             "failures": [], "finalPass": {"alive": 0, "inside": 0, "rest": 1, "named": 1,
+                                            "done": False, "idle": False},
+             "loopEnd": "deadline", "rootRemoval": "incomplete"}
+    raw = after_exit_report(left=[str(c.root) + r"\temp"], leftCount=1,
+                            folderRemoved=False, diagnostics=facts)
+    c.private["after-exit.json"] = raw
+    (c.private_root / "after-exit.json").write_bytes(raw)
+    if removal_refused:
+        c.native["reportRemoveError"] = PermissionError("PRIVATE busy")
+    ticks, task_reads = iter((0, 241)), []
+    monkeypatch.setattr(case.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(case.account, "task", lambda *a: task_reads.append(a) or {"exists": False})
+    assert not case.verify_current_cleanup()
+    report = c.saved["inno-cleanup.json"]
+    assert report["afterExit"]["diagnostics"]["left"] == [
+        {"class": "named-root-entry", "disposition": "later-created", "name": "temp"}]
+    assert report["afterExit"]["folderRemoved"] is False
+    assert report["afterExit"]["fileCleanup"] == ("refused-retained" if removal_refused else "removed")
+    assert [event for event in c.calls if event[0].startswith("report-")] == [
+        ("report-read", 16384), ("report-remove", case.hashlib.sha256(raw).hexdigest())]
+    assert ("after-exit.json" in c.private) is removal_refused
+    assert "installationAbsent" not in report and "applicationTasksAbsent" not in report
+    assert task_reads == []  # A caught task-query error must not look like the earlier root refusal.
+    assert report["privateDirectoryRemoved"] is False and c.root.is_dir()
+    assert c.private_root.is_dir() and "identity.json" in c.private
+    assert str(c.root) not in json.dumps(report["afterExit"]) and "PRIVATE" not in json.dumps(report["afterExit"])
 
 
 def test_current_report_refuses_changed_identity_after_existing_wait(current_cleanup_action, monkeypatch):
@@ -2445,6 +2478,42 @@ def test_entry_fixture_compile_failure_precedes_install_or_stage_creation(monkey
     assert saved['inno-entry-preflight.json']['ok'] is False
     assert saved['inno-entry-preflight.json']['errorType'] == 'RuntimeError'
     assert 'private compiler message' not in json.dumps(saved)
+
+
+@pytest.mark.parametrize("kind", ["recognized", "foreign", "projection-refused"])
+def test_entry_preflight_retains_only_helper_projected_facts_without_masking_original(monkeypatch, kind):
+    helper = case.load("inno_preflight_projection_test", ROOT / "tests/fixtures/windows_native_entry.py")
+    facts = {"stdoutBytes": 123, "stderrBytes": 0, "stdoutTruncated": False,
+             "stderrTruncated": False, "exitCode": 1,
+             "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}}
+    original = RuntimeError("PRIVATE") if kind == "foreign" else helper.PreflightFailure(facts)
+    original.entry_diagnostics = {**facts, "stdout": "PRIVATE"}
+    original._diagnostics = {**facts, "stdout": "PRIVATE", "failure": {**facts["failure"], "message": "PRIVATE"}}
+    if kind == "projection-refused":
+        def broken(error):
+            raise ValueError("PRIVATE projection")
+        monkeypatch.setattr(helper, "preflight_failure", broken)
+    def refused():
+        raise original
+    monkeypatch.setattr(helper, "preflight", refused)
+    saved = {}
+    monkeypatch.setattr(case, "load", lambda *a: helper)
+    monkeypatch.setattr(case.account, "save", lambda name, value: saved.__setitem__(name, value))
+    monkeypatch.setattr(case.account, "folders", lambda: pytest.fail("No stage may be created"))
+    monkeypatch.setattr(case.account, "windows_root_has", lambda *a: pytest.fail("No certificate read after refusal"))
+    monkeypatch.delenv("CONSUMER_QUALIFICATION_OPENAI_API_KEY", raising=False)
+    args = SimpleNamespace(target="windows-aarch64", version="0.142.9", revision="a" * 40,
+                           channel="recommended", current_account=True, ordinary_entry_only=True)
+    with pytest.raises(type(original)) as raised:
+        case.prepare(args)
+    assert raised.value is original
+    report = saved["inno-entry-preflight.json"]
+    assert report["ok"] is False and report["errorType"] == type(original).__name__
+    if kind == "recognized":
+        assert report["helperDiagnostics"] == facts
+    else:
+        assert "helperDiagnostics" not in report
+    assert "PRIVATE" not in json.dumps(saved)
 
 
 @pytest.mark.parametrize('membership', [False, True])

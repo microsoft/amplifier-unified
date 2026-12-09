@@ -3170,7 +3170,16 @@ def _after_exit_diagnostics(value, retained_left):
 
 
 
-def after_exit_projection(raw):
+# Fixed diagnostic labels from windows_uninstall.last_names, not deletion authority.
+# Dynamic launcher names stay unknown; no private suffix is retained.
+_AFTER_EXIT_ROOT_NAMES = frozenset({
+    "shared", "app", "capture", "ownership", "import", "workspace", "export",
+    "python", "tools", "source-store", "cache", "temp", "python-bin", "tool-bin",
+    "s", "git", "uv", "host", "bin", "new",
+})
+
+
+def after_exit_projection(raw, *, root):
     """Only fixed facts from the existing helper's final report; never paths or error text."""
     unconfirmed = {"status": "unconfirmed", "code": "invalid-report"}
     if not isinstance(raw, bytes) or len(raw) > 16384:
@@ -3194,9 +3203,16 @@ def after_exit_projection(raw):
     diagnostics = {}
     if "diagnostics" in value:
         try:
-            diagnostics["diagnostics"] = _after_exit_diagnostics(value["diagnostics"], len(value["left"]))
+            facts = _after_exit_diagnostics(value["diagnostics"], len(value["left"]))
         except ValueError:
             return unconfirmed
+        # The caller already admitted this root. Compare only exact immediate
+        # Windows paths; never resolve, inspect, normalize or publish a raw path.
+        names = {str(root) + "\\" + name: name for name in _AFTER_EXIT_ROOT_NAMES}
+        diagnostics["diagnostics"] = {**facts, "left": [
+            {**row, "name": names.get(path, "unknown") if row["class"] == "named-root-entry" else "unknown"}
+            for path, row in zip(value["left"], facts["left"])
+        ]}
     reasons = {"": "none", "Record refused": "record-refused",
                "Invalid root, token or choice": "input-refused", "Not a single folder name": "folder-name-refused",
                "Invalid duration": "duration-refused", "Root or token refused": "root-or-token-refused",

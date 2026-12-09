@@ -3082,12 +3082,15 @@ def helper_report(**changes):
                        "folderRemoved": False, "reason": "PRIVATE exception", **changes}).encode("utf-8-sig")
 
 
+AFTER_EXIT_ROOT = r"C:\Users\PRIVATE\AppData\Local\Amplifier"
+
+
 @pytest.mark.parametrize("reason, label", [("", "none"), ("Record refused", "record-refused"),
     ("Invalid root, token or choice", "input-refused"), ("Not a single folder name", "folder-name-refused"),
     ("Invalid duration", "duration-refused"), ("Root or token refused", "root-or-token-refused"),
     ("Kept files refused", "kept-files-refused"), ("PRIVATE exception", "unknown")])
 def test_after_exit_projection_never_exposes_paths_or_exception_text(case, reason, label):
-    result = case.after_exit_projection(helper_report(reason=reason))
+    result = case.after_exit_projection(helper_report(reason=reason), root=AFTER_EXIT_ROOT)
     assert result == {"status": "observed", "passes": 3, "leftCount": 1, "elapsed": 60.2,
                       "folderRemoved": False, "reason": label}
     assert "PRIVATE" not in json.dumps(result) and "left" not in result
@@ -3099,7 +3102,7 @@ def test_after_exit_projection_never_exposes_paths_or_exception_text(case, reaso
     helper_report(folderRemoved=1), helper_report(reason={"PRIVATE": 1}), helper_report(extra="PRIVATE"),
     helper_report(left=["PRIVATE"] * 21), helper_report(left=[{}]), helper_report(leftCount=0)])
 def test_after_exit_projection_missing_partial_or_malformed_is_unconfirmed(case, raw):
-    result = case.after_exit_projection(raw)
+    result = case.after_exit_projection(raw, root=AFTER_EXIT_ROOT)
     assert result["status"] == "unconfirmed" and "PRIVATE" not in json.dumps(result)
     assert "pending" not in json.dumps(result)
 
@@ -3116,21 +3119,84 @@ def after_exit_facts():
 
 def test_after_exit_projection_keeps_failure_class_without_private_path(case):
     facts = after_exit_facts()
-    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    result = case.after_exit_projection(helper_report(diagnostics=facts), root=AFTER_EXIT_ROOT)
     assert result["status"] == "observed" and result["folderRemoved"] is False
-    assert result["diagnostics"] == facts
+    assert result["diagnostics"] == {**facts, "left": [{**facts["left"][0], "name": "unknown"}]}
     assert "PRIVATE" not in json.dumps(result)
     # A failure during a pass does not claim that this item still remains at exit.
     facts["left"] = []
     facts["rootRemoval"] = "removed"
-    result = case.after_exit_projection(helper_report(left=[], leftCount=0, folderRemoved=True, diagnostics=facts))
+    result = case.after_exit_projection(
+        helper_report(left=[], leftCount=0, folderRemoved=True, diagnostics=facts), root=AFTER_EXIT_ROOT)
     assert result["status"] == "observed" and result["diagnostics"]["failures"]
+
+
+def test_after_exit_projection_names_only_exact_static_product_folders(case):
+    from amplifier_web import windows_uninstall
+    names = windows_uninstall.last_names(short=True, packaged=True)
+    assert set(names) == case._AFTER_EXIT_ROOT_NAMES and len(names) == 20
+    facts = after_exit_facts()
+    facts["left"] = [{"class": "named-root-entry", "disposition": "later-created"} for _ in names]
+    result = case.after_exit_projection(helper_report(
+        left=[AFTER_EXIT_ROOT + "\\" + name for name in names], leftCount=23, diagnostics=facts),
+        root=AFTER_EXIT_ROOT)
+    assert result["status"] == "observed" and result["leftCount"] == 23
+    assert [row["name"] for row in result["diagnostics"]["left"]] == names
+    assert all(row["disposition"] == "later-created" for row in result["diagnostics"]["left"])
+    assert "PRIVATE" not in json.dumps(result) and "name" not in facts["left"][0]
+
+
+@pytest.mark.parametrize("path,kind", [
+    (r"C:\Other\Amplifier\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"-other\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\shared\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\cache\..\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\temp:PRIVATE", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\Temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT.lower() + r"\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + "\\temp\\", "named-root-entry"),
+    (AFTER_EXIT_ROOT + "/temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\launcher-0.142.9-1234abcd", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\PRIVATE", "named-root-entry"),
+    (AFTER_EXIT_ROOT, "installation-root"),
+    ("\\\\?\\" + AFTER_EXIT_ROOT + r"\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\.\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\\temp", "named-root-entry"),
+    (AFTER_EXIT_ROOT + r"\temp", "other-root-entry"),
+    (AFTER_EXIT_ROOT + r"\temp", "parked-entry"),
+])
+def test_after_exit_projection_refuses_name_inference_from_other_paths_or_classes(case, path, kind):
+    facts = after_exit_facts()
+    facts["left"] = [{"class": kind, "disposition": "remaining"}]
+    result = case.after_exit_projection(helper_report(left=[path], diagnostics=facts), root=AFTER_EXIT_ROOT)
+    assert result["status"] == "observed"
+    assert result["diagnostics"]["left"] == [{"class": kind, "disposition": "remaining", "name": "unknown"}]
+    assert "PRIVATE" not in json.dumps(result) and path not in json.dumps(result)
+
+
+def test_after_exit_projection_pairs_names_by_original_position(case):
+    facts = after_exit_facts()
+    facts["left"] = [
+        {"class": "named-root-entry", "disposition": "later-created"},
+        {"class": "named-root-entry", "disposition": "remaining"},
+        {"class": "parked-entry", "disposition": "delete-failed"},
+    ]
+    result = case.after_exit_projection(helper_report(
+        left=[AFTER_EXIT_ROOT + r"\temp", "PRIVATE/unknown", AFTER_EXIT_ROOT + r"\cache"],
+        leftCount=3, diagnostics=facts), root=AFTER_EXIT_ROOT)
+    assert result["diagnostics"]["left"] == [
+        {**facts["left"][0], "name": "temp"},
+        {**facts["left"][1], "name": "unknown"},
+        {**facts["left"][2], "name": "unknown"},
+    ]
+    assert "PRIVATE" not in json.dumps(result)
 
 
 
 @pytest.mark.parametrize("change", [
     lambda d: d.update(extra="PRIVATE"),
     lambda d: d["left"][0].update(path="PRIVATE"),
+    lambda d: d["left"][0].update(name="temp"),
     lambda d: d["left"][0].update(disposition="PRIVATE"),
     lambda d: d.update(left=[]),
     lambda d: d["failures"][0].update(message="PRIVATE"),
@@ -3147,7 +3213,7 @@ def test_after_exit_projection_keeps_failure_class_without_private_path(case):
 def test_after_exit_projection_rejects_unbounded_or_private_diagnostics(case, change):
     facts = after_exit_facts()
     change(facts)
-    result = case.after_exit_projection(helper_report(diagnostics=facts))
+    result = case.after_exit_projection(helper_report(diagnostics=facts), root=AFTER_EXIT_ROOT)
     assert result == {"status": "unconfirmed", "code": "invalid-report"}
 
 

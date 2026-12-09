@@ -1,7 +1,6 @@
 """Portable admission/receipt checks; these do not qualify Windows UI input."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import importlib.util
 import json
@@ -49,7 +48,7 @@ def successful(entry, value):
     return value
 
 
-def fake_helper(entry, monkeypatch, paths, outcome, *, code=0, timeout=False):
+def fake_helper(entry, monkeypatch, paths, outcome, *, code=0, timeout=False, stdout=b"", stderr=b""):
     calls = []
 
     def execute(argv, **kwargs):
@@ -62,6 +61,8 @@ def fake_helper(entry, monkeypatch, paths, outcome, *, code=0, timeout=False):
         assert script.read_text(encoding="utf-8-sig") == entry.SCRIPT
         result = outcome(initial)
         receipt.write_text(json.dumps(result))
+        kwargs["stdout"].write(stdout)
+        kwargs["stderr"].write(stderr)
         if timeout:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return SimpleNamespace(returncode=code)
@@ -87,10 +88,121 @@ def test_one_fixed_system_powershell_program_and_finite_scoped_success(entry, pa
     assert argv[0] == str(paths[0].parent / "Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
     assert argv[1:6] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-File"]
     assert argv[-2:] == ["-Receipt", str(paths[3])]
-    assert options == {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
-                       "stderr": subprocess.DEVNULL, "timeout": 900, "check": False}
+    assert options["stdin"] == subprocess.DEVNULL and options["timeout"] == 900 and options["check"] is False
+    assert set(options) == {"stdin", "stdout", "stderr", "timeout", "check"}
+    assert options["stdout"].closed and options["stderr"].closed
+    assert result["helperDiagnostics"] == {"stdoutBytes": 0, "stderrBytes": 0,
+        "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0}
     assert not Path(argv[6]).exists()  # Only the helper's own temporary script is removed.
     assert paths[0].exists() and paths[1].exists()
+
+
+def diagnostic(**change):
+    value = {"schema": 1, "stage": "automation-root", "errorType": "COMException", "hresult": -2147467259,
+             **change}
+    return b"NATIVE_ENTRY_DIAGNOSTIC=" + json.dumps(value).encode() + b"\n"
+
+
+def test_startup_failure_supplements_unchanged_receipt_without_inventing_entry_or_cleanup(entry, paths, monkeypatch):
+    output = diagnostic()
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
+                        stdout=output, stderr=b"PRIVATE error and path")
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False
+    assert result["stage"] == "not-started" and result["inputs"] == []
+    assert result["failureKind"] is result["failureStage"] is result["failureHResult"] is None
+    assert result["nativeProfileRetainedForGuestTeardown"] is None and result["cleanupQualified"] is False
+    assert result["helperDiagnostics"]["failure"] == {
+        "stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}
+    assert result["helperDiagnostics"]["stdoutBytes"] == len(output)
+    assert result["helperDiagnostics"]["stderrBytes"] == len(b"PRIVATE error and path")
+    assert "PRIVATE" not in json.dumps(result)
+    assert json.loads(paths[3].read_text()) == result
+    with pytest.raises(FileExistsError):
+        entry.run(*paths)
+    assert len(calls) == 1
+
+
+def test_receipt_write_failure_keeps_last_input_and_failure_facts(entry, paths, monkeypatch):
+    def failed(value):
+        value.update(stage="cold-activate-shortcut", failureKind="input-partially-delivered",
+                     failureStage="cold-activate-shortcut", failureHResult=-1,
+                     inputs=[{"stage": "cold-activate-shortcut", "status": "unknown"}])
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, failed, code=1,
+                        stdout=diagnostic(stage="writing-receipt", errorType="IOException"))
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False
+    assert result["stage"] == result["failureStage"] == "cold-activate-shortcut"
+    assert result["failureKind"] == "input-partially-delivered" and result["failureHResult"] == -1
+    assert result["inputs"] == [{"stage": "cold-activate-shortcut", "status": "unknown"}]
+    assert result["helperDiagnostics"]["failure"]["stage"] == "writing-receipt"
+    assert result["nativeQuitVerified"] is result["cleanupQualified"] is False
+
+
+def test_optional_output_failure_keeps_original_failed_exit_and_receipt(entry, paths, monkeypatch):
+    def failed(value):
+        value.update(stage="cold-activate-shortcut", failureKind="input-partially-delivered",
+                     inputs=[{"stage": "cold-activate-shortcut", "status": "unknown"}])
+        return value
+    calls = fake_helper(entry, monkeypatch, paths, failed, code=1)
+    def unreadable(*args):
+        raise OSError(5, "PRIVATE optional diagnostic read failure")
+    monkeypatch.setattr(entry, "_output_facts", unreadable)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False and result["helperExitCode"] == 1
+    assert result["stage"] == "cold-activate-shortcut" and result["failureKind"] == "input-partially-delivered"
+    assert result["inputs"] == [{"stage": "cold-activate-shortcut", "status": "unknown"}]
+    assert result["helperDiagnostics"] == {"exitCode": 1}
+    assert json.loads(paths[3].read_text()) == result and "PRIVATE" not in json.dumps(result)
+
+
+def test_helper_output_is_bounded_and_private_text_is_not_retained(entry, paths, monkeypatch):
+    stdout = diagnostic(message="PRIVATE exception message", path="PRIVATE path") + b"PRIVATE" * 2000
+    stderr = b"PRIVATE" * 2000
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1, stdout=stdout, stderr=stderr)
+    result = entry.run(*paths)
+    report = result["helperDiagnostics"]
+    assert len(calls) == 1
+    assert report["stdoutBytes"] == len(stdout) and report["stderrBytes"] == len(stderr)
+    assert report["stdoutTruncated"] is report["stderrTruncated"] is True
+    assert "failure" not in report  # A second diagnostic might lie beyond the retained prefix.
+    assert "PRIVATE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("output", [
+    b"NATIVE_ENTRY_DIAGNOSTIC=not-json\n",
+    diagnostic(schema=True), diagnostic(stage="PRIVATE path"), diagnostic(errorType="PRIVATE error"),
+    diagnostic(hresult=True), diagnostic(hresult=2**31), diagnostic() + diagnostic(),
+])
+def test_invalid_or_ambiguous_diagnostic_is_not_exported(entry, paths, monkeypatch, output):
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1, stdout=output)
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["ok"] is False
+    assert "failure" not in result["helperDiagnostics"]
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_finite_diagnostic_discards_private_extra_fields(entry, paths, monkeypatch):
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
+                        stdout=diagnostic(message="PRIVATE message", path="PRIVATE path"))
+    result = entry.run(*paths)
+    assert len(calls) == 1
+    assert result["helperDiagnostics"]["failure"] == {
+        "stage": "automation-root", "errorType": "COMException", "hresult": -2147467259}
+    assert "PRIVATE" not in json.dumps(result)
+
+
+def test_prescript_file_refusal_keeps_only_fixed_category_without_policy_bypass(entry, paths, monkeypatch):
+    calls = fake_helper(entry, monkeypatch, paths, lambda value: value, code=1,
+                        stderr=b"PRIVATE path and error\r\n    + CategoryInfo : SecurityError: (:) [], PRIVATE\r\n")
+    result = entry.run(*paths)
+    assert len(calls) == 1 and result["stage"] == "not-started"
+    assert result["helperDiagnostics"]["stderrCategory"] == "SecurityError"
+    assert "failure" not in result["helperDiagnostics"]
+    assert result["failureKind"] is None and result["cleanupQualified"] is False
+    assert calls[0][0][1:6] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-File"]
+    assert "ExecutionPolicy" not in " ".join(calls[0][0]) and "PRIVATE" not in json.dumps(result)
 
 
 @pytest.mark.parametrize("status", ["planned", "unknown", "sent"])
@@ -216,52 +328,140 @@ def test_native_input_boundary_stays_one_fixed_sendinput_route(entry):
     assert "input-became-held" in before_send
 
 
-def test_preflight_parses_exact_source_and_compiles_only_static_declarations(entry, paths, monkeypatch):
+def fake_preflight(entry, paths, monkeypatch, outcome, *, code=0, stdout=b"", stderr=b"", timeout=False):
     calls = []
 
-    def compile_only(argv, **options):
-        calls.append(argv)
-        program = base64.b64decode(argv[-1]).decode("utf-16-le")
+    def execute(argv, **options):
+        calls.append((argv, options))
+        assert argv[0] == str(paths[0].parent / "Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        assert argv[1:6] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-File"]
+        script = Path(argv[6])
+        program = script.read_text(encoding="utf-8-sig")
+        assert argv[7] == "-Receipt" and len(argv) == 9
+        receipt = Path(argv[8])
+        initial = json.loads(receipt.read_text())
         payload = json.loads(options["input"])
         assert payload["script"] == entry.SCRIPT
-        assert payload["declarations"] in entry.SCRIPT
+        assert initial == {"schema": 1, "stage": "not-started",
+                           "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest()}
+        assert program.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n")
+        assert entry.STARTUP in program and entry.ENTRY not in program
+        assert entry.SCRIPT.startswith(entry.HEADER + entry.DIAGNOSTICS + entry.PERSISTENCE + "\ntry {\n" + entry.STARTUP)
         assert "ParseInput($source.script" in program
-        assert "Add-Type -TypeDefinition $source.declarations" in program
-        assert "OpenInputDesktop(" not in program and "SendInput(" not in program
+        assert program.index("ParseInput($source.script") < program.index(entry.STARTUP) < program.index("Stage 'startup-ready'")
+        assert "AutomationElement]::RootElement" in entry.STARTUP
+        assert "[IO.File]::Replace" in entry.PERSISTENCE
+        assert "Diagnostic $_ 'writing-receipt'" in entry.PERSISTENCE
+        assert not re.search(r"\]::(?:OpenInputDesktop|SendInput)\(|function (?:Act|Launch|Quit)\b", program)
         assert "Invoke-Expression" not in program and "scriptblock" not in program.lower()
-        assert options["timeout"] == 60 and options["text"] is True
-        return SimpleNamespace(returncode=0, stdout="native-entry-preflight-ok")
+        assert "ExecutionPolicy" not in " ".join(argv)
+        assert options["timeout"] == 60 and options["check"] is False and isinstance(options["input"], bytes)
+        assert set(options) == {"input", "stdout", "stderr", "timeout", "check"}
+        value = outcome(initial)
+        if value is None:
+            receipt.unlink()
+        else:
+            receipt.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
+        options["stdout"].write(stdout)
+        options["stderr"].write(stderr)
+        if timeout:
+            raise subprocess.TimeoutExpired(argv, options["timeout"])
+        return SimpleNamespace(returncode=code)
 
-    monkeypatch.setattr(entry.subprocess, "run", compile_only)
+    monkeypatch.setattr(entry.subprocess, "run", execute)
+    return calls
+
+
+def test_preflight_runs_identical_guarded_startup_and_receipt_writer_without_input(entry, paths, monkeypatch):
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: {**value, "stage": "startup-ready"})
     result = entry.preflight()
     assert result == {"ok": True, "scriptSha256": hashlib.sha256(entry.SCRIPT.encode()).hexdigest(),
-                      "scope": "syntax/compile only; no desktop/input/install"}
-    assert len(calls) == 1 and "-EncodedCommand" in calls[0]
+                      "startupAndReceiptVerified": True,
+                      "helperDiagnostics": {"stdoutBytes": 0, "stderrBytes": 0,
+                          "stdoutTruncated": False, "stderrTruncated": False, "exitCode": 0},
+                      "scope": "syntax/startup/receipt only; no input/install"}
+    assert len(calls) == 1
+    argv, options = calls[0]
+    assert options["stdout"].closed and options["stderr"].closed
+    assert not Path(argv[6]).exists() and not Path(argv[8]).exists()
     assert not paths[3].exists()
 
 
-@pytest.mark.parametrize("code, output", [(11, ""), (12, ""), (0, "unexpected output")])
-def test_preflight_failure_is_fixed_and_never_runs_the_entry(entry, paths, monkeypatch, code, output):
-    calls = []
-
-    def failed(argv, **options):
-        calls.append(argv)
-        return SimpleNamespace(returncode=code, stdout=output)
-
-    monkeypatch.setattr(entry.subprocess, "run", failed)
-    with pytest.raises(RuntimeError, match="parsing or compilation failed"):
+@pytest.mark.parametrize("code, outcome, output", [
+    (1, lambda value: value, diagnostic()),
+    (0, lambda value: value, b""),
+    (0, lambda value: {**value, "stage": "startup-ready", "scriptSha256": "0" * 64}, b""),
+    (0, lambda value: {**value, "stage": "startup-ready", "extra": "PRIVATE"}, b""),
+    (0, lambda value: b"invalid PRIVATE JSON", b""),
+    (0, lambda value: b"x" * 4097, b""),
+    (0, lambda value: None, b""),
+    (0, lambda value: {**value, "stage": "startup-ready"}, diagnostic(stage="writing-receipt")),
+])
+def test_preflight_refuses_failed_or_unconfirmed_startup_receipt_without_entry_or_retry(
+        entry, paths, monkeypatch, code, outcome, output):
+    calls = fake_preflight(entry, paths, monkeypatch, outcome, code=code, stdout=output,
+                           stderr=b"PRIVATE native error")
+    with pytest.raises(entry.PreflightFailure, match="startup or receipt preflight did not complete") as error:
         entry.preflight()
     assert len(calls) == 1 and not paths[3].exists()
+    assert not Path(calls[0][0][6]).exists() and not Path(calls[0][0][8]).exists()
+    assert "PRIVATE" not in str(error.value) + json.dumps(entry.preflight_failure(error.value))
 
 
 def test_preflight_timeout_does_not_retry_or_create_entry_receipt(entry, paths, monkeypatch):
-    calls = []
-
-    def timeout(argv, **options):
-        calls.append(argv)
-        raise subprocess.TimeoutExpired(argv, options["timeout"])
-
-    monkeypatch.setattr(entry.subprocess, "run", timeout)
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: value, timeout=True,
+                           stdout=diagnostic(stage="automation-root"))
     with pytest.raises(RuntimeError, match="preflight did not complete"):
         entry.preflight()
     assert len(calls) == 1 and not paths[3].exists()
+
+
+def test_preflight_failure_projection_does_not_trust_arbitrary_exception_attributes(entry):
+    foreign = RuntimeError("PRIVATE exception")
+    foreign._diagnostics = {"failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -1}}
+    assert entry.preflight_failure(foreign) is None
+    owned = entry.PreflightFailure({})
+    owned._diagnostics = {"stdoutBytes": True, "stderrBytes": -1, "exitCode": "PRIVATE",
+                          "stderrCategory": "PRIVATE", "message": "PRIVATE",
+                          "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -1,
+                                      "message": "PRIVATE"}}
+    assert entry.preflight_failure(owned) == {
+        "failure": {"stage": "automation-root", "errorType": "COMException", "hresult": -1}}
+
+
+def test_preflight_setup_error_without_diagnostics_keeps_original_context(entry, paths, monkeypatch):
+    original = OSError(13, "PRIVATE temporary script creation failure")
+    calls = []
+    def fail_before_capture(*args, **kwargs):
+        calls.append(True)
+        raise original
+    monkeypatch.setattr(entry, "_invoke", fail_before_capture)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    assert calls == [True] and not paths[3].exists()
+    assert entry.preflight_failure(caught.value) == {}
+    assert caught.value.__context__ is original and caught.value.__suppress_context__ is True
+    assert not hasattr(original, "entry_diagnostics")
+    assert "PRIVATE" not in str(caught.value)
+
+
+@pytest.mark.parametrize("kind", ["timeout", "spawn"])
+def test_optional_output_failure_never_masks_original_invocation_error(entry, paths, monkeypatch, kind):
+    original = (subprocess.TimeoutExpired(["PRIVATE command"], 900) if kind == "timeout"
+                else OSError(13, "PRIVATE spawn failure"))
+    calls, streams = [], []
+    def failed(argv, **options):
+        calls.append(argv)
+        raise original
+    def unreadable(stdout, stderr):
+        streams.extend((stdout, stderr))
+        raise OSError(5, "PRIVATE optional diagnostic read failure")
+    monkeypatch.setattr(entry.subprocess, "run", failed)
+    monkeypatch.setattr(entry, "_output_facts", unreadable)
+    with pytest.raises(type(original)) as caught:
+        entry._invoke(entry.SCRIPT, paths[3], timeout=900)
+    assert caught.value is original and len(calls) == 1
+    assert original.entry_diagnostics == ({"timedOut": True} if kind == "timeout" else {"spawnErrno": 13})
+    assert len(streams) == 2 and all(stream.closed for stream in streams)
+    assert not Path(calls[0][6]).exists() and not paths[3].exists()
+    assert "PRIVATE" not in json.dumps(original.entry_diagnostics)

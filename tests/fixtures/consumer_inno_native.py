@@ -402,12 +402,21 @@ def prepare(args):
         account.need("CONSUMER_QUALIFICATION_OPENAI_API_KEY" not in os.environ,
                      "Ordinary entry must not receive a model credential")
         chosen["ordinaryEntryOnly"] = True
+        helper = None
         try:
-            preflight = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py").preflight()
+            helper = load("inno_entry_preflight", ROOT / "tests/fixtures/windows_native_entry.py")
+            preflight = helper.preflight()
             account.windows_root_has("0" * 40)  # Read capability only; membership is irrelevant.
             preflight["certificateStoreReadable"] = True
         except BaseException as error:
-            account.save("inno-entry-preflight.json", {"ok": False, **failure(error)})
+            report = {"ok": False, **failure(error)}
+            try:
+                diagnostics = helper.preflight_failure(error) if helper is not None else None
+                if diagnostics is not None:
+                    report["helperDiagnostics"] = diagnostics
+            except Exception:
+                pass  # Optional fixed diagnostics must not mask the original refusal.
+            account.save("inno-entry-preflight.json", report)
             raise
         account.save("inno-entry-preflight.json", preflight)
     expected = INSTALLERS[args.target]
@@ -1701,7 +1710,7 @@ def remove_current_state(stage, prepared):
         api.close(handle)
 
 
-def current_after_exit_report(stage):
+def current_after_exit_report(stage, *, root):
     """One private read at the existing verifier; no new wait or process-settlement claim."""
     result = {"scope": "after-exit helper report; process settlement unconfirmed",
               "status": "unconfirmed", "code": "private-read-refused", "fileCleanup": "retained-unconfirmed"}
@@ -1709,7 +1718,7 @@ def current_after_exit_report(stage):
         with current_private(stage) as private:
             raw = private.read_private("after-exit.json", limit=16384)
             result.pop("code")
-            result.update(account.after_exit_projection(raw))
+            result.update(account.after_exit_projection(raw, root=root))
             if result["status"] == "observed":
                 try:
                     # Existing removal pins the deletion object, verifies its private
@@ -1794,7 +1803,7 @@ def verify_current_cleanup():
                 time.sleep(3)
             if action["uninstallRequired"]:
                 current_identity(stage, prepared)
-                report["afterExit"] = current_after_exit_report(stage)
+                report["afterExit"] = current_after_exit_report(stage, root=root)
             account.need(not os.path.lexists(root), "The owned installation remains; no raw deletion is allowed")
             account.need(not any(account.task("state", name)["exists"] for name in current_tasks(identity["token"]["sid"])),
                          "An owned application task remains")
