@@ -1074,13 +1074,64 @@ function StartOwner($owner) {
   StartCheck 'verified'
   $package
 }
+function ObserveStartControls($nodes) {
+  $o=$r.startEntry.controlObservation
+  $counts=@('nameMatches','enabledMatches','onscreenMatches','positiveAreaMatches','visibleMatches','invokeMatches','actionableMatches')
+  $o.descendantTotal=$nodes.Count
+  if($nodes.Count -gt 4096) { $o.state='over-limit'; Save; return }
+  foreach($key in $counts) { $o.$key=0 }
+  $candidate=$null; $property='name'
+  try {
+    foreach($node in $nodes) {
+      $candidate=$null; $property='name'; $c=$node.Current
+      if($c.Name -cne 'File Explorer') { continue }
+      $o.nameMatches++
+      $candidate=[pscustomobject]@{
+        name='File Explorer'; state='unreadable'; failedProperty=$null
+        processId=$null; controlType=$null; enabled=$null; offscreen=$null
+        positiveArea=$null; invokeAvailable=$null
+      }
+      if($o.candidates.Count -lt 8) { $o.candidates+=@($candidate) } else { $o.candidatesTruncated=$true }
+      $property='properties'
+      $id=$c.ProcessId; $type=$c.ControlType.Id
+      if($id -le 0 -or $type -lt 50000 -or $type -ge 51000) { throw [InvalidOperationException]::new() }
+      $candidate.processId=$id; $candidate.controlType=$type
+      $candidate.enabled=$c.IsEnabled; $candidate.offscreen=$c.IsOffscreen
+      $candidate.positiveArea=$c.BoundingRectangle.Width -gt 0 -and $c.BoundingRectangle.Height -gt 0
+      $property='invoke'; $invoke=$node.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+      if($invoke -isnot [bool]) { throw [InvalidOperationException]::new() }
+      $candidate.invokeAvailable=$invoke
+      if($candidate.enabled) { $o.enabledMatches++ }; if(!$candidate.offscreen) { $o.onscreenMatches++ }
+      if($candidate.positiveArea) { $o.positiveAreaMatches++ }
+      $visible=$candidate.enabled -and !$candidate.offscreen -and $candidate.positiveArea
+      if($visible) { $o.visibleMatches++ }; if($invoke) { $o.invokeMatches++ }
+      if($visible -and $invoke) { $o.actionableMatches++ }
+      $candidate.state='observed'
+    }
+    $o.state='observed'
+  } catch {
+    $o.state='unreadable'; $o.failedProperty=$property
+    if($null -ne $candidate) { $candidate.failedProperty=$property }
+    foreach($key in $counts) { $o.$key=$null }
+  } finally { Save }
+}
 function StartControl($owner) {
   [void](StartOwner $owner)
   $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
   StartCheck 'control-process'
   Need ($window.Current.ProcessId -eq $owner.pid) 'start-owner-unverified'
   StartCheck 'verified'
-  $items=@($window.FindAll($descendants,$all) | Where-Object {
+  $r.startEntry.controlObservation=[pscustomobject]@{
+    state='observing'; failedProperty=$null; descendantTotal=$null
+    nameMatches=$null; enabledMatches=$null; onscreenMatches=$null; positiveAreaMatches=$null
+    visibleMatches=$null; invokeMatches=$null; actionableMatches=$null
+    candidatesTruncated=$false; candidates=@()
+  }
+  Save
+  try { $nodes=@($window.FindAll($descendants,$all)) }
+  catch { $r.startEntry.controlObservation.state='unreadable'; $r.startEntry.controlObservation.failedProperty='enumeration'; Save; throw }
+  ObserveStartControls $nodes
+  $items=@($nodes | Where-Object {
     $_.Current.Name -ceq 'File Explorer' -and (Visible $_) -and
     $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
   })
@@ -1123,7 +1174,7 @@ function StartPoint($owner,$point) {
 function StartExplorer {
   $r.startEntry=[pscustomobject]@{
     status='observing'; owner=$null; matches=$null; control=$null
-    ownerCheck='not-started'; ownerObservation=$null
+    ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null
     ownerVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
@@ -1635,14 +1686,75 @@ def _start_owner_observation(value):
             if value['packageStatus'] == 'packaged' else all(name is None for name in names))
 
 
+START_CONTROL_COUNTS = ('nameMatches', 'enabledMatches', 'onscreenMatches', 'positiveAreaMatches',
+                        'visibleMatches', 'invokeMatches', 'actionableMatches')
+START_CONTROL_FAILURES = {'enumeration', 'name', 'properties', 'invoke'}
+
+
+def _start_control_observation(value):
+    """Exact-name candidates and filter counts; incomplete reads are not zero."""
+    if (not isinstance(value, dict) or set(value) != {'state', 'failedProperty', 'descendantTotal',
+            'candidatesTruncated', 'candidates', *START_CONTROL_COUNTS}
+            or value['state'] not in ('observing', 'observed', 'unreadable', 'over-limit')
+            or value['failedProperty'] is not None and (not isinstance(value['failedProperty'], str)
+                or value['failedProperty'] not in START_CONTROL_FAILURES)
+            or value['descendantTotal'] is not None and (type(value['descendantTotal']) is not int
+                or not 0 <= value['descendantTotal'] < 2**31)
+            or any(value[k] is not None and (type(value[k]) is not int or not 0 <= value[k] <= 4096)
+                   for k in START_CONTROL_COUNTS)
+            or type(value['candidatesTruncated']) is not bool
+            or not isinstance(value['candidates'], list) or len(value['candidates']) > 8):
+        return False
+    for candidate in value['candidates']:
+        if (not isinstance(candidate, dict) or set(candidate) != {'name', 'state', 'failedProperty',
+                'processId', 'controlType', 'enabled', 'offscreen', 'positiveArea', 'invokeAvailable'}
+                or candidate['name'] != 'File Explorer' or candidate['state'] not in ('observed', 'unreadable')
+                or candidate['failedProperty'] is not None and (not isinstance(candidate['failedProperty'], str)
+                    or candidate['failedProperty'] not in START_CONTROL_FAILURES - {'enumeration', 'name'})
+                or candidate['processId'] is not None and (type(candidate['processId']) is not int
+                    or not 0 < candidate['processId'] < 2**32)
+                or candidate['controlType'] is not None and (type(candidate['controlType']) is not int
+                    or not 50000 <= candidate['controlType'] < 51000)
+                or any(candidate[k] is not None and type(candidate[k]) is not bool
+                       for k in ('enabled', 'offscreen', 'positiveArea', 'invokeAvailable'))):
+            return False
+        if candidate['state'] == 'observed':
+            if (candidate['failedProperty'] is not None
+                    or any(candidate[k] is None for k in ('processId', 'controlType', 'enabled', 'offscreen',
+                                                         'positiveArea', 'invokeAvailable'))):
+                return False
+        elif candidate['failedProperty'] is None:
+            return False
+    if value['state'] == 'observed':
+        if (value['failedProperty'] is not None or value['descendantTotal'] is None
+                or value['descendantTotal'] > 4096 or any(value[k] is None for k in START_CONTROL_COUNTS)):
+            return False
+        names = value['nameMatches']
+        return (names <= value['descendantTotal']
+                and all(value[k] <= names for k in START_CONTROL_COUNTS)
+                and value['visibleMatches'] <= min(value[k] for k in ('enabledMatches', 'onscreenMatches', 'positiveAreaMatches'))
+                and value['actionableMatches'] <= min(value['visibleMatches'], value['invokeMatches'])
+                and len(value['candidates']) == min(names, 8)
+                and value['candidatesTruncated'] == (names > 8)
+                and all(c['state'] == 'observed' for c in value['candidates']))
+    if any(value[k] is not None for k in START_CONTROL_COUNTS):
+        return False
+    if value['state'] == 'unreadable':
+        return value['failedProperty'] is not None
+    return (value['failedProperty'] is None and not value['candidates'] and not value['candidatesTruncated']
+            and (value['descendantTotal'] is None if value['state'] == 'observing'
+                 else value['descendantTotal'] is not None and value['descendantTotal'] > 4096))
+
+
 def _start_facts(value):
     """Separate unverified owner observations from the exact admitted Start owner."""
     flags = ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
     if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
-                                                    'ownerCheck', 'ownerObservation', *flags}
+                                                    'ownerCheck', 'ownerObservation', 'controlObservation', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
+            or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
             or any(type(value[k]) is not bool for k in flags)
             or value['matches'] is not None and (type(value['matches']) is not int or not 0 <= value['matches'] <= 4096)):
         return False
@@ -1802,6 +1914,9 @@ def _closed_diagnostics(value):
         safe['startEntry'] = {**start,
             'owner': dict(start['owner']) if start['owner'] is not None else None,
             'ownerObservation': dict(start['ownerObservation']) if start['ownerObservation'] is not None else None,
+            'controlObservation': {**start['controlObservation'], 'candidates': [
+                dict(c)
+                for c in start['controlObservation']['candidates']]} if start['controlObservation'] is not None else None,
             'control': {**start['control'], **{key: list(start['control'][key])
                        for key in ('runtimeId', 'rectangle', 'point')}} if start['control'] is not None else None}
     if _visual_facts(value.get('visualObservation')):

@@ -1201,12 +1201,26 @@ def start_owner_observation(**change):
             'packageFamilyName': family, **change}
 
 
+def start_candidate_observation(**change):
+    return {'name': 'File Explorer', 'state': 'observed', 'failedProperty': None,
+            'processId': 2234, 'controlType': 50000, 'enabled': True, 'offscreen': False,
+            'positiveArea': True, 'invokeAvailable': True, **change}
+
+
+def start_control_observation(**change):
+    return {'state': 'observed', 'failedProperty': None, 'descendantTotal': 12,
+            'nameMatches': 1, 'enabledMatches': 1, 'onscreenMatches': 1,
+            'positiveAreaMatches': 1, 'visibleMatches': 1, 'invokeMatches': 1,
+            'actionableMatches': 1, 'candidatesTruncated': False,
+            'candidates': [start_candidate_observation()], **change}
+
+
 def start_entry(**change):
     # Synthetic UIA properties exercise the closed receipt; they are not an
     # observation or a required type/automation ID for the native Start tile.
     family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
     return {'status': 'verified', 'ownerCheck': 'verified',
-            'ownerObservation': start_owner_observation(),
+            'ownerObservation': start_owner_observation(), 'controlObservation': None,
             'owner': {'pid': 2234, 'session': 3,
                       'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
                       'started': '7654321', 'accountSid': 'S-1-5-21-123',
@@ -1245,6 +1259,89 @@ def test_start_entry_records_observed_uia_properties_without_a_guessed_selector(
     assert report['startEntry']['control'] is not facts['control']
     for field in ('runtimeId', 'rectangle', 'point'):
         assert report['startEntry']['control'][field] is not facts['control'][field]
+
+
+@pytest.mark.parametrize('properties,counts', [
+    ({'invokeAvailable': False}, {'invokeMatches': 0, 'actionableMatches': 0}),
+    ({'enabled': False}, {'enabledMatches': 0, 'visibleMatches': 0, 'actionableMatches': 0}),
+    ({'offscreen': True}, {'onscreenMatches': 0, 'visibleMatches': 0, 'actionableMatches': 0}),
+    ({'positiveArea': False}, {'positiveAreaMatches': 0, 'visibleMatches': 0, 'actionableMatches': 0}),
+])
+def test_start_control_diagnostics_preserve_unusable_properties_without_admitting_control(entry, properties, counts):
+    observation = start_control_observation(candidates=[start_candidate_observation(**properties)], **counts)
+    facts = start_entry(status='refused', controlObservation=observation,
+                        matches=observation['actionableMatches'], control=None,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    projected = entry._closed_diagnostics({'startEntry': facts})['startEntry']
+    assert projected == facts and projected['controlObservation'] is not observation
+    assert projected['controlObservation']['candidates'] is not observation['candidates']
+    actual = projected['controlObservation']['candidates'][0]
+    assert actual is not observation['candidates'][0]
+    assert projected['control'] is None and not projected['controlVerified']
+
+
+def test_start_control_diagnostics_keep_bounded_candidates_and_full_observed_count(entry):
+    observation = start_control_observation(**{
+        key: 9 for key in start_control_observation() if key.endswith('Matches')},
+        candidates=[start_candidate_observation(processId=2234 + index) for index in range(8)],
+        candidatesTruncated=True)
+    facts = start_entry(status='refused', controlObservation=observation, matches=9, control=None,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts})['startEntry']['controlObservation']
+    assert retained == observation and retained['nameMatches'] == 9
+    assert len(retained['candidates']) == 8 and retained['candidatesTruncated'] is True
+
+
+@pytest.mark.parametrize('state,total', [('observing', None), ('over-limit', 4097)])
+def test_start_control_unfinished_observation_keeps_filter_counts_unknown(entry, state, total):
+    observation = start_control_observation(state=state, descendantTotal=total, candidates=[], **{
+        key: None for key in start_control_observation() if key.endswith('Matches')})
+    facts = start_entry(status='refused', controlObservation=observation, matches=None, control=None,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {'startEntry': facts}
+    observation['nameMatches'] = 0
+    assert not entry._start_facts(facts)
+
+
+@pytest.mark.parametrize('field,value', [
+    ('state', 'PRIVATE'), ('failedProperty', 'PRIVATE'), ('extra', 'PRIVATE name'),
+    ('descendantTotal', True), ('descendantTotal', -1), ('descendantTotal', 2 ** 31),
+    ('nameMatches', None), ('enabledMatches', True), ('onscreenMatches', -1),
+    ('positiveAreaMatches', 4097), ('visibleMatches', '1'),
+    ('invokeMatches', 2 ** 31), ('actionableMatches', 4097),
+    ('candidatesTruncated', 1), ('candidates', [start_candidate_observation()] * 9),
+])
+def test_start_control_diagnostic_summary_rejects_unknown_unbounded_or_incomplete_facts(entry, field, value):
+    facts = start_entry(controlObservation=start_control_observation(**{field: value}))
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('field,value', [
+    ('name', 'PRIVATE other item'), ('state', 'PRIVATE'), ('failedProperty', 'name'),
+    ('title', 'PRIVATE raw name'), ('processId', True), ('processId', 2 ** 32),
+    ('controlType', True), ('controlType', -1), ('enabled', 1), ('offscreen', 'false'),
+    ('positiveArea', 1), ('invokeAvailable', 1),
+    ('automationId', 'PRIVATE'), ('runtimeId', [42, 1]), ('point', [1, 2]),
+])
+def test_start_control_candidate_diagnostics_reject_private_or_unbounded_properties(entry, field, value):
+    observation = start_control_observation(candidates=[start_candidate_observation(**{field: value})])
+    facts = start_entry(controlObservation=observation)
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
+
+
+@pytest.mark.parametrize('scope,field', [
+    ('summary', field) for field in start_control_observation()
+] + [('candidate', field) for field in start_candidate_observation()])
+def test_start_control_diagnostics_require_the_closed_record(entry, scope, field):
+    observation = start_control_observation()
+    del (observation if scope == 'summary' else observation['candidates'][0])[field]
+    facts = start_entry(controlObservation=observation)
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
 
 @pytest.mark.parametrize('status', ['observing', 'refused'])
@@ -1393,7 +1490,7 @@ def test_start_entry_rejects_prior_system_owner_even_with_complete_guard_facts(e
 def test_start_entry_observes_one_current_system_control_before_any_input(entry):
     # Source guard checks only; the actual Windows UIA observation is separate.
     source = entry.START_ENTRY
-    owner = source.split('function StartOwner(', 1)[1].split('function StartControl(', 1)[0]
+    owner = source.split('function StartOwner(', 1)[1].split('function ObserveStartControls(', 1)[0]
     assert 'Desktop' in owner and "$r.currentSession.state -ceq 'active'" in owner
     assert '$r.currentSession.identityVerified' in owner
     assert '(SameIdentity $now $owner) -and $now.hwnd -eq $owner.hwnd' in owner
@@ -1431,7 +1528,7 @@ def test_start_entry_observes_one_current_system_control_before_any_input(entry)
 
 def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refusal(entry):
     source = entry.START_ENTRY
-    owner = source.split('function StartOwner(', 1)[1].split('function StartControl(', 1)[0]
+    owner = source.split('function StartOwner(', 1)[1].split('function ObserveStartControls(', 1)[0]
     positions = [owner.index(statement) for statement in (
         '$now=Foreground', '$r.startEntry.ownerObservation=', "StartCheck 'package-read'",
         '[EntryInput]::PackageIdentity($now.pid)', "StartCheck 'identity'",
@@ -1451,6 +1548,27 @@ def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refus
     launch = source.split('function StartExplorer {', 1)[1]
     assert launch.index('$package=StartOwner $owner') < launch.index('$r.startEntry.owner=[pscustomobject]')
     assert launch.index('$r.startEntry.owner=[pscustomobject]') < launch.index('$r.startEntry.ownerVerified=$true')
+
+
+def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_selection(entry):
+    source = entry.START_ENTRY
+    observe = source.split('function ObserveStartControls(', 1)[1].split('function StartControl(', 1)[0]
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    assert source.count('.FindAll(') == 1
+    assert control.index('$nodes=@($window.FindAll($descendants,$all))') < control.index('ObserveStartControls $nodes')
+    assert control.index('ObserveStartControls $nodes') < control.index('$items=@($nodes | Where-Object {')
+    selector = control.split('$items=@($nodes | Where-Object {', 1)[1].split('})', 1)[0]
+    assert selector.strip() == (
+        "$_.Current.Name -ceq 'File Explorer' -and (Visible $_) -and\n"
+        '    $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true'
+    )
+    assert observe.index("if($c.Name -cne 'File Explorer') { continue }") < observe.index('$candidate=[pscustomobject]@{')
+    assert '$o.candidates.Count -lt 8' in observe and '$nodes.Count -gt 4096' in observe
+    assert "foreach($key in $counts) { $o.$key=$null }" in observe
+    assert "$o.state='unreadable'; $o.failedProperty=$property" in observe
+    assert not re.search(r'AutomationId|GetRuntimeId|TryGetClickablePoint|\.Name\s*=|'
+                         r'\bAct\b|\bClick\b|\bWait\b|Start-Sleep|SendInput|GetCurrentPattern|\.Invoke\(', observe)
+    assert not re.search(r'controlVerified|ownerVerified|pointOwnerVerified|identityRechecked|\$r\.startEntry\.matches', observe)
 
 
 def test_start_entry_rechecks_stale_foreign_and_covered_control_before_shared_input(entry):
@@ -2486,6 +2604,46 @@ def test_start_entry_missing_or_ambiguous_actionable_control_keeps_five_inputs_a
                                        for event in inputs]
     assert 'explorerAdmission' not in report and not report.get('desktopInputVerified')
     assert not report.get('privacyScreenCompleted') and len(calls) == 1 and not paths[3].exists()
+
+
+@pytest.mark.parametrize('case', ['missing-name', 'disabled', 'invoke-false', 'unreadable'])
+def test_start_control_diagnostics_survive_preflight_refusal_without_sixth_input(entry, paths, monkeypatch, case):
+    if case == 'missing-name':
+        observation = start_control_observation(**{
+            key: 0 for key in start_control_observation() if key.endswith('Matches')}, candidates=[])
+    elif case == 'disabled':
+        observation = start_control_observation(candidates=[start_candidate_observation(enabled=False)],
+            enabledMatches=0, visibleMatches=0, actionableMatches=0)
+    elif case == 'invoke-false':
+        observation = start_control_observation(candidates=[start_candidate_observation(invokeAvailable=False)],
+            invokeMatches=0, actionableMatches=0)
+    else:
+        observation = start_control_observation(state='unreadable', failedProperty='invoke', **{
+            key: None for key in start_control_observation() if key.endswith('Matches')},
+            candidates=[start_candidate_observation(state='unreadable', failedProperty='invoke',
+                invokeAvailable=None)])
+    facts = start_entry(status='refused', controlObservation=observation,
+        matches=observation['actionableMatches'], control=None,
+        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
+    calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
+        value, stage='privacy-acceptAfter-image', inputs=inputs, startEntry=facts), code=0)
+    with pytest.raises(entry.PreflightFailure) as caught:
+        entry.preflight()
+    report = entry.preflight_failure(caught.value)
+    assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['startEntry']['control'] is None and not report['startEntry']['controlVerified']
+    assert report['privacyInputs'] == [{'stage': event['stage'], 'status': 'sent', 'count': 3}
+                                       for event in inputs]
+    assert 'explorerAdmission' not in report and not report.get('privacyScreenCompleted')
+    assert not report.get('desktopInputVerified') and len(calls) == 1 and not paths[3].exists()
+    if case == 'unreadable':
+        assert report['startEntry']['matches'] is None
+        assert all(observation[key] is None for key in observation if key.endswith('Matches'))
+    elif case == 'missing-name':
+        assert observation['descendantTotal'] == 12 and observation['nameMatches'] == 0
+    else:
+        assert observation['nameMatches'] == 1 and observation['actionableMatches'] == 0
 
 
 @pytest.mark.parametrize('code', [0, 1])
