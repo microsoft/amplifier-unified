@@ -1215,12 +1215,23 @@ def start_control_observation(**change):
             'candidates': [start_candidate_observation()], **change}
 
 
+def start_point_observation(**change):
+    return {'state': 'observed', 'phase': 'complete', 'point': [750, 290],
+            'hitOwner': start_owner_observation(pid=2235, started='7654322', hwnd=790),
+            'rootOwner': start_owner_observation(pid=2235, started='7654322', hwnd=800),
+            'uiaOwner': start_owner_observation(pid=2235, started='7654322', hwnd=790),
+            'control': {'processId': 2235, 'controlType': 50000, 'nativeHwnd': 790, 'nameIsFileExplorer': True,
+                        'enabled': True, 'offscreen': False, 'positiveArea': True,
+                        'invokeAvailable': True}, **change}
+
+
 def start_entry(**change):
     # Synthetic UIA properties exercise the closed receipt; they are not an
     # observation or a required type/automation ID for the native Start tile.
     family = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
     return {'status': 'verified', 'ownerCheck': 'verified',
             'ownerObservation': start_owner_observation(), 'controlObservation': None,
+            'pointObservation': None,
             'owner': {'pid': 2234, 'session': 3,
                       'image': 'C:\\Windows\\SystemApps\\' + family + '\\SearchHost.exe',
                       'started': '7654321', 'accountSid': 'S-1-5-21-123',
@@ -1259,6 +1270,73 @@ def test_start_entry_records_observed_uia_properties_without_a_guessed_selector(
     assert report['startEntry']['control'] is not facts['control']
     for field in ('runtimeId', 'rectangle', 'point'):
         assert report['startEntry']['control'][field] is not facts['control'][field]
+
+
+def test_start_point_observation_keeps_a_distinct_target_as_diagnostics_only(entry):
+    point = start_point_observation()
+    point['rootOwner'].update(pid=2236, hwnd=791)
+    point['uiaOwner'].update(pid=2237, hwnd=792)
+    point['control'].update(processId=2237, nativeHwnd=792)
+    facts = start_entry(status='refused', matches=0, control=None, pointObservation=point,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert point['hitOwner']['pid'] != facts['owner']['pid']
+    assert entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts})['startEntry']
+    assert retained == facts and retained['pointObservation'] is not point
+    for field in ('point', 'hitOwner', 'rootOwner', 'uiaOwner', 'control'):
+        assert retained['pointObservation'][field] is not point[field]
+    assert retained['control'] is None and retained['matches'] == 0
+    assert not any(retained[key] for key in ('controlVerified', 'pointOwnerVerified', 'identityRechecked'))
+
+
+@pytest.mark.parametrize('state,phase', [
+    ('changed', 'foreground-after'), ('changed', 'hit-after'),
+    ('unreadable', 'hit-before'), ('unreadable', 'uia'),
+])
+def test_start_point_observation_preserves_changed_and_unreadable_without_inferred_owner(entry, state, phase):
+    point = start_point_observation(state=state, phase=phase, hitOwner=None,
+                                    rootOwner=None, uiaOwner=None, control=None)
+    facts = start_entry(status='refused', matches=0, control=None, pointObservation=point,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts})['startEntry']['pointObservation']
+    assert retained == point and retained['state'] == state and retained['phase'] == phase
+    assert retained['hitOwner'] is retained['rootOwner'] is retained['uiaOwner'] is retained['control'] is None
+
+
+@pytest.mark.parametrize('native_hwnd', [0, -1])
+def test_start_point_without_native_window_keeps_uia_ownership_unqualified(entry, native_hwnd):
+    point = start_point_observation(uiaOwner=None)
+    point['control']['nativeHwnd'] = native_hwnd
+    facts = start_entry(status='refused', matches=0, control=None, pointObservation=point,
+                        controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
+    assert entry._start_facts(facts)
+    retained = entry._closed_diagnostics({'startEntry': facts})['startEntry']['pointObservation']
+    assert retained == point and retained['uiaOwner'] is None
+    assert retained['hitOwner']['hwnd'] > 0 and retained['rootOwner']['hwnd'] > 0
+    assert retained['control']['nativeHwnd'] == native_hwnd
+    point['uiaOwner'] = dict(point['hitOwner'])
+    assert not entry._start_facts(facts)
+
+
+@pytest.mark.parametrize('scope,field,value', [
+    (None, 'state', 'PRIVATE'), (None, 'phase', 'PRIVATE'), (None, 'point', [751, 290]),
+    ('rootOwner', 'pid', 2 ** 32), ('rootOwner', 'hwnd', 0), (None, 'title', 'PRIVATE'),
+    (None, 'phase', 'hit-before'), (None, 'hitOwner', None), (None, 'control', None),
+    (None, 'rootOwner', None), (None, 'state', 'changed'), (None, 'state', 'unreadable'),
+    ('hitOwner', 'systemImage', 'C:\\Users\\Synthetic\\private.exe'),
+    ('control', 'name', 'PRIVATE raw name'), ('control', 'nameIsFileExplorer', 1),
+    ('control', 'processId', True), ('control', 'controlType', -1),
+    ('control', 'nativeHwnd', True), ('control', 'nativeHwnd', 2 ** 31),
+    ('control', 'nativeHwnd', -(2 ** 31) - 1),
+    ('uiaOwner', 'hwnd', 791), ('uiaOwner', 'pid', 2236),
+])
+def test_start_point_observation_rejects_private_unknown_or_incomplete_facts(entry, scope, field, value):
+    point = start_point_observation()
+    (point if scope is None else point[scope])[field] = value
+    facts = start_entry(pointObservation=point)
+    assert not entry._start_facts(facts)
+    assert entry._closed_diagnostics({'startEntry': facts}) == {}
 
 
 @pytest.mark.parametrize('properties,counts', [
@@ -1537,10 +1615,12 @@ def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refus
         "StartCheck 'verified'")]
     assert positions == sorted(positions)
     assert "function StartCheck([string]$check) { $r.startEntry.ownerCheck=$check; Save }" in source
-    assert '$now.image.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)' in owner
-    assert '$relative.Length -le 512' in owner
-    assert "Where-Object {$_ -in @('.','..')}" in owner
-    observation = owner.split('$r.startEntry.ownerObservation=[pscustomobject]@{', 1)[1].split("StartCheck 'package-read'", 1)[0]
+    projection = source.split('function StartOwnerObservation(', 1)[1].split('function StartOwner(', 1)[0]
+    assert '$r.startEntry.ownerObservation=StartOwnerObservation $now' in owner
+    assert '$now.image.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)' in projection
+    assert '$relative.Length -le 512' in projection
+    assert "Where-Object {$_ -in @('.','..')}" in projection
+    observation = projection.split('$observation=[pscustomobject]@{', 1)[1].split('if($null -ne $package)', 1)[0]
     assert 'systemImage=$systemImage' in observation
     assert 'image=$now.image' not in observation and 'accountSid' not in observation
     assert "packageStatus='unobserved'; packageFullName=$null; packageFamilyName=$null" in observation
@@ -1552,7 +1632,7 @@ def test_start_entry_saves_safe_current_owner_facts_before_the_exact_start_refus
 
 def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_selection(entry):
     source = entry.START_ENTRY
-    observe = source.split('function ObserveStartControls(', 1)[1].split('function StartControl(', 1)[0]
+    observe = source.split('function ObserveStartControls(', 1)[1].split('function ObserveStartPoint(', 1)[0]
     control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
     assert source.count('.FindAll(') == 1
     assert control.index('$nodes=@($window.FindAll($descendants,$all))') < control.index('ObserveStartControls $nodes')
@@ -1569,6 +1649,44 @@ def test_start_control_diagnostic_reuses_one_enumeration_without_changing_input_
     assert not re.search(r'AutomationId|GetRuntimeId|TryGetClickablePoint|\.Name\s*=|'
                          r'\bAct\b|\bClick\b|\bWait\b|Start-Sleep|SendInput|GetCurrentPattern|\.Invoke\(', observe)
     assert not re.search(r'controlVerified|ownerVerified|pointOwnerVerified|identityRechecked|\$r\.startEntry\.matches', observe)
+
+
+def test_start_point_sample_is_passive_bounded_and_preserves_the_original_refusal(entry):
+    source = entry.START_ENTRY
+    observe = source.split('function ObserveStartPoint(', 1)[1].split('function StartControl(', 1)[0]
+    statements = '\n'.join(line for line in observe.splitlines() if not line.lstrip().startswith('#'))
+    control = source.split('function StartControl(', 1)[1].split('function StartPoint(', 1)[0]
+    assert source.count('ObserveStartPoint $owner') == 1
+    guard = "if($items.Count -ne 1) { ObserveStartPoint $owner }"
+    assert control.index('$r.startEntry.matches=$items.Count; Save') < control.index(guard)
+    assert control.index(guard) < control.index("Need ($items.Count -eq 1) 'start-entry-not-unique'")
+    assert 'point=@(750,290)' in statements
+    assert statements.count('AutomationElement]::FromPoint([Windows.Point]::new(750,290))') == 1
+    assert statements.count('[EntryInput]::WindowFromPoint(') == 2
+    assert statements.count('[EntryInput]::GetAncestor(') == 2
+    assert statements.index("$o.phase='hit-before'") < statements.index("$o.phase='uia'")
+    assert statements.index("$o.phase='uia'") < statements.index("$o.phase='hit-after'")
+    assert statements.index("$o.phase='uia-after'") < statements.index("$o.phase='complete'; $o.state='observed'")
+    assert '$o.hitOwner=StartOwnerObservation $target $package' in statements
+    assert '$o.rootOwner=StartOwnerObservation $rootOwner $rootPackage' in statements
+    assert '$nativeHwnd=$c.NativeWindowHandle' in statements
+    assert statements.index('if($nativeHwnd -gt 0)') < statements.index('if($uiaPid -eq $uiaOwner.pid)')
+    assert statements.index('if($uiaPid -eq $uiaOwner.pid)') < statements.index('$o.uiaOwner=StartOwnerObservation')
+    assert '$uiaOwner.hwnd=[long]$nativeHwnd' in statements
+    assert '$element.Current.NativeWindowHandle -ne $nativeHwnd' in statements
+    assert '[EntryInput]::PackageIdentity($rootPidAfter)' in statements
+    assert '[EntryInput]::PackageIdentity($uiaPidAfter)' in statements
+    assert "nameIsFileExplorer=($c.Name -ceq 'File Explorer')" in statements
+    assert 'SameIdentity (Identity $hitPidAfter) $target' in statements
+    assert 'SameIdentity (Identity $rootPidAfter) $rootOwner' in statements
+    assert 'SameIdentity (Identity $uiaOwner.pid) $uiaOwner' in statements
+    assert "$savedStage=$r.stage; $savedStartup=$script:startupStage; $savedReason=$script:reason" in statements
+    final = statements.split('finally {', 1)[1]
+    assert '$r.stage=$savedStage; $script:startupStage=$savedStartup; $script:reason=$savedReason' in final
+    assert not re.search(r'\b(?:Act|Click|Wait|Save|Stage|Need|Refuse)\b|SendInput|Start-Sleep|\.FindAll\(|'
+                         r'TryGetClickablePoint|GetCurrentPattern|\.Invoke\(|\.SetFocus\(|SetForegroundWindow', statements)
+    assert not re.search(r'\$r\.inputs|controlVerified|ownerVerified|pointOwnerVerified|identityRechecked|'
+                         r'\$r\.startEntry\.(?:matches|owner|control)=', statements)
 
 
 def test_start_entry_rechecks_stale_foreign_and_covered_control_before_shared_input(entry):
@@ -2592,14 +2710,17 @@ def test_privacy_preflight_requires_complete_desktop_and_explorer_before_install
 def test_start_entry_missing_or_ambiguous_actionable_control_keeps_five_inputs_and_no_readiness(
         entry, paths, monkeypatch, matches):
     facts = start_entry(status='refused', matches=matches, control=None,
+                        pointObservation=start_point_observation(),
                         controlVerified=False, pointOwnerVerified=False, identityRechecked=False)
     inputs = privacy_inputs('sent', 'sent', 'sent', 'sent', 'sent')
     calls = fake_preflight(entry, paths, monkeypatch, lambda value: preflight_ready(
-        value, stage='preflight-open-explorer', inputs=inputs, startEntry=facts), code=0)
+        value, stage='preflight-open-explorer', inputs=inputs, startEntry=facts), code=0,
+        stdout=diagnostic(stage='process-image', refusalReason='start-entry-not-unique'))
     with pytest.raises(entry.PreflightFailure) as caught:
         entry.preflight()
     report = entry.preflight_failure(caught.value)
     assert report['receiptProjection'] == 'accepted' and report['startEntry'] == facts
+    assert report['failure']['refusalReason'] == 'start-entry-not-unique'
     assert report['privacyInputs'] == [{'stage': event['stage'], 'status': 'sent', 'count': 3}
                                        for event in inputs]
     assert 'explorerAdmission' not in report and not report.get('desktopInputVerified')
@@ -2681,6 +2802,7 @@ def test_start_entry_wrong_owner_diagnostic_survives_without_sixth_input_or_read
 
 def test_start_entry_diagnostic_matching_start_cannot_replace_verified_owner(entry, paths, monkeypatch):
     facts = start_entry(status='refused', ownerCheck='verified', owner=None, matches=None, control=None,
+                        pointObservation=start_point_observation(),
                         ownerVerified=False, controlVerified=False,
                         pointOwnerVerified=False, identityRechecked=False)
     assert facts['ownerObservation'] == start_owner_observation() and entry._start_facts(facts)

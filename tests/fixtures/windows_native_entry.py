@@ -1033,6 +1033,26 @@ START_PACKAGE_FAMILY = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy'
 # The observed pinned entry's owner is SearchHost in this system package.
 START_ENTRY = r'''
 function StartCheck([string]$check) { $r.startEntry.ownerCheck=$check; Save }
+function StartOwnerObservation($now,$package=$null) {
+  $systemImage=$null; $prefix=$env:WINDIR.TrimEnd([char]'\')+'\'
+  if($now.image.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
+    $relative=$now.image.Substring($prefix.Length)
+    if($relative.Length -le 512 -and
+       $relative -match '^(?:explorer\.exe|(?:System32|SystemApps)\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+\.exe)$' -and
+       @($relative.Split([char]'\') | Where-Object {$_ -in @('.','..')}).Count -eq 0) { $systemImage=$relative }
+  }
+  $observation=[pscustomobject]@{
+    pid=$now.pid; session=$now.session; started=$now.started; hwnd=$now.hwnd; integrity=$now.integrity
+    systemImage=$systemImage; packageStatus='unobserved'; packageFullName=$null; packageFamilyName=$null
+  }
+  if($null -ne $package) {
+    $observation.packageStatus=$package[0]
+    if($package[0] -ceq 'packaged') {
+      $observation.packageFullName=$package[1]; $observation.packageFamilyName=$package[2]
+    }
+  }
+  $observation
+}
 function StartOwner($owner) {
   StartCheck 'desktop'
   Desktop
@@ -1042,17 +1062,7 @@ function StartOwner($owner) {
   $now=Foreground
   # Keep observation separate from the verified owner. A wrong system process
   # must stay refused without discarding the facts explaining that refusal.
-  $systemImage=$null; $prefix=$env:WINDIR.TrimEnd([char]'\')+'\'
-  if($now.image.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) {
-    $relative=$now.image.Substring($prefix.Length)
-    if($relative.Length -le 512 -and
-       $relative -match '^(?:explorer\.exe|(?:System32|SystemApps)\\(?:[A-Za-z0-9_.-]+\\)*[A-Za-z0-9_.-]+\.exe)$' -and
-       @($relative.Split([char]'\') | Where-Object {$_ -in @('.','..')}).Count -eq 0) { $systemImage=$relative }
-  }
-  $r.startEntry.ownerObservation=[pscustomobject]@{
-    pid=$now.pid; session=$now.session; started=$now.started; hwnd=$now.hwnd; integrity=$now.integrity
-    systemImage=$systemImage; packageStatus='unobserved'; packageFullName=$null; packageFamilyName=$null
-  }
+  $r.startEntry.ownerObservation=StartOwnerObservation $now
   StartCheck 'package-read'
   $package=[EntryInput]::PackageIdentity($now.pid)
   $r.startEntry.ownerObservation.packageStatus=$package[0]
@@ -1115,6 +1125,79 @@ function ObserveStartControls($nodes) {
     foreach($key in $counts) { $o.$key=$null }
   } finally { Save }
 }
+function ObserveStartPoint($owner) {
+  # One screenshot-directed observation only. This point never selects a
+  # control or supplies Click/Act; the original selector still refuses below.
+  $savedStage=$r.stage; $savedStartup=$script:startupStage; $savedReason=$script:reason
+  $o=[pscustomobject]@{state='unreadable'; phase='desktop-before'; point=@(750,290)
+    hitOwner=$null; rootOwner=$null; uiaOwner=$null; control=$null}
+  $r.startEntry.pointObservation=$o
+  try {
+    Desktop
+    $o.phase='foreground-before'; $before=Foreground
+    if(!(SameIdentity $before $owner) -or $before.hwnd -ne $owner.hwnd) { $o.state='changed'; return }
+    $o.phase='hit-before'; $p=[EntryInput+Point]::new(); $p.X=750; $p.Y=290
+    $hit=[EntryInput]::WindowFromPoint($p); $top=[EntryInput]::GetAncestor($hit,2)
+    [uint32]$hitPid=0; [uint32]$rootPid=0
+    [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
+    [void][EntryInput]::GetWindowThreadProcessId($top,[ref]$rootPid)
+    if($hit -eq [IntPtr]::Zero -or $top -eq [IntPtr]::Zero -or $hitPid -eq 0 -or $rootPid -eq 0) { return }
+    $target=Identity $hitPid; $target.hwnd=$hit.ToInt64()
+    $rootOwner=Identity $rootPid; $rootOwner.hwnd=$top.ToInt64()
+    $package=[EntryInput]::PackageIdentity($hitPid); $rootPackage=[EntryInput]::PackageIdentity($rootPid)
+    $o.hitOwner=StartOwnerObservation $target $package
+    $o.rootOwner=StartOwnerObservation $rootOwner $rootPackage
+    $o.phase='uia'; $element=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new(750,290))
+    $c=$element.Current; $uiaProcessId=$c.ProcessId; $type=$c.ControlType.Id; $nativeHwnd=$c.NativeWindowHandle
+    if($uiaProcessId -le 0 -or $type -lt 50000 -or $type -ge 51000) { return }
+    $uiaOwner=Identity $uiaProcessId
+    $invoke=$element.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
+    if($invoke -isnot [bool]) { return }
+    $o.control=[pscustomobject]@{processId=$uiaProcessId; controlType=$type; nativeHwnd=$nativeHwnd
+      nameIsFileExplorer=($c.Name -ceq 'File Explorer'); enabled=$c.IsEnabled; offscreen=$c.IsOffscreen
+      positiveArea=($c.BoundingRectangle.Width -gt 0 -and $c.BoundingRectangle.Height -gt 0); invokeAvailable=$invoke}
+    # A provider PID alone is not a window-owner binding. Null remains explicitly
+    # unqualified; never give it the hit/root HWND when UIA supplies none.
+    if($nativeHwnd -gt 0) {
+      [uint32]$uiaPid=0
+      [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$nativeHwnd,[ref]$uiaPid)
+      if($uiaPid -eq $uiaOwner.pid) {
+        $uiaOwner.hwnd=[long]$nativeHwnd; $uiaPackage=[EntryInput]::PackageIdentity($uiaPid)
+        $o.uiaOwner=StartOwnerObservation $uiaOwner $uiaPackage
+      }
+    }
+    $o.phase='desktop-after'; Desktop
+    $o.phase='foreground-after'; $after=Foreground
+    if(!(SameIdentity $after $before) -or $after.hwnd -ne $before.hwnd) { $o.state='changed'; return }
+    $o.phase='hit-after'; $hitAfter=[EntryInput]::WindowFromPoint($p)
+    $topAfter=[EntryInput]::GetAncestor($hitAfter,2); [uint32]$hitPidAfter=0; [uint32]$rootPidAfter=0
+    [void][EntryInput]::GetWindowThreadProcessId($hitAfter,[ref]$hitPidAfter)
+    [void][EntryInput]::GetWindowThreadProcessId($topAfter,[ref]$rootPidAfter)
+    if($hitAfter -ne $hit -or $topAfter -ne $top -or $hitPidAfter -ne $hitPid -or $rootPidAfter -ne $rootPid -or
+       !(SameIdentity (Identity $hitPidAfter) $target) -or !(SameIdentity (Identity $rootPidAfter) $rootOwner) -or
+       (([EntryInput]::PackageIdentity($hitPidAfter)) -join '|') -cne ($package -join '|') -or
+       (([EntryInput]::PackageIdentity($rootPidAfter)) -join '|') -cne ($rootPackage -join '|')) { $o.state='changed'; return }
+    $o.phase='uia-after'
+    if($element.Current.ProcessId -ne $uiaOwner.pid -or $element.Current.NativeWindowHandle -ne $nativeHwnd -or
+       !(SameIdentity (Identity $uiaOwner.pid) $uiaOwner)) {
+      $o.state='changed'; return
+    }
+    if($null -ne $o.uiaOwner) {
+      [uint32]$uiaPidAfter=0
+      [void][EntryInput]::GetWindowThreadProcessId([IntPtr]$uiaOwner.hwnd,[ref]$uiaPidAfter)
+      if($uiaPidAfter -ne $uiaOwner.pid -or
+         (([EntryInput]::PackageIdentity($uiaPidAfter)) -join '|') -cne ($uiaPackage -join '|')) { $o.state='changed'; return }
+    }
+    $o.phase='complete'; $o.state='observed'
+  } catch {
+    if($script:reason -cne $savedReason -and $script:reason -cin @('wrong-session','input-desktop-not-default',
+        'thread-desktop-not-default','not-interactive-window-station','process-session-changed',
+        'process-account-changed','no-foreground-window')) { $o.state='changed' }
+  } finally {
+    # The caller's existing refusal/final Save owns persistence and diagnostics.
+    $r.stage=$savedStage; $script:startupStage=$savedStartup; $script:reason=$savedReason
+  }
+}
 function StartControl($owner) {
   [void](StartOwner $owner)
   $window=[Windows.Automation.AutomationElement]::FromHandle([IntPtr]$owner.hwnd)
@@ -1136,6 +1219,7 @@ function StartControl($owner) {
     $_.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty) -eq $true
   })
   $r.startEntry.matches=$items.Count; Save
+  if($items.Count -ne 1) { ObserveStartPoint $owner }
   Need ($items.Count -eq 1) 'start-entry-not-unique'
   $element=$items[0]; $c=$element.Current; $id=@($element.GetRuntimeId())
   $invoke=$element.GetCurrentPropertyValue([Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty)
@@ -1174,7 +1258,7 @@ function StartPoint($owner,$point) {
 function StartExplorer {
   $r.startEntry=[pscustomobject]@{
     status='observing'; owner=$null; matches=$null; control=$null
-    ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null
+    ownerCheck='not-started'; ownerObservation=$null; controlObservation=$null; pointObservation=$null
     ownerVerified=$false; controlVerified=$false; pointOwnerVerified=$false; identityRechecked=$false
   }
   Save
@@ -1746,15 +1830,47 @@ def _start_control_observation(value):
                  else value['descendantTotal'] is not None and value['descendantTotal'] > 4096))
 
 
+def _start_point_observation(value):
+    """One passive sample; even complete facts grant no input authority."""
+    phases = {'desktop-before', 'foreground-before', 'hit-before', 'uia', 'desktop-after',
+              'foreground-after', 'hit-after', 'uia-after', 'complete'}
+    if (not isinstance(value, dict) or set(value) != {
+            'state', 'phase', 'point', 'hitOwner', 'rootOwner', 'uiaOwner', 'control'}
+            or value['state'] not in ('observed', 'changed', 'unreadable')
+            or not isinstance(value['phase'], str) or value['phase'] not in phases
+            or value['point'] != [750, 290] or any(type(n) is not int for n in value['point'])
+            or any(value[k] is not None and not _start_owner_observation(value[k])
+                   for k in ('hitOwner', 'rootOwner', 'uiaOwner'))):
+        return False
+    control = value['control']
+    flags = ('nameIsFileExplorer', 'enabled', 'offscreen', 'positiveArea', 'invokeAvailable')
+    if control is not None and (
+            not isinstance(control, dict) or set(control) != {'processId', 'controlType', 'nativeHwnd', *flags}
+            or type(control['processId']) is not int or not 0 < control['processId'] < 2**32
+            or type(control['controlType']) is not int or not 50000 <= control['controlType'] < 51000
+            or type(control['nativeHwnd']) is not int or not -(2**31) <= control['nativeHwnd'] < 2**31
+            or any(type(control[k]) is not bool for k in flags)):
+        return False
+    if value['uiaOwner'] is not None and (control is None
+            or value['uiaOwner']['pid'] != control['processId'] or value['uiaOwner']['hwnd'] != control['nativeHwnd']):
+        return False
+    if value['state'] == 'observed':
+        return value['phase'] == 'complete' and all(value[k] is not None for k in (
+            'hitOwner', 'rootOwner', 'control'))
+    return value['phase'] != 'complete'
+
+
 def _start_facts(value):
     """Separate unverified owner observations from the exact admitted Start owner."""
     flags = ('ownerVerified', 'controlVerified', 'pointOwnerVerified', 'identityRechecked')
     if (not isinstance(value, dict) or set(value) != {'status', 'owner', 'matches', 'control',
-                                                    'ownerCheck', 'ownerObservation', 'controlObservation', *flags}
+                                                    'ownerCheck', 'ownerObservation', 'controlObservation',
+                                                    'pointObservation', *flags}
             or value['status'] not in ('observing', 'verified', 'refused')
             or not isinstance(value['ownerCheck'], str) or value['ownerCheck'] not in START_OWNER_CHECKS
             or value['ownerObservation'] is not None and not _start_owner_observation(value['ownerObservation'])
             or value['controlObservation'] is not None and not _start_control_observation(value['controlObservation'])
+            or value['pointObservation'] is not None and not _start_point_observation(value['pointObservation'])
             or any(type(value[k]) is not bool for k in flags)
             or value['matches'] is not None and (type(value['matches']) is not int or not 0 <= value['matches'] <= 4096)):
         return False
@@ -1917,6 +2033,9 @@ def _closed_diagnostics(value):
             'controlObservation': {**start['controlObservation'], 'candidates': [
                 dict(c)
                 for c in start['controlObservation']['candidates']]} if start['controlObservation'] is not None else None,
+            'pointObservation': {**start['pointObservation'], 'point': list(start['pointObservation']['point']),
+                **{key: dict(start['pointObservation'][key]) if start['pointObservation'][key] is not None else None
+                   for key in ('hitOwner', 'rootOwner', 'uiaOwner', 'control')}} if start['pointObservation'] is not None else None,
             'control': {**start['control'], **{key: list(start['control'][key])
                        for key in ('runtimeId', 'rectangle', 'point')}} if start['control'] is not None else None}
     if _visual_facts(value.get('visualObservation')):
