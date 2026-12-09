@@ -60,10 +60,9 @@ REFUSAL_REASONS = frozenset({
     'foreground-changed-before-input', 'input-became-held', 'input-partially-delivered',
     'ambiguous-explorer-window', 'explorer-reused-unowned-window', 'bound-file-changed',
     'native-uninitialized-profile-refused',
-    'privacy-visual-complete', 'privacy-visual-incomplete', 'preflight-model-credential-present',
+    'privacy-screen-complete', 'privacy-screen-incomplete', 'preflight-model-credential-present',
     'privacy-owner-changed', 'privacy-package-changed', 'privacy-geometry-changed',
-    'privacy-image-mismatch', 'privacy-point-owner-changed', 'privacy-input-already-recorded',
-    'privacy-after-delay-timeout', 'privacy-image-unconfirmed',
+    'privacy-input-already-recorded', 'privacy-image-unconfirmed',
     *(phase + '-explorer-timeout' for phase in ('preflight', 'first', 'warm', 'synthetic')),
 })
 DIAGNOSTICS = r'''
@@ -476,7 +475,6 @@ function ObserveDesktopShell {
 
 PRIVACY_PACKAGE_FULL = 'Microsoft.Windows.CloudExperienceHost_10.0.26100.1_neutral_neutral_cw5n1h2txyewy'
 PRIVACY_PACKAGE_FAMILY = 'Microsoft.Windows.CloudExperienceHost_cw5n1h2txyewy'
-PRIVACY_IMAGE_SHA256 = '86d64be94edfd47e7239713c05885f11d896a494ce1a12ce861163bbca5278ba'
 PRIVACY_VISUAL = r'''
 function PrivacyOwner($owner) {
   Desktop
@@ -490,14 +488,14 @@ function PrivacyOwner($owner) {
         [EntryInput]::GetSystemMetrics(78) -eq 1024 -and [EntryInput]::GetSystemMetrics(79) -eq 768 -and
         [EntryInput]::GetSystemMetrics(0) -eq 1024 -and [EntryInput]::GetSystemMetrics(1) -eq 768) 'privacy-geometry-changed'
 }
-function PrivacyImage($owner,[string]$phase) {
-  Stage ('privacy-'+$phase+'-image'); $script:startupStage='privacy-capture'
+function PrivacyImage($owner) {
+  Stage 'privacy-screen-image'; $script:startupStage='privacy-capture'
   $facts=[pscustomobject]@{
     scope='disposable-hosted-default-desktop'; status='observing'; captureAttempted=$false
     shellIdentityVerified=$false; shellIdentityRechecked=$false
     width=0; height=0; bytes=0; sha256=$null
   }
-  $r.visualObservation.$phase=$facts; Save
+  $r.visualObservation.image=$facts; Save
   $bitmap=$null; $graphics=$null; $memory=$null
   try {
     PrivacyOwner $owner
@@ -524,16 +522,11 @@ function PrivacyImage($owner,[string]$phase) {
     $memory.Position=0; $hash=[Security.Cryptography.SHA256]::Create()
     try { $digest=-join ($hash.ComputeHash($memory) | ForEach-Object {$_.ToString('x2')}) }
     finally { $hash.Dispose() }
-    # Before-image pixels never leave memory. Only the single after-image is
-    # retained, after the exact matched image and recorded input authority.
-    if($phase -ceq 'after') {
-      Need ($r.visualObservation.beforeMatched -and $r.visualObservation.pointOwnerVerified -and
-            $r.visualObservation.passiveDelayComplete -and @($r.inputs).Count -eq 1 -and
-            $r.inputs[0].stage -ceq 'privacy-location' -and $r.inputs[0].status -ceq 'sent') 'privacy-image-unconfirmed'
-      $memory.Position=0
-      $file=[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-      try { $memory.CopyTo($file) } finally { $file.Dispose() }
-    }
+    # Exactly one current OS page image, bound to the same known package and
+    # foreground before/after capture. No input or image interpretation.
+    $memory.Position=0
+    $file=[IO.File]::Open($r.desktopImagePath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+    try { $memory.CopyTo($file) } finally { $file.Dispose() }
     $facts.bytes=[int]$memory.Length; $facts.sha256=$digest; $facts.status='captured'
   } catch { $facts.status='unreadable'; throw }
   finally {
@@ -544,47 +537,25 @@ function PrivacyImage($owner,[string]$phase) {
   }
 }
 function ObservePrivacyVisual {
-  Stage 'privacy-visual'; $script:startupStage='privacy-visual'
+  Stage 'privacy-screen'; $script:startupStage='privacy-screen'
   $facts=[pscustomobject]@{
-    scope='privacy-location-exact-image-once'; status='observing'
+    scope='privacy-current-screen-no-input'; status='observing'
     foregroundIdentityVerified=$false; foregroundIdentityRechecked=$false
-    packageVerified=$false; geometryVerified=$false; beforeMatched=$false
-    pointOwnerVerified=$false; passiveDelayComplete=$false; before=$null; after=$null
+    packageVerified=$false; geometryVerified=$false; image=$null
   }
   $r.visualObservation=$facts; Save; $owner=$null
   try {
     Desktop; $owner=Foreground
     PrivacyOwner $owner
     $facts.foregroundIdentityVerified=$true; $facts.packageVerified=$true; $facts.geometryVerified=$true; Save
-    PrivacyImage $owner 'before'
-    Need ($facts.before.status -ceq 'captured' -and $facts.before.bytes -eq 178599 -and
-          $facts.before.sha256 -ceq '__PRIVACY_IMAGE__') 'privacy-image-mismatch'
-    $facts.beforeMatched=$true; Save
-    PrivacyOwner $owner
-    $point=[EntryInput+Point]::new(); $point.X=571; $point.Y=375
-    $hit=[EntryInput]::WindowFromPoint($point); [uint32]$hitPid=0
-    Need ($hit -ne [IntPtr]::Zero) 'privacy-point-owner-changed'
-    [void][EntryInput]::GetWindowThreadProcessId($hit,[ref]$hitPid)
-    Need ((SameIdentity (Identity $hitPid) $owner) -and
-          [EntryInput]::GetAncestor($hit,2) -eq [IntPtr]$owner.hwnd) 'privacy-point-owner-changed'
-    $facts.pointOwnerVerified=$true; Save
     Need (@($r.inputs).Count -eq 0) 'privacy-input-already-recorded'
-    Act 'privacy-location' $owner ([EntryInput]::Click(571,375))
-    # Passive repaint opportunity only, never a toggle-state interpretation.
-    $delay=[Diagnostics.Stopwatch]::StartNew()
-    [void](Wait 'privacy-after-delay' 3 {
-      PrivacyOwner $owner
-      if($delay.Elapsed.TotalMilliseconds -ge 750) { return $true }
-      $null
-    })
-    $facts.passiveDelayComplete=$true; Save
-    PrivacyImage $owner 'after'
+    PrivacyImage $owner
     PrivacyOwner $owner
     $facts.foregroundIdentityRechecked=$true; $facts.status='captured'
   } catch { $facts.status='refused'; throw }
   finally { Save }
 }
-'''.replace('__PRIVACY_FULL__', PRIVACY_PACKAGE_FULL).replace('__PRIVACY_FAMILY__', PRIVACY_PACKAGE_FAMILY).replace('__PRIVACY_IMAGE__', PRIVACY_IMAGE_SHA256)
+'''.replace('__PRIVACY_FULL__', PRIVACY_PACKAGE_FULL).replace('__PRIVACY_FAMILY__', PRIVACY_PACKAGE_FAMILY)
 
 EXPLORER_ADMISSION = r'''
 function Act([string]$name,$expected,[EntryInput+Input[]]$inputs) {
@@ -1126,7 +1097,7 @@ FAILURE_STAGES = {'starting', 'syntax', 'loading-assemblies', 'compiling-input',
                   'desktop-session', 'desktop-open', 'desktop-input-name', 'desktop-thread-name',
                   'desktop-station-name', 'process-session', 'process-image', 'foreground-window',
                   'foreground-process', 'shell-create', 'shell-windows', 'bound-files',
-                  'shell-window', 'shell-process', 'privacy-visual', 'privacy-capture',
+                  'shell-window', 'shell-process', 'privacy-screen', 'privacy-capture',
                   'bound-shortcut-read', 'bound-shortcut-result', 'bound-shortcut-compare',
                   'bound-executable-read', 'bound-executable-result', 'bound-executable-compare',
                   'native-processes', 'native-registration', 'native-uninitialized-profile'}
@@ -1224,28 +1195,21 @@ def _desktop_facts(value):
 
 
 def _visual_facts(value):
-    """One fixed image-authorized input, with no inferred toggle outcome."""
-    flags = ('foregroundIdentityVerified', 'foregroundIdentityRechecked', 'packageVerified',
-             'geometryVerified', 'beforeMatched', 'pointOwnerVerified', 'passiveDelayComplete')
-    if (not isinstance(value, dict) or set(value) != {'scope', 'status', 'before', 'after', *flags}
-            or value.get('scope') != 'privacy-location-exact-image-once'
+    """One exact-package current-screen observation, never input authority."""
+    flags = ('foregroundIdentityVerified', 'foregroundIdentityRechecked', 'packageVerified', 'geometryVerified')
+    if (not isinstance(value, dict) or set(value) != {'scope', 'status', 'image', *flags}
+            or value.get('scope') != 'privacy-current-screen-no-input'
             or not isinstance(value.get('status'), str)
             or value['status'] not in {'observing', 'refused', 'changed', 'unreadable', 'captured'}
             or any(type(value.get(k)) is not bool for k in flags)
-            or any(value.get(k) is not None and not _desktop_facts(value[k]) for k in ('before', 'after'))):
+            or value.get('image') is not None and not _desktop_facts(value['image'])):
         return False
-    before, after = value['before'], value['after']
+    image = value['image']
     admitted = all(value[k] for k in ('foregroundIdentityVerified', 'packageVerified', 'geometryVerified'))
-    matched = (before is not None and before['status'] == 'captured' and before['width'] == 1024
-               and before['height'] == 768 and before['bytes'] == 178599 and before['sha256'] == PRIVACY_IMAGE_SHA256)
-    if (before is not None and not admitted
-            or value['beforeMatched'] and not (admitted and matched)
-            or value['pointOwnerVerified'] and not value['beforeMatched']
-            or value['passiveDelayComplete'] and not value['pointOwnerVerified']
-            or after is not None and not value['passiveDelayComplete']):
+    if image is not None and not admitted:
         return False
-    return value['status'] != 'captured' or (all(value[k] for k in flags) and matched
-        and after is not None and after['status'] == 'captured' and after['width'] == 1024 and after['height'] == 768)
+    return value['status'] != 'captured' or (all(value[k] for k in flags)
+        and image is not None and image['status'] == 'captured' and image['width'] == 1024 and image['height'] == 768)
 
 
 def _closed_diagnostics(value):
@@ -1276,9 +1240,8 @@ def _closed_diagnostics(value):
     if _visual_facts(value.get('visualObservation')):
         safe['visualObservation'] = {**value['visualObservation'], **{
             key: dict(value['visualObservation'][key]) if value['visualObservation'][key] is not None else None
-            for key in ('before', 'after')}}
-    if (isinstance(value.get('privacyInputStatus'), str)
-            and value['privacyInputStatus'] in {'not-started', 'planned', 'sent', 'unknown'}):
+            for key in ('image',)}}
+    if value.get('privacyInputStatus') == 'not-started':
         safe['privacyInputStatus'] = value['privacyInputStatus']
     if isinstance(value.get('refusalReason'), str) and value['refusalReason'] in REFUSAL_REASONS:
         safe['refusalReason'] = value['refusalReason']
@@ -1403,8 +1366,7 @@ def _preflight_observation(receipt, initial, *, projection=None):
         session = value.get('currentSession')
         visual_only = 'visualObservation' in initial
         visual = value.get('visualObservation')
-        stages = ({'not-started', 'privacy-visual', 'privacy-before-image', 'privacy-location',
-                   'privacy-after-delay', 'privacy-after-image', 'privacy-visual-complete'} if visual_only else
+        stages = ({'not-started', 'privacy-screen', 'privacy-screen-image', 'privacy-screen-complete'} if visual_only else
                   {'not-started', 'preflight-open-explorer', 'preflight-explorer', 'startup-ready'})
         extra = {'visualObservation': visual} if visual_only else {}
         if (stage not in stages
@@ -1413,8 +1375,8 @@ def _preflight_observation(receipt, initial, *, projection=None):
                 or shell is not None and not _shell_facts(shell)
                 or not _session_facts(session) or session['state'] != initial['currentSession']['state']
                 or not isinstance(inputs, list) or len(inputs) > 1
-                or visual_only and (explorer is not None or visual is not None and not _visual_facts(visual)
-                                     or inputs and (visual is None or not visual['pointOwnerVerified']))
+                or visual_only and (inputs != [] or explorer is not None
+                                     or visual is not None and not _visual_facts(visual))
                 or value != {**initial, 'stage': stage, 'profileObservation': profile,
                              'inputs': inputs, 'explorerAdmission': explorer, 'desktopShell': shell,
                              'currentSession': session, **extra}):
@@ -1423,18 +1385,15 @@ def _preflight_observation(receipt, initial, *, projection=None):
             event = inputs[0]
             if (not isinstance(event, dict) or set(event) != {
                     'stage', 'status', 'atUtc', 'foregroundPid', 'foregroundStart', 'foregroundHwnd', 'count'}
-                    or event.get('stage') != ('privacy-location' if visual_only else 'preflight-open-explorer')
+                    or event.get('stage') != 'preflight-open-explorer'
                     or event.get('status') not in {'planned', 'sent', 'unknown'}
-                    or event.get('count') != (3 if visual_only else 4) or type(event['count']) is not int
+                    or event.get('count') != 4 or type(event['count']) is not int
                     or type(event.get('foregroundPid')) is not int or not 0 < event['foregroundPid'] < 2**32
                     or type(event.get('foregroundHwnd')) is not int or not 0 < event['foregroundHwnd'] < 2**64
                     or not isinstance(event.get('foregroundStart'), str)
                     or not re.fullmatch(r'[1-9][0-9]{0,18}', event['foregroundStart'])
                     or not isinstance(event.get('atUtc'), str)
                     or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z', event['atUtc'])):
-                return None
-        if visual_only and visual is not None and visual['after'] is not None:
-            if not inputs or inputs[0]['status'] != 'sent':
                 return None
         projection['receiptProjection'] = 'accepted'
         return value
@@ -1457,7 +1416,7 @@ def _preflight_diagnostics(facts, observed, projection=None):
 
 def _desktop_destination(destination):
     path = Path(destination) if destination is not None else Path()
-    if (not path.is_absolute() or path.name != 'inno-entry-privacy-after.png'
+    if (not path.is_absolute() or path.name != 'inno-entry-privacy-current.png'
             or os.path.lexists(path)):
         raise ValueError('Use the one new diagnostic desktop image')
     info = path.parent.lstat()
@@ -1493,11 +1452,10 @@ def _publish_desktop_image(source, destination, facts):
 
 
 def preflight(*, current_session=None, desktop_image=None) -> dict:
-    """Match one exact privacy image, click Location once, then always refuse.
+    """Capture one exact-package current privacy page, then always refuse.
 
-    Only the source-fixed full PNG and live package/foreground/point ownership
-    authorize input. The after-image is evidence for human visual inspection,
-    never a claim about the toggle state or permission to install or use a model.
+    The current screenshot is evidence for human inspection only. This source
+    has no privacy input route and never admits installation or model access.
     """
     if sys.platform != "win32":
         raise RuntimeError("Native entry helper compilation requires Windows")
@@ -1537,7 +1495,7 @@ try {
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
   [void][Management.Automation.Language.Parser]::ParseInput($source.workspaceScript,[ref]$tokens,[ref]$errors)
   if($errors.Count -ne 0) { throw [InvalidOperationException]::new() }
-''' + STARTUP + OBSERVATIONS + EXPLORER_ADMISSION + PRIVACY_VISUAL + r'''
+''' + STARTUP + OBSERVATIONS + PRIVACY_VISUAL + r'''
 $script:startupStage='desktop-session'
 $script:expectedSession=(Get-Process -Id $PID).SessionId
 Need ($script:expectedSession -eq $r.sessionBinding.session -and
@@ -1553,8 +1511,8 @@ finally { $r.profileObservation=$facts; Save }
 Need ($facts.disposition -ceq 'empty') 'native-uninitialized-profile-refused'
 ObserveDesktopShell
 ObservePrivacyVisual
-Stage 'privacy-visual-complete'; $script:startupStage='privacy-visual'
-Refuse 'privacy-visual-complete'
+Stage 'privacy-screen-complete'; $script:startupStage='privacy-screen'
+Refuse 'privacy-screen-complete'
 ''' + GUARDED_END
     with tempfile.TemporaryDirectory(prefix='native-entry-preflight-') as temporary:
         receipt = Path(temporary) / 'startup.json'
@@ -1586,7 +1544,7 @@ Refuse 'privacy-visual-complete'
                    'sessionBinding': session_binding, 'currentSession': session_facts,
                    'profileProbePath': str(profile), 'profileObservation': None,
                    'inputs': [], 'explorerAdmission': None, 'desktopShell': None, 'visualObservation': None,
-                   'desktopImagePath': str(Path(temporary) / 'after.png'),
+                   'desktopImagePath': str(Path(temporary) / 'current.png'),
                    'profileProbeNormalization': normalization,
                    'scriptSha256': hashlib.sha256(SCRIPT.encode()).hexdigest(),
                    'observationScriptSha256': hashlib.sha256(BACKGROUND_SCRIPT.encode()).hexdigest(),
@@ -1612,23 +1570,23 @@ Refuse 'privacy-visual-complete'
         except Exception:
             stable_session = False
         terminal = facts.get('failure', {}) if isinstance(facts, dict) else {}
-        complete = (code == 1 and terminal.get('stage') == 'privacy-visual'
-                    and terminal.get('refusalReason') == 'privacy-visual-complete'
+        complete = (code == 1 and terminal.get('stage') == 'privacy-screen'
+                    and terminal.get('refusalReason') == 'privacy-screen-complete'
                     and not facts.get('stdoutTruncated', False) and not facts.get('stderrTruncated', False)
                     and stable_session and _profile(profile_facts) and profile_facts.get('disposition') == 'empty'
                     and _shell_facts(shell) and shell['shellPresent'] is True and shell['identityVerified'] is True
                     and _session_facts(observed_session) and observed_session['identityVerified'] is True
-                    and observed_session['state'] == 'active' and observed['stage'] == 'privacy-visual-complete'
+                    and observed_session['state'] == 'active' and observed['stage'] == 'privacy-screen-complete'
                     and _visual_facts(visual) and visual['status'] == 'captured'
-                    and len(observed['inputs']) == 1 and observed['inputs'][0]['status'] == 'sent')
+                    and observed['inputs'] == [])
         if complete:
             try:
-                _publish_desktop_image(Path(initial['desktopImagePath']), destination, visual['after'])
+                _publish_desktop_image(Path(initial['desktopImagePath']), destination, visual['image'])
             except (OSError, ValueError):
                 complete = False
-        diagnostics['refusalReason'] = ('privacy-visual-complete' if complete else
-                                        'preflight-session-changed' if not stable_session else 'privacy-visual-incomplete')
-        # Even a zero exit or a complete, correctly bound after-image cannot
+        diagnostics['refusalReason'] = ('privacy-screen-complete' if complete else
+                                        'preflight-session-changed' if not stable_session else 'privacy-screen-incomplete')
+        # Even a zero exit or a complete, correctly bound current image cannot
         # cross this diagnostic candidate's installation/model boundary.
         raise PreflightFailure(diagnostics)
 
