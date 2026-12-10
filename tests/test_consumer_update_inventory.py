@@ -392,10 +392,15 @@ def test_packaged_base_proof_cannot_hide_current_failures_or_independent_updates
 @pytest.mark.parametrize('damage', ['missing-proof', 'manifest', 'interpreter'])
 async def test_invalid_channel_health_does_not_fall_back_to_an_old_extension_graph(channel, monkeypatch, damage):
     from amplifier_web import update_health as health
+    expected = dict(channel.before)
     if damage == 'missing-proof':
-        (channel.candidate['folder'] / 'validated.json').unlink()
+        path = channel.candidate['folder'] / 'validated.json'
+        path.unlink()
+        del expected[path]
     elif damage == 'manifest':
-        (channel.runtime.folder / 'bundle.json').write_text('{}')
+        path = channel.runtime.folder / 'bundle.json'
+        path.write_text('{}')
+        expected[path] = b'{}'
     else:
         monkeypatch.setattr(consumer_updates.sys, 'prefix', '/different/python')
     manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',
@@ -409,7 +414,10 @@ async def test_invalid_channel_health_does_not_fall_back_to_an_old_extension_gra
     await health.refresh(manager)
     assert manager._active_update_evidence == {}
     assert health.projection(manager)['status'] == 'unverified'
-    unchanged(channel)
+    # Only the injected fault may differ. Keep the prior graph, active pointer
+    # and every other receipt intact; health must not repair or add files.
+    assert {path: path.read_bytes() for path in (channel.home / 'updates').rglob('*')
+            if path.is_file()} == expected
 
 
 async def test_channel_health_and_inventory_share_one_payload_verification(channel, monkeypatch):
