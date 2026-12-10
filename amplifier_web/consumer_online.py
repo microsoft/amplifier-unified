@@ -21,7 +21,7 @@ import zipfile
 
 from . import release_channels as channels
 from .consumer_composition import RELEASE_URL, compose
-from .consumer_bundles import stage_archive
+from .consumer_bundles import _io_path, stage_archive
 from . import update_diagnostics as diagnostics
 
 
@@ -327,8 +327,8 @@ def _operation(args, request, check):
     selection = _selection(args)
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         candidate = folder / "candidate-0"
         candidate.mkdir(mode=0o700)
         _, prepared = _prepare(selection, candidate)
@@ -390,8 +390,8 @@ def _remove(args, request, check=lambda: None):
     selection = _selection(args)
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         candidate = folder / "candidate-0"
         candidate.mkdir(mode=0o700)
         _, prepared = _prepare(selection, candidate)
@@ -575,8 +575,11 @@ def _install(args, target):
     # second installer invocation or another download of identical bytes.
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    # The archive may contain paths above Windows' ordinary path limit. Give
+    # tempfile the same I/O form as staging so cleanup can remove those files;
+    # requests and payload identities still use the ordinary path below.
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         prepared_recipes = {}
         def prepare(selected):
             key = json.dumps(selected.get("completeHost", selected.get("recipe")), sort_keys=True, separators=(",", ":"))

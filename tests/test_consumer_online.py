@@ -63,6 +63,59 @@ def test_backend_keeps_its_result_after_multiple_valid_phases(monkeypatch, tmp_p
     assert consumer_online._backend(tmp_path / "python", request, tmp_path / "request.json") == response
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Actual Windows temporary-directory long-path cleanup')
+@pytest.mark.parametrize('failure', ['returned', 'raised'])
+def test_windows_setup_cleanup_keeps_original_plan_failure_with_long_payload(
+        bootstrap_inputs, monkeypatch, tmp_path, capsys, failure):
+    owned = tmp_path / 'setup-temporary'
+    owned.mkdir()
+    monkeypatch.setattr(consumer_online.tempfile, 'tempdir', str(owned))
+    stages = []
+
+    def native(path):
+        return Path('\\\\?\\' + str(path))
+
+    def prepare(selection, folder):
+        assert not str(folder).startswith('\\\\?\\')
+        stages.append(folder)
+        leaf = folder / ('nested-package/' * 18) / 'module.py'
+        native(leaf.parent).mkdir(parents=True)
+        native(leaf).write_bytes(b'original sealed payload member')
+        try:
+            leaf.read_bytes()
+        except OSError as error:
+            assert error.winerror in (3, 206) or error.errno == 2
+        else:
+            pytest.skip('This Windows process accepts ordinary paths above 260 characters')
+        return tmp_path, {'python': str(folder / 'python.exe'), 'directory': str(folder)}
+
+    calls = []
+    def backend(python, request, request_path):
+        calls.append(request['action'])
+        if request['action'] == 'discover':
+            return offered(request)
+        assert request['action'] == 'plan'
+        if failure == 'raised':
+            raise PermissionError(errno.EACCES, 'private plan failure')
+        return {'schemaVersion': 1, 'ok': False, 'status': 'unknown', 'message': 'Original plan refusal'}
+
+    monkeypatch.setattr(consumer_online, '_prepare', prepare)
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    try:
+        assert consumer_online.main(bootstrap_inputs) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result['failurePhase'] == 'plan'
+        if failure == 'raised':
+            assert result['errorType'] == 'PermissionError' and result['osError'] == 'EACCES'
+        else:
+            assert result['status'] == 'unknown' and result['message'] == 'Original plan refusal'
+        assert calls == ['discover', 'plan']
+        assert len(stages) == 1 and list(owned.iterdir()) == []
+    finally:
+        # Remove only this fixture's tree even when testing the old cleanup.
+        shutil.rmtree(native(owned))
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX temporary-directory aliases")
 @pytest.mark.parametrize("saved_channel", ["recommended", "preview"])
 @pytest.mark.parametrize("discovery_status", ["ready", "repair-available"])
