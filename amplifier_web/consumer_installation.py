@@ -102,11 +102,21 @@ def adoption_identity(root, value):
     return original
 
 
-def _identity(root, delivery, version, revision, target, *, existing=None):
+def _launcher_path(root, saved=None):
+    """New installs use the product name; saved legacy names stay exact."""
+    current = root / "bin/amplifier"
+    if saved is None:
+        return current
+    if not isinstance(saved, str) or saved not in {str(current), str(root / "bin/amplifier-unified")}:
+        raise ValueError("The installed launcher has a different location; its files were kept.")
+    return Path(saved)
+
+
+def _identity(root, delivery, version, revision, target, *, existing=None, launcher=None):
     return {"schemaVersion": 1, "kind": "packaged-posix-host", "root": str(root),
             "home": str(paths(root, {"paths": existing} if existing else {})["home"]),
             **({"paths": existing} if existing else {}), "bootstrap": str(root / "bootstrap/python"),
-            "launcher": str(root / "bin/amplifier-unified"), "delivery": delivery,
+            "launcher": str(_launcher_path(root, launcher)), "delivery": delivery,
             "version": version, "revision": revision, "target": target}
 
 
@@ -128,7 +138,7 @@ def record(home, *, repair=False):
     from .consumer_updates import validate_delivery
     delivery = validate_delivery(value["delivery"], version=value["version"], target=value["target"])
     identity = _identity(root, delivery, value["version"], value["revision"], value["target"],
-                         existing=value.get("paths"))
+                         existing=value.get("paths"), launcher=value.get("launcher"))
     if (home != paths(root, value)["home"] or value.get("phase") != "complete"
             or any(value.get(key) != item for key, item in identity.items())):
         raise ValueError("The host does not match its completed installation.")
@@ -252,6 +262,8 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     if removed:
         from . import consumer_uninstall as removal
         removal.retained(root, saved=removed)
+        if os.path.lexists(_root(_launcher_path(root))):
+            raise ValueError("The new launcher location already contains a file; it was kept.")
         snapshot = removal._snapshot(home, locations, removed=removed)
         service_path = services.launchd_path() if sys.platform == "darwin" else services.unit_path()
         service = None
@@ -288,6 +300,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
                    "revision": revision, "installation": identity}
     if removed:
         replacement["startupRegistered"] = False
+        replacement["launcher"] = str(_launcher_path(root))
     repair = {"original": original, "recordBytes": (root / RECORD).read_bytes().hex(),
               "pointerBytes": pointer.hex() if pointer is not None else None,
               "servicePath": str(service_path), "serviceSha256": hashlib.sha256(service).hexdigest() if service is not None else None,
@@ -402,14 +415,17 @@ def _replace_payload(root, operation, repair, home):
     if repair.get("completedRemoval"):
         from .deployment import write_file
         _repair_unchanged(root, repair)
+        value = repair["replacement"]
+        launcher = _root(_launcher_path(root, value["launcher"]))
+        if os.path.lexists(launcher):
+            raise ValueError("The new launcher location changed before reinstall; it was kept.")
         if _directory_identity(folder / "payload") != repair["newPayload"]:
             raise ValueError("The prepared reinstall changed.")
-        value = repair["replacement"]
         runtime = load_runtime(folder / "payload", expected_sha256=value["delivery"]["manifestSha256"])
         if runtime.manifest["source"] != value["revision"] or runtime.manifest["version"] != value["version"]:
             raise ValueError("The qualified reinstall changed before activation.")
         (folder / "payload").rename(root / "bootstrap")
-        write_file(Path(value["launcher"]), _launcher(root), mode=0o700)
+        write_file(launcher, _launcher(root), mode=0o700)
         _write(root / RECORD, value)
         baseline_runtime(home)
         generations.replace_binding(home,
@@ -644,6 +660,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
         created = True
     except FileExistsError:
         previous = _read(root / RECORD)
+        identity["launcher"] = str(_launcher_path(root, previous.get("launcher")))
         if any(previous.get(key) != item for key, item in identity.items()):
             raise ValueError("This folder holds another installation; use its normal updater.")
     with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
@@ -675,7 +692,7 @@ async def prepare(archive, destination, *, delivery, revision, version, target, 
         if not _adoption:
             _write(root / "app" / BINDING, {"schemaVersion": 1, "root": str(root)})
         from .deployment import write_file
-        launcher = root / "bin/amplifier-unified"
+        launcher = _root(identity["launcher"])
         expected = _launcher(root)
         if launcher.exists() and launcher.read_bytes() != expected:
             raise ValueError("An earlier launcher differs; no file was replaced.")

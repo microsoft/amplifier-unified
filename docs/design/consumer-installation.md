@@ -30,6 +30,20 @@ owners. These tasks share assessment and operation identity, not destructive
 fallbacks or a second recovery store. The mechanics and current limits below
 remain evidence for individual paths, not a claim of complete parity.
 
+### Product name and installed command
+
+New installations present **Amplifier**, and the public terminal entry is
+`amplifier`. Reinstall uses the existing installation owner to replace its old
+entries while retaining data, settings, work and channel choice. An existing
+unrelated `amplifier` command is never overwritten with a forced tool install.
+The shell installer invokes the entry in its own package environment, including
+when an explicitly selected older release still calls that entry
+`amplifier-unified`; it does not use another product found on `PATH`.
+
+Existing service registrations, package records and certificates keep their
+identity until the operation that owns them replaces them. Historical technical
+identifiers and exact legacy readers are not additional consumer commands.
+
 ### Current in-app Repair and preference Reset boundary
 
 The browser reads a host-bound Repair assessment from `maintenance.repairInfo`.
@@ -238,6 +252,19 @@ and canonical launcher without trusting damaged old package bytes. Ambiguous/cus
 roots, changed launchers and unavailable service managers remain visible refusals.
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
+
+New POSIX packages write the private `bin/amplifier` launcher. Existing records
+may retain their exact `bin/amplifier-unified` launcher; normal updates, repair
+and unfinished setup preserve that name and the service registration. A completed
+keep-data removal followed by reinstall writes `bin/amplifier` without renaming
+data folders or creating an alias. A file already at that new launcher path is
+a collision, not permission to replace it. The service identities stay unchanged.
+New online and offline Linux installs default to `~/.local/share/amplifier`.
+Setup also checks the former `amplifier-unified` and `amplifier-host` default
+folders, including saved recovery/removal state. A single existing folder still
+needs ordinary ownership discovery; multiple present defaults require an explicit
+destination. Setup never treats a foreign folder as permission to create a second
+installation beside it.
 
 The old generated Python entry point and its software prefix are read only as
 installation identity data. Setup never executes that entry point or its Python;

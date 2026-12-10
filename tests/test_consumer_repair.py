@@ -20,8 +20,14 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX external repair")
 
 
 @pytest.fixture
-async def current(tmp_path, delivery, monkeypatch):
+async def current(tmp_path, delivery, monkeypatch, request):
     root, value = await install(tmp_path, delivery)
+    if getattr(request, "param", False):
+        value = installation.record(root / "app")
+        legacy = root / "bin/amplifier-unified"
+        Path(value["launcher"]).rename(legacy)
+        value["launcher"] = str(legacy)
+        installation._write(root / installation.RECORD, value)
     home = root / "app"
     session = {"id": "retained-chat", "interruptionRevision": 2, "executionRevision": 7,
                "nextMessage": {"model": "kept-model"}, "queuedMessages": {"revision": 4, "status": "held"}}
@@ -173,6 +179,7 @@ async def test_paused_repair_still_requires_real_native_writer_exclusion(current
 
 
 @pytest.mark.parametrize("corruption", ["pointer", "python", "metadata"])
+@pytest.mark.parametrize("current", [False, True], indirect=True, ids=["amplifier", "legacy-launcher"])
 async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_program(current, delivery, corruption):
     root, home, state, before, calls = current
     if corruption == "python":
@@ -180,6 +187,7 @@ async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_
     if corruption == "metadata":
         next((root / "bootstrap").rglob("METADATA")).write_text("broken metadata")
     original = (root / installation.RECORD).read_bytes()
+    launcher = installation.record(home, repair=True)["launcher"]
     result = await prepare(current, delivery)
     assert result["status"] == "prepared", result
     assert (root / installation.RECORD).read_bytes() == original
@@ -188,6 +196,8 @@ async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_
     assert result["status"] == "installed" and result["canStart"]
     assert not (home / "updates/application-active.json").exists()
     assert installation.baseline_runtime(home).manifest["source"] == SOURCE
+    assert installation.record(home)["launcher"] == launcher
+    assert sorted(path.name for path in (root / "bin").iterdir()) == [Path(launcher).name]
     assert state["starts"] == state["stops"] == 0
     assert all(path.read_bytes() == raw for path, raw in before.items())
     assert (installation.repair_folder(root, result["operation"]["id"]) / "previous").is_dir()

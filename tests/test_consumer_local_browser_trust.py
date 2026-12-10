@@ -132,7 +132,7 @@ async def test_real_installed_binding_and_launcher_are_verified_before_health(tm
     before = snapshot(root)
     assert (await operations.request(request))["ok"] is True
     assert calls == [installed["launcher"]] and snapshot(root) == before
-    (root / "bin/amplifier-unified").write_text("#!/bin/sh\nexit 0\n")
+    (Path(installed["launcher"])).write_text("#!/bin/sh\nexit 0\n")
     assert (await operations.request(request))["ok"] is False
     assert len(calls) == 1
 

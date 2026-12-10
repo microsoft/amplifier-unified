@@ -68,7 +68,7 @@ async def test_launchd_removal_uses_normal_stop_only_if_loaded_and_keeps_native_
     assert not any("Applications" in path for path in offer["softwarePaths"])
     result = await removal.remove(root, offer["plan"])
     assert calls == ([] if loaded == "absent" else [("bootout", os.getuid())])
-    assert not plist.exists() and not (root / "bin/amplifier-unified").exists()
+    assert not plist.exists() and not (root / "bin/amplifier").exists()
     assert native.read_bytes() == b"separate native owner"
     assert result["status"] == "removed" and not result["nativeApplicationRemoved"]
     from amplifier_web import consumer_setup

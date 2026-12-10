@@ -135,7 +135,8 @@ def _preparation_retry(root, saved):
         raise ValueError("The preparation lock changed; its files were kept.")
     value = installation._read(root / installation.RECORD)
     original = installation._identity(root, value["delivery"], saved["version"], saved["revision"],
-                                      installation._target(), existing=value.get("paths"))
+                                      installation._target(), existing=value.get("paths"),
+                                      launcher=value.get("launcher"))
     if not value.get("paths") or value != {**original, "phase": "preparing"}:
         raise ValueError("Setup passed initial preparation or its identity changed. Keep its recovery evidence.")
     if privacy and privacy.get("path") != value["paths"]["shared"]:
@@ -611,6 +612,9 @@ async def prepare(value):
         payload["revision"], payload["target"],
         existing={k: str(locations[k]) for k in ("home", "shared", "ownership", "workspace")}
             if locations else None)
+    if retry:
+        previous_installation = json.loads(retry[3][installation.RECORD])
+        identity["launcher"] = str(installation._launcher_path(root, previous_installation.get("launcher")))
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600) as lock:
         _require_online(value.get("onlineConfirmation"), found)
         if value.get("onlineConfirmation") is not None and not retry:

@@ -136,9 +136,21 @@ def perform_setup(python, base, selected, args, destination):
     return prepared
 
 
+def default_destination():
+    # This wrapper runs in bare Python, before the verified app can be entered.
+    # Keep the same bounded candidate names as online setup; discovery alone
+    # decides whether a present folder is an installation or a refusal.
+    base = Path.home() / ".local/share"
+    roots = [base / name for name in ("amplifier", "amplifier-unified", "amplifier-host")]
+    present = [root for root in roots if os.path.lexists(root)]
+    if len(present) > 1:
+        raise ValueError("More than one Amplifier folder exists. Choose the installation folder explicitly; its files were kept.")
+    return present[0] if present else roots[0]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the included Amplifier host for your Linux account.")
-    parser.add_argument("--destination", type=Path, help="Private installation folder (default: ~/.local/share/amplifier-host)")
+    parser.add_argument("--destination", type=Path, help="Private installation folder (default: ~/.local/share/amplifier; existing installations keep their folder)")
     parser.add_argument("--headless", action="store_true", help="No browser or desktop shortcut")
     parser.add_argument("--foreground", action="store_true", help="Run in this terminal without background registration")
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
@@ -170,7 +182,7 @@ def main(argv=None):
     architecture = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
     if selected["target"] != "linux-" + architecture:
         raise ValueError("This download is for another kind of computer")
-    destination = (args.destination or Path.home() / ".local/share/amplifier-host").expanduser().absolute()
+    destination = (args.destination or default_destination()).expanduser().absolute()
     if any(ord(char) < 32 or ord(char) == 127 for char in str(destination)):
         raise ValueError("The installation folder has an invalid path")
     # The verifier is copied byte-for-byte from the selected host bundle by the

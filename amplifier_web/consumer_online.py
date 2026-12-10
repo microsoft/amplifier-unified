@@ -50,7 +50,14 @@ def default_destination():
         return Path(base) / "Amplifier"
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Amplifier"
-    return Path.home() / ".local/share/amplifier-unified"
+    base = Path.home() / ".local/share"
+    roots = [base / name for name in ("amplifier", "amplifier-unified", "amplifier-host")]
+    present = [root for root in roots if os.path.lexists(root)]
+    if len(present) > 1:
+        raise ValueError("More than one Amplifier folder exists. Choose the installation folder explicitly; its files were kept.")
+    # Existence selects only where to inspect. Ordinary discovery must still
+    # prove ownership, including an unfinished setup or a completed removal.
+    return present[0] if present else roots[0]
 
 
 def _write_new(path, value, *, directory=None):

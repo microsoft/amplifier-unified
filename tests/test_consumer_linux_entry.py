@@ -12,6 +12,42 @@ ROOT = Path(__file__).parents[1]
 setup = runpy.run_path(str(ROOT / "packaging/consumer/linux/setup.py"))
 
 
+@pytest.mark.parametrize("entry", ["online", "offline"])
+@pytest.mark.parametrize("existing", [None, "amplifier", "amplifier-unified", "amplifier-host"])
+def test_linux_default_uses_product_name_and_finds_either_retained_root(tmp_path, monkeypatch, entry, existing):
+    from amplifier_web import consumer_online
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(consumer_online.sys, "platform", "linux")
+    base = tmp_path / ".local/share"
+    if existing:
+        root = base / existing
+        root.mkdir(parents=True)
+        (root / "recovery-evidence").write_bytes(b"owned by discovery, not the default selector")
+    choose = consumer_online.default_destination if entry == "online" else setup["default_destination"]
+    assert choose() == base / (existing or "amplifier")
+    if existing is None:
+        assert not base.exists()
+    else:
+        assert (root / "recovery-evidence").is_file()
+
+
+@pytest.mark.parametrize("entry", ["online", "offline"])
+@pytest.mark.parametrize("names", [("amplifier", "amplifier-unified"), ("amplifier", "amplifier-host"),
+                                   ("amplifier-unified", "amplifier-host")])
+def test_linux_default_refuses_multiple_folders_without_choosing_or_mutating(tmp_path, monkeypatch, entry, names):
+    from amplifier_web import consumer_online
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(consumer_online.sys, "platform", "linux")
+    roots = [tmp_path / ".local/share" / name for name in names]
+    for root in roots:
+        root.mkdir(parents=True)
+        (root / "kept").write_bytes(b"retained")
+    choose = consumer_online.default_destination if entry == "online" else setup["default_destination"]
+    with pytest.raises(ValueError, match="explicitly"):
+        choose()
+    assert all((root / "kept").read_bytes() == b"retained" for root in roots)
+
+
 def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path):
     launcher = tmp_path / 'space % "dollar$`backslash\\' / "amplifier-unified"
     destination = tmp_path / "apps/amplifier.desktop"

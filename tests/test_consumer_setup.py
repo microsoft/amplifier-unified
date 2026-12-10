@@ -46,7 +46,7 @@ async def test_native_setup_uses_the_installed_launcher_and_requires_real_readin
     result = await entry.install(selection(tmp_path, delivery))
     assert not result["ok"] and result["status"] == "installed"
     assert result["service"]["registered"] is True and result["service"]["ready"] is False
-    assert launches == [str(tmp_path / "Amplifier Host/bin/amplifier-unified")]
+    assert launches == [str(tmp_path / "Amplifier Host/bin/amplifier")]
     assert result["browserTrustVerified"] is False
     assert result["network"]["origin"].startswith("https://")
 
@@ -73,7 +73,7 @@ async def test_background_start_is_idempotent_bound_to_receipt_and_authenticates
     first = await entry.start_installed(root)
     assert first["registered"] and first["ready"]
     text = service.unit_path().read_text()
-    assert str(root / "bin/amplifier-unified") in text and "/older/bin" not in text
+    assert str(root / "bin/amplifier") in text and "/older/bin" not in text
     assert f'AMPLIFIER_SESSION_STATE_HOME={root / "ownership"}' in text
     assert background[-1] == ("restart", service.UNIT_NAME)
     background.clear()
@@ -104,7 +104,7 @@ async def test_missing_wsl_user_manager_keeps_installation_and_offers_foreground
     monkeypatch.setattr(entry, "_background_available", lambda: False)
     result = await entry.start_installed(root)
     assert result["reason"] == "background-unavailable"
-    assert result["foregroundCommand"] == [str(root / "bin/amplifier-unified"), "--no-open", "serve"]
+    assert result["foregroundCommand"] == [str(root / "bin/amplifier"), "--no-open", "serve"]
     assert not result["registered"] and not result["ready"] and not background
     assert not service.unit_path().exists()
     assert setup.record(root / "app")["phase"] == "complete"

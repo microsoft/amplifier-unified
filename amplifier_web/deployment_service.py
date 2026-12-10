@@ -125,7 +125,7 @@ def _generated_unit_matches(content: str, data_dir: Path | None) -> bool:
     if not args or not Path(args[0]).is_absolute():
         return False
     executable = Path(args[0]).name
-    if executable == "amplifier-unified":
+    if executable in {"amplifier", "amplifier-unified"}:
         tail = args[1:]
     elif re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable) and args[1:3] == ["-m", "amplifier_web"]:
         tail = args[3:]
@@ -178,6 +178,21 @@ def prepare_managed_shutdown(data_dir: Path | None = None) -> None:
     _systemctl("daemon-reload", timeout=30)
 
 
+def _script_executable():
+    """Select only this app's generated command, never another Amplifier CLI."""
+    executable = shutil.which("amplifier")
+    if executable:
+        from .consumer_setup_discovery import _bootstrap, legacy_version
+        try:
+            prefix, _ = _bootstrap([executable])
+            legacy_version(prefix)
+            if prefix == Path(sys.prefix).resolve():
+                return executable
+        except (OSError, ValueError, SyntaxError):
+            pass
+    return None  # The running app's interpreter remains an unambiguous entry.
+
+
 def _service_values(data_dir: Path, workspace: str | Path | None) -> tuple[list[str], str, str, Path, Path]:
     # The runtime discovers uv by PATH, just like the installer's shell. A
     # fixed short PATH loses Snap, Homebrew, or custom installs. Preserve
@@ -206,7 +221,7 @@ def _service_values(data_dir: Path, workspace: str | Path | None) -> tuple[list[
         state_home = str(paths(Path(installed["root"]), installed)["ownership"])
         service_path = os.pathsep.join((str(Path(executable).parent), service_path))
     else:
-        executable = shutil.which("amplifier-unified")
+        executable = _script_executable()
     command = [executable] if executable else [sys.executable, "-m", "amplifier_web"]
     command += ["--no-open", "--data-dir", str(data_dir), "--workspace", str(workspace), "serve"]
     return command, service_path, state_home, data_dir, workspace
@@ -231,7 +246,7 @@ def _install_systemd(data_dir: Path, workspace: str | Path | None, *, replace: b
     access_line = "\n" + anonymous_line if anonymous else ""
     content = f"""{MARKER}
 [Unit]
-Description=Amplifier Unified
+Description=Amplifier
 After=network.target
 
 [Service]

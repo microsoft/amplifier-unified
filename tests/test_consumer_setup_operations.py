@@ -165,7 +165,7 @@ async def test_explicit_start_after_no_start_install_keeps_the_same_operation(se
     result = await operations.request({"schemaVersion": 1, "action": "start", "operation": prepared["operation"]})
     assert result["status"] == "ready" and not result["canStart"]
     assert result["operation"] == installed["operation"]
-    assert calls == [str(root / "bin/amplifier-unified")]
+    assert calls == [str(root / "bin/amplifier")]
 
 
 async def test_lost_explicit_start_result_is_observed_without_restarting(selected, monkeypatch):

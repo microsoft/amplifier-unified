@@ -17,6 +17,22 @@ from test_consumer_setup_discovery import account, script  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX discovery")
+@pytest.mark.parametrize("name", ["amplifier", "amplifier-unified", "amplifier-host"])
+def test_default_folder_is_not_ownership_or_permission_for_a_parallel_install(account, name):
+    from amplifier_web import consumer_setup_discovery
+    root = account / ".local/share" / name
+    root.mkdir(parents=True)
+    foreign = root / "foreign.txt"
+    foreign.write_text("keep this")
+    destination = consumer_online.default_destination()
+    assert destination == root
+    found = consumer_setup_discovery.discover(destination)
+    assert found["kind"] == "blocked" and not found["selection"]
+    assert foreign.read_text() == "keep this"
+    assert sorted(path.name for path in root.parent.iterdir()) == [name]
+
+
 def offered(request, *, kind="fresh", status="available", channel="recommended", privacy=False):
     found = {"schemaVersion": 1, "ok": True, "kind": kind, "status": status,
              "selection": {"schemaVersion": 1, "identity": "a" * 64}, "channel": channel}

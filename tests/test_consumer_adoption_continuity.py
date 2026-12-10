@@ -117,7 +117,7 @@ async def test_packaged_setup_keeps_chat_queue_stop_browser_identity_and_existin
     assert setup.paths(root, bound) == locations
     assert setup.installation_home(root) == home
     command, _, ownership, bound_home, workspace = services._service_values(home, locations["workspace"])
-    assert command[0] == str(root / "bin/amplifier-unified")
+    assert command[0] == str(root / "bin/amplifier")
     assert ownership == str(locations["ownership"])
     assert bound_home == home and workspace == locations["workspace"]
     assert str(locations["ownership"]) in services.unit_path().read_text()
