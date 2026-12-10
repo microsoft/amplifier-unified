@@ -10,6 +10,59 @@ qualified by this implementation.
 
 ## Shared interface
 
+### Sandbox provider
+
+The same environment actions and resource ledger can use an explicitly
+configured Sandbox Computer 0.21.0 installation. This provider is separate from
+Docker and Incus: existing resources retain their original installation and
+configuration. It calls the installed public Python library in the existing
+isolated helper, not engine commands or MCP, and adds no manager, scheduler or
+registry. The provider does not install software, prepare an image, enable an
+engine, or create a guest during setup/readiness reads.
+
+Preinstallation and source selection are prerequisites, not implemented setup:
+the ordinary Smart Tools installation owner must retain the exact Sandbox source
+and interpreter, and an operator must provide an authorized prepared baseline
+and its private existing Sandbox state directory. The existing private
+`test-environments.json` selects `backend: "sandbox"`, `enabled`,
+`installationId`, `commit`, and a `sandbox` object containing `stateRoot`,
+`baselineId`, `baselineRevision`, `name`, `location`, `retention`, `network`, and
+`profile`. The labels name the environment and the local computer; they do not
+select a remote transport. Initial platform support is the existing POSIX helper
+boundary; native Windows integration, remote routing and packaged installation
+selection need their own qualification. No lazy bootstrap is provided.
+
+Use `workspace.environments.start` with `profileId: "sandbox"`. Its public
+capability and resource say `sourceCopied: false`: this creates the selected
+baseline without a Git copy or dependency preparation. Queued test presets and
+Compose options remain Docker/Incus work. `execute` uses explicit `argv` and a
+maximum 60-second timeout through the baseline's disclosed guest agent. The
+agent's configured guest identity is unchanged; no host shell or credentials are
+forwarded. Guest-file transfer, automatic output export and an embedded desktop
+are not provided by this slice.
+
+Creation retains a stable acquire operation and resource-derived owner. Later
+calls bind the same instance, baseline revision and generation. A duplicate
+request returns its saved receipt; interruption or command timeout remains
+unknown. Inspection cannot prove that an unknown guest command ended and never
+clears that receipt. Normal stop remains available; it does not save memory or
+silently force termination. Explicit removal requires a stopped, settled guest
+and deletes only that instance through Sandbox's lifecycle API. Its disk is not
+exported; the existing host-owned command output and receipts stay. Retained
+environments are not automatically released on conversation Cancel.
+
+Availability says **configured**, not Ready. A running process, observed guest
+agent and display channel are distinct facts; none claims OS, application or
+desktop readiness. Ordinary lists read only known instance IDs within the
+existing requested resource page. Only explicit reconciliation after an
+unconfirmed create consults the public Sandbox instance inventory, matching the
+exact acquire operation and owner; that recovery pass grows with the provider's
+retained instances and refuses more than 1,024 returned entries. It is not a
+constant-time lookup or a polling path. Source-level controlled tests do not
+qualify an actual guest journey; disposable provider checks remain required.
+
+### Existing test providers
+
 The user interface and agents call the same host actions:
 
 | Action | Input and result |

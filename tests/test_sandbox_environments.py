@@ -1,0 +1,209 @@
+"""Sandbox uses ordinary environment authority, resource and request owners."""
+from types import SimpleNamespace
+import os
+
+from filelock import FileLock
+import pytest
+
+from amplifier_web import task_environments as owner
+from amplifier_web import sandbox_environments as sandbox
+from amplifier_web import sandbox_environment_worker as worker
+from amplifier_web import test_environment_configs as configs
+from amplifier_web.service import AppError
+from test_configuration_authority import app
+from test_coordination_generation import agent
+from test_task_environments import scope
+from test_sandbox_environment_worker import Library
+
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Sandbox host transport/private files are POSIX-only; native Windows integration is separate.')
+
+
+@pytest.fixture
+def backend(app, monkeypatch, tmp_path):
+    selected = {'stateRoot': str(tmp_path / 'sandbox-state'), 'baselineId': 'ubuntu',
+        'baselineRevision': 2, 'name': 'Ubuntu', 'location': 'Build computer',
+        'retention': 'persistent', 'network': 'none', 'profile': 'automation'}
+    root = tmp_path / 'sandbox-state'
+    root.mkdir(mode=0o700)
+    config = {'enabled': True, 'backend': 'sandbox', 'installationId': 'a' * 24,
+              'commit': 'b' * 40, 'sandbox': selected, 'python': '/managed/python'}
+    monkeypatch.setattr(owner, 'configuration', lambda app: (config, 'configured', 'Sandbox configured; guest readiness unchecked'))
+    monkeypatch.setattr(owner, 'validate_configuration_value', lambda app, value: (config, 'configured', 'configured'))
+    lib = Library()
+    original = owner.invoke
+    calls = []
+    def invoke(config, home, row, action, args, **kwargs):
+        calls.append(action)
+        lib.value['operation_id'] = row['launchOperationId']
+        lib.value['owner'] = row['sandboxOwner']
+        return worker.execute_call({'action': action, 'sandbox': config['sandbox'],
+            'sandboxBinding': row.get('sandboxBinding'), 'sandboxOwner': row['sandboxOwner'],
+            'operationId': row['launchOperationId'], 'argv': args.get('argv'),
+            'timeoutSeconds': args.get('timeoutSeconds', 60)}, lib)
+    monkeypatch.setattr(owner, 'invoke', invoke)
+    return SimpleNamespace(lib=lib, config=config, calls=calls, original=original)
+
+
+async def start(app, request='sandbox-start'):
+    return (await app.dispatch('workspace.environments.start', {
+        **scope(app), 'profileId': 'sandbox', 'requestId': request}))['result']
+
+
+async def act(app, row, operation, request, **extra):
+    return (await app.dispatch('workspace.environments.' + operation, {**scope(app),
+        'id': row['id'], 'expectedRevision': row['revision'], 'requestId': request, **extra}))['result']
+
+
+async def test_ordinary_lifecycle_same_owner_duplicate_and_no_source_copy(app, backend):
+    first = await start(app)
+    row = first['resource']
+    assert row['provider'] == 'sandbox' and row['location'] == 'Build computer'
+    assert row['sourceCopied'] is False and row['sandbox']['id'] == 'sb-original'
+    assert (await start(app))['request'] == first['request']
+    executed = await act(app, row, 'execute', 'run', argv=['/bin/echo', 'ok'])
+    assert executed['request']['state'] == 'completed'
+    stopped = await act(app, executed['resource'], 'stop', 'stop')
+    removed = await act(app, stopped['resource'], 'remove', 'remove')
+    assert removed['resource']['status'] == 'removed'
+    assert backend.calls == ['start', 'execute', 'stop', 'remove']
+    assert owner.get(app.data_dir, scope(app)['sessionId'], row['id'])['status'] == 'retired'
+
+
+async def test_stale_revision_foreign_owner_and_wrong_backend_arguments_do_not_execute(app, backend):
+    row = (await start(app))['resource']
+    with pytest.raises(AppError, match='changed'):
+        await act(app, {**row, 'revision': row['revision'] - 1}, 'execute', 'stale', argv=['true'])
+    with pytest.raises(AppError, match='argv'):
+        await act(app, row, 'execute', 'command', command='true')
+    with pytest.raises(AppError):
+        await act(app, row, 'execute', 'mixed', command='true', argv=['true'])
+    source, peer = app.state['sessions']
+    with pytest.raises(AppError, match='calling conversation'):
+        await agent(app, source, 'workspace.environments.execute', {
+            **scope(app), 'sessionId': peer['id'], 'id': row['id'],
+            'expectedRevision': row['revision'], 'requestId': 'foreign', 'argv': ['true']}, 'foreign')
+    assert backend.calls == ['start']
+
+
+async def test_timeout_receipt_is_not_replayed_or_cleared_by_inspection(app, backend):
+    row = (await start(app))['resource']
+    backend.lib.execution['timed_out'] = True
+    failed = await act(app, row, 'execute', 'lost', argv=['sleep', '99'], timeoutSeconds=1)
+    assert failed['request']['state'] == 'outcome_unknown'
+    assert (await act(app, row, 'execute', 'lost', argv=['sleep', '99'], timeoutSeconds=1))['request'] == failed['request']
+    observed = await act(app, failed['resource'], 'reconcile', 'observe')
+    assert observed['resource']['lastOperation'] == failed['request']
+    blocked = await act(app, observed['resource'], 'execute', 'do-not-overlap', argv=['true'])
+    assert blocked['request']['state'] == 'failed'
+    assert backend.calls == ['start', 'execute', 'reconcile']
+    assert app.operations.requests.read(scope(app)['sessionId'], 'lost') == failed['request']
+    stopped = await act(app, blocked['resource'], 'stop', 'stop')
+    assert stopped['request']['state'] == 'completed'
+    assert app.operations.requests.read(scope(app)['sessionId'], 'lost') == failed['request']
+
+
+async def test_unknown_creation_is_only_observed_and_original_receipt_stays_unknown(app, backend, monkeypatch):
+    invoke = owner.invoke
+    def lost(config, home, row, action, args):
+        invoke(config, home, row, action, args)
+        raise TimeoutError('lost result')
+    monkeypatch.setattr(owner, 'invoke', lost)
+    first = await start(app)
+    assert first['request']['state'] == 'outcome_unknown'
+    monkeypatch.setattr(owner, 'invoke', invoke)
+    observed = await act(app, first['resource'], 'reconcile', 'observe')
+    assert observed['resource']['sandbox']['id'] == 'sb-original'
+    assert backend.calls == ['start', 'reconcile']
+    assert app.operations.requests.read(scope(app)['sessionId'], 'sandbox-start') == first['request']
+
+
+async def test_list_reports_configured_and_does_not_probe_docker(app, backend):
+    result = (await app.dispatch('workspace.environments.read', scope(app)))['result']
+    assert result['capability']['status'] == 'configured'
+    assert result['capability']['profiles'][0]['id'] == 'sandbox'
+    assert result['setup']['guestReady'] is False and not backend.calls
+
+
+async def test_cancel_boundary_rechecked_after_local_allocation_before_guest(app, backend, monkeypatch):
+    allocate = owner.storage.allocate
+    def interrupted(home, row, admit):
+        allocated = allocate(home, row, admit)
+        source = app._session(row['sessionId'], hydrate=False)
+        source['interruptionRevision'] = source.get('interruptionRevision', 0) + 1
+        return allocated
+    monkeypatch.setattr(owner.storage, 'allocate', interrupted)
+    result = await start(app)
+    assert result['request']['state'] == 'failed'
+    assert result['request']['result']['effectAdmitted'] is False
+    assert result['resource']['status'] == 'not-started' and not backend.calls
+    removed = await act(app, result['resource'], 'remove', 'retire-unadmitted')
+    assert removed['resource']['status'] == 'removed' and not backend.calls
+
+
+async def test_competing_operation_does_not_change_active_owner(app, backend):
+    row = (await start(app))['resource']
+    before = owner.get(app.data_dir, scope(app)['sessionId'], row['id'])
+    lock = app.data_dir / 'workspace-resources' / ('environment-' + row['id'] + '.lock')
+    with FileLock(str(lock), timeout=0):
+        result = await act(app, row, 'stop', 'busy')
+    assert result['request']['result']['code'] == 'environment_lock_contended'
+    assert owner.get(app.data_dir, scope(app)['sessionId'], row['id']) == before
+    assert backend.calls == ['start']
+
+
+async def test_active_sandbox_retains_its_installed_provider(app, backend, monkeypatch, tmp_path):
+    await start(app)
+    from amplifier_web import managed_runner_updates
+    monkeypatch.setattr(managed_runner_updates, 'referenced', lambda *args: False)
+    folder = tmp_path / 'provider'
+    folder.mkdir()
+    with pytest.raises(ValueError, match='still owns'):
+        owner.remove_installation(app.data_dir, backend.config['installationId'], folder)
+    assert folder.is_dir()
+
+
+async def test_dtu_profile_and_compose_cannot_be_relabelled_as_sandbox(app, backend):
+    with pytest.raises(AppError, match='Sandbox profile'):
+        await app.dispatch('workspace.environments.start', {**scope(app), 'profileId': 'linux-python', 'requestId': 'wrong-profile'})
+    with pytest.raises(AppError, match='Compose'):
+        await app.dispatch('workspace.environments.start', {**scope(app), 'profileId': 'sandbox', 'requestId': 'compose', 'composeFile': 'compose.yml'})
+    assert not backend.calls
+
+
+async def test_queued_test_refused_before_request_or_resource_admission(app, backend):
+    before = app.test_queue.rows(sid=scope(app)['sessionId'])
+    with pytest.raises(AppError, match='Queued test jobs are not supported'):
+        await app.dispatch('workspace.tests.submit', {**scope(app), 'requestId': 'queued',
+            'profileId': 'linux-python', 'command': 'python -V', 'notify': False})
+    assert app.test_queue.rows(sid=scope(app)['sessionId']) == before
+    assert app.operations.requests.list(scope(app)['sessionId']) == []
+    assert not backend.calls
+
+
+def test_configuration_requires_existing_managed_installation_and_private_state(tmp_path):
+    identity = 'c' * 24
+    root = tmp_path / 'smart-tools' / 'installs' / identity
+    python = root / 'venv' / 'bin' / 'python'
+    python.parent.mkdir(parents=True)
+    python.touch()
+    state = tmp_path / 'sandbox-state'
+    state.mkdir(mode=0o700)
+    selected = {'stateRoot': str(state), 'baselineId': 'ubuntu', 'baselineRevision': 2,
+        'retention': 'persistent', 'network': 'none', 'profile': 'automation', 'name': 'Ubuntu', 'location': 'This computer'}
+    raw = {'enabled': True, 'backend': 'sandbox', 'installationId': identity,
+           'commit': 'd' * 40, 'sandbox': selected}
+    installed = {'id': identity, 'commit': 'd' * 40, 'repository': sandbox.REPOSITORY,
+                 'status': 'installed', 'python': str(python)}
+    app = SimpleNamespace(data_dir=tmp_path, smart_tools=SimpleNamespace(state={'installations': [installed]}))
+    config, status, _ = sandbox.validate_configuration(app, raw)
+    assert status == 'configured'
+    assert configs.retain(tmp_path, config) == configs.key(config)
+    with pytest.raises(ValueError, match='separate'):
+        sandbox.validate_configuration(app, {**raw, 'dockerHost': 'unix:///a.sock'})
+    installed['commit'] = 'e' * 40
+    with pytest.raises(ValueError, match='Install'):
+        sandbox.validate_configuration(app, raw)
+    installed['commit'] = 'd' * 40
+    state.chmod(0o755)
+    with pytest.raises(ValueError, match='private'):
+        sandbox.validate_configuration(app, raw)

@@ -35,6 +35,7 @@ from . import test_environment_recovery as recovery
 from . import test_environment_setup as setup
 from . import test_capacity_settings as capacity_settings
 from . import registered_test_runners as registered_runners
+from . import sandbox_environments as sandbox_provider
 
 REPOSITORY = 'https://github.com/microsoft/amplifier-smart-tool-digital-twin-universe'
 DTU_COMMIT = '5235833098d9a630791452a46558d92f58af0389'
@@ -63,10 +64,10 @@ def definitions(schema, string):
             'offset': {'type': 'integer', 'minimum': 0},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}},
             [*scope, 'id', 'expectedRevision'])),
-        'workspace.environments.start': ('Copy this task’s current Git working area into a DTU Compose environment. Optionally select an ordinary trusted Compose file from that source; otherwise use the Python/browser/app preset. Network and normal dependency commands are available unless offline is explicit. No implicit host mounts or credentials. Keep requestId stable; unknown launches never replay.', schema({**request, 'profileId': {'enum': [item['id'] for item in profiles.catalog()]}, **profiles.compose_fields(string)}, [*request, 'profileId'])),
-        'workspace.environments.execute': ('Run a command in this task’s environment, retaining bounded output. Docker uses normal dependency/build commands; copied source has no Git metadata. Keep selected evidence in /artifacts and verify installed artifacts outside source/PYTHONPATH. Keep requestId stable. Timeout means the command may still be running, not cancelled.', schema({**owned, 'command': {**string(16384), 'minLength': 1}, 'timeoutSeconds': {'type': 'integer', 'minimum': 1, 'maximum': profiles.MAX_SECONDS}}, [*owned, 'command'])),
+        'workspace.environments.start': ('Create this task’s environment. Docker/Incus profiles copy the current Git working area; the Sandbox profile instead uses its configured prepared baseline without copying source or installing dependencies. No implicit host mounts or credentials. Keep requestId stable; unknown launches never replay.', schema({**request, 'profileId': {'enum': [*[item['id'] for item in profiles.catalog()], 'sandbox']}, **profiles.compose_fields(string)}, [*request, 'profileId'])),
+        'workspace.environments.execute': ('Run a command in this task’s environment, retaining bounded output. Use command for Docker/Incus or explicit argv for Sandbox’s existing guest agent. Sandbox does not copy source or install a guest agent. Keep requestId stable. Timeout means the command may still be running, not cancelled.', {**schema({**owned, 'command': {**string(16384), 'minLength': 1}, 'argv': {'type': 'array', 'items': string(8192), 'minItems': 1, 'maxItems': 128}, 'timeoutSeconds': {'type': 'integer', 'minimum': 1, 'maximum': profiles.MAX_SECONDS}}, list(owned)), 'oneOf': [{'required': ['command'], 'not': {'required': ['argv']}}, {'required': ['argv'], 'not': {'required': ['command']}}]}),
         'workspace.environments.stop': ('Stop the selected environment. With workspace or app Full access, sessionId can identify the chat that created it. Keeps source, artifacts, containers and volumes; never implies removal.', schema(owned)),
-        'workspace.environments.remove': ('Remove the selected stopped environment, including one created by another chat under workspace or app Full access, after preserving its selected evidence and original source snapshot. New disposable Docker copies export full guest source only when preserveSource was explicit; old owners retain their contract. Optional full retention preserves the complete Incus environment. Unknown export or teardown never replays.', schema({**owned, 'retentionMode': {'enum': ['files', 'full']}}, list(owned))),
+        'workspace.environments.remove': ('Remove the selected stopped environment, including one created by another chat under workspace or app Full access. Docker/Incus preserve their selected evidence and source under the retained contract. Sandbox explicitly deletes its stopped guest disk without exporting guest files; command output and receipts remain. Unknown export or teardown never replays.', schema({**owned, 'retentionMode': {'enum': ['files', 'full']}}, list(owned))),
         'workspace.environments.finishCleanup': ('Finish cleanup of an exact stopped owned environment after a failed or uncertain removal. Preserve complete bounded archives without following guest links, then verify removal and release ownership. The original request and test result stay unchanged. For interrupted local Docker cleanup, the host first verifies that the previous local executor is settled and the exact owner is stopped. This is a new cleanup attempt, not a replay or a claim about the old outcome. Requires its previousRequestId; keep the new requestId stable.', schema({**owned, 'previousRequestId': {**string(200), 'minLength': 1}})),
         'workspace.environments.reconcile': ('Inspect this exact owned environment and repair its metadata without starting, stopping, deleting or replaying backend work. Retire ownership only after the original backend proves physical absence; earlier uncertain operations stay uncertain.', schema(owned)),
         'workspace.environments.exportArtifacts': ('Recover a bounded, verified artifacts archive from this exact stopped owned environment. No workspace export, restart, command execution or deletion. Does not satisfy preservation required for removal. Unknown exports never replay.', schema(owned)),
@@ -91,7 +92,7 @@ def local_configuration(app):
     target = app.data_dir / 'test-environments.json'
     if not target.exists():
         return None, 'disabled', 'Test environments have not been enabled. A managed Linux test host needs setup.'
-    if not SUPPORTED_HOST:
+    if not SUPPORTED_HOST and sys.platform != 'darwin':
         return None, 'unavailable', 'This version needs a managed Linux test host. Local setup is not available on this platform.'
     try:
         info = target.lstat()
@@ -100,6 +101,8 @@ def local_configuration(app):
         value = json.loads(target.read_text())
         if not isinstance(value, dict):
             raise ValueError('The operator configuration must be an object.')
+        if not SUPPORTED_HOST and value.get('backend') != 'sandbox':
+            raise ValueError('This backend requires its qualified Linux host.')
         if value.get('backend', 'docker') == 'docker':
             # Ordinary Smart Tool updates select code for future work. An
             # accepted owner instead resolves its immutable original config.
@@ -136,6 +139,8 @@ def validate_configuration_value(app, value, *, _qualification=False, _witness_r
         raise ValueError('The operator configuration must be an object.')
     if value.get('enabled') is not True:
         return None, 'disabled', 'Test environments are disabled on this host.'
+    if value.get('backend') == 'sandbox':
+        return sandbox_provider.validate_configuration(app, value)
     if set(value) - {'enabled', 'installationId', 'commit', 'backend', 'incus', 'dockerHost', 'image', 'maxRunning', 'maxInstances', 'minFreeBytes', 'retentionMode', 'capacityPolicyId', 'runnerQualificationRequired'}:
         raise ValueError('The operator configuration contains unsupported settings.')
     if 'retentionMode' in value and value['retentionMode'] not in {'files', 'full'}:
@@ -206,6 +211,8 @@ def resolve_configuration(app, row, active):
 
 
 def public(home, row):
+    if row.get('backendType') == 'sandbox':
+        return sandbox_provider.public(home, row)
     return {key: value for key, value in {
         'id': row['id'], 'sessionId': row['sessionId'], 'workspaceId': row['workspaceId'],
         'testMachine': row.get('testMachine'),
@@ -289,10 +296,17 @@ def remove_installation(home, identity, folder, *, ignore_errors=False, cleanup_
 
 
 def prepare(home, sid, workspace, actor, source, backend_key, request_id, installation=None, backend_config=None, profile_id=PROFILE, resource_request=None, timing_request=None, workspace_archive_policy=None, *, _qualification=False, compose_options=None):
-    profile = profiles.resources(profile_id, resource_request)
-    resource_request = resource_request or profiles.freeze(profile_id)
-    timing_request = timing_request or profiles.freeze_timing(profile_id)
-    profiles.timing(profile_id, timing_request)
+    sandbox = bool(backend_config and backend_config.get('backend') == 'sandbox')
+    if sandbox != (profile_id == 'sandbox'):
+        raise ValueError('Choose the Sandbox profile for a Sandbox provider; Docker/Incus test profiles keep their original backend.')
+    if sandbox:
+        profile = {'preparationRequired': False}
+        resource_request = timing_request = None
+    else:
+        profile = profiles.resources(profile_id, resource_request)
+        resource_request = resource_request or profiles.freeze(profile_id)
+        timing_request = timing_request or profiles.freeze_timing(profile_id)
+        profiles.timing(profile_id, timing_request)
     with installation_lock(home, installation) if installation else nullcontext(), closing(storage.connect(home)) as db, db:
         if backend_config is not None and backend_configs.retain(home, backend_config) != backend_key:
             raise ValueError('The approved backend configuration identity changed before allocation.')
@@ -336,6 +350,10 @@ def prepare(home, sid, workspace, actor, source, backend_key, request_id, instal
                'status': 'prepared', 'environmentState': 'preparing', 'revision': 1,
                'createdAt': time.time(), 'commandId': request_id,
                'launchOperationId': str(uuid.uuid4())}
+        if sandbox:
+            selected = backend_config['sandbox']
+            row.update(sandboxName=selected['name'], sandboxLocation=selected['location'],
+                       sandboxRetention=selected['retention'], sandboxOwner='amplifier-' + row['id'])
         storage.save(db, row)
     return row
 
@@ -492,6 +510,10 @@ def invoke(config, home, row, action, args, *, _qualification=False,
         if config.get('backend') == 'incus':
             helper = Path(__file__).with_name('incus_environment_worker.py')
             payload['incus'] = config['incus']
+        elif config.get('backend') == 'sandbox':
+            helper = Path(__file__).with_name('sandbox_environment_worker.py')
+            payload.update(sandbox=config['sandbox'], sandboxOwner=row['sandboxOwner'],
+                           sandboxBinding=row.get('sandboxBinding'), argv=args.get('argv'))
         if row.get('preparedDependencies') and not witness_read:
             prepared = dependencies.validate_receipt(row['preparedDependencies'], row['snapshot'], row['profileId'])
             if prepared['backend'] != config.get('backend', 'docker'):
@@ -676,7 +698,8 @@ def confirmed_result(row, request):
     return (request.get('state') in {'completed', 'failed'}
             and request.get('resourceId') == row['id']
             and request.get('sessionId') == row['sessionId']
-            and request.get('action') in {'workspace.environments.' + action for action in ('start', 'execute', 'stop', 'remove', 'finishCleanup', 'exportArtifacts')}
+            and (request.get('action') in {'workspace.environments.' + action for action in ('start', 'execute', 'stop', 'remove', 'finishCleanup', 'exportArtifacts')}
+                 or row.get('backendType') == 'sandbox' and request.get('action') == 'workspace.environments.reconcile')
             and isinstance(request.get('result'), dict))
 
 
@@ -773,6 +796,8 @@ def begin_removal(app, row, action, args, actor, *, attribution=None, config=Non
 
 def project_result(home, row, request):
     """Rebuild resource metadata from its exact receipt without another effect."""
+    if row.get('backendType') == 'sandbox':
+        return sandbox_provider.project(home, row, request)
     result = request['result']
     action = request['action'].rsplit('.', 1)[-1]
     if action == 'exportArtifacts':
@@ -891,6 +916,8 @@ def resume_preparation_removal(app, row, config, *, expected_revision=None, admi
 
 
 def effect(app, row, action, args, config, request, admit, policy_admit=None):
+    if row.get('backendType') == 'sandbox':
+        return sandbox_provider.effect(app, row, action, args, config, request, admit)
     home, sid = app.data_dir, row['sessionId']
     lock = FileLock(str(home / 'workspace-resources' / ('environment-' + row['id'] + '.lock')), timeout=0)
     locked = admitted = binding_pending = False
@@ -1350,6 +1377,9 @@ def read(app, sid, config, offset=0, limit=10):
     result, configurations = [], {}
     reservation_probe = recovery.reservation_candidate(app, rows)
     for row in rows:
+        if row.get('backendType') == 'sandbox':
+            result.append(sandbox_provider.observe(app, row, config))
+            continue
         selected = None
         availability = {'available': False, 'reason': 'This environment is already retired.'}
         if row['status'] != 'retired':
@@ -1583,7 +1613,10 @@ async def dispatch(app, action, args, origin, caller, authority):
             if captured != tuple(app._session(sid, hydrate=False).get(key) for key in ('workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision')):
                 raise AppError('The task moved; refresh its environments.', 409)
             return {'accepted': True, 'result': {'capability': {'status': availability, 'reason': reason,
-                'profiles': execution_settings.snapshot(app)['effectiveProfiles'],
+                'profiles': ([{'id': 'sandbox', 'label': config['sandbox']['name'], 'sourceCopied': False,
+                              'location': config['sandbox']['location']}]
+                             if config and config.get('backend') == 'sandbox'
+                             else execution_settings.snapshot(app)['effectiveProfiles']),
                 'source': source.get('workingDirectory') or source['workspace'],
                 'maxEnvironmentsPerChat': execution_settings.concurrency(app)['maxEnvironmentsPerChat'], 'ownedEnvironments': owned},
                 'items': items, 'offset': offset, 'nextOffset': offset+limit if offset+limit<count else None,
@@ -1607,6 +1640,15 @@ async def dispatch(app, action, args, origin, caller, authority):
                 config = await asyncio.to_thread(resolve_configuration, app, row, config)
         if config is None:
             raise AppError(reason, 409)
+        sandbox = config.get('backend') == 'sandbox'
+        operation = action.rsplit('.', 1)[-1]
+        if sandbox:
+            if operation not in {'start', 'reconcile', 'execute', 'stop', 'remove'}:
+                raise AppError('This Sandbox supports creation, inspection, guest commands, normal stop and removal. Guest-file export is not yet available.', 409)
+            if operation == 'execute' and ('argv' not in args or args.get('timeoutSeconds', 60) > 60):
+                raise AppError('Use explicit guest argv and a timeout of at most 60 seconds for Sandbox.', 409)
+        elif operation == 'execute' and 'argv' in args:
+            raise AppError('Use command for this Docker or Incus environment.', 409)
         if action.endswith('.remove') and args.get('retentionMode') == 'full' and config.get('backend', 'docker') != 'incus':
             raise AppError('Full environment retention is available only for this environment’s original Incus backend.', 409)
         guard()
@@ -1631,7 +1673,7 @@ async def dispatch(app, action, args, origin, caller, authority):
             app.operations.notify()
             return {'accepted': True, 'result': {'resource': public(app.data_dir, row),
                     'request': row['lastOperation'], 'preparationRecovery': True}}
-        if action.rsplit('.', 1)[-1] in {'remove', 'finishCleanup'}:
+        if not sandbox and action.rsplit('.', 1)[-1] in {'remove', 'finishCleanup'}:
             request, fresh = await app.worktrees.finish_thread(begin_removal, app, row, action, args,
                 actor, attribution=attribution, config=config)
         else:
@@ -1640,7 +1682,9 @@ async def dispatch(app, action, args, origin, caller, authority):
             return {'accepted': True, 'duplicate': True, 'result': {'request': request, 'resource': None}}
         try:
             if action.endswith('.start'):
-                _, resource_request, timing_request = execution_settings.accepted(app, args.get('profileId', PROFILE))
+                resource_request = timing_request = None
+                if not sandbox:
+                    _, resource_request, timing_request = execution_settings.accepted(app, args.get('profileId', PROFILE))
                 row = await asyncio.to_thread(prepare, app.data_dir, sid, workspace['id'], actor,
                     source.get('workingDirectory') or source['workspace'], config_key(config), args['requestId'], config.get('installationId'), config, args.get('profileId', PROFILE), resource_request, timing_request,
                     **({'compose_options': {key: args[key] for key in ('composeFile', 'offline', 'preserveSource') if key in args}}
@@ -1650,7 +1694,7 @@ async def dispatch(app, action, args, origin, caller, authority):
         except BaseException:
             app.operations.requests.finish(request, 'failed', message='Admission did not complete; no backend command was started.')
             raise
-        if action.endswith('.reconcile'):
+        if action.endswith('.reconcile') and not sandbox:
             result = await app.worktrees.finish_thread(recovery.reconcile, app, row, args, config, request, admit)
         else:
             result = await app.worktrees.finish_thread(effect, app, row, action.rsplit('.', 1)[1], args, config, request, admit, policy_admit)

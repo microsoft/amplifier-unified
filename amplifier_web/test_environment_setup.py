@@ -235,6 +235,9 @@ async def readiness(app, *, force=False):
     from .task_environments import configuration, invoke
     from . import test_capacity_settings
     config, state, reason = await settled_thread(configuration, app)
+    if config and config.get('backend') == 'sandbox':
+        return {'status': 'configured', 'reason': reason, 'backend': 'sandbox',
+                'guestReady': False, 'setupAvailable': False}
     if config and config.get('remoteRunner'):
         return {'status': 'ready', 'reason': reason, 'remote': True, 'backend': 'incus'}
     if not sys.platform.startswith('linux'):
@@ -284,6 +287,10 @@ async def readiness(app, *, force=False):
 async def read(app):
     from .task_environments import configuration
     config, state, reason = await settled_thread(configuration, app)
+    if config and config.get('backend') == 'sandbox':
+        return {'status': 'configured', 'reason': reason, 'backend': 'sandbox',
+                'guestReady': False, 'setupAvailable': False,
+                'requestId': None, 'backends': [], 'operation': None}
     if config and config.get('remoteRunner'):
         return {'status': 'ready', 'reason': reason, 'remote': True, 'backend': 'incus',
                 'requestId': None, 'backends': [], 'operation': None}
