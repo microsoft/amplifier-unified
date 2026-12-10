@@ -17,6 +17,9 @@ from pathlib import Path
 import sys
 
 
+PROVIDER_SOURCE = "git+https://github.com/microsoft/amplifier-module-provider-openai@main"
+
+
 def require(value, message):
     if not value:
         raise AssertionError(message)
@@ -51,7 +54,60 @@ def failure_chain(error):
     return result
 
 
-async def native_start(home, workspace, extension, runtime):
+def provenance_summary(observed, runtime):
+    """Keep bounded mount identity/current-file evidence even on an assertion."""
+    def relative(origin):
+        if not isinstance(origin, str):
+            return None
+        path = Path(origin).resolve()
+        return path.relative_to(runtime.folder).as_posix() if path.is_relative_to(runtime.folder) else "<outside-payload>"
+    mounts = [row for row in observed.get("mounts", []) if row.get("section") == "providers"][:16]
+    names = {row["module"] for row in mounts} | {"amplifier_module_provider_openai"}
+    return {"status": observed.get("status"), "identityStable": observed.get("identityStable"),
+            "python": relative(observed.get("python")), "mounts": mounts,
+            "modules": [{key: row.get(key) for key in (
+                "module", "loaded", "fileStatus", "currentFileSha256", "bytes", "importedBytesVerified")} |
+                {"origin": relative(row.get("origin"))}
+                for row in observed.get("modules", []) if row.get("module") in names][:17]}
+
+
+def verify_provider_provenance(observed, runtime):
+    """Join the mounted implementation to this selection's exact source and wheel."""
+    require(observed.get("status") == "observed" and observed.get("identityStable")
+            and observed.get("mounted"), "Worker provider identities were not observed")
+    mounts = [row for row in observed["mounts"] if row["section"] == "providers"]
+    require(mounts and len({row["name"] for row in mounts}) == 1, "Expected one mounted provider account")
+    leaves = [row for row in mounts if row["wrapperDepth"] == max(row["wrapperDepth"] for row in mounts)]
+    require(len(leaves) == 1 and leaves[0]["class"] == "OpenAIProvider", "Real OpenAI provider was not mounted")
+    modules = [row for row in observed["modules"] if row["module"] == leaves[0]["module"]]
+    require(len(modules) == 1 and modules[0]["loaded"] and modules[0]["fileStatus"] == "observed",
+            "Mounted provider file was not observed")
+    provider = modules[0]
+    sources = [row for row in runtime.sources if row["uri"] == PROVIDER_SOURCE]
+    require(len(sources) == 1, "Configured provider source was not selected exactly")
+    source = sources[0]
+    packages = [row for row in source["packages"] if row["name"] == "amplifier-module-provider-openai"]
+    require(len(packages) == 1, "Selected provider package binding is missing")
+    package = packages[0]
+    wheels = [row for row in runtime.manifest["build_inputs"]["wheels"] if row["name"] == package["name"]]
+    require(len(wheels) == 1 and wheels[0]["version"] == package["version"]
+            and wheels[0]["sha256"] == package["wheel_sha256"], "Provider source/wheel binding changed")
+    # An explicit Git declaration loads its admitted source package, not the
+    # wheel's site-packages copy. Both are in the immutable payload, but only
+    # this exact source record is the fixture's selected provider.
+    relative = (Path(source["root"]) / package["path"] / "amplifier_module_provider_openai/__init__.py").as_posix()
+    expected = runtime.folder / relative
+    require(isinstance(provider["origin"], str) and Path(provider["origin"]) == expected
+            and expected.resolve() == expected, "Mounted provider origin differs from its selected source")
+    files = [row for row in runtime.manifest["files"] if row["path"] == relative]
+    require(len(files) == 1 and provider.get("currentFileSha256") == files[0]["sha256"]
+            and provider.get("bytes") == files[0]["size"], "Mounted provider bytes differ from payload manifest")
+    return {"providerOrigin": relative, "providerFileSha256": provider["currentFileSha256"],
+            "providerSourceRevision": source["revision"], "providerWheelSha256": package["wheel_sha256"],
+            "importedBytesVerified": provider.get("importedBytesVerified", False)}
+
+
+async def native_start(home, workspace, extension, runtime, report):
     """Ordinary host admission, real worker, no command or provenance substitutes."""
     import yaml
     from amplifier_web.deployment import write_private
@@ -65,7 +121,7 @@ async def native_start(home, workspace, extension, runtime):
     settings = {"bundle": {"active": "work", "app": [str(extension)]},
                 "config": {"providers": [{
                     "module": "provider-openai",
-                    "source": "git+https://github.com/microsoft/amplifier-module-provider-openai@main",
+                    "source": PROVIDER_SOURCE,
                     "config": {"api_key": "synthetic-unused-fixture-key", "default_model": "gpt-4.1-mini",
                                "base_url": "http://127.0.0.1:1/v1", "max_retries": 0}}]}}
     write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=home)
@@ -99,17 +155,15 @@ async def native_start(home, workspace, extension, runtime):
         require(row["channel_runtime"] == runtime.sha256, "Fresh worker did not select packaged base")
         require(row["execution_runtime"]["content"], "Fresh worker lost custom content binding")
         observed = await manager.provenance(session["id"], ["amplifier_module_provider_openai"])
+        report["workerProvenance"] = provenance_summary(observed, runtime)
         require(observed["status"] == "observed" and observed["identityStable"], "Worker provenance unavailable")
         require(Path(observed["python"]).resolve() == runtime.python.resolve(), "Wrong actual worker Python")
-        provider = next(row for row in observed["modules"] if row["module"] == "amplifier_module_provider_openai")
-        require(provider["loaded"] and Path(provider["origin"]).resolve().is_relative_to(runtime.folder / "python"),
-                "Actual worker provider did not load from packaged base")
+        provider = verify_provider_provenance(observed, runtime)
         require(all(path.read_bytes() == content for path, content in retained.items()),
                 "Retained generation was changed")
         return {"started": True, "oldGenerationUnchanged": True,
                 "pythonInsidePayload": True, "providerLoadedInsidePayload": True,
-                "providerFileSha256": provider.get("currentFileSha256"),
-                "importedBytesVerified": provider.get("importedBytesVerified", False),
+                **provider,
                 "noInputSent": True}
     finally:
         processes += [row["process"] for row in manager.workers.values() if row["process"] not in processes]
@@ -118,7 +172,7 @@ async def native_start(home, workspace, extension, runtime):
         (workspace / "worker-start-events.json").write_text(json.dumps(events, default=str, indent=2) + "\n")
 
 
-async def check(home, payload, checksum):
+async def check(home, payload, checksum, report):
     from amplifier_foundation import BundleRegistry
     from amplifier_foundation.modules import ModuleActivator, dependency_installation_policy
     from amplifier_foundation.modules import DependencyInstallationDenied
@@ -228,7 +282,7 @@ async def check(home, payload, checksum):
                 return
             raise AssertionError("Custom content activated as an executable")
         await asyncio.create_task(lazy_child())
-    actual_start = await native_start(home, fixture, root, runtime)
+    actual_start = await native_start(home, fixture, root, runtime, report)
     # Preparation can add only verified base source paths, never content roots.
     require(not any(Path(row["root"]) == Path(path) for row in selected.content for path in sys.path if path),
             "Content snapshot became an import overlay")
@@ -280,7 +334,7 @@ def main():
     os.environ["AMPLIFIER_WEB_HOME"] = str(home)
     result = {"passed": False}
     try:
-        result = asyncio.run(check(home, payload, args.manifest_sha256))
+        result.update(asyncio.run(check(home, payload, args.manifest_sha256, result)))
     except BaseException as error:
         result["errorType"] = type(error).__name__
         result["failureChain"] = failure_chain(error)

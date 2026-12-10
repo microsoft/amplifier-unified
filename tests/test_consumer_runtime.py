@@ -637,3 +637,78 @@ async def test_persisted_content_configuration_forks_without_source_capture_cust
         path = Path(loaded.tools[0]["config"]["skills"][0])
         assert path.is_relative_to(config.home / "sessions/fork-session/runtime-content")
         assert (path / "SKILL.md").read_text().endswith("Synthetic skill.\n")
+
+
+@pytest.mark.parametrize("fault", [
+    None, "unmounted", "unloaded", "placeholder", "wrapper-only", "outside",
+    "other-source", "wheel-copy", "wrong-hash", "wrong-size", "wrong-wheel",
+    "missing-file", "missing-source", "unobserved",
+])
+def test_native_provider_witness_requires_mounted_selected_implementation(tmp_path, fault):
+    """The native oracle must not equate a loaded import or payload path with a mount."""
+    import runpy
+    from types import SimpleNamespace
+    fixture = runpy.run_path(str(Path(__file__).parent / "fixtures/runtime_isolation_packaged.py"))
+    verify = fixture["verify_provider_provenance"]
+    relative = "runtime/sources/provider/amplifier_module_provider_openai/__init__.py"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"# synthetic provider\n")
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    package = {"path": ".", "name": "amplifier-module-provider-openai",
+               "version": "1.0.0", "wheel_sha256": "c" * 64}
+    source = {"uri": fixture["PROVIDER_SOURCE"], "revision": "b" * 40,
+              "root": "runtime/sources/provider", "packages": [package]}
+    runtime = SimpleNamespace(folder=tmp_path, sources=[source], manifest={
+        "files": [{"path": relative, "size": path.stat().st_size, "sha256": sha}],
+        "build_inputs": {"wheels": [{"name": package["name"], "version": "1.0.0", "sha256": "c" * 64}]}})
+    module = {"module": "amplifier_module_provider_openai", "loaded": True, "origin": str(path),
+              "fileStatus": "observed", "currentFileSha256": sha, "bytes": path.stat().st_size,
+              "importedBytesVerified": False}
+    mounts = [
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 0,
+         "module": "amplifier_web.provider_environment", "class": "ProviderWrapper"},
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 1,
+         "module": module["module"], "class": "OpenAIProvider"}]
+    observed = {"status": "observed", "identityStable": True, "mounted": True,
+                "python": str(tmp_path / "python/bin/python"),
+                "mounts": mounts, "modules": [module]}
+    if fault == "unmounted":
+        observed["mounted"] = False
+    elif fault == "unloaded":
+        module["loaded"] = False
+    elif fault == "placeholder":
+        mounts[-1]["class"] = "UnavailableProvider"
+    elif fault == "wrapper-only":
+        mounts.pop()  # A loaded but unmounted real provider cannot qualify.
+    elif fault in {"outside", "other-source", "wheel-copy"}:
+        module["origin"] = str({
+            "outside": tmp_path.parent / "elsewhere/__init__.py",
+            "other-source": tmp_path / "runtime/sources/unselected/amplifier_module_provider_openai/__init__.py",
+            "wheel-copy": tmp_path / "python/lib/python3.13/site-packages/amplifier_module_provider_openai/__init__.py",
+        }[fault])
+    elif fault == "wrong-hash":
+        module["currentFileSha256"] = "d" * 64
+    elif fault == "wrong-size":
+        module["bytes"] += 1
+    elif fault == "wrong-wheel":
+        runtime.manifest["build_inputs"]["wheels"][0]["sha256"] = "d" * 64
+    elif fault == "missing-file":
+        runtime.manifest["files"] = []
+    elif fault == "missing-source":
+        runtime.sources = []
+    elif fault == "unobserved":
+        module["fileStatus"] = "unknown"
+    summary = fixture["provenance_summary"](observed, runtime)
+    assert summary["modules"][0]["loaded"] == module["loaded"]
+    assert str(tmp_path) not in json.dumps(summary)
+    if fault:
+        with pytest.raises(AssertionError):
+            verify(observed, runtime)
+    else:
+        result = verify(observed, runtime)
+        assert result["providerOrigin"] == relative
+        assert result["providerFileSha256"] == sha
+        assert result["providerSourceRevision"] == source["revision"]
+        assert result["providerWheelSha256"] == package["wheel_sha256"]
+        assert result["importedBytesVerified"] is False
