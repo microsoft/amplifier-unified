@@ -62,6 +62,23 @@ def facts(path):
     return {'sha256': digest(path), 'size': Path(path).stat().st_size}
 
 
+def storage(name, *, required_bytes=512 * 1024**2, required_inodes=10000):
+    rows = {}
+    mounts = Path('/proc/self/mountinfo').read_text().splitlines()
+    for label, path in (('workspace', WORK), ('tmpfs', Path('/tmp'))):
+        info = os.statvfs(path)
+        matches = [line for line in mounts if str(path).startswith(line.split()[4].rstrip('/') + '/')
+                   or str(path) == line.split()[4]]
+        rows[label] = {'device': path.stat().st_dev, 'freeBytes': info.f_bavail * info.f_frsize,
+                       'totalBytes': info.f_blocks * info.f_frsize, 'freeInodes': info.f_favail,
+                       'totalInodes': info.f_files,
+                       'mount': max(matches, key=lambda line: len(line.split()[4]), default=None)}
+    save(name + '-storage.json', {'filesystems': rows, 'requiredBytes': required_bytes,
+                                  'requiredInodes': required_inodes})
+    assert rows['workspace']['freeBytes'] >= required_bytes, 'Insufficient workspace disk for selected check'
+    assert not rows['workspace']['totalInodes'] or rows['workspace']['freeInodes'] >= required_inodes
+
+
 def run(name, args, *, env=None, cwd=ROOT, check=True, timeout=600):
     with (OUT / (name + '.log')).open('x') as log:
         result = subprocess.run(args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
@@ -100,6 +117,7 @@ def passed(value):
 
 
 def pytest_group(name, selectors, *, python=sys.executable, packaged=False):
+    storage(name)
     env = {**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
     env.pop('PYTHONPATH', None)
     # Source tests and helper modules stay outside the immutable payload. In the
@@ -145,6 +163,13 @@ def compose_candidates(contract):
     public_manifest = json.loads((public / 'manifest.json').read_bytes())
     runtime_input = public_manifest['composition']['runtimeInputSha256']
     save('public-inputs.json', {'recipe': PUBLIC, 'runtimeInputSha256': runtime_input, 'runtimeRebuilt': False})
+    # Two complete staged payloads and one copied runtime archive coexist. Use
+    # their selected inventories rather than increasing a tmpfs quota blindly.
+    with zipfile.ZipFile(public / 'runtime.zip') as archive:
+        entries = archive.infolist()
+        expanded = sum(row.file_size for row in entries)
+    storage('composition', required_bytes=2 * expanded + PUBLIC['runtime']['size'] + 512 * 1024**2,
+            required_inodes=2 * len(entries) + 10000)
     staged = {}
     for label in ('public', 'candidate'):
         folder, recipe = public, PUBLIC
@@ -189,8 +214,7 @@ def main():
     os.environ['TMPDIR'] = str(temporary)
     import tempfile
     tempfile.tempdir = str(temporary)
-    save('storage-before.json', {name: dict(zip(('total', 'used', 'free'), shutil.disk_usage(path)))
-                               for name, path in (('workspace', WORK), ('tmpfs', '/tmp'))})
+    storage('before')
     contract = json.loads(Path(os.environ['AMPLIFIER_TEST_CONTRACT']).read_bytes())
     sys.path.insert(0, str(ROOT))
     from amplifier_foundation.sources.policy import SOURCE_RESOLUTION_POLICY_VERSION
@@ -217,6 +241,7 @@ def main():
     runtime = candidate['runtime']
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV')}
     env.update(runtime.environment())
+    storage('packaged-native')
     code = run('packaged-native', [str(runtime.python), '-B', '-I', str(probe),
         '--home', str(candidate['home']), '--payload', str(runtime.folder),
         '--manifest-sha256', runtime.sha256, '--output', str(OUT / 'packaged-native.json')],
