@@ -73,7 +73,8 @@ def _native_page(reader, source, before, limit, *, public_only=False, utility=Fa
             from .suggestion_source import public_text, speaker
             metadata = value.get('metadata') or {}
             provenance = metadata.get('amplifier_input') or {}
-            visible_text = public_text(value)
+            visible_text = (public_text(value) and not value.get('hidden')
+                            and value.get('visibility') not in {'private', 'hidden'})
             text = (text_content({'content': _public_blocks(value, text_only=True)['blocks']})
                     if visible_text else '')
             voice = public_input(text, provenance)
@@ -297,6 +298,89 @@ class TranscriptWindows:
         return [session['id'], self._fence(session['id']), len(rows), rows[0].get('id') if rows else None,
                 rows[-1].get('id') if rows else None, session.get('nativeRevision')]
 
+    def _passive_owner(self, identity):
+        """Capture only this visible owner's read source, never lifecycle state.
+
+        A dormant source stays outside the working set. Large saved histories
+        already have a message-resource pointer in their durable reference, so
+        no view body is needed for them. Short/legacy views use a bounded detached
+        read below; neither runtime records nor execution resources are followed.
+        """
+        from .resource_files import detach
+        metadata = self.service.directory.resolve(identity)
+        if not metadata or metadata.get('_deleting'):
+            raise ValueError('The saved message source is unavailable.')
+        identity = metadata['id']
+        resident = next((row for row in self.service.state.get('sessions', ())
+                         if row['id'] == identity), None)
+        if resident is not None:
+            return resident, ('resident', id(resident), bool(resident.get('historyManaged'))), None
+        if metadata.get('historyManaged') is True:
+            return metadata, ('native',), None
+        saved = self.service.db.execute(
+            "SELECT value FROM state_records WHERE kind='session' AND id=?", (identity,)).fetchone()
+        if saved is None or len(saved[0]) > 8 * 1024 * 1024:
+            raise ValueError('The saved message reference is unavailable or oversized.')
+        value = json.loads(saved[0])
+        if not isinstance(value, dict) or value.get('id') != identity:
+            raise ValueError('The saved message reference is invalid.')
+        witness = ('saved', _digest(value))
+        fields = {key: value[key] for key in ('messages', '_coldFields') if key in value}
+        if 'messages' in fields or fields.get('_coldFields', {}).get('messages'):
+            return {**metadata, **fields}, witness, None
+        if not value.get('$view'):
+            raise ValueError('The saved message source is unavailable.')
+        if value.get('$viewPayload'):
+            view = ('resource', detach(self.service.db, value['$viewPayload']['$resource']))
+        else:
+            # Older saved views predate immutable payload pointers. Keep the
+            # canonical path and an exact file witness; never migrate on read.
+            from .session_projection import view_path
+            from .saved_message_window import _signature
+            path = view_path(self.service.data_dir, value)
+            view = ('file', path, _signature(path.stat()))
+        return metadata, (*witness, view), view
+
+    async def _passive_source(self, identity):
+        async with self.service.lock:
+            owner, witness, view = self._passive_owner(identity)
+            source = _source(owner)
+        if view is None:
+            return owner, witness
+
+        def read_view():
+            from .resource_files import read_detached, _open_blob
+            from .saved_message_window import MAX_BYTES, _signature
+            if view[0] == 'resource':
+                value = read_detached(view[1], max_bytes=MAX_BYTES)
+            else:
+                import os
+                import stat
+                with _open_blob(view[1]) as stream:
+                    before = os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES
+                            or _signature(before) != view[2]):
+                        raise ValueError('The saved message view is unavailable or changed.')
+                    raw = stream.read(MAX_BYTES + 1)
+                    if len(raw) != before.st_size or _signature(os.fstat(stream.fileno())) != view[2]:
+                        raise ValueError('The saved message view changed while reading.')
+                value = json.loads(raw)
+            if not isinstance(value, dict) or value.get('id') != source['id']:
+                raise ValueError('The saved message view is invalid.')
+            fields = {key: value[key] for key in ('messages', '_coldFields') if key in value}
+            if (not isinstance(fields.get('messages'), list)
+                    and not isinstance(fields.get('_coldFields', {}).get('messages'), dict)):
+                raise ValueError('The saved message view has no message source.')
+            return fields
+
+        fields = await self._read_job(read_view)
+        async with self.service.lock:
+            current, current_witness, _ = self._passive_owner(identity)
+            if current_witness != witness or _source(current) != source:
+                raise ValueError('The saved message source changed.')
+        # Only an ephemeral read descriptor, never a ColdRecord or saved owner.
+        return {**current, **fields}, witness
+
     def exact_saved_originals(self, session):
         """Fresh complete bounded originals for a synchronous receipt guard.
 
@@ -317,8 +401,8 @@ class TranscriptWindows:
             raise ValueError('The complete original source is unavailable or changed.')
         return page['items']
 
-    def _saved_page(self, session, before, limit, *, committed=None):
-        stamp = self._saved_stamp(session)
+    def _saved_page(self, session, before, limit, *, committed=None, stamp=None):
+        stamp = self._saved_stamp(session) if stamp is None else stamp
         if committed is not None:
             stamp = [session['id'], committed.prepared.identity]
         source = _digest(stamp)
@@ -401,28 +485,46 @@ class TranscriptWindows:
         self._retain(session['id'], page, size)
         return page, signature
 
-    async def read(self, session_id, *, before=None, limit=100, native=False, public_only=False):
+    async def read(self, session_id, *, before=None, limit=100, native=False, public_only=False,
+                   passive=False):
         if self.closed:
             raise ValueError('Saved message readers are closed.')
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('Choose 1 to 100 messages.')
+        if passive and not public_only:
+            raise ValueError('Passive reads require public-only message projection.')
+        if passive:
+            passive_owner, passive_witness = await self._passive_source(session_id)
         async with self.service.lock:
             if self.closed:
                 raise ValueError('Saved message readers are closed.')
-            session = self.service._session(session_id, hydrate=False)
+            if passive:
+                current, witness, _ = self._passive_owner(session_id)
+                if witness != passive_witness or _source(current) != _source(passive_owner):
+                    raise ValueError('The saved message source changed.')
+                session = passive_owner
+            else:
+                session = self.service._session(session_id, hydrate=False)
             source = _source(session)
             fence = self._fence(session_id)
             use_native = native or session.get('historyManaged') is True
             cold = self._cold_source(session) if not use_native else None
             committed = None
+            saved_stamp = None
             if not use_native and cold is None:
+                saved_stamp = self._saved_stamp(session)
                 if before is not None:
-                    cursor = self.reader._parse(before)
+                    from .transcript_window import _Invalid
+                    try:
+                        cursor = self.reader._parse(before)
+                    except _Invalid:
+                        raise ValueError('The saved message cursor is no longer valid.') from None
                     entry = self._committed_messages(session)
                     if entry is not None and cursor.get('source') == _digest([session_id, entry.prepared.identity]):
                         committed = entry
                 # Canonical saved IDs, attachments and action authority survive.
-                page = self._saved_page(session, before, limit, committed=committed)
+                page = self._saved_page(session, before, limit, committed=committed,
+                    stamp=[*saved_stamp, repr(passive_witness)] if passive else None)
         def read_and_prepare():
             if use_native:
                 result = _native_page(self.reader, source, before, limit,
@@ -462,9 +564,21 @@ class TranscriptWindows:
         async with self.service.lock:
             if self.closed:
                 raise ValueError('Saved message readers are closed.')
-            current = self.service._session(session_id, hydrate=False)
+            if passive:
+                current, witness, _ = self._passive_owner(session_id)
+                if witness != passive_witness:
+                    raise ValueError('The saved message source changed.')
+                if witness[0] == 'saved':
+                    # Exact durable/view witnesses above retain this detached
+                    # message pointer, without rereading a short view body.
+                    current = {**current, **{key: passive_owner[key] for key in
+                               ('messages', '_coldFields') if key in passive_owner}}
+            else:
+                current = self.service._session(session_id, hydrate=False)
             database_epoch = self._database_epoch() if cold is not None else None
-            if (_source(current) != source or not public_only and self._fence(session_id) != fence
+            if (_source(current) != source or (not public_only or passive) and self._fence(session_id) != fence
+                    or passive and not use_native and cold is None
+                        and self._saved_stamp(current) != saved_stamp
                     or cold is not None and self._cold_source(current) != cold
                     or committed is not None and self._committed_messages(current) is not committed):
                 raise ValueError('The selected message source changed.')

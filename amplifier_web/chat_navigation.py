@@ -317,8 +317,10 @@ def view_patch(patch):
         raise ValueError('Choose home, chat, workspace, workspaces or chats.')
     if 'workWorkspaceChats' in patch:
         request = patch['workWorkspaceChats']
-        if not isinstance(request, dict) or set(request) != {'workspaceId', 'query', 'pages'}:
+        if not isinstance(request, dict) or not {'workspaceId', 'query', 'pages'} <= set(request) or set(request) - {'workspaceId', 'query', 'pages', 'mode'}:
             raise ValueError('Supply the active workspace chat query.')
+        if request.get('mode', 'primary') not in ('primary', 'all'):
+            raise ValueError('Choose My chats or All.')
         view_patch({'workHomeScope': request['workspaceId'], 'workHomeQuery': request['query'],
                     'workHomePages': request['pages']})
     if 'workHomeView' in patch and patch['workHomeView'] not in ('focus', 'brief', 'studio'):
@@ -345,6 +347,8 @@ def view_patch(patch):
             raise ValueError('Choose sidebar sections to collapse.')
     if 'navPinnedPage' in patch and (type(patch['navPinnedPage']) is not int or not 0 <= patch['navPinnedPage'] <= 1_000_000):
         raise ValueError('Pinned page index must be a nonnegative integer.')
+    if 'navThreadMode' in patch and patch['navThreadMode'] not in ('primary', 'all'):
+        raise ValueError('Choose My chats or All.')
     if 'navShowAgentCreated' in patch and type(patch['navShowAgentCreated']) is not bool:
         raise ValueError('Show agent-created chats must be a boolean.')
     if 'navRecentLimit' in patch and not valid_recent_limit(patch['navRecentLimit']):
@@ -413,8 +417,9 @@ def registry(state):
     by_path = {row['path']: row for row in workspaces}
     labels = path_labels(by_path)
     roots, grouped = [], {}
+    from .thread_navigation import enabled
     for row in state.get('sessions', []):
-        if is_top_level(row):
+        if (row.get('sessionKind') != 'internal') if enabled(state) else is_top_level(row):
             roots.append(row)
             workspace = by_id.get(row.get('workspaceId')) or by_path.get(row.get('workspace'))
             if workspace is not None:
@@ -432,6 +437,11 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
     query = query if isinstance(query, str) else ''
     scope = {'mode': mode, 'workspaceId': selected['id'] if mode == 'workspace' and selected else None,
              'filter': query, 'selectedSessionId': state.get('selectedSessionId')}
+    from .thread_navigation import enabled, expanded, eligible, memory_descriptors
+    focused = enabled(state)
+    threads = memory_descriptors(state) if focused else {}
+    if focused:
+        scope.update(focusOnMyChats=True, threadMode='all' if expanded(state,section) else 'primary')
     sort = view.get('navSort', 'activity')
     grouped_catalog = section in {'search', 'workspace'}
     group, age = view.get('navGroup', 'recent'), view.get('navAge', 'all')
@@ -461,6 +471,8 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
         scope['archive'] = archive_filter
     rows = []
     for session in roots if mode == 'all' else grouped.get(selected['id'], []) if selected else []:
+        if not eligible(state, session, section):
+            continue
         is_archived = session['id'] in archived
         if (archive_filter == 'active' and is_archived) or (archive_filter == 'archived' and not is_archived):
             continue
@@ -486,6 +498,12 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
         summary = activity(session, bool(unread.get(session['id'])),
                            error_reviewed=session['id'] in reviewed_errors,
                            blocked=task_blocked(state, session['id']))
+        if focused and not expanded(state,section):
+            totals = threads[session['id']]['counts']
+            if summary['kind'] != 'attention' and totals['attention']:
+                summary = {'kind':'attention','label':'Sub-thread needs you'}
+            elif summary['kind'] not in ('attention','working') and totals['working']:
+                summary = {'kind':'working','label':'Sub-thread working'}
         counts[summary['kind']] = counts.get(summary['kind'], 0) + 1
         if status_filter != 'all' and summary['kind'] != status_filter:
             continue
@@ -498,6 +516,7 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
                      'runtimeSessionId': session.get('runtimeSessionId') or session.get('nativeIdentity'),
                      'createdAt': timestamp(session.get('createdAt')), 'pinned': session['id'] in pins,
                      'agentCreated': bool(is_agent_created(session)),
+                     **({'thread':threads[session['id']]} if focused else {}),
                      **({'archived': True} if is_archived else {}),
                      'recentActivityAt': navigation_activity(session)})
     # Python's stable sort preserves source-array order for equal timestamps.
@@ -527,7 +546,8 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
         scope['section'] = section
         if section == 'pinned':
             rows = [row for row in rows if row['pinned']]
-        if section in ('recent', 'shortcuts', 'search'):
+        from .thread_navigation import enabled
+        if not enabled(state) and section in ('recent', 'shortcuts', 'search'):
             scope['showAgentCreated'] = view.get('navShowAgentCreated') is True
             rows = [row for row in rows if scope['showAgentCreated']
                     or not row['agentCreated'] or row['id'] == scope['selectedSessionId']]

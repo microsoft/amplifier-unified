@@ -67,6 +67,50 @@ Return Home -> remembered view, search, scope, reading position and Focus pass
 
 ## Shared landing presentation
 
+### Opt-in focused thread navigation
+
+**Focus on my chats** is one installation-owner preference, shared by browsers,
+off by default. Missing or false preserves legacy navigation, including its
+Recent agent-created filter and selected/pinned exceptions. Enabling it does not
+rewrite those saved view choices, pins, history or the selected conversation.
+
+When enabled, ordinary Browse, Status, Home, workspace My chats and header lists
+agree on primary membership before counts and paging. Positive retained
+commission/delegation or native worker provenance identifies subordinate work.
+Direct human roots, explicit human forks and unknown legacy origins remain
+visible; titles, message content, opening, replying and pinning never classify
+or promote a thread. Explicit Search and workspace **All** include ordinary roots
+and workers, not internal diagnostics. Workspace All keeps its workspace scope.
+Missing parents do not remove children from those deliberate discovery routes.
+
+**Show as primary**, **Return to subordinate** and automatic display are
+reversible presentation choices in the existing conversation organization owner.
+An unknown thread needs an explicit available display parent before it can be
+made subordinate. Cycles are refused. These choices never change native identity,
+execution kind, actual parent, permissions, ownership or writer eligibility.
+A promoted native worker remains read-only.
+
+Primary rows derive actionable attention and working activity from descendants
+before Status filtering. Counts stop at the nearest primary boundary so a promoted
+child owns its actionable subtree without duplicate primary attention. Total
+sub-thread counts still include promoted descendants, which remain labeled primary
+in their originating hierarchy. A child response does not create another primary
+unread item. Following marked branches reaches the exact child needing attention.
+
+The **Sub-threads** right panel (drawer on narrow screens) offers bounded direct
+children, recursive expansion and saved public-message previews. A hierarchy
+search retains direct branches whose descendant metadata matches. Stable ordering
+and query-bound revisions prevent appending pages across changed relationships.
+Previewing a child or a nonselected parent's hierarchy does not select a chat,
+mark content read, take execution ownership, start work, expose private drafts or
+alter the parent draft, scroll or Canvas. Hidden/internal message blocks remain
+excluded; deferred text/media handles cannot bypass that projection. Older pages
+retain the canonical snapshot cursor; incompatible pages must not be combined.
+Escape/close restores focus unless newer user intent supersedes it.
+
+Implementation wire spelling is recorded in
+[live sessions](../clients/live-sessions.md#focused-thread-navigation).
+
 Home, All chats, All workspaces and an individual workspace reuse layout selection,
 display preferences, filters, focus navigation and presentation primitives. Their
 catalogs and action owners remain authoritative. Each destination remembers its
@@ -156,7 +200,7 @@ dependencies or new summary processing is authorized by this presentation change
 
 - Logical projects spanning folders or moving chats between them. Promote after
   a separate membership and preservation proposal is accepted.
-- New decision/deliverable records, review screens, lifecycle, or classification.
+- New decision/deliverable records, review screens, lifecycle, or inferred classification.
   Promote only when a demonstrated journey needs them and their owner is agreed.
 - Fixed typography, breakpoints, column counts, or permanent card arrangements.
   Revisit through comparative review while preserving the promises above.

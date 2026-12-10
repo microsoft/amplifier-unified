@@ -24,7 +24,7 @@ QUERY_GLOBALS = frozenset({'workspaces', 'pinnedSessionIds', 'pinnedWorkspaceIds
 WORKSPACE_FIELDS = frozenset({'id', 'path', 'name', 'available', 'archived'})
 VIEW_FIELDS = frozenset({'navChatScope', 'navSort', 'navFilter', 'navStatusFilter',
     'navLocationFilter', 'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage',
-    'navShowAgentCreated', 'navRecentLimit', 'navRecentRevision', 'navWorkspaceArchive', 'navGroup', 'navAge'})
+    'navShowAgentCreated', 'navThreadMode', 'navRecentLimit', 'navRecentRevision', 'navWorkspaceArchive', 'navGroup', 'navAge'})
 
 
 class InputLimit(ValueError):
@@ -100,6 +100,9 @@ def capture_inputs(directory, state, operation, args, fence, *, workspace_captur
         archived[budget.copy(identity)] = None
         budget.charge(8)
     frozen['conversationOrganization'] = {'archived': archived}
+    if state.get('settings',{}).get('focusOnMyChats') is True:
+        frozen['settings'] = {'focusOnMyChats':True}
+        frozen['conversationOrganization']['threadDisplay'] = budget.copy(state.get('conversationOrganization',{}).get('threadDisplay',{}))
     frozen.update(budget.copy({'selectedSessionId': state.get('selectedSessionId'),
         'selectedWorkspaceId': state.get('selectedWorkspaceId'), 'revision': state.get('revision', 0),
         'view': {name: value for name, value in state.get('view', {}).items() if name in VIEW_FIELDS},
@@ -188,7 +191,7 @@ class ShellQueryOwner:
     def _fence(self, operation='chats'):
         directory = self.service.directory
         semantic = directory.observation_revision
-        fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization'}
+        fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization', 'settings'}
         if operation == 'pinned_navigation':
             fields.update({'pinnedWorkspaceIds', 'pinnedItemIds', 'pinOrderCustomized'})
         # Native cache writers own their semantic generations. Its unrelated
@@ -197,7 +200,8 @@ class ShellQueryOwner:
         # local mutations without rejecting ordinary canonical saves.
         return (durable_stamp(directory.db, directory._native_namespace, operation, directory._live_values),
                 directory.db.execute('PRAGMA main.data_version').fetchone()[0],
-                tuple(semantic[name] for name in query_collections(operation)),
+                tuple(semantic[name] for name in query_collections(operation)) +
+                    ((semantic['navigation'],) if self.service._state.get('settings',{}).get('focusOnMyChats') is True else ()),
                 directory._native_path, directory._native_namespace,
                 self.resources._epochs(fields),
                 [file_id(self.service.data_dir / 'app.sqlite3'),

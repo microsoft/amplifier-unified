@@ -243,8 +243,9 @@ def _index(state, *, aggregates=None):
     from .chat_navigation import age_scope, within_age
     witness = age_scope(state)
     pins = set(state.get('pinnedSessionIds', ()))
+    from .thread_navigation import enabled, primary
     for session in (() if aggregates is not None else state.get('sessions', [])):
-        if not is_top_level(session) or session.get('id') in seen or session.get('id') in archived:
+        if not (primary(state,session) if enabled(state) else is_top_level(session)) or session.get('id') in seen or session.get('id') in archived:
             continue
         if not within_age(session, state, witness=witness, pins=pins):
             continue

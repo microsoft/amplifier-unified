@@ -613,6 +613,8 @@ class ShellModules:
             admitted = projections.sessions(state).by_id
             attention = scoped['attention']
             reviewed = reviewed_session_errors(attention)
+            from .thread_navigation import enabled, descriptors
+            threads = descriptors(self.service.directory,state,visible_ids) if enabled(state) else {}
             # Pending catalog pages retain membership/order, but their admitted
             # owners' current status is already available without another query
             # or any transcript/configuration hydration.
@@ -622,6 +624,13 @@ class ShellModules:
                     activity_by_id[sid] = activity(row, bool(attention.get('sessions', {}).get(sid)),
                         error_reviewed=sid in reviewed, blocked=task_blocked(state, sid),
                         task=task_for(state, row), db=self.service.db)
+                    if threads.get(sid,{}).get('role') == 'primary':
+                        totals = threads[sid]['counts']
+                        current_kind = activity_by_id[sid]['kind']
+                        if current_kind != 'attention' and totals['attention']:
+                            activity_by_id[sid] = {'kind':'attention','label':'Sub-thread needs you'}
+                        elif current_kind not in ('attention','working') and totals['working']:
+                            activity_by_id[sid] = {'kind':'working','label':'Sub-thread working'}
                     if activity_by_id[sid]['kind'] == 'working':
                         step = observed_step(row.get('activity') or {})
                         if step:
@@ -637,6 +646,7 @@ class ShellModules:
         # Only summaries and the selected registration leave this query. No
         # transcripts, draft text, credentials, runtime mounts or full catalog.
         result = {} if _page_only else {'view': view, 'viewRevision': client['views'].get(instance['id'], {}).get('viewRevision', 0),
+                'focusOnMyChats': state.get('settings',{}).get('focusOnMyChats') is True,
                 'recentScope': recent_scope,
                 'workHomePinnedScope': workspace_id if pinned_scope else None,
                 'workHomeContext': work_home_context(work_state, pinned_workspace_id=work_pin),
@@ -644,7 +654,9 @@ class ShellModules:
                 'selectedWorkspaceId': workspace_id, 'selectedSessionId': state.get('selectedSessionId'),
                 'workspaces': [copy.deepcopy(context_workspace)] if context_workspace else [],
                 'workspaceDefaults': copy.deepcopy(state.get('workspaceDefaults', {})),
-                'settings': {'workspaces': copy.deepcopy(state.get('settings', {}).get('workspaces', {}))},
+                'settings': {'workspaces': copy.deepcopy(state.get('settings', {}).get('workspaces', {})),
+                    'focusOnMyChats':state.get('settings',{}).get('focusOnMyChats',False),
+                    'focusOnMyChatsRevision':state.get('settings',{}).get('focusOnMyChatsRevision',0)},
                 'pinnedSessionIds': list(state.get('pinnedSessionIds', [])),
                 'pinnedWorkspaceIds': workspace_pins(state),
                 'pinnedItemIds': ordered_ids(state),

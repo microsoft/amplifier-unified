@@ -27,6 +27,7 @@ GLOBAL_ACTIONS = {
     'view.update': set(),
     'session.archive': {'conversationOrganization'},
     'session.restore': {'conversationOrganization'},
+    'session.threadDisplay': {'conversationOrganization'},
     'session.pinOrder': {'pinnedSessionIds', 'pinnedItemIds', 'pinOrderCustomized'},
     'navigation.pinOrder': {'pinnedSessionIds', 'pinnedWorkspaceIds', 'pinnedItemIds', 'pinOrderCustomized'},
     'attention.read': {'attentionRead'},

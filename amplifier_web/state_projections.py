@@ -30,6 +30,8 @@ def detail_facts(row):
     fields['activityFlags'] = activity_flags(row)
     fields['navigationActivity'] = navigation_activity(row)
     fields['agentCreated'] = is_agent_created(row)
+    from .session_navigation import display_creator
+    fields['creatorSessionId'] = display_creator(row)
     fields['notifications'] = notifications(row)
     return json.dumps(fields, sort_keys=True, separators=(',', ':'))
 
@@ -220,7 +222,9 @@ class StateProjections:
     @classmethod
     def chat_scope(cls, state):
         return (state.get('selectedSessionId'), state.get('selectedWorkspaceId'),
-                cls.view_scope(state, ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
+                cls.view_scope({**state, 'view':{**state.get('view',{}),
+                    '_focusOnMyChats':state.get('settings',{}).get('focusOnMyChats',False)}},
+                    ('_focusOnMyChats', 'navThreadMode', 'navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
                                       'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage', 'navShowAgentCreated',
                                       'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge')))
 
@@ -260,11 +264,12 @@ class StateProjections:
         resources = getattr(getattr(self.service, 'shell', None), 'resources', None)
         # Workspace summaries exclude archived chats. Both registry and archive
         # commits must refresh them; standalone owners have no commit publisher.
-        fields = {'workspaces', 'conversationOrganization', 'pinnedSessionIds'}
+        fields = {'workspaces', 'conversationOrganization', 'pinnedSessionIds', 'settings'}
         registry = (resources._epochs(fields) if resources is not None else
                     json.dumps({key: state.get(key) for key in sorted(fields)},
                                sort_keys=True, separators=(',', ':')))
-        stamp = (self.directory.workspace_revision, registry)
+        from .thread_navigation import enabled
+        stamp = (self.directory.navigation_revision if enabled(state) else self.directory.workspace_revision, registry)
         if getattr(self, '_workspace_dependencies', None) != stamp:
             workspace_keys = {'workspace-index', 'workspace-counts', 'workspaces', 'workspace-shortcuts', 'pinned-navigation'}
             self.values = {key: value for key, value in self.values.items() if key[0] not in workspace_keys}
@@ -288,13 +293,14 @@ class StateProjections:
         from .chat_navigation import catalog, registry, snapshot
         view = state.get('view', {})
         workspace = None if view.get('navChatScope') == 'all' else state.get('selectedWorkspaceId')
-        filters = {key: view.get(key) for key in ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter', 'navArchive', 'navCollection', 'navGroup', 'navAge')}
+        filters = {key: view.get(key) for key in ('navChatScope', 'navThreadMode', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter', 'navArchive', 'navCollection', 'navGroup', 'navAge')}
+        filters['focusOnMyChats'] = state.get('settings',{}).get('focusOnMyChats',False)
         from .chat_navigation import list_clock
         filters['listClock'] = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or view.get('navAge', 'all') != 'all' else None
         if section:
             filters['navStatusFilter'] = 'all'
         catalog_state = {**state, 'view': {**view, 'navStatusFilter': 'all'}} if section else state
-        registrations = self.get(('chat-registry',), lambda: registry(state))
+        registrations = self.get(('chat-registry', filters['focusOnMyChats']), lambda: registry(state))
         pin_first = section not in ('recent', 'shortcuts')
         index = self.get(('chat-index', workspace, json.dumps(filters, sort_keys=True), pin_first, section),
                          lambda: catalog(catalog_state, indexed=registrations, pin_first=pin_first, section=section))
@@ -302,10 +308,11 @@ class StateProjections:
 
     def root_navigation_dependencies(self, state):
         resources = getattr(getattr(self.service, 'shell', None), 'resources', None)
-        fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization'}
+        fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization', 'settings'}
         globals_key = (resources._epochs(fields) if resources is not None else
                       json.dumps({key: state.get(key) for key in sorted(fields)}, sort_keys=True))
-        stamp = (self.directory.root_navigation_revision, globals_key)
+        from .thread_navigation import enabled
+        stamp = (self.directory.navigation_revision if enabled(state) else self.directory.root_navigation_revision, globals_key)
         if getattr(self, '_root_navigation_dependencies', None) != stamp:
             root_keys = {'directory-chats', 'pinned-navigation', 'root-selection'}
             self.values = {key: value for key, value in self.values.items() if key[0] not in root_keys}
@@ -445,7 +452,7 @@ class StateProjections:
                               error_reviewed=row['id'] in reviewed_errors,
                               blocked=task_blocked(state, row['id'])))
                     for row in self.sessions(state).roots]
-            facts = [self.directory.navigation_revision if self.directory else None, [] if self.directory else rows, state.get('settings', {}).get('workspaces'), state.get('workspaceDefaults'), state.get('workspaces', []), state.get('pinnedSessionIds'), state.get('pinnedWorkspaceIds', []), state.get('pinnedItemIds', []),
+            facts = [state.get('settings',{}).get('focusOnMyChats',False), self.directory.navigation_revision if self.directory else None, [] if self.directory else rows, state.get('settings', {}).get('workspaces'), state.get('workspaceDefaults'), state.get('workspaces', []), state.get('pinnedSessionIds'), state.get('pinnedWorkspaceIds', []), state.get('pinnedItemIds', []),
                      state.get('pinOrderCustomized'), state.get('conversationOrganization'),
                      {key: attention.get(key) for key in ('total', 'unread', 'badgeUnread', 'sections', 'sessions')},
                      [[item['id'], item['fingerprint'], item['read']] for item in attention['items']

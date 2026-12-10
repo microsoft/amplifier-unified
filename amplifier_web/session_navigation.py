@@ -19,3 +19,21 @@ def is_agent_created(session):
     return bool(is_top_level(session) and isinstance(collaboration, dict)
                 and all(isinstance(collaboration.get(key), str) and collaboration[key].strip()
                         for key in ('creatorSessionId', 'requestId')))
+
+
+def display_creator(session):
+    """Positive focused-display provenance; legacy Recent keeps its old rule."""
+    if not is_top_level(session):
+        return None
+    if is_agent_created(session):
+        return session['collaboration']['creatorSessionId']
+    creation = session.get('threadCreation') or {}
+    if creation.get('origin') in {'agent', 'system'} and all(
+            isinstance(creation.get(key), str) and creation[key].strip()
+            for key in ('creatorSessionId', 'requestId')):
+        return creation['creatorSessionId']
+    scheduled = session.get('scheduledOrigin') or {}
+    if all(isinstance(scheduled.get(key), str) and scheduled[key].strip()
+           for key in ('sessionId','scheduleId','runId')):
+        return scheduled['sessionId']
+    return None

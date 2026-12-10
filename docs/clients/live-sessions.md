@@ -40,6 +40,75 @@ it never cancels an accepted history-expansion or execution command.
 
 ## Authentication and attachment
 
+### Focused thread navigation
+
+The bundled focused experience follows
+[work discovery](../shell/work-discovery.v1.md#opt-in-focused-thread-navigation).
+These additive fields do not redefine native session kinds or public history APIs.
+
+- Shared settings: `focusOnMyChats` (default false) and
+  `focusOnMyChatsRevision` (default 0). Submit
+  `settings.update {patch:{focusOnMyChats:true},expectedFocusOnMyChatsRevision:0}`
+  with no other patch keys. Stale revisions return 409; command IDs retain ordinary
+  idempotent replay. Browser state and shell navigation context expose both values.
+  Each bundled shell resource's `value.focusOnMyChats` is its query witness
+  (including arrays/aggregate resources); retained pages from another mode are
+  dropped rather than paired with fresh context. `workHome.focusOnMyChats` and
+  each status group's page scope carry the same witness without changing the
+  existing scalar workspace `workHome.scope`.
+- With focus enabled, ordinary navigation pages carry
+  `scope.focusOnMyChats:true` and `scope.threadMode:"primary"`. Explicit search
+  uses `"all"`. Missing/false focus keeps the old query and fields.
+- Workspace Chats extends `view.workWorkspaceChats` with optional
+  `mode:"primary"|"all"` alongside existing `workspaceId`, `query`, `pages`.
+  `workHome.mode` echoes it. `"all"` expands membership only while focus is enabled;
+  it never widens workspace scope.
+- Focused navigation rows and visible session summaries carry `thread`:
+  `{role,origin,parentId,parentTitle,rootId,rootTitle,override,revision,counts}`.
+  Role is `primary|subordinate`, origin is `agent|worker|unknown`, override is
+  `primary|subordinate|null`, counts are `{total,working,attention}`. Root is the
+  nearest primary; unavailable/cyclic ancestry can yield null. A worker also
+  carries `thread.readOnlyReason`; selected workers retain
+  `historyReadOnlyReason`. Titles are display labels, IDs are canonical public IDs.
+- `session.threadDisplay {id,mode:"primary"|"subordinate"|"auto",parentId?,expectedRevision}`
+  updates the existing organization record and returns `{id,thread}`. The revision
+  starts at 0 and increases even when reverting to automatic display. Explicit
+  parent choices must resolve to ordinary available conversations and cannot form
+  a cycle. Display choice is unrelated to actual native parent or root kind.
+- Authenticated web clients read
+  `GET /api/threads?sessionId=ROOT&parentId=EXPANDED&query=TEXT&status=all&offset=0&limit=50`.
+  Parent defaults to ROOT. The response is
+  `{sessionId,parentId,items,total,offset,nextOffset,directoryRevision,scope}`.
+  Scope is `{sessionId,parentId,query,status,focusOnMyChats:true}`. Status is
+  `all|attention`; Needs you filters matching actionable branches before paging.
+  Rows use stable ID order;
+  nonempty search keeps direct branches containing a metadata match. Follow
+  `nextOffset` with the exact `directoryRevision`; it is required after offset 0.
+  A changed directory/query/display witness returns 409 instead of mixing pages.
+- `GET /api/thread-preview?sessionId=CHILD&parentId=ROOT&before=CURSOR`
+  returns `{source,page,capturedAt}`. The canonical transcript-window envelope contains up
+  to 20 public user/assistant messages, exact window revision/coverage and earlier
+  cursor (`page.before`, with `page.hasEarlier`). `page.revision` witnesses the
+  saved snapshot. Text is capped at 16,000 characters per message with
+  `textTruncated:true` when shortened; there is no deferred full-text handle.
+  It can be short or empty after privacy filtering while still having
+  earlier history. Preview bodies have no mutation, deferred full-text or media
+  handles. Preserve unavailable/stale outcomes rather than displaying them as empty
+  history. A root need not be the currently selected chat; the child must still
+  belong to its ordinary displayed hierarchy before and after the awaited read.
+
+Legacy handoff ancestry alone does not prove autonomous agent creation. New
+trusted-system handoffs and positively retained scheduled runs supply focused
+provenance. An agent handoff that might implement an explicit human request remains
+unknown rather than being downgraded from its transport origin. Commissioned
+`collaboration.creatorSessionId` plus `requestId` remains positive delegation
+evidence. No transcript/content inference or destructive migration is performed.
+
+Hierarchy and descriptors prune indexed connected ancestry before decoding requested
+rows. Full navigation counts/ordering still aggregate scalar catalog metadata;
+bounded returned rows are not a constant-time claim. No discovery path reads
+transcripts to classify relationships.
+
 Use the host's existing authenticated browser cookie or control bearer token.
 All endpoints retain existing Host, Origin, and authentication checks. Native
 clients should verify TLS with the host's trusted certificate.

@@ -73,6 +73,7 @@ def setup_values(app, monkeypatch):
     _load_keys(store.shared_home / 'keys.env')
     app.management.notifications.save({'enabled': True, 'topic': 'private-topic', 'token': 'private-delivery-secret'})
     app.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=2,
+                                 focusOnMyChats=True, focusOnMyChatsRevision=4,
                                  updates={'autoCheck': False}, workspace='keep-workspace')
     return settings
 
@@ -119,6 +120,8 @@ async def test_full_reset_keeps_chats_identity_unknown_settings_and_external_key
     assert not app.management.notifications.read()['enabled']
     assert app.state['settings']['updates'] == {'autoCheck': False}
     assert app.state['settings']['workspace'] == workspace
+    assert app.state['settings']['focusOnMyChats'] is False
+    assert app.state['settings']['focusOnMyChatsRevision'] == 5
     assert (app.data_dir / 'config' / 'server.yaml').read_text() == 'unchanged-tls-and-service'
     assert reset.observation(app.data_dir, shown['operationId'], shown['confirmationToken'], 'one')['phase'] == 'ready'
     with tarfile.open(app.data_dir / 'backups' / shown['operationId'] / 'private-state.tar.gz') as archive:

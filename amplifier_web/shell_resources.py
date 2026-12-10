@@ -28,7 +28,7 @@ GLOBAL_KEYS = frozenset({'workspaces', 'settings', 'workspaceDefaults', 'pinnedS
     'hiddenNativeWorkspaces'})
 CHAT_GLOBALS = GLOBAL_KEYS - {'sharedHistory', 'locationListing', 'actionStatus'}
 CHAT_FILTERS = ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
-    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navGroup', 'navAge')
+    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navThreadMode', 'navGroup', 'navAge')
 WORKSPACE_FILTERS = ('navWorkspaceBrowseFor', 'navWorkspacePath', 'navWorkspaceFilter',
     'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive')
 READING_RESOURCES = frozenset({'recentNavigation', 'pinnedNavigation'})
@@ -230,6 +230,8 @@ class ShellResources:
 
     def _page_key(self, name, scoped, instance, navigation_revision, client, workspace_revision, root_navigation_revision):
         view = dict(scoped['view'])
+        if scoped.get('settings',{}).get('focusOnMyChats') is True:
+            root_navigation_revision = workspace_revision = navigation_revision
         from .adaptive_work import STATUS_RESOURCES
         if name in STATUS_RESOURCES:
             pinned = instance.get('scope', {}).get('workspaceId') if instance.get('scope', {}).get('mode') == 'pinned' else None
@@ -257,11 +259,11 @@ class ShellResources:
         globals_key = self._epochs(CHAT_GLOBALS)
         if name in {'workspaceExplorer', 'workspaceShortcuts'}:
             navigation_revision = (workspace_revision, None)
-            globals_key = self._epochs({'workspaces', 'pinnedWorkspaceIds', 'pinnedSessionIds', 'conversationOrganization'})
+            globals_key = self._epochs({'workspaces', 'pinnedWorkspaceIds', 'pinnedSessionIds', 'conversationOrganization', 'settings'})
         elif name != 'workspaceOverview':
             navigation_revision = ((root_navigation_revision, workspace_revision)
                 if name in {'pinnedNavigation', 'sidebarPinned'} else root_navigation_revision, None)
-            fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization'}
+            fields = {'workspaces', 'pinnedSessionIds', 'conversationOrganization', 'settings'}
             if name in {'pinnedNavigation', 'sidebarPinned'}:
                 fields |= {'pinnedWorkspaceIds', 'pinnedItemIds', 'pinOrderCustomized'}
             globals_key = self._epochs(fields)
@@ -319,7 +321,8 @@ class ShellResources:
             and isinstance(row.get('path'), str) and row['path']), None) if pinned else None
         return (bootstrap, 'workspace' if pinned else 'all', workspace, view.get('navAge', 'all'),
                 bool(view.get('navShowAgentCreated')) if resource == 'recentNavigation' else None,
-                (view.get('navPinnedPage') or 0) if resource == 'pinnedNavigation' else None)
+                (view.get('navPinnedPage') or 0) if resource == 'pinnedNavigation' else None,
+                scoped.get('settings',{}).get('focusOnMyChats') is True)
 
     @staticmethod
     def _record(value, previous, previous_revision=0):
@@ -474,6 +477,7 @@ class ShellResources:
                                 built = self.shell.navigation(client, instance, identity=identity,
                                     navigation_resources=frozenset({resource}), _page_only=True)
                             value = page_value(built, resource, compact=registration['compact'])
+                            value['focusOnMyChats'] = scoped.get('settings',{}).get('focusOnMyChats') is True
                             if resource in {'workspaceExplorer', 'workspaceShortcuts', 'pinnedNavigation'}:
                                 value['navigationAge'] = scoped['view'].get('navAge', 'all')
                             own[resource] = self._record(value, previous.get(resource),
@@ -488,6 +492,7 @@ class ShellResources:
                             old_request = self.request_key(resource, old_key) if old_key else None
                             request = self.request_key(resource, key)
                             if (resource in previous and old_key and old_key[0] == key[0]
+                                    and previous[resource]['value'].get('focusOnMyChats',False) == (scoped.get('settings',{}).get('focusOnMyChats') is True)
                                     and old_request[1][2:] == request[1][2:]):
                                 own[resource] = previous[resource]
                 # Keep only the most recent bounded page's IDs per interested

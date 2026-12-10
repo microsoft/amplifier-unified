@@ -20,6 +20,10 @@ def definitions(schema, string):
         'session.markUnread': ('Mark a root conversation unread until it is deliberately revisited. Does not change selection or replay work.', schema({'id': identity})),
         'session.archive': ('Archive a root conversation without stopping its work, changing selection, or deleting history.', schema({'id': identity})),
         'session.restore': ('Restore an archived conversation to the active library without replaying work.', schema({'id': identity})),
+        'session.threadDisplay': ('Choose whether a conversation appears as primary, subordinate to a parent, or follows its automatic thread placement. Changes display organization only, never execution ancestry or selection.', schema({
+            'id': identity, 'mode': {'enum': ['primary', 'subordinate', 'auto']},
+            'parentId': identity, 'expectedRevision': {'type': 'integer', 'minimum': 0},
+        }, ['id', 'mode', 'expectedRevision'])),
         'session.pinOrder': ('Reorder every currently pinned root chat; include every ID exactly once.', schema({'ids': ids})),
         'navigation.pinOrder': ('Reorder all pinned chats and workspaces together. Include every typed ID from pinnedItemIds exactly once, including hidden pins.', schema({'ids': {**ids, 'maxItems': 20000, 'items': string(300)}})),
         'session.sharePreview': ('Freeze a readable conversation snapshot for inspection. Creates no public link. Inspect the returned text and follow session.shareRead pages before requested publication. Includes visible text and voice history; artifact/attachment references do not embed their contents.', schema({'sessionId': identity})),
@@ -105,6 +109,9 @@ class ConversationLibrary:
 
     def perform(self, action, args, prepared=None, *, origin, caller):
         self.guard(action, args, origin, caller)
+        if action == 'session.threadDisplay':
+            from .thread_navigation import set_display
+            return set_display(self.service, args)
         state, db = self.service.state, self.service.db
         value = organization(state)
         if action == 'session.markUnread':

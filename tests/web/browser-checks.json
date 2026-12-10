@@ -2,6 +2,14 @@
   "schemaVersion": 1,
   "scenarios": [
     {
+      "id": "thread-hierarchy-host",
+      "command": ["node", "tests/web/thread-hierarchy-host-browser.mjs"],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/thread-hierarchy-host"
+      }
+    },
+    {
       "id": "last-reported-plan",
       "command": ["node", "tests/web/last-reported-plan-browser.mjs"],
       "env": {"AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python"}
@@ -1270,6 +1278,7 @@
     }
   ],
   "scenarioOrder": [
+    "thread-hierarchy-host",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",

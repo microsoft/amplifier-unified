@@ -10,7 +10,7 @@ COLLECTIONS = ('sessions', 'attention', 'activity', 'navigation', 'workspace', '
 NAVIGATION_FIELDS = ('id','title','description','status','workspace','workspaceId','location',
     'titleSource','nativeNameSource','autoName','naming','configurationBusy',
     'runtimeSessionId','nativeIdentity','createdAt','sessionKind','parentId',
-    'nativeParentId','historyManaged','workspaceAvailable','nativeAvailable')
+    'nativeParentId','historyManaged','workspaceAvailable','nativeAvailable','_threadCreator','nativeProject')
 
 
 def initialize(db):
@@ -72,6 +72,7 @@ def complete(directory, saved, identity):
 
 
 def parts(row, *, blocked=False, task=None, db=None, activity_fact=None):
+    from .session_navigation import display_creator
     from .client_observations import Observations
     facts = Observations.row_facts(None,row,{},frozenset())
     session,workspace,notices = facts
@@ -81,6 +82,7 @@ def parts(row, *, blocked=False, task=None, db=None, activity_fact=None):
                 'internal' if session['role']=='internal' else 'root' if session['role']=='root' else 'worker'}
     navigation = ([bool(row.get(key,True)) if key=='workspaceAvailable' else
                    timestamp(row.get(key)) if key=='createdAt' and row.get(key) is not None else
+                   display_creator(row) if key == '_threadCreator' else
                    row.get(key) if row.get(key) is not None else defaults.get(key)
                    for key in NAVIGATION_FIELDS],session['agentCreated'],
                   navigation_activity(row),activity_fact if activity_fact is not None else

@@ -89,9 +89,9 @@ def test_compact_bootstrap_sends_recent_rows_once_and_preserves_explicit_readers
     full = recent()
     assert full['recentShortcuts'] == full['recentNavigation']['items']
     owner.register('one', 1, ['recentNavigation'], scope, compact=True)
-    assert recent() == {'recentNavigation': full['recentNavigation']}
+    assert recent() == {'recentNavigation': full['recentNavigation'], 'focusOnMyChats':False}
     register(owner, demand=2)
-    assert recent() == {'recentNavigation': full['recentNavigation']}
+    assert recent() == {'recentNavigation': full['recentNavigation'], 'focusOnMyChats':False}
     owner.register('one', 2, ['recentNavigation'], scope, compact=False)
     assert recent() == full
 
@@ -116,6 +116,27 @@ def test_quiet_progress_reuses_pages_and_context_without_catalog_or_payload_work
     assert first == old
     assert second['instances']['nav']['resources']['recentNavigation']['value'] is first['instances']['nav']['resources']['recentNavigation']['value']
     assert set(second['instances']['nav']['resources']['context']['value']['attention']['sessions']) == {'recentNavigation','sidebarSearch'}
+
+
+@pytest.mark.parametrize('resource',['recentNavigation','pinnedNavigation','workHome','workspaceShortcuts','workspaceExplorer'])
+def test_focus_switch_drops_old_mode_during_pending_read(owner,monkeypatch,resource):
+    from amplifier_web.shell_query_owner import PendingQuery
+    register(owner,(resource,))
+    first=owner.snapshot('one')['instances']['nav']['resources'][resource]['value']
+    assert first['focusOnMyChats'] is False
+    original=owner.shell.navigation
+    def pending(*args,**kwargs):
+        if kwargs.get('navigation_resources'):
+            raise PendingQuery()
+        return original(*args,**kwargs)
+    monkeypatch.setattr(owner.shell,'navigation',pending)
+    owner.shell.service.state['settings']={'focusOnMyChats':True}
+    owner.epochs['settings']+=1
+    current=owner.snapshot('one')['instances']['nav']
+    assert resource not in current['resources'] and resource in current['pending']
+    monkeypatch.setattr(owner.shell,'navigation',original)
+    ready=owner.snapshot('one')['instances']['nav']['resources'][resource]['value']
+    assert ready['focusOnMyChats'] is True
 
 
 def test_initial_view_preferences_are_part_of_settled_identity(owner):
