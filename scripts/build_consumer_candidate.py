@@ -254,7 +254,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
               native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None,
-              reach_archive=None):
+              reach_archive=None, python_cache=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
@@ -272,6 +272,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
         receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
         return {'source': source, 'sources': len(frozen), 'frozenSources': str(output / 'frozen-sources.json')}
     project, inputs, host, archive = (output / name for name in ('closure', 'inputs', 'host', 'archive'))
+    python_cache = output / 'python-cache' if python_cache is None else Path(python_cache)
     prepare_project(collection=collection, seed_lock=output / 'collector-project/uv.lock',
                     output=project, bootstrap=['pip==26.3'])
     materialize(project=project, output=inputs, uv=uv, wheel_cache=wheel_cache, resolve=True)
@@ -289,7 +290,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
     manifest = build(app_wheel=wheel.path, wheelhouse=inputs / 'wheelhouse',
                      runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
                      runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
-                     cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity,
+                     cache=python_cache, output=host, uv=uv, mac_signing_identity=mac_signing_identity,
                      native_prerequisites=native_prerequisites, reach_archive=reach_archive, **composition)
     sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
     result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
@@ -312,7 +313,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
         from package_consumer_linux import compose
         compose(archive=sealed['archive'], output=output / 'linux-setup',
                 archive_sha256=sealed['sha256'], manifest_sha256=sealed['manifestSha256'],
-                target=target, cache=output / 'python-cache')
+                target=target, cache=python_cache)
     if target == 'windows-x86_64':
         retain_windows_producer_scripts(output)
         command = [collector, '-B', '-I', ROOT / 'scripts/windows_consumer_release.py', 'build-packaged',
@@ -347,6 +348,7 @@ def main():
     parser.add_argument('--runtime-lock', type=Path)
     parser.add_argument('--configuration', type=Path, help='Explicit credential-free supported feature/source declaration')
     parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
+    parser.add_argument('--python-cache', type=Path, help='Reuse the pinned private Python archive through its existing checksum verifier')
     parser.add_argument('--reach-archive', type=Path, help='Reuse the selected frozen caller original instead of downloading it again')
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')

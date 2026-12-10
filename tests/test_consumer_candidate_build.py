@@ -97,21 +97,42 @@ def test_native_candidate_refuses_unfrozen_source_resolution(tmp_path):
         candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40, output=tmp_path / 'new')
 
 
-def test_native_candidate_passes_original_wheel_cache_to_hash_verifying_owner(tmp_path, monkeypatch):
-    selected_cache = tmp_path / 'original-delivery'
-    monkeypatch.setattr(candidate, 'prepare_collection', lambda **kw: (None, tmp_path, None, 'uv'))
+@pytest.mark.parametrize('retained_python', [False, True])
+def test_native_candidate_passes_original_caches_to_hash_verifying_owners(tmp_path, monkeypatch, retained_python):
+    import package_consumer_linux
+    wheel_cache = tmp_path / 'original-delivery'
+    python_cache = tmp_path / ('retained-python' if retained_python else 'python-cache')
+    wheel = SimpleNamespace(path=tmp_path / 'original.whl')
+    monkeypatch.setattr(candidate, 'prepare_collection', lambda **kw: (wheel, tmp_path, None, 'uv'))
     monkeypatch.setattr(candidate, 'prepare_project', lambda **kw: None)
     observed = {}
     def materialize(**kw):
-        observed.update(kw)
-        raise RuntimeError('stop before payload build')
+        observed['materialize'] = kw
+    def build(**kw):
+        observed['build'] = kw
+        return {'build_inputs': {'wheels': []}}
+    def compose(**kw):
+        observed['compose'] = kw
     monkeypatch.setattr(candidate, 'materialize', materialize)
-    with pytest.raises(RuntimeError, match='stop before payload'):
-        candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40,
-                            output=tmp_path, frozen_sources=tmp_path / 'frozen',
-                            runtime_lock=tmp_path / 'lock', wheel_cache=selected_cache)
-    assert observed['wheel_cache'] == selected_cache
-    assert observed['resolve'] is True
+    monkeypatch.setattr(candidate, 'build', build)
+    monkeypatch.setattr(candidate, 'native_target', lambda: 'linux-aarch64')
+    monkeypatch.setattr(candidate, 'acquire_reach', lambda *a, **kw: None)
+    monkeypatch.setattr(candidate, 'common_application', lambda *a: None)
+    monkeypatch.setattr(candidate, 'digest', lambda *a: 'b' * 64)
+    monkeypatch.setattr(candidate, 'seal', lambda *a, **kw: {
+        'archive': str(tmp_path / 'host.zip'), 'sha256': 'c' * 64, 'manifestSha256': 'b' * 64})
+    monkeypatch.setattr(candidate, 'qualify', lambda *a, **kw: {'ok': True})
+    monkeypatch.setattr(package_consumer_linux, 'compose', compose)
+    args = ['candidate', '--distributions', str(tmp_path), '--host-resolution', str(tmp_path),
+            '--source', 'a' * 40, '--output', str(tmp_path), '--frozen-sources', str(tmp_path / 'frozen'),
+            '--runtime-lock', str(tmp_path / 'lock'), '--wheel-cache', str(wheel_cache)]
+    if retained_python:
+        args += ['--python-cache', str(python_cache)]
+    monkeypatch.setattr(sys, 'argv', args)
+    candidate.main()
+    assert observed['materialize']['wheel_cache'] == wheel_cache
+    assert observed['materialize']['resolve'] is True
+    assert observed['build']['cache'] == observed['compose']['cache'] == python_cache
 
 
 def test_native_reach_acquisition_uses_original_app_selection_and_existing_bounded_downloader(tmp_path, monkeypatch):
