@@ -45,6 +45,31 @@ async function openThreads(){const trigger=page.locator('[data-part="header"]').
 async function findThread(title){await panel().getByRole('searchbox',{name:'Find sub-threads'}).fill(title);await expect(row(title)).toBeVisible();await row(title).click();await expect(transcript()).toBeVisible();await expect(transcript().locator('[data-preview-message-id]').first()).toBeVisible()}
 async function closeThreads(){await panel().getByRole('button',{name:'Close sub-threads',exact:true}).click();await expect(panel()).toHaveCount(0)}
 async function toggleFocus(enabled){await openSettingsPage(page,'chat-input');const control=page.getByRole('checkbox',{name:'Focus on my chats',exact:true});if(await control.isChecked()!==enabled)await control.click();await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().settings.focusOnMyChats)).toBe(enabled);await expect(control).toBeChecked({checked:enabled});await page.getByRole('button',{name:/^Close (settings|panel)$/}).click()}
+async function readableWorker(variant){
+ const button=row('Worker child'),title=button.locator('strong'),details=transcript().locator('.a-thread-snapshot-details');
+ await expect(title).toHaveText('Worker child');await expect(title).toBeVisible();await frames();
+ const geometry=await button.evaluate(node=>{
+  const title=node.querySelector('strong'),metadata=node.querySelector('small'),box=node.getBoundingClientRect(),style=getComputedStyle(node);
+  const titleBox=title.getBoundingClientRect(),metaBox=metadata.getBoundingClientRect(),range=document.createRange();range.selectNodeContents(title);
+  return {viewport:innerWidth,buttonWidth:box.width,contentWidth:box.width-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)-parseFloat(style.borderLeftWidth)-parseFloat(style.borderRightWidth),titleWidth:titleBox.width,titleHeight:titleBox.height,titleBottom:titleBox.bottom,titleLineCount:range.getClientRects().length,titleScrollWidth:title.scrollWidth,titleClientWidth:title.clientWidth,metadataTop:metaBox.top,metadataWidth:metaBox.width,metadataScrollWidth:metadata.scrollWidth,metadataClientWidth:metadata.clientWidth,metadataLength:metadata.textContent.length};
+ });
+ (report.geometry??=[]).push({variant,...geometry});
+ assert.ok(geometry.titleWidth>=200,`${variant}: Worker title must not collapse beside the long path`);
+ assert.ok(geometry.titleWidth>=geometry.contentWidth*.9,`${variant}: title has its own full-width line`);
+ assert.equal(geometry.titleLineCount,1,`${variant}: short title stays on one line`);
+ assert.ok(geometry.titleScrollWidth<=geometry.titleClientWidth+1,`${variant}: title is not clipped`);
+ assert.ok(geometry.metadataTop>=geometry.titleBottom-1,`${variant}: workspace metadata is below title`);
+ assert.ok(geometry.metadataLength>100,`${variant}: exercise the real long workspace path`);
+ assert.ok(geometry.metadataScrollWidth<=geometry.metadataClientWidth+1,`${variant}: long path wraps inside its row`);
+ await expect(details).toBeVisible();assert.equal(await details.evaluate(node=>node.open),false);
+ await expect(details.locator('code')).not.toBeVisible();
+ // Details stay available by keyboard without making a long revision the default.
+ await details.locator('summary').focus();await page.keyboard.press('Enter');
+ await expect(details.locator('code')).toBeVisible();await expect(details.locator('code')).not.toBeEmpty();
+ await page.keyboard.press('Enter');await expect(details.locator('code')).not.toBeVisible();
+ assert.equal(await panel().evaluate(node=>node.scrollWidth<=node.clientWidth),true);
+ check(`${variant} title stays readable above long metadata with compact snapshot details`);
+}
 try{
  owned=await startFixture({command:fixturePython(join(root,'.venv/bin/python')),args:['-B','-u',join(root,'tests/fixtures/thread_hierarchy_ui_server.py')],env:{...fixtureEnv,AMPLIFIER_TEST_HOST_ROOT:host,AMPLIFIER_TEST_OUTPUT_DIR:output},tag:'thread-hierarchy',name:'Thread hierarchy'});
  ready={url:owned.base};owned.fixture.stderr.on('data',chunk=>{logs+=chunk});
@@ -136,6 +161,7 @@ try{
  await expect(transcript()).not.toContainText('PRIVATE PREVIEW CANARY');await expect(transcript().locator('.ProseMirror')).toHaveCount(0);
  check('real preview public-only envelope and cursor paging');
  await findThread('Worker child');await expect(transcript()).toContainText('Worker history is read-only. Continue in its parent chat.');
+ await readableWorker('desktop');
  await screenshot('desktop-passive-worker');await closeThreads();await frames();
  const after=await retained();assert.equal(after.selectedSessionId,before.selectedSessionId);assert.equal(after.draft,before.draft);assert.deepEqual(after.attachments,before.attachments);assert.deepEqual(after.canvas,before.canvas);assert.deepEqual(after.canvasWorkspace,before.canvasWorkspace);assert.equal(after.scrollTop,before.scrollTop);
  const passive=report.actions.slice(actionStart).filter(body=>/^(session\.|conversation\.|attention\.read|attachment\.|ownership\.)/.test(body.action));assert.deepEqual(passive,[]);
@@ -170,7 +196,7 @@ try{
  await page.evaluate(async id=>{const result=await window.amplifier.dispatch('session.select',{id});if(!result.accepted)throw Error(JSON.stringify(result))},ids.Parent);
  await expect(page.locator('[data-part="session-heading"]')).toHaveText('Parent');await expect(composer()).toHaveDraft('Keep this unfinished parent draft.');
  await page.setViewportSize({width:390,height:844});await openThreads();await expect(panel()).toHaveAttribute('role','dialog');await expect(panel()).toHaveAttribute('aria-modal','true');
- await findThread('Worker child');assert.equal(await panel().evaluate(node=>node.scrollWidth<=node.clientWidth),true);await screenshot('narrow-passive-worker');await page.keyboard.press('Escape');await expect(panel()).toHaveCount(0);
+ await findThread('Worker child');await readableWorker('narrow');await screenshot('narrow-passive-worker');await page.keyboard.press('Escape');await expect(panel()).toHaveCount(0);
  check('narrow real-host dialog preview and Escape recovery');
  await page.setViewportSize({width:1440,height:1000});await toggleFocus(false);await expect(page.locator('[data-part="header"]').getByRole('button',{name:/^Sub-threads of Parent/})).toHaveCount(0);
  await page.reload();await showFixtureConversation(page);assert.equal(await page.evaluate(()=>window.amplifier.getState().settings.focusOnMyChats),false);check('off restores legacy navigation and survives reload');
