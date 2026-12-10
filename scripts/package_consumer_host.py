@@ -169,6 +169,50 @@ def canonical_runtime_roots(app_wheel: Path) -> list[Requirement]:
     return [Requirement(item) for item in project["project"]["dependencies"]]
 
 
+def selected_reach(app_wheel: Path, target: str):
+    """The original app wheel, not the producer checkout, selects the caller."""
+    from amplifier_web.consumer_composition import REACH_SELECTION, REACH_PLATFORMS
+    from amplifier_web.reach_delivery import validate_selection
+    from amplifier_web.reach_bootstrap import selection
+    with zipfile.ZipFile(app_wheel) as package:
+        members = package.namelist()
+        if REACH_SELECTION not in members:
+            return None
+        names = (REACH_SELECTION, 'amplifier_web/reach_bootstrap.py')
+        if any(members.count(name) != 1 or package.getinfo(name).file_size > 128 * 1024 for name in names):
+            raise ValueError('Application wheel needs one bounded Reach selection and bootstrap')
+        content, implementation = (package.read(name) for name in names)
+    platform = REACH_PLATFORMS[target]
+    release = validate_selection(content, implementation, selected_platform=platform)
+    _, asset = selection(release, platform)
+    return {'selectionSha256': hashlib.sha256(content).hexdigest(), 'version': release['version'],
+            'sourceRevision': release['source_revision'], 'platform': platform, 'asset': asset}
+
+
+def capture_reach(app_wheel: Path, archive: Path | None, payload: Path, target: str):
+    from amplifier_web.consumer_bundles import _regular
+    from amplifier_web.consumer_composition import REACH_ARCHIVE
+    selected = selected_reach(app_wheel, target)
+    if selected is None:
+        if archive is not None:
+            raise ValueError('The original application does not select a Reach archive')
+        return None
+    if archive is None:
+        raise ValueError('Supply the original application\'s exact local Reach archive')
+    archive = Path(archive).absolute()
+    asset = selected['asset']
+    if (_regular(archive).st_size != asset['bytes'] or digest(archive) != asset['sha256']):
+        raise ValueError('Reach archive differs from the original application selection')
+    destination = payload / REACH_ARCHIVE
+    destination.parent.mkdir(parents=True)
+    shutil.copyfile(archive, destination)
+    destination.chmod(0o644)
+    if destination.stat().st_size != asset['bytes'] or digest(destination) != asset['sha256']:
+        raise ValueError('Reach archive changed while capturing build inputs')
+    return {key: value for key, value in selected.items() if key != 'asset'} | {
+        'archive': {'path': REACH_ARCHIVE, 'sha256': asset['sha256'], 'size': asset['bytes']}}
+
+
 def native_dependency_audit(payload, python, target):
     if not target.startswith('darwin-'):
         return None
@@ -284,7 +328,7 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           features: list[str] | None = None, mac_signing_identity: str | None = None,
           native_prerequisites: Path | None = None,
           composition_application: Path | None = None, runtime_output: Path | None = None,
-          windows_bootstrap: bool = False) -> dict:
+          windows_bootstrap: bool = False, reach_archive: Path | None = None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -358,6 +402,7 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
                                       environment, lock["python_version"])
         payload = work / "payload"
         payload.mkdir()
+        reach = capture_reach(wheels[app.name].path, reach_archive, payload, target)
         prerequisite_receipt = None
         if native_prerequisites is not None:
             from prepare_consumer_native_prerequisites import capture
@@ -430,6 +475,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             manifest["build_inputs"]["native_prerequisites"] = prerequisite_receipt
         if windows_setup is not None:
             manifest["build_inputs"]["windows_bootstrap"] = windows_setup
+        if reach is not None:
+            manifest["build_inputs"]["reach"] = reach
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
@@ -458,6 +505,8 @@ def main() -> None:
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--runtime-sources", type=Path,
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
+    parser.add_argument("--reach-archive", type=Path,
+                        help="Exact selected frozen caller archive, already acquired by the build producer")
     parser.add_argument("--mac-signing-identity",
                         help="Sign native runtime before inventory; '-' is explicitly ad-hoc candidate signing")
     parser.add_argument("--native-prerequisites", type=Path,

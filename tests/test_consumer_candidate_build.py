@@ -114,6 +114,28 @@ def test_native_candidate_passes_original_wheel_cache_to_hash_verifying_owner(tm
     assert observed['resolve'] is True
 
 
+def test_native_reach_acquisition_uses_original_app_selection_and_existing_bounded_downloader(tmp_path, monkeypatch):
+    row = {'url': 'https://github.com/example/tool/releases/download/v1/caller.tar.gz',
+           'sha256': 'a' * 64, 'bytes': 123}
+    observed = []
+    def selected(wheel, target):
+        assert wheel == tmp_path / 'original.whl' and target == 'linux-aarch64'
+        return {'asset': row}
+    def download(asset, cache):
+        observed.append((asset, cache))
+        return cache / asset['filename']
+    monkeypatch.setattr(candidate, 'selected_reach', selected)
+    monkeypatch.setattr(candidate, 'python_support', lambda: SimpleNamespace(download=download))
+    result = candidate.acquire_reach(tmp_path / 'original.whl', 'linux-aarch64', tmp_path / 'cache')
+    assert result == tmp_path / 'cache' / ('a' * 64)
+    assert observed == [({'url': row['url'], 'sha256': row['sha256'], 'size': 123,
+                         'filename': row['sha256']}, tmp_path / 'cache')]
+    original = tmp_path / 'retained-caller'
+    assert candidate.acquire_reach(tmp_path / 'original.whl', 'linux-aarch64', tmp_path / 'cache',
+                                   archive=original) == original
+    assert len(observed) == 1  # Local-original validation belongs to capture_reach.
+
+
 def test_collector_uses_canonical_worker_sources_missing_from_host_lock(tmp_path):
     graph = host_receipt(tmp_path)
     wheel = SimpleNamespace(path=tmp_path / 'app.whl')

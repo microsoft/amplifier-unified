@@ -18,7 +18,7 @@ from amplifier_web import consumer_bundles as bundles
 from amplifier_web import consumer_composition as composition
 
 
-def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker==2.0.0",), worker=b'[project]\ndependencies=["worker==2.0.0"]\n'):
+def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker==2.0.0",), worker=b'[project]\ndependencies=["worker==2.0.0"]\n', reach=None):
     wheel = tmp_path / f"amplifier_unified-{version}-py3-none-any.whl"
     prefix = f"amplifier_unified-{version}.dist-info"
     with zipfile.ZipFile(wheel, "x") as archive:
@@ -32,6 +32,8 @@ def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker=
         archive.writestr("amplifier_web/release-source.json", json.dumps({"schema": 1, "repository": "microsoft/amplifier-unified",
                                                                         "version": version, "revision": revision}))
         archive.writestr("amplifier_web/runtime_deps/pyproject.toml", worker)
+        if reach is not None:
+            archive.writestr(composition.REACH_SELECTION, reach)
     archive = tmp_path / f"application-{version}.zip"
     descriptor = composition.package_application(wheel, archive, version=version, revision=revision)
     return archive, descriptor
@@ -147,6 +149,86 @@ def test_one_exact_application_archive_is_shared_by_all_six_targets(tmp_path):
         split = composition.package_runtime(host, app, runtime, expected_manifest_sha256=bundles.manifest_digest(host), target=target)
         assert split["composition"]["applicationContract"] == descriptor["contract"]
     assert app.read_bytes() == original
+
+
+def include_reach(root, manifest, descriptor):
+    body = b'exact independently frozen Reach archive'
+    archive = root / composition.REACH_ARCHIVE
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(body)
+    archive.chmod(0o644)
+    manifest['files'].append(composition._facts(composition.REACH_ARCHIVE, body))
+    manifest['files'].sort(key=lambda row: row['path'])
+    manifest['build_inputs']['reach'] = {
+        'selectionSha256': descriptor['contract']['reachSelectionSha256'],
+        'version': '0.4.4', 'sourceRevision': 'f' * 40,
+        'platform': composition.REACH_PLATFORMS[manifest['target']],
+        'archive': {'path': composition.REACH_ARCHIVE, 'sha256': bundles._digest(archive), 'size': len(body)}}
+    (root / bundles.MANIFEST).write_bytes(composition._json(manifest))
+
+
+@pytest.mark.parametrize('target', sorted(bundles.TARGETS))
+def test_reach_requirement_reuses_only_exact_complete_runtime(tmp_path, target):
+    reach = b'{"original": "selected caller"}'
+    app, descriptor = application(tmp_path, reach=reach)
+    assert descriptor['contract']['reachSelectionSha256'] == hashlib.sha256(reach).hexdigest()
+    host, original = complete_host(tmp_path, app, descriptor, target)
+    with pytest.raises(ValueError, match='selected Amplifier Reach'):
+        composition.package_runtime(host, app, tmp_path / 'missing.zip',
+                                    expected_manifest_sha256=bundles.manifest_digest(host), target=target)
+    include_reach(host, original, descriptor)
+    runtime = tmp_path / 'runtime.zip'
+    split = composition.package_runtime(host, app, runtime,
+        expected_manifest_sha256=bundles.manifest_digest(host), target=target)
+    newer, next_app = application(tmp_path, version='1.0.1', revision='b' * 40, reach=reach)
+    value = composition.composed_manifest(next_app, split)
+    assert value['build_inputs']['reach'] == original['build_inputs']['reach']
+    assert value['version'] == '1.0.1'
+    different, changed_app = application(tmp_path, version='1.0.2', revision='c' * 40, reach=reach + b' ')
+    with pytest.raises(ValueError, match='different runtime'):
+        composition.composed_manifest(changed_app, split)
+    with zipfile.ZipFile(runtime) as archived:
+        assert archived.read(composition.REACH_ARCHIVE) == b'exact independently frozen Reach archive'
+    with composition._application_archive(newer)[0] as archived:
+        assert archived.read(composition.REACH_SELECTION) == reach
+
+
+def test_new_reach_contract_refuses_legacy_runtime_without_rewriting_original(tmp_path):
+    app, runtime, _, _, host, original = selected(tmp_path)
+    original_bytes = runtime.read_bytes()
+    _, legacy = composition._read_runtime_manifest(runtime)
+    _, current = application(tmp_path, version='1.0.1', revision='b' * 40, reach=b'new selected release')
+    with pytest.raises(ValueError, match='different runtime'):
+        composition.composed_manifest(current, legacy)
+    assert runtime.read_bytes() == original_bytes
+    assert 'reachSelectionSha256' not in legacy['composition']['applicationContract']
+
+
+@pytest.mark.parametrize('change', ['selection', 'platform', 'source', 'missing', 'digest', 'size', 'path'])
+def test_reach_runtime_binding_cannot_escape_original_inventory(tmp_path, change):
+    app, descriptor = application(tmp_path, reach=b'selected release')
+    host, original = complete_host(tmp_path, app, descriptor, 'linux-x86_64')
+    include_reach(host, original, descriptor)
+    record = original['build_inputs']['reach']
+    if change == 'selection':
+        record['selectionSha256'] = 'c' * 64
+    elif change == 'platform':
+        record['platform'] = 'macos-x86_64'
+    elif change == 'source':
+        record['sourceRevision'] = 'invalid'
+    elif change == 'missing':
+        del original['build_inputs']['reach']
+    elif change == 'digest':
+        record['archive']['sha256'] = 'c' * 64
+    elif change == 'size':
+        record['archive']['size'] += 1
+    elif change == 'path':
+        record['archive']['path'] = '../outside'
+    (host / bundles.MANIFEST).write_bytes(composition._json(original))
+    with pytest.raises(ValueError):
+        composition.package_runtime(host, app, tmp_path / 'refused.zip',
+            expected_manifest_sha256=bundles.manifest_digest(host), target='linux-x86_64')
+    assert not (tmp_path / 'refused.zip').exists()
 
 
 @pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64"])

@@ -25,6 +25,13 @@ import zipfile
 from . import consumer_bundles as bundles
 
 APPLICATION = "application.json"
+REACH_SELECTION = "amplifier_web/component_delivery/reach.json"
+REACH_ARCHIVE = "runtime/reach/package"
+REACH_PLATFORMS = {
+    "darwin-aarch64": "macos-arm64", "darwin-x86_64": "macos-x86_64",
+    "windows-aarch64": "windows-arm64", "windows-x86_64": "windows-x86_64",
+    "linux-aarch64": "linux-aarch64", "linux-x86_64": "linux-x86_64",
+}
 MAX_BYTES = 8 * 1024 ** 3
 RELEASE_URL = "https://github.com/microsoft/amplifier-unified/releases/download/"
 RECIPE_FIELDS = {"schemaVersion", "kind", "version", "revision", "target", "sequence",
@@ -123,20 +130,48 @@ def site_packages(target):
     return "python/Lib/site-packages" if target.startswith("windows-") else "python/lib/python3.13/site-packages"
 
 
-def _contract(metadata, worker):
-    return {"requiresPython": metadata.get("Requires-Python", ""),
+def _contract(metadata, worker, reach=None):
+    value = {"requiresPython": metadata.get("Requires-Python", ""),
             "requiresDist": sorted(metadata.get_all("Requires-Dist", [])),
             "providesExtra": sorted(metadata.get_all("Provides-Extra", [])),
             "workerSha256": hashlib.sha256(worker).hexdigest()}
+    if reach is not None:
+        value["reachSelectionSha256"] = hashlib.sha256(reach).hexdigest()
+    return value
 
 
 def _validate_contract(value):
-    if (not isinstance(value, dict) or set(value) != {"requiresPython", "requiresDist", "providesExtra", "workerSha256"}
+    original = {"requiresPython", "requiresDist", "providesExtra", "workerSha256"}
+    # Immutable original app/runtime pairs retain their original meaning. A
+    # Reach-complete app adds an explicit requirement; old bootstrap readers
+    # refuse it, rather than silently treating a Python-only runtime as complete.
+    if (not isinstance(value, dict) or set(value) not in (original, original | {"reachSelectionSha256"})
             or not isinstance(value["requiresPython"], str) or not _sha(value["workerSha256"])
+            or ("reachSelectionSha256" in value and not _sha(value["reachSelectionSha256"]))
             or any(not isinstance(value[name], list) or any(not isinstance(item, str) for item in value[name])
                    or value[name] != sorted(value[name]) for name in ("requiresDist", "providesExtra"))):
         raise ValueError("Invalid application dependency contract")
     return value
+
+
+def reach_archive(manifest, selection_sha256):
+    """Bind the frozen caller to the same runtime inventory and app selection."""
+    record = manifest.get("build_inputs", {}).get("reach")
+    if (not isinstance(record, dict)
+            or set(record) != {"selectionSha256", "version", "sourceRevision", "platform", "archive"}
+            or not _sha(selection_sha256) or record["selectionSha256"] != selection_sha256
+            or record["platform"] != REACH_PLATFORMS.get(manifest.get("target"))):
+        raise ValueError("Runtime does not contain the application's selected Amplifier Reach package")
+    _identity(record["version"], record["sourceRevision"])
+    archive = record["archive"]
+    if (not isinstance(archive, dict) or set(archive) != {"path", "sha256", "size"}
+            or archive["path"] != REACH_ARCHIVE or not _sha(archive["sha256"])
+            or type(archive["size"]) is not int or not 0 < archive["size"] <= MAX_BYTES):
+        raise ValueError("Invalid packaged Amplifier Reach archive")
+    rows = [row for row in manifest.get("files", []) if row.get("path") == REACH_ARCHIVE]
+    if rows != [{**archive, "mode": 0o644}]:
+        raise ValueError("Amplifier Reach archive differs from the runtime inventory")
+    return record
 
 
 def application_descriptor(value):
@@ -153,7 +188,12 @@ def application_descriptor(value):
             or urlsplit(wheel["origin"]).query or urlsplit(wheel["origin"]).fragment):
         raise ValueError("Common application must identify its original universal wheel")
     _validate_contract(value["contract"])
-    _inventory(value["files"], reserved=(APPLICATION,))
+    files = _inventory(value["files"], reserved=(APPLICATION,))
+    if "reachSelectionSha256" in value["contract"]:
+        reach = files.get(REACH_SELECTION)
+        if (reach is None or reach["size"] > 128 * 1024
+                or reach["sha256"] != value["contract"]["reachSelectionSha256"]):
+            raise ValueError("Application dependency contract differs from its Reach selection")
     return value
 
 
@@ -186,10 +226,15 @@ def _application_archive(path):
         for name in (metadata_name, worker_name, stamp_name, direct_name):
             if name not in wanted or wanted[name]["size"] > 4 * 1024 * 1024:
                 raise ValueError("Application archive lacks bounded identity declarations")
+        reach = None
+        if "reachSelectionSha256" in value["contract"]:
+            if REACH_SELECTION not in wanted or wanted[REACH_SELECTION]["size"] > 128 * 1024:
+                raise ValueError("Application archive lacks its bounded Reach selection")
+            reach = package.read(REACH_SELECTION)
         metadata = BytesParser().parsebytes(package.read(metadata_name))
         if (metadata.get("Name", "").replace("_", "-").lower() != "amplifier-unified"
                 or metadata.get("Version") != value["version"]
-                or _contract(metadata, package.read(worker_name)) != value["contract"]
+                or _contract(metadata, package.read(worker_name), reach) != value["contract"]
                 or json.loads(package.read(stamp_name), object_pairs_hook=bundles._object) != {
                     "schema": 1, "repository": "microsoft/amplifier-unified",
                     "version": value["version"], "revision": value["revision"]}
@@ -221,6 +266,8 @@ def runtime_descriptor(value):
             or descriptor.get("kind") != "amplifier-runtime"):
         raise ValueError("Selected archive is not a reusable runtime")
     contract = _validate_contract(descriptor["applicationContract"])
+    if "reachSelectionSha256" in contract:
+        reach_archive(value, contract["reachSelectionSha256"])
     if descriptor["applicationVersion"] is not None and descriptor["applicationVersion"] != value.get("version"):
         raise ValueError("Runtime reverse application dependency changed")
     _inventory(value.get("files"), target=value.get("target"), reserved=(bundles.MANIFEST,))
@@ -391,7 +438,7 @@ def package_application(wheel, output, *, version, revision):
     files[record_name] = record.getvalue().encode()
     descriptor = {"schemaVersion": 1, "kind": "amplifier-application", "version": version, "revision": revision,
                   "wheel": {"filename": wheel.name, "sha256": wheel_hash, "size": wheel_size, "origin": wheel.as_uri()},
-                  "contract": _contract(metadata, worker),
+                  "contract": _contract(metadata, worker, files.get(REACH_SELECTION)),
                   "files": [_facts(name, value, modes.get(name, 0o644)) for name, value in sorted(files.items())]}
     application_descriptor(descriptor)
     if bundles._digest(wheel) != wheel_hash:

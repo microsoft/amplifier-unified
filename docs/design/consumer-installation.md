@@ -38,6 +38,14 @@ package registry or build missing dependencies. Disposable offline journeys prov
 this separately from network access to published releases and AI providers.
 Developer source installs are not a substitute for this consumer path.
 
+Complete native and shell installations carry the selected frozen Reach archive
+in their qualified runtime. The application/runtime contract binds that selection;
+the existing bootstrap extracts the local archive into its ordinary cache. Missing
+or damaged packaged input requires Repair, never a registry or first-use network
+fallback. The one-time transition needs the updated installer; immutable earlier
+packages retain their original meaning. Helper activation, OS consent and pairing
+remain Reach-owned.
+
 The offline Linux installer uses the verified full package for final browser
 guidance and desktop entry, just as online setup does. Its bare bootstrap copies
 only the archive verifier. A completion failure retains the confirmed installation

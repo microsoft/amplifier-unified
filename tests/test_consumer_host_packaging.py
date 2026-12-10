@@ -133,8 +133,9 @@ def test_application_wheel_source_stamp_is_required_and_matches_requested_releas
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="native release builder needs uv")
-@pytest.mark.parametrize("relative_paths", [False, True])
-def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metadata(tmp_path, monkeypatch, relative_paths):
+@pytest.mark.parametrize("relative_paths,with_reach", [(False, False), (True, False), (False, True)],
+                         ids=['absolute', 'relative', 'with-reach'])
+def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metadata(tmp_path, monkeypatch, relative_paths, with_reach):
     # Use a copied, isolated test interpreter rather than downloading the release
     # CPython input. The actual offline uv installation/check and payload validator
     # run here; this fixture is not a standalone-distribution qualification.
@@ -144,6 +145,7 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
     stamp = {"schema": 1, "repository": "microsoft/amplifier-unified", "revision": "b" * 40, "version": "1.0.0"}
     app = wheel(inputs, "amplifier-unified", requires=["worker @ " + url], source_stamp=stamp,
                 runtime_dependencies=["worker"])
+    reach_archive = reach_wheel(inputs, app=app)[1] if with_reach else None
     worker = wheel(inputs, "worker")
     roots = tmp_path / "runtime.txt"
     roots.write_text("worker==1.0.0\n")
@@ -176,7 +178,8 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
         return path.relative_to(tmp_path) if relative_paths else path
     manifest = builder.build(app_wheel=selected(app), wheelhouse=selected(inputs), runtime_requirements=selected(roots),
                              source_bindings=selected(bindings), source="b" * 40, target=target,
-                             cache=selected(tmp_path / "cache"), output=selected(output))
+                             cache=selected(tmp_path / "cache"), output=selected(output),
+                             reach_archive=selected(reach_archive) if reach_archive is not None else None)
     assert manifest["build_inputs"]["source_bindings"][0]["resolved_commit"] == "a" * 40
     assert manifest["features"] == []
     python = output / manifest["python"]
@@ -195,6 +198,10 @@ def test_build_installs_actual_wheels_offline_with_preserved_direct_source_metad
     assert entry[1] == "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(direct_path.read_bytes()).digest()).decode().rstrip("=")
     assert int(entry[2]) == direct_path.stat().st_size
     builder.validate_bundle(output)
+    if with_reach:
+        record = manifest['build_inputs']['reach']['archive']
+        assert (output / record['path']).read_bytes() == reach_archive.read_bytes()
+        assert record['sha256'] == builder.digest(reach_archive)
 
 
 def test_base_only_runtime_input_does_not_build(tmp_path):
@@ -241,3 +248,61 @@ def test_application_worker_declaration_is_unique_and_bounded(tmp_path, problem)
                 archive.writestr(name, '[project]\ndependencies=["substituted"]\n')
     with pytest.raises(ValueError, match="one bounded worker declaration"):
         builder.canonical_runtime_roots(app)
+
+
+def reach_wheel(tmp_path, app=None):
+    from amplifier_web import reach_bootstrap
+    from amplifier_web.consumer_composition import REACH_SELECTION
+    original = tmp_path / 'reach-original'
+    original.write_bytes(b'exact frozen caller archive, not executed')
+    manifest = json.loads((ROOT / 'components/reach.source.json').read_bytes())
+    for row in manifest['release']['platforms'].values():
+        row.update(sha256=builder.digest(original), bytes=original.stat().st_size)
+    app = app or wheel(tmp_path, 'amplifier-unified')
+    with zipfile.ZipFile(app, 'a') as package:
+        package.writestr(REACH_SELECTION, json.dumps(manifest))
+        package.writestr('amplifier_web/reach_bootstrap.py', Path(reach_bootstrap.__file__).read_bytes())
+    return app, original, manifest
+
+
+@pytest.mark.parametrize('target', sorted(builder.TARGETS))
+def test_builder_captures_original_wheel_selected_reach_for_every_target(tmp_path, monkeypatch, target):
+    from amplifier_web.consumer_composition import REACH_ARCHIVE, REACH_PLATFORMS, reach_archive
+    app, original, selection = reach_wheel(tmp_path)
+    # Producer-local selection is not an input to the original app's runtime.
+    monkeypatch.setattr(builder, 'ROOT', tmp_path / 'unrelated-producer')
+    payload = tmp_path / 'payload'
+    record = builder.capture_reach(app, original, payload, target)
+    assert record['platform'] == REACH_PLATFORMS[target]
+    assert record['sourceRevision'] == selection['source']['revision']
+    assert (payload / REACH_ARCHIVE).read_bytes() == original.read_bytes()
+    manifest = {'target': target, 'build_inputs': {'reach': record}, 'files': builder.inventory(payload)}
+    assert reach_archive(manifest, record['selectionSha256']) == record
+
+
+@pytest.mark.parametrize('change', ['missing', 'hash', 'size', 'bootstrap', 'duplicate', 'oversized'])
+def test_builder_refuses_wrong_or_unbound_reach_before_native_preparation(tmp_path, change):
+    from amplifier_web.consumer_composition import REACH_SELECTION
+    app, original, manifest = reach_wheel(tmp_path)
+    if change == 'missing':
+        original = None
+    elif change == 'hash':
+        original.write_bytes(b'x' * original.stat().st_size)
+    elif change == 'size':
+        original.write_bytes(b'x')
+    else:
+        with zipfile.ZipFile(app) as package:
+            members = {name: package.read(name) for name in package.namelist()}
+        if change == 'bootstrap':
+            members['amplifier_web/reach_bootstrap.py'] = b'changed'
+        elif change == 'oversized':
+            members[REACH_SELECTION] = b' ' * (128 * 1024 + 1)
+        with zipfile.ZipFile(app, 'w') as package:
+            for name, value in members.items():
+                package.writestr(name, value)
+            if change == 'duplicate':
+                with pytest.warns(UserWarning, match='Duplicate name'):
+                    package.writestr(REACH_SELECTION, members[REACH_SELECTION])
+    with pytest.raises(ValueError):
+        builder.capture_reach(app, original, tmp_path / 'payload', builder.native_target())
+    assert not (tmp_path / 'payload').exists()

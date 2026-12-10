@@ -26,7 +26,7 @@ sys.path.insert(1, str(ROOT))
 from collect_consumer_inputs import freeze_sources, git_spec, prepare_project, read_configuration
 from materialize_consumer_inputs import build_environment, materialize
 from package_consumer_archive import seal
-from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration
+from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration, selected_reach, python_support
 from consumer_native_qualification import qualify
 
 
@@ -253,7 +253,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
-              native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None):
+              native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None,
+              reach_archive=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
@@ -275,6 +276,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
                     output=project, bootstrap=['pip==26.3'])
     materialize(project=project, output=inputs, uv=uv, wheel_cache=wheel_cache, resolve=True)
     target = native_target()
+    reach_archive = acquire_reach(wheel.path, target, output / 'reach-cache', archive=reach_archive)
     common = common_application(distributions, wheel, source)
     composition = {}
     if common is not None:
@@ -288,7 +290,7 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
                      runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
                      runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
                      cache=output / 'python-cache', output=host, uv=uv, mac_signing_identity=mac_signing_identity,
-                     native_prerequisites=native_prerequisites, **composition)
+                     native_prerequisites=native_prerequisites, reach_archive=reach_archive, **composition)
     sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
     result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
               'qualification': qualify(host, inputs=inputs),
@@ -321,6 +323,20 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
     return result
 
 
+def acquire_reach(app_wheel, target, cache, *, archive=None):
+    """Build-host acquisition only; the end-user payload carries these bytes."""
+    if archive is not None:
+        return Path(archive)
+    selected = selected_reach(app_wheel, target)
+    if selected is None:
+        return None
+    asset = selected['asset']
+    # Reuse the already-pinned bounded archive downloader, not another resolver
+    # or Reach installation. capture_reach rechecks the local original at use.
+    return python_support().download({'filename': asset['sha256'], 'url': asset['url'],
+                                      'sha256': asset['sha256'], 'size': asset['bytes']}, Path(cache))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('distributions', 'host-resolution', 'output'):
@@ -331,6 +347,7 @@ def main():
     parser.add_argument('--runtime-lock', type=Path)
     parser.add_argument('--configuration', type=Path, help='Explicit credential-free supported feature/source declaration')
     parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
+    parser.add_argument('--reach-archive', type=Path, help='Reuse the selected frozen caller original instead of downloading it again')
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')
     parser.add_argument('--native-prerequisites', type=Path)
