@@ -133,7 +133,8 @@ def compose_candidates(contract):
         stamp = json.loads(archive.read('amplifier_web/release-source.json'))
         assert stamp == {'schema': 1, 'repository': 'microsoft/amplifier-unified',
                          'revision': selected['revision'], 'version': selected['version']}
-        for name in ('consumer_runtime', 'runtime', 'update_sequence', 'update_health'):
+        for name in ('consumer_runtime', 'runtime', 'runtime_preparation', 'execution_suspension',
+                     'host/session', 'update_sequence', 'update_health', 'update_report', 'updates'):
             member = 'amplifier_web/' + name + '.py'
             assert archive.read(member) == (ROOT / member).read_bytes()
     save('candidate-input.json', selected)
