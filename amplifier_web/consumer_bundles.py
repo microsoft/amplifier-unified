@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -298,22 +299,16 @@ def stage_bundle(source, destination, *, expected_sha256, target):
             "directory": str(destination), "python": str(destination / value["python"])}
 
 
-def _extract_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
-                     check_cancelled=None):
-    """Extract selected members; the caller verifies the completed payload before use.
-
-    Composition adds the application before that verification. Keeping extraction
-    here lets both callers enforce the same archive/path limits without hashing
-    every runtime member once before composition and again immediately afterward.
-    """
-    archive, destination = Path(archive).absolute(), Path(destination).absolute()
+@contextmanager
+def _selected_archive(archive, *, expected_archive_sha256, expected_sha256, target,
+                      check_cancelled=None):
+    """One archive identity and inventory reader for verification and staging."""
+    archive = Path(archive).absolute()
     for checksum in (expected_archive_sha256, expected_sha256):
         if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
             raise ValueError("Archive staging requires both selected release digests")
     if _digest(archive, check_cancelled=check_cancelled) != expected_archive_sha256:
         raise ValueError("Host archive differs from the selected release")
-    if destination.parent.resolve() != destination.parent:
-        raise ValueError("Staging parent cannot contain links")
     with zipfile.ZipFile(archive) as package:
         entries = package.infolist()
         if len(entries) > MAX_FILES + 1 or sum(i.file_size for i in entries) > 8 * 1024**3:
@@ -331,6 +326,11 @@ def _extract_archive(archive, destination, *, expected_archive_sha256, expected_
         wanted = _bundle_inventory(value, target=target, check_cancelled=check_cancelled)
         if set(names) != {*wanted, MANIFEST}:
             raise ValueError("Archive members differ from the release inventory")
+        key = (lambda name: name) if target.startswith("linux-") else str.casefold
+        members = {key(name) for name in names}
+        for name in names:
+            if any(key(str(parent)) in members for parent in _path(name).parents):
+                raise ValueError("Archive member cannot also be a parent directory")
         for info in entries:
             if check_cancelled is not None:
                 check_cancelled()
@@ -342,9 +342,56 @@ def _extract_archive(archive, destination, *, expected_archive_sha256, expected_
                 if (type(row.get("size")) is not int or row["size"] < 0 or row["size"] != info.file_size
                         or type(row.get("mode")) is not int or row["mode"] not in {0o400, 0o444, 0o600, 0o644, 0o700, 0o755}):
                     raise ValueError("Archive member size or mode differs from its inventory")
+        yield package, value, wanted
+
+
+def validate_archive(archive, *, expected_archive_sha256, expected_sha256, target,
+                     check_cancelled=None):
+    """Verify every sealed member without creating a second unpacked payload.
+
+    Container producers embed the unchanged ZIP. They need its full byte and
+    inventory checks, not a temporary runnable installation or its path limits.
+    """
+    with _selected_archive(archive, expected_archive_sha256=expected_archive_sha256,
+                           expected_sha256=expected_sha256, target=target,
+                           check_cancelled=check_cancelled) as (package, value, wanted):
+        for name, row in wanted.items():
+            digest, size = hashlib.sha256(), 0
+            with package.open(name) as incoming:
+                while True:
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    chunk = incoming.read(1024 * 1024)
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > row["size"]:
+                        raise ValueError("Archive member exceeds its declared size")
+                    digest.update(chunk)
+            if size != row["size"] or digest.hexdigest() != row["sha256"]:
+                raise ValueError("Bundle file differs from its release inventory")
+    return value
+
+
+def _extract_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
+                     check_cancelled=None):
+    """Extract selected members; the caller verifies the completed payload before use.
+
+    Composition adds the application before that verification. Keeping extraction
+    here lets both callers enforce the same archive/path limits without hashing
+    every runtime member once before composition and again immediately afterward.
+    """
+    destination = Path(destination).absolute()
+    with _selected_archive(archive, expected_archive_sha256=expected_archive_sha256,
+                           expected_sha256=expected_sha256, target=target,
+                           check_cancelled=check_cancelled) as (package, value, wanted):
+        if destination.parent.resolve() != destination.parent:
+            raise ValueError("Staging parent cannot contain links")
         destination.mkdir(mode=0o700)
         try:
-            for info in entries:
+            for info in package.infolist():
                 if check_cancelled is not None:
                     check_cancelled()
                 path = destination / _path(info.filename)

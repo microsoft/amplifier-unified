@@ -159,6 +159,86 @@ def test_sealed_archive_stages_identical_payload_without_executing(tmp_path):
     assert bundles.validate_bundle(tmp_path / "stage", expected_sha256=digest) == value
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_archive_verification_streams_long_members_without_extracting(tmp_path, monkeypatch, changed):
+    # The actual complete Windows source member exceeded MAX_PATH only after
+    # adding the producer's temporary verification directory. No such directory
+    # is needed to verify an unchanged ZIP that the container embeds verbatim.
+    name = ("runtime/sources/38b8b20e92cb538971d57740/.amplifier/evaluations/tasks/"
+            "01-evaluate-amplifier-bundle/workspace/amplifier-bundle-crusty-reminder/"
+            "modules/hooks-crusty-reminder/amplifier_module_hooks_crusty_reminder/__init__.py")
+    source, value, _ = fixture_bundle(tmp_path)
+    body = b"a" * (2 * 1024 * 1024) + b"last chunk"
+    value["files"].append({"path": name, "size": len(body), "mode": 0o644,
+                           "sha256": hashlib.sha256(body).hexdigest()})
+    raw = json.dumps(value).encode()
+    archive = tmp_path / "host.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr(bundles.MANIFEST, raw)
+        package.write(source / value["python"], value["python"])
+        package.writestr(name, body[:-1] + b"!" if changed else body)
+    before = set(tmp_path.rglob("*"))
+    monkeypatch.setattr(bundles, "_stage_directory", lambda *a: pytest.fail("verification must not extract"))
+    args = dict(expected_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
+                expected_sha256=hashlib.sha256(raw).hexdigest(), target=value["target"])
+    if changed:
+        with pytest.raises(ValueError, match="differs from its release inventory"):
+            bundles.validate_archive(archive, **args)
+    else:
+        assert bundles.validate_archive(archive, **args) == value
+    assert set(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.parametrize("failure", ["hash", "manifest", "target", "extra", "link", "parent"])
+def test_archive_verification_keeps_identity_inventory_and_kind_checks(tmp_path, failure):
+    source, value, digest = fixture_bundle(tmp_path)
+    archive = tmp_path / "host.zip"
+    if failure == "parent":
+        value["files"].append({"path": "python", "size": 1, "mode": 0o644,
+                               "sha256": hashlib.sha256(b"x").hexdigest()})
+        (source / bundles.MANIFEST).write_text(json.dumps(value))
+        digest = bundles.manifest_digest(source)
+    extras = [("extra", b"x")] if failure == "extra" else [("python", b"x")] if failure == "parent" else []
+    archive_hash = archive_bundle(source, archive, extras)
+    if failure == "link":
+        with zipfile.ZipFile(archive, "w") as package:
+            package.write(source / bundles.MANIFEST, bundles.MANIFEST)
+            info = zipfile.ZipInfo(value["python"])
+            info.external_attr = (stat.S_IFLNK | 0o755) << 16
+            package.writestr(info, (source / value["python"]).read_bytes())
+        archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+    with pytest.raises(ValueError):
+        bundles.validate_archive(archive,
+            expected_archive_sha256="0" * 64 if failure == "hash" else archive_hash,
+            expected_sha256="0" * 64 if failure == "manifest" else digest,
+            target="windows-x86_64" if failure == "target" else value["target"])
+
+
+def test_archive_stream_cancellation_closes_current_member(tmp_path, monkeypatch):
+    source, value, digest = fixture_bundle(tmp_path)
+    archive = tmp_path / "host.zip"
+    archive_hash = archive_bundle(source, archive)
+    opened = []
+    original = zipfile.ZipFile.open
+
+    def open_member(package, name, *args, **kwargs):
+        stream = original(package, name, *args, **kwargs)
+        if name == value["python"]:
+            opened.append(stream)
+        return stream
+
+    def cancel():
+        if opened:
+            raise InterruptedError("cancelled during member verification")
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", open_member)
+    with pytest.raises(InterruptedError, match="member verification"):
+        bundles.validate_archive(archive, expected_archive_sha256=archive_hash,
+            expected_sha256=digest, target=value["target"], check_cancelled=cancel)
+    assert len(opened) == 1 and opened[0].closed
+    assert bundles._digest(archive) == archive_hash
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory permissions")
 @pytest.mark.parametrize("mask", [0o002, 0o000])
 @pytest.mark.parametrize("source_kind", ["bundle", "archive"])

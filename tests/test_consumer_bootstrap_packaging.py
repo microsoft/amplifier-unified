@@ -247,6 +247,9 @@ def complete_windows(tmp_path, request):
 
 @pytest.mark.parametrize('complete_windows', ['windows-x86_64', 'windows-aarch64'], indirect=True)
 def test_complete_inno_retains_exact_host_native_and_offline_prerequisite(complete_windows, monkeypatch):
+    from amplifier_web import consumer_bundles
+    monkeypatch.setattr(consumer_bundles, "_stage_directory",
+        lambda *args: pytest.fail("Container verification must not unpack another host"))
     args = complete_windows
     originals = {key: args[key].read_bytes() for key in ('archive', 'host_archive', 'prerequisite')}
     monkeypatch.setattr(inno.subprocess, 'run', lambda *a, **k: pytest.fail('Composition must not execute software'))

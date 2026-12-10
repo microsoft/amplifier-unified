@@ -10,7 +10,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +67,7 @@ def _desktop(client, client_manifest, prerequisite, prerequisite_manifest, outpu
 def _host(archive, host_archive, host_archive_sha256, host_manifest_sha256, output, target):
     """Verify the exact included ZIP, without executing its interpreter."""
     sys.path.insert(0, str(ROOT))
-    from amplifier_web.consumer_bundles import _regular, stage_archive
+    from amplifier_web.consumer_bundles import _regular, validate_archive
     with zipfile.ZipFile(archive) as package:
         for name in MODULES:
             member = f"amplifier_web/{name}.py"
@@ -78,9 +77,8 @@ def _host(archive, host_archive, host_archive_sha256, host_manifest_sha256, outp
     _regular(Path(host_archive))
     included = output / 'host.zip'
     shutil.copyfile(host_archive, included)
-    with tempfile.TemporaryDirectory(prefix='.verified-host-', dir=output) as temporary:
-        staged = stage_archive(included, Path(temporary) / 'payload',
-            expected_archive_sha256=host_archive_sha256, expected_sha256=host_manifest_sha256, target=target)
+    staged = validate_archive(included, expected_archive_sha256=host_archive_sha256,
+                              expected_sha256=host_manifest_sha256, target=target)
     return {'version': staged['version'], 'source': staged['source'], 'target': target,
             'sha256': host_archive_sha256, 'manifestSha256': host_manifest_sha256}
 
