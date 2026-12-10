@@ -479,17 +479,18 @@ async def test_content_owner_binding_and_unchanged_admission_hash_budget(tmp_pat
     assert len(reads) == 1  # Metadata witnesses remain checked on every admission.
 
 
-@pytest.mark.parametrize("fault", ["missing-remote", "namespace-escape", "executable"])
+@pytest.mark.parametrize("fault", ["missing-remote", "missing-remote-root", "namespace-escape", "executable"])
 async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closure(
         tmp_path, no_source_preparation, fault):
     from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
     from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.modules.activator import ModuleActivationError
     from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
     payload, uri = bundle(tmp_path)
     runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
     config, root = content_fixture(tmp_path, runtime, uri)
-    if fault == "missing-remote":
-        (root / "part-3.yaml").write_text(
+    if fault in {"missing-remote", "missing-remote-root"}:
+        (root / ("part-3.yaml" if fault == "missing-remote" else "bundle.yaml")).write_text(
             "bundle: {name: absent}\nincludes:\n  - bundle: git+https://example.invalid/absent@main\n")
     elif fault == "namespace-escape":
         (root / "bundle.yaml").write_text("bundle: {name: escaped, namespace_root: '..'}\n")
@@ -506,8 +507,48 @@ async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closur
         with source_resolution_policy(selected.admit):
             loaded = await BundleRegistry(home=tmp_path / "registry", strict=True,
                                           persist=False, read_persisted=False).load(str(root))
-            with pytest.raises(SourceResolutionDenied):
+            with pytest.raises(ModuleActivationError) as failure:
                 await loaded.prepare(install_deps=False, strict=True, cache_dir=tmp_path / "absent")
+            assert isinstance(failure.value.__cause__, SourceResolutionDenied)
+
+
+async def test_valid_include_cycle_does_not_count_as_content_admission_denial(
+        tmp_path, no_source_preparation):
+    from amplifier_web.consumer_runtime import qualify_content
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    (root / "part-3.yaml").write_text(
+        "bundle: {name: circular-part}\nincludes:\n"
+        "  - bundle: extension:bundle.yaml\n"
+        f"  - bundle: {uri}\n")
+    selected = await qualify_content(runtime, config, "work", "chat")
+    assert len(selected.content) == 3
+    with source_resolution_policy(selected.admit):
+        loaded = await BundleRegistry(home=tmp_path / "cycle-registry", strict=True,
+                                      persist=False, read_persisted=False).load(str(root))
+        assert "packaged-example" in loaded.source_base_paths
+        assert {"external-0", "external-1"} <= set(loaded.source_base_paths)
+
+
+async def test_late_swallowed_content_denial_cannot_qualify_partial_selection(tmp_path, monkeypatch):
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    original = owner._bind_bundle_content
+    def late_reader(bundle, admit, roots):
+        original(bundle, admit, roots)
+        try:
+            admit("git+https://example.invalid/late-missing@main", base_path=root)
+        except SourceResolutionDenied:
+            pass  # A content reader's suppression cannot bless a partial result.
+    monkeypatch.setattr(owner, "_bind_bundle_content", late_reader)
+    with pytest.raises(owner.ContentRuntimeUnavailable):
+        await owner.qualify_content(runtime, config, "work", "chat")
 
 
 @pytest.mark.parametrize("selector", ["main", "pin", "wrong-pin", "missing-alias"])

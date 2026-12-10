@@ -201,7 +201,22 @@ async def check(home, payload, checksum):
                 "Configuration-only overrides were lost")
         require(selected.covers(filesystem["source"], base_path=fixture),
                 "Merged standard module is not base-covered")
-        prepared = await loaded.prepare(install_deps=False, strict=True, cache_dir=fixture / "absent-cache")
+        # Work declares the public loop selector; Unified owns the installed
+        # loop implementation. Raw Foundation preparation omits this mandatory
+        # host adaptation and would request an uncaptured @main alias instead
+        # of the selected installed package. Use the normal owners, not a new
+        # fixture alias or relaxed source/ref comparison.
+        from amplifier_web.host.session import live_plan, required_components, module_source, is_snapshot
+        from amplifier_web.host.components import prepare_bundle
+        adapted, _ = live_plan(loaded.to_mount_plan())
+        loaded.session = adapted["session"]
+        loaded.agents = adapted.get("agents", {})
+        components = required_components()
+        components.apply(loaded)
+        prepared = await prepare_bundle(
+            loaded, install_deps=False, strict=True, cache_dir=fixture / "absent-cache",
+            source_resolver=lambda module, source: module_source(
+                config, is_snapshot(loaded), module, source, components))
         module_path = prepared.resolver.resolve("tool-filesystem", filesystem["source"]).resolve()
         require(module_path.is_relative_to(payload), "Module activated outside base")
 

@@ -181,6 +181,7 @@ class _ContentDiscovery:
         self.runtime, self.config = runtime, config
         self.destination, self.check_cancelled = destination, check_cancelled
         self.rows, self.verified = [], {}
+        self.denied = False
 
     def capture(self, uri, root):
         target, digest = _content_snapshot(root, self.destination, self.config.home, self.check_cancelled)
@@ -190,6 +191,16 @@ class _ContentDiscovery:
         return row
 
     def admit(self, uri, *, base_path, purpose="source"):
+        # Foundation can wrap a failed nested include as BundleDependencyError,
+        # then classify that wrapper as a cycle and omit the include. An admission
+        # refusal is not a cycle and must not qualify the resulting partial plan.
+        try:
+            return self._admit(uri, base_path=base_path, purpose=purpose)
+        except Exception:
+            self.denied = True
+            raise
+
+    def _admit(self, uri, *, base_path, purpose):
         from amplifier_foundation.sources.policy import SourceResolutionDenied
         # Never treat corruption of a selected base source as custom content.
         if self.runtime.covers(uri, base_path=base_path):
@@ -301,6 +312,8 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
                 chosen = configured_bundle_reference(config, reference, registry.find)
                 if not runtime.covers(chosen, base_path=config.workspace):
                     loaded, _ = await load_configured_bundle(registry, config, reference)
+                    if policy.denied:
+                        raise ContentRuntimeUnavailable()
                     # Namespace/context readers access files directly, not the
                     # source resolver. Their resource roots must stay captured.
                     roots = [Path(row["root"]) for row in policy.rows]
@@ -310,6 +323,8 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
                         if not any(Path(path).resolve().is_relative_to(root) for root in roots):
                             raise ValueError("Extension namespace escaped its content")
                     _bind_bundle_content(loaded, policy.admit, roots)
+        if policy.denied:
+            raise ContentRuntimeUnavailable()
         # Do not share a mutable declaration list with the cached base runtime.
         rows = content_bindings(policy.rows, home=config.home, identity=identity)
         return replace(runtime, content=rows, _content_verified={})
