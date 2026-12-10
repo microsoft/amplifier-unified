@@ -26,7 +26,7 @@ _PERSISTENT = contextvars.ContextVar("amplifier_unified_persistent_child", defau
 _PREFERENCES_SOURCE = contextvars.ContextVar("amplifier_unified_preferences_source", default=None)
 _CALL_ROLE = contextvars.ContextVar("amplifier_unified_call_role", default=None)
 _SUBPROCESS_UNSUPPORTED = (
-    "Subprocess child sessions are not supported by Unified yet. "
+    "Subprocess child sessions are not supported by Amplifier yet. "
     "Use an in-process recipe step (omit spawn_mode: subprocess) or run this recipe in amplifier-app-cli."
 )
 

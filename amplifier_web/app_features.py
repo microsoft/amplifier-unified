@@ -42,7 +42,7 @@ def running_application(manager):
 
 def status(manager):
     if manager is None:
-        return {'supported': False, 'reason': 'Feature installation requires the managed Unified app updater.'}
+        return {'supported': False, 'reason': 'Feature installation requires the managed Amplifier app updater.'}
     from .app_updates import installed_extras, OPTIONAL_EXTRAS
     try:
         app = running_application(manager)

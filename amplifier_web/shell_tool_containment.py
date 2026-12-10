@@ -46,7 +46,7 @@ _REQUIRED = ("_get_windows_job_object", "_assign_to_windows_job")
 
 
 # One beginning for every message, so that a reader can find them all.
-MESSAGE = "Unified could not turn off the shell tool's own Windows job: "
+MESSAGE = "Amplifier could not turn off the shell tool's own Windows job: "
 
 
 def _say(detail):

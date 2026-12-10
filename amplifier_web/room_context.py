@@ -168,7 +168,7 @@ def setup_routes(app):
     from mcp.server import MCPServer
     from mcp.server.transport_security import TransportSecuritySettings
     owner = app['service'].room_context = RoomContext(app['service'])
-    mcp = MCPServer('Unified room context')
+    mcp = MCPServer('Amplifier room context')
 
     @mcp.tool(structured_output=True)
     async def conversation_read(before: str | None = None, limit: int = 20) -> dict[str, Any]:

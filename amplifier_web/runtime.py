@@ -2374,6 +2374,8 @@ class RuntimeManager:
                     # report a busy writer after the release boundary.
                     raise HandoffNotStartedError(busy.owner) from None
                 released_owner = {key: busy.owner[key] for key in ('hostname', 'app', 'pid', 'acquisition_id') if key in busy.owner}
+                # Foundation binds this label into the request's retry identity.
+                # Keep the wire value; ownership.py renders its product name.
                 result = await request_release(store, expected_owner=busy.owner, request_id=request_id, requester_app='Unified checkout handoff', timeout=30)
                 if result.status != 'released':
                     raise RuntimeError(f'Checkout handoff could not confirm saved writer release ({result.status}). {result.message}')

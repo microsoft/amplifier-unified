@@ -151,7 +151,7 @@ def test_missing_names_are_returned_and_reported_once(standin, capsys, has_tool)
     assert result == {"replaced": [NAMES[0], NAMES[2]], "missing": [NAMES[1]], "failed": []}
     error = capsys.readouterr().err
     assert error == (containment.MESSAGE + "missing _assign_to_windows_job\n" if has_tool else "")
-    assert containment.MESSAGE == "Unified could not turn off the shell tool's own Windows job: "
+    assert containment.MESSAGE == "Amplifier could not turn off the shell tool's own Windows job: "
     assert not hasattr(module, NAMES[1]) and not hasattr(module, NAMES[3])
 
 
@@ -391,5 +391,5 @@ def test_a_failed_guard_never_ends_a_worker(standin, monkeypatch, capsys, direct
     if fault == "install-and-stderr":
         assert stderr == ""
     else:
-        assert stderr == ("Unified could not turn off the shell tool's own Windows job: "
+        assert stderr == ("Amplifier could not turn off the shell tool's own Windows job: "
                           + ("ImportError" if fault == "import" else "OSError") + "\n")

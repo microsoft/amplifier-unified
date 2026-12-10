@@ -48,21 +48,47 @@ async def make_worker(tmp_path, monkeypatch, checkpoint):
     return worker, events
 
 
+@pytest.mark.parametrize(("requester", "display"), [
+    ("Amplifier CLI", "Amplifier CLI"),
+    ("Unified checkout handoff", "Amplifier checkout handoff"),
+    ("My Unified client", "My Unified client"),
+])
 async def test_unified_failed_save_retains_lock_and_blocks_more_input(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, requester, display
 ):
     monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "locks"))
     worker, events = await make_worker(
         tmp_path, monkeypatch, AsyncMock(side_effect=OSError("full disk"))
     )
+    requests = []
+    prepare = worker.ownership.registration.prepare_release
+
+    async def record_request(request):
+        requests.append(request)
+        return await prepare(request)
+
+    worker.ownership.registration.prepare_release = record_request
     try:
+        expected_owner = worker.shared_handle.owner
         result = await request_release(
             worker.shared_store,
-            expected_owner=worker.shared_handle.owner,
+            expected_owner=expected_owner,
             request_id="takeover",
-            requester_app="Amplifier CLI",
+            requester_app=requester,
         )
         assert result.status == "cannot_release"
+        assert requests[0].requester_app == requester
+        assert [(event["status"], event["source"]) for event in events
+                if event.get("type") == "runtime.ownership"] == [
+            ("yielding", display), ("yield-failed", display),
+        ]
+        # Display names must not change Foundation's retained retry identity or
+        # cause the failed save to run again for the same request.
+        replay = await request_release(
+            worker.shared_store, expected_owner=expected_owner,
+            request_id="takeover", requester_app=requester,
+        )
+        assert replay == result and len(requests) == 1
         assert worker.shared_handle.active
         await worker.command({"op": "send", "id": "late", "text": "must not run"})
         assert events[-1]["code"] == "session_busy"
@@ -72,6 +98,35 @@ async def test_unified_failed_save_retains_lock_and_blocks_more_input(
     finally:
         await worker.ownership.registration.close()
         worker.shared_handle.release()
+
+
+@pytest.mark.parametrize(("requester", "display"), [
+    ("Unified checkout handoff", "Amplifier checkout handoff"),
+    ("My Unified client", "My Unified client"),
+])
+async def test_handoff_display_name_preserves_release_identity(
+    tmp_path, monkeypatch, requester, display
+):
+    monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "locks"))
+    worker, events = await make_worker(tmp_path, monkeypatch, AsyncMock())
+    held = worker.shared_handle
+    try:
+        result = await request_release(
+            worker.shared_store, expected_owner=held.owner,
+            request_id="checkout", requester_app=requester,
+        )
+        assert result.status == "released"
+        await asyncio.wait_for(worker.shutdown.wait(), 1)
+        assert not held.active and worker.shared_handle is None
+        assert [(event["status"], event["source"]) for event in events
+                if event.get("type") == "runtime.ownership"] == [
+            ("yielding", display), ("yielded", display),
+        ]
+        assert worker.ownership.registration.records["checkout"]["fingerprint"][0] == requester
+    finally:
+        await worker.ownership.registration.close()
+        if held.active:
+            held.release()
 
 
 async def test_cli_unified_cli_preserves_native_history_and_fences_old_worker(

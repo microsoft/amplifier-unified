@@ -55,7 +55,7 @@ def catalog(home, workspaces, sessions=(), installation=None):
     add(home, 'other', 'Other application data')
     # Exclude CLI configuration from any workspace that contains the CLI home.
     add(amplifier_home(), None, 'CLI configuration')
-    add(amplifier_home() / 'projects', 'sessions', 'Shared CLI and Unified history', historyRoot=True)
+    add(amplifier_home() / 'projects', 'sessions', 'Shared CLI and Amplifier history', historyRoot=True)
     for name, category, label in (
         ('workspaces', 'workspaces', 'Other app-managed workspace files'),
         ('chats', 'sessions', 'Other managed chat files'),

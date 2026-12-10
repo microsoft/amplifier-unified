@@ -39,7 +39,7 @@ def test_default_is_visible_without_writing_settings(tmp_path):
     rows = BundleManager.entries(config.settings)
     assert [row["uri"] for row in rows] == list(EXPECTED_DEFAULTS)
     assert [row["name"] for row in rows] == [
-        "Unified shell", "Image generation",
+        "Amplifier shell", "Image generation",
         "Context intelligence", "Model routing",
     ]
     assert all(row["enabled"] for row in rows)
