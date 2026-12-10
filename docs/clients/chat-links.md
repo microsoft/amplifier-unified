@@ -46,6 +46,15 @@ Browsers without this API retain ordinary URL navigation. Existing installations
 may need their browser to refresh the installed manifest before the launch mode
 changes.
 
+Native chat activation follows the same warm-handoff rule. Reuse the most recently
+active work window currently showing the captured saved connection, and deliver
+the chat link to that window's existing receiver without reloading its document.
+Match the registration and its account/host binding, not just a server address or
+a cached computer page hidden behind another computer. If no work window matches,
+open one with the ordinary chat URL. Explicit **New Window** remains independent;
+dedicated Settings and recovery windows are not chat-activation destinations.
+Native URL delivery adds no command, credential or service-control authority.
+
 Implementation reference: [Chromium Launch Handler API](https://developer.chrome.com/docs/web-platform/launch-handler).
 The DTU browser test covers two warm launches, document preservation, exact target,
 independent windows, failed warm launches with explicit retry, retained composer
