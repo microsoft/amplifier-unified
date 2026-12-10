@@ -92,13 +92,24 @@ def bind(value, payload, *, advancing=False):
     if prior and (value['id'] != prior['id'] or value['generation'] < prior['generation']
                   or not advancing and value['generation'] != prior['generation']):
         raise ValueError('The Sandbox generation changed. Inspect its exact retained owner.')
-    return {key: value.get(key) for key in (
+    binding = {key: value.get(key) for key in (
         'id', 'operation_id', 'owner', 'generation', 'baseline_id', 'baseline_revision',
         'retention', 'network', 'profile', 'state', 'pending_action')}
+    prefix = value.get('connection', {}).get('engine_prefix')
+    if prefix is not None:
+        if (not isinstance(prefix, str) or not Path(prefix).is_absolute()
+                or '..' in Path(prefix).parts or '\x00' in prefix):
+            raise ValueError('The Sandbox engine dependency is invalid.')
+        binding['enginePrefix'] = prefix
+    return binding
 
 
-def result(value, payload, *, advancing=False):
+def result(value, payload, *, advancing=False, inspected=False):
     binding = bind(value, payload, advancing=advancing)
+    if inspected:
+        # Only public inspection projects the actual dependency. Raw lifecycle
+        # results may omit it even when a stopped guest still needs its tools.
+        binding.setdefault('enginePrefix', None)
     ready = value.get('connection', {}).get('readiness')
     return {'ok': value.get('state') not in {'creating', 'starting', 'failed', 'unknown'}
             and not value.get('pending_action'),
@@ -131,7 +142,9 @@ def execute_call(payload, lib):
         value = plain(lib.acquire(selected['baselineId'], payload['operationId'], owner,
             revision=selected['baselineRevision'], retention=selected['retention'],
             network=selected['network'], profile=selected['profile'], state_root=state))
-        return result(value, payload)
+        binding = bind(value, payload)
+        observed = plain(lib.inspect(binding['id'], state_root=state))
+        return result(observed, {**payload, 'sandboxBinding': binding}, inspected=True)
     if not prior:
         if action != 'reconcile':
             return refusal('sandbox_identity_unconfirmed', 'Inspect the original Sandbox creation before another operation.')
@@ -144,14 +157,14 @@ def execute_call(payload, lib):
         if len(matched) != 1:
             return {'ok': False, 'status': 'unknown', 'code': 'sandbox_identity_unconfirmed',
                     'message': 'The original creation has no unique observed identity. Nothing was recreated or released.'}
-        return result(matched[0], payload)
+        return result(matched[0], payload, inspected=True)
     value = plain(lib.inspect(prior['id'], state_root=state))
     try:
         bound = bind(value, payload, advancing=action == 'reconcile')
     except ValueError as exc:
         return refusal('sandbox_identity_changed', str(exc))
     if action in {'read', 'reconcile'}:
-        return result(value, payload, advancing=action == 'reconcile')
+        return result(value, payload, advancing=action == 'reconcile', inspected=True)
     if value.get('pending_action') or value.get('state') in {'creating', 'starting', 'failed', 'unknown'}:
         return refusal('sandbox_operation_unsettled', 'Sandbox has an unresolved operation. Inspect it through its existing recovery controls; no operation was repeated.')
     if action == 'execute':

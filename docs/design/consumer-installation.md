@@ -47,6 +47,14 @@ the upstream macOS Hypervisor entitlement. These package checks do not establish
 guest readiness, hardware acceleration or supported minimum OS versions; those
 remain actual platform qualification outcomes.
 
+The existing environment resource ledger retains the exact included engine
+prefix before a guest starts. Public Sandbox inspection supplies the actual
+dependency; an uncertain result keeps the original reference. Stopping a guest
+keeps its engine, and confirmed removal releases it. Application housekeeping
+reads that ledger without initializing Sandbox and protects referenced runtimes
+through its existing snapshot checks. App updates do not switch an existing
+guest's engine or add another retention store.
+
 Complete native and shell installations carry the selected frozen Reach archive
 in their qualified runtime. The application/runtime contract binds that selection;
 the existing bootstrap extracts the local archive into its ordinary cache. Missing

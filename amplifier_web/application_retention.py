@@ -324,6 +324,11 @@ def references(home, workspaces, paths):
     match(processes)
     snapshot = reference_snapshot(home, workspaces, process_text=processes, on_text=inspect,
                                   include_effective=True, include_execution=True)
+    from .sandbox_environments import retained_engine_references
+    engines = retained_engine_references(home)
+    for prefix in engines['prefixes']:
+        match(prefix)
+    snapshot['witnesses'].extend(engines['witnesses'])
     return {**snapshot, 'protected': sorted(protected)}
 
 

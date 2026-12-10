@@ -70,6 +70,90 @@ async def test_ordinary_lifecycle_same_owner_duplicate_and_no_source_copy(app, b
     assert owner.get(app.data_dir, scope(app)['sessionId'], row['id'])['status'] == 'retired'
 
 
+async def test_stopped_engine_reference_releases_only_after_confirmed_removal(app, backend, monkeypatch):
+    from amplifier_web import application_retention as applications
+    from amplifier_web import runtime_environment_retention as retention
+    from amplifier_web.sandbox_environments import retained_engine_references
+    old = str(app.data_dir / 'applications/old')
+    unrelated = str(app.data_dir / 'applications/other')
+    prefix = old + '/runtime/sandbox'
+    monkeypatch.setattr(applications, 'process_text', lambda: '')
+    backend.lib.value['connection']['engine_prefix'] = prefix
+    first = await start(app)
+    snapshot = applications.references(app.data_dir, [], [old, unrelated])
+    assert snapshot['protected'] == [old]
+    stopped = await act(app, first['resource'], 'stop', 'stop-engine')
+    assert not retention.references_unchanged(snapshot)
+    # The SDK's raw stop result has no engine projection; it is not release proof.
+    assert retained_engine_references(app.data_dir)['prefixes'] == [prefix]
+    assert applications.references(app.data_dir, [], [old, unrelated])['protected'] == [old]
+    await act(app, stopped['resource'], 'remove', 'remove-engine')
+    assert retained_engine_references(app.data_dir)['prefixes'] == []
+    assert applications.references(app.data_dir, [], [old, unrelated])['protected'] == []
+
+
+async def test_lost_acquire_result_keeps_pre_recorded_engine_dependency(app, backend, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    prefix = str(app.data_dir / 'applications/old/runtime/sandbox')
+    backend.config.pop('installationId')
+    backend.config.pop('commit')
+    backend.config.pop('python')
+    backend.config['sandboxPackage'] = worker.included_contract()
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: prefix)
+    def interrupted(config, home, row, action, args):
+        assert row['sandboxEnginePrefix'] == prefix
+        assert sandbox.retained_engine_references(home)['prefixes'] == [prefix]
+        raise RuntimeError('lost acquire result')
+    monkeypatch.setattr(owner, 'invoke', interrupted)
+    result = await start(app)
+    assert result['request']['state'] == 'outcome_unknown'
+    assert sandbox.retained_engine_references(app.data_dir)['prefixes'] == [prefix]
+
+
+@pytest.mark.parametrize('readback', ['unavailable', 'installed-tools'])
+async def test_acquire_dependency_is_released_only_by_confirmed_public_inspection(app, backend, monkeypatch, readback):
+    prefix = str(app.data_dir / 'applications/old/runtime/sandbox')
+    for field in ('installationId', 'commit', 'python'):
+        backend.config.pop(field)
+    backend.config['sandboxPackage'] = worker.included_contract()
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home: prefix)
+    if readback == 'unavailable':
+        def lost(*args, **kwargs):
+            raise OSError('inspection interrupted after acquisition')
+        monkeypatch.setattr(backend.lib, 'inspect', lost)
+    result = await start(app)
+    assert [call[0] for call in backend.lib.calls].count('acquire') == 1
+    if readback == 'unavailable':
+        assert result['request']['state'] == 'outcome_unknown'
+        assert sandbox.retained_engine_references(app.data_dir)['prefixes'] == [prefix]
+    else:
+        assert result['request']['state'] == 'completed'
+        assert sandbox.retained_engine_references(app.data_dir)['prefixes'] == []
+
+
+def test_worker_engine_prefix_comes_from_serving_runtime_not_environment(tmp_path, monkeypatch):
+    from amplifier_web import consumer_updates, sandbox_environments as sandbox
+    prefix = tmp_path / 'runtime/sandbox'
+    prefix.mkdir(parents=True)
+    runtime = SimpleNamespace(folder=tmp_path, manifest={'build_inputs': {
+        'sandbox_engines': {'path': 'runtime/sandbox'}}})
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: runtime)
+    monkeypatch.setenv('SANDBOX_COMPUTER_ENGINE_PREFIX', '/foreign/input')
+    assert sandbox.engine_environment() == {'SANDBOX_COMPUTER_ENGINE_PREFIX': str(prefix)}
+    assert sandbox.engine_environment(row={'sandboxEnginePrefix': '/older/runtime/sandbox'}) == {
+        'SANDBOX_COMPUTER_ENGINE_PREFIX': '/older/runtime/sandbox'}
+    assert sandbox.engine_environment(row={'sandboxEnginePrefix': None}) == {}
+
+
+def test_engine_reference_read_does_not_initialize_sdk_or_resource_ledger(tmp_path, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    import sys
+    monkeypatch.setitem(sys.modules, 'sandbox_computer', None)
+    original = list(tmp_path.iterdir())
+    assert sandbox.retained_engine_references(tmp_path)['prefixes'] == []
+    assert list(tmp_path.iterdir()) == original
+
+
 async def test_stale_revision_foreign_owner_and_wrong_backend_arguments_do_not_execute(app, backend):
     row = (await start(app))['resource']
     with pytest.raises(AppError, match='changed'):
@@ -348,7 +432,8 @@ def test_included_saved_instance_uses_current_app_without_an_old_runtime_depende
     assert configs.resolve(app, {'backendKey': identity, 'backendConfigRetained': True}, None) == original
     assert sandbox.interpreter(resolved) == '/app/next/bin/python'
     result = worker.execute_call(request, lib)
-    assert result['status'] == 'stopped' and result['sandbox'] == request['sandboxBinding']
+    assert result['status'] == 'stopped'
+    assert result['sandbox'] == {**request['sandboxBinding'], 'enginePrefix': None}
     assert [call[0] for call in lib.calls] == ['inspect'] and receipt.read_bytes() == before
 
 

@@ -539,6 +539,8 @@ def invoke(config, home, row, action, args, *, _qualification=False,
                 if runtime is not None:
                     payload['runtimeWorkdir'] = runtime
         environment = {'PATH': os.defpath, 'HOME': str(folder), 'LANG': 'C.UTF-8'}
+        if config.get('backend') == 'sandbox' and 'sandboxPackage' in config:
+            environment.update(sandbox_provider.engine_environment(home, row=row))
         python = sandbox_provider.interpreter(config) if config.get('backend') == 'sandbox' else config['python']
         command = [python, '-I', '-B', str(helper)]
         if cleanup:

@@ -30,7 +30,9 @@ class Library:
 
     def acquire(self, *args, **kwargs):
         self.calls.append(('acquire', args, kwargs))
-        return deepcopy(self.value)
+        value = deepcopy(self.value)
+        value['connection'].pop('engine_prefix', None)  # Public inspect owns this projection.
+        return value
 
     def inspect(self, *args, **kwargs):
         self.calls.append(('inspect', args, kwargs))
@@ -48,7 +50,9 @@ class Library:
         self.calls.append(('lifecycle', (identity, action, owner), kwargs))
         self.value.update(generation=self.value['generation'] + 1,
                           state='stopped' if action == 'stop' else 'destroyed')
-        return deepcopy(self.value)
+        value = deepcopy(self.value)
+        value['connection'].pop('engine_prefix', None)
+        return value
 
 
 def owned(lib, action):
@@ -67,6 +71,25 @@ def test_create_pins_public_baseline_operation_owner_and_reports_only_observed_r
     assert result['readiness'] == {'guestAgentObserved': True, 'displayChannelObserved': False,
                                  'osReady': False, 'applicationReady': False, 'sourceCopied': False}
     assert 'connection' not in result['sandbox']
+
+
+def test_acquire_observes_actual_engine_dependency_without_repeating_effect():
+    lib = Library()
+    lib.value['connection']['engine_prefix'] = '/owned/older-runtime/runtime/sandbox'
+    result = worker.execute_call(payload(), lib)
+    assert result['sandbox']['enginePrefix'] == '/owned/older-runtime/runtime/sandbox'
+    assert [call[0] for call in lib.calls] == ['acquire', 'inspect']
+    assert 'private_socket' not in result['sandbox']
+
+
+@pytest.mark.parametrize('change', [{'id': 'replacement'}, {'generation': 3}])
+def test_acquire_readback_cannot_bind_a_different_guest_or_generation(change):
+    lib = Library()
+    original = lib.inspect
+    lib.inspect = lambda *args, **kwargs: {**original(*args, **kwargs), **change}
+    with pytest.raises(ValueError, match='generation changed'):
+        worker.execute_call(payload(), lib)
+    assert [call[0] for call in lib.calls] == ['acquire', 'inspect']
 
 
 @pytest.mark.parametrize('field,value', [('owner', 'other'), ('operation_id', 'other'),

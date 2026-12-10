@@ -13,11 +13,79 @@ import re
 import stat
 import sys
 import subprocess
+import sqlite3
+from contextlib import closing
 
 from filelock import FileLock, Timeout as LockTimeout
 
 REPOSITORY = 'https://github.com/bkrabach/amplifier-smart-tool-sandbox'
 FIELDS = {'stateRoot', 'baselineId', 'baselineRevision', 'name', 'location', 'retention', 'network', 'profile'}
+
+
+def engine_prefix(home=None):
+    """Use only the serving install's verified immutable engine component."""
+    from .consumer_updates import running_runtime
+    runtime = running_runtime(home)
+    if runtime is None:
+        return None  # Source installations can use an existing complete tool set.
+    included = runtime.manifest['build_inputs'].get('sandbox_engines')
+    if included is None:
+        return None  # Earlier immutable runtimes do not contain engines.
+    if not isinstance(included, dict) or included.get('path') != 'runtime/sandbox':
+        raise ValueError('The included Sandbox engine binding is invalid. Repair Amplifier.')
+    prefix = runtime.folder / 'runtime/sandbox'
+    if prefix.is_symlink() or not prefix.is_dir():
+        raise ValueError('The included Sandbox engine is missing. Repair Amplifier.')
+    return str(prefix)
+
+
+def engine_environment(home=None, *, row=None):
+    # A started guest keeps its original engine even after the app updates.
+    # The SDK validates that saved engine; this is not a new selection owner.
+    prefix = (row['sandboxEnginePrefix'] if row and 'sandboxEnginePrefix' in row
+              else engine_prefix(home))
+    return {'SANDBOX_COMPUTER_ENGINE_PREFIX': prefix} if prefix else {}
+
+
+def retained_engine_references(home):
+    """Read our existing resource ledger, without initializing the Sandbox SDK.
+
+    The candidate prefix is saved before acquisition and retained on unknown
+    outcomes. A successful SDK result replaces it with its actual dependency.
+    Normal Stop keeps it; only confirmed removal releases it.
+    """
+    from .runtime_environment_retention import stat_witness, references_unchanged
+    folder = Path(home) / 'workspace-resources'
+    path = folder / 'reservations.sqlite3'
+    snapshot = {'witnesses': [(str(p), stat_witness(p)) for p in (
+        folder, path, path.with_name(path.name + '-wal'), path.with_name(path.name + '-journal'))]}
+    prefixes = set()
+    if path.exists():
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError('The resource ledger is unavailable; included engines are retained.')
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0)) as db:
+            # Stream existing bodies one at a time. The maintenance subprocess
+            # bounds total work; old chats do not create a new cleanup threshold.
+            rows = db.execute("SELECT CASE WHEN length(body) <= 1048576 THEN body END "
+                              "FROM allocations WHERE status != 'retired'")
+            for (raw,) in rows:
+                if raw is None:
+                    raise ValueError('A retained resource record exceeds its read bound.')
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    raise ValueError('A retained resource record is invalid.')
+                if row.get('backendType') != 'sandbox':
+                    continue
+                prefix = row.get('sandboxEnginePrefix')
+                if prefix is None:
+                    continue
+                if (not isinstance(prefix, str) or not Path(prefix).is_absolute()
+                        or '..' in Path(prefix).parts or '\x00' in prefix):
+                    raise ValueError('A retained Sandbox engine dependency is invalid.')
+                prefixes.add(prefix)
+    if not references_unchanged(snapshot):
+        raise ValueError('Sandbox engine references changed during inspection.')
+    return {**snapshot, 'prefixes': sorted(prefixes)}
 
 
 def package_contract(value):
@@ -49,6 +117,7 @@ def check_setup(state_root=None):
         return native_call({'action': 'setup-check', 'stateRoot': state_root,
                             'sandboxPackage': included_contract()})
     environment = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'}
+    environment.update(engine_environment())
     if 'XDG_STATE_HOME' in os.environ:
         environment['XDG_STATE_HOME'] = os.environ['XDG_STATE_HOME']
     process = subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_environment_worker.py'))],
@@ -219,6 +288,9 @@ def project(home, row, request):
         changes['lastOperation'] = request
     if result.get('sandbox'):
         changes['sandboxBinding'] = result['sandbox']
+        prefix = result['sandbox'].get('enginePrefix')
+        if prefix is not None or result.get('ok') and 'enginePrefix' in result['sandbox']:
+            changes['sandboxEnginePrefix'] = prefix
     if result.get('readiness'):
         changes['sandboxReadiness'] = result['readiness']
     if request['state'] == 'outcome_unknown' and request['action'] == 'workspace.environments.execute':
@@ -281,7 +353,10 @@ def effect(app, row, action, args, config, request, admit):
             result = {'ok': True, 'status': 'removed',
                       'message': 'No guest was admitted. Its local operation receipts are retained.'}
         else:
-            row = owner.save(home, row, pendingRequest=request['requestId'], backendAdmitted=True)
+            candidate = ({'sandboxEnginePrefix': engine_prefix(home)}
+                         if action == 'start' and 'sandboxPackage' in config and os.name == 'posix'
+                         and 'sandboxEnginePrefix' not in row else {})
+            row = owner.save(home, row, pendingRequest=request['requestId'], backendAdmitted=True, **candidate)
             dispatched = True
             result = owner.invoke(config, home, row, action, args)
         state = ('completed' if result.get('ok') else 'failed' if result.get('effectAdmitted') is False
