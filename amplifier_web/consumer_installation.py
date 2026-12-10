@@ -630,6 +630,18 @@ def launch(root, args):
     # The existing service installer records this stable public command rather
     # than a previous uv installation found elsewhere on the person's PATH.
     os.environ["PATH"] = os.pathsep.join((str(root / "bin"), os.environ.get("PATH", "")))
+    if args and args[0] == "--consumer-local-browser-trust":
+        if len(args) != 4:
+            raise ValueError("Choose this installation's local address and certificate fingerprints.")
+        import asyncio
+        from .consumer_setup_operations import request
+        # The installed owner derives the folders; the native viewer supplies
+        # only public connection identities. This observes, never grants trust.
+        result = asyncio.run(request({"schemaVersion": 1, "action": "local-browser-trust",
+            "root": str(root), "home": str(home), "origin": args[1],
+            "caFingerprint": args[2], "leafFingerprint": args[3]}))
+        print(json.dumps(result, sort_keys=True))
+        return
     if args and args[0] == "--consumer-computer-setup":
         if len(args) != 2:
             raise ValueError("Choose the saved local computer setup request.")

@@ -203,3 +203,47 @@ def test_stable_launcher_enters_only_closed_private_handler(completed, monkeypat
     monkeypatch.setattr(installation.sys, "prefix", str(item.root.parent))
     with pytest.raises(ValueError, match="installation's launcher"):
         installation.launch(item.root, ["--consumer-computer-setup", "/owned/request.json"])
+
+
+@pytest.mark.parametrize("fault", [None, "foreign-origin", "changed-leaf", "wrong-service"])
+def test_installed_launcher_observes_local_certificates_without_granting_trust(
+        completed, monkeypatch, capsys, fault):
+    from amplifier_web import consumer_setup
+    from test_consumer_local_browser_trust import material_request, snapshot
+    item = completed
+    value = installation.record(item.home)
+    monkeypatch.setattr(installation.sys, "prefix", value["bootstrap"])
+    monkeypatch.setattr(installation, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    selected = material_request(item.home)
+    calls = []
+    async def observe(launcher):
+        calls.append(launcher)
+        return {"schemaVersion": 1, "ok": True, "root": str(item.root),
+                "home": str(item.home), "launcher": launcher,
+                "network": value["network"],
+                "service": {"registered": True, "ready": True, "health": {"ok": fault != "wrong-service"}}}
+    monkeypatch.setattr(consumer_setup, "_observe", observe)
+    if fault == "foreign-origin":
+        selected["origin"] = "https://other.example:8941"
+    if fault == "changed-leaf":
+        selected["leafFingerprint"] = ":".join(["00"] * 32)
+    args = ["--consumer-local-browser-trust", selected["origin"],
+            selected["caFingerprint"], selected["leafFingerprint"]]
+    before = snapshot(item.root)
+    installation.launch(item.root, args)
+    result = json.loads(capsys.readouterr().out)
+    assert result["action"] == "local-browser-trust"
+    assert result["ok"] is (fault is None) and result["trust"] == "not_requested"
+    if fault is None:
+        assert result["root"] == str(item.root) and result["home"] == str(item.home)
+        assert all(result[key] == selected[key] for key in selected)
+    assert calls == ([value["launcher"]] if fault in (None, "wrong-service") else [])
+    assert "PRIVATE KEY" not in json.dumps(result)
+    assert snapshot(item.root) == before
+    with pytest.raises(ValueError, match="local address and certificate fingerprints"):
+        installation.launch(item.root, [*args, "--start"])
+    monkeypatch.setattr(installation.sys, "prefix", str(item.root.parent))
+    with pytest.raises(ValueError, match="installation's launcher"):
+        installation.launch(item.root, args)
+    assert snapshot(item.root) == before
