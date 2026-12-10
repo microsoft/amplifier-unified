@@ -93,7 +93,7 @@ def sandbox_definitions(schema, string):
 def sandbox_snapshot(app, operation_id=None):
     from .sandbox_environments import installed_package
     package = installed_package()
-    if os.name != 'posix':
+    if os.name not in {'posix', 'nt'}:
         return {'supported': False, 'package': package, 'selected': None, 'operation': None,
                 'reason': 'Sandbox task integration on native Windows is not qualified yet.'}
     config = read_json(Path(app.data_dir) / 'test-environments.json')
@@ -180,7 +180,10 @@ async def _run_sandbox_settings(app, record, lock, authority):
             app.configuration_authority.check(authority)
             record.update(state='running', updatedAt=time.time())
             write_json(path, record)
-        inspection = await settled_thread(sandbox.check_setup, record['stateRoot'])
+        state_root = record['stateRoot']
+        if os.name == 'nt' and state_root is None:
+            state_root = str(root(app) / 'windows-sandbox')
+        inspection = await settled_thread(sandbox.check_setup, state_root)
         async with app.lock:
             app.configuration_authority.check(authority)
             record['inspection'] = inspection
@@ -188,11 +191,14 @@ async def _run_sandbox_settings(app, record, lock, authority):
             if selected:
                 current = next((item for item in inspection['choices'] if item['id'] == selected['id']), None)
                 if not current or not current['available'] or current['token'] != selected['token']:
-                    raise ValueError('The starting image or its prerequisites changed. Check availability and choose again.')
-                config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(),
-                          'sandbox': {'stateRoot': inspection['stateRoot'], 'baselineId': current['baselineId'],
+                    subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'starting image'
+                    raise ValueError(f'The {subject} or its prerequisites changed. Check availability and choose again.')
+                settings = ({**current['settings'], 'stateRoot': inspection['stateRoot']}
+                            if current.get('settings', {}).get('kind') == 'windows-desktop' else
+                            {'stateRoot': inspection['stateRoot'], 'baselineId': current['baselineId'],
                                       'baselineRevision': current['baselineRevision'], 'name': current['label'][:120],
-                                      'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'}}
+                                      'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'})
+                config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
                 sandbox.validate_configuration(app, config)
                 if read_json(Path(app.data_dir) / 'test-environments.json') != record['priorConfiguration']:
                     raise ValueError('Another environment was selected. Its settings were kept.')
@@ -200,8 +206,12 @@ async def _run_sandbox_settings(app, record, lock, authority):
                 record['phase'] = 'saving'
                 write_json(path, record)
                 write_json(Path(app.data_dir) / 'test-environments.json', config)
-            record.update(state='completed', detail=('Starting image selected for future work. Existing environments keep their original connections. No guest was started.'
-                                                     if selected else inspection['reason']))
+            if selected:
+                subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
+                detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
+            else:
+                detail = inspection['reason']
+            record.update(state='completed', detail=detail)
     except asyncio.CancelledError:
         record.update(state='outcome_unknown', detail='The check ended without a confirmed result. Existing Sandbox records were kept; nothing was replayed.')
     except Exception as exc:
@@ -217,6 +227,12 @@ async def _run_sandbox_settings(app, record, lock, authority):
 
 def root(app, *, create=True):
     folder = Path(app.data_dir) / 'test-runner-setup'
+    if os.name == 'nt':
+        if not create and not folder.exists():
+            return folder
+        from .test_origin_files import directory
+        with directory(folder, create=create, private=True):
+            return folder
     if any(path.is_symlink() for path in (folder, *folder.parents)):
         raise ValueError('The private test setup location was replaced.')
     if not folder.exists() and not create:
@@ -229,6 +245,12 @@ def root(app, *, create=True):
 
 
 def read_json(path):
+    if os.name == 'nt':
+        from .test_origin_files import read
+        try:
+            return read(path)
+        except FileNotFoundError:
+            return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -242,6 +264,10 @@ def read_json(path):
 
 def write_json(path, value):
     read_json(path)  # Refuse replacing someone else’s file or a symlink.
+    if os.name == 'nt':
+        from .test_origin_files import replace
+        replace(path, value)
+        return
     handle, temporary = tempfile.mkstemp(prefix='.setup-', dir=path.parent)
     try:
         with os.fdopen(handle, 'w') as stream:

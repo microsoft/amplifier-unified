@@ -48,6 +48,32 @@ tool installations retain their existing removal guards. Initial platform suppor
 is the existing POSIX helper boundary; native Windows integration and remote
 routing need their own qualification. No lazy bootstrap is provided.
 
+Native Windows uses the same task resource and request owners with the included
+library's disposable desktop API. Its configuration names
+`kind: "windows-desktop"`, `stateRoot`, `memoryMb`, `name`, `location`,
+`retention: "destroy"`, `network: "none"` and `profile: "installer"`.
+It has no prepared baseline or generation and shares no folders, clipboard or
+credentials. An explicit check reports the native client and edition; it cannot
+claim that the Windows feature or an actual desktop is ready. Feature enablement
+and any Windows restart remain the person's normal Windows setup.
+
+The native library runs on the existing settled task thread. Its native command
+owner already bounds calls and filters their environment. Another helper Job
+would add a competing lifetime owner around a desktop that must survive command
+completion, so this path does not use the POSIX command helper. The existing
+portable private-file owner retains local records; it does not label a local
+desktop as a remote machine.
+
+The controls are Create, Open desktop, Inspect, and Close and discard. The latter
+explicitly destroys the exact task-owned session, retaining the original request
+and outcome. There is no retained Stop, resume, guest command/stdout, captured
+baseline or file sharing on this path. A missing session is not a successful
+old operation. After an interrupted launch, explicit inspection asks the tool for
+that original operation; it never computes a private session identity or calls
+start again. Source tests establish this mapping only. Native invocation,
+interactive-account lifetime and the ordinary desktop journey remain subject to
+the disposable Windows qualification before consumer delivery.
+
 Use `workspace.environments.start` with `profileId: "sandbox"`. Its public
 capability and resource say `sourceCopied: false`: this creates the selected
 baseline without a Git copy or dependency preparation. Queued test presets and

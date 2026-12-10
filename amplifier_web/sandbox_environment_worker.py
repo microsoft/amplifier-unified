@@ -117,6 +117,10 @@ def execute_call(payload, lib):
     if not (included_version(version) if included is not None else version == '0.21.0'):
         return refusal('sandbox_version_unqualified', 'This adapter requires its selected Sandbox Computer library.')
     action = payload['action']
+    if ((action == 'setup-check' and os.name == 'nt')
+            or payload.get('sandbox', {}).get('kind') == 'windows-desktop'):
+        from amplifier_web.sandbox_native_desktop import execute
+        return execute(payload, lib)
     if action == 'setup-check':
         return setup_check(payload, lib)
     state = Path(payload['sandbox']['stateRoot'])

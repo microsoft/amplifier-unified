@@ -64,10 +64,11 @@ def definitions(schema, string):
             'offset': {'type': 'integer', 'minimum': 0},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}},
             [*scope, 'id', 'expectedRevision'])),
-        'workspace.environments.start': ('Create this task’s environment. Docker/Incus profiles copy the current Git working area; the Sandbox profile instead uses its configured prepared baseline without copying source or installing dependencies. No implicit host mounts or credentials. Keep requestId stable; unknown launches never replay.', schema({**request, 'profileId': {'enum': [*[item['id'] for item in profiles.catalog()], 'sandbox']}, **profiles.compose_fields(string)}, [*request, 'profileId'])),
+        'workspace.environments.start': ('Create this task’s environment. Docker/Incus profiles copy the current Git working area; Sandbox uses its configured prepared baseline or disposable native Windows desktop without copying source or installing dependencies. No implicit host mounts or credentials. Keep requestId stable; unknown launches never replay.', schema({**request, 'profileId': {'enum': [*[item['id'] for item in profiles.catalog()], 'sandbox']}, **profiles.compose_fields(string)}, [*request, 'profileId'])),
         'workspace.environments.execute': ('Run a command in this task’s environment, retaining bounded output. Use command for Docker/Incus or explicit argv for Sandbox’s existing guest agent. Sandbox does not copy source or install a guest agent. Keep requestId stable. Timeout means the command may still be running, not cancelled.', {**schema({**owned, 'command': {**string(16384), 'minLength': 1}, 'argv': {'type': 'array', 'items': string(8192), 'minItems': 1, 'maxItems': 128}, 'timeoutSeconds': {'type': 'integer', 'minimum': 1, 'maximum': profiles.MAX_SECONDS}}, list(owned)), 'oneOf': [{'required': ['command'], 'not': {'required': ['argv']}}, {'required': ['argv'], 'not': {'required': ['command']}}]}),
         'workspace.environments.stop': ('Stop the selected environment. With workspace or app Full access, sessionId can identify the chat that created it. Keeps source, artifacts, containers and volumes; never implies removal.', schema(owned)),
-        'workspace.environments.remove': ('Remove the selected stopped environment, including one created by another chat under workspace or app Full access. Docker/Incus preserve their selected evidence and source under the retained contract. Sandbox explicitly deletes its stopped guest disk without exporting guest files; command output and receipts remain. Unknown export or teardown never replays.', schema({**owned, 'retentionMode': {'enum': ['files', 'full']}}, list(owned))),
+        'workspace.environments.open': ('Open the exact task-owned native Windows desktop. Does not create, restart or resume a closed desktop.', schema(owned)),
+        'workspace.environments.remove': ('Remove the selected stopped environment, including one created by another chat under workspace or app Full access. Docker/Incus preserve their selected evidence and source. Sandbox deletes its stopped guest disk; a native Windows desktop instead closes and discards its current contents. No guest files are exported; retained command output and receipts remain. Unknown teardown never replays.', schema({**owned, 'retentionMode': {'enum': ['files', 'full']}}, list(owned))),
         'workspace.environments.finishCleanup': ('Finish cleanup of an exact stopped owned environment after a failed or uncertain removal. Preserve complete bounded archives without following guest links, then verify removal and release ownership. The original request and test result stay unchanged. For interrupted local Docker cleanup, the host first verifies that the previous local executor is settled and the exact owner is stopped. This is a new cleanup attempt, not a replay or a claim about the old outcome. Requires its previousRequestId; keep the new requestId stable.', schema({**owned, 'previousRequestId': {**string(200), 'minLength': 1}})),
         'workspace.environments.reconcile': ('Inspect this exact owned environment and repair its metadata without starting, stopping, deleting or replaying backend work. Retire ownership only after the original backend proves physical absence; earlier uncertain operations stay uncertain.', schema(owned)),
         'workspace.environments.exportArtifacts': ('Recover a bounded, verified artifacts archive from this exact stopped owned environment. No workspace export, restart, command execution or deletion. Does not satisfy preservation required for removal. Unknown exports never replay.', schema(owned)),
@@ -92,13 +93,17 @@ def local_configuration(app):
     target = app.data_dir / 'test-environments.json'
     if not target.exists():
         return None, 'disabled', 'Test environments have not been enabled. A managed Linux test host needs setup.'
-    if not SUPPORTED_HOST and sys.platform != 'darwin':
+    if not SUPPORTED_HOST and sys.platform != 'darwin' and os.name != 'nt':
         return None, 'unavailable', 'This version needs a managed Linux test host. Local setup is not available on this platform.'
     try:
-        info = target.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
-            raise ValueError('The operator configuration must be a private regular file.')
-        value = json.loads(target.read_text())
+        if os.name == 'nt':
+            from .test_origin_files import read
+            value = read(target, 16384)
+        else:
+            info = target.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
+                raise ValueError('The operator configuration must be a private regular file.')
+            value = json.loads(target.read_text())
         if not isinstance(value, dict):
             raise ValueError('The operator configuration must be an object.')
         if not SUPPORTED_HOST and value.get('backend') != 'sandbox':
@@ -354,6 +359,8 @@ def prepare(home, sid, workspace, actor, source, backend_key, request_id, instal
             selected = backend_config['sandbox']
             row.update(sandboxName=selected['name'], sandboxLocation=selected['location'],
                        sandboxRetention=selected['retention'], sandboxOwner='amplifier-' + row['id'])
+            if selected.get('kind') == 'windows-desktop':
+                row['sandboxKind'] = 'windows-desktop'
         storage.save(db, row)
     return row
 
@@ -453,6 +460,10 @@ class LaunchDiagnostics:
 def invoke(config, home, row, action, args, *, _qualification=False,
            _cleanup_gate=None, _cleanup_permit=None):
     """Bound helper output and lifetime; killing a helper is not command cancellation."""
+    if config.get('backend') == 'sandbox' and config['sandbox'].get('kind') == 'windows-desktop':
+        return sandbox_provider.native_call({'action': action, 'sandbox': config['sandbox'],
+            'sandboxPackage': config['sandboxPackage'], 'sandboxOwner': row['sandboxOwner'],
+            'sandboxBinding': row.get('sandboxBinding'), 'operationId': row['launchOperationId']})
     witness_read = action == 'launch_witness'
     if witness_read and (config.get('remoteRunner') or config.get('originSnapshotVersion')
                          or config.get('backend', 'docker') != 'docker'):
@@ -1617,7 +1628,10 @@ async def dispatch(app, action, args, origin, caller, authority):
                 raise AppError('The task moved; refresh its environments.', 409)
             return {'accepted': True, 'result': {'capability': {'status': availability, 'reason': reason,
                 'profiles': ([{'id': 'sandbox', 'label': config['sandbox']['name'], 'sourceCopied': False,
-                              'location': config['sandbox']['location']}]
+                              'location': config['sandbox']['location'],
+                              **({'kind': 'windows-desktop', 'lifetime': 'disposable',
+                                  'operations': ['start', 'open', 'reconcile', 'remove']}
+                                 if config['sandbox'].get('kind') == 'windows-desktop' else {})}]
                              if config and config.get('backend') == 'sandbox'
                              else execution_settings.snapshot(app)['effectiveProfiles']),
                 'source': source.get('workingDirectory') or source['workspace'],
@@ -1646,10 +1660,16 @@ async def dispatch(app, action, args, origin, caller, authority):
         sandbox = config.get('backend') == 'sandbox'
         operation = action.rsplit('.', 1)[-1]
         if sandbox:
-            if operation not in {'start', 'reconcile', 'execute', 'stop', 'remove'}:
+            native = config['sandbox'].get('kind') == 'windows-desktop'
+            allowed = {'start', 'reconcile', 'open', 'remove'} if native else {'start', 'reconcile', 'execute', 'stop', 'remove'}
+            if operation not in allowed:
+                if native:
+                    raise AppError('This disposable desktop can be opened, inspected, or closed and discarded. It cannot retain a stopped session or run guest commands.', 409)
                 raise AppError('This Sandbox supports creation, inspection, guest commands, normal stop and removal. Guest-file export is not yet available.', 409)
             if operation == 'execute' and ('argv' not in args or args.get('timeoutSeconds', 60) > 60):
                 raise AppError('Use explicit guest argv and a timeout of at most 60 seconds for Sandbox.', 409)
+        elif operation == 'open':
+            raise AppError('Open desktop is available only for native Windows desktops.', 409)
         elif operation == 'execute' and 'argv' in args:
             raise AppError('Use command for this Docker or Incus environment.', 409)
         if action.endswith('.remove') and args.get('retentionMode') == 'full' and config.get('backend', 'docker') != 'incus':

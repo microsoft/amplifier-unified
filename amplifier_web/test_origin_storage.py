@@ -1,4 +1,4 @@
-"""Portable local receipts for work executed on an approved remote machine."""
+"""Portable local receipts for remote tests and native disposable desktops."""
 from contextlib import closing
 from pathlib import Path
 
@@ -32,8 +32,10 @@ def observe(home, row):
 
 def allocate(home, initial, admit):
     from . import task_resources as storage
-    if initial.get('kind') != 'test-environment' or not initial.get('testMachine') or initial.get('storageRoot'):
-        raise ValueError('Portable allocation requires an owned remote test environment.')
+    if (initial.get('kind') != 'test-environment' or initial.get('storageRoot')
+            or not (initial.get('testMachine') or initial.get('backendType') == 'sandbox'
+                    and initial.get('sandboxKind') == 'windows-desktop')):
+        raise ValueError('Portable allocation requires an owned remote test or native desktop environment.')
     lock = home / 'workspace-resources' / ('allocation-' + initial['id'] + '.lock')
     with FileLock(str(lock), timeout=5), closing(storage.connect(home)) as db:
         if admit:

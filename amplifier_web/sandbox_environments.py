@@ -1,7 +1,7 @@
 """Sandbox provider for the existing task resource and operation owners.
 
-Only the isolated worker imports Sandbox. Configuration selects the included
-library or an explicit managed tool and a prepared baseline; reads never install.
+POSIX calls use the isolated worker; native desktops use the trusted included
+library on the settled task thread. Passive reads never install or create guests.
 """
 from __future__ import annotations
 
@@ -45,6 +45,9 @@ def check_setup(state_root=None):
     """Only the explicit setup owner calls this included-library worker."""
     from .sandbox_environment_worker import included_contract
     _included(included_contract())
+    if os.name == 'nt':
+        return native_call({'action': 'setup-check', 'stateRoot': state_root,
+                            'sandboxPackage': included_contract()})
     environment = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'}
     if 'XDG_STATE_HOME' in os.environ:
         environment['XDG_STATE_HOME'] = os.environ['XDG_STATE_HOME']
@@ -83,13 +86,24 @@ def interpreter(config):
 
 
 def settings(value):
-    if not isinstance(value, dict) or set(value) != FIELDS:
+    from .sandbox_native_desktop import selected
+    native = selected(value)
+    if native:
+        expected = (FIELDS - {'baselineId', 'baselineRevision'}) | {'kind', 'memoryMb'}
+        if (set(value) != expected or value['retention'] != 'destroy' or value['network'] != 'none'
+                or value['profile'] != 'installer' or type(value['memoryMb']) is not int
+                or not 2048 <= value['memoryMb'] <= 65536):
+            raise ValueError('Choose a disposable Windows desktop with no network or shared folders.')
+        fields = ('name', 'location')
+    else:
+        fields = ('baselineId', 'name', 'location')
+    if not isinstance(value, dict) or not native and set(value) != FIELDS:
         raise ValueError('Choose the complete prepared Sandbox location and baseline.')
-    for key in ('baselineId', 'name', 'location'):
+    for key in fields:
         if (not isinstance(value[key], str) or not 1 <= len(value[key]) <= 120
                 or any(ord(c) < 32 for c in value[key])):
             raise ValueError('The Sandbox needs a clear environment and computer name.')
-    if type(value['baselineRevision']) is not int or value['baselineRevision'] < 1:
+    if not native and (type(value['baselineRevision']) is not int or value['baselineRevision'] < 1):
         raise ValueError('Choose an exact prepared Sandbox baseline revision.')
     if (value['retention'] not in {'destroy', 'retain-on-failure', 'persistent'}
             or value['network'] not in {'none', 'internet-only'}
@@ -102,14 +116,18 @@ def settings(value):
 
 
 def validate_configuration(app, value):
-    if os.name != 'posix':
-        raise ValueError('This Sandbox adapter requires its POSIX helper; native Windows integration is not qualified.')
+    from .sandbox_native_desktop import selected as desktop
+    native = desktop(value.get('sandbox'))
+    if (native and os.name != 'nt') or (not native and os.name != 'posix'):
+        raise ValueError('Choose the Sandbox environment supported by this computer.')
     base = {'enabled', 'backend', 'sandbox'}
     managed = 'installationId' in value or 'commit' in value
     expected = base | {'installationId', 'commit'} if managed else base | ({'sandboxPackage'} if 'sandboxPackage' in value else set())
     if set(value) != expected:
         raise ValueError('Sandbox settings must remain separate from Docker and Incus settings.')
     selected = settings(value['sandbox'])
+    if native and managed:
+        raise ValueError('Windows desktops use the Sandbox software included with Amplifier.')
     if managed:
         identity, commit = value['installationId'], value['commit']
         if (not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{24}', identity)
@@ -129,6 +147,12 @@ def validate_configuration(app, value):
         from .sandbox_environment_worker import included_contract
         qualified = {**value, 'sandboxPackage': _included(value.get('sandboxPackage', included_contract()))}
     state = Path(selected['stateRoot'])
+    if native:
+        from .test_origin_files import directory
+        with directory(state, private=True):
+            pass
+        return {**qualified, 'sandbox': selected}, 'configured', (
+            'Windows desktop on this computer. Closing it discards its contents; desktop readiness has not been checked.')
     if any(p.is_symlink() for p in (state, *state.parents)):
         raise ValueError('The prepared Sandbox state directory was replaced.')
     info = state.stat()
@@ -147,11 +171,41 @@ def public(home, row):
         'name': row['sandboxName'], 'location': row['sandboxLocation'],
         'status': row.get('environmentState', 'unknown'), 'sandbox': row.get('sandboxBinding'),
         'readiness': row.get('sandboxReadiness'), 'sourceCopied': False,
+        **({'kind': 'windows-desktop', 'operations': ['open', 'reconcile', 'remove'],
+            'lifetime': 'disposable'} if row.get('sandboxKind') == 'windows-desktop' else {}),
         'lastOperation': row.get('lastOperation'), 'lastInspection': row.get('lastInspection'),
         'observation': row.get('observation'), 'reason': row.get('reason'),
         'retention': {'path': str(directory(home, row)), 'policy': row['sandboxRetention'],
                       'receiptsPreserved': True, 'guestFilesExported': False},
     }.items() if value is not None}
+
+
+def native_call(payload):
+    """Called on the existing settled task thread, never the host event loop.
+
+    The trusted included library already bounds native calls and strips their
+    environment. Calling it directly preserves its interactive account context
+    and avoids another subprocess/Job owner around the desktop's lifecycle.
+    """
+    from contextlib import ExitStack
+    from .sandbox_environment_worker import execute_call, refusal
+    try:
+        _included(payload['sandboxPackage'])
+    except ValueError:
+        return refusal('sandbox_package_unavailable', 'Repair Amplifier to restore the included Sandbox software.')
+    from sandbox_computer import lib
+    with ExitStack() as held:
+        if payload['action'] != 'setup-check':
+            from .test_origin_files import directory
+            try:
+                held.enter_context(directory(Path(payload['sandbox']['stateRoot']), private=True))
+            except (OSError, ValueError):
+                return refusal('sandbox_private_location_changed', 'The original Sandbox folder is unavailable or changed. No desktop action started.')
+        try:
+            return execute_call(payload, lib)
+        except Exception:
+            return {'ok': False, 'status': 'unknown', 'code': 'sandbox_result_unconfirmed',
+                    'message': 'Windows Sandbox did not confirm this operation. Inspect its original desktop; nothing was replayed.'}
 
 
 def project(home, row, request):

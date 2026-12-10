@@ -125,6 +125,60 @@ async def test_list_reports_configured_and_does_not_probe_docker(app, backend):
     assert result['setup']['guestReady'] is False and not backend.calls
 
 
+@pytest.fixture
+def native_desktop(app, backend, monkeypatch):
+    from test_sandbox_native_desktop import Library, payload
+    selected = {**payload()['sandbox'], 'stateRoot': backend.config['sandbox']['stateRoot']}
+    backend.config.clear()
+    backend.config.update(enabled=True, backend='sandbox', sandbox=selected,
+                          sandboxPackage=worker.included_contract())
+    lib = Library()
+    def invoke(config, home, row, action, args, **kwargs):
+        backend.calls.append(action)
+        lib.value.update(owner=row['sandboxOwner'], operation_id=row['launchOperationId'])
+        return worker.execute_call({**payload(action), 'sandbox': selected,
+            'sandboxBinding': row.get('sandboxBinding'), 'sandboxOwner': row['sandboxOwner'],
+            'operationId': row['launchOperationId']}, lib)
+    monkeypatch.setattr(owner, 'invoke', invoke)
+    return backend, lib
+
+
+async def test_native_desktop_uses_same_resource_requests_and_explicit_discard(app, native_desktop):
+    backend, lib = native_desktop
+    first = await start(app)
+    row = first['resource']
+    assert row['kind'] == 'windows-desktop' and row['lifetime'] == 'disposable'
+    assert row['operations'] == ['open', 'reconcile', 'remove']
+    assert (await start(app))['request'] == first['request']
+    with pytest.raises(AppError, match='cannot retain'):
+        await act(app, row, 'stop', 'unsupported-stop')
+    with pytest.raises(AppError, match='cannot retain'):
+        await act(app, row, 'execute', 'unsupported-execute', argv=['whoami'])
+    opened = await act(app, row, 'open', 'open-desktop')
+    removed = await act(app, opened['resource'], 'remove', 'discard-desktop')
+    assert removed['request']['state'] == 'completed'
+    assert removed['resource']['status'] == 'removed'
+    assert backend.calls == ['start', 'open', 'remove']
+    assert owner.get(app.data_dir, scope(app)['sessionId'], row['id'])['status'] == 'retired'
+
+
+async def test_native_lost_launch_reconciles_same_operation_without_replaying(app, native_desktop, monkeypatch):
+    backend, lib = native_desktop
+    invoke = owner.invoke
+    def lost(config, home, row, action, args):
+        invoke(config, home, row, action, args)
+        raise TimeoutError('original response lost')
+    monkeypatch.setattr(owner, 'invoke', lost)
+    first = await start(app)
+    assert first['request']['state'] == 'outcome_unknown'
+    monkeypatch.setattr(owner, 'invoke', invoke)
+    inspected = await act(app, first['resource'], 'reconcile', 'inspect-original')
+    assert inspected['resource']['sandbox']['id'] == lib.value['id']
+    assert backend.calls == ['start', 'reconcile']
+    assert (await start(app))['request'] == first['request']
+    assert app.operations.requests.read(scope(app)['sessionId'], 'sandbox-start') == first['request']
+
+
 async def test_cancel_boundary_rechecked_after_local_allocation_before_guest(app, backend, monkeypatch):
     allocate = owner.storage.allocate
     def interrupted(home, row, admit):
