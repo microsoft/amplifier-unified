@@ -1,4 +1,5 @@
 from unittest.mock import AsyncMock
+import hashlib
 import json
 import errno
 import os
@@ -320,6 +321,85 @@ def test_complete_setup_keeps_unknown_original_operation_without_replay(complete
     assert consumer_online.main(arguments) == 2
     assert json.loads(capsys.readouterr().out) == {**result, 'failurePhase': 'discover'}
     assert calls == ['discover']
+
+
+@pytest.fixture
+def windows_complete_media(tmp_path, monkeypatch):
+    from scripts.package_consumer_archive import seal
+    from tests.test_windows_packaged_host import payload
+    from amplifier_web import consumer_bundles
+    folder = tmp_path / 'windows-host'
+    payload(folder, '2.0.0', 'd' * 40)
+    backend = folder / 'python/Lib/site-packages/amplifier_web/windows_consumer_desktop.py'
+    backend.write_bytes(b'# fixture native-selection backend')
+    backend.chmod(0o644)
+    manifest = json.loads((folder / 'bundle.json').read_bytes())
+    manifest['files'].append({'path': backend.relative_to(folder).as_posix(), 'size': backend.stat().st_size,
+        'mode': 0o644, 'sha256': hashlib.sha256(backend.read_bytes()).hexdigest()})
+    (folder / 'bundle.json').write_text(json.dumps(manifest))
+    selected = seal(folder, tmp_path / 'windows-media',
+        expected_sha256=consumer_bundles.manifest_digest(folder), target='windows-x86_64')
+    monkeypatch.setattr(consumer_online, 'sys', SimpleNamespace(platform='win32', stdin=sys.stdin, stderr=sys.stderr))
+    monkeypatch.setattr(consumer_online.channels, 'target', lambda: 'windows-x86_64')
+    if hasattr(os, 'getuid'):
+        monkeypatch.setattr(consumer_online.os, 'getuid', lambda: tmp_path.stat().st_uid)
+    for name in ('resolve', 'download', '_open'):
+        monkeypatch.setattr(consumer_online.channels, name, lambda *a, **kw: pytest.fail('Complete media must not acquire software'))
+    arguments = ['--host-archive', selected['archive'], '--host-archive-sha256', selected['sha256'],
+        '--host-manifest-sha256', selected['manifestSha256'], '--destination', str(tmp_path / 'installed'),
+        '--yes', '--json', '--windows-desktop', str(tmp_path / 'selected-native'),
+        '--windows-desktop-sha256', 'b' * 64]
+    return selected, arguments
+
+
+@pytest.mark.parametrize('repair,stopped', [(False, False), (True, False), (True, True)])
+def test_complete_windows_reader_preserves_backend_channel_and_start_intent(
+        windows_complete_media, monkeypatch, capsys, repair, stopped):
+    from amplifier_web import consumer_bundles, consumer_updates
+    selected, arguments = windows_complete_media
+    saved_channel = 'experimental' if repair else 'recommended'
+    calls = []
+    def backend(python, value, request_path):
+        manifest = consumer_bundles.validate_bundle(Path(python).parent.parent,
+            expected_sha256=selected['manifestSha256'], target='windows-x86_64')
+        assert manifest['source'] == selected['source']
+        calls.append(dict(value))
+        if value['action'] != 'install':
+            return offered(value, kind='consumer' if repair else 'fresh',
+                           status='installed' if repair else 'available', channel=saved_channel)
+        assert value['confirmation'] and value['selection']['identity']
+        consumer_updates.validate_delivery(value['delivery'], version=value['version'], target=value['target'])
+        assert value['delivery']['sha256'] == selected['sha256']
+        return {'schemaVersion': 1, 'ok': True, 'status': 'installed' if stopped else 'ready'}
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    if repair: arguments.append('--repair')
+    if stopped: arguments.append('--no-start')
+    assert consumer_online.main(arguments) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['channel'] == saved_channel and result['completeHost']['revision'] == selected['source']
+    assert [call['action'] for call in calls] == ['discover', 'plan', 'install']
+    assert calls[-1]['channel'] == saved_channel and calls[-1]['repair'] is repair
+    assert calls[-1].get('startup') is (False if stopped else None)
+    assert calls[-1]['windowsDesktop'] == {'directory': str(Path(selected['archive']).parents[1] / 'selected-native'), 'sha256': 'b' * 64}
+    assert 'nativeClient' not in calls[-1]  # The Windows owner receives its existing native selection.
+
+
+@pytest.mark.parametrize('change', ['archive', 'manifest', 'target', 'partial', 'channel', 'alias'])
+def test_complete_windows_media_refuses_before_backend_or_network(windows_complete_media, monkeypatch, capsys, change):
+    selected, arguments = windows_complete_media
+    if change == 'archive': Path(selected['archive']).write_bytes(b'changed')
+    elif change == 'manifest': arguments[arguments.index('--host-manifest-sha256') + 1] = '0' * 64
+    elif change == 'target': monkeypatch.setattr(consumer_online.channels, 'target', lambda: 'windows-aarch64')
+    elif change == 'partial':
+        offset = arguments.index('--host-archive-sha256'); del arguments[offset:offset + 2]
+    elif change == 'channel': arguments += ['--channel', 'preview']
+    elif change == 'alias':
+        alias = Path(selected['archive']).with_name('alias.zip'); alias.symlink_to(selected['archive'])
+        arguments[arguments.index('--host-archive') + 1] = str(alias)
+    monkeypatch.setattr(consumer_online, '_backend', lambda *a: pytest.fail('Invalid media must not execute the backend'))
+    assert consumer_online.main(arguments) == 1
+    assert json.loads(capsys.readouterr().out)['ok'] is False
+    assert not (Path(selected['archive']).parents[1] / 'installed').exists()
 
 
 @pytest.mark.parametrize('action', ['observe', 'remove-observe'])

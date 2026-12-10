@@ -1,4 +1,4 @@
-; Small native shell. The shared zipapp owns release choice and installation.
+; Native shell. The shared zipapp owns online or complete-media installation.
 #include "selection.iss"
 
 [Setup]
@@ -32,7 +32,11 @@ ReadyLabel1=Install or repair Amplifier on this computer.
 [Files]
 Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
 Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifdef HostArchiveSHA256
+Source: "host.zip"; DestDir: "{tmp}"; Flags: ignoreversion nocompression
+#else
 Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion
+#endif
 
 #ifdef DesktopManifestSHA256
 Source: "native\*"; DestDir: "{tmp}\native"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -42,22 +46,20 @@ Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 [Code]
 var SetupFailed: Boolean;
 
-#ifdef DesktopManifestSHA256
 function GetLongPathNameW(ShortPath, LongPath: String; BufferSize: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
 
-function NativeSourceDirectory: String;
+function SetupSourcePath(Relative: String): String;
 var Size: Cardinal;
 begin
   // Expand only Inno's extracted source spelling, never a person's data path.
   // The backend still verifies the directory, its ancestors and inventory.
   SetLength(Result, 32768);
-  Size := GetLongPathNameW(ExpandConstant('{tmp}\native'), Result, Length(Result));
+  Size := GetLongPathNameW(ExpandConstant('{tmp}\') + Relative, Result, Length(Result));
   if (Size = 0) or (Size >= Cardinal(Length(Result))) then
-    RaiseException('Setup could not read its extracted Amplifier app folder.');
+    RaiseException('Setup could not read its extracted software.');
   SetLength(Result, Size);
 end;
-#endif
 
 function TakeField(var Text, Value: String; Separator: String): Boolean;
 var At: Integer;
@@ -140,8 +142,12 @@ begin
     ExpandConstant('{tmp}\amplifier-setup-result.json') + '"';
   Channel := ExpandConstant('{param:CHANNEL|}');
   if Channel <> '' then Result := Result + ' --channel ' + Channel;
+#ifdef HostArchiveSHA256
+  Result := Result + ' --host-archive "' + SetupSourcePath('host.zip') + '"' +
+    ' --host-archive-sha256 {#HostArchiveSHA256} --host-manifest-sha256 {#HostManifestSHA256}';
+#endif
 #ifdef DesktopManifestSHA256
-  Result := Result + ' --windows-desktop "' + NativeSourceDirectory + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
+  Result := Result + ' --windows-desktop "' + SetupSourcePath('native') + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
 #endif
   if HasParameter('NOOPEN') then Result := Result + ' --no-open';
   if HasParameter('NOSTART') then Result := Result + ' --no-start';
@@ -151,21 +157,46 @@ function InitializeSetup: Boolean;
 var Channel: String;
 begin
   Channel := ExpandConstant('{param:CHANNEL|}');
+#ifdef HostArchiveSHA256
+  Result := Channel = '';
+  if not Result then
+    MsgBox('This package includes its software and keeps your update channel. You can change the channel later in Settings.', mbError, MB_OK);
+#else
   Result := (Channel = '') or (Channel = 'recommended') or
     (Channel = 'preview') or (Channel = 'experimental');
   if not Result then
     MsgBox('Choose recommended, preview or experimental for the update channel.', mbError, MB_OK);
+#endif
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
   MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := 'Your chats and settings stay in place.' + NewLine + NewLine +
+#ifdef HostArchiveSHA256
+    'This package includes the software needed for setup. No downloads are required.' + NewLine + NewLine +
+#endif
     'Setup keeps your current update channel. New installations use Recommended.' + NewLine + NewLine +
     'Amplifier may close while setup replaces the required software.';
 end;
 
 procedure PreparePython;
+#ifdef HostArchiveSHA256
+var HostArchive, HostFolder: String;
+begin
+  HostArchive := SetupSourcePath('host.zip');
+  // The producer validated every original archive member. Bind those same
+  // bytes before Inno extracts anything whose interpreter will execute.
+  if CompareText(GetSHA256OfFile(HostArchive), '{#HostArchiveSHA256}') <> 0 then
+    RaiseException('The included software changed. Obtain an intact setup package.');
+  HostFolder := ExpandConstant('{tmp}\included-host');
+  if DirExists(HostFolder) or FileExists(HostFolder) then
+    RaiseException('Setup needs a new folder for its included software.');
+  if not ForceDirectories(HostFolder) then
+    RaiseException('Setup could not prepare its included software folder.');
+  ExtractArchive(HostArchive, HostFolder, '', True, nil);
+end;
+#else
 var ArchiveFolder, TarFile: String; Entry: TFindRec;
 begin
   ArchiveFolder := ExpandConstant('{tmp}\python-archive');
@@ -183,6 +214,7 @@ begin
   end;
   ExtractArchive(TarFile, ExpandConstant('{tmp}'), '', True, nil);
 end;
+#endif
 
 #ifdef DesktopManifestSHA256
 procedure PrepareWebView;
@@ -193,9 +225,15 @@ begin
     RaiseException('Setup could not check the Amplifier window runtime.');
   if ExitCode = 0 then Exit;
   WizardForm.StatusLabel.Caption := 'Preparing the Amplifier window...';
+  if CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe')), '{#WebViewSHA256}') <> 0 then
+    RaiseException('The included window installer changed. Obtain an intact setup package.');
   if (not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
+#ifdef HostArchiveSHA256
+    RaiseException('The included Microsoft Edge WebView2 installer could not finish. Check its installation result before running Setup again.');
+#else
     RaiseException('Microsoft Edge WebView2 could not finish installing. Check your connection and run Setup again.');
+#endif
   if (not Exec(ExpandConstant('{tmp}\native\Amplifier.exe'), '--webview2-status',
       ExpandConstant('{tmp}\native'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
     RaiseException('Microsoft Edge WebView2 is not ready. Run Setup again after its installation finishes.');
@@ -214,8 +252,8 @@ begin
   Phase := 'prepare-python';
   try
     WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
-    // Inno's ordinary extractor handles each compression layer. The download's
-    // ExternalSize is its compressed size, never a guessed extracted size.
+    // The complete package uses its included interpreter. Online setup keeps
+    // the ordinary hash-checked interpreter download and extraction.
     PreparePython;
 #ifdef DesktopManifestSHA256
     Phase := 'prepare-webview';
@@ -223,7 +261,11 @@ begin
 #endif
     Phase := 'bootstrap';
     WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
+#ifdef HostArchiveSHA256
+    Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\included-host\python\python.exe'),
+#else
     Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
+#endif
       SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,
       ewWaitUntilTerminated, ExitCode, Output);
     CaptureError := Output.Error;

@@ -296,15 +296,10 @@ def _current(found):
     return current
 
 
-def _not_older(found, delivery):
+def _not_older(found, delivery, version):
     """Recheck saved installation order under Setup's existing exclusion."""
-    current = _current(found)
-    if current is None:
-        return
-    from . import release_channels
-    installed = current.get('consumerBundle') or current.get('delivery') or {}
-    if release_channels.compare(delivery['recipe'], version=current['version'],
-            installed_recipe=installed.get('recipe')) == 'ahead':
+    from .consumer_online_setup import selection_order
+    if selection_order(delivery, version, _current(found)) == 'ahead':
         raise ValueError('This installation is newer than the selected channel. Its files were kept.')
 
 
@@ -725,7 +720,7 @@ async def run(value):
             incoming = value.get('windowsDesktop')
             if incoming is None:
                 raise ValueError('Use the same native Amplifier installer to finish this setup.')
-            _not_older(found, delivery)
+            _not_older(found, delivery, value['version'])
             saved = root / 'temp' / ('online-' + found['operation']['id'] + '-finish.json')
             await asyncio.to_thread(continue_finish, saved, pending_desktop=incoming,
                                     **({'confirmed': value} if bound else {}))
@@ -763,7 +758,7 @@ async def run(value):
             current = discover(value['destination'])
         if current != found:
             raise ValueError('The installation changed while setup was preparing. Check it again.')
-        _not_older(found, delivery)
+        _not_older(found, delivery, value['version'])
         from . import windows_consumer_desktop as desktop
         request['desktopSelection'] = desktop.prepare(root, request)
         if found['kind'] == 'consumer':

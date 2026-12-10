@@ -149,7 +149,7 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     template = (output / 'setup.iss').read_text()
     assert 'PrivilegesRequired=lowest' in template and 'external download ignoreversion' in template
     assert 'CreateAppDir=no' in template and 'Uninstallable=no' in template
-    assert template.count('ExtractArchive(') == 2
+    assert template.count('ExtractArchive(') == 3  # Two online layers, or the included complete ZIP.
     assert "if Channel <> ''" in template
     assert 'windows_bootstrap_native' not in template
     assert '{tmp}\\amplifier-setup-result.json' in template
@@ -158,13 +158,13 @@ def test_inno_source_wraps_same_bootstrap_and_native_download(tmp_path, target, 
     assert (output / 'notices/Amplifier-branding-LICENSE.txt').read_bytes() == shared.branding('LICENSE').read_bytes()
     # Only Inno's own extracted native source is expanded. The backend reader
     # still receives the exact manifest selection and owns path validation.
-    native = template.split('function NativeSourceDirectory: String;', 1)[1].split('\nend;', 1)[0]
-    assert "GetLongPathNameW(ExpandConstant('{tmp}\\native'), Result, Length(Result))" in native
+    native = template.split('function SetupSourcePath(Relative: String): String;', 1)[1].split('\nend;', 1)[0]
+    assert "GetLongPathNameW(ExpandConstant('{tmp}\\') + Relative, Result, Length(Result))" in native
     assert 'SetLength(Result, 32768);' in native
     assert '(Size = 0) or (Size >= Cardinal(Length(Result)))' in native
     assert native.index('RaiseException(') < native.index('SetLength(Result, Size);')
     assert "external 'GetLongPathNameW@kernel32.dll stdcall';" in template
-    assert ' --windows-desktop "\' + NativeSourceDirectory + \'' in template
+    assert ' --windows-desktop "\' + SetupSourcePath(\'native\') + \'' in template
     assert ' --windows-desktop-sha256 {#DesktopManifestSHA256}' in template
 
 
@@ -216,6 +216,83 @@ def native_originals(tmp_path, target):
             shutil.copytree(folders[chosen['artifactId']], destination)
             return {'repository': repository, **chosen, 'artifact': name, 'transportSha256': 'f' * 64}
     return selection, bootstrap, client, Github()
+
+
+@pytest.fixture
+def complete_windows(tmp_path, request):
+    from scripts.package_consumer_archive import seal
+    from tests.test_windows_packaged_host import payload
+    target = getattr(request, 'param', 'windows-x86_64')
+    _, _, original, _ = native_originals(tmp_path, target)
+    client = tmp_path / 'selected-client'; client.mkdir()
+    with zipfile.ZipFile(original / 'client.zip') as package:
+        (client / 'Amplifier.exe').write_bytes(package.read('Amplifier.exe'))
+    prerequisite_manifest = original / 'webview2-manifest.json'
+    prerequisite = json.loads(prerequisite_manifest.read_bytes())
+    prerequisite.update(product='microsoft-edge-webview2-standalone', target=target,
+                        url=inno.WEBVIEW_OFFLINE_URLS[target])
+    prerequisite_manifest.write_text(json.dumps(prerequisite))
+    archive = tmp_path / 'complete-bootstrap.pyz'
+    bootstrap = shared.build(archive, version='2.0.0', source='c' * 40)
+    host = tmp_path / 'selected-host'
+    delivery = payload(host, '2.0.0', 'd' * 40, target=target)
+    selected = seal(host, tmp_path / 'host-original', expected_sha256=delivery['manifestSha256'], target=target)
+    return dict(archive=archive, archive_sha256=bootstrap['sha256'], target=target,
+                output=tmp_path / 'inno-complete', client=client,
+                client_manifest=original / 'client-manifest.json',
+                prerequisite=original / 'MicrosoftEdgeWebview2Setup.exe', prerequisite_manifest=prerequisite_manifest,
+                host_archive=Path(selected['archive']), host_archive_sha256=selected['sha256'],
+                host_manifest_sha256=selected['manifestSha256'])
+
+
+@pytest.mark.parametrize('complete_windows', ['windows-x86_64', 'windows-aarch64'], indirect=True)
+def test_complete_inno_retains_exact_host_native_and_offline_prerequisite(complete_windows, monkeypatch):
+    args = complete_windows
+    originals = {key: args[key].read_bytes() for key in ('archive', 'host_archive', 'prerequisite')}
+    monkeypatch.setattr(inno.subprocess, 'run', lambda *a, **k: pytest.fail('Composition must not execute software'))
+    result = inno.compose(**args)
+    assert result['kind'] == 'windows-inno-complete-installer'
+    assert result['host'] == {'source': 'd' * 40, 'version': '2.0.0', 'target': args['target'],
+        'sha256': args['host_archive_sha256'], 'manifestSha256': args['host_manifest_sha256']}
+    assert result['desktop']['source'] == 'b' * 40 and result['desktop']['target'] == args['target']
+    assert result['webview2']['target'] == args['target']
+    assert result['webview2']['product'] == 'microsoft-edge-webview2-standalone'
+    assert result['compiled'] is result['signed'] is result['nativeInstallQualified'] is False
+    assert 'pythonArchiveSha256' not in result
+    for key, name in [('archive', 'bootstrap.pyz'), ('host_archive', 'host.zip'), ('prerequisite', 'MicrosoftEdgeWebview2Setup.exe')]:
+        assert args[key].read_bytes() == (args['output'] / name).read_bytes() == originals[key]
+    assert not list(args['output'].glob('.verified-host-*'))
+    definitions = (args['output'] / 'selection.iss').read_text()
+    assert args['host_archive_sha256'] in definitions and args['host_manifest_sha256'] in definitions
+    assert all(name not in definitions for name in ('PythonURL', 'PythonSize', 'PythonSHA256'))
+
+
+@pytest.mark.parametrize('change', ['missing-hash', 'archive', 'manifest', 'target', 'old-reader',
+                                  'missing-native', 'online-runtime', 'runtime-target', 'runtime-url',
+                                  'runtime-signature', 'runtime-bytes', 'runtime-hardlink'])
+def test_complete_inno_rejects_unbound_inputs_before_compilation(complete_windows, monkeypatch, change):
+    args = complete_windows
+    if change == 'missing-hash': args['host_manifest_sha256'] = None
+    elif change == 'archive': args['host_archive'].write_bytes(b'changed')
+    elif change == 'manifest': args['host_manifest_sha256'] = '0' * 64
+    elif change == 'target': args['target'] = 'windows-aarch64'
+    elif change == 'old-reader':
+        archive, selected = fixture_bootstrap(args['output'].parent / 'older')
+        args.update(archive=archive, archive_sha256=selected['sha256'])
+    elif change == 'missing-native': args['client'] = None
+    elif change == 'runtime-bytes': args['prerequisite'].write_bytes(b'changed')
+    elif change == 'runtime-hardlink': args['prerequisite'].with_name('second.exe').hardlink_to(args['prerequisite'])
+    else:
+        value = json.loads(args['prerequisite_manifest'].read_bytes())
+        if change == 'online-runtime': value.update(product='microsoft-edge-webview2-bootstrapper', url='https://go.microsoft.com/fwlink/p/?LinkId=2124703')
+        elif change == 'runtime-target': value['target'] = 'windows-aarch64'
+        elif change == 'runtime-url': value['url'] = inno.WEBVIEW_OFFLINE_URLS['windows-aarch64']
+        elif change == 'runtime-signature': value['signature'] = 'UnknownError'
+        args['prerequisite_manifest'].write_text(json.dumps(value))
+    monkeypatch.setattr(inno.subprocess, 'run', lambda *a, **k: pytest.fail('Unbound media must not reach the compiler'))
+    with pytest.raises(ValueError):
+        inno.compose(**args, compiler='must-not-run.exe')
+    assert not list(args['output'].glob('.verified-host-*'))
 
 
 def native_probe_originals(tmp_path, target='windows-aarch64'):

@@ -5933,6 +5933,28 @@ passes the selected client tree and inventory digest to the existing online setu
 request. A channel whose installed backend cannot handle that selection is refused
 before installation effects. Shell/headless setup has no native input.
 
+The same Inno composer also accepts complete media: an unchanged, hash-selected
+host ZIP and manifest, an exact native app, and the architecture-matched Microsoft
+Evergreen standalone WebView2 installer. The producer verifies the canonical
+host inventory and the selected prerequisite's Microsoft signature receipt and
+bytes; a complete package requires its exact current shared setup reader. It
+cannot substitute the online WebView2 bootstrapper or acquire software from a
+catalog. Inno checks the included host hash before extracting its interpreter,
+then the shared reader stages and verifies the complete inventory before running
+the existing Windows backend. Inno expands only its own temporary source paths;
+the backend retains all installation directory, ACL, task and ownership checks.
+
+Complete media keeps the saved update channel without resolving it or accepting
+a channel override. Its software selection remains the included host, while
+future ordinary updates still use the person's channel. The native runtime probe
+runs before and after any necessary offline WebView2 installation. The producer
+receipt distinguishes complete media from an online bootstrap; neither receipt
+claims an actual installed result. The offered plan and Windows' locked recheck
+share the same ordering rule: composed selections keep their exact recipe order,
+while complete media compares verified application versions and refuses a
+downgrade. Native compilation, installation, repair and cleanup keep their separate
+results and existing owners; fresh-install evidence does not prove Repair.
+
 The installed Windows owner copies the client into `bin/desktop` during its saved
 finish operation and binds its identity in `unified-setup-complete.json`. Existing
 `bin` ownership supplies uninstall and after-exit cleanup. Client preferences,

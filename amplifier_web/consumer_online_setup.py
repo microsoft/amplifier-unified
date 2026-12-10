@@ -44,9 +44,22 @@ def private_folder_consent(value, found):
     return value.get("makeSharedPrivate") is True
 
 
+def selection_order(delivery, version, current):
+    """One ordering rule for the offered plan and the locked install recheck."""
+    from .app_updates import version_tuple
+    if not current:
+        return None
+    if delivery.get("kind") == "composed":
+        previous = (current.get("delivery") or current.get("consumerBundle") or {}).get("recipe")
+        return release_channels.compare(delivery["recipe"], version=current.get("version"), installed_recipe=previous)
+    desired, before = version_tuple(version), version_tuple(current.get("version"))
+    if desired is None or before is None:
+        raise ValueError("The installation version could not be confirmed.")
+    return "ahead" if desired < before else "current" if desired == before else "update"
+
+
 def plan_result(value, found, authority, current, *, pending_matches=True):
     """Project an owner-verified decision; no native UI interprets versions."""
-    from .app_updates import version_tuple
     action, installed = None, current.get("version") if current else None
     allowed = (found.get("ok") is not False and found.get("kind") in {"fresh", "script", "legacy", "consumer"}
                and found.get("status") not in {"unknown", "failed", "blocked"})
@@ -56,19 +69,9 @@ def plan_result(value, found, authority, current, *, pending_matches=True):
         allowed = False
     if value.get("adoptExisting") and found.get("kind") == "fresh":
         raise ValueError("No existing Amplifier installation was found.")
-    if current:
-        if value["delivery"].get("kind") == "composed":
-            previous = (current.get("delivery") or current.get("consumerBundle") or {}).get("recipe")
-            order = release_channels.compare(value["delivery"]["recipe"], version=installed, installed_recipe=previous)
-        else:
-            desired, before = version_tuple(value["version"]), version_tuple(installed)
-            if desired is None or before is None:
-                raise ValueError("The installation version could not be confirmed.")
-            order = "ahead" if desired < before else "current" if desired == before else "update"
-        if order == "ahead":
-            raise ValueError("This installation is newer than the selected channel. Its files were kept.")
-    else:
-        order = None
+    order = selection_order(value["delivery"], value["version"], current)
+    if order == "ahead":
+        raise ValueError("This installation is newer than the selected channel. Its files were kept.")
     if allowed:
         action = ("install" if found["kind"] == "fresh" else
                   "update" if found["kind"] in {"script", "legacy"} else

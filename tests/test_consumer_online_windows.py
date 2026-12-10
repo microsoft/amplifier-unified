@@ -421,12 +421,74 @@ def test_same_sequence_cannot_replace_bytes_but_same_recipe_repair_is_allowed(tm
     monkeypatch.setattr(generations, 'active', lambda _: None)
     monkeypatch.setattr(online.payload, 'record', lambda _: current)
     found = {'kind': 'consumer', 'home': str(home)}
-    online._not_older(found, composed())
+    online._not_older(found, composed(), '2.0.0')
     changed = composed()
     changed['recipe']['runtime']['sha256'] = '0' * 64
     with pytest.raises(ValueError, match='sequence changed'):
-        online._not_older(found, changed)
-    online._not_older(found, composed(sequence=9))
+        online._not_older(found, changed, '2.0.0')
+    online._not_older(found, composed(sequence=9), '2.0.0')
+
+
+@pytest.mark.parametrize('current_version,action', [
+    (None, 'install'), ('1.0.0', 'update'), ('2.0.0', 'repair'), ('3.0.0', None), ('unknown', None),
+])
+def test_complete_media_plan_and_locked_recheck_share_version_order(tmp_path, monkeypatch, selected, current_version, action):
+    from amplifier_web.consumer_online_setup import plan_result
+    root = tmp_path / 'install'
+    current = {'version': current_version, 'consumerBundle': composed()} if current_version else None
+    found = {'kind': 'consumer' if current else 'fresh', 'status': 'installed' if current else 'available'}
+    value = request(root, selected)  # Original complete ZIP delivery; no invented recipe.
+    monkeypatch.setattr(online, '_current', lambda _: current)
+    if action is None:
+        with pytest.raises(ValueError): plan_result(value, found, {}, current)
+        with pytest.raises(ValueError): online._not_older(found, value['delivery'], value['version'])
+    else:
+        assert plan_result(value, found, {}, current)['plan']['action'] == action
+        online._not_older(found, value['delivery'], value['version'])
+    assert not root.exists()
+
+
+def test_complete_media_rechecks_current_version_after_the_offer(tmp_path, monkeypatch, selected):
+    from amplifier_web.consumer_online_setup import plan_result
+    root = tmp_path / 'install'
+    current = {'version': '2.0.0'}
+    found = {'kind': 'consumer', 'status': 'installed'}
+    value = request(root, selected)
+    assert plan_result(value, found, {}, current)['plan']['action'] == 'repair'
+    current['version'] = '3.0.0'
+    monkeypatch.setattr(online, '_current', lambda _: current)
+    with pytest.raises(ValueError, match='newer'):
+        online._not_older(found, value['delivery'], value['version'])
+    assert not root.exists()
+
+
+@pytest.mark.asyncio
+async def test_complete_media_repair_keeps_stopped_service_and_original_data(tmp_path, monkeypatch, private, selected):
+    from amplifier_web import windows_launcher_refresh as refresh
+    root = tmp_path / 'install'
+    home = root / 'app'; home.mkdir(parents=True)
+    protected = home / 'history'; protected.write_bytes(b'original conversation')
+    found = online._result(root, 'installed', 'Stopped', kind='consumer', home=str(home),
+                          selection=None, operation=None, channel='preview')
+    monkeypatch.setattr(online, 'discover', lambda _: found)
+    monkeypatch.setattr(online, '_current', lambda _: {'version': '2.0.0', 'delivery': selected[1]})
+    monkeypatch.setattr(online, '_verified', lambda _: selected)
+    monkeypatch.setattr(refresh, '_outside', lambda _: None)  # Separate native ancestry tests retain this guard.
+    monkeypatch.setattr(refresh, 'TaskService', lambda data: SimpleNamespace(home=data))
+    calls = []
+    async def child(actual_root, python, value, phase):
+        calls.append(phase)
+        assert actual_root == root and value['channel'] == 'preview' and value['startup'] is False
+        assert online._started(root)['selection'] == selected[1]
+        return online._result(root, 'installed', 'Still stopped')
+    monkeypatch.setattr(online, '_child', child)
+    value = request(root, selected)
+    value.pop('startup')  # Preserve the observed stopped state, not a fixture's explicit override.
+    result = await online.run(value)
+    assert result['status'] == 'installed' and calls == ['maintenance', 'finish']
+    assert protected.read_bytes() == b'original conversation'
+    assert not (root / online.uninstall.STARTED).exists()
+    assert (root / 'new/bundle.json').read_bytes() == (selected[0] / 'bundle.json').read_bytes()
 
 
 @pytest.mark.asyncio

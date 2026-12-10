@@ -1,4 +1,4 @@
-"""Shared setup reader for public releases or included complete Linux packages.
+"""Shared setup reader for public releases or included complete packages.
 
 Only selected verified application code runs. The bootstrap never edits a host
 database, pauses work, registers a service or handles certificate trust itself.
@@ -116,10 +116,10 @@ def _selection(args):
     manifest = getattr(args, "host_manifest_sha256", None)
     if all(item is None for item in (archive, checksum, manifest)):
         return channels.resolve(args.channel or channels.DEFAULT)
-    if (sys.platform != "linux" or archive is None
+    if (sys.platform not in {"linux", "win32"} or archive is None
             or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
                    for value in (checksum, manifest))):
-        raise ValueError("Complete Linux setup needs its host archive and both exact checksums.")
+        raise ValueError("Complete setup needs its host archive and both exact checksums.")
     if args.channel is not None:
         raise ValueError("This package includes its selected software. Setup keeps your saved update channel.")
     archive = Path(archive)
@@ -671,7 +671,7 @@ def _install(args, target):
 def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
-    parser.add_argument("--host-archive", type=Path, help="Use this complete Linux host ZIP without downloading software")
+    parser.add_argument("--host-archive", type=Path, help="Use this complete host ZIP without downloading software")
     parser.add_argument("--host-archive-sha256", help="Selected complete host ZIP checksum")
     parser.add_argument("--host-manifest-sha256", help="Selected complete host manifest checksum")
     parser.add_argument("--destination")
