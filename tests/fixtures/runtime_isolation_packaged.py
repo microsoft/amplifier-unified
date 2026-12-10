@@ -30,6 +30,27 @@ def refuse(function, *args, **kwargs):
     raise AssertionError("Expected refusal did not occur")
 
 
+def failure_chain(error):
+    """Retain cause locations without exception text, local paths or bundle data."""
+    result, seen = [], set()
+    while error is not None and id(error) not in seen and len(result) < 8:
+        seen.add(id(error))
+        frames, traceback = [], error.__traceback__
+        while traceback is not None:
+            code = traceback.tb_frame.f_code
+            # Only selected product/fixture source locations; no frame locals.
+            filename = Path(code.co_filename)
+            if "amplifier_web" in filename.parts or filename.name == Path(__file__).name:
+                frames.append({"file": filename.name, "function": code.co_name,
+                               "line": traceback.tb_lineno})
+            traceback = traceback.tb_next
+        result.append({"errorType": type(error).__name__,
+                       "errno": error.errno if isinstance(error, OSError) else None,
+                       "frames": frames[-12:]})
+        error = error.__cause__ or error.__context__
+    return result
+
+
 async def native_start(home, workspace, extension, runtime):
     """Ordinary host admission, real worker, no command or provenance substitutes."""
     import yaml
@@ -247,6 +268,7 @@ def main():
         result = asyncio.run(check(home, payload, args.manifest_sha256))
     except BaseException as error:
         result["errorType"] = type(error).__name__
+        result["failureChain"] = failure_chain(error)
         raise
     finally:
         args.output.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
