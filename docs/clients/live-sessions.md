@@ -60,6 +60,16 @@ clients should verify TLS with the host's trusted certificate.
    only after this confirmation and matching host/history scope; the internal
    upload custodian is never exposed in the attach receipt.
 
+Persistent native views send `resumeHistoryScope` with `resumeClientId`, using
+the prior authenticated attachment's opaque 64-character lowercase hex scope.
+The host compares it with the current authenticated request before copying any
+view. A mismatch attaches a fresh view and returns `resumedClientId: null`;
+the response's `historyScope` always describes the current sign-in. Malformed
+scope or a scope without a predecessor is refused. A first native view omits
+both fields. Independent version-1 clients that omit the optional scope retain
+their existing resume behavior. Scope is a presentation partition, not a
+credential; authentication and device ownership checks still apply.
+
 Reusing an existing client ID intentionally reconnects to that same presentation.
 Use a different ID for each concurrently independent client.
 
