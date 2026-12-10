@@ -65,6 +65,13 @@ def _desktop(archive, expected, destination):
                 "etc/apparmor.d/amplifier-desktop", "DEBIAN/control", "DEBIAN/conffiles", "DEBIAN/postinst", "DEBIAN/prerm"}
     if not required.issubset(entries):
         raise ValueError("The native desktop package is incomplete")
+    certificate_setup = {
+        "usr/lib/amplifier-desktop/amplifier-certificate-setup": 0o755,
+        "usr/share/polkit-1/actions/com.microsoft.amplifier.certificate-setup.policy": 0o644,
+    }
+    if any(name in entries for name in certificate_setup):
+        if any(entries.get(name, (None, None))[1] != mode for name, mode in certificate_setup.items()):
+            raise ValueError("The native certificate helper and its approval policy must be packaged together")
     metadata = Parser().parsestr(entries["DEBIAN/control"][0].decode())
     if (metadata.get("Package") != "amplifier-desktop" or metadata.get("Architecture") != "all"
             or not metadata.get("Depends") or "\n" in metadata["Depends"]):
@@ -74,7 +81,7 @@ def _desktop(archive, expected, destination):
     for name, (raw, mode) in entries.items():
         if name == "DEBIAN/control":
             continue
-        if name not in required and not name.startswith(allowed):
+        if name not in required and name not in certificate_setup and not name.startswith(allowed):
             raise ValueError("The native package would replace an unrelated owner")
         target = destination / name
         if target.exists() or target.is_symlink():

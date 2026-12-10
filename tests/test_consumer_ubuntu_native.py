@@ -77,6 +77,40 @@ def test_native_composition_keeps_exact_owners_and_one_visible_entry(tmp_path, m
     assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
 
 
+@pytest.mark.parametrize('fault', [None, 'helper-missing', 'policy-missing', 'helper-mode', 'policy-mode', 'foreign-policy'])
+def test_native_certificate_approval_pair_is_preserved_without_running_it(tmp_path, monkeypatch, fault):
+    args = compose_inputs(tmp_path, monkeypatch)
+    helper = 'usr/lib/amplifier-desktop/amplifier-certificate-setup'
+    policy = 'usr/share/polkit-1/actions/com.microsoft.amplifier.certificate-setup.policy'
+    files = {helper: (b'#!/bin/sh\nexit 97\n', 0o755), policy: (b'<policyconfig/>\n', 0o644)}
+    def extra(root):
+        for name, (raw, mode) in files.items():
+            if fault == 'helper-missing' and name == helper or fault == 'policy-missing' and name == policy:
+                continue
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            path.chmod(0o644 if fault == 'helper-mode' and name == helper else
+                       0o755 if fault == 'policy-mode' and name == policy else mode)
+        if fault == 'foreign-policy':
+            foreign = (root / policy).with_name('other.policy')
+            foreign.write_text('<policyconfig/>')
+            foreign.chmod(0o644)
+    desktop, _ = native_package(tmp_path, extra=extra)
+    if fault:
+        with pytest.raises(ValueError, match='packaged together|unrelated owner'):
+            ubuntu.compose(**args, desktop=desktop, desktop_sha256=shared.digest(desktop))
+        assert not args['output'].exists()
+    else:
+        ubuntu.compose(**args, desktop=desktop, desktop_sha256=shared.digest(desktop))
+        payload = tmp_path / 'payload'
+        subprocess.run(['dpkg-deb', '--extract', str(args['output']), str(payload)], check=True)
+        for name, (raw, mode) in files.items():
+            path = payload / name
+            assert path.read_bytes() == raw and path.stat().st_mode & 0o777 == mode
+    assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
+
+
 @pytest.mark.parametrize('kind', ['checksum', 'pair', 'symlink', 'foreign-owner'])
 def test_invalid_native_selection_never_produces_combined_package(tmp_path, monkeypatch, kind):
     args = compose_inputs(tmp_path, monkeypatch)
