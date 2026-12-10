@@ -1349,9 +1349,9 @@ async def request_managed_restart(manager, *, recovery=None):
         marker.update(requestStatus=status)
         manager.diagnostics.record('service-restart-request','failed' if rejected else status,commandId=command_id,**facts)
         await manager.publish(phase='activating',pendingRestart=marker,
-            error=('The app installed, but the managed restart request was rejected. Run amplifier-unified service restart.' if rejected else None),
+            error=('The app installed, but the managed restart request was rejected. Run amplifier service restart.' if rejected else None),
             detail=('Waiting for a healthy restarted host. New work remains paused.' if rejected else
-                    'Restart request confirmation was interrupted. Waiting for a healthy restarted host; new work remains paused. If it does not reconnect, run amplifier-unified service restart.'))
+                    'Restart request confirmation was interrupted. Waiting for a healthy restarted host; new work remains paused. If it does not reconnect, run amplifier service restart.'))
         if isinstance(error,asyncio.CancelledError):raise
         return
     marker.update(requestStatus='accepted')

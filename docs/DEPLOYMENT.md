@@ -80,29 +80,32 @@ terminal instead. Package installation alone does not register a service.
 
 For older script installations on Mac, Linux or WSL. For installations made with
 an installer, use the short [Repair Amplifier](RESET.md) guide instead.
+This older source-reinstallation route needs package-registry access. On managed
+computers without it, use the complete Amplifier installer to preserve and repair
+the installation; do not use a source install as a fallback.
 
-Use `amplifier-unified reset` when an update was interrupted, installed packages
-were edited, or damaged runtime caches prevent Unified from starting. It repairs
+Use `amplifier reset` when an update was interrupted, installed packages
+were edited, or damaged runtime caches prevent Amplifier from starting. It repairs
 the supported **uv tool installation** on Linux, WSL and macOS, preserving the
 existing data folder. A full-installer binding, even a damaged one, stops reset
 before service changes, downloads or cache retirement.
 
 ```sh
-amplifier-unified reset --dry-run
-amplifier-unified reset
+amplifier reset --dry-run
+amplifier reset
 ```
 
 Reset shows its plan and asks for confirmation. Use `--yes` for unattended repair.
-Run it as the account that installed Unified, with the same `UV_TOOL_DIR` and
+Run it as the account that installed Amplifier, with the same `UV_TOOL_DIR` and
 `UV_TOOL_BIN_DIR` if those were customized. For a custom data directory:
 
 ```sh
-amplifier-unified reset --data-dir /path/to/unified-data
+amplifier reset --data-dir /path/to/unified-data
 ```
 
 ### What it does
 
-1. Resolves the latest published stable Unified release to an exact Git commit.
+1. Resolves the latest published stable Amplifier release to an exact Git commit.
    That is the highest stable version tag whose checksum file is public. It is
    not GitHub's "latest" marker, which stays on an earlier compatibility release
    while platforms are delivered independently. Reset looks at the newest five
@@ -121,7 +124,7 @@ amplifier-unified reset --data-dir /path/to/unified-data
 4. Checks the new app's imports, bundled web assets, authentication library and
    worker bootstrap. If installation or validation fails, restores the old
    environment and launcher.
-5. Retires Unified's `updates`, `runtime`, `foundation`, and `source-store`
+5. Retires Amplifier's `updates`, `runtime`, `foundation`, and `source-store`
    directories to a recovery backup. This clears active version pointers,
    downloaded source edits, worker environments and failed update candidates.
    Before retirement, converts legacy saved conversation module sources from
@@ -133,7 +136,7 @@ amplifier-unified reset --data-dir /path/to/unified-data
    interrupted-update fences; a database backup is taken first.
 6. Starts the generated service again, then runs `doctor` and `service status`.
    It waits up to one minute for the configured app to respond and only says
-   “Unified is ready” after both checks pass. Use `--no-start` to leave it stopped;
+   “Amplifier is ready” after both checks pass. Use `--no-start` to leave it stopped;
    both checks still run, but a stopped service is expected in that mode.
    Installation verification, saved update-state changes and a passing `doctor`
    qualify an intentional `--no-start` reset as successful without a listener.
@@ -226,7 +229,7 @@ bypass personal Git credential helpers, injected headers, and HTTPS-to-SSH URL
 rewrites during repair, use:
 
 ```sh
-amplifier-unified reset --anonymous
+amplifier reset --anonymous
 # Or append --anonymous to the standalone recovery script above.
 ```
 
@@ -235,10 +238,10 @@ not sign you out or change your Git configuration. For future background updates
 and bundle preparation, install the service with the same download policy:
 
 ```sh
-AMPLIFIER_GITHUB_ACCESS=anonymous amplifier-unified service install --replace
+AMPLIFIER_GITHUB_ACCESS=anonymous amplifier service install --replace
 ```
 
-This command backs up the generated service definition and restarts Unified;
+This command backs up the generated service definition and restarts Amplifier;
 wait for current work to finish first. Use the same `--data-dir` and `--workspace`
 as your existing installation if customized. Both systemd and launchd retain the
 choice across service replacement. Set `AMPLIFIER_GITHUB_ACCESS=auto` with the
@@ -257,7 +260,7 @@ To reinstall a specific trusted release wheel or Git revision instead of looking
 up the latest release:
 
 ```sh
-amplifier-unified reset --source /path/to/amplifier_unified-VERSION-py3-none-any.whl
+amplifier reset --source /path/to/amplifier_unified-VERSION-py3-none-any.whl
 ```
 
 Only use sources you trust: installing a package can execute its build code.
@@ -291,7 +294,7 @@ conversation data; keep them private. They are not active runtime paths.
 
 #### Reset recovery coverage
 
-After a **successful** CLI or in-app reset, Unified automatically retains its
+After a **successful** CLI or in-app reset, Amplifier automatically retains its
 recovery set and deletes older validated successful reset sets for that same
 data directory within that reset's coverage. Existing CLI and in-app broad
 resets share one keep-one policy, not one backup each. A set includes every paired recovery folder, including the previous tool
@@ -329,13 +332,13 @@ deleted. Independent manual private backups, migration backups, current data,
 workspaces and shared CLI history are not reset-retention candidates. Storage
 keeps the newest manual private backup separately and protects reset members.
 
-If deletion fails, Unified reports **reset succeeded; older-backup cleanup
+If deletion fails, Amplifier reports **reset succeeded; older-backup cleanup
 incomplete**, preserves the new point and saves retry progress. It does not
 claim exactly one set remains. Resolve the reported access/I/O issue, then retry
 without resetting again:
 
 ```sh
-amplifier-unified reset --data-dir /path/to/unified-data --cleanup-only
+amplifier reset --data-dir /path/to/unified-data --cleanup-only
 ```
 
 The equivalent in-app/agent action is `maintenance.resetCleanup`. The next
@@ -351,7 +354,7 @@ runtime directories. Keep recovery copies private.
 
 #### Linux: background service manager unavailable
 
-Reset reconnects to your existing user service manager when a terminal is missing its login environment. If Linux reports “Failed to connect to bus” or “No medium found” and no user service manager is available, sign in directly as the account that installed Unified and retry. On a machine without a desktop login, an administrator may need to enable background services for that account with `sudo loginctl enable-linger ACCOUNT`, then have that user sign in again. Run reset as the original user, never with `sudo`. Reset leaves the installation unchanged when it cannot safely stop the service.
+Reset reconnects to your existing user service manager when a terminal is missing its login environment. If Linux reports “Failed to connect to bus” or “No medium found” and no user service manager is available, sign in directly as the account that installed Amplifier and retry. On a machine without a desktop login, an administrator may need to enable background services for that account with `sudo loginctl enable-linger ACCOUNT`, then have that user sign in again. Run reset as the original user, never with `sudo`. Reset leaves the installation unchanged when it cannot safely stop the service.
 
 Reset lists stable Git tags using the selected Git access mode, then checks
 public checksum files anonymously. A missing checksum skips that tag; other
@@ -361,7 +364,7 @@ timeouts and TLS certificate verification. It never disables TLS verification.
 Use the private repair report for more detail.
 
 If Git downloads work but release discovery is unavailable, you can bypass the
-lookup with `amplifier-unified reset --anonymous --source git+https://github.com/microsoft/amplifier-unified@FULL_RELEASE_COMMIT`.
+lookup with `amplifier reset --anonymous --source git+https://github.com/microsoft/amplifier-unified@FULL_RELEASE_COMMIT`.
 Replace `FULL_RELEASE_COMMIT` with the exact commit of a verified published
 release; do not use a moving branch. This performs the normal repair, including
 its backup and service restart. `--anonymous` alone does not bypass network,
@@ -376,10 +379,10 @@ see the [repository access contract](../contracts/repository-access.v1.md).
 
 ## Before you start
 
-Unified defaults to `127.0.0.1:8941`. Remote access requires:
+Amplifier defaults to `127.0.0.1:8941`. Remote access requires:
 
 - an exact HTTPS origin for every address people will use;
-- a certificate trusted on every client device (trust Unified's local CA when using `setup-tls`); and
+- a certificate trusted on every client device (trust Amplifier's local CA when using `setup-tls`); and
 - a non-loopback bind address.
 
 Use an already trusted local console or SSH connection to configure the host. Do not disable certificate checks or enter credentials through an untrusted HTTPS connection.
@@ -390,16 +393,16 @@ Replace the examples with the hostname and IP address clients will use:
 
 ```sh
 amplifier-unified config set public_origins '["https://your-host.tailnet.ts.net:8941"]'
-amplifier-unified setup-tls
+amplifier setup-tls
 amplifier-unified config set bind '["100.64.0.10", "127.0.0.1"]'
-amplifier-unified doctor
+amplifier doctor
 ```
 
-The private server configuration is stored at `config/server.yaml` under Unified's data directory, normally `~/.amplifier-unified`. Non-loopback binds do not start until TLS and at least one exact HTTPS public origin are configured.
+The private server configuration is stored at `config/server.yaml` under Amplifier's data directory, normally `~/.amplifier-unified`. Non-loopback binds do not start until TLS and at least one exact HTTPS public origin are configured.
 
-Additional top-level settings from local tooling or other versions do not prevent startup. Unified preserves them when saving ordinary configuration changes and does not activate features it does not implement. Known settings, including TLS, public origins and worker retention, retain their validation. Loading an existing configuration does not rewrite its file; an explicit `config reset all` resets the complete configuration.
+Additional top-level settings from local tooling or other versions do not prevent startup. Amplifier preserves them when saving ordinary configuration changes and does not activate features it does not implement. Known settings, including TLS, public origins and worker retention, retain their validation. Loading an existing configuration does not rewrite its file; an explicit `config reset all` resets the complete configuration.
 
-`setup-tls` creates Unified's local CA and a leaf certificate. Run `setup-tls force`
+`setup-tls` creates Amplifier's local CA and a leaf certificate. Run `setup-tls force`
 after changing an address that must appear in the certificate or to renew an
 expiring leaf; it keeps the CA and replaces the leaf certificate. Restart the
 service afterward. An expired/expiring CA needs a deliberate CA rotation and
@@ -436,13 +439,13 @@ an existing pair together, use one atomic setting:
 Starting the server also verifies that the certificate and key files can be loaded
 as a matching pair; saving their paths alone is not a successful TLS check.
 
-`amplifier-unified setup-tls status` reports the certificate/key readiness
-separately from the availability of Unified's local CA. A supplied certificate
+`amplifier setup-tls status` reports the certificate/key readiness
+separately from the availability of Amplifier's local CA. A supplied certificate
 can be ready even when no app-owned CA exists to export. This check does not
 establish that a client trusts the certificate, or that it covers the public
 hostname.
 
-Headless commands such as `access` use Unified's local CA for the app-owned
+Headless commands such as `access` use Amplifier's local CA for the app-owned
 certificate pair, and normal system/environment trust for supplied certificates.
 A supplied private issuer must already be trusted by the account running the
 command. Configured HTTPS origins retain certificate and hostname verification.
@@ -450,11 +453,11 @@ If verification fails and no other configured origin reaches the matching host,
 the command reports that failure instead of starting a temporary local host.
 An unreachable host without a certificate failure keeps the ordinary local fallback.
 
-If Unified uses a non-default data directory, pass the same `--data-dir` value to `setup-tls` and `doctor`.
+If Amplifier uses a non-default data directory, pass the same `--data-dir` value to `setup-tls` and `doctor`.
 
 ## Sign in with the installing host owner's account
 
-On Unix, the default login checks PAM for the account running Unified. An
+On Unix, the default login checks PAM for the account running Amplifier. An
 isolated service can instead use the installing human's existing host account
 through the [Constellation owner-login bridge](https://github.com/microsoft/amplifier-constellation-instance/blob/main/ops/container/README.md).
 This keeps the service's OS identity, data directory and conversation ownership
@@ -463,12 +466,12 @@ separate from the account checking the password.
 Run the canonical bridge as the intended host owner, with a private installation
 configuration and socket directory. Expose **only its `owner-login.sock`** through
 the container runtime's private Unix-socket forwarding. The guest socket must be
-owned by root or the Unified service account, with no group/other permissions,
+owned by root or the Amplifier service account, with no group/other permissions,
 inside a private directory. Do not mount the host password database, copy a
 password, expose this socket on TCP, or share another installation's bridge.
 No optional bridge TCP routes are needed for login.
 
-Configure the existing Unified installation, then restart it at a safe boundary:
+Configure the existing Amplifier installation, then restart it at a safe boundary:
 
 ```sh
 amplifier-unified --data-dir /path/to/instance config set host_pam '{owner: your-host-account, socket: /run/your-installation/owner-login.sock}'
@@ -490,27 +493,27 @@ change; changing the login backend is not a session-revocation operation.
 
 ## Trust the CA on each client
 
-On the Unified host, export the public CA and record the fingerprint:
+On the Amplifier host, export the public CA and record the fingerprint:
 
 ```sh
-amplifier-unified setup-tls export > amplifier-unified-ca.crt
-amplifier-unified setup-tls status
+amplifier setup-tls export > amplifier-ca.crt
+amplifier setup-tls status
 ```
 
 Transfer the CA over an already verified connection, then verify it before trusting it:
 
 ```sh
-scp '<owner>@<host>:/absolute/path/amplifier-unified-ca.crt' .
-openssl x509 -in amplifier-unified-ca.crt -noout -fingerprint -sha256
+scp '<owner>@<host>:/absolute/path/amplifier-ca.crt' .
+openssl x509 -in amplifier-ca.crt -noout -fingerprint -sha256
 ```
 
-Compare that fingerprint with the trusted host's `amplifier-unified setup-tls status` output. Use the same data directory as the running host if non-default. On macOS, use Keychain Access's **login** keychain and trust it for SSL. Windows can use the current user's Trusted Root Certification Authorities store. Follow your organization's approved process for mobile-device certificate trust.
+Compare that fingerprint with the trusted host's `amplifier setup-tls status` output. Use the same data directory as the running host if non-default. On macOS, use Keychain Access's **login** keychain and trust it for SSL. Windows can use the current user's Trusted Root Certification Authorities store. Follow your organization's approved process for mobile-device certificate trust.
 
 The `/setup` page can provide platform-specific follow-up instructions after TLS is trusted. Its displayed fingerprint or an anonymous certificate download is not independent proof of authenticity.
 
 ### Ubuntu and Debian clients
 
-Run these steps on the computer running the browser, not the Unified server.
+Run these steps on the computer running the browser, not the Amplifier server.
 WSL trust does not configure a Windows browser. Other Linux distributions need
 their own approved procedure. Use a normal-user terminal with `sudo` access and
 the `openssl`, `coreutils` and `ca-certificates` packages. If tools are missing or
@@ -520,13 +523,13 @@ policy blocks installation, ask your administrator; the page installs nothing.
    **already trusted** connection:
 
 ```sh
-ca_file="$HOME/Downloads/amplifier-unified-ca.crt"
+ca_file="$HOME/Downloads/amplifier-ca.crt"
 ```
 
 If the browser saved a duplicate, use this **instead**:
 
 ```sh
-ca_file="$HOME/Downloads/amplifier-unified-ca (1).crt"
+ca_file="$HOME/Downloads/amplifier-ca (1).crt"
 ```
 
 Keep the quotes around spaces and parentheses. Adjust the directory if needed;
@@ -536,15 +539,15 @@ do not use a wildcard or select an arbitrary downloaded certificate.
 openssl x509 -in "$ca_file" -noout -subject -issuer -fingerprint -sha256
 ```
 
-2. **Stop and compare the SHA-256 fingerprint** with `amplifier-unified setup-tls
+2. **Stop and compare the SHA-256 fingerprint** with `amplifier setup-tls
    status` on the intended host, through a trusted console or verified SSH. Do
    not install if the fingerprints differ or origin is uncertain. A root CA can
-   authenticate other sites, not just Unified.
+   authenticate other sites, not just Amplifier.
 3. After verification, install the single PEM certificate using the same terminal.
    The destination is absolute `/usr/...`, **not `~/usr/...`** under your home:
 
 ```sh
-ca_dest=/usr/local/share/ca-certificates/amplifier-unified-ca.crt
+ca_dest=/usr/local/share/ca-certificates/amplifier-ca.crt
 if [ -e "$ca_dest" ] || [ -L "$ca_dest" ]; then
   printf '%s\n' "Stop: $ca_dest already exists; ask your administrator to check it." >&2
   false
@@ -599,7 +602,7 @@ evidence of the location used by a particular Edge installation.
 the file you installed (not a pre-existing CA):
 
 ```sh
-sudo rm -- /usr/local/share/ca-certificates/amplifier-unified-ca.crt &&
+sudo rm -- /usr/local/share/ca-certificates/amplifier-ca.crt &&
 sudo update-ca-certificates --fresh
 ```
 
@@ -613,7 +616,9 @@ References: [Ubuntu trust-store guide](https://ubuntu.com/server/docs/how-to/sec
 and [Edge root-store policy history](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/microsoftrootstoreenabled).
 The obsolete Edge root-store policy is not a workaround.
 
-## Windows host: reach Unified from another device
+<a id="windows-host-reach-unified-from-another-device"></a>
+
+## Windows host: reach Amplifier from another device
 
 A Windows host does not sign you in with the password of your Windows account.
 Use your Amplifier username and password at the local address and on other
@@ -641,13 +646,13 @@ device to it. For a LAN address without Tailscale, see
   ```
 
   Stop and start Amplifier there with **Stop Amplifier** and **Amplifier
-  Unified** in the Start menu.
+  Amplifier** in the Start menu.
 - With another kind of installation, pass the same `--data-dir` value to every
   Amplifier command if Amplifier uses a non-default data directory.
 - Sign-in with a password that you set in the app needs version 0.130.0 or a
   later one. Sign-in with a saved key needs version 0.128.0 or a later one.
   Version 0.131.0 removed the one-use code of earlier versions
-  (`amplifier-unified browsers code`).
+  (`amplifier browsers code`).
   `amplifier-unified --version` shows the version.
 - `<port>` is the port that Amplifier uses. `amplifier-unified config get port`
   shows it. Type the number in place of `<port>`, without the angle brackets.
@@ -684,7 +689,7 @@ With a LAN address, run the command of step 3 of
 3. Make a certificate that includes the new address.
 
    ```
-   amplifier-unified setup-tls force
+   amplifier setup-tls force
    ```
 
 4. Start Amplifier and open it on the PC. If Amplifier was set up with the
@@ -706,7 +711,7 @@ With a LAN address, run the command of step 3 of
    that its prompt shows, usually `C:\Users\<your name>`.
 
    ```
-   amplifier-unified setup-tls export > amplifier-unified-ca.crt
+   amplifier setup-tls export > amplifier-ca.crt
    ```
 
 7. Move the file to the other device and trust it there (see
@@ -723,7 +728,7 @@ You can also set or change them from a command on the PC. No running host is
 needed. Use the same data folder as the host.
 
 ```
-amplifier-unified browsers password --username Brian
+amplifier browsers password --username Brian
 New Amplifier password:
 New Amplifier password again:
 ```
@@ -735,10 +740,10 @@ and equivalent Unicode character forms. An existing password keeps working
 with that default name after an update. This is not your Windows password or
 Hello PIN.
 
-For a script, `amplifier-unified browsers password --stdin --username Brian`
+For a script, `amplifier browsers password --stdin --username Brian`
 reads one password line from standard input. Do not put the password in an
 argument or in a command saved in shell history. Remove it with
-`amplifier-unified browsers password --remove`. A browser that is signed in
+`amplifier browsers password --remove`. A browser that is signed in
 stays signed in.
 
 Amplifier never saves the password. The existing private file
@@ -808,7 +813,7 @@ it.
 1. On the PC, make a key.
 
    ```
-   amplifier-unified browsers key
+   amplifier browsers key
    ```
 
    The command shows a key such as `ABCDE-FGHJK-LMNPQ-RSTUV-WXYZ2`, once.
@@ -825,7 +830,7 @@ one of those addresses can sign in.
 - To replace the key, run the command again. The earlier key stops working.
   Browsers that are signed in stay signed in.
 - To remove the key without a new one, run
-  `amplifier-unified browsers key --remove`.
+  `amplifier browsers key --remove`.
 - [Sign out all browsers from the PC](#sign-out-all-browsers-from-the-pc) also
   ends the key.
 - If another person may have the key, sign out all browsers first. Then make a
@@ -837,7 +842,7 @@ one of those addresses can sign in.
 1. On the PC, sign out every browser, on the PC and on other devices.
 
    ```
-   amplifier-unified browsers sign-out
+   amplifier browsers sign-out
    ```
 
 2. Wait a few seconds. Until then, a new sign-in on the PC, a new password
@@ -848,7 +853,7 @@ one of those addresses can sign in.
 If the command says that it could not confirm the sign-out, run it again.
 The command also removes the saved password or sign-in key. If it says that
 it could not confirm that removal, run
-`amplifier-unified browsers key --remove`. There is no sign-out for one
+`amplifier browsers key --remove`. There is no sign-out for one
 device. More: [Sign out all browsers](#sign-out-all-browsers).
 
 ### Turn remote access off
@@ -873,14 +878,14 @@ device. More: [Sign out all browsers](#sign-out-all-browsers).
    on this PC.
 
    ```
-   amplifier-unified browsers sign-out
+   amplifier browsers sign-out
    ```
 
 5. Wait a few seconds. Then open Amplifier again on the PC.
 
 The certificate still names the Tailscale address. That gives nothing to
 anyone: Amplifier refuses the address. For a certificate without it, stop
-Amplifier, run `amplifier-unified setup-tls force` and start Amplifier. On a PC
+Amplifier, run `amplifier setup-tls force` and start Amplifier. On a PC
 that was set up with the Windows setup file, Windows then asks about the
 certificates again, as in step 4 of
 [Turn remote access on](#turn-remote-access-on).
@@ -888,7 +893,7 @@ certificates again, as in step 4 of
 ### Certificates that `setup-tls force` replaced
 
 This is for a PC that was set up with the Windows setup file. Each
-`amplifier-unified setup-tls force` there makes a new certificate named
+`amplifier setup-tls force` there makes a new certificate named
 "Amplifier (this PC only)". Existing installations can still have certificates
 named "Amplifier Unified (this PC only)"; their identity and trust are preserved.
 Windows keeps the earlier one in your list
@@ -931,7 +936,7 @@ of [Before you start on a Windows host](#before-you-start-on-a-windows-host)
 in place of `amplifier-unified`.
 
 ```
-amplifier-unified setup-tls status
+amplifier setup-tls status
 ```
 
 On a PC that was set up with the Windows setup file, the output ends like
@@ -1004,7 +1009,7 @@ above in three places.
 3. To turn remote access off, do these four things in this order. The
    administrator removes the firewall rule. Set both lists back with the
    command below. Stop Amplifier and start it again. Sign out all browsers
-   with `amplifier-unified browsers sign-out`, wait a few seconds, and open
+   with `amplifier browsers sign-out`, wait a few seconds, and open
    Amplifier again on the PC.
 
    ```
@@ -1048,13 +1053,13 @@ calls behind it are measured on a private test list of certificates).
 ## Sign out all browsers
 
 To end every browser session on every device at once, for example after a
-phone is lost, run this on the host as the account that owns Unified:
+phone is lost, run this on the host as the account that owns Amplifier:
 
 ```sh
-amplifier-unified browsers sign-out
+amplifier browsers sign-out
 ```
 
-Pass the same `--data-dir` value if Unified uses a non-default data directory.
+Pass the same `--data-dir` value if Amplifier uses a non-default data directory.
 The command saves a time in the owner's private configuration
 (`config/auth/session-epoch`). It needs no running host, no password and no
 network request: the ability to write that private folder is the authority.
@@ -1078,14 +1083,14 @@ repairs it.
 ## Keep the host running
 
 On Linux, including a WSL distribution with systemd enabled, install and manage
-Unified with:
+Amplifier with:
 
 ```sh
-amplifier-unified service install
-amplifier-unified service status
+amplifier service install
+amplifier service status
 ```
 
-Available lifecycle commands are `install`, `start`, `stop`, `restart`, `status`, `logs`, and `uninstall`. Repeating `install` with the same configuration reuses its definition and starts an inactive service without restarting a running host. After a package update, use `amplifier-unified service restart` to load the new version.
+Available lifecycle commands are `install`, `start`, `stop`, `restart`, `status`, `logs`, and `uninstall`. Repeating `install` with the same configuration reuses its definition and starts an inactive service without restarting a running host. After a package update, use `amplifier service restart` to load the new version.
 
 `service status` checks every locally assigned numeric address resolved from its
 configured binds, not just the first successful response. Each `Host listener`
@@ -1157,12 +1162,12 @@ workspace, data directory, or custom configuration. Existing PATH precedence and
 dispatcher symlinks are preserved. No shell startup scripts are evaluated.
 
 If `uv` lives in a custom directory and works in a terminal but not in the app,
-run `amplifier-unified service install --replace` from that terminal, preserving
+run `amplifier service install --replace` from that terminal, preserving
 any original `--data-dir` and `--workspace` options. This backs up the definition
 and restarts the service; saved chats and settings remain. Confirm with
-`amplifier-unified service status --wait 60`, then refresh the browser and retry
+`amplifier service status --wait 60`, then refresh the browser and retry
 the connection. A reboot or reinstall alone does not change an older service's
-captured custom PATH. `amplifier-unified doctor` checks helper discovery as well
+captured custom PATH. `amplifier doctor` checks helper discovery as well
 as application settings; it does not claim provider sign-in succeeded.
 
 Installation acceptance must include a fresh Linux user with no curl/Git/uv,
@@ -1177,10 +1182,10 @@ the onboarding smoke checks when changing installation or service ownership.
 For WSL, enable systemd in `/etc/wsl.conf`, restart WSL with `wsl --shutdown`
 from Windows PowerShell, then run the Linux installation commands above.
 
-On macOS, `amplifier-unified service install` creates and starts a per-user
+On macOS, `amplifier service install` creates and starts a per-user
 launchd agent. Its standard output and error logs are private files under
-Unified's data directory. Use `amplifier-unified service status` to inspect the
-agent and `amplifier-unified service logs` to read its recent output.
+Amplifier's data directory. Use `amplifier service status` to inspect the
+agent and `amplifier service logs` to read its recent output.
 
 ## Installed app opens a cross-origin error
 
@@ -1237,7 +1242,7 @@ remain separate from these local tests.
 
 ## Limits
 
-Unified owns its own HTTPS listener and authentication. It does not trust a reverse proxy, shared cookies, or `X-Forwarded-*` headers. Configure exact public origins rather than broad address patterns.
+Amplifier owns its own HTTPS listener and authentication. It does not trust a reverse proxy, shared cookies, or `X-Forwarded-*` headers. Configure exact public origins rather than broad address patterns.
 
 The public bootstrap endpoints are limited to `/login`, `/setup`, `/api/ca`, `/ca.crt`, and `/api/health`.
 
@@ -1282,7 +1287,7 @@ Profiles never enter canonical Context Intelligence capture or ordinary app-stat
 publication. The native event JSONL and resume transcript remain authoritative.
 
 Enabling this setting grants the authenticated owner and its agents access to
-process-wide symbol metadata. Unified is currently single-owner; do not enable
+process-wide symbol metadata. Amplifier is currently single-owner; do not enable
 this adapter in a multi-tenant shared process without separate operator-only
 authorization and tenant-isolated targets. Hosted containers need no ptrace or
 root privileges for self-sampling. External/native sampling is not supplied.

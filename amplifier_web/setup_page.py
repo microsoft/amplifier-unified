@@ -33,9 +33,9 @@ def detect_platform(user_agent: str | None) -> Platform:
 
 _BOOTSTRAP = """
 <ol>
-  <li><strong>Before using this HTTPS address in a browser</strong>, on the trusted host that already owns the CA, export its existing public certificate: <code>amplifier-unified setup-tls export &gt; amplifier-unified-ca.crt</code>.</li>
-  <li>Transfer that file over verified SSH or a local trusted path. For example, after verifying the SSH host, use <code>scp &lt;trusted-host&gt;:/secure/path/amplifier-unified-ca.crt .</code>. Do not obtain the first copy from this page.</li>
-  <li>On the device, run <code>openssl x509 -in amplifier-unified-ca.crt -noout -fingerprint -sha256</code> and compare the result character-for-character with <code>amplifier-unified setup-tls status</code> on the trusted host.</li>
+  <li><strong>Before using this HTTPS address in a browser</strong>, on the trusted host that already owns the CA, export its existing public certificate: <code>amplifier setup-tls export &gt; amplifier-ca.crt</code>.</li>
+  <li>Transfer that file over verified SSH or a local trusted path. For example, after verifying the SSH host, use <code>scp &lt;trusted-host&gt;:/secure/path/amplifier-ca.crt .</code>. Do not obtain the first copy from this page.</li>
+  <li>On the device, run <code>openssl x509 -in amplifier-ca.crt -noout -fingerprint -sha256</code> and compare the result character-for-character with <code>amplifier setup-tls status</code> on the trusted host.</li>
 </ol>
 <p class="warning">The fingerprint displayed here is not independent proof. HSTS has no HTTP fallback: do not disable HSTS, accept a TLS warning, or use a browser workaround to bootstrap trust.</p>
 <p class="note">Managed devices may require their approved administrator path. Do not bypass that policy.</p>
@@ -46,7 +46,7 @@ _INSTRUCTIONS = {
     Platform.MACOS: """
 <ol start="4">
   <li>Open <strong>Keychain Access</strong>, select the <strong>login</strong> keychain, import the verified certificate, then set its SSL trust to <strong>Always Trust</strong>.</li>
-  <li>Optional Terminal alternative (no <code>sudo</code>): <code>security add-trusted-cert -r trustRoot -p ssl -k "$HOME/Library/Keychains/login.keychain-db" amplifier-unified-ca.crt</code>.</li>
+  <li>Optional Terminal alternative (no <code>sudo</code>): <code>security add-trusted-cert -r trustRoot -p ssl -k "$HOME/Library/Keychains/login.keychain-db" amplifier-ca.crt</code>.</li>
   <li>Quit and reopen the browser, then return to the configured HTTPS address.</li>
 </ol>
 <p class="note">An iPad using “Request Desktop Website” can identify as macOS. If this is an iPad, use the iOS/iPadOS section below instead.</p>
@@ -54,7 +54,7 @@ _INSTRUCTIONS = {
     Platform.WINDOWS: """
 <ol start="4">
   <li>Open <strong>Manage user certificates</strong> (<code>certmgr.msc</code>) and import the verified certificate into <strong>Trusted Root Certification Authorities</strong> for the current user.</li>
-  <li>Optional PowerShell alternative (no elevation): <code>certutil -user -addstore -f Root amplifier-unified-ca.crt</code>.</li>
+  <li>Optional PowerShell alternative (no elevation): <code>certutil -user -addstore -f Root amplifier-ca.crt</code>.</li>
   <li>Close and reopen the browser, then return to the configured HTTPS address.</li>
 </ol>
 """,
@@ -77,18 +77,18 @@ _INSTRUCTIONS = {
 </ol>
 """,
     Platform.LINUX: """
-<p>These commands are for <strong>Ubuntu and Debian</strong>, on the computer running your browser, not the Unified server. Other Linux distributions need their own approved trust-store procedure. WSL trust does not configure a Windows browser.</p>
+<p>These commands are for <strong>Ubuntu and Debian</strong>, on the computer running your browser, not the Amplifier server. Other Linux distributions need their own approved trust-store procedure. WSL trust does not configure a Windows browser.</p>
 <p>Use a normal-user terminal with administrator access through <code>sudo</code>. The tools <code>openssl</code>, <code>install</code> and <code>update-ca-certificates</code> must be available (Ubuntu/Debian packages <code>openssl</code>, <code>coreutils</code> and <code>ca-certificates</code>). Ask your administrator if they are missing or policy blocks installation.</p>
 <ol start="4">
   <li>Set the exact path of the public CA obtained through the trusted transfer above. For a browser download on an already trusted connection:
-<pre><code id="linux-ca-file">ca_file="$HOME/Downloads/amplifier-unified-ca.crt"</code></pre>
+<pre><code id="linux-ca-file">ca_file="$HOME/Downloads/amplifier-ca.crt"</code></pre>
 If the browser saved a duplicate, use this <strong>instead</strong>:
-<pre><code id="linux-ca-duplicate">ca_file="$HOME/Downloads/amplifier-unified-ca (1).crt"</code></pre>
+<pre><code id="linux-ca-duplicate">ca_file="$HOME/Downloads/amplifier-ca (1).crt"</code></pre>
 Keep the quotes around spaces and parentheses. Adjust the directory if needed; do not use a wildcard or select an arbitrary downloaded certificate.
 <pre><code id="linux-ca-fingerprint">openssl x509 -in "$ca_file" -noout -subject -issuer -fingerprint -sha256</code></pre></li>
-  <li><strong>Stop and compare the SHA-256 fingerprint</strong> with <code>amplifier-unified setup-tls status</code> run on the intended Unified host through a trusted console or verified SSH connection. Use that host’s actual data directory if non-default. This page and the downloaded file are not independent proof. Do not install if the fingerprints differ or the CA’s origin is uncertain. A trusted root can authenticate other sites, not just Unified.</li>
+  <li><strong>Stop and compare the SHA-256 fingerprint</strong> with <code>amplifier setup-tls status</code> run on the intended Amplifier host through a trusted console or verified SSH connection. Use that host’s actual data directory if non-default. This page and the downloaded file are not independent proof. Do not install if the fingerprints differ or the CA’s origin is uncertain. A trusted root can authenticate other sites, not just Amplifier.</li>
   <li>Only after that comparison, install this one verified PEM certificate into the <strong>system</strong> trust store. The destination starts with <code>/usr</code>, <strong>not <code>~/usr</code></strong> (which means a folder under your home). Use the same terminal:
-<pre><code id="linux-ca-install">ca_dest=/usr/local/share/ca-certificates/amplifier-unified-ca.crt
+<pre><code id="linux-ca-install">ca_dest=/usr/local/share/ca-certificates/amplifier-ca.crt
 if [ -e "$ca_dest" ] || [ -L "$ca_dest" ]; then
   printf '%s\\n' "Stop: $ca_dest already exists; ask your administrator to check it." &gt;&amp;2
   false
@@ -111,7 +111,7 @@ Expect the selected filename followed by <code>OK</code>. OpenSSL can also consu
 <p>If the error is an untrusted issuer and the host/CA identity checks match, inspect the browser’s certificate manager for that verified CA. Firefox has a separate Authorities store; Chromium/Chrome and Edge versions can expose different local-certificate controls. Use the installed browser’s certificate settings or your administrator’s approved procedure to import the same verified CA for website trust. Do not disable verification, bypass the warning, or run NSS/certutil commands against a guessed profile/database.</p>
 <p class="note">A rehash warning about <code>ca-certificates.crt</code> containing more than one certificate normally refers to the generated multi-certificate bundle. It does not prove your CA or browser is correct. A warning naming your individual CA file needs investigation: each local <code>.crt</code> file must contain exactly one PEM certificate.</p>
 <p><strong>Undo only this installation:</strong> if you installed the new file at the exact destination above, remove only that file and rebuild the bundle. Do not remove a pre-existing CA or use a wildcard.</p>
-<pre><code id="linux-ca-remove">sudo rm -- /usr/local/share/ca-certificates/amplifier-unified-ca.crt &amp;&amp;
+<pre><code id="linux-ca-remove">sudo rm -- /usr/local/share/ca-certificates/amplifier-ca.crt &amp;&amp;
 sudo update-ca-certificates --fresh</code></pre>
 <p>Any separate browser import must also be removed from that browser’s certificate settings. Save work before restarting it.</p>
 """,
@@ -132,7 +132,7 @@ def render_setup_page(platform: Platform, certificate_available: bool, fingerpri
         f'<p><strong>SHA-256 fingerprint:</strong> <code>{escape(fingerprint or "", quote=True)}</code></p>'
         if certificate_available
         else '<p class="warning">A local CA is not configured yet. On the trusted host, run '
-        '<code>amplifier-unified setup-tls</code>; this page does not create or modify TLS files.</p>'
+        '<code>amplifier setup-tls</code>; this page does not create or modify TLS files.</p>'
     )
     sections = "".join(
         f'<details data-platform="{item.value}"{" open" if item is platform else ""}>'

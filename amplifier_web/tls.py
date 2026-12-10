@@ -222,7 +222,7 @@ def certificate_checks(data_dir: Path, config: dict) -> list[dict]:
     now = datetime.now(UTC)
     app_owned = (config['tls']['cert'] == 'config/tls/leaf.crt'
                  and config['tls']['key'] == 'config/tls/leaf.key')
-    repair = ('Run amplifier-unified setup-tls force to renew the leaf while preserving the CA, then restart the service.'
+    repair = ('Run amplifier setup-tls force to renew the leaf while preserving the CA, then restart the service.'
               if app_owned else 'Replace the supplied certificate/chain with your certificate issuer, then restart the service.')
     checks = []
 

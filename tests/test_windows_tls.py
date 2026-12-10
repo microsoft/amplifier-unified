@@ -451,7 +451,7 @@ def test_a_full_record_of_roots_that_windows_may_still_hold_stops_force_and_chan
         text = str(stopped.value)
         assert text.startswith("Amplifier made no new certificate. Nothing was changed.\n\n")
         assert "Its record of earlier certificates is full." in text
-        assert "This command shows their thumbprints: amplifier-unified setup-tls status\n" in text
+        assert "This command shows their thumbprints: amplifier setup-tls status\n" in text
         assert text.endswith("The steps:\n" + wt._REPLACED_GUIDE)
         # No new certificate, no changed record, no saved configuration.
         assert {p.name: p.read_bytes() for p in pinned.path.iterdir()} == before

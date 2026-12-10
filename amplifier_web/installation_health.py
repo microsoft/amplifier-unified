@@ -49,8 +49,8 @@ def doctor(home):
             if record is not None and record[0] <= saved_sign_out(home):
                 record = None
             if record is None:
-                message = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier-unified open. "
-                           "To set a password, run: amplifier-unified browsers password.")
+                message = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier open. "
+                           "To set a password, run: amplifier browsers password.")
             else:
                 kind = "password" if record[1].startswith("scrypt ") else "sign-in key"
                 message = f"An Amplifier {kind} is set."
@@ -58,8 +58,8 @@ def doctor(home):
         except (OSError, ValueError, RuntimeError):
             # Includes NotImplementedError from the Windows private-file reader.
             checks.append({"ok": False, "message": "Amplifier could not read the saved sign-in record. "
-                           "Run: amplifier-unified browsers sign-out. "
-                           "Then run: amplifier-unified browsers password. "
+                           "Run: amplifier browsers sign-out. "
+                           "Then run: amplifier browsers password. "
                            "If a step fails, ask for help with this report."})
     else:
         try:
@@ -68,7 +68,7 @@ def doctor(home):
                 raise ImportError("Authentication support is unavailable")
             checks.append({"ok": True, "message": "Sign-in support is available"})
         except (ImportError, OSError, AttributeError) as error:
-            checks.append({"ok": False, "message": "Sign-in support needs repair. Try amplifier-unified reset.", "detail": str(error)})
+            checks.append({"ok": False, "message": "Sign-in support needs repair. Run the Amplifier installer again using this account.", "detail": str(error)})
     try:
         ssl_context(home, config)
         checks.append({"ok": True, "message": "Secure connection is configured" if config['tls']['method'] != 'none' else "Local connection is configured"})
@@ -369,9 +369,9 @@ async def _status_once(home, wait=0, *, expected=None, maintenance=False, comman
         token = (Path(home) / 'config/auth/control-token').read_text().strip()
     except (OSError, ValueError, yaml.YAMLError) as error:
         if initial_state == 'not configured':
-            return {"ok": False, "service": initial_state, "message": "Unified's background service is not set up.",
-                    "nextStep": "Run amplifier-unified service install to set it up."}
-        return {"ok": False, "service": initial_state, "message": "Unified's connection settings need attention. Run amplifier-unified doctor.", "detail": str(error)}
+            return {"ok": False, "service": initial_state, "message": "Amplifier's background service is not set up.",
+                    "nextStep": "Run amplifier service install to set it up."}
+        return {"ok": False, "service": initial_state, "message": "Amplifier's connection settings need attention. Run amplifier doctor.", "detail": str(error)}
     deadline = asyncio.get_running_loop().time() + wait
     state = 'unknown'
     listener_checks = []
@@ -411,7 +411,7 @@ async def _status_once(home, wait=0, *, expected=None, maintenance=False, comman
                 # A manual host cannot stand in for a healthy managed service.
                 ok = state == 'running'
                 result = {"ok": ok, "responding": True, "service": state,
-                        "message": "Unified is running and responding on this computer." if ok else "Unified responds on this computer, but its background service is " + state + ".",
+                        "message": "Amplifier is running and responding on this computer." if ok else "Amplifier responds on this computer, but its background service is " + state + ".",
                         "url": verified[0], "listenerUrls": verified,
                         "listenerChecks": listener_checks, **diagnostics}
                 if maintenance and isinstance(observations[verified[0]].get('maintenance'), dict):
@@ -425,8 +425,8 @@ async def _status_once(home, wait=0, *, expected=None, maintenance=False, comman
             await asyncio.sleep(.5)
     return {"ok": False, "responding": False, "service": state,
             "listenerUrls": [], "listenerChecks": listener_checks, **diagnostics,
-            "message": f"Unified is not ready yet (background service: {state}).",
-            "nextStep": "Run amplifier-unified service logs to see why startup has not completed."}
+            "message": f"Amplifier is not ready yet (background service: {state}).",
+            "nextStep": "Run amplifier service logs to see why startup has not completed."}
 
 
 async def _windows_status(home, expected, state, *, maintenance=False, command=None):
@@ -439,7 +439,7 @@ async def _windows_status(home, expected, state, *, maintenance=False, command=N
     result = {"ok": False, "service": state, "responding": False,
               "probeAttempted": False, "processVerified": False,
               "message": "Windows background host is not ready.",
-              "nextStep": "Run amplifier-unified service status --verbose; preserve the failed stage before retrying."}
+              "nextStep": "Run amplifier service status --verbose; preserve the failed stage before retrying."}
     started = phase_started = time.monotonic()
     phase, durations = 'task', {}
 
@@ -523,7 +523,7 @@ async def _windows_status(home, expected, state, *, maintenance=False, command=N
                         "processVerified": True, "pid": record["pid"], "created": record["created"],
                         "url": url.removesuffix("/api/health"),
                         "publicUrls": config["public_origins"], "publicUrlsVerified": False,
-                        "message": "Unified's owner-logon host is running and responding on this computer."}
+                        "message": "Amplifier's owner-logon host is running and responding on this computer."}
                 if maintenance and isinstance(value.get('maintenance'), dict):
                     ready['maintenance'] = value['maintenance']
                 if command:

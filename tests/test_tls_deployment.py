@@ -312,6 +312,6 @@ def test_missing_ca_preserves_other_certificate_findings_and_does_not_regenerate
     messages = '\n'.join(row['message'] for row in certificate_checks(tmp_path, config))
     assert 'SAN is missing missing.example' in messages
     assert 'Recover the existing CA from backup' in messages
-    assert 'Run amplifier-unified setup-tls force' not in messages
+    assert 'Run amplifier setup-tls force' not in messages
     assert 'do not run setup-tls force' in messages
     assert not (tmp_path / 'config/tls' / missing).exists()

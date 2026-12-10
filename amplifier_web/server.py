@@ -538,7 +538,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         if certificate is None:
             raise web.HTTPNotFound(text="A local CA is not configured.")
         return web.Response(body=certificate, content_type="application/x-x509-ca-cert",
-                            headers={"Content-Disposition": 'attachment; filename="amplifier-unified-ca.crt"'})
+                            headers={"Content-Disposition": 'attachment; filename="amplifier-ca.crt"'})
 
     async def setup(request):
         certificate = ca_bytes(data_dir)

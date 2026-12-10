@@ -510,7 +510,7 @@ def _remember_replaced(pinned, certificate_bytes):
                 unchanged + "Its record of earlier certificates is full. A certificate leaves the record "
                 "only when Windows no longer holds it.\n\n"
                 "Delete earlier certificates in Windows, then run setup-tls force again. "
-                "This command shows their thumbprints: amplifier-unified setup-tls status\n"
+                "This command shows their thumbprints: amplifier setup-tls status\n"
                 "The steps:\n" + _REPLACED_GUIDE)
     # Like the other files here: a first publication never replaces a file.
     pinned.publish_private(_REPLACED, _encoded(kept), replace=content is not None)
