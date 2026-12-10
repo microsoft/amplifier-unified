@@ -118,7 +118,8 @@ def passed(value):
 
 def pytest_group(name, selectors, *, python=sys.executable, packaged=False):
     storage(name)
-    env = {**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
+    env = {**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1', 'PYTHONDONTWRITEBYTECODE': '1',
+           'UNIFIED_RUNTIME_PYTHON': str(python)}
     env.pop('PYTHONPATH', None)
     # Source tests and helper modules stay outside the immutable payload. In the
     # packaged baseline, append (never prepend) prepared pytest dependencies;
