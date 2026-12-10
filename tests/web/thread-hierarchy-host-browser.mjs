@@ -85,11 +85,13 @@ try{
  await expect(sidebar.locator(`[data-session-id="${ids['Worker child']}"]`)).toHaveCount(0);
  await sidebar.getByRole('button',{name:'Search chats',exact:true}).click();
  await page.getByRole('searchbox',{name:'Search chats',exact:true}).fill('Worker child');
- await expect(page.locator('.a-chat-search-page').getByRole('button',{name:'Worker child',exact:true})).toBeVisible();
- await expect(page.locator('.a-chat-search-page')).toContainText('Under Parent');
+ const searchResult=page.locator(`.a-chat-search-page [data-session-id="${ids['Worker child']}"]`).filter({visible:true});
+ await expect(searchResult).toHaveCount(1);
+ await expect(searchResult).toContainText('Worker child');
+ await expect(searchResult).toContainText('Under Parent');
  assert.equal((await retained()).selectedSessionId,ids.Parent);
  check('focused sidebar excludes pinned child while explicit Search finds worker with lineage');
- }catch(error){report.phaseFailures.push({phase:'sidebar-search',error:error.stack});await screenshot('sidebar-search-failure');console.error('FAIL sidebar-search '+error.message)}
+ }catch(error){report.phaseFailures.push({phase:'sidebar-search',error:error.stack,dom:await page.locator('body').innerText(),rows:await page.locator('.a-chat-search-page [data-session-id]').evaluateAll(nodes=>nodes.map(node=>({text:node.textContent,html:node.outerHTML,ancestors:[...function*(n){while(n){yield n;n=n.parentElement}}(node)].map(n=>({tag:n.tagName,classes:n.className,hidden:n.hidden,display:getComputedStyle(n).display,visibility:getComputedStyle(n).visibility}))})))});await screenshot('sidebar-search-failure');console.error('FAIL sidebar-search '+error.message)}
  try{
  await page.evaluate(async()=>{const state=window.amplifier.getState();if(!state.selectedWorkspaceId)throw Error('Fixture has no registered workspace');const result=await window.amplifier.dispatch('view.update',{patch:{workSurface:'workspace',workWorkspaceId:state.selectedWorkspaceId,workWorkspaceTab:'chats'}});if(!result.accepted)throw Error(JSON.stringify(result))});
  const workspace=page.getByRole('region',{name:'Workspace chats',exact:true});
