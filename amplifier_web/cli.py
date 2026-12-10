@@ -100,6 +100,13 @@ def _parse() -> argparse.Namespace:
     service = subcommands.add_parser("service", help="Manage the systemd or launchd user service")
     service.add_argument("service_command", choices=["install", "uninstall", "start", "stop", "restart", "status", "logs"])
     service.add_argument("--replace", action="store_true", help="Back up and replace an existing generated unit (install only)")
+    update = subcommands.add_parser("update", help="Update this Amplifier installation")
+    update.add_argument("--check", action="store_true", help="Check for updates without installing them")
+    update.add_argument("--json", action="store_true", help="Print the request result as JSON")
+    channel = subcommands.add_parser("channel", help="Read or change this installation's update channel")
+    from .release_channels import CHANNELS
+    channel.add_argument("name", nargs="?", choices=CHANNELS)
+    channel.add_argument("--json", action="store_true", help="Print the result as JSON")
     runtime = subcommands.add_parser("runtime", help="Prepare or inspect the default installation runtime without a conversation")
     runtime.add_argument("runtime_command", choices=["prepare", "status"])
     runtime.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
@@ -176,16 +183,39 @@ def _server_overrides(args: argparse.Namespace) -> dict:
 
 
 def _print_completion(shell: str) -> None:
-    words = "serve open tui acp run continue tool access doctor reset config service setup-tls browsers completion password key sign-out --username --stdin --remove --port --workspace --data-dir --no-open --bind --host --public-origin --tls-cert --tls-key --session-ttl --version"
+    words = "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers completion password key sign-out --username --stdin --remove --port --workspace --data-dir --no-open --bind --host --public-origin --tls-cert --tls-key --session-ttl --version"
     if shell == "bash":
         print('complete -W "' + words + '" amplifier-unified')
     elif shell == "zsh":
-        print('#compdef amplifier-unified\n_arguments "1:command:(serve open tui acp run continue tool access doctor reset config service setup-tls browsers)"')
+        print('#compdef amplifier-unified\n_arguments "1:command:(serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers)"')
         print('_arguments "2:browser command:(password key sign-out)" "--username[Amplifier username]" "--stdin[Read password]" "--remove[Remove password or key]"')
     else:
-        print('complete -c amplifier-unified -f -a "serve open tui acp run continue tool access doctor reset config service setup-tls browsers"')
+        print('complete -c amplifier-unified -f -a "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers"')
         print('complete -c amplifier-unified -n "__fish_seen_subcommand_from browsers" -a "password key sign-out"')
         print('complete -c amplifier-unified -l username -l stdin -l remove')
+
+
+async def _maintenance(args, data_dir):
+    from .installation_health import maintenance_command, status
+    if args.command == 'channel' and args.name is None:
+        result = await status(data_dir, maintenance=True)
+        observed = result.get('maintenance', {})
+        if result.get('ok') and 'channel' in observed:
+            return {'ok': True, 'status': 'observed', 'channel': observed['channel'],
+                    'message': observed['channel']}
+        return {**result, 'ok': False, 'status': 'unavailable',
+                'message': 'Start this Amplifier service to read its update channel.'}
+    if args.command == 'channel':
+        action, values = 'settings.update', {'patch': {'updates': {'channel': args.name}}}
+    else:
+        action, values = ('updates.check' if args.check else 'updates.install'), {}
+    result = await maintenance_command(data_dir, action, values)
+    request = result.get('command')
+    if request is None:
+        return {**result, 'ok': False, 'status': 'unavailable',
+                'message': 'Amplifier is not ready. Start its service or use Repair; no update request was sent.'}
+    return {'ok': request['accepted'] is True, **request,
+            **({'channel': args.name} if args.command == 'channel' and request['completed'] else {})}
 
 
 def _config(args, data_dir: Path) -> None:
@@ -832,6 +862,13 @@ def main():
     if args.command == "completion":
         _print_completion(args.shell)
         return
+    if args.command in {'update', 'channel'}:
+        import json
+        result = asyncio.run(_maintenance(args, data_dir))
+        print(json.dumps(result) if args.json else result['message'])
+        if not result['ok']:
+            raise SystemExit(1)
+        return
     if args.command == "config":
         _config(args, data_dir)
         return
@@ -912,7 +949,7 @@ def main():
                             except (OSError, ValueError):
                                 pass
                 from .installation_health import status, display
-                result = asyncio.run(status(data_dir, wait=args.wait))
+                result = asyncio.run(status(data_dir, wait=args.wait, maintenance=True))
                 display(result, as_json=args.json, verbose=args.verbose)
                 if args.verbose and not args.json:
                     deployment_service.command("status", data_dir)

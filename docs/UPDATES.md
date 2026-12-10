@@ -45,6 +45,24 @@ Chat Cancel, deliberate Stop and unresolved input keep their existing meaning.
 The shell/headless path uses the same intents and results without a display,
 hidden consent dialog or mandatory browser.
 
+The installed launcher's `update --check` and `update` subcommands submit the
+existing check or install action once to this installation's running service.
+Their result distinguishes an accepted request from a completed update. Use
+`service status --json` to read the update owner's current outcome, application
+intent/result, selected channel and observed installed parts; this read does not
+check for new releases or prepare anything. The service and bundled web interface
+have one application version. A native viewer's version is reported by that
+viewer, not inferred by the host.
+
+`channel` reads the current channel and `channel recommended|preview|experimental`
+saves it through the existing Settings action. The same current-operation rules
+apply as in Settings. An unavailable service leads to the ordinary Start or Repair
+path; these commands do not create a temporary host. A lost response is reported
+as unconfirmed, with its request identity, and is never automatically resubmitted.
+Command entry branding and the native installed-parts summary are separate parts
+of the integrated installation transition; these subcommands alone do not qualify
+that transition.
+
 Keep application and bundled web source paired, qualify all declared application
 targets before promotion, and reuse compatible unchanged native/runtime/installer
 pieces. A single user experience is not a monolithic release. Broader native,

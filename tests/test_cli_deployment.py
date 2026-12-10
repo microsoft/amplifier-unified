@@ -396,8 +396,8 @@ def test_service_cli_binds_every_operation_to_selected_data_root(tmp_path, monke
                         lambda name, data_dir=None: calls.append((name, data_dir)))
     monkeypatch.setattr(service, 'uninstall',
                         lambda data_dir=None: calls.append(('uninstall', data_dir)))
-    async def ready(home, wait):
-        assert home == tmp_path
+    async def ready(home, wait, *, maintenance=False):
+        assert home == tmp_path and maintenance is (command == 'status')
         return {'ok': True, 'message': 'Synthetic ready host'}
     monkeypatch.setattr(health, 'status', ready)
     cli.main()
@@ -464,8 +464,8 @@ def windows_cli_transport(monkeypatch):
         state['calls'].append('request_stop')
         state['state'] = 3
     monkeypatch.setattr(windows_task_runtime, 'request_stop', request_stop)
-    async def one_observation(home, wait=0):
-        return await installation_health._status_once(home)
+    async def one_observation(home, wait=0, *, maintenance=False):
+        return await installation_health._status_once(home, maintenance=maintenance)
     # This fixture exercises root routing, not the 60-second readiness budget.
     monkeypatch.setattr(installation_health, 'status', one_observation)
     def run(argv, **kwargs):

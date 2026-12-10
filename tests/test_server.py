@@ -33,6 +33,27 @@ async def test_api_rejects_cross_origin_and_serves_state(authenticated_client, t
     assert (await state.json())["revision"] >= payload["revision"]  # Background diagnostics may publish.
 
 
+async def test_local_maintenance_observation_uses_existing_settings_and_health_authority(authenticated_client, tmp_path):
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    client = await authenticated_client(app)
+    ordinary = await client.get('/api/health?maintenance=1', headers={'Authorization': ''})
+    assert 'maintenance' not in await ordinary.json()  # Public health exposes no private maintenance state.
+    headers = {'Authorization': 'Bearer ' + app['control_token'],
+               'X-Amplifier-State-Transport': 'delta-v1'}
+    first = await (await client.get('/api/health?maintenance=1', headers=headers)).json()
+    assert first['maintenance']['channel'] == 'recommended'
+    saved = await client.post('/api/actions', headers=headers, json={
+        'id': 'channel-from-cli', 'action': 'settings.update',
+        'args': {'patch': {'updates': {'channel': 'preview'}}}})
+    assert saved.status == 200 and (await saved.json())['accepted']
+    second = await (await client.get('/api/health?maintenance=1', headers=headers)).json()
+    assert second['maintenance']['channel'] == 'preview'
+    assert second['maintenance']['parts'][0]['version'] == second['version']
+    assert 'sessions' not in second['maintenance']
+    assert 'diagnostics' not in second['maintenance']['updates']
+
+
 async def test_frontend_has_real_stylesheet_asset(authenticated_client, tmp_path):
     app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=Runtime(), voice=False)
     client = await authenticated_client(app)

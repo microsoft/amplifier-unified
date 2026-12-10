@@ -28,6 +28,30 @@ STALE_STAGE_KEYS = ('Amplifier did not switch component versions. The version th
 _EXECUTING = set()
 
 
+def maintenance_view(service):
+    """Observed installation state for the local launcher; no check or inventory scan.
+
+    Reuse the update owner's current projection. In particular, old diagnostic
+    failures do not become current problems just because a terminal reads them.
+    The application and its bundled page have one version. Native viewers report
+    their own version; this host cannot claim that a remote viewer is current.
+    """
+    import copy
+    state = service.state.get('updates', {})
+    application = state.get('application', {})
+    parts = [{'id': 'application', 'name': 'Amplifier service and web interface',
+              'version': application.get('current'),
+              'revision': application.get('runningRevision')}]
+    parts.extend({key: row[key] for key in ('id', 'name', 'kind', 'current') if key in row}
+                 for row in state.get('items', []) if row.get('id') != 'application')
+    return copy.deepcopy({
+        'channel': service.state.get('settings', {}).get('updates', {}).get('channel', 'recommended'),
+        'updates': {key: state[key] for key in ('phase', 'detail', 'currentStatus', 'lastCheck',
+            'applicationIntent', 'applicationResult', 'activation') if key in state},
+        'parts': parts,
+    })
+
+
 def claim_replacement(attempt):
     _EXECUTING.add(attempt)
 

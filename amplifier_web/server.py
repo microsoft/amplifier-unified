@@ -516,6 +516,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             response["dataIdentity"] = data_identity(service.data_dir)
             response.update({key: service.update_manager.running_identity[key] for key in ('revision', 'instanceId')})
             response["runtime"] = dict(service.state["runtime"])
+            if request.query.get("maintenance") == "1":
+                from .update_health import maintenance_view
+                response["maintenance"] = maintenance_view(service)
             if request.query.get("activity") == "1":
                 # Only on request: the owner's uninstall asks before a normal
                 # stop interrupts work. Ordinary health probes do not scan chats.
