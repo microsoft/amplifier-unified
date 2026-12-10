@@ -665,10 +665,21 @@ class UpdateManager:
         from .release_notes import history
         application['releaseNotes']=history(application.get('releaseNotes',[]),application.get('latest') if version_tuple(application.get('latest')) else None)
         application['runningRevision'] = self.running_identity['revision']
+        if isinstance(application.get('native'), dict):
+            application['native'] = {**application['native'], 'status': 'not_checked',
+                'updateAvailable': False, 'detail': 'Check for updates to verify the installed desktop app.'}
         state['application']=application
         latest=version_tuple(application.get('latest'))
         current=version_tuple(__import__('amplifier_web').__version__)
-        if latest and current and latest<=current and not (latest==current and application.get('componentUpdates')):
+        if latest == current and application.get('releaseRecipe') and application.get('status') == 'update':
+            # An equal app version can still select different runtime bytes.
+            # After a host start, neither a saved offer nor version equality
+            # proves that selection. The next admitted check observes it again.
+            application = {**application, 'status': 'not_checked',
+                           'detail': 'Check for updates to verify the installed release.'}
+            state.update(application=application, appAvailable=False)
+            state['items']=[application if row.get('id')=='application' else row for row in state['items']]
+        elif latest and current and latest<=current and not (latest==current and application.get('componentUpdates')):
             application={**application,'current':__import__('amplifier_web').__version__,'status':'current','releaseBehind':latest<current,
                          'detail':'This installation is newer than the latest published release. Updates follow published releases, not the main branch.' if latest<current else 'The latest published application release is installed.'}
             state.update(application=application,appAvailable=False)
@@ -1330,6 +1341,10 @@ class UpdateManager:
             if pending_tool_activations(state) and not has_new_app_target(self, state):
                 return
             pending = state.get('pendingApp')
+            if not pending and not state.get('appAvailable'):
+                # A native-only recipe is not a host update. A repeated app
+                # action must not stage an unchanged host or pause its work.
+                return
             cancelled = (pending or {}).get('cancelledWait') or {}
             if (cancelled and all(pending.get(key) == cancelled.get(key)
                                  for key in ('revision', 'generation', 'attemptId'))

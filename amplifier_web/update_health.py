@@ -42,6 +42,11 @@ def maintenance_view(service):
     parts = [{'id': 'application', 'name': 'Amplifier service and web interface',
               'version': application.get('current'),
               'revision': application.get('runningRevision')}]
+    native = application.get('native')
+    if isinstance(native, dict):
+        parts.append({key: native[key] for key in
+                      ('id', 'name', 'current', 'latest', 'source', 'status', 'updateAvailable', 'detail')
+                      if key in native})
     parts.extend({key: row[key] for key in ('id', 'name', 'kind', 'current') if key in row}
                  for row in state.get('items', []) if row.get('id') != 'application')
     return copy.deepcopy({

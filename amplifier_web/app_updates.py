@@ -252,6 +252,52 @@ _RELEASE_CHECK_DETAILS = {
 }
 
 
+def native_application(recipe, *, home=None):
+    """Observe this installation's native app at a check boundary, never a render.
+
+    The host and desktop have different installed identities. This observation
+    reads the setup-owned inventory, not a viewer's version or the host receipt.
+    Full file verification belongs to the later explicit replacement operation.
+    """
+    if sys.platform != 'win32' or recipe.get('native') is None:
+        return None
+    from . import release_channels, windows_consumer_desktop as desktop
+    from .host.config import app_home
+    from .windows_consumer_paths import from_home
+    native = recipe['native']
+    observed = {'id': 'native-application', 'name': 'Amplifier desktop app',
+                'latest': native['version'], 'status': 'unverified',
+                'updateAvailable': False,
+                'detail': 'The desktop app installed on this computer has not been verified.'}
+    try:
+        root = from_home(Path(home) if home is not None else app_home())
+        saved = desktop.installed_record(root)
+        if saved is None:
+            # Absence is not evidence of a headless installation and never
+            # authorizes adding a desktop to one.
+            return observed
+        installed = {key: saved[key] for key in desktop.SELECTION_FIELDS}
+        desktop.verified(root, installed, contents=False)
+        floor = saved.get('releaseSelection') or {}
+        if recipe['sequence'] < floor.get('sequence', 0):
+            comparison = 'ahead'
+        else:
+            desktop.release_selection(recipe, previous=saved)
+            comparison = release_channels.compare_native(recipe, installed=installed)
+        return {**observed, 'current': installed['version'], 'source': installed['source'],
+                'target': installed['target'], 'manifestSha256': installed['manifestSha256'],
+                'status': 'current' if comparison == 'ahead' else comparison,
+                'releaseBehind': comparison == 'ahead', 'updateAvailable': comparison == 'update',
+                'detail': ('A desktop app update is available. The service can keep running.'
+                           if comparison == 'update' else
+                           'The installed desktop app is newer than this channel.'
+                           if comparison == 'ahead' else 'The desktop app is up to date for this channel.')}
+    except (ValueError, KeyError, RuntimeError, OSError):
+        # Native observation must not erase independently verified host updates
+        # or publish private paths/exception text as current status.
+        return observed
+
+
 async def check(*, channel=None):
     """Resolve a single public channel recipe, without GitHub API or Git."""
     from . import release_channels
@@ -265,6 +311,7 @@ async def check(*, channel=None):
         current_recipe = installed.get('recipe') if installed else None
         comparison = release_channels.compare(recipe, version=__version__, installed_recipe=current_recipe)
         available = comparison == 'update'
+        native = await asyncio.to_thread(native_application, recipe)
         launcher_ready = not available or not base['canInstall'] or await _composed_bootstrap_ready()
         if version_tuple(recipe['version']) > version_tuple(__version__):
             from .release_notes import MAX_BYTES, parse, history
@@ -276,6 +323,7 @@ async def check(*, channel=None):
             except (ValueError, RuntimeError, OSError, TimeoutError):
                 base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'
         return {**base, 'status': 'update' if available else 'current',
+                **({'native': native} if native is not None else {}),
                 'canInstall': base['canInstall'] and launcher_ready,
                 'latest': 'v' + recipe['version'], 'revision': recipe['revision'],
                 'consumerBundle': release_channels.delivery(selected),

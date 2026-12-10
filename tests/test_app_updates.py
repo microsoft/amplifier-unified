@@ -243,6 +243,119 @@ async def test_same_application_version_tracks_selected_runtime_recipe(monkeypat
     no_fallback.assert_not_awaited()
 
 
+@pytest.mark.parametrize('change,expected', [
+    ('native', 'update'), ('wrapper', 'current'), ('older-native', 'current'),
+    ('older-sequence', 'current'), ('changed-sequence', 'unverified'),
+    ('missing', 'unverified'), ('changed-inventory', 'unverified'),
+])
+async def test_native_offer_observes_setup_without_turning_it_into_a_host_update(
+        monkeypatch, tmp_path, change, expected):
+    import copy
+    from unittest.mock import Mock
+    from amplifier_web import consumer_updates, release_channels
+    from amplifier_web import windows_consumer_desktop as desktop, windows_consumer_paths
+    from test_release_channels import native_recipe, observed_desktop, artifact
+
+    current = native_recipe(sequence=2, version='0.2.0')
+    selected = native_recipe(sequence=3, version='0.3.0')
+    selected['native'].update(source='d' * 40, manifestSha256='e' * 64)
+    saved = desktop.completion(observed_desktop(current), recipe=current)
+    if change == 'wrapper':
+        selected['native'] = {**current['native'], 'installer': artifact('new-wrapper.exe')}
+    elif change == 'older-native':
+        selected['native']['version'] = '0.1.0'
+    elif change == 'older-sequence':
+        selected['sequence'] = 1
+    elif change == 'changed-sequence':
+        selected['sequence'] = 2
+    elif change == 'missing':
+        saved = None
+    root = tmp_path / 'installation'
+    reader = Mock(return_value=saved)
+    verify = Mock(side_effect=ValueError('SECRET changed path') if change == 'changed-inventory' else None)
+    monkeypatch.setattr(desktop, 'installed_record', reader)
+    monkeypatch.setattr(desktop, 'verified', verify)
+    monkeypatch.setattr(windows_consumer_paths, 'from_home', lambda _: root)
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(app_updates, '__version__', '1.2.3')
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: {'recipe': current})
+    monkeypatch.setattr(release_channels, 'resolve', lambda _: {
+        'channel': 'recommended', 'recipe': selected, 'artifact': artifact('recipe.json')})
+    forbidden = AsyncMock(side_effect=AssertionError('No host preparation, fetch or process'))
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', forbidden)
+    monkeypatch.setattr(app_updates, 'process', forbidden)
+    monkeypatch.setattr(release_channels, 'fetch', Mock(side_effect=AssertionError('No download')))
+    before = copy.deepcopy((current, selected, saved))
+
+    # A host sequence collision is its own refusal; otherwise native metadata
+    # has its own outcome without losing the verified host comparison.
+    if change == 'changed-sequence':
+        current['sequence'] = 1
+        before = copy.deepcopy((current, selected, saved))
+    result = await app_updates.check()
+    assert result['status'] == 'current'
+    assert result['native']['status'] == expected
+    assert result['native']['updateAvailable'] is (expected == 'update')
+    assert 'SECRET' not in json.dumps(result)
+    assert (current, selected, saved) == before
+    reader.assert_called_once_with(root)
+    if saved is not None:
+        verify.assert_called_once_with(root, observed_desktop(native_recipe(version='0.2.0')), contents=False)
+    else:
+        verify.assert_not_called()
+        assert 'current' not in result['native']
+    forbidden.assert_not_awaited()
+    release_channels.fetch.assert_not_called()
+
+
+async def test_native_check_projection_does_not_rescan_or_restage_the_host(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from amplifier_web.update_health import maintenance_view
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service)
+    service.update_manager = manager
+    native = {'id': 'native-application', 'name': 'Amplifier desktop app', 'current': '0.1.0',
+              'latest': '0.2.0', 'status': 'update', 'updateAvailable': True}
+    application = {'id': 'application', 'kind': 'app', 'status': 'current', 'native': native}
+    monkeypatch.setattr(app_updates, 'check', AsyncMock(return_value=application))
+    monkeypatch.setattr(manager, 'inventory_sources', AsyncMock(return_value=[]))
+    forbidden = AsyncMock(side_effect=AssertionError('An app-only offer must not replace the host'))
+    monkeypatch.setattr(app_updates, 'stage', forbidden)
+    monkeypatch.setattr(app_updates, 'activate', forbidden)
+    monkeypatch.setattr(app_updates, 'native_application', Mock(side_effect=AssertionError('No render IO')))
+    try:
+        await manager.check()
+        state = service.state['updates']
+        assert state['application']['native'] == native
+        assert not state['appAvailable'] and not state['available']
+        for _ in range(10):
+            assert maintenance_view(service)['parts'][1] == native
+        # The direct/repeated app action must not manufacture a host candidate.
+        await manager.app()
+        assert not state.get('pendingApp') and not work_paused(service.state)
+        forbidden.assert_not_awaited()
+    finally:
+        await service.close()
+
+
+async def test_restart_does_not_turn_same_version_runtime_offer_into_current(tmp_path):
+    from amplifier_web import __version__
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    service.state['updates'] = {'application': {
+        'id': 'application', 'status': 'update', 'latest': 'v' + __version__,
+        'releaseRecipe': {'url': 'https://example.invalid/recipe.json'},
+        'native': {'status': 'update', 'updateAvailable': True}}, 'appAvailable': True}
+    manager = UpdateManager(service)
+    service.update_manager = manager
+    try:
+        state = service.state['updates']
+        assert state['application']['status'] == 'not_checked'
+        assert state['application']['native']['status'] == 'not_checked'
+        assert not state['application']['native']['updateAvailable'] and not state['appAvailable']
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize('error,reason', [
     (RuntimeError('SECRET endpoint credential'), 'unavailable'),
     (TimeoutError('SECRET proxy'), 'timeout'),
@@ -860,7 +973,9 @@ async def test_current_version_is_visible_and_saved_before_any_check(tmp_path):
 async def test_installed_ahead_of_release_is_explicit_and_never_tracks_main(monkeypatch, ahead):
     from amplifier_web import __version__, release_channels, consumer_updates
     from test_release_channels import recipe, artifact
-    selected=recipe('0.0.1' if ahead else __version__)
+    # An older channel release has its older sequence. Reusing the current
+    # sequence for different bytes is a publication collision, not a downgrade.
+    selected=recipe('0.0.1' if ahead else __version__, sequence=1 if ahead else 2)
     current=recipe(__version__)
     monkeypatch.setattr(release_channels,'resolve',lambda name:{'channel':name,'recipe':selected,'artifact':artifact('recipe.json')})
     monkeypatch.setattr(consumer_updates,'current_delivery',lambda:{'recipe':current})
