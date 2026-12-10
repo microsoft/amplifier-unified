@@ -32,6 +32,7 @@ report.sourceBefore=await hashes();
 report.hostCommit=execFileSync('git',['-C',host,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
 report.hostChanges=execFileSync('git',['-C',host,'status','--porcelain'],{encoding:'utf8'});
 let logs='',browser,page,ready,failure,owned;
+const pendingResponses=[];
 const panel=()=>page.locator('[data-part="thread-hierarchy"]');
 const transcript=()=>panel().locator('.a-thread-transcript');
 const row=title=>panel().getByRole('button',{name:new RegExp('^'+title+' ')});
@@ -43,7 +44,7 @@ async function retained(){return page.evaluate(()=>{const state=window.amplifier
 async function openThreads(){const trigger=page.locator('[data-part="header"]').getByRole('button',{name:/^Sub-threads of Parent/});await trigger.focus();await page.keyboard.press('Enter');await expect(panel()).toBeVisible();await expect(panel().getByRole('button',{name:'Close sub-threads',exact:true})).toBeFocused()}
 async function findThread(title){await panel().getByRole('searchbox',{name:'Find sub-threads'}).fill(title);await expect(row(title)).toBeVisible();await row(title).click();await expect(transcript()).toBeVisible();await expect(transcript().locator('[data-preview-message-id]').first()).toBeVisible()}
 async function closeThreads(){await panel().getByRole('button',{name:'Close sub-threads',exact:true}).click();await expect(panel()).toHaveCount(0)}
-async function toggleFocus(enabled){await openSettingsPage(page,'chat-input');const control=page.getByRole('checkbox',{name:'Focus on my chats',exact:true});await control.setChecked(enabled);await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().settings.focusOnMyChats)).toBe(enabled);await page.getByRole('button',{name:'Close settings',exact:true}).click()}
+async function toggleFocus(enabled){await openSettingsPage(page,'chat-input');const control=page.getByRole('checkbox',{name:'Focus on my chats',exact:true});if(await control.isChecked()!==enabled)await control.click();await expect.poll(()=>page.evaluate(()=>window.amplifier.getState().settings.focusOnMyChats)).toBe(enabled);await expect(control).toBeChecked({checked:enabled});await page.getByRole('button',{name:/^Close (settings|panel)$/}).click()}
 try{
  owned=await startFixture({command:fixturePython(join(root,'.venv/bin/python')),args:['-B','-u',join(root,'tests/fixtures/thread_hierarchy_ui_server.py')],env:{...fixtureEnv,AMPLIFIER_TEST_HOST_ROOT:host,AMPLIFIER_TEST_OUTPUT_DIR:output},tag:'thread-hierarchy',name:'Thread hierarchy'});
  ready={url:owned.base};owned.fixture.stderr.on('data',chunk=>{logs+=chunk});
@@ -53,6 +54,8 @@ try{
  context.on('page',opened=>opened.on('pageerror',error=>report.errors.push(error.stack||String(error))));
  await context.route('**/*',async route=>{const request=route.request(),url=new URL(request.url());if(url.origin!==ready.url){report.offOrigin.push(url.href);return route.abort('blockedbyclient')}if(request.method()==='POST'&&url.pathname==='/api/actions'){const value=request.postDataJSON();report.actions.push(value.action==='shell.command'?value.args:value)}if(['/api/threads','/api/thread-preview'].includes(url.pathname))report.reads.push({path:url.pathname,query:Object.fromEntries(url.searchParams)});await route.continue()});
  page=await context.newPage();
+ report.resourceResponses=[];
+ context.on('response',response=>{if(response.url().includes('/api/shell'))pendingResponses.push(response.json().then(value=>{report.resourceResponses.push({url:response.url(),value})}).catch(()=>{}))});
  const inspect=()=>page.request.get(ready.url+'/fixture').then(response=>response.json());
  report.fixture=await page.request.get(ready.url+'/fixture/provenance').then(response=>response.json());
  assert.equal(report.fixture.serverFile,join(host,'amplifier_web/server.py'));
@@ -73,7 +76,11 @@ try{
  const peer=await context.newPage();await peer.goto(ready.url);await peer.waitForFunction(()=>window.amplifier?.getState()?.settings?.focusOnMyChats===true);await peer.close();
  check('visible settings control persists installation-owner focus for another client');
  const ids=(await inspect()).ids;
+ report.phaseFailures=[];
+ try{
  const sidebar=page.locator('#workspace-navigation');
+ await expect(sidebar.locator(`[data-sidebar-section="pinned"] [data-session-id="${ids.Parent}"]`)).toBeVisible();
+ await expect(sidebar.locator(`[data-sidebar-section="recent"] [data-session-id="${ids.Parent}"]`)).toBeVisible();
  await expect(sidebar.locator(`[data-session-id="${ids['Commissioned child']}"]`)).toHaveCount(0);
  await expect(sidebar.locator(`[data-session-id="${ids['Worker child']}"]`)).toHaveCount(0);
  await sidebar.getByRole('button',{name:'Search chats',exact:true}).click();
@@ -82,7 +89,9 @@ try{
  await expect(page.locator('.a-chat-search-page')).toContainText('Under Parent');
  assert.equal((await retained()).selectedSessionId,ids.Parent);
  check('focused sidebar excludes pinned child while explicit Search finds worker with lineage');
- await page.evaluate(async()=>{const state=window.amplifier.getState(),parent=state.sessions.find(row=>row.id===state.selectedSessionId);const result=await window.amplifier.dispatch('view.update',{patch:{workSurface:'workspace',workWorkspaceId:parent.workspaceId,workWorkspaceTab:'chats'}});if(!result.accepted)throw Error(JSON.stringify(result))});
+ }catch(error){report.phaseFailures.push({phase:'sidebar-search',error:error.stack});await screenshot('sidebar-search-failure');console.error('FAIL sidebar-search '+error.message)}
+ try{
+ await page.evaluate(async()=>{const state=window.amplifier.getState();if(!state.selectedWorkspaceId)throw Error('Fixture has no registered workspace');const result=await window.amplifier.dispatch('view.update',{patch:{workSurface:'workspace',workWorkspaceId:state.selectedWorkspaceId,workWorkspaceTab:'chats'}});if(!result.accepted)throw Error(JSON.stringify(result))});
  const workspace=page.getByRole('region',{name:'Workspace chats',exact:true});
  await expect(workspace.getByRole('group',{name:'Workspace chats to show'})).toBeVisible();
  await workspace.getByRole('searchbox',{name:'Search your work',exact:true}).fill('Worker child');
@@ -94,6 +103,7 @@ try{
  await workspace.getByRole('group',{name:'Workspace chats to show'}).getByRole('button',{name:'My chats',exact:true}).click();
  await expect(workspace.locator(`[data-session-id="${ids['Worker child']}"]`)).toHaveCount(0);
  check('workspace My chats and explicit All preserve worker discovery and lineage');
+ }catch(error){report.phaseFailures.push({phase:'workspace-all',error:error.stack});await screenshot('workspace-all-failure');console.error('FAIL workspace-all '+error.message)}
  await showFixtureConversation(page);
  await composer().fill('Keep this unfinished parent draft.');
  // Upload through the ordinary browser UI; attachment state is not fabricated.
@@ -101,6 +111,7 @@ try{
  await expect(page.getByText('thread-parent.txt',{exact:true})).toBeVisible();
  await page.evaluate(async()=>{const result=await window.amplifier.dispatch('canvas.show',{kind:'markdown',title:'Parent Canvas',content:'# Parent Canvas canary'});if(!result.accepted)throw Error(JSON.stringify(result))});
  await expect(page.getByText('Parent Canvas canary',{exact:true})).toBeVisible();
+ await page.waitForFunction(()=>window.amplifier.getState().canvas?.renderReports?.preview?.status==='ready');
  await page.locator('.a-messages').evaluate(node=>{if(node.scrollHeight-node.clientHeight<500)throw Error('Parent must overflow for scroll preservation');node.scrollTop=250;node.dispatchEvent(new Event('scroll'))});
  await frames();const before=await retained(),fixtureBefore=await inspect(),canonicalBefore=fixtureBefore.canonical,actionStart=report.actions.length;
  assert.ok(before.scrollTop>0);
@@ -138,8 +149,16 @@ try{
  await panel().getByRole('button',{name:'Expand Commissioned child',exact:true}).click();
  await expect(row('Needle grandchild')).toBeVisible();await row('Needle grandchild').click();
  await expect(transcript().locator('[data-preview-message-id]')).toHaveCount(3);
- await screenshot('attention-deep-descendant');await closeThreads();
+ await screenshot('attention-deep-descendant');
+ await panel().getByRole('group',{name:'Sub-thread status'}).getByRole('button',{name:'All threads',exact:true}).click();
+ await expect(panel().locator('.a-thread-select')).toHaveCount(50);
+ // A new explicit intent for the same parent must supersede the open panel's filter.
+ await page.locator('[data-part="header"]').getByRole('button',{name:'1 sub-threads need you in Parent',exact:true}).click();
+ await expect(panel().getByRole('group',{name:'Sub-thread status'}).getByRole('button',{name:'Needs you',exact:true})).toHaveAttribute('aria-pressed','true');
+ await expect(panel().locator('.a-thread-select')).toHaveCount(1);
+ await closeThreads();
  check('Needs you badge filters actionable descendant branches before generic pagination');
+ check('same-parent attention badge re-click replaces the open All filter');
  await openThreads();await findThread('Commissioned child');await transcript().getByRole('button',{name:'Show as primary',exact:true}).click();await expect(transcript()).toHaveCount(0);
  await findThread('Commissioned child');await transcript().getByRole('button',{name:'Return to subordinate',exact:true}).click();await expect(transcript()).toHaveCount(0);
  const display=report.actions.filter(body=>body.action==='session.threadDisplay');assert.equal(display.length,2);assert.equal(display[0].args.mode,'primary');assert.equal(display[1].args.mode,'subordinate');assert.equal(display[1].args.expectedRevision,display[0].args.expectedRevision+1);
@@ -156,10 +175,11 @@ try{
  const final=await inspect();assert.deepEqual(final.sent,[]);assert.deepEqual(final.stopped,[]);report.runtime={started:final.started,sent:final.sent,stopped:final.stopped};
  await verifyInputs(report.fixture,report.clientComponent);report.hostAndAssetsStable=true;
  assert.deepEqual(report.errors,[]);assert.deepEqual(report.offOrigin,[]);
-}catch(error){failure=error;report.failure=error.stack||String(error);console.error(report.failure);if(page)await screenshot('failure').catch(()=>{});process.exitCode=1}
+}catch(error){failure=error;report.failure=error.stack||String(error);console.error(report.failure);if(page){await screenshot('failure').catch(()=>{});report.failureDOM=await page.locator('body').innerText().catch(()=>null);report.failureState=await page.evaluate(()=>{const state=window.amplifier?.getState();return state?{client:state.client,settings:state.settings,selectedSessionId:state.selectedSessionId,view:state.view,shell:window.amplifier.getShellState()}:null}).catch(()=>null)}process.exitCode=1}
 finally{
  try{await finishFixture({label:'Thread hierarchy host fixture',close:[['browser',()=>browser?.close()]],stop:async()=>{if(owned)report.cleanup.fixture=await owned.stop()}});report.cleanup.browserClosed=true}catch(error){report.cleanup.failure=error.stack||String(error);process.exitCode=1}
- report.sourceAfter=await hashes();report.sourcesStable=JSON.stringify(report.sourceBefore)===JSON.stringify(report.sourceAfter);report.finishedAt=new Date().toISOString();report.passed=!failure&&!report.cleanup.failure&&report.sourcesStable;
+ await Promise.all(pendingResponses);
+ report.sourceAfter=await hashes();report.sourcesStable=JSON.stringify(report.sourceBefore)===JSON.stringify(report.sourceAfter);report.finishedAt=new Date().toISOString();report.passed=!failure&&!report.phaseFailures?.length&&!report.cleanup.failure&&report.sourcesStable;
  if(!report.passed)process.exitCode=1;
  await writeFile(join(output,'fixture.log'),logs);await writeFile(join(output,'result.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({passed:report.passed,output,checks:report.checks,cleanup:report.cleanup}));
 }
