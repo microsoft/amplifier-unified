@@ -27,30 +27,31 @@ def record(files):
     return stream.getvalue().encode()
 
 
-@pytest.fixture
-def installed(tmp_path):
+@pytest.fixture(params=["amplifier", "amplifier-unified"])
+def installed(tmp_path, request):
+    command = request.param
     prefix = tmp_path / 'uv-tool'
     root, scripts = prefix / 'Lib/site-packages', prefix / 'Scripts'
     files = {
         'amplifier_web/__init__.py': b'__version__="0.71.4"\n',
         'amplifier_web/static/index.html': b'<title>fixture</title>',
         INFO + '/METADATA': b'Name: amplifier-unified\nVersion: 0.71.4\n',
-        INFO + '/entry_points.txt': b'[console_scripts]\namplifier-unified = amplifier_web.cli:main\n'
-                                  b'amplifier-unified-status = amplifier_web.status_protocol.cli:main\n',
+        INFO + '/entry_points.txt': (f'[console_scripts]\n{command} = amplifier_web.cli:main\n'
+                                  'amplifier-unified-status = amplifier_web.status_protocol.cli:main\n').encode(),
     }
     wheel = tmp_path / f'amplifier_unified-{VERSION}-py3-none-any.whl'
     with zipfile.ZipFile(wheel, 'w') as archive:
         for name, raw in {**files, RECORD: record(files)}.items():
             archive.writestr(name, raw)
     files.update({INFO + '/INSTALLER': b'uv\n', INFO + '/direct_url.json': b'{}',
-                  '../../Scripts/amplifier-unified.exe': b'MZfixture-one',
+                  f'../../Scripts/{command}.exe': b'MZfixture-one',
                   '../../Scripts/amplifier-unified-status.exe': b'MZfixture-two'})
     for name, raw in {**files, RECORD: record(files)}.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
     dist = SimpleNamespace(version=VERSION, locate_file=lambda name: root / name)
-    return SimpleNamespace(wheel=wheel, dist=dist, prefix=prefix, root=root, scripts=scripts, files=files)
+    return SimpleNamespace(wheel=wheel, dist=dist, prefix=prefix, root=root, scripts=scripts, files=files, command=command)
 
 
 def verify(value):
@@ -63,8 +64,10 @@ def test_exact_installed_payload_and_uv_records(installed):
 
 
 @pytest.mark.parametrize('name', ['amplifier_web/__init__.py', 'amplifier_web/static/index.html',
-                                 INFO + '/METADATA', '../../Scripts/amplifier-unified.exe'])
+                                 INFO + '/METADATA', 'launcher'])
 def test_changed_installed_bytes_refuse_even_with_rewritten_record(installed, name):
+    if name == 'launcher':
+        name = f'../../Scripts/{installed.command}.exe'
     (installed.root / name).write_bytes(b'changed')
     installed.files[name] = b'changed'
     (installed.root / RECORD).write_bytes(record(installed.files))

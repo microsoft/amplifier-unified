@@ -38,7 +38,7 @@ decisions-jev = ["amplifier-module-provider-jev @ git+https://github.com/microso
 decisions-local = ["amplifier-module-provider-local-decisions @ git+https://github.com/microsoft/amplifier-module-provider-local-decisions@main"]
 
 [project.scripts]
-amplifier-unified = "amplifier_web.cli:main"
+amplifier = "amplifier_web.cli:main"
 amplifier-unified-status = "amplifier_web.status_protocol.cli:main"
 
 [build-system]

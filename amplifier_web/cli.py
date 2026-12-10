@@ -39,9 +39,9 @@ def _connection_options(parser):
 
 
 def _parse() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="amplifier-unified")
+    parser = argparse.ArgumentParser(prog="amplifier")
     _connection_options(parser)
-    parser.add_argument("--version", action="version", version="amplifier-unified " + __version__)
+    parser.add_argument("--version", action="version", version="amplifier " + __version__)
     subcommands = parser.add_subparsers(dest="command")
     serve = subcommands.add_parser("serve", help="Run the authenticated web host")
     serve.add_argument("--candidate-wheel", nargs=2, metavar=("PATH", "SHA256"),
@@ -49,7 +49,7 @@ def _parse() -> argparse.Namespace:
     opening = subcommands.add_parser("open", help="Open an already running owned web host")
     opening.add_argument("--native-json", action="store_true", help=argparse.SUPPRESS)
     opening.add_argument("--next", dest="next_path", help=argparse.SUPPRESS)
-    acp = subcommands.add_parser("acp", help="Attach ACP stdio to an already running Unified host")
+    acp = subcommands.add_parser("acp", help="Attach ACP stdio to an already running Amplifier host")
     acp.add_argument("--server", help="Existing host HTTP(S) origin; defaults to this installation")
     acp.add_argument("--token-file", help="Private file containing the existing host owner credential")
     acp.add_argument("--ca-file", help="Trusted CA for the host, when not in the system trust store")
@@ -185,14 +185,14 @@ def _server_overrides(args: argparse.Namespace) -> dict:
 def _print_completion(shell: str) -> None:
     words = "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers completion password key sign-out --username --stdin --remove --port --workspace --data-dir --no-open --bind --host --public-origin --tls-cert --tls-key --session-ttl --version"
     if shell == "bash":
-        print('complete -W "' + words + '" amplifier-unified')
+        print('complete -W "' + words + '" amplifier')
     elif shell == "zsh":
-        print('#compdef amplifier-unified\n_arguments "1:command:(serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers)"')
+        print('#compdef amplifier\n_arguments "1:command:(serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers)"')
         print('_arguments "2:browser command:(password key sign-out)" "--username[Amplifier username]" "--stdin[Read password]" "--remove[Remove password or key]"')
     else:
-        print('complete -c amplifier-unified -f -a "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers"')
-        print('complete -c amplifier-unified -n "__fish_seen_subcommand_from browsers" -a "password key sign-out"')
-        print('complete -c amplifier-unified -l username -l stdin -l remove')
+        print('complete -c amplifier -f -a "serve open tui acp run continue tool access doctor reset config service update channel setup-tls browsers"')
+        print('complete -c amplifier -n "__fish_seen_subcommand_from browsers" -a "password key sign-out"')
+        print('complete -c amplifier -l username -l stdin -l remove')
 
 
 async def _maintenance(args, data_dir):
@@ -422,7 +422,7 @@ def _listener_sockets(binds, port):
             ) from None
         except OSError as exc:
             guidance = {
-                errno.EADDRINUSE: 'The address or port is already in use. Check the existing service with amplifier-unified service status, or choose another port with --port.',
+                errno.EADDRINUSE: 'The address or port is already in use. Check the existing service with amplifier service status, or choose another port with --port.',
                 errno.EADDRNOTAVAIL: 'The configured bind address is not available on this computer. Check its current network addresses and your bind setting.',
                 errno.EACCES: 'Permission was denied. Check permission to use the configured address and port; choose an allowed port with --port if needed.',
                 errno.EAFNOSUPPORT: 'The configured address family is not supported on this computer. Check its network support and your bind setting.',
@@ -512,7 +512,7 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         raise SystemExit(
             f"This Amplifier state folder is already in use: {data_dir}\n"
             f"Configured address: {url}\n"
-            f"Check the existing service with amplifier-unified --data-dir {quote(str(data_dir))} service status. "
+            f"Check the existing service with amplifier --data-dir {quote(str(data_dir))} service status. "
             "No running process was stopped or replaced."
         ) from None
     finally:
@@ -584,7 +584,7 @@ def _remote_origins(config):
               and not browser_entry.loopback_host(urlsplit(origin).hostname)]
     if not remote:
         raise SystemExit("Amplifier has no address for other devices yet; add one with "
-                         "amplifier-unified config set public_origins (the deployment guide has the steps).")
+                         "amplifier config set public_origins (the deployment guide has the steps).")
     return remote
 
 
@@ -610,7 +610,7 @@ def _browser_password(args, data_dir):
             username = browser_entry.sign_in_username(data_dir)
             if not username:
                 raise SystemExit("No Amplifier username is set. Run: "
-                                 "amplifier-unified browsers password --username NAME. Nothing was changed.")
+                                 "amplifier browsers password --username NAME. Nothing was changed.")
         if args.stdin:
             password = sys.stdin.readline(browser_entry.PASSWORD_MAX + 3).removesuffix("\n").removesuffix("\r")
         else:
@@ -652,7 +652,7 @@ def _browser_key(args, data_dir):
             # The record may or may not have changed: a save can fail after it is in place.
             raise SystemExit(f"Amplifier could not confirm that the sign-in key or password is removed (its record is in {data_dir}). "
                              "Run the command again. To end it another way, run this: "
-                             "amplifier-unified browsers sign-out.") from None
+                             "amplifier browsers sign-out.") from None
         print("The saved sign-in key or password is removed. Browsers that are signed in stay signed in." if removed
               else "No sign-in key or password was saved.")
         return
@@ -667,7 +667,7 @@ def _browser_key(args, data_dir):
         # saved and not shown is known to nobody.
         raise SystemExit(f"Amplifier could not confirm that a new sign-in key is saved (its record is in {data_dir}). "
                          "No key is shown. A key that you had before may no longer work. "
-                         "Run the command again. If it fails again, run amplifier-unified browsers sign-out, "
+                         "Run the command again. If it fails again, run amplifier browsers sign-out, "
                          "then this command.") from None
     print("Save this sign-in key now, for example in a password manager. Amplifier does not show it again.")
     print()
@@ -681,7 +681,7 @@ def _browser_key(args, data_dir):
     print('Amplifier must be running. It uses a new address only after the steps "Turn remote access on" '
           "of the deployment guide.")
     print("To set a password of your own instead, use the app on the PC: " + browser_entry.SETTINGS_PATH)
-    print("The key works until you make a new key, set a password, remove it (amplifier-unified browsers key --remove) "
+    print("The key works until you make a new key, set a password, remove it (amplifier browsers key --remove) "
           "or sign out all browsers.")
     if replaced:
         print("The earlier key or password no longer works.")
@@ -691,7 +691,7 @@ def _open_browser_safely(args, data_dir, config):
     try:
         _open_browser(args, data_dir, config)
     except (OSError, ValueError, RuntimeError):
-        print("Owner browser entry is unavailable. Verify private storage and the owned local host, then run amplifier-unified open.", file=sys.stderr)
+        print("Owner browser entry is unavailable. Verify private storage and the owned local host, then run amplifier open.", file=sys.stderr)
 
 
 def _tui(args, data_dir):
@@ -702,7 +702,7 @@ def _tui(args, data_dir):
         raise ValueError('--setup-file is only valid with tui install.')
     managed = saved()
     if args.tui_command == 'status':
-        print('Terminal connected to ' + managed['server'] if managed else 'No managed terminal installation. Run amplifier-unified tui install.')
+        print('Terminal connected to ' + managed['server'] if managed else 'No managed terminal installation. Run amplifier tui install.')
         return
     # Connected Terminal uses this scope for Resume, latest and paged listings.
     args.tui_workspace = args.tui_workspace or str(Path.cwd().resolve())
@@ -730,7 +730,7 @@ def _tui(args, data_dir):
     except ModuleNotFoundError as exc:
         if exc.name not in {"amplifier_tui", "amplifier_tui.connected"}:
             raise
-        raise SystemExit("Terminal client is optional. Run amplifier-unified tui install, or open /setup/terminal on your Unified service.") from None
+        raise SystemExit("Terminal client is optional. Run amplifier tui install, or open /setup/terminal on your Amplifier service.") from None
     options = []
     server = args.server
     if not server:
@@ -776,7 +776,7 @@ def _open_background_service(args, data_dir):
             # explicitly separates it from the verified host listener.
             webbrowser.open((result.get('publicUrls') or [result['url']])[0])
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f'Background setup did not complete: {exc}\nRun amplifier-unified serve to run in this terminal.') from None
+        raise SystemExit(f'Background setup did not complete: {exc}\nRun amplifier serve to run in this terminal.') from None
 
 
 def main():
@@ -903,7 +903,7 @@ def main():
                       "when you need one.")
         except (OSError, ValueError):
             print("Amplifier could not confirm that the saved sign-in key or password is removed. Run this: "
-                  "amplifier-unified browsers key --remove.")
+                  "amplifier browsers key --remove.")
         return
     if args.command == "doctor":
         # Escape unencodable diagnostic text, not output from other commands.
@@ -935,7 +935,7 @@ def main():
                 result = deployment_service.install(data_dir, args.workspace, replace=args.replace)
                 if result['status'] == 'current':
                     print(f"Service configuration already matches: {result['path']}\n"
-                          "After a package update, use amplifier-unified service restart to load the new version.")
+                          "After a package update, use amplifier service restart to load the new version.")
                 else:
                     print(f"Service {result['status']}: {result['path']}")
                 if result.get('backup'):

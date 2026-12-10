@@ -170,7 +170,7 @@ def test_default_name_fallback_and_no_name_are_safe(host, monkeypatch, password_
     with pytest.raises(SystemExit) as stopped:
         password_command()
     assert str(stopped.value) == ('No Amplifier username is set. Run: '
-                                  'amplifier-unified browsers password --username NAME. Nothing was changed.')
+                                  'amplifier browsers password --username NAME. Nothing was changed.')
     capsys.readouterr()
     # An explicitly chosen name does not depend on either default-name reader.
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: PASSWORD)

@@ -1559,7 +1559,7 @@ def test_key_command_shows_a_new_key_once_and_saves_only_its_record(key_command,
         "of the deployment guide.\n"
         'To set a password of your own instead, use the app on the PC: Open Settings, then "Advanced", then '
         '"Performance & runtime", then "Install app", then "Devices & apps". There, select "Set a password".\n'
-        "The key works until you make a new key, set a password, remove it (amplifier-unified browsers key --remove) "
+        "The key works until you make a new key, set a password, remove it (amplifier browsers key --remove) "
         "or sign out all browsers.\n")
     digest = auth.read_sign_in_key(home)[1]
     assert digest == hashlib.sha256(shown.replace("-", "").encode()).hexdigest()
@@ -1615,7 +1615,7 @@ def test_key_command_removes_the_key_and_the_sign_out_command_ends_it(key_comman
         key_command(command="sign-out")                     # The sign-out itself is done: no error exit.
         assert capsys.readouterr().out == signed_out + (
             "Amplifier could not confirm that the saved sign-in key or password is removed. Run this: "
-            "amplifier-unified browsers key --remove.\n")
+            "amplifier browsers key --remove.\n")
         assert auth.read_sign_in_key(home) == record
 
 
@@ -1650,7 +1650,7 @@ def test_key_command_refusals_are_plain_and_change_nothing(key_command, home, mo
     assert str(stopped.value) == "On this computer, sign in with the host account password on the sign-in page."
     with pytest.raises(SystemExit) as stopped:
         key_command(origins=(LOCAL, PLAIN))
-    assert "amplifier-unified config set public_origins" in str(stopped.value)
+    assert "amplifier config set public_origins" in str(stopped.value)
     with pytest.raises(SystemExit) as stopped:
         key_command("--remove", command="sign-out")
         assert str(stopped.value) == "--remove is only valid with browsers key or browsers password."

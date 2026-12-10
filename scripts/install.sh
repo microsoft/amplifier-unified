@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Unified for this user. Existing Amplifier CLI state is never reset.
+# Install Amplifier for this user. Existing Amplifier CLI state is never reset.
 set -Eeuo pipefail
 umask 077
 version=latest
@@ -113,7 +113,7 @@ wheel="amplifier_unified-${version}-py3-none-any.whl"
 echo "Installing Amplifier $version..."
 run curl --proto '=https' --tlsv1.2 -fsSL "$release_base/download/v$version/$wheel" -o "$install_work/$wheel"
 run curl --proto '=https' --tlsv1.2 -fsSL "$release_base/download/v$version/SHA256SUMS" -o "$install_work/SHA256SUMS"
-# Python and Unified live in uv-managed environments; system Python is unchanged.
+# Python and Amplifier live in uv-managed environments; system Python is unchanged.
 run "$uv_command" python install 3.13
 run "$uv_command" run --no-project --python 3.13 python -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); name=sys.argv[2]; rows=[line.split() for line in (p/"SHA256SUMS").read_text().splitlines()]; expected=next((r[0] for r in rows if len(r)==2 and r[1].lstrip("*")==name),None); actual=hashlib.sha256((p/name).read_bytes()).hexdigest(); sys.exit(0 if expected==actual else "Release checksum verification failed")' "$install_work" "$wheel"
 if ! run "$uv_command" tool install --upgrade --python 3.13 "$install_work/$wheel"; then
@@ -126,14 +126,21 @@ if ! run "$uv_command" tool install --upgrade --python 3.13 "$install_work/$whee
 fi
 tool_bin="$("$uv_command" tool dir --bin)"
 export PATH="$tool_bin:$PATH"
+# Read the entry from this installed package, not another product's command on
+# PATH. Explicit older releases retain their original entry; no alias is made.
+installed_bin="$("$uv_command" tool dir)/amplifier-unified/bin"
+installed_launcher="$installed_bin/amplifier"
+if [ ! -x "$installed_launcher" ]; then
+  installed_launcher="$installed_bin/amplifier-unified"
+fi
 echo 'Starting your service…'
 if $no_open; then
-  run "$tool_bin/amplifier-unified" --no-open
+  run "$installed_launcher" --no-open
 else
-  run "$tool_bin/amplifier-unified"
+  run "$installed_launcher"
 fi
 echo 'Amplifier is ready. Finish setup in the web app.'
 # Include the actual serving URL even when browser opening is disabled/unavailable.
 grep '^Open:' "$install_log" | tail -1 || true
-echo "Launch again: $tool_bin/amplifier-unified"
+echo "Launch again: $installed_launcher"
 echo "Installation log: $install_log"

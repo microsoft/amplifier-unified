@@ -544,3 +544,13 @@ def test_windows_default_launcher_refuses_before_setup_or_browser(tmp_path, monk
     monkeypatch.setattr(cli.webbrowser, 'open', lambda *a: pytest.fail('No browser'))
     with pytest.raises(SystemExit, match='Windows default launcher remains unavailable'):
         cli.main()
+
+
+@pytest.mark.parametrize("option", ["--help", "--version"])
+def test_current_cli_entry_names_amplifier(monkeypatch, capsys, option):
+    monkeypatch.setattr(sys, "argv", ["amplifier", option])
+    with pytest.raises(SystemExit) as done:
+        _parse()
+    assert done.value.code == 0
+    output = capsys.readouterr().out
+    assert "amplifier" in output and "amplifier-unified" not in output and "Unified" not in output
