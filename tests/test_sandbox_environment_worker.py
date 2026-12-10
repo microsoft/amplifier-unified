@@ -147,3 +147,39 @@ def test_version_mismatch_is_pre_effect_refusal():
     lib.version = lambda: '0.20.0'
     assert worker.execute_call(payload(), lib)['effectAdmitted'] is False
     assert not lib.calls
+
+
+def test_included_patch_uses_existing_instance_without_recreating_or_rebinding():
+    lib = Library()
+    lib.value.update(state='stopped')
+    request = {**owned(lib, 'remove'), 'sandboxPackage': worker.included_contract()}
+    lib.version = lambda: '0.21.1'
+    result = worker.execute_call(request, lib)
+    assert result['status'] == 'removed'
+    assert lib.calls == [
+        ('inspect', ('sb-original',), {'state_root': worker.Path('/private/sandbox')}),
+        ('lifecycle', ('sb-original', 'destroy', 'owner-one'),
+         {'generation': 2, 'force': False, 'state_root': worker.Path('/private/sandbox')}),
+    ]
+
+
+@pytest.mark.parametrize('version', ['0.20.9', '0.22.0', '0.21.0rc1', '0.21', None])
+def test_included_unsupported_library_refuses_before_read_or_effect(version):
+    lib = Library()
+    lib.version = lambda: version
+    result = worker.execute_call({**payload(), 'sandboxPackage': worker.included_contract()}, lib)
+    assert result['code'] == 'sandbox_version_unqualified' and result['effectAdmitted'] is False
+    assert not lib.calls
+
+
+def test_managed_installation_keeps_its_existing_exact_version_boundary():
+    lib = Library()
+    lib.version = lambda: '0.21.1'
+    assert worker.execute_call(payload(), lib)['effectAdmitted'] is False
+    assert not lib.calls
+
+
+def test_unrecognized_included_contract_cannot_select_the_current_library():
+    lib = Library()
+    result = worker.execute_call({**payload(), 'sandboxPackage': {'name': 'sandbox-computer', 'apiVersion': '0.22'}}, lib)
+    assert result['code'] == 'sandbox_contract_unqualified' and not lib.calls

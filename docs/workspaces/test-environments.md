@@ -12,25 +12,41 @@ qualified by this implementation.
 
 ### Sandbox provider
 
-The same environment actions and resource ledger can use an explicitly
-configured Sandbox Computer 0.21.0 installation. This provider is separate from
-Docker and Incus: existing resources retain their original installation and
-configuration. It calls the installed public Python library in the existing
+The same environment actions and resource ledger can use the included Sandbox
+Computer library or an explicitly configured managed installation. This provider
+is separate from Docker and Incus: existing resources retain their original
+instance, owner, baseline and configuration. It calls the installed public Python library in the existing
 isolated helper, not engine commands or MCP, and adds no manager, scheduler or
 registry. The provider does not install software, prepare an image, enable an
 engine, or create a guest during setup/readiness reads.
 
-Preinstallation and source selection are prerequisites, not implemented setup:
-the ordinary Smart Tools installation owner must retain the exact Sandbox source
-and interpreter, and an operator must provide an authorized prepared baseline
-and its private existing Sandbox state directory. The existing private
-`test-environments.json` selects `backend: "sandbox"`, `enabled`,
-`installationId`, `commit`, and a `sandbox` object containing `stateRoot`,
+The application dependency lock and native runtime composition select and include
+the library during installation or explicit Repair, including the offline
+dependency closure. Ordinary startup, status reads and first use do not fetch or
+prepare it. Missing or incompatible software calls for Repair. Package installation
+does not establish engine access or baseline readiness: an operator must still
+provide an authorized prepared baseline and its private existing Sandbox state
+directory. The existing private `test-environments.json` selects
+`backend: "sandbox"`, `enabled`, and a `sandbox` object containing `stateRoot`,
 `baselineId`, `baselineRevision`, `name`, `location`, `retention`, `network`, and
 `profile`. The labels name the environment and the local computer; they do not
-select a remote transport. Initial platform support is the existing POSIX helper
-boundary; native Windows integration, remote routing and packaged installation
-selection need their own qualification. No lazy bootstrap is provided.
+select a remote transport. Omitting `installationId` and `commit` uses the included
+library. Supplying both retains the existing independently managed Smart Tool
+selection and its exact interpreter; introducing the included package never
+retargets that selection.
+
+An included-library configuration retains its supported public API family, not an
+app Python path. The current compatible app manages the same instance after an
+update, including stopped instances. The selected 0.21 patch family uses the same
+adapter contract; exact package source remains dependency provenance. Sandbox's
+[public reader](https://github.com/bkrabach/amplifier-smart-tool-sandbox/blob/431ee28417e9aa50a54bb676e1d53cc7ebb8ddb5/docs/maintenance.md#private-state-compatibility)
+owns registry compatibility and refuses unknown state. No old app
+generation is retained merely because it created an environment. Instance,
+operation, owner, baseline, generation and unresolved-outcome checks remain in
+force; a software update does not authorize recreation or replay. Explicit managed
+tool installations retain their existing removal guards. Initial platform support
+is the existing POSIX helper boundary; native Windows integration and remote
+routing need their own qualification. No lazy bootstrap is provided.
 
 Use `workspace.environments.start` with `profileId: "sandbox"`. Its public
 capability and resource say `sourceCopied: false`: this creates the selected

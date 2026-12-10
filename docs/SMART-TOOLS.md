@@ -2,7 +2,15 @@
 
 Unified adds first-class support for optional Smart Tool adapters while retaining its
 AmplifierSession, bundles, worker lanes, chat, notifications, and loop-live voice flow.
-The host contains no imports, routes, or special cases for individual Smart Tools.
+Optional catalog tools use the shared package and connection owners. Built-in
+capabilities can use a selected public tool library through their existing domain
+owner: Sandbox is included in the application runtime and uses the
+[test-environment owner](workspaces/test-environments.md), without another package
+store or updater. It requires no catalog install, MCP connection or model extra.
+Its installed-package status is separate from engine access and prepared-baseline
+readiness. Installation and explicit Repair prepare the included dependency;
+startup, reads and first use never download it. Existing explicitly managed Sandbox
+installations remain independently selected. Other catalog tools stay optional.
 
 ## Add a tool
 

@@ -7,10 +7,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 
 # Worst-case JSON escaping for two streams still fits the host's 128 KiB frame.
 LIMIT = 8 * 1024
+PACKAGE_NAME = 'sandbox-computer'
+PACKAGE_API = '0.21'
+
+
+def included_contract():
+    """A public library contract, not an app generation or executable lease."""
+    return {'name': PACKAGE_NAME, 'apiVersion': PACKAGE_API}
+
+
+def included_version(version):
+    # The dependency lock selects exact code. A patch release does not change
+    # this adapter's API family or make an instance depend on an old app Python.
+    return isinstance(version, str) and re.fullmatch(r'0\.21\.[0-9]+', version) is not None
 
 
 def plain(value):
@@ -54,8 +68,12 @@ def result(value, payload, *, advancing=False):
 
 
 def execute_call(payload, lib):
-    if lib.version() != '0.21.0':
-        return refusal('sandbox_version_unqualified', 'This adapter requires the selected Sandbox Computer 0.21.0 package.')
+    included = payload.get('sandboxPackage')
+    if included is not None and included != included_contract():
+        return refusal('sandbox_contract_unqualified', 'This Sandbox library contract is not supported.')
+    version = lib.version()
+    if not (included_version(version) if included is not None else version == '0.21.0'):
+        return refusal('sandbox_version_unqualified', 'This adapter requires its selected Sandbox Computer library.')
     action = payload['action']
     state = Path(payload['sandbox']['stateRoot'])
     owner = payload['sandboxOwner']

@@ -514,6 +514,8 @@ def invoke(config, home, row, action, args, *, _qualification=False,
             helper = Path(__file__).with_name('sandbox_environment_worker.py')
             payload.update(sandbox=config['sandbox'], sandboxOwner=row['sandboxOwner'],
                            sandboxBinding=row.get('sandboxBinding'), argv=args.get('argv'))
+            if 'sandboxPackage' in config:
+                payload['sandboxPackage'] = config['sandboxPackage']
         if row.get('preparedDependencies') and not witness_read:
             prepared = dependencies.validate_receipt(row['preparedDependencies'], row['snapshot'], row['profileId'])
             if prepared['backend'] != config.get('backend', 'docker'):
@@ -526,10 +528,11 @@ def invoke(config, home, row, action, args, *, _qualification=False,
                 if runtime is not None:
                     payload['runtimeWorkdir'] = runtime
         environment = {'PATH': os.defpath, 'HOME': str(folder), 'LANG': 'C.UTF-8'}
-        command = [config['python'], '-I', '-B', str(helper)]
+        python = sandbox_provider.interpreter(config) if config.get('backend') == 'sandbox' else config['python']
+        command = [python, '-I', '-B', str(helper)]
         if cleanup:
             from .environment_cleanup_execution import BOOTSTRAP
-            command = [config['python'], '-I', '-B', '-c', BOOTSTRAP]
+            command = [python, '-I', '-B', '-c', BOOTSTRAP]
         process = subprocess.Popen(command, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder, env=environment, start_new_session=True)
     except (OSError, ValueError, KeyError, TypeError):
@@ -554,13 +557,13 @@ def invoke(config, home, row, action, args, *, _qualification=False,
                     from .environment_cleanup_execution import send
                     send(process, frame)
                 ready = _cleanup_gate.receive(process)
-                lifecycle = _cleanup_gate.validate(ready, process, config['python'])
+                lifecycle = _cleanup_gate.validate(ready, process, python)
                 _cleanup_gate.recheck()
                 # Callback durably records the permit, then repeats actual
                 # authority/owner/receipt/source/backend checks after the wait.
                 final_guard = _cleanup_permit(_cleanup_gate.evidence(ready), lifecycle)
                 _cleanup_gate.recheck()
-                _cleanup_gate.validate(ready, process, config['python'])
+                _cleanup_gate.validate(ready, process, python)
             except Exception:
                 # No operation payload/permit was written. Reap the actual
                 # blocked child in finally before returning this positive proof.
@@ -575,7 +578,7 @@ def invoke(config, home, row, action, args, *, _qualification=False,
             def commit_guard():
                 final_guard()
                 _cleanup_gate.recheck()
-                _cleanup_gate.validate(ready, process, config['python'])
+                _cleanup_gate.validate(ready, process, python)
             send(process, payload, maximum=65536, before_commit=commit_guard)
         else:
             process.stdin.write(json.dumps(payload).encode())

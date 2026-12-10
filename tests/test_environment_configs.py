@@ -59,6 +59,15 @@ def test_untrusted_fields_and_partial_publication_fail_closed(tmp_path, monkeypa
     assert not list((tmp_path / 'workspace-resources' / 'backend-configs').iterdir())
 
 
+@pytest.mark.parametrize('extra', [{'python': '/old/app/python'}, {'installationId': 'a' * 24}, {'commit': 'b' * 40}])
+def test_included_library_snapshot_cannot_become_an_executable_selection(tmp_path, extra):
+    from amplifier_web.sandbox_environment_worker import included_contract
+    value = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), **extra}
+    with pytest.raises(ValueError, match='retain an interpreter'):
+        configs.retain(tmp_path, value)
+    assert not (tmp_path / 'workspace-resources').exists()
+
+
 def test_changed_active_configuration_requalifies_exact_retained_installation(tmp_path, monkeypatch):
     value = config()
     identity = configs.retain(tmp_path, value)

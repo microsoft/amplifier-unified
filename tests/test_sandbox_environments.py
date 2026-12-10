@@ -1,6 +1,7 @@
 """Sandbox uses ordinary environment authority, resource and request owners."""
 from types import SimpleNamespace
 import os
+import sys
 
 from filelock import FileLock
 import pytest
@@ -207,3 +208,117 @@ def test_configuration_requires_existing_managed_installation_and_private_state(
     state.chmod(0o755)
     with pytest.raises(ValueError, match='private'):
         sandbox.validate_configuration(app, raw)
+
+
+def included_settings(tmp_path):
+    state = tmp_path / 'sandbox-state'
+    state.mkdir(mode=0o700)
+    return {'enabled': True, 'backend': 'sandbox', 'sandbox': {
+        'stateRoot': str(state), 'baselineId': 'ubuntu', 'baselineRevision': 2,
+        'retention': 'persistent', 'network': 'none', 'profile': 'automation',
+        'name': 'Ubuntu', 'location': 'This computer'}}
+
+
+@pytest.mark.parametrize('version,status,installed,compatible', [
+    ('0.21.0', 'installed', True, True), ('0.21.3', 'installed', True, True),
+    ('0.22.0', 'incompatible', True, False), (None, 'missing', False, False),
+])
+def test_included_package_status_is_local_metadata_not_engine_readiness(monkeypatch, version, status, installed, compatible):
+    before = {name for name in sys.modules if name.startswith('sandbox_computer')}
+    def metadata(name):
+        assert name == 'sandbox-computer'
+        if version is None:
+            raise sandbox.metadata.PackageNotFoundError(name)
+        return version
+    monkeypatch.setattr(sandbox.metadata, 'version', metadata)
+    result = sandbox.installed_package()
+    assert result == {'id': 'sandbox', 'label': 'Sandbox', 'ownership': 'included',
+        'package': 'sandbox-computer', 'version': version, 'status': status,
+        'installed': installed, 'compatible': compatible}
+    assert {name for name in sys.modules if name.startswith('sandbox_computer')} == before
+
+
+def test_included_configuration_requires_no_tool_registration_or_engine_probe(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.0')
+    raw = included_settings(tmp_path)
+    app = SimpleNamespace(data_dir=tmp_path)
+    config, status, message = sandbox.validate_configuration(app, raw)
+    assert status == 'configured' and 'readiness have not been checked' in message
+    assert config == {**raw, 'sandboxPackage': worker.included_contract()}
+    assert not (tmp_path / 'smart-tools').exists()
+    assert sandbox.interpreter(config) == sys.executable
+    with pytest.raises(ValueError, match='separate'):
+        sandbox.validate_configuration(app, {**raw, 'python': '/untrusted/python'})
+    with pytest.raises(ValueError, match='separate'):
+        sandbox.validate_configuration(app, {**raw, 'installationId': 'a' * 24})
+    (tmp_path / 'sandbox-state').chmod(0o755)
+    with pytest.raises(ValueError, match='private'):
+        sandbox.validate_configuration(app, raw)
+
+
+@pytest.mark.parametrize('version', [None, '0.20.0', '0.22.0'])
+def test_included_missing_or_incompatible_package_refuses_without_installing(tmp_path, monkeypatch, version):
+    def metadata(_):
+        if version is None:
+            raise sandbox.metadata.PackageNotFoundError('sandbox-computer')
+        return version
+    monkeypatch.setattr(sandbox.metadata, 'version', metadata)
+    with pytest.raises(ValueError, match='Repair Amplifier'):
+        sandbox.validate_configuration(SimpleNamespace(data_dir=tmp_path), included_settings(tmp_path))
+    assert not (tmp_path / 'smart-tools').exists()
+
+
+def test_included_saved_instance_uses_current_app_without_an_old_runtime_dependency(tmp_path, monkeypatch):
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.0')
+    monkeypatch.setattr(sandbox.sys, 'executable', '/app/first/bin/python')
+    app = SimpleNamespace(data_dir=tmp_path)
+    raw = included_settings(tmp_path)
+    original, _, _ = sandbox.validate_configuration(app, raw)
+    identity = configs.retain(tmp_path, original)
+    receipt = tmp_path / 'workspace-resources' / 'backend-configs' / (identity + '.json')
+    before = receipt.read_bytes()
+    lib = Library()
+    lib.value.update(state='stopped')
+    request = {'action': 'read', 'operationId': 'operation-one', 'sandboxOwner': 'owner-one',
+               'sandbox': original['sandbox'], 'sandboxPackage': original['sandboxPackage']}
+    request['sandboxBinding'] = worker.bind(lib.value, request)
+
+    # A later app runs the compatible public reader against the exact retained
+    # owner. No obsolete Python, new allocation, acquire or saved-state edit.
+    monkeypatch.setattr(sandbox.sys, 'executable', '/app/next/bin/python')
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.1')
+    lib.version = lambda: '0.21.1'
+    current, _, _ = sandbox.validate_configuration(app, raw)
+    resolved = configs.resolve(app, {'backendKey': identity, 'backendConfigRetained': True}, current)
+    assert resolved == original and 'python' not in resolved
+    assert configs.resolve(app, {'backendKey': identity, 'backendConfigRetained': True}, None) == original
+    assert sandbox.interpreter(resolved) == '/app/next/bin/python'
+    result = worker.execute_call(request, lib)
+    assert result['status'] == 'stopped' and result['sandbox'] == request['sandboxBinding']
+    assert [call[0] for call in lib.calls] == ['inspect'] and receipt.read_bytes() == before
+
+
+def test_explicit_managed_interpreter_is_not_retargeted_to_included_package(monkeypatch):
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: pytest.fail('Managed selection is independently owned'))
+    assert sandbox.interpreter({'python': '/managed/retained/python'}) == '/managed/retained/python'
+    with pytest.raises(ValueError, match='managed interpreter'):
+        sandbox.interpreter({'sandboxPackage': worker.included_contract(), 'python': '/other/python'})
+
+
+def test_included_invocation_uses_current_isolated_python_and_passes_retained_identity(tmp_path, monkeypatch):
+    from test_test_environment_worker import allocated
+    home, row = allocated(tmp_path)
+    row.update(sandboxOwner='original-owner', sandboxBinding={'id': 'original-instance', 'generation': 4})
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.0')
+    monkeypatch.setattr(owner, '__file__', str(tmp_path / 'owner.py'))
+    monkeypatch.setenv('OPENAI_API_KEY', 'never-forward-this')
+    (tmp_path / 'sandbox_environment_worker.py').write_text(
+        "import json,os,sys\np=json.load(sys.stdin)\n"
+        "print(json.dumps({'ok':True,'python':sys.executable,'isolated':sys.flags.isolated,"
+        "'package':p['sandboxPackage'],'instance':p['sandboxBinding'],'owner':p['sandboxOwner'],"
+        "'operation':p['operationId'],'leaked':'OPENAI_API_KEY' in os.environ}))\n")
+    config = {**included_settings(tmp_path), 'sandboxPackage': worker.included_contract()}
+    result = owner.invoke(config, home, row, 'read', {})
+    assert result == {'ok': True, 'python': sys.executable, 'isolated': 1,
+        'package': worker.included_contract(), 'instance': row['sandboxBinding'],
+        'owner': 'original-owner', 'operation': row['launchOperationId'], 'leaked': False}

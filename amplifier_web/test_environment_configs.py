@@ -14,7 +14,7 @@ import stat
 import uuid
 
 MAX_BYTES = 65536
-FIELDS = {'enabled', 'installationId', 'commit', 'backend', 'incus', 'sandbox', 'dockerHost', 'image',
+FIELDS = {'enabled', 'installationId', 'commit', 'backend', 'incus', 'sandbox', 'sandboxPackage', 'dockerHost', 'image',
           'maxRunning', 'maxInstances', 'minFreeBytes', 'python', 'admissionRoot', 'retentionMode', 'remoteRunner', 'capacityPolicyId', 'runnerQualificationRequired', 'originSnapshotVersion'}
 INCUS_FIELDS = {'executable', 'executableSha256', 'packageSha256', 'incusExecutable', 'configDir',
                 'admissionDir', 'project', 'image', 'daemonFingerprint', 'maxRunning',
@@ -70,6 +70,11 @@ def read_at(descriptor, identity):
     if 'sandbox' in config:
         from .sandbox_environments import settings
         settings(config['sandbox'])
+    if 'sandboxPackage' in config:
+        from .sandbox_environments import package_contract
+        package_contract(config['sandboxPackage'])
+        if config.get('backend') != 'sandbox' or any(key in config for key in ('python', 'installationId', 'commit')):
+            raise ValueError('Included Sandbox configuration cannot retain an interpreter.')
     return config
 
 
@@ -82,6 +87,11 @@ def retain(home, config):
     if 'sandbox' in config:
         from .sandbox_environments import settings
         settings(config['sandbox'])
+    if 'sandboxPackage' in config:
+        from .sandbox_environments import package_contract
+        package_contract(config['sandboxPackage'])
+        if config.get('backend') != 'sandbox' or any(key in config for key in ('python', 'installationId', 'commit')):
+            raise ValueError('Included Sandbox configuration cannot retain an interpreter.')
     content = json.dumps({'version': 1, 'configuration': config}, sort_keys=True).encode()
     if len(content) > MAX_BYTES:
         raise ValueError('The qualified backend configuration exceeds its bound.')

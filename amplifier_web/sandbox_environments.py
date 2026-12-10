@@ -1,19 +1,62 @@
 """Sandbox provider for the existing task resource and operation owners.
 
-Only the isolated worker imports Sandbox. Configuration selects an already
-installed tool and prepared baseline; reading or using it never installs either.
+Only the isolated worker imports Sandbox. Configuration selects the included
+library or an explicit managed tool and a prepared baseline; reads never install.
 """
 from __future__ import annotations
 
 import os
+from importlib import metadata
 from pathlib import Path
 import re
 import stat
+import sys
 
 from filelock import FileLock, Timeout as LockTimeout
 
 REPOSITORY = 'https://github.com/bkrabach/amplifier-smart-tool-sandbox'
 FIELDS = {'stateRoot', 'baselineId', 'baselineRevision', 'name', 'location', 'retention', 'network', 'profile'}
+
+
+def package_contract(value):
+    from .sandbox_environment_worker import included_contract
+    if value != included_contract():
+        raise ValueError('The included Sandbox library contract is not supported.')
+    return dict(value)
+
+
+def installed_package():
+    """Local package metadata only; no library import, engine probe or setup."""
+    from .sandbox_environment_worker import PACKAGE_NAME, included_version
+    try:
+        version = metadata.version(PACKAGE_NAME)
+    except metadata.PackageNotFoundError:
+        version = None
+    compatible = included_version(version)
+    return {'id': 'sandbox', 'label': 'Sandbox', 'ownership': 'included',
+            'package': PACKAGE_NAME, 'version': version, 'installed': version is not None,
+            'compatible': compatible,
+            'status': 'installed' if compatible else 'incompatible' if version is not None else 'missing'}
+
+
+def _included(value):
+    contract = package_contract(value)
+    package = installed_package()
+    if not package['installed']:
+        raise ValueError('The included Sandbox package is missing. Repair Amplifier before using it.')
+    if not package['compatible']:
+        raise ValueError('The included Sandbox package does not support this library contract. Repair Amplifier before using it.')
+    return contract
+
+
+def interpreter(config):
+    """Use current compatible software for an included library's saved instance."""
+    if 'sandboxPackage' not in config:
+        return config['python']
+    if any(key in config for key in ('python', 'installationId', 'commit')):
+        raise ValueError('Included Sandbox software cannot select a managed interpreter.')
+    _included(config['sandboxPackage'])
+    return sys.executable
 
 
 def settings(value):
@@ -38,29 +81,37 @@ def settings(value):
 def validate_configuration(app, value):
     if os.name != 'posix':
         raise ValueError('This Sandbox adapter requires its POSIX helper; native Windows integration is not qualified.')
-    if set(value) != {'enabled', 'backend', 'installationId', 'commit', 'sandbox'}:
+    base = {'enabled', 'backend', 'sandbox'}
+    managed = 'installationId' in value or 'commit' in value
+    expected = base | {'installationId', 'commit'} if managed else base | ({'sandboxPackage'} if 'sandboxPackage' in value else set())
+    if set(value) != expected:
         raise ValueError('Sandbox settings must remain separate from Docker and Incus settings.')
     selected = settings(value['sandbox'])
-    identity, commit = value['installationId'], value['commit']
-    if (not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{24}', identity)
-            or not isinstance(commit, str) or not re.fullmatch('[a-f0-9]{40}', commit)):
-        raise ValueError('Select an exact installed Sandbox source.')
-    rows = getattr(getattr(app, 'smart_tools', None), 'state', {}).get('installations', ())
-    installed = next((item for item in rows if item.get('id') == identity), None)
-    if (not installed or installed.get('status') != 'installed' or installed.get('commit') != commit
-            or installed.get('repository', '').removesuffix('.git') != REPOSITORY):
-        raise ValueError('Install the selected Sandbox package before enabling its provider.')
-    root = app.data_dir / 'smart-tools' / 'installs' / identity
-    python = root / 'venv' / 'bin' / 'python'
-    if installed.get('python') != str(python) or not python.is_file() or root.is_symlink() or (root / 'venv').is_symlink():
-        raise ValueError('The exact installed Sandbox interpreter is unavailable.')
+    if managed:
+        identity, commit = value['installationId'], value['commit']
+        if (not isinstance(identity, str) or not re.fullmatch('[a-f0-9]{24}', identity)
+                or not isinstance(commit, str) or not re.fullmatch('[a-f0-9]{40}', commit)):
+            raise ValueError('Select an exact installed Sandbox source.')
+        rows = getattr(getattr(app, 'smart_tools', None), 'state', {}).get('installations', ())
+        installed = next((item for item in rows if item.get('id') == identity), None)
+        if (not installed or installed.get('status') != 'installed' or installed.get('commit') != commit
+                or installed.get('repository', '').removesuffix('.git') != REPOSITORY):
+            raise ValueError('Install the selected Sandbox package before enabling its provider.')
+        root = app.data_dir / 'smart-tools' / 'installs' / identity
+        python = root / 'venv' / 'bin' / 'python'
+        if installed.get('python') != str(python) or not python.is_file() or root.is_symlink() or (root / 'venv').is_symlink():
+            raise ValueError('The exact installed Sandbox interpreter is unavailable.')
+        qualified = {**value, 'python': str(python)}
+    else:
+        from .sandbox_environment_worker import included_contract
+        qualified = {**value, 'sandboxPackage': _included(value.get('sandboxPackage', included_contract()))}
     state = Path(selected['stateRoot'])
     if any(p.is_symlink() for p in (state, *state.parents)):
         raise ValueError('The prepared Sandbox state directory was replaced.')
     info = state.stat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError('Sandbox requires an existing private state directory owned by this account.')
-    return {**value, 'sandbox': selected, 'python': str(python)}, 'configured', (
+    return {**qualified, 'sandbox': selected}, 'configured', (
         f"Sandbox · {selected['name']} · on {selected['location']}. "
         'The installed provider is configured; guest and desktop readiness have not been checked.')
 
