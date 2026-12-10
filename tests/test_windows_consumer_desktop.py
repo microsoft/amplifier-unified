@@ -1,7 +1,9 @@
 """Native app files remain subordinate to the existing installation owner."""
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 
@@ -38,6 +40,30 @@ def complete(root, value):
     (root / windows_uninstall.COMPLETE).write_text(json.dumps(online._complete(value)))
 
 
+@pytest.mark.parametrize('floor', [None, {}, {'sequence': True, 'recipeSha256': 'a' * 64},
+                                 {'sequence': 0, 'recipeSha256': 'a' * 64},
+                                 {'sequence': 1, 'recipeSha256': 'bad'},
+                                 {'sequence': 1, 'recipeSha256': 'a' * 64, 'trusted': True}])
+def test_invalid_native_release_ordering_record_is_not_an_installed_identity(tmp_path, private, floor):
+    value = request(tmp_path); root = tmp_path / 'install'; root.mkdir()
+    complete(root, value)
+    saved = json.loads((root / windows_uninstall.COMPLETE).read_bytes())
+    saved['desktop']['releaseSelection'] = floor
+    (root / windows_uninstall.COMPLETE).write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match='ordering record'): desktop.installed(root)
+
+
+def test_offline_repair_preserves_ordering_floor_without_claiming_selected_recipe_bytes(tmp_path, private):
+    value = request(tmp_path)
+    before = {**value['desktopSelection'], 'releaseSelection': {'sequence': 17, 'recipeSha256': 'a' * 64}}
+    changed = {**value['desktopSelection'], 'source': 'b' * 40, 'manifestSha256': 'c' * 64}
+    result = desktop.completion(changed, previous=before)
+    assert result == {**changed, 'releaseSelection': before['releaseSelection']}
+    root = tmp_path / 'install'; root.mkdir()
+    (root / windows_uninstall.COMPLETE).write_text(json.dumps({'schema': 1, 'desktop': result}))
+    assert desktop.installed(root) == changed
+
+
 def add_asset(value, name, data):
     incoming = Path(value['windowsDesktop']['directory'])
     path = incoming / name
@@ -50,6 +76,83 @@ def add_asset(value, name, data):
     value['windowsDesktop']['sha256'] = hashlib.sha256(raw).hexdigest()
     value['desktopSelection'] = desktop.selection(raw, manifest)
     return incoming
+
+
+@pytest.mark.parametrize('change', [None, 'installer', 'source', 'version', 'manifest', 'target',
+                                  'relative-installer', 'relative-source', 'extra-field', 'invalid-hash'])
+def test_native_source_binds_final_installer_and_exact_app_inventory(tmp_path, change):
+    from tests.test_release_channels import recipe, artifact
+    value = request(tmp_path)
+    installer = tmp_path / 'AmplifierSetup.exe'
+    installer.write_bytes(b'exact final native installer')
+    selected = value['desktopSelection']
+    native = {'product': 'amplifier-client-windows', 'packageKind': 'windows-inno-complete-installer',
+              **{key: selected[key] for key in ('source', 'version', 'manifestSha256')},
+              'installer': artifact('AmplifierSetup.exe', installer.read_bytes())}
+    value.update(nativeInstaller=str(installer), delivery={'recipe': {
+        **recipe(), 'target': value['target'], 'schemaVersion': 2, 'native': native}})
+    if change == 'installer': installer.write_bytes(b'different final native installer')
+    elif change in {'source', 'manifest'}: native['source' if change == 'source' else 'manifestSha256'] = 'f' * (40 if change == 'source' else 64)
+    elif change == 'version': native['version'] = '1.2.4'
+    elif change == 'target': value['target'] = 'windows-aarch64'
+    elif change == 'relative-installer': value['nativeInstaller'] = installer.name
+    elif change == 'relative-source': value['windowsDesktop']['directory'] = 'client'
+    elif change == 'extra-field': value['windowsDesktop']['trusted'] = True
+    elif change == 'invalid-hash': value['windowsDesktop']['sha256'] = None
+    if change:
+        with pytest.raises(ValueError): desktop.native_source(value)
+    else:
+        assert desktop.native_source(value) == selected
+
+
+@pytest.mark.parametrize('state', ['partial-old', 'absent', 'foreign-file', 'foreign-directory',
+                                 'mixed-bytes', 'new-manifest', 'changed-receipt', 'live-native'])
+def test_previous_native_removal_accepts_only_captured_old_subset(tmp_path, monkeypatch, private, state):
+    from amplifier_web import windows_removal
+    value = request(tmp_path)
+    root = tmp_path / 'install'; root.mkdir()
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: False)
+    desktop.install(root, value); complete(root, value)
+    previous = (root / desktop.FOLDER / desktop.MANIFEST).read_bytes()
+    old_complete = (root / windows_uninstall.COMPLETE).read_bytes()
+    folder = root / desktop.FOLDER
+    if state == 'partial-old':
+        (folder / desktop.MANIFEST).unlink(); (folder / 'library.dll').unlink()
+    elif state == 'absent': shutil.rmtree(folder)
+    elif state == 'foreign-file': (folder / 'personal.txt').write_bytes(b'keep')
+    elif state == 'foreign-directory': (folder / 'personal').mkdir()
+    elif state == 'mixed-bytes': (folder / 'library.dll').write_bytes(b'new generation bytes')
+    elif state == 'new-manifest':
+        changed = json.loads(previous); changed['version'] = '1.2.4'
+        (folder / desktop.MANIFEST).write_text(json.dumps(changed))
+    elif state == 'changed-receipt':
+        changed = json.loads(old_complete); changed['desktop']['source'] = 'f' * 40
+        (root / windows_uninstall.COMPLETE).write_text(json.dumps(changed))
+    else: monkeypatch.setattr(application_retention, 'process_references', lambda paths: [713])
+    before = {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob('*')}
+    removed = []
+    @contextmanager
+    def owner(path):
+        assert path == root / 'bin'
+        class Owned:
+            def identity(self, name):
+                assert name == 'desktop'
+                return [folder.stat().st_ino, 0, 0, 0, 0]
+            def remove(self, names, *, expected_folders):
+                assert names == ['desktop']
+                assert expected_folders == {'desktop': self.identity('desktop')}
+                removed.append(names); shutil.rmtree(folder)
+                return {'leftCount': 0}
+        yield Owned()
+    monkeypatch.setattr(windows_removal, 'folder', owner)
+    if state in {'partial-old', 'absent'}:
+        desktop.remove_previous(root, previous, value['desktopSelection'])
+        assert not folder.exists() and len(removed) == (state == 'partial-old')
+        assert (root / windows_uninstall.COMPLETE).read_bytes() == old_complete
+    else:
+        with pytest.raises(ValueError): desktop.remove_previous(root, previous, value['desktopSelection'])
+        assert not removed
+        assert {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob('*')} == before
 
 
 def test_large_native_asset_copies_verifies_and_launches_without_private_metadata_reads(

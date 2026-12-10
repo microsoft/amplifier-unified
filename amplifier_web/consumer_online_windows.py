@@ -135,7 +135,7 @@ def _desktop_finish(root, started):
     if (not isinstance(complete, dict) or complete.get('schema') != 1 or complete.get('packaged') is not True
             or not re.fullmatch(r'\d+\.\d+\.\d+', complete.get('version', ''))
             or not re.fullmatch('[a-f0-9]{40}', complete.get('revision', ''))
-            or complete.get('desktop') not in (None, selected)
+            or desktop.installed(root) not in (None, selected)
             or tuple(map(int, complete['version'].split('.'))) > tuple(map(int, request['version'].split('.')))):
         raise ValueError('The earlier setup completion record changed.')
     if os.path.lexists(root / 'new') or _raw(root, 'new.json') is not None:
@@ -146,6 +146,10 @@ def _desktop_finish(root, started):
 
 def _interrupted(root, started):
     """Discovery can offer explicit repair; it grants no cleanup authority."""
+    if started.get('phase') == 'native':
+        return _result(root, 'unknown', 'The native app update is unfinished. Check its saved finish request.',
+                       kind='consumer', nativeOnly=True,
+                       operation={'id': started['id'], 'root': str(root), 'phase': 'finish'})
     try:
         _preparation(root, started)
         from .release_channel_settings import read_saved
@@ -434,14 +438,20 @@ async def _child(root, python, request, phase):
         raise ValueError('Setup returned no confirmed result. Its saved operation was retained.')
     if result.returncode or response.get('ok') is False:
         return response
+    if request.get('nativeOnly') is True:
+        return response  # Its phased finish record remains the original outcome witness.
     with directory(root / 'temp', owned_root=root, create=False) as owned:
         owned.remove_private(name, hashlib.sha256(raw).hexdigest())
     return response
 
 
-def _complete(request):
+def _complete(request, *, root=None):
+    from . import windows_consumer_desktop as desktop
+    selected = desktop.completion(request.get('desktopSelection'),
+        recipe=request.get('delivery', {}).get('recipe'),
+        previous=desktop.installed_record(root) if root is not None else None)
     return {'schema': 1, 'version': request['version'], 'revision': request['revision'], 'packaged': True,
-            **({'desktop': request['desktopSelection']} if request.get('desktopSelection') else {}),
+            **({'desktop': selected} if selected is not None else {}),
             'releaseChannel': request['channel'], 'channelSetupOperation': request['operation']}
 
 
@@ -461,7 +471,7 @@ def _finish_entries(root, request, *, pending_desktop=None):
         current = _selected(root, request)
         from . import windows_consumer_desktop as desktop
         desktop.install(root, request, pending=pending_desktop)
-        complete = _complete(request)
+        complete = _complete(request, root=root)
         previous = _raw(root, uninstall.COMPLETE)
         if previous is None or json.loads(previous) != complete:
             _write(root, uninstall.COMPLETE, complete, previous=previous)
@@ -645,9 +655,210 @@ async def _retire_preparation(root, operation, *, confirmed=None):
         delete_started()
 
 
+_NATIVE_INPUTS = frozenset({'schemaVersion', 'action', 'nativeOnly', 'destination', 'delivery',
+                          'version', 'revision', 'target', 'channel', 'windowsDesktop',
+                          'nativeInstaller', 'operation', 'yes'})
+_NATIVE_SAVED = frozenset({'root', 'kind', 'phase', 'desktopSelection', 'nativeState',
+                         'nativeOriginalComplete', 'nativePreviousManifest', 'nativePhase'})
+
+
+def _native_request(value, *, saved=False):
+    from .consumer_updates import validate_delivery
+    from . import release_channels
+    if (not isinstance(value, dict) or set(value) != _NATIVE_INPUTS | (_NATIVE_SAVED if saved else set())
+            or type(value.get('schemaVersion')) is not int or value['schemaVersion'] != 1
+            or value.get('action') != 'install' or value.get('nativeOnly') is not True or value.get('yes') is not True
+            or not isinstance(value.get('operation'), str) or not re.fullmatch('[a-f0-9]{32}', value['operation'])
+            or not isinstance(value.get('destination'), str) or not Path(value['destination']).is_absolute()
+            or value.get('target') != payload.target()):
+        raise ValueError('Choose the exact local native app update request.')
+    delivery = validate_delivery(value['delivery'], version=value['version'], target=value['target'])
+    if (delivery.get('kind') != 'composed' or 'native' not in delivery['recipe']
+            or delivery['recipe']['revision'] != value['revision']):
+        raise ValueError('The native app update has no exact release selection.')
+    release_channels.channel(value['channel'])
+    if saved and (value['root'] != value['destination'] or value['kind'] != 'consumer'
+                  or value['phase'] != 'finish' or value['nativePhase'] not in {'remove', 'copy', 'complete'}):
+        raise ValueError('The saved native app update phase changed.')
+
+
+def _native_program(root, current, active):
+    from . import application_generations as generations
+    prefix = Path(active['prefix'] if active else current['bootstrap']).resolve()
+    if Path(sys.prefix).resolve() != prefix or not Path(__file__).resolve().is_relative_to(prefix):
+        raise ValueError('Run native maintenance with this installation’s selected application.')
+    return generations.executable(active) if active else payload.runtime(root).python
+
+
+def _native_snapshot(root, request):
+    from . import application_generations as generations, windows_service as service
+    from . import windows_launcher_refresh as refresh, release_channels, windows_consumer_desktop as desktop
+    from .release_channel_settings import read_saved
+    home = paths.home(root)
+    current = payload.record(home)
+    active = generations.active(home)
+    if active is not None and active['bootstrap'] != current['installation']:
+        raise ValueError('The selected host belongs to another installation.')
+    selected = active or current
+    before = (selected.get('consumerBundle') or selected.get('delivery') or {}).get('recipe')
+    if (before is None or any(selected[key] != request[key] for key in ('version', 'revision'))
+            or release_channels.compare(request['delivery']['recipe'], version=selected['version'],
+                                        installed_recipe=before) != 'current'):
+        raise ValueError('Native-only maintenance cannot replace or downgrade the host selection.')
+    chosen = read_saved(home) or release_channels.DEFAULT
+    if chosen != request['channel']:
+        raise ValueError('The installed update channel changed.')
+    desktop.release_selection(request['delivery']['recipe'], previous=desktop.installed_record(root))
+    owner = refresh.TaskService(home)
+    observed, spec = service._read(home)
+    run = owner.run()
+    pending = refresh.read_json(home, refresh.REQUEST)
+    if (spec != owner.spec or owner.launcher != payload.prefix(root) or run is None
+            or observed.get('state') != 4 or observed.get('instances') != 1
+            or owner.handoff_in_flight() or uninstall.unfinished(root)
+            or refresh.unfinished(home) is not None
+            or pending is not None and pending.get('status') != 'closed'
+            or os.path.lexists(root / 'new') or _raw(root, 'new.json') is not None):
+        raise ValueError('The running local host or another maintenance operation needs attention first.')
+    pointer = generations.binding_bytes(home)
+    state = {'home': str(home), 'run': run, 'taskSha256': hashlib.sha256(observed['xml'].encode()).hexdigest(),
+             'channel': chosen, 'pointerSha256': hashlib.sha256(pointer).hexdigest() if pointer is not None else None,
+             'files': {name: hashlib.sha256(paths.raw(root, name)).hexdigest()
+                       for name in (payload.RECEIPT, payload.QUALIFICATION)}}
+    return state, current, active
+
+
+async def _native_observe(root, request):
+    from . import installation_health
+    before, current, active = _native_snapshot(root, request)
+    health = await installation_health.status(Path(before['home']), expected={
+        key: request[key] for key in ('version', 'revision')})
+    if (health.get('ok') is not True or health.get('processVerified') is not True
+            or any(health.get(key) != before['run'][key] for key in ('pid', 'created'))
+            or _native_snapshot(root, request)[0] != before):
+        raise ValueError('The unchanged local host did not confirm its private authenticated health.')
+    return before, current, active
+
+
+def _native_started(root, request):
+    return {'schema': 1, 'kind': 'online-setup', 'id': request['operation'], 'root': str(root),
+            'selection': request['delivery'], 'phase': 'native'}
+
+
+async def _native_run(value):
+    from .windows_files import address, directory
+    from .windows_consumer import _one_at_a_time
+    from . import windows_consumer_desktop as desktop, windows_launcher_refresh as refresh, release_channels
+    _native_request(value)
+    root = address(value['destination'])
+    if str(root) != value['destination']:
+        raise ValueError('Choose the canonical installed native app folder.')
+    home = paths.home(root)
+    name = 'temp/online-' + value['operation'] + '-finish.json'
+    with directory(root, owned_root=root), _one_at_a_time(root), refresh._lock(home):
+        started = _started(root)
+        if started is not None:
+            return _interrupted(root, started)  # Never submit a second operation after a lost result.
+        if _raw(root, name) is not None:
+            return _result(root, 'unknown', 'Check the original native update finish result.', nativeOnly=True,
+                           operation={'id': value['operation'], 'root': str(root), 'phase': 'finish'})
+        state, current, active = await _native_observe(root, value)
+        python = _native_program(root, current, active)
+        previous = desktop.installed(root)
+        if previous is None:
+            raise ValueError('This installation has no owned native app to update.')
+        selected = desktop.native_source(value)
+        order = release_channels.compare_native(value['delivery']['recipe'], installed=previous)
+        if order == 'ahead':
+            raise ValueError('The installed native app is newer than the selected release.')
+        desktop.verified(root, previous)
+        if order == 'current':
+            return _result(root, 'current', 'The native app is already current.', nativeOnly=True, desktop=previous)
+        if desktop.prepare(root, value) != selected:
+            raise ValueError('The selected native app changed before maintenance.')
+        complete = paths.raw(root, uninstall.COMPLETE)
+        if json.loads(complete).get('packaged') is not True:
+            raise ValueError('The native app has no completed packaged installation.')
+        raw = paths.raw(root, desktop.FOLDER + '/' + desktop.MANIFEST)
+        if desktop.selection(raw, desktop.inventory(raw, value['target'])) != previous:
+            raise ValueError('The original native app inventory changed.')
+        request = {**value, 'root': str(root), 'kind': 'consumer', 'phase': 'finish',
+                   'desktopSelection': selected, 'nativeState': state, 'nativeOriginalComplete': complete.decode(),
+                   'nativePreviousManifest': raw.decode(), 'nativePhase': 'remove'}
+        if len(_json(request)) > paths.LIMIT:
+            raise ValueError('The native maintenance request exceeds its private record limit.')
+        if _native_snapshot(root, request)[0] != state or paths.raw(root, uninstall.COMPLETE) != complete:
+            raise ValueError('The installation changed before native maintenance.')
+        _write(root, uninstall.STARTED, _native_started(root, request))
+    return await _child(root, python, request, 'finish')
+
+
+async def _native_finish(request_path):
+    from .windows_files import address, directory
+    from .windows_consumer import _one_at_a_time
+    from . import windows_consumer_desktop as desktop, windows_launcher_refresh as refresh
+    request_path = Path(request_path)
+    root = address(request_path.parent.parent)
+    home = paths.home(root)
+    with _one_at_a_time(root), refresh._lock(home), directory(root, owned_root=root):
+        raw = paths.raw(root, request_path.relative_to(root))
+        request = json.loads(raw)
+        _native_request(request, saved=True)
+        if (request['root'] != str(root)
+                or request_path != root / 'temp' / ('online-' + request['operation'] + '-finish.json')):
+            raise ValueError('Choose the original native update finish request.')
+        started = _started(root)
+        expected = _native_started(root, request)
+        if started != expected and not (started is None and request['nativePhase'] == 'complete'):
+            raise ValueError('The original native update operation changed.')
+        state, current, active = await _native_observe(root, request)
+        _native_program(root, current, active)
+        if state != request['nativeState'] or desktop.native_source(request) != request['desktopSelection']:
+            raise ValueError('The saved host or native selection changed. Its update was kept.')
+        original = request['nativeOriginalComplete'].encode()
+        previous = json.loads(original)
+        completed_desktop = desktop.completion(request['desktopSelection'],
+            recipe=request['delivery']['recipe'], previous=previous['desktop'])
+        completed = _json({**previous, 'desktop': completed_desktop})
+        current_complete = paths.raw(root, uninstall.COMPLETE)
+        if (current_complete not in (original, completed)
+                or request['nativePhase'] == 'remove' and current_complete != original
+                or request['nativePhase'] == 'complete' and current_complete != completed):
+            raise ValueError('The setup completion record changed outside its native update.')
+        def advance(phase):
+            nonlocal request, raw
+            changed = {**request, 'nativePhase': phase}
+            _write(root, request_path.relative_to(root), changed, previous=raw)
+            request, raw = changed, _json(changed)
+        if request['nativePhase'] == 'remove':
+            desktop.remove_previous(root, request['nativePreviousManifest'].encode(), desktop._identity(previous['desktop']))
+            advance('copy')  # Only an absent old folder authorizes the new-only copy inventory.
+        if request['nativePhase'] == 'copy':
+            if _native_snapshot(root, request)[0] != state or _started(root) != expected:
+                raise ValueError('The installation changed before native copy.')
+            desktop.install(root, request, pending=request['desktopSelection'])
+            if (await _native_observe(root, request))[0] != state:
+                raise ValueError('The host changed during native replacement. Check the saved result.')
+            if paths.raw(root, uninstall.COMPLETE) == original:
+                upgrade._set(root, uninstall.COMPLETE, original, completed)
+            elif paths.raw(root, uninstall.COMPLETE) != completed:
+                raise ValueError('The setup completion record changed during native replacement.')
+            advance('complete')
+        desktop.verified(root, request['desktopSelection'])
+        if _started(root) is not None:
+            upgrade._set(root, uninstall.STARTED, _json(expected), None)
+        return _result(root, 'installed', 'The native app was updated. Its host was kept running.',
+                       nativeOnly=True, desktop=request['desktopSelection'], hostUnchanged=True,
+                       releaseSelection=completed_desktop['releaseSelection'],
+                       hostRun=state['run'], operation={'id': request['operation'], 'root': str(root), 'phase': 'finish'},
+                       requestSha256=hashlib.sha256(raw).hexdigest(), requestRetained=True, installationComplete=True)
+
+
 async def _effect(request):
     from .windows_files import address
     root = address(request['root'])
+    if request.get('nativeOnly') is True:
+        return await _native_finish(root / 'temp' / ('online-' + request['operation'] + '-finish.json'))
     def admission():
         started = _started(root)
         if started is None or started['id'] != request['operation'] or started['selection'] != request['delivery']:
@@ -684,6 +895,8 @@ async def run(value):
     from .windows_consumer import _one_at_a_time
     from .consumer_bundles import stage_bundle
     from .consumer_online_setup import confirmation, require_confirmation, plan_result, private_folder_consent
+    if 'nativeOnly' in value:
+        return await _native_run(value)
     bound = value.get('confirmPlan') is True
     if bound:
         found, authority = await asyncio.to_thread(_bound_discovery, value['destination'])
@@ -816,6 +1029,10 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
             r'online-[a-f0-9]{32}-finish\.json', request_path.name):
         raise ValueError('Choose the exact saved Windows setup finish request.')
     root = files.address(request_path.parent.parent)
+    if json.loads(paths.raw(root, request_path.relative_to(root))).get('nativeOnly') is True:
+        if pending_desktop is not None or confirmed is not None:
+            raise ValueError('Continue the original native update without another Setup selection.')
+        return asyncio.run(_native_finish(request_path))
     home = paths.home(root)
     with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
         _require_bound(confirmed)
@@ -846,7 +1063,7 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
             if selected != request['desktopSelection']:
                 raise ValueError('Use the exact native app selected by the earlier setup.')
             request = {**request, 'windowsDesktop': pending_desktop}
-        elif json.loads(complete_raw) != _complete(request):
+        elif json.loads(complete_raw) != _complete(request, root=root):
             raise ValueError('The saved setup has no matching completed payload; its records were kept.')
         remove_started = pins.enter_context(root_pin.removal_private(
             uninstall.STARTED, hashlib.sha256(started_raw).hexdigest()))
@@ -855,7 +1072,7 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
         # Completed finish keeps its old record pinned. A native finish that
         # failed before completion instead replaces it through _write's exact
         # previous-byte check, while the setup/refresh locks stay held.
-        if json.loads(complete_raw) == _complete(request):
+        if json.loads(complete_raw) == _complete(request, root=root):
             pins.enter_context(root_pin.removal_private(uninstall.COMPLETE, hashlib.sha256(complete_raw).hexdigest()))
         for name in (payload.RECEIPT, payload.QUALIFICATION):
             saved = root_pin.read_private(name, limit=1024 * 1024)

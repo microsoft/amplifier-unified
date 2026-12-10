@@ -84,6 +84,17 @@ its installed identity. Keep the host process, delivery receipt, saved channel,
 work and held input unchanged. Interrupted setup uses its existing saved finish
 operation; an unconfirmed result is never a new submission.
 
+Windows keeps the five-field installed native inventory as the file authority.
+Its existing completion record may also retain
+`desktop.releaseSelection = {sequence, recipeSha256}`: the last accepted ordered
+selection, hashed from canonical validated recipe JSON. This is an ordering floor,
+not evidence of current installed bytes. Native-only admission rejects an older
+sequence or changed recipe at the same sequence. Only an exact v2 native selection
+matching the verified inventory advances it. Ordinary offline Repair preserves
+the floor even when its embedded inputs have no final installer recipe, while
+recording its actual installed inventory. No host delivery receipt or separate
+operation ledger is rewritten to remember native ordering.
+
 This ordering is the implementation plan, not an installed-update claim. Full
 Repair currently replaces host files and is not a substitute for native-only
 maintenance. Channel promotion currently refuses recipes with a native binding;

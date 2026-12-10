@@ -1,5 +1,6 @@
 """Online lifecycle and temporary native launcher files; no installed app is touched."""
 from contextlib import contextmanager, nullcontext
+import asyncio
 import hashlib
 import json
 import os
@@ -98,6 +99,355 @@ def request(root, selected):
             'version': '2.0.0', 'revision': 'b' * 40, 'target': delivery['target'],
             'channel': 'preview', 'delivery': delivery, 'yes': True, 'repair': True,
             'noOpen': True, 'startup': False}
+
+
+@pytest.fixture
+def native_update(tmp_path, monkeypatch, private):
+    from amplifier_web import windows_consumer_desktop as desktop, windows_launcher_refresh as refresh
+    from amplifier_web import application_retention, installation_health, release_channel_settings, release_channels
+    from amplifier_web import windows_removal
+    from tests.test_windows_consumer_desktop import request as desktop_request, complete
+    from tests.test_release_channels import recipe, artifact
+    root = tmp_path / 'installed'; root.mkdir()
+    (root / 'app/config/services').mkdir(parents=True)
+    (root / 'temp').mkdir()
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: [])
+    @contextmanager
+    def folder(path):
+        path = Path(path)
+        class Owned:
+            def identity(self, name):
+                item = (path / name).stat()
+                return [item.st_dev, item.st_ino, 0, 0, 0]
+            def remove(self, names, *, expected_folders=None):
+                for name in names:
+                    assert expected_folders is None or self.identity(name) == expected_folders[name]
+                    shutil.rmtree(path / name)
+                return {'leftCount': 0}
+        yield Owned()
+    monkeypatch.setattr(windows_removal, 'folder', folder)
+    previous_root = tmp_path / 'old-source'; previous_root.mkdir()
+    previous = desktop_request(previous_root)
+    desktop.install(root, previous); complete(root, previous)
+    complete_raw = (root / online.uninstall.COMPLETE).read_bytes()
+    next_root = tmp_path / 'new-source'; next_root.mkdir()
+    incoming = desktop_request(next_root, version='1.2.4')
+    installer = tmp_path / 'AmplifierSetup.exe'; installer.write_bytes(b'exact final installer')
+    old = {**recipe('2.0.0', 10), 'revision': 'b' * 40, 'target': 'windows-x86_64'}
+    selected_recipe = {**old, 'schemaVersion': 2, 'sequence': 11, 'native': {
+        'product': 'amplifier-client-windows', 'packageKind': 'windows-inno-complete-installer',
+        **{key: incoming['desktopSelection'][key] for key in ('version', 'source', 'manifestSha256')},
+        'installer': artifact('AmplifierSetup.exe', installer.read_bytes())}}
+    current = {'version': '2.0.0', 'revision': 'b' * 40, 'delivery': release_channels.delivery({'recipe': old}),
+               'bootstrap': str(root / 'host/python'), 'installation': {'digest': 'original host'}}
+    (root / online.payload.RECEIPT).write_text(json.dumps({'kind': online.payload.KIND, **current}))
+    (root / online.payload.QUALIFICATION).write_bytes(b'original host qualification')
+    protected = {}
+    for relative in [online.payload.RECEIPT, online.payload.QUALIFICATION, 'app/history', 'app/held-input',
+                     'app/settings', 'app/config/tls.crt', 'app/remote-view', 'app/in-progress-work']:
+        path = root / relative
+        if not path.exists(): path.write_bytes(('unchanged ' + relative).encode())
+        protected[path] = path.read_bytes()
+    run = {'pid': 713, 'created': 'original-birth', 'run': 'a' * 32}
+    spec = SimpleNamespace(registration_id='owned-task')
+    task = {'xml': 'exact owned task XML', 'state': 4, 'instances': 1}
+    owner = SimpleNamespace(spec=spec, launcher=root / 'host/python', run=lambda: dict(run),
+                            handoff_in_flight=lambda: False)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: owner)
+    monkeypatch.setattr(refresh, '_lock', lambda home: nullcontext())
+    monkeypatch.setattr(refresh, 'read_json', lambda *args: None)
+    monkeypatch.setattr(refresh, 'unfinished', lambda home: None)
+    monkeypatch.setattr(service, '_read', lambda home: (dict(task), spec))
+    monkeypatch.setattr(online.payload, 'record', lambda home: dict(current))
+    monkeypatch.setattr(generations, 'active', lambda home: None)
+    monkeypatch.setattr(generations, 'binding_bytes', lambda home: None)
+    monkeypatch.setattr(release_channel_settings, 'read_saved', lambda home: 'recommended')
+    async def health(home, **options):
+        return {'ok': True, 'processVerified': True, **run}
+    monkeypatch.setattr(installation_health, 'status', health)
+    monkeypatch.setattr(online, '_native_program', lambda *args: root / 'host/python/python.exe')
+    def forbidden(*args, **kwargs):
+        pytest.fail('Native maintenance must not stage, replace, stop, start, or reopen the host')
+    monkeypatch.setattr(online, '_verified', forbidden)
+    monkeypatch.setattr(online, '_initial', forbidden)
+    monkeypatch.setattr(online.upgrade, 'maintain', forbidden)
+    monkeypatch.setattr(service, 'command', forbidden)
+    monkeypatch.setattr(consumer, 'launch', forbidden)
+    children = []
+    async def child(actual_root, python, value, phase):
+        assert actual_root == root and phase == 'finish'
+        children.append(value['operation'])
+        saved = {**value, 'phase': phase}
+        online._write(root, 'temp/online-' + value['operation'] + '-finish.json', saved)
+        return await online._effect(saved)
+    monkeypatch.setattr(online, '_child', child)
+    value = {'schemaVersion': 1, 'action': 'install', 'nativeOnly': True, 'destination': str(root),
+             'delivery': release_channels.delivery({'recipe': selected_recipe}), 'version': '2.0.0',
+             'revision': 'b' * 40, 'target': 'windows-x86_64', 'channel': 'recommended',
+             'windowsDesktop': incoming['windowsDesktop'], 'nativeInstaller': str(installer),
+             'operation': 'e' * 32, 'yes': True}
+    return SimpleNamespace(root=root, value=value, original=complete_raw, protected=protected, current=current,
+        old=previous, incoming=incoming, task=task, run=run, owner=owner, children=children,
+        path=root / 'temp' / ('online-' + value['operation'] + '-finish.json'))
+
+
+async def test_native_only_replacement_keeps_running_host_and_original_completion_fields(native_update):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    original = {**json.loads(t.original), 'version': '1.9.0', 'revision': 'c' * 40,
+                'startup': False, 'futureSetupField': {'original': 'keep'}}
+    t.original = online._json(original)
+    (t.root / online.uninstall.COMPLETE).write_bytes(t.original)
+    result = await online.run(t.value)
+    assert result['status'] == 'installed' and result['nativeOnly'] and result['hostUnchanged']
+    assert result['hostRun'] == t.run and result['desktop'] == t.incoming['desktopSelection']
+    assert desktop.installed(t.root) == t.incoming['desktopSelection']
+    before = json.loads(t.original)
+    assert json.loads((t.root / online.uninstall.COMPLETE).read_bytes()) == {
+        **before, 'desktop': {**t.incoming['desktopSelection'], 'releaseSelection': result['releaseSelection']}}
+    assert result['releaseSelection'] == desktop.release_selection(t.value['delivery']['recipe'])
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not (t.root / 'new').exists() and not (t.root / 'new.json').exists()
+    assert not (t.root / online.uninstall.STARTED).exists()
+    assert json.loads(t.path.read_bytes())['nativePhase'] == 'complete'
+    assert t.children == ['e' * 32]
+    assert (await online.run(t.value))['status'] == 'unknown'
+    assert t.children == ['e' * 32]  # A lost response never creates another operation.
+    observed = await online._native_finish(t.path)
+    assert observed['requestSha256'] == result['requestSha256']
+
+
+@pytest.mark.parametrize('change', ['stopped', 'task', 'health', 'host', 'channel', 'journal',
+                                  'headless', 'live-native', 'installer', 'native-source', 'lower-sequence'])
+async def test_native_only_refusal_precedes_marker_and_host_effects(native_update, monkeypatch, change):
+    from amplifier_web import installation_health, application_retention, release_channel_settings
+    from amplifier_web import windows_launcher_refresh as refresh
+    t = native_update
+    if change == 'stopped': t.task.update(state=3, instances=0)
+    elif change == 'task': t.owner.spec = SimpleNamespace(registration_id='other task')
+    elif change == 'health':
+        async def wrong(*a, **k): return {'ok': True, 'processVerified': True, 'pid': 999, 'created': 'other'}
+        monkeypatch.setattr(installation_health, 'status', wrong)
+    elif change == 'host': t.current['revision'] = 'f' * 40
+    elif change == 'channel': monkeypatch.setattr(release_channel_settings, 'read_saved', lambda home: 'preview')
+    elif change == 'journal': monkeypatch.setattr(refresh, 'unfinished', lambda home: {'done': False})
+    elif change == 'headless':
+        saved = json.loads(t.original); saved.pop('desktop')
+        (t.root / online.uninstall.COMPLETE).write_text(json.dumps(saved))
+    elif change == 'live-native': monkeypatch.setattr(application_retention, 'process_references', lambda paths: [713])
+    elif change == 'installer': Path(t.value['nativeInstaller']).write_bytes(b'changed installer')
+    elif change == 'native-source': t.value['delivery']['recipe']['native']['source'] = 'f' * 40
+    else: t.value['delivery']['recipe']['sequence'] = 9
+    before = (t.root / online.uninstall.COMPLETE).read_bytes()
+    with pytest.raises(ValueError): await online.run(t.value)
+    assert not t.children and not (t.root / online.uninstall.STARTED).exists() and not t.path.exists()
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == before
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('boundary', ['remove', 'copy', 'receipt'])
+async def test_native_only_interruption_resumes_exact_phase_without_host_restart(native_update, monkeypatch, boundary):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    remove, install, set_record = desktop.remove_previous, desktop.install, online.upgrade._set
+    if boundary == 'remove':
+        def interrupted(root, raw, selected):
+            (root / desktop.FOLDER / 'library.dll').unlink()
+            raise OSError('lost removal result')
+        monkeypatch.setattr(desktop, 'remove_previous', interrupted)
+    elif boundary == 'copy':
+        def interrupted(root, request, **options):
+            dest = root / desktop.FOLDER; dest.mkdir()
+            shutil.copyfile(Path(request['windowsDesktop']['directory']) / 'Amplifier.exe', dest / 'Amplifier.exe')
+            raise OSError('lost copy result')
+        monkeypatch.setattr(desktop, 'install', interrupted)
+    else:
+        def interrupted(root, name, expected, content):
+            set_record(root, name, expected, content)
+            if name == online.uninstall.COMPLETE: raise OSError('lost completion result')
+        monkeypatch.setattr(online.upgrade, '_set', interrupted)
+    with pytest.raises(OSError): await online.run(t.value)
+    original = t.path.read_bytes()
+    phase = json.loads(original)['nativePhase']
+    assert phase == ('remove' if boundary == 'remove' else 'copy')
+    assert (await online.run(t.value))['status'] == 'unknown' and t.path.read_bytes() == original
+    assert len(t.children) == 1 and {p: p.read_bytes() for p in t.protected} == t.protected
+    monkeypatch.setattr(desktop, 'remove_previous', remove)
+    monkeypatch.setattr(desktop, 'install', install)
+    monkeypatch.setattr(online.upgrade, '_set', set_record)
+    result = await online._native_finish(t.path)
+    assert result['hostUnchanged'] and json.loads(t.path.read_bytes())['nativePhase'] == 'complete'
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert len(t.children) == 1 and not (t.root / online.uninstall.STARTED).exists()
+
+
+async def test_native_only_saved_finish_refuses_host_run_change(native_update, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    def interrupted(*args): raise OSError('interrupted before removal')
+    monkeypatch.setattr(desktop, 'remove_previous', interrupted)
+    with pytest.raises(OSError): await online.run(t.value)
+    before = t.path.read_bytes(), (t.root / online.uninstall.COMPLETE).read_bytes()
+    t.run['pid'] = 999
+    with pytest.raises(ValueError, match='saved host'): await online._native_finish(t.path)
+    assert before == (t.path.read_bytes(), (t.root / online.uninstall.COMPLETE).read_bytes())
+    assert len(t.children) == 1 and {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('field,value', [('nativeOnly', False), ('yes', False), ('operation', 'other'),
+                                      ('startup', True), ('action', 'plan')])
+async def test_native_only_mode_is_closed_before_discovery(native_update, field, value):
+    t = native_update
+    with pytest.raises(ValueError): await online.run({**t.value, field: value})
+    assert not t.children and not (t.root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.parametrize('sequence,changed_source', [(11, False), (11, True), (12, True)])
+async def test_native_only_retains_sequence_against_later_same_version_native_rollback(
+        native_update, sequence, changed_source):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    t.value['delivery']['recipe']['sequence'] = 12
+    result = await online.run(t.value)
+    assert result['releaseSelection']['sequence'] == 12
+    before = {p: p.read_bytes() for p in (t.root / desktop.FOLDER).iterdir()}
+    complete = (t.root / online.uninstall.COMPLETE).read_bytes()
+    older = json.loads(json.dumps(t.value))
+    older['operation'] = 'd' * 32
+    older['delivery']['recipe']['sequence'] = sequence
+    if changed_source: older['delivery']['recipe']['native']['source'] = 'f' * 40
+    with pytest.raises(ValueError, match='older or changed'): await online.run(older)
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == complete
+    assert {p: p.read_bytes() for p in before} == before
+    assert len(t.children) == 1 and not (t.root / online.uninstall.STARTED).exists()
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+async def test_native_only_floor_survives_full_offline_repair_completion(native_update, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop, windows_consumer_shell as shell
+    t = native_update
+    result = await online.run(t.value)
+    original_recipe = t.current['delivery']  # The embedded host selection has no native installer hash.
+    request = {**t.incoming, 'root': str(t.root), 'kind': 'consumer', 'delivery': original_recipe,
+               'operation': 'd' * 32}
+    monkeypatch.setattr(shell, 'preserve', lambda *a, **k: None)
+    online._finish_entries(t.root, request)
+    assert desktop.installed(t.root) == t.incoming['desktopSelection']
+    assert desktop.installed_record(t.root)['releaseSelection'] == result['releaseSelection']
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('change', ['run', 'pointer', 'channel', 'receipt', 'task', 'handoff'])
+async def test_native_only_host_change_during_copy_keeps_unfinished_original(native_update, monkeypatch, change):
+    from amplifier_web import windows_consumer_desktop as desktop, release_channel_settings
+    t = native_update
+    install = desktop.install
+    def changed(root, request, **options):
+        install(root, request, **options)
+        if change == 'run': t.run['created'] = 'other birth'
+        elif change == 'pointer': monkeypatch.setattr(generations, 'binding_bytes', lambda home: b'new selection')
+        elif change == 'channel': monkeypatch.setattr(release_channel_settings, 'read_saved', lambda home: 'preview')
+        elif change == 'receipt': (t.root / online.payload.QUALIFICATION).write_bytes(b'changed proof')
+        elif change == 'task': t.task['xml'] = 'different task XML'
+        else: t.owner.handoff_in_flight = lambda: True
+    monkeypatch.setattr(desktop, 'install', changed)
+    with pytest.raises(ValueError): await online.run(t.value)
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == t.original
+    assert json.loads(t.path.read_bytes())['nativePhase'] == 'copy'
+    assert (t.root / online.uninstall.STARTED).exists()
+    assert t.children == ['e' * 32]
+
+
+@pytest.mark.parametrize('change', ['root', 'phase', 'operation', 'selection', 'extra-field', 'completion'])
+async def test_native_only_saved_request_change_refuses_before_removal(native_update, monkeypatch, change):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    def interrupted(*args): raise OSError('interrupted before removal')
+    monkeypatch.setattr(desktop, 'remove_previous', interrupted)
+    with pytest.raises(OSError): await online.run(t.value)
+    value = json.loads(t.path.read_bytes())
+    if change == 'root': value['root'] = value['destination'] = str(t.root.parent / 'other')
+    elif change == 'phase': value['nativePhase'] = 'unrecognized'
+    elif change == 'operation': value['operation'] = 'f' * 32
+    elif change == 'selection': value['desktopSelection']['source'] = 'f' * 40
+    elif change == 'extra-field': value['repair'] = True
+    else: value['nativeOriginalComplete'] = value['nativeOriginalComplete'].replace('2.0.0', '3.0.0')
+    t.path.write_bytes(online._json(value))
+    before = {p: p.read_bytes() for p in (t.root / desktop.FOLDER).iterdir()}
+    with pytest.raises(ValueError): await online._native_finish(t.path)
+    assert {p: p.read_bytes() for p in before} == before
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == t.original
+
+
+def test_native_only_public_saved_finish_entry_and_same_selection_only(native_update, monkeypatch):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_update
+    original = desktop.remove_previous
+    def interrupted(*args): raise OSError('interrupted before removal')
+    monkeypatch.setattr(desktop, 'remove_previous', interrupted)
+    with pytest.raises(OSError): asyncio.run(online.run(t.value))
+    monkeypatch.setattr(desktop, 'remove_previous', original)
+    for argument in ({'pending_desktop': t.value['windowsDesktop']}, {'confirmed': {'new': 'offer'}}):
+        with pytest.raises(ValueError, match='without another Setup selection'):
+            online.continue_finish(t.path, **argument)
+    assert online.continue_finish(t.path)['hostUnchanged'] is True
+    assert t.children == ['e' * 32] and {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('native', [False, True])
+async def test_native_only_child_retains_completed_request_but_ordinary_child_cleanup_unchanged(
+        tmp_path, monkeypatch, private, native):
+    root = tmp_path / 'install'; (root / 'temp').mkdir(parents=True)
+    value = {'operation': 'e' * 32, **({'nativeOnly': True} if native else {})}
+    request = root / 'temp' / ('online-' + value['operation'] + '-finish.json')
+    python = root / 'host/python/python.exe'
+    def run(command, **options):
+        assert command == [str(python), '-I', '-B', '-m', 'amplifier_web.consumer_online_windows',
+                           '--request', str(request)]
+        assert options['env']['UV_NO_INDEX'] == '1' and options['env']['PIP_NO_INDEX'] == '1'
+        if native:
+            saved = json.loads(request.read_bytes()); saved['nativePhase'] = 'complete'
+            request.write_bytes(online._json(saved))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'schemaVersion': 1, 'ok': True}))
+    monkeypatch.setattr(online.subprocess, 'run', run)
+    assert (await online._child(root, python, value, 'finish'))['ok'] is True
+    assert request.exists() is native
+    if native: assert json.loads(request.read_bytes())['nativePhase'] == 'complete'
+
+
+def test_native_only_selected_program_rejects_checkout_and_other_generation(tmp_path, monkeypatch):
+    root = tmp_path / 'install'; bootstrap = root / 'host/python'
+    current = {'bootstrap': str(bootstrap)}
+    active = {'prefix': str(root / 'app/updates/selected')}
+    monkeypatch.setattr(online.sys, 'prefix', str(bootstrap))
+    monkeypatch.setattr(online, '__file__', str(tmp_path / 'checkout/consumer_online_windows.py'))
+    with pytest.raises(ValueError, match='selected application'): online._native_program(root, current, None)
+    monkeypatch.setattr(online, '__file__', str(bootstrap / 'site-packages/amplifier_web/consumer_online_windows.py'))
+    with pytest.raises(ValueError, match='selected application'): online._native_program(root, current, active)
+    monkeypatch.setattr(online.payload, 'runtime', lambda path: SimpleNamespace(python=bootstrap / 'python.exe'))
+    assert online._native_program(root, current, None) == bootstrap / 'python.exe'
+    monkeypatch.setattr(online.sys, 'prefix', active['prefix'])
+    monkeypatch.setattr(online, '__file__', str(Path(active['prefix']) / 'site-packages/amplifier_web/consumer_online_windows.py'))
+    monkeypatch.setattr(generations, 'executable', lambda value: Path(value['prefix']) / 'Scripts/python.exe')
+    assert online._native_program(root, current, active) == Path(active['prefix']) / 'Scripts/python.exe'
+
+
+@pytest.mark.parametrize('system,native,action', [('posix', True, 'install'), ('nt', False, 'install'),
+                                               ('nt', True, 'discover'), ('nt', True, 'install')])
+async def test_native_only_shared_setup_entry_is_windows_install_only(monkeypatch, system, native, action):
+    from amplifier_web import consumer_online_setup as setup
+    value = {'schemaVersion': 1, 'action': action, 'nativeOnly': native}
+    calls = []
+    async def windows(request):
+        calls.append(request)
+        return {'forwarded': True}
+    monkeypatch.setattr(setup, 'os', SimpleNamespace(name=system))
+    monkeypatch.setattr(online, 'run', windows)
+    if system == 'nt' and native is True and action == 'install':
+        assert await setup.run(value) == {'forwarded': True} and calls == [value]
+    else:
+        with pytest.raises(ValueError): await setup.run(value)
+        assert not calls
 
 
 @pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])

@@ -144,6 +144,9 @@ async def run(value, *, remove_mode=False, operation_mode=False):
         return await _remove(value)
     if not isinstance(value, dict) or value.get("schemaVersion") != 1 or value.get("action") not in {"discover", "plan", "install"}:
         raise ValueError("The setup request is invalid.")
+    if 'nativeOnly' in value and (value['nativeOnly'] is not True or os.name != 'nt'
+                                  or value['action'] != 'install'):
+        raise ValueError('Native app maintenance requires its Windows installation request.')
     if "confirmPlan" in value and type(value["confirmPlan"]) is not bool:
         raise ValueError("The setup confirmation mode must be true or false.")
     if "makeSharedPrivate" in value and type(value["makeSharedPrivate"]) is not bool:
