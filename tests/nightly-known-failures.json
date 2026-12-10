@@ -14,7 +14,6 @@
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
       "input-status": "Owned by the selected web client. Compares an exact list of actions and on most runs finds the passive computers.list that the computer chooser of 0.137.0 sends; it passed in 1 of 8 hosted runs of 2026-12-01.",
-      "navigation-details-context": "On some runs the message box does not have focus where the scenario expects it (4 of 9 nights; failed twice in a row in one hosted run of 2026-12-01). Cause not examined.",
       "ready": "Failed and then passed in one hosted run of 2026-12-01: no assistant message was found where one is expected (ready-browser.mjs:420). Cause not examined.",
       "shared-landing": "Failed in 1 of 4 hosted runs of 2026-12-01: a count that must be greater than 1 was 1 (shared-landing-browser.mjs:130). Cause not examined.",
       "tool-previews": "Failed and then passed in one hosted run of 2026-12-01 (46667001363): an expected object did not match what the page reported (tool-previews-browser.mjs:25). Cause not examined."
