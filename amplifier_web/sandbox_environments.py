@@ -6,11 +6,13 @@ library or an explicit managed tool and a prepared baseline; reads never install
 from __future__ import annotations
 
 import os
+import json
 from importlib import metadata
 from pathlib import Path
 import re
 import stat
 import sys
+import subprocess
 
 from filelock import FileLock, Timeout as LockTimeout
 
@@ -37,6 +39,27 @@ def installed_package():
             'package': PACKAGE_NAME, 'version': version, 'installed': version is not None,
             'compatible': compatible,
             'status': 'installed' if compatible else 'incompatible' if version is not None else 'missing'}
+
+
+def check_setup(state_root=None):
+    """Only the explicit setup owner calls this included-library worker."""
+    from .sandbox_environment_worker import included_contract
+    _included(included_contract())
+    environment = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'}
+    if 'XDG_STATE_HOME' in os.environ:
+        environment['XDG_STATE_HOME'] = os.environ['XDG_STATE_HOME']
+    process = subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_environment_worker.py'))],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
+    # Library probes own their finite time limits. Do not detach a registry
+    # initialization/upgrade while releasing the existing setup lock.
+    output, _ = process.communicate(json.dumps({'action': 'setup-check', 'stateRoot': state_root,
+                                                'sandboxPackage': included_contract()}).encode())
+    if process.returncode or len(output) > 48 * 1024:
+        raise RuntimeError('Sandbox did not confirm its availability check. Its existing records were kept.')
+    result = json.loads(output)
+    if not isinstance(result, dict) or result.get('ok') is not True:
+        raise RuntimeError('Sandbox did not confirm its availability check. Inspect its existing setup before checking again.')
+    return result
 
 
 def _included(value):

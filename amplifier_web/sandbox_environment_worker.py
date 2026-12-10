@@ -6,8 +6,11 @@ The host resource owner supplies the installed interpreter and retained identity
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 # Worst-case JSON escaping for two streams still fits the host's 128 KiB frame.
@@ -33,6 +36,45 @@ def plain(value):
 
 def refusal(code, message):
     return {'ok': False, 'effectAdmitted': False, 'status': 'not-started', 'code': code, 'message': message}
+
+
+def setup_check(payload, lib):
+    """Explicit prerequisite observation; Store initialization belongs to this action."""
+    explicit = payload.get('stateRoot')
+    state = Path(explicit) if explicit else lib.state_location()
+    if not state.is_absolute() or '..' in state.parts or any(p.is_symlink() for p in (state, *state.parents)):
+        raise ValueError('The Sandbox location is not a direct absolute directory.')
+    if explicit or state.exists():
+        info = state.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError('The Sandbox directory is not private to this account.')
+    # These public calls may initialize/upgrade the library registry. Never use
+    # them from passive Settings reads, and never import its private Store.
+    engines = [plain(item) for item in lib.engines(state_root=state)]
+    inventory = plain(lib.inventory(state_root=state))
+    baselines = [plain(item) for item in lib.baselines(state_root=state)]
+    if len(engines) > 16 or len(baselines) > 64 or len(inventory['candidates']) > 64:
+        return refusal('sandbox_setup_inventory_limit', 'The saved Sandbox inventory is too large for this chooser. Use Sandbox’s existing baseline controls to inspect it.')
+    choices = []
+    for candidate in inventory['candidates']:
+        identity = candidate['baseline']
+        baseline = next((item for item in baselines if item['id'] == identity['id'] and item['revision'] == identity['revision']), None)
+        if not baseline or any(baseline.get(key) for key in ('retired', 'purged', 'quarantine', 'purge_pending')):
+            continue
+        reasons = list(candidate.get('missing_prerequisites', []))
+        if identity['fidelity'] != 'prepared' or 'automation' not in candidate['profiles'] or 'exec' not in candidate['operations']:
+            reasons.append('This starting image needs a prepared guest command connection before it can run work.')
+        if candidate.get('license_eligible') is not True or candidate.get('no_charge') is not True:
+            reasons.append('Review this image’s existing licensing and cost approval in Sandbox before using it.')
+        choices.append({'id': candidate['id'], 'baselineId': identity['id'], 'baselineRevision': identity['revision'],
+            'token': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest(),
+            'label': ' '.join(str(candidate.get(key) or '') for key in ('guest_os', 'guest_release', 'guest_architecture')).strip(),
+            'available': not reasons, 'reasons': reasons[:16]})
+    return {'ok': True, 'stateRoot': str(state), 'guestReady': False,
+            'engines': [{key: item.get(key) for key in ('name', 'installed', 'host_compatible', 'accelerator_accessible')} for item in engines],
+            'choices': choices,
+            'reason': ('Choose a prepared starting image. Guest readiness is checked only when work starts.' if choices else
+                       'No usable prepared starting image was found. Prepare an image with Sandbox’s supported setup, then check again. Amplifier does not install engines or download images here.')}
 
 
 def bind(value, payload, *, advancing=False):
@@ -75,6 +117,8 @@ def execute_call(payload, lib):
     if not (included_version(version) if included is not None else version == '0.21.0'):
         return refusal('sandbox_version_unqualified', 'This adapter requires its selected Sandbox Computer library.')
     action = payload['action']
+    if action == 'setup-check':
+        return setup_check(payload, lib)
     state = Path(payload['sandbox']['stateRoot'])
     owner = payload['sandboxOwner']
     prior = payload.get('sandboxBinding')

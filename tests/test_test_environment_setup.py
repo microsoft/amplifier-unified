@@ -469,3 +469,166 @@ def test_completion_capability_excludes_cleaned_or_unproven_setup():
     del record['cleanup']
     record['proof']['probeRemoved'] = False
     assert not setup.public(record)['canComplete']
+
+
+@pytest.fixture
+def sandbox_app(app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    app.lock = asyncio.Lock()
+    app.configuration_authority = SimpleNamespace(check=lambda authority: None)
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.1')
+    return app
+
+
+def sandbox_inspection(app):
+    folder = app.data_dir / 'prepared-sandbox'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    return {'ok': True, 'stateRoot': str(folder), 'guestReady': False, 'engines': [],
+            'reason': 'Choose a prepared image.', 'choices': [{'id': 'ubuntu-r2', 'baselineId': 'ubuntu',
+            'baselineRevision': 2, 'label': 'Ubuntu 24.04 ARM64', 'token': 'a'*64, 'available': True, 'reasons': []}]}
+
+
+async def sandbox_run(app, action, **extra):
+    current = setup.sandbox_snapshot(app)
+    result = await setup.sandbox_dispatch(app, 'testing.sandbox.' + action,
+        {'requestId': action, 'expectedRevision': current['revision'], **extra}, None)
+    await asyncio.gather(*list(app._test_setup_tasks.values()))
+    return result, setup.sandbox_snapshot(app)
+
+
+async def test_sandbox_settings_open_is_passive_and_independent_of_old_setup(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'check_setup', lambda _: pytest.fail('Passive read probed Sandbox'))
+    result = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.read', {}, None)
+    assert result['result']['package']['compatible'] and result['result']['operation'] is None
+    assert not (sandbox_app.data_dir / 'test-runner-setup').exists()
+    folder = setup.root(sandbox_app)
+    setup.write_json(folder / 'latest.json', {'id': 'old-docker'})
+    setup.write_json(folder / 'old-docker.json', {'state': 'outcome_unknown'})
+    assert setup.sandbox_snapshot(sandbox_app)['operation'] is None
+    sandbox_app.smart_tools.install.assert_not_called()
+
+
+async def test_sandbox_explicit_check_then_exact_selection_and_no_replay(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    inspection = sandbox_inspection(sandbox_app)
+    calls = []
+    def check(root):
+        calls.append(root)
+        return inspection
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+    initial = setup.sandbox_snapshot(sandbox_app)
+    first, checked = await sandbox_run(sandbox_app, 'check')
+    assert first['result']['operation']['state'] == 'accepted'
+    assert checked['inspection'] == inspection and calls == [None]
+    assert not (sandbox_app.data_dir / 'test-environments.json').exists()
+    duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check',
+        {'requestId': 'check', 'expectedRevision': initial['revision']}, None)
+    assert duplicate['duplicate'] and len(calls) == 1
+    _, chosen = await sandbox_run(sandbox_app, 'select', inspectionId=checked['operation']['id'], candidateId='ubuntu-r2')
+    assert chosen['operation']['state'] == 'completed'
+    selected = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert selected['sandbox']['baselineRevision'] == 2 and selected['sandbox']['profile'] == 'automation'
+    assert selected['sandbox']['network'] == 'none' and selected['sandbox']['retention'] == 'persistent'
+    assert selected['sandboxPackage'] == {'name': 'sandbox-computer', 'apiVersion': '0.21'}
+    assert calls == [None, inspection['stateRoot']]
+    sandbox_app.smart_tools.install.assert_not_called()
+
+
+@pytest.mark.parametrize('change', ['token', 'unavailable', 'configuration'])
+async def test_sandbox_selection_rechecks_identity_prerequisites_and_configuration(sandbox_app, monkeypatch, change):
+    from copy import deepcopy
+    from amplifier_web import sandbox_environments as sandbox
+    inspection = sandbox_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda _: deepcopy(inspection))
+    _, checked = await sandbox_run(sandbox_app, 'check')
+    if change == 'token':
+        inspection['choices'][0]['token'] = 'b'*64
+    elif change == 'unavailable':
+        inspection['choices'][0]['available'] = False
+    else:
+        def check(_):
+            setup.write_json(sandbox_app.data_dir / 'test-environments.json', {'backend': 'incus', 'retained': True})
+            return deepcopy(inspection)
+        monkeypatch.setattr(sandbox, 'check_setup', check)
+    _, result = await sandbox_run(sandbox_app, 'select', inspectionId=checked['operation']['id'], candidateId='ubuntu-r2')
+    assert result['operation']['state'] == 'failed'
+    raw = setup.read_json(sandbox_app.data_dir / 'test-environments.json')
+    assert raw == ({'backend': 'incus', 'retained': True} if change == 'configuration' else None)
+
+
+async def test_sandbox_lost_probe_result_is_retained_not_replayed(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    calls = []
+    def lost(_):
+        calls.append('check')
+        raise RuntimeError('Result not confirmed')
+    monkeypatch.setattr(sandbox, 'check_setup', lost)
+    before = setup.sandbox_snapshot(sandbox_app)
+    _, result = await sandbox_run(sandbox_app, 'check')
+    assert result['operation']['state'] == 'outcome_unknown' and result['inspection'] is None
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', {'requestId': 'check', 'expectedRevision': before['revision']}, None)
+    assert calls == ['check'] and not (sandbox_app.data_dir / 'test-environments.json').exists()
+
+
+async def test_sandbox_selection_rechecks_authority_after_probe(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    inspection = sandbox_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', lambda _: inspection)
+    _, checked = await sandbox_run(sandbox_app, 'check')
+    def refused(_):
+        raise ValueError('Authority revoked')
+    def check(_):
+        sandbox_app.configuration_authority.check = refused
+        return inspection
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+    _, result = await sandbox_run(sandbox_app, 'select', inspectionId=checked['operation']['id'], candidateId='ubuntu-r2')
+    assert result['operation']['state'] == 'failed' and not (sandbox_app.data_dir / 'test-environments.json').exists()
+
+
+async def test_sandbox_check_owns_existing_setup_lock_until_original_probe_settles(sandbox_app, monkeypatch):
+    import threading
+    from amplifier_web import sandbox_environments as sandbox
+    from amplifier_web.errors import AppError
+    entered, release = threading.Event(), threading.Event()
+    def check(_):
+        entered.set()
+        assert release.wait(5)
+        return sandbox_inspection(sandbox_app)
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+    before = setup.sandbox_snapshot(sandbox_app)
+    args = {'requestId': 'one', 'expectedRevision': before['revision']}
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', args, None)
+    try:
+        await asyncio.to_thread(entered.wait, 5)
+        assert setup.sandbox_snapshot(sandbox_app)['operation']['state'] == 'running'
+        duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', args, None)
+        assert duplicate['duplicate']
+        with pytest.raises(AppError, match='already working'):
+            await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', {**args, 'requestId': 'two'}, None)
+    finally:
+        release.set()
+        await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()))
+    assert setup.sandbox_snapshot(sandbox_app)['operation']['state'] == 'completed'
+
+
+async def test_sandbox_result_write_failure_releases_lock_and_keeps_original_unknown(sandbox_app, monkeypatch):
+    from amplifier_web import sandbox_environments as sandbox
+    monkeypatch.setattr(sandbox, 'check_setup', lambda _: sandbox_inspection(sandbox_app))
+    write = setup.write_json
+    def failed_result(path, value):
+        if value.get('state') == 'completed':
+            raise OSError('Simulated result write failure')
+        return write(path, value)
+    monkeypatch.setattr(setup, 'write_json', failed_result)
+    before = setup.sandbox_snapshot(sandbox_app)
+    args = {'requestId': 'lost-write', 'expectedRevision': before['revision']}
+    await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', args, None)
+    results = await asyncio.gather(*list(sandbox_app._test_setup_tasks.values()), return_exceptions=True)
+    assert len(results) == 1 and isinstance(results[0], OSError)
+    current = setup.sandbox_snapshot(sandbox_app)
+    assert current['operation']['state'] == 'outcome_unknown' and current['inspection'] is None
+    with setup.FileLock(str(setup.root(sandbox_app) / 'setup.lock'), timeout=0):
+        pass
+    duplicate = await setup.sandbox_dispatch(sandbox_app, 'testing.sandbox.check', args, None)
+    assert duplicate['duplicate'] and duplicate['result']['operation']['state'] == 'outcome_unknown'

@@ -2440,6 +2440,9 @@ class AppService:
             from .registered_test_runners import dispatch as test_runner_dispatch
             return await test_runner_dispatch(self, action, args, configuration_authority)
         if action in TEST_CAPACITY_ACTIONS:
+            if action.startswith('testing.sandbox.'):
+                from .test_environment_setup import sandbox_dispatch
+                return await sandbox_dispatch(self, action, args, configuration_authority)
             from .test_capacity_settings import dispatch as test_capacity_dispatch
             return await test_capacity_dispatch(self, action, args, configuration_authority)
         if action in TEST_EXECUTION_ACTIONS:

@@ -322,3 +322,43 @@ def test_included_invocation_uses_current_isolated_python_and_passes_retained_id
     assert result == {'ok': True, 'python': sys.executable, 'isolated': 1,
         'package': worker.included_contract(), 'instance': row['sandboxBinding'],
         'owner': 'original-owner', 'operation': row['launchOperationId'], 'leaked': False}
+
+
+async def test_sandbox_settings_actions_require_existing_global_authority(app, monkeypatch):
+    import asyncio
+    from amplifier_web import test_environment_setup as setup
+    from test_configuration_authority import grant
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.1')
+    calls = []
+    def check(folder):
+        calls.append(folder)
+        return {'ok': True, 'stateRoot': '/private/sandbox', 'choices': [], 'engines': [],
+                'guestReady': False, 'reason': 'No prepared images'}
+    monkeypatch.setattr(sandbox, 'check_setup', check)
+    current = (await app.dispatch('testing.sandbox.read', {}))['result']
+    source = app.state['sessions'][0]
+    args = {'requestId': 'authorized-check', 'expectedRevision': current['revision']}
+    for action in ('check', 'select'):
+        extra = {} if action == 'check' else {'inspectionId': 'a'*32, 'candidateId': 'image-r1'}
+        with pytest.raises(AppError, match='authority'):
+            await agent(app, source, 'testing.sandbox.' + action, {**args, **extra}, 'denied-' + action)
+    assert calls == []
+    await grant(app, ['host_defaults'], ['global'])
+    assert (await agent(app, source, 'testing.sandbox.check', args, 'allowed-check'))['accepted']
+    await asyncio.gather(*list(app._test_setup_tasks.values()))
+    assert calls == [None] and setup.sandbox_snapshot(app)['operation']['state'] == 'completed'
+
+
+def test_setup_worker_uses_included_isolated_python_without_forwarding_credentials(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.1')
+    monkeypatch.setattr(sandbox, '__file__', str(tmp_path / 'owner.py'))
+    monkeypatch.setenv('OPENAI_API_KEY', 'never-forward-this')
+    (tmp_path / 'sandbox_environment_worker.py').write_text(
+        "import json,os,sys\np=json.load(sys.stdin)\n"
+        "print(json.dumps({'ok':True,'isolated':sys.flags.isolated,'request':p,"
+        "'credentialForwarded':'OPENAI_API_KEY' in os.environ}))\n")
+    result = sandbox.check_setup()
+    assert result == {'ok': True, 'isolated': 1, 'credentialForwarded': False,
+                      'request': {'action': 'setup-check', 'stateRoot': None,
+                                  'sandboxPackage': worker.included_contract()}}

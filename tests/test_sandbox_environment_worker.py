@@ -183,3 +183,68 @@ def test_unrecognized_included_contract_cannot_select_the_current_library():
     lib = Library()
     result = worker.execute_call({**payload(), 'sandboxPackage': {'name': 'sandbox-computer', 'apiVersion': '0.22'}}, lib)
     assert result['code'] == 'sandbox_contract_unqualified' and not lib.calls
+
+
+def setup_library(tmp_path):
+    lib = Library()
+    baseline = {'id': 'ubuntu', 'revision': 2, 'spec': {'fidelity': 'prepared'},
+                'retired': False, 'purged': False, 'quarantine': None}
+    candidate = {'id': 'ubuntu-r2', 'baseline': {'id': 'ubuntu', 'revision': 2, 'fidelity': 'prepared'},
+                 'guest_os': 'linux', 'guest_release': '24.04', 'guest_architecture': 'arm64',
+                 'profiles': ['automation'], 'operations': ['exec'], 'missing_prerequisites': [],
+                 'license_eligible': True, 'no_charge': True}
+    def call(name, result):
+        def run(**kwargs):
+            lib.calls.append((name, (), kwargs))
+            return deepcopy(result)
+        return run
+    lib.state_location = lambda: tmp_path / 'default-state'
+    lib.engines = call('engines', [{'name': 'qemu', 'installed': True, 'host_compatible': True,
+                                  'accelerator_accessible': True}])
+    lib.inventory = call('inventory', {'candidates': [candidate]})
+    lib.baselines = call('baselines', [baseline])
+    return lib, candidate, baseline
+
+
+def test_explicit_setup_uses_public_default_location_and_never_starts_a_guest(tmp_path):
+    lib, _, _ = setup_library(tmp_path)
+    result = worker.execute_call({'action': 'setup-check', 'sandboxPackage': worker.included_contract()}, lib)
+    assert result['stateRoot'] == str(tmp_path / 'default-state')
+    assert result['choices'][0]['available'] and result['guestReady'] is False
+    assert [call[0] for call in lib.calls] == ['engines', 'inventory', 'baselines']
+    assert all(call[2]['state_root'] == tmp_path / 'default-state' for call in lib.calls)
+    assert not (tmp_path / 'default-state').exists()  # This fake library does not initialize a registry.
+
+
+@pytest.mark.parametrize('field,value', [('license_eligible', False), ('no_charge', False),
+    ('missing_prerequisites', ['qemu is not installed']), ('operations', []), ('profiles', ['installer'])])
+def test_setup_reports_prerequisites_without_claiming_image_or_guest_ready(tmp_path, field, value):
+    lib, candidate, _ = setup_library(tmp_path)
+    candidate[field] = value
+    lib.inventory = lambda **kwargs: {'candidates': [candidate]}
+    result = worker.setup_check({}, lib)
+    assert not result['choices'][0]['available'] and result['choices'][0]['reasons']
+    assert result['guestReady'] is False
+
+
+@pytest.mark.parametrize('field,value', [('retired', True), ('purged', True), ('quarantine', 'hold'), ('purge_pending', {'nonce': 'one'})])
+def test_setup_never_offers_retired_or_unsettled_baseline(tmp_path, field, value):
+    lib, _, baseline = setup_library(tmp_path)
+    baseline[field] = value
+    lib.baselines = lambda **kwargs: [baseline]
+    assert worker.setup_check({}, lib)['choices'] == []
+
+
+def test_setup_rejects_foreign_or_linked_explicit_folder_before_library(tmp_path):
+    lib, _, _ = setup_library(tmp_path)
+    folder = tmp_path / 'public'
+    folder.mkdir(mode=0o755)
+    folder.chmod(0o755)  # The test process may use a private umask.
+    for path in [folder, tmp_path / 'missing']:
+        with pytest.raises((ValueError, FileNotFoundError)):
+            worker.setup_check({'stateRoot': str(path)}, lib)
+    link = tmp_path / 'linked'
+    link.symlink_to(folder, target_is_directory=True)
+    with pytest.raises(ValueError):
+        worker.setup_check({'stateRoot': str(link)}, lib)
+    assert not lib.calls

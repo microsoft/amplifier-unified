@@ -81,6 +81,140 @@ def definitions(schema, string):
         'workspace.environments.setup.cleanup': ('Clean up only this interrupted setup’s verified disposable probe and unused owned network. Preserve installed packages, base images and private receipts. Never touch a ready runner or active task environment.', schema({key: value for key, value in fields.items() if key != 'backend'}, [key for key in fields if key != 'backend']))}
 
 
+def sandbox_definitions(schema, string):
+    request = {'requestId': {**string(200), 'minLength': 1}, 'expectedRevision': string(64)}
+    return {
+        'testing.sandbox.read': ('Read included Sandbox software, saved selection and the last explicit availability check. Does not import or initialize Sandbox, probe an engine or create a guest.', schema()),
+        'testing.sandbox.check': ('Explicitly check included Sandbox engines and existing prepared starting images. May initialize or upgrade Sandbox’s own local records. No package installation, image download, guest creation or model call. An optional existing private folder overrides the library’s default location.', schema({**request, 'stateRoot': string(4096)}, list(request))),
+        'testing.sandbox.select': ('Use an exact prepared Sandbox image for future task environments after checking its current identity and prerequisites. Existing environments retain their original connections; no guest is created.', schema({**request, 'inspectionId': string(64), 'candidateId': string(200)}, [*request, 'inspectionId', 'candidateId'])),
+    }
+
+
+def sandbox_snapshot(app, operation_id=None):
+    from .sandbox_environments import installed_package
+    package = installed_package()
+    if os.name != 'posix':
+        return {'supported': False, 'package': package, 'selected': None, 'operation': None,
+                'reason': 'Sandbox task integration on native Windows is not qualified yet.'}
+    config = read_json(Path(app.data_dir) / 'test-environments.json')
+    revision = hashlib.sha256(json.dumps([config, package], sort_keys=True).encode()).hexdigest()
+    folder = root(app, create=False)
+    latest = read_json(folder / 'sandbox-latest.json')
+    identity = operation_id or (latest['id'] if latest else None)
+    record = read_json(folder / (identity + '.json')) if identity else None
+    operation = None
+    if record:
+        operation = {key: record[key] for key in ('id', 'state', 'detail', 'updatedAt')}
+        if operation['state'] in ACTIVE and not unfinished(app, record['id']):
+            operation.update(state='outcome_unknown', detail='The availability check did not retain a confirmed result. Nothing was replayed.')
+    selected = config.get('sandbox') if config and config.get('backend') == 'sandbox' else None
+    return {'supported': True, 'package': package, 'revision': revision,
+            'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else None,
+            'operation': operation,
+            'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
+            'reason': ('Sandbox software is included. Set up checks its engines and starting images; it does not install engines or download images.'
+                       if package['compatible'] else 'Repair Amplifier to restore its included Sandbox software.')}
+
+
+async def sandbox_dispatch(app, action, args, authority):
+    """Settings admission into the existing setup owner, without a synthetic chat."""
+    from .errors import AppError
+    try:
+        async with app.lock:
+            current = sandbox_snapshot(app)
+            if action.endswith('.read'):
+                return {'accepted': True, 'result': current}
+            app.configuration_authority.check(authority)
+            if not current['supported'] or not current['package']['compatible']:
+                raise ValueError(current['reason'])
+            folder = root(app)
+            identity = hashlib.sha256(('sandbox-settings:' + args['requestId']).encode()).hexdigest()[:32]
+            path = folder / (identity + '.json')
+            intent = {'action': action, **args}
+            existing = read_json(path)
+            if existing:
+                if existing['intent'] != intent:
+                    raise ValueError('This setup request already belongs to different choices.')
+                return {'accepted': True, 'duplicate': True, 'result': sandbox_snapshot(app, identity)}
+            if args['expectedRevision'] != current['revision']:
+                raise ValueError('The selected environment or included software changed. Refresh before choosing again.')
+            selected = None
+            if action.endswith('.select'):
+                if not current['operation'] or current['operation']['id'] != args['inspectionId'] or not current['inspection']:
+                    raise ValueError('Check availability before choosing a starting image.')
+                selected = next((row for row in current['inspection']['choices'] if row['id'] == args['candidateId']), None)
+                if not selected or not selected['available']:
+                    raise ValueError('This starting image is not available. Check its prerequisites first.')
+            lock = FileLock(str(folder / 'setup.lock'), timeout=0)
+            try:
+                lock.acquire()
+            except Timeout as exc:
+                raise ValueError('Setup is already working. Wait for its original result.') from exc
+            try:
+                record = {'id': identity, 'intent': intent, 'state': 'accepted', 'phase': 'checking',
+                          'detail': 'Checking Sandbox availability. No guest is being started.',
+                          'createdAt': time.time(), 'updatedAt': time.time(),
+                          'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
+                          'stateRoot': (current['inspection']['stateRoot'] if selected else
+                                        args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
+                if selected:
+                    record['selection'] = selected
+                write_json(path, record)
+                write_json(folder / 'sandbox-latest.json', {'id': identity})
+                track(app, identity, asyncio.create_task(_run_sandbox_settings(app, record, lock, authority),
+                                                         name='sandbox-setup-' + identity))
+            except BaseException:
+                lock.release()
+                raise
+            return {'accepted': True, 'result': sandbox_snapshot(app)}
+    except (OSError, ValueError, TypeError) as exc:
+        raise AppError(str(exc), 409) from None
+
+
+async def _run_sandbox_settings(app, record, lock, authority):
+    from . import sandbox_environments as sandbox
+    from .sandbox_environment_worker import included_contract
+    path = root(app) / (record['id'] + '.json')
+    try:
+        async with app.lock:
+            app.configuration_authority.check(authority)
+            record.update(state='running', updatedAt=time.time())
+            write_json(path, record)
+        inspection = await settled_thread(sandbox.check_setup, record['stateRoot'])
+        async with app.lock:
+            app.configuration_authority.check(authority)
+            record['inspection'] = inspection
+            selected = record.get('selection')
+            if selected:
+                current = next((item for item in inspection['choices'] if item['id'] == selected['id']), None)
+                if not current or not current['available'] or current['token'] != selected['token']:
+                    raise ValueError('The starting image or its prerequisites changed. Check availability and choose again.')
+                config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(),
+                          'sandbox': {'stateRoot': inspection['stateRoot'], 'baselineId': current['baselineId'],
+                                      'baselineRevision': current['baselineRevision'], 'name': current['label'][:120],
+                                      'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'}}
+                sandbox.validate_configuration(app, config)
+                if read_json(Path(app.data_dir) / 'test-environments.json') != record['priorConfiguration']:
+                    raise ValueError('Another environment was selected. Its settings were kept.')
+                record['candidateConfiguration'] = config
+                record['phase'] = 'saving'
+                write_json(path, record)
+                write_json(Path(app.data_dir) / 'test-environments.json', config)
+            record.update(state='completed', detail=('Starting image selected for future work. Existing environments keep their original connections. No guest was started.'
+                                                     if selected else inspection['reason']))
+    except asyncio.CancelledError:
+        record.update(state='outcome_unknown', detail='The check ended without a confirmed result. Existing Sandbox records were kept; nothing was replayed.')
+    except Exception as exc:
+        record.update(state='outcome_unknown' if isinstance(exc, RuntimeError) or record['phase'] == 'saving' else 'failed',
+                      detail=str(exc)[:1000])
+    finally:
+        record['updatedAt'] = time.time()
+        try:
+            write_json(path, record)
+        finally:
+            lock.release()
+
+
 def root(app, *, create=True):
     folder = Path(app.data_dir) / 'test-runner-setup'
     if any(path.is_symlink() for path in (folder, *folder.parents)):
