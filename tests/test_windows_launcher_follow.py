@@ -291,7 +291,7 @@ async def test_complete_payload_settles_with_the_installed_version(rig, monkeypa
 @pytest.mark.asyncio
 @pytest.mark.parametrize('condition', ['busy', 'lock', 'check', 'readiness', 'checking', 'staging',
     'validating', 'staged', 'app-staged', 'activating', 'pendingApp', 'pendingRelease', 'pendingRestart',
-    'pendingRollback', 'pendingReplacement', 'pendingSmartTools', 'waiting', 'draining', 'replacing', 'releasing'])
+    'pendingReplacement', 'pendingSmartTools', 'waiting', 'draining', 'replacing', 'releasing'])
 async def test_each_idle_condition_blocks_begin(rig, condition):
     m = rig.m
     if condition == 'busy':
@@ -1545,3 +1545,10 @@ async def test_messages_saved_during_a_launcher_restart_are_sent_by_the_real_rel
         assert len(restored.runtime.sent) == 2
     finally:
         await restored.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_rollback_intent_without_current_work_does_not_hold_launcher(rig):
+    rig.m.state['pendingRollback'] = {'historical': True}
+    await two_passes(rig)
+    assert rig.records['request']['status'] == 'open'

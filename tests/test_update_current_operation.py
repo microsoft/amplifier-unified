@@ -170,14 +170,15 @@ def test_present_error_text_precedes_details_from_the_same_attempt(manager):
 
 
 @pytest.mark.parametrize('target', [None, 'b' * 32])
-def test_an_unconfirmed_rollback_is_current_attention_even_without_an_error(manager, target):
+def test_an_old_rollback_intent_alone_is_not_current_activity_or_attention(manager, target):
     settled(manager)
     state = manager.service.state['updates']
     state['pendingRollback'] = target
     health.publish(manager)
-    assert state['currentStatus']['title'] == 'Rollback needs attention'
-    assert state['currentStatus']['actionRequired']
-    assert snapshot(manager.service.state)['badgeUnread'] == 1
+    assert state['currentStatus']['status'] == 'current'
+    assert not state['currentStatus']['actionRequired']
+    assert snapshot(manager.service.state)['badgeUnread'] == 0
+    assert state['pendingRollback'] == target  # Projection does not rewrite old evidence.
     state['phase'] = 'activating'
     assert health.projection(manager)['status'] == 'working'
 

@@ -55,18 +55,17 @@ async def test_existing_age_and_disabled_policy_apply_to_orphans(app):
     assert 'runtime-environment:' + project.name in seen
 
 
-@pytest.mark.parametrize('protection', ['release', 'current', 'rollback', 'lease', 'config', 'source-graph', 'saved-module'])
+@pytest.mark.parametrize('protection', ['release', 'current', 'lease', 'config', 'source-graph', 'saved-module'])
 async def test_references_keep_orphan_payloads(app, protection):
     from amplifier_web.runtime_environment import project_path
     from amplifier_web.generation_leases import acquire
     generation = 'e' * 32
-    if protection in {'current', 'rollback', 'lease'}:
+    if protection in {'current', 'lease'}:
         project = orphan(app, project_path(app.data_dir, generation).name)
         if protection == 'lease':
             acquire(app.data_dir, generation, os.getpid())
         else:
-            (app.update_manager.directory / 'active.json').write_text(json.dumps({
-                'current' if protection == 'current' else 'previous': generation}))
+            (app.update_manager.directory / 'active.json').write_text(json.dumps({'current': generation}))
     else:
         project = orphan(app)
     if protection == 'release':
@@ -88,6 +87,24 @@ async def test_references_keep_orphan_payloads(app, protection):
     result = await cleanup.run(app, 'protected-orphan')
     assert (project / '.venv').is_dir()
     assert not any(r['kind'] == 'runtime-environment' for r in result['effects'])
+
+
+async def test_previous_pointer_alone_does_not_retain_orphan_payload(app):
+    from amplifier_web.runtime_environment import project_path
+    generation = 'e' * 32
+    project = orphan(app, project_path(app.data_dir, generation).name)
+    pointer = app.update_manager.directory / 'active.json'
+    pointer.write_text(json.dumps({'previous': generation}))
+    original_pointer = pointer.read_bytes()
+    metadata = {p.name: p.read_bytes() for p in project.iterdir() if p.is_file()}
+    settings(app, keepDays=0)
+    result = await cleanup.run(app, 'previous-only-orphan')
+    assert result['status'] == 'completed'
+    assert not (project / '.venv').exists()
+    assert pointer.read_bytes() == original_pointer
+    assert {p.name: p.read_bytes() for p in project.iterdir() if p.is_file()} == metadata
+    effect = next(r for r in result['effects'] if r['kind'] == 'runtime-environment')
+    assert effect['id'] == project.name and effect['status'] == 'completed'
 
 
 @pytest.mark.parametrize('change', ['modified', 'untracked', 'checkout', 'redirected', 'script'])

@@ -98,6 +98,80 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
+@pytest.mark.parametrize('stage', ['application', 'included', 'other'])
+@pytest.mark.parametrize('available', [0, 1])
+def test_queued_update_continuation_is_progress_not_another_install_offer(stage, available):
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='installed', available=available,
+                 sequence={'stage': stage, 'nextStage': stage, 'install': True})
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    assert result['status'] == 'working'
+    assert result['title'] == 'Finishing your update'
+    assert result['action'] is None and not result['actionRequired']
+    assert state == before
+
+
+def test_queued_continuation_never_hides_a_current_failure():
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='error', error='The current update could not finish.',
+                 sequence={'stage': 'included', 'nextStage': 'other', 'install': True})
+    result = health.current(state, proof)
+    assert result['status'] == 'action-required'
+    assert result['title'] == 'Update could not finish'
+    assert result['actionRequired']
+
+
+@pytest.mark.parametrize('other_work', [None, 'conversation', 'runner', 'failed-tool'])
+def test_staged_per_worker_components_continue_without_an_idle_wait(other_work):
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='staged', pendingRelease='b' * 32,
+                 plan={'activation': 'per-worker'})
+    if other_work == 'conversation':
+        state['blockers'] = [{'kind': 'conversation', 'label': 'Earlier conversation work'}]
+    elif other_work == 'runner':
+        state['pendingSmartTools'] = [{'runnerSource': True}]
+    elif other_work == 'failed-tool':
+        state['pendingSmartTools'] = [{'failure': {'status': 'failed'}}]
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    assert result['status'] == 'working'
+    assert result['title'] == 'Finishing your update'
+    assert result['detail'] == 'You can keep working while Amplifier finishes the update.'
+    assert not result['actionRequired'] and result['action'] is None
+    assert state == before
+
+
+@pytest.mark.parametrize('boundary,status', [
+    ('app', 'waiting'), ('tool', 'waiting'), ('error', 'action-required'),
+    ('replacement', 'unverified'), ('restart', 'waiting'),
+    ('no-plan', 'waiting'), ('idle-plan', 'waiting'),
+])
+def test_per_worker_progress_preserves_other_current_boundaries(boundary, status):
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='staged', pendingRelease='b' * 32,
+                 plan={'activation': 'per-worker'})
+    if boundary == 'app':
+        state['pendingApp'] = {'revision': 'c' * 40}
+    elif boundary == 'tool':
+        state['pendingSmartTools'] = [{'id': 'unfinished-tool'}]
+    elif boundary == 'error':
+        state.update(phase='error', error='Current activation failed.')
+    elif boundary == 'replacement':
+        state['pendingReplacement'] = {'attemptId': 'd' * 32}
+    elif boundary == 'restart':
+        state['pendingRestart'] = {'requestStatus': 'uncertain'}
+    elif boundary == 'no-plan':
+        state['plan'] = None
+    elif boundary == 'idle-plan':
+        state['plan'] = {'activation': 'idle'}
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    assert result['status'] == status
+    assert result['title'] != 'Finishing your update'
+    assert state == before
+
+
 @pytest.mark.parametrize('boundary', ['unavailable', 'failed-operation', 'pending-replacement',
                                      'app-update', 'tool-update', 'no-installed-proof'])
 def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(boundary):
@@ -1280,7 +1354,7 @@ async def interrupted_copy_fixture(tmp_path,monkeypatch, *, boundary='copy-only'
     return m,calls,copy.deepcopy(proof),copy.deepcopy(m.diagnostics.state['lastFailure'])
 
 
-@pytest.mark.parametrize('case',['safe','pointer-drift','promotion','rollback','unsettled','validation','legacy','stage-replaced'])
+@pytest.mark.parametrize('case',['safe','pointer-drift','promotion','unsettled','validation','legacy','stage-replaced'])
 async def test_manual_fresh_candidate_requires_actual_settled_copy_and_unchanged_pointer(tmp_path,monkeypatch,case):
     from amplifier_web.updates import UpdateManager
     m,calls,proof,failure=await interrupted_copy_fixture(tmp_path,monkeypatch)
@@ -1289,7 +1363,6 @@ async def test_manual_fresh_candidate_requires_actual_settled_copy_and_unchanged
     if case=='pointer-drift':
         (m.directory/'active.json').write_text(json.dumps({'current':'b'*32}))
     elif case=='promotion':u['pendingRelease']=proof['candidate']
-    elif case=='rollback':u['pendingRollback']='c'*32
     elif case=='unsettled':batch['preparation']['copySettled']=False
     elif case=='validation':batch['preparation']['boundary']='preparing'
     elif case=='legacy':batch.pop('preparation')
@@ -2077,7 +2150,7 @@ async def test_successor_retires_stopped_preparation_and_installs_only_a_new_can
     'same-host', 'live-pid', 'unknown-host', 'empty-host', 'unknown-current',
     'unknown-pid', 'invalid-pid', 'boolean-pid', 'liveness-error', 'legacy',
     'validated', 'dangling-validated', 'pointer-drift', 'previous', 'stage-replaced',
-    'activation-event', 'rollback-event', 'pendingRelease', 'pendingRollback',
+    'activation-event', 'rollback-event', 'pendingRelease',
     'pendingRestart', 'pendingReplacement', 'pendingApp', 'pendingSmartTools',
     'unknown-boundary', 'terminal', 'revision', 'storage',
 ])

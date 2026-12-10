@@ -450,7 +450,7 @@ async def test_reset_publication_failure_after_commit_does_not_undo_only_files(
     settings = service.data_dir / "config/reset-sentinel.txt"
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_bytes(b"original private settings")
-    service.state["updates"].update(release="old", pendingRelease="candidate", canRollback=True)
+    service.state["updates"].update(release="old", pendingRelease="candidate")
     service.state["settings"]["updates"] = {"autoCheck": False, "autoInstall": False, "intervalHours": 24}
     service._save()
     publish = service._publish_full

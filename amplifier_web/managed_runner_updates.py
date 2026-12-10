@@ -138,7 +138,6 @@ def update_sources(app):
              'status': 'not_checked' if eligible else 'pinned' if policy else 'local',
              'usage': 'configured', 'usageEvidence': ['Isolated test source snapshots and execution'],
              'runnerSelection': key(raw), 'runnerPolicy': policy,
-             'previousInstallationId': rollback_target(app, raw),
              'detail': ('New versions are tested on this configured machine before future checks use them.'
                         if eligible else 'This runner has an explicit or owner-managed source; automatic updates do not change it. Its version has not been checked.')}]
 
@@ -309,7 +308,7 @@ async def advance(app, identity):
                      'proof': record['proof'], 'normalized': record['normalized'], 'updateId': identity}
             private.write_json(qualification_path(app.data_dir, record['normalized']), proof)
             # Exact old/new configurations remain retained independently of the
-            # selected file, including rollback and owners admitted before CAS.
+            # selected file, including owners admitted before CAS.
             for config_raw in (record['previous'], record['candidate']):
                 private.write_json(root(app) / ('selection-' + key(config_raw) + '.json'),
                                    {'configuration': config_raw, 'policy': record['policy'], 'updateId': identity})
@@ -323,7 +322,7 @@ async def advance(app, identity):
 
 
 def referenced(home, identity):
-    """Keep current, one rollback, and unsettled candidates; owners add a guard.
+    """Keep current and unsettled candidates; live resource owners add a guard.
 
     Historical receipts remain evidence but do not indefinitely pin their code.
     remove_installation independently checks all live resource owners under its
@@ -337,16 +336,13 @@ def referenced(home, identity):
         return True
     if not path.exists():
         return False
-    from .managed_runner_binding import rollback_record
-    predecessor = rollback_record(path, selected, private.read_json)
     for item in path.glob('*.json'):
         if not re.fullmatch(r'[a-f0-9]{32}\.json', item.name):
             continue
         record = private.read_json(item) or {}
-        rollback = predecessor is not None and record == predecessor
         unsettled = (record.get('state') not in {'selected', 'skipped', 'superseded'}
                      and record.get('probeState') != 'failed')
-        values = ([record.get('previous')] if rollback else [])
+        values = []
         if unsettled:
             values += [record.get('previous'), record.get('candidate')]
         if any(isinstance(value, dict) and value.get('installationId') == identity for value in values):
@@ -447,38 +443,6 @@ async def skip(app, identity):
         if (item and item.get('runnerCandidate') is True and item.get('commit') == record['revision']
                 and not referenced(app.data_dir, item['id'])):
             await app.smart_tools.uninstall(item['id'])
-
-
-def rollback_target(app, raw):
-    from .managed_runner_binding import rollback_record
-    record = rollback_record(root(app, False), raw, private.read_json)
-    if record:
-        return record['previous']['installationId']
-    return None
-
-
-def rollback(app, identity):
-    if not supported_private_files():
-        return False
-    from .task_environments import validate_configuration_value
-    raw = raw_configuration(app)
-    if not raw or raw.get('installationId') != identity:
-        return False
-    previous = rollback_target(app, raw)
-    if not previous:
-        return False
-    from .managed_runner_binding import rollback_record
-    record = rollback_record(root(app, False), raw, private.read_json)
-    restored = record['previous']
-    config, status, _ = validate_configuration_value(app, restored)
-    if not config or status != 'ready':
-        raise RunnerUpdateError()
-    validate_execution(app.data_dir, config)
-    with FileLock(str(private.root(app) / 'setup.lock'), timeout=0):
-        if raw_configuration(app) != raw:
-            raise RunnerUpdateError('managed-runner-selection-changed')
-        private.write_json(Path(app.data_dir) / 'test-environments.json', restored)
-    return True
 
 
 def validate_execution(home, config):

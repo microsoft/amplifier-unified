@@ -119,13 +119,21 @@ to change channels. Changing channels preserves data and does not silently
 downgrade. Repair preserves the saved channel unless the person changes it.
 See [release channels and online installation](design/release-channels.md).
 
-A settled installation keeps one complete application version. During replacement
-it keeps the running version and the qualified candidate; the old version is
-temporary rollback until the successor is healthy and old processes have exited.
-Unused failed candidates and obsolete application payloads are then reclaimed,
-retaining their small diagnostic records. A launcher must select the current
-installation without requiring another full historical application. Component
-environments still referenced by agents follow their separate retention owner.
+**December 10 direction: updates move forward.** Application, component and
+Smart Tool updates do not offer an earlier-version rollback or downgrade action.
+Verify the candidate before selecting it; a failed candidate check leaves the
+current installation in place. Preserve an interrupted operation's evidence and
+repair its actual incomplete change without presenting it as a successful update.
+
+Ordinary POSIX application updates keep the qualified generation as their final
+location, select it through the existing launcher and restart the service once.
+There is no routine copy-back, second restart or dedicated previous-version
+copy. The bootstrap, serving and selected applications, pending changes and
+runtime files still referenced by work keep their actual lifetimes. Other proven
+unused payloads are reclaimed, retaining their small diagnostic records.
+Windows retains its separately qualified incomplete-swap consistency recovery;
+that transaction is not an earlier-version choice. Component environments still
+referenced by agents follow their separate retention owner.
 
 Replacement and recovery use the verified current installation. Completed repair
 and migration records remain inspectable history, never selectors for a later
@@ -142,7 +150,7 @@ usable without the application's updater.
   branch or pin with upstream `main`. Registry-distributed components retain
   their declared package channel and platform constraints.
 - Locks and exact candidate revisions record what was installed for verification
-  and rollback. They do not turn a configured moving ref into a permanent pin
+  and retained work. They do not turn a configured moving ref into a permanent pin
   for later updates.
 
 When configuration explicitly replaces a module's full commit pin with another
@@ -151,7 +159,7 @@ retention entry in its new candidate. The actual selected manifest must declare
 that module and agree with its configured commit, package and source identity.
 Authored dependency constraints and resolver overrides still apply. Preparation
 rechecks configuration, source and generation identity before qualification;
-it never rewrites the serving generation or its rollback receipts.
+it never rewrites the serving generation or its qualification receipts.
 
 ### Explicit app-only requests and idle configuration holds
 
@@ -259,7 +267,7 @@ the [native continuation replacement](design/agent-continuation.md) is qualified
 This implements only the source-acquisition boundary of the accepted direction.
 The focused synthetic qualification uses distinct local Git repositories, a
 real qualified baseline, the ordinary manager/Collector/installer/freeze/profile
-path, atomic promotion, a second branch advance, refusal and rollback. It uses
+path, atomic promotion, a second branch advance and refusal. It uses
 prepared/repacked dependencies and a no-model fixture provider; it is not public
 registry provenance, native Windows or busy-worker qualification. Existing
 worker adoption remains a separate qualified boundary. This does not complete
@@ -467,7 +475,7 @@ failure on the current and candidate applications is recorded as an existing com
 an app repair can proceed. First setup and custom runtimes without the tested loop and context
 continue with the ordinary application checks. The worker check uses a disposable local conversation.
 
-Settings also provides manual checks, installation, and ecosystem rollback. Scheduled checks run while the local host is open; this is not a separate OS daemon. The Settings icon shows an update indicator. These controls use the shared action registry; forced interruption requires an explicit user confirmation.
+Settings provides manual checks and installation. Scheduled checks run while the local host is open; this is not a separate OS daemon. The Settings icon shows an update indicator. These controls use the shared action registry; forced interruption requires an explicit user confirmation.
 
 Application updates download the selected release's prebuilt wheel and checksum
 manifest, verify the bytes and embedded source revision, and install that local
@@ -499,10 +507,10 @@ of a release published after the last lookup. An already started replacement or
 restart, an explicit optional-feature selection, and a confirmed force restart
 retain their exact target; none is silently retargeted.
 
-Superseded app staging directories and their qualification receipts remain on
-disk. The existing automatic retention owner covers ecosystem generations, not
-app-installation generations; this path does not infer that an older app directory
-is safe to delete.
+Superseding a staged candidate does not delete its files during the check. The
+application retention owner later reclaims proven unused payloads after its
+process, selection and reference checks, keeping the small qualification and
+failure records. A previous-version label alone does not retain a payload.
 
 An explicit `updates.reconcileManualHandoff` verifies an already completed manual
 Windows handoff after the exact retained pre-effect `restart-capability` refusal.
@@ -531,20 +539,18 @@ is labeled separately: restarting does not reconcile it or clear its chat fence.
 Ordinary automatic updates wait for idle work. An owner can explicitly request Pause
 for supported execution as described below.
 
-An unknown command outcome is not, by itself, work that a later app replacement
-would interrupt. At ordinary update preparation, the operation owner distinguishes
-its recorded runtime ending from a host restart whose detached supervisor may
-still be alive. For an ended owner with disconnected controls, it checks the
-existing native writer boundary for both the conversation's current identity and
-the original operation's runtime identity. Current workers, preparations,
-pending observations and uncertain observation failures keep their holds. The
-same native identities are rechecked and held through final replacement admission.
-Older records without a host-runtime binding require the original host-written
-owner-ended reason; neither their age, a completed chat nor an absent root PID is
-evidence that external command effects finished. Bound records require their own
-runtime's end, never a successor's. The journal, output, unknown outcome and
-unavailable controls remain unchanged during this reconciliation. Ordinary state
-publication reads only the existing activity projection, without history scans.
+An unknown command outcome is not, by itself, work that a later update would
+interrupt. Saved operation history does not become current activity when the
+host restores it. The existing operation owner reports actual current workers,
+preparation, callbacks and other live activity. Before app replacement it checks
+native writer ownership for both the conversation's current identity and any
+original operation identity, then holds those identities through final admission.
+A live writer or an ownership check that cannot establish exclusion still waits;
+an old receipt needs no historical-success or owner-ended reconstruction before
+an unrelated update. Age is neither proof of activity nor proof of completion.
+The journal, output, unknown outcome and unavailable controls remain unchanged,
+and no input is replayed. Ordinary state publication reads the current activity
+projection without scanning history or trying to settle old operations.
 
 `updates.activation` describes the prepared app: `waiting` while work blocks it,
 or `starting` when it can continue by itself. When no work runs, the update starts
@@ -678,13 +684,13 @@ Qualified component generations use per-worker activation. Promotion atomically 
 
 Custom workspace/session dependency overrides qualify a separate environment on explicit execution, coalesced by effective configuration and source content. Browsing a chat does not prepare it. Identical qualified graphs share immutable environments; provider keys, connection IDs, model selection and prompt text do not define a dependency graph. Conflicting distribution sources in an offered union fail candidate qualification instead of silently choosing one. Local overrides retain their explicit source semantics.
 
-The logical roles are candidate, current and previous. Physical generations remain while live workers, custom profiles, recorded environments or explicit source references need them. Private worker leases protect admission and process lifetime. Cleanup retires only proven, unreferenced owned generations and environments; uncertain data and shared source objects are retained. A busy worker on one generation does not block cleanup of an unrelated unused generation. Rollback promotes the previous qualified generation through the same adoption boundary and disables automatic installation.
+The logical roles are candidate and current. Physical generations remain while live workers, saved continuations, custom profiles, recorded environments or explicit source references need them. Private worker leases protect admission and process lifetime. Cleanup retires only proven, unreferenced owned generations and environments; uncertain data and shared source objects are retained. A busy worker on one generation does not block cleanup of an unrelated unused generation. A previous-generation pointer alone is not a retention reason, and ordinary updates do not change the person's automatic-install preference.
 
 If Git reports a missing file object while uv checks out a component, Unified retries once using a cache under its own data directory. After the candidate passes validation, later updates using the same original cache start with the recovered cache, including after a host restart. Existing installations remain usable throughout. If that private cache develops the same fault, Unified uses uv to clear it before retrying. Offline and explicit command-line cache selections keep their usual behavior.
 
 Availability checks reuse a private inventory index, invalidated by generation, registry and configuration changes, with periodic full reconciliation. Remote-ref requests retain coalescing and bounded cached availability; a manual refresh refreshes remote availability. Every installation repeats exact source preflight, so cached availability cannot authorize overwriting an intervening local edit. Unified owns its registry, source store and runtimes. CLI caches and registries remain separate; shared settings, credentials and native projects/history authorities are unchanged.
 
-Core follows published PyPI releases using the app's wheel-only policy. Foundation's host library, the streaming engine and loop-live track their configured `@main` sources. Provider/tool modules also follow their configured mutable sources. Candidate preparation resolves exact revisions in an isolated runtime and records them as validation evidence; these receipts do not replace branch-tracking configuration with commit pins. Activation still requires the candidate runtime checks described above. Application releases come from the private `microsoft/amplifier-unified` GitHub repository. Checks use the signed-in GitHub CLI and resolve the release tag to an exact commit. Installation first builds a separate uv tool environment and checks the host import, packaged frontend assets and package version. This validates packaging, not every provider account or live audio connection. Once idle, the host installs that exact revision into its normal uv tool location and restarts on the same port, workspace and data directory. Restart output is retained privately in `updates/restart.log`; the prior Git install reference is recorded in `updates/previous-app.json` for manual recovery. Ecosystem rollback does not roll back application code. If there is no accessible release or GitHub sign-in, the UI reports a failed check rather than claiming the application is current.
+Core follows published PyPI releases using the app's wheel-only policy. Foundation's host library, the streaming engine and loop-live track their configured `@main` sources. Provider/tool modules also follow their configured mutable sources. Candidate preparation resolves exact revisions in an isolated runtime and records them as validation evidence; these receipts do not replace branch-tracking configuration with commit pins. Activation still requires the candidate runtime checks described above. Application updates follow the selected public release channel and prepare an exact verified application generation. On POSIX, the stable launcher verifies and selects that generation, and the service restarts once on the same port, workspace and data directory. The qualified generation remains its final location; routine copy-back, UV reinstallation, a second restart and application downgrade are not part of the update. Referenced runtime files remain available to their work; ordinary retention removes other unused application copies. A true bootstrap compatibility or security change uses the installer owner. Existing interrupted replacement records still require their exact outcome to be established. Windows retains its separately qualified launcher transaction and incomplete-swap consistency recovery. A failed release check remains a failed check, never a claim that the app is current.
 
 App-authored direct Git dependencies also retain their update policy independently
 of frozen revisions. Before recording a new generation, an untyped Git requirement
@@ -734,7 +740,7 @@ This removes a redundant policy declaration; the local resolver comparison also
 honors the effective fork under the previous declaration, so it is not evidence
 of the historical Mac resolver failure whose stderr was unavailable.
 
-Local data: `updates/inventory.json` (private source details), `updates/releases/<id>/` (staged sources/configuration), `updates/active.json` (current/previous pointer), and per-generation runtime environments. Previous and referenced generations remain available for rollback and active workers; unreferenced, verified owned generations and environments are reclaimed. Shared source objects are retained pending complete proof that no references remain. State shown to the UI/agent contains credential-safe source labels and commit IDs, not credential-bearing remote URLs.
+Local data: `updates/inventory.json` (private source details), `updates/releases/<id>/` (staged sources/configuration), `updates/active.json` (current selection), and per-generation runtime environments. Current, pending and referenced generations remain available for their work; unreferenced, verified owned generations and environments are reclaimed. Shared source objects are retained pending complete proof that no references remain. State shown to the UI/agent contains credential-safe source labels and commit IDs, not credential-bearing remote URLs.
 
 A stage holds no copy of the app's own `config` or `routing` folder. `config`
 holds the sign-in secrets and the TLS key of the installation, and a stage reads
@@ -766,7 +772,7 @@ everything below it until that program lets it go.
 Component qualification uses a temporary `shared-config/keys.env` copy.
 The manager removes only that file after qualification succeeds or a handled
 preparation failure. Settings and routing stay. Cancellation keeps the copy.
-Later activation or rollback qualification uses fresh credentials from the live
+Later activation qualification uses fresh credentials from the live
 shared home, then removes the copy again unless interrupted. That qualification
 never reads a copy that its refresh did not write: an old copy never stands in
 for credentials that the person removed or changed. When the live shared home
@@ -775,13 +781,10 @@ any reason, the stage's copy is removed too, and the qualification runs without
 a keys file in the stage; the refused refresh is not an update failure. When
 the copy can be neither replaced nor removed, the qualification does not run.
 No version is switched and no failed attempt is recorded; the page says "Update
-needs attention" with the reason, for an update and for a rollback. The next
-activation or rollback request tries again (the owner's pass does that by
-itself for a prepared update) and takes the text back when the refusal is over.
-After a rollback request nothing tries the rollback again by itself. Its text
-goes when a later activation or rollback request gets past this refusal or
-switches versions, when a check for updates runs while no update is prepared,
-or when a prepared app update starts to install.
+needs attention" with the reason. The next activation request tries again (the
+owner's pass does that by itself for a prepared update) and takes the text back
+when the refusal is over. Its text also goes when a check for updates runs while
+no update is prepared, or when a prepared app update starts to install.
 A qualification that runs there and fails is recorded and shown like any other
 failed update step; the old copy is gone then too.
 Time alone does not repeat a qualification at activation that failed. The
@@ -797,8 +800,7 @@ attempts does not grow. As before, no check for updates runs while an update
 is prepared. A refused keys refresh is not such a failure: the owner's pass
 still tries that again by itself. It also ends a hold: a request that stops
 at that refusal validated nothing, so the owner's pass comes back and
-validates when the refusal is over. A rollback has no hold: only a request
-starts one, and it neither makes nor ends the hold of a prepared update.
+validates when the refusal is over.
 Idle maintenance also scrubs at most eight stage copies per pass, even when
 unused-code cleanup is off. A validated stage qualifies immediately. An
 unvalidated stage that holds no `profile-attempt.json` qualifies only when both
@@ -840,7 +842,26 @@ dependencies and explicit source restrictions still participate; no manifest or
 checked selection is rewritten. Generic project sync/freeze policy keeps its
 existing group rules.
 
-Application activation also verifies that the running host and the executable on PATH belong to the same uv tool installation. A development checkout or a different launcher cannot replace another installed tool. Candidate and installed-package probes use isolated Python imports, reject packages outside that environment, and cannot accidentally validate a checkout from the launch directory or PYTHONPATH. The installed package is checked again after replacement; a failed check leaves the running host up for recovery. The restart helper uses the separate validated environment, and new work remains blocked until restart. It preserves the effective bind addresses, public origins, TLS certificate/key, session lifetime, port, workspace and data directory without writing CLI overrides into saved server settings. The replacement host acknowledges the pending restart only after an authenticated HTTP request to its live listener confirms the expected version, exact installed source revision, data directory identity, and a different process instance. Package probes and application construction alone cannot acknowledge a restart. Smart Tool servers are reported disconnected after restart and can be reconnected explicitly. The recovery record stores the actual prior installation source and available artifact proof, rather than assuming an older release tag exists. Repeated installation requests reuse a pending validated generation. Cache symlinks remain symlinks while staging; external workspace trees are not copied into the update.
+Application activation verifies the running host, stable launcher and candidate
+against the named installation. A development checkout or a different launcher
+cannot replace another installed tool. Candidate and installed-package probes
+use isolated Python imports, reject packages outside that environment, and
+cannot validate a checkout from the launch directory or `PYTHONPATH`. POSIX
+verifies the qualified generation before selecting it; Windows retains its
+replacement checks and consistency recovery described below.
+
+The restart helper uses the separate validated environment, and new work remains
+blocked until restart. It preserves the effective bind addresses, public origins,
+TLS certificate/key, session lifetime, port, workspace and data directory without
+writing CLI overrides into saved server settings. The replacement host
+acknowledges the pending restart only after an authenticated HTTP request to its
+live listener confirms the expected version, exact installed source revision,
+data directory identity and a different process instance. Package probes and
+application construction alone cannot acknowledge a restart. Smart Tool servers
+are reported disconnected after restart and can be reconnected explicitly.
+Repeated installation requests reuse a pending validated generation. Cache
+symlinks remain symlinks while staging; external workspace trees are not copied
+into the update.
 
 ## Optional app features
 
@@ -867,20 +888,24 @@ any wait, when it ends. So an error, a cancellation, a restart handoff, a failed
 state write or a cancelled cleanup each leave the marker with its warning, and
 a new host or a restored state never inherits the claim.
 
-A failed probe after immutable generation promotion can recover without a second
-installation or restart. For an ordinary app update (not a forced shutdown or
-optional-feature installation), the still-running host must prove its unchanged
-identity, previous interpreter, isolated package/import probe, full installed
-component graph and optional extras. Only then may it restore the exact prior
-launch pointer, under the same pointer-write lock used for promotion. The current
-promotion and bootstrap binding must still match; another promotion or a manual
-bootstrap replacement is not overwritten. With no previous generation, recovery
-returns to the verified bootstrap. The original failure and qualification
-receipts remain retained; unused failed application bytes are reclaimed after
-their processes exit. The update remains failed, and ordinary drain settlement can
-release positively unsubmitted inputs once. A failed/cancelled recovery or
-unconfirmed state publication retains the work fence; pointer restoration alone
-is not installation success or permission to replay work.
+On POSIX the installed candidate and its graph are verified before the atomic
+application selection. If that check fails or is cancelled, the owner confirms
+that the selection and replacement identity are unchanged before ending its hold.
+The serving application remains usable; no earlier version is restored. A changed
+selection or uncertain publication retains the existing interrupted-operation
+fence. Once selection succeeds, the normal service restart and authenticated
+successor acknowledgement complete the update; no post-boot copy or reinstall
+follows it.
+
+Windows retains its qualified failed-promotion consistency recovery. The
+still-running host must prove its unchanged identity, previous interpreter,
+isolated package/import probe, full installed component graph and optional
+extras before restoring that transaction's exact prior launch pointer under the
+pointer lock. Another promotion or changed bootstrap is never overwritten.
+This repairs an incomplete replacement, not a deliberate version downgrade.
+Original failure and qualification receipts remain; a failed or cancelled
+recovery retains the work fence, and pointer restoration is neither installation
+success nor permission to replay work.
 
 Successful replacement verification atomically converts the marker to the normal
 pending restart. If the process exits earlier, a healthy new host can reconcile a
@@ -893,7 +918,7 @@ retained qualified candidate before restarting; no installer or task input is
 automatically replayed. An older `activating` application receipt with missing or
 invalid restart evidence stays blocked as unqualified replacement uncertainty.
 It cannot be cleared by inferred success or package presence; incomplete evidence
-requires operator qualification. Ecosystem rollback does not repair app code.
+requires operator qualification. Component activation does not repair app code.
 
 ## Computer support
 
@@ -1129,7 +1154,8 @@ It excludes the unrelated settings publication counter. Reading, ordinary rechec
 authorize another identical preparation. Explicit retry still runs every guard.
 A deliberate Install can still reconcile a recorded, settled candidate-only
 snapshot copy in its owning host, with the same durable active pointer and no
-activation/rollback handoff. Later preparation has a stricter host boundary:
+activation or retained legacy rollback handoff. Later preparation has a stricter
+host boundary:
 new preparation proofs record the owning host instance and process ID. A
 successor host can retire an interrupted `copy-only` or `preparing` candidate
 only when the instance differs **and** a passive OS liveness check proves that
@@ -1139,10 +1165,10 @@ liveness and reused live PIDs keep the fence. On Windows this uses a passive
 process handle, never `os.kill(pid, 0)`.
 
 Both paths require the original candidate directory identity, byte-identical
-active pointer, an exact interrupted preparation receipt, no active/previous
-selection of that candidate, and no pending handoff or activation/rollback
-events. Successor retirement may leave an unvalidated `plan.json`, but never
-accepts `validated.json` (including a dangling link). Unknown boundaries and
+active pointer, an exact interrupted preparation receipt, no current or legacy
+previous selection of that candidate, and no pending handoff, activation or
+retained legacy rollback events. Successor retirement may leave an unvalidated
+`plan.json`, but never accepts `validated.json` (including a dangling link). Unknown boundaries and
 older proofs without process ownership remain fenced for diagnostic review;
 this is deliberately not an age-based migration or an instruction to edit
 saved diagnostics. Same-host later preparation remains refused even if it was
@@ -1160,7 +1186,7 @@ checks; retirement never rolls back or certifies earlier shared-store effects.
 If ownership or another guard cannot be verified, retain the diagnostics for
 review rather than resetting the installation or removing the fence by hand.
 The unresolved component operation is retained separately from the current
-diagnostic display batch; starting an app, tool or rollback batch cannot erase
+diagnostic display batch; starting an app or tool batch cannot erase
 its fence. Its exact interrupted receipt, not an unrelated latest event, anchors
 reconciliation. Automatic waiting blocks component work only: health, storage,
 worker adoption and independent app/tool owners can continue without clearing it.
@@ -1267,11 +1293,12 @@ An older incomplete or malformed pending restart receipt is retired at startup i
 Older releases could report a failed `systemctl` command after an otherwise successful restart and erase the pending marker. The successor can reconcile that exact legacy state using its matching validated release receipt, successful replacement probe, and current HTTP health. It records `restart-reconcile`, retains the original failed command in history, and stops recommending another restart. This is current-health verification, not an invented historical `restart-ack`. Unrelated failures or mismatched installation identities are not cleared. This recovery also covers the first upgrade from an old process still running the faulty updater in memory.
 
 Readiness confirms the exact running target, not that no newer release exists.
-When a discovered release was waiting for the current installation's stable
-launcher to settle, successful settlement resumes the existing application-first
-sequence with one fresh check and its original install intent. Check-only use
-with automatic installation off remains an offer. An app-only request remains
-app-only; failed or uncertain settlement does not start this continuation.
+After a confirmed application restart, the existing application-first sequence
+can continue with one fresh check and its original install intent. Check-only
+use with automatic installation off remains an offer, and an app-only request
+remains app-only. Older stable-copy restart records use this same continuation
+only after their exact completion is confirmed; ordinary POSIX updates create
+no such extra restart. A failed or uncertain restart does not continue the sequence.
 
 Run `python scripts/test_systemd_update.py` to exercise the Linux handoff in a disposable Docker container. It requires privileged Linux-container support, publishes no host ports, and uses an isolated user service. Package staging is a local fixture; cgroup membership, systemctl requests, signals, replacement processes, HTTP readiness, rejection, and the historical outgoing updater are real. The managed-update CI workflow runs the same integration check.
 # Selecting a maintenance release
@@ -1301,15 +1328,15 @@ With a compatible Foundation component, Unified supplies an application-owned
 `AMPLIFIER_SOURCE_STORE`. Git bundles, module sources and Skills share one
 read-only checkout per repository and exact commit. Each generation has its own
 repository/ref binding; advancing `main` creates a new object and changes only
-the unpublished generation's binding. Old readers and rollback keep their exact
+the unpublished generation's binding. Old readers keep their exact
 objects. Different revisions and dependency environments still need separate
 identities; this is not a mutable global latest checkout.
 
 Legacy source adoption happens only in the unpublished staging copy. Every copy
 of the same repository/ref is checked before adoption. Tracked changes, ignored
 or untracked local files, external Git directories, conflicting revisions and
-uncertain metadata prevent adoption for that identity. The serving and rollback
-copies remain intact. Foundation's file, HTTP, archive and non-opted-in Git
+uncertain metadata prevent adoption for that identity. The serving and other
+referenced copies remain intact. Foundation's file, HTTP, archive and non-opted-in Git
 sources retain their existing behavior. Skills without the compatible Foundation
 API retains its legacy resolver until both components are updated. Legacy skill
 copies remain authoritative until staging adoption, and Skills keeps its existing
@@ -1356,7 +1383,7 @@ The qualified app starts with an isolated Python import path so a checkout in th
 launch directory cannot replace its tested package.
 
 After successful component activation, idle background retirement considers only proven,
-application-owned ecosystem generations. Current, previous rollback, pending,
+application-owned ecosystem generations. Current, pending,
 process-referenced and configuration-referenced generations stay. Modified
 sources, unverifiable receipts, inaccessible process inventories and unknown
 references are retained. Shared worker environments are kept while another
@@ -1439,7 +1466,7 @@ bytes determine identity, not the directory's spelling.
 Preparation pins the checked Core version in an isolated candidate and verifies
 both the resolved registry version and the post-preparation installed package.
 Other update tiers retain the current Core version. Frozen generation receipts
-remain exact for rollback and revalidation; they do not become standing version
+remain exact for retained work and revalidation; they do not become standing version
 pins for future update checks. The Core source-build prohibition remains enabled.
 
 ### Work continues while an application update is pending

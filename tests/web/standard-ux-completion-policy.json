@@ -2245,7 +2245,7 @@
       ],
       "status": "requires-exact-ledger-claims",
       "limits": [
-        "Synthetic updater effects; truthful serving/staged identity outcome0 of failure remains unqualified; rollback is Advanced-details supplemental."
+        "Synthetic updater effects; truthful serving/staged identity outcome0 of failure remains unqualified."
       ]
     },
     {
@@ -2261,7 +2261,7 @@
       ],
       "status": "requires-exact-ledger-claims",
       "limits": [
-        "Synthetic updater effects; truthful serving/staged identity outcome0 of failure remains unqualified; rollback is Advanced-details supplemental."
+        "Synthetic updater effects; truthful serving/staged identity outcome0 of failure remains unqualified."
       ]
     },
     {
@@ -3341,17 +3341,6 @@
       "disposition": "crosscutting-audit-not-destination",
       "rationale": "Named witnesses and limits are in shared-control-evidence-audit.json and completeness-audit.json. No universal claim is inferred; untested per-instance behavior remains explicitly partial/not-run.",
       "sourceRefs": [],
-      "reviewer": "root",
-      "review": "Accepted as scoped navigation accounting only, not full outcome completion."
-    },
-    {
-      "workflow": "updates.rollback",
-      "disposition": "advanced-only-proposed",
-      "rationale": "Restore previous components is inside Advanced details; synthetic lifecycle/history preservation proof retained. Target/limitation presentation remains unasserted.",
-      "sourceRefs": [
-        "frontend/src/updates.jsx:83",
-        "frontend/src/updates.jsx:103"
-      ],
       "reviewer": "root",
       "review": "Accepted as scoped navigation accounting only, not full outcome completion."
     },

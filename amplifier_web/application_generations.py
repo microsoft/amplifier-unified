@@ -108,9 +108,9 @@ def bootstrap_identity(prefix, *, read_file=None):
     return {"prefix": str(prefix), "digest": digest.hexdigest()}
 
 
-def promote(home, validated, bootstrap):
+def promote(home, validated, bootstrap, *, retain_previous=False):
     with _pointer_lock(home):
-        return _promote(home, validated, bootstrap)
+        return _promote(home, validated, bootstrap, retain_previous=retain_previous)
 
 
 @contextmanager
@@ -129,7 +129,7 @@ def _pointer_lock(home):
             yield
 
 
-def _promote(home, validated, bootstrap):
+def _promote(home, validated, bootstrap, *, retain_previous=False):
     from .deployment import write_private
 
     pointer = active(home)
@@ -143,7 +143,7 @@ def _promote(home, validated, bootstrap):
     }
     if "consumerBundle" in validated:
         record["consumerBundle"] = validated["consumerBundle"]
-    if pointer:
+    if pointer and retain_previous:
         record["previous"] = {
             key: value
             for key, value in pointer.items()
@@ -314,7 +314,8 @@ def retire_for_adoption(home, saved, bootstrap):
 
     The caller keeps the original bytes in its private installation receipt.
     This is a baseline replacement, not a same-prefix launcher rebind. Qualified
-    generations and the old bootstrap stay on disk for deliberate rollback.
+    generations and the old bootstrap stay on disk until this installation
+    transaction completes and their remaining references are released.
     """
     with _pointer_lock(home):
         path = Path(home) / "updates/application-active.json"

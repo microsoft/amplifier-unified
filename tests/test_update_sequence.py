@@ -182,7 +182,7 @@ async def test_configuration_only_change_is_an_ordinary_included_update(manager,
     assert (receipt / 'profiles-qualified.json').read_bytes() == before
 
 
-@pytest.mark.parametrize('case', ['same', 'changed', 'committed', 'rollback'])
+@pytest.mark.parametrize('case', ['same', 'changed', 'committed'])
 async def test_waiting_configuration_candidate_rechecks_selection_before_pointer_commit(manager, monkeypatch, case):
     from amplifier_web.host.config import amplifier_home, write_private
     from amplifier_web import update_health, __version__
@@ -209,7 +209,7 @@ async def test_waiting_configuration_candidate_rechecks_selection_before_pointer
                         lambda value, **kwargs: promoted.append(value), raising=False)
     monkeypatch.setattr(update_health, 'refresh', AsyncMock())
     monkeypatch.setattr(manager, 'retire_storage', AsyncMock())
-    await manager._activate(rollback=case == 'rollback')
+    await manager._activate()
     if case == 'changed':
         assert (manager.directory / 'active.json').read_bytes() == before
         assert promoted == []

@@ -186,14 +186,13 @@ def test_the_policy_inputs_of_a_stage_with_no_config_folder(tmp_path):
 
 
 @pytest.mark.parametrize('made', ['before the change', 'after the change'])
-@pytest.mark.parametrize('asked', ['restore', 'install'])
 async def test_a_stage_of_an_earlier_app_version_is_validated_and_selected_with_and_without_the_copies(
-        app, repo, tmp_path, monkeypatch, asked, made):
-    """"Restore previous components", and Install of a prepared update, to a stage with the copies and to one without.
+        app, repo, tmp_path, monkeypatch, made):
+    """Install of a prepared update, to a stage with the copies and to one without.
 
     The stage is of another app version, so the request validates it again
-    before it selects it. Real here: the update owner's request (``rollback``,
-    or ``install`` with a prepared update), its second validation
+    before it selects it. Real here: the update owner's request (``install``
+    with a prepared update), its second validation
     (``UpdateManager.validate``) and the app's probe (``update_probe.py``) as a
     child process with the stage as its app home.
 
@@ -210,16 +209,11 @@ async def test_a_stage_of_an_earlier_app_version_is_validated_and_selected_with_
     three: the stage as app home, its ``shared-config`` as shared home, and the
     empty generation name.
     """
-    await request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monkeypatch, asked, made)
+    await request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monkeypatch, made)
 
 
-async def request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monkeypatch, asked, made, first=None):
-    """The case above; it gives the update owner and the stage.
-
-    ``first(manager, stage)`` runs when the stage is complete, directly before
-    the request (``tests/test_update_stage_config_removal.py``: the idle pass).
-    The request must leave what the stage holds of the copies at that moment.
-    """
+async def request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monkeypatch, made):
+    """The case above; return the update owner and its selected prepared stage."""
     manager, _ = await prepare(app, repo)
     before = app_files(app.data_dir)
     fixtures = tmp_path / 'probe-fixtures'
@@ -241,10 +235,7 @@ async def request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monk
     (stage / 'runtime.lock').write_text('')            # A settled stage: its worker environment is recorded.
     (stage / 'runtime-installed.json').write_text('[]')
     state = app.state['updates']
-    if asked == 'restore':
-        (manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': stage.name}))
-    else:
-        state.update(phase='staged', pendingRelease=stage.name)
+    state.update(phase='staged', pendingRelease=stage.name)
 
     project = tmp_path / 'worker-project'
     project.mkdir()
@@ -285,13 +276,7 @@ async def request_to_a_stage_of_an_earlier_app_version(app, repo, tmp_path, monk
         probes.append(result.facts['stage'])
 
     monkeypatch.setattr(updates, 'process', process)
-    if first is not None:
-        await first(manager, stage)
-        copies = held(stage)
-    if asked == 'restore':
-        await manager.rollback()
-    else:
-        await manager.install()
+    await manager.install()
     assert probes == ['complete']
     assert state['phase'] == 'installed' and state['error'] is None
     assert state['release'] == stage.name and state['pendingRelease'] is None

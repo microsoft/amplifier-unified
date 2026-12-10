@@ -622,7 +622,7 @@ async def test_settled_fetch_retains_qualified_a_holds_c_and_advances_moving_b(m
         await manager.install()
         assert app.state["updates"]["phase"] == "installed", app.state["updates"]
         partial_generation = updates.active_release(home)["current"]
-        assert updates.active_release(home)["previous"] == baseline
+        assert "previous" not in updates.active_release(home)
         assert promotions == [baseline, partial_generation]
         expected = {**old, "b": new["b"]}
         versions = {**old_versions, "b": "2.0.0"}
@@ -734,7 +734,7 @@ async def test_settled_fetch_retains_qualified_a_holds_c_and_advances_moving_b(m
         await manager.install()
         assert app.state["updates"]["phase"] == "installed", app.state["updates"]
         second = updates.active_release(home)["current"]
-        assert updates.active_release(home)["previous"] == partial_generation
+        assert "previous" not in updates.active_release(home)
         assert promotions == [baseline, partial_generation, second]
         second_stage, _, _ = _assert_generation(
             manager, second, {**old, "b": b_third}, {**old_versions, "b": "3.0.0"}
@@ -775,11 +775,8 @@ async def test_settled_fetch_retains_qualified_a_holds_c_and_advances_moving_b(m
         await manager.install(automatic=True)
         assert (len(commands), len(probes)) == after_check
         assert set((manager.directory / "releases").iterdir()) == generations
-        # Return to the previous qualified mixed generation by the ordinary
-        # rollback path. No fresh resolver subset or host restart is introduced.
-        await manager.rollback()
-        assert updates.active_release(home)["current"] == partial_generation
-        assert promotions == [baseline, partial_generation, second, partial_generation]
+        assert updates.active_release(home)['current'] == second
+        assert promotions == [baseline, partial_generation, second]
         verify_recorded(project, stage)
         assert _tree(history) == history_before
         assert next(event for event in _journal(manager)
@@ -790,7 +787,6 @@ async def test_settled_fetch_retains_qualified_a_holds_c_and_advances_moving_b(m
             "historyUnchanged": True, "sharedStoreCovered": False,
             "dependencyKind": dependency_kind,
             "incompatibleUnionRefused": True, "unchangedFailureNotRetried": True,
-            "rollback": partial_generation,
         })
     finally:
         try:

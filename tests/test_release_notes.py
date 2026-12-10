@@ -210,7 +210,7 @@ async def test_channel_notes_use_the_notes_budget_during_launcher_wait(monkeypat
 
     monkeypatch.setattr(release_channels, '_open', open_notes)
     checked = await app_updates.check()
-    assert checked['status'] == 'update' and checked['waitingForSettlement']
+    assert checked['status'] == 'update' and not checked['canInstall']
     assert not checked['canInstall']
     assert 'releaseNotesWarning' not in checked
     assert checked['releaseNotes'][0]['version'] == chosen['version']
@@ -218,7 +218,7 @@ async def test_channel_notes_use_the_notes_budget_during_launcher_wait(monkeypat
 
     raw += b' ' * (release_notes.MAX_BYTES + 1 - len(raw))
     checked = await app_updates.check()
-    assert checked['status'] == 'update' and checked['waitingForSettlement']
+    assert checked['status'] == 'update' and not checked['canInstall']
     assert checked['releaseNotesWarning']
     assert checked['releaseNotes'] == base['releaseNotes']
     assert calls == [expected_url, expected_url]

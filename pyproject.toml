@@ -1,6 +1,6 @@
 [project]
 name = "amplifier-unified"
-version = "0.142.15"
+version = "0.142.17"
 description = "A local voice-first Amplifier workspace with a shared user and agent interface"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -29,7 +29,7 @@ dependencies = [
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.
     # Sandbox instances keep their resource identity across app/tool updates.
-    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@431ee28417e9aa50a54bb676e1d53cc7ebb8ddb5",
+    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@dd45f452dfa29221d09e060415b7ac3a41bbdddb",
     "amplifier-bundle-context-intelligence[client] @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main",
 ]
 

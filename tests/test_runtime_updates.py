@@ -1,4 +1,4 @@
-"""A worker lock must advance through Updates and survive a rollback unchanged."""
+"""Worker locks advance through Updates while retained receipts stay immutable."""
 import json
 from pathlib import Path
 import shutil
@@ -240,7 +240,7 @@ def test_inventory_is_read_only_and_branches_are_not_pins(environment):
     assert (current / 'uv.lock').read_bytes() == before
 
 
-async def test_update_refreshes_worker_lock_and_rollback_reuses_old_environment(environment):
+async def test_update_refreshes_worker_lock_and_reads_historical_baseline_pointer(environment):
     manager, current, row, old, new, repo = environment
     generation = 'a' * 32
     release = manager.home / 'updates/releases' / generation
@@ -263,7 +263,7 @@ async def test_update_refreshes_worker_lock_and_rollback_reuses_old_environment(
     assert environments.locked_sources(project)['fixture-runtime'].fragment == new
 
 
-async def test_app_manifest_change_cannot_rewrite_rollback_receipt(environment):
+async def test_app_manifest_change_cannot_rewrite_retained_generation_receipt(environment):
     manager, current, row, old, new, repo = environment
     generation = 'c' * 32
     release = manager.home / 'updates/releases' / generation
@@ -476,15 +476,9 @@ async def test_update_manager_installs_runtime_only_and_manifest_updates(remote_
         assert not any(r['kind'] == 'runtime environment' for r in environments.inventory(manager.home))
         verify_recorded(environments.project_path(manager.home, second), second_receipt)
         assert {name: (first_receipt / name).read_bytes() for name in frozen} == frozen
-        await updater.rollback()
-        assert app.state['updates']['phase'] == 'installed', evidence()
-        assert app.state['updates']['release'] == first and not app.state['updates'].get('pendingRollback')
-        assert active_release(manager.home)['current'] == first
+        assert active_release(manager.home)['current'] == second
         assert {name: (first_receipt / name).read_bytes() for name in frozen} == frozen
         verify_recorded(first_project, first_receipt)
-        assert environments.locked_sources(
-            environments.project_path(manager.home, first))['fixture-runtime'].fragment == new
-        assert any(r['kind'] == 'runtime environment' for r in environments.inventory(manager.home))
         assert (current / 'uv.lock').read_bytes() == baseline_lock
         assert settings_path.read_bytes() == settings_bytes
     finally:
@@ -602,7 +596,7 @@ async def test_freeze_captures_post_preparation_graph_and_protects_untyped_polic
     before = installed_graph(current)
     final = await freeze(manager, generation, current)
     verify_recorded(final, receipt)
-    assert current.exists()  # The baseline is a rollback target, not disposable.
+    assert current.exists()  # Freezing does not retire the baseline; reference-aware retention owns removal.
     assert json.loads((receipt / 'runtime-installed.json').read_text()) == installed_graph(final)
     assert before and final != current
     (manager.home / 'updates/active.json').write_text(json.dumps({'current': generation}))

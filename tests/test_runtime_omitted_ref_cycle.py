@@ -240,7 +240,7 @@ async def test_omitted_ref_qualifies_and_activates_two_generations(tmp_path, mon
             assert app.state['updates']['pendingRelease'] is None
             assert runtime.promotions == ['b' * 32, 'c' * 32][:cycle]
             active = updates.active_release(home)
-            assert (active['current'], active['previous']) == (generation, previous.name if previous else None)
+            assert active['current'] == generation and 'previous' not in active
             # Maintenance is not under test; settle its task before another cycle.
             manager.cleanup_task.cancel()
             await asyncio.gather(manager.cleanup_task, return_exceptions=True)

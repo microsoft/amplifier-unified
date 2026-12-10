@@ -141,8 +141,8 @@ Only an explicit manual run with `native_inputs` uses the existing
 
 During transition, keep the full-form bridge that older launchers understand.
 Advertise the new application only when every declared target has its verified
-Recommended recipe and the bridge is complete. The app waits for its new reader
-to reach the stable launcher before taking a composed update. Package assets,
+Recommended recipe and the bridge is complete. The installed bootstrap must read the selected candidate; a compatible bootstrap
+can launch it directly without a second copy-back or restart. Package assets,
 channel promotion and installer readiness remain separate receipts.
 
 Fence a channel write with its exact Git parent and retained catalog. Do not

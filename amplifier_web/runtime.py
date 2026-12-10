@@ -2317,12 +2317,14 @@ class RuntimeManager:
         return None
 
     @contextmanager
-    def stopped_boundary(self, session, *, allow_fenced=False):
+    def stopped_boundary(self, session, *, allow_fenced=False, retained_workspace=False):
         """Hold existing native ownership while proving a stopped root is absent.
 
         Called under the service mutation lock. This non-awaiting inspection
         neither starts nor stops workers, and never requests another owner yield.
         The lease remains held through the caller's durable recovery commit.
+        Retained operation identities may name a deleted canonical workspace;
+        checking their existing ownership never recreates or executes there.
         """
         from amplifier_foundation.session import SharedSessionStore
         sid = session['id']
@@ -2334,8 +2336,10 @@ class RuntimeManager:
                             or any(not task.done() for task in row.get('bridge_tasks', ()))
                             or row.get('stop_task') and not row['stop_task'].done())):
             raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
-        store = SharedSessionStore(session['workspace'],
-            session.get('runtimeSessionId') or session.get('nativeIdentity') or sid)
+        native = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
+        store = (SharedSessionStore.from_identity({'version': 1,
+                    'workspace': session['workspace'], 'sessionId': native})
+                 if retained_workspace else SharedSessionStore(session['workspace'], native))
         held = store.acquire(app='amplifier-unified-stop-recovery')
         try:
             from .host_identity import local_host_identity

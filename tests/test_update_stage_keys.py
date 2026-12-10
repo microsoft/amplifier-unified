@@ -199,8 +199,7 @@ async def test_data_reuse_also_removes_keys(app, staged_manager, monkeypatch):
 
 
 @pytest.mark.parametrize('outcome', ['success', 'failure', 'cancelled'])
-@pytest.mark.parametrize('rollback', [False, True])
-async def test_activation_revalidation_has_current_keys_only_during_validate(app, repo, monkeypatch, outcome, rollback):
+async def test_activation_revalidation_has_current_keys_only_during_validate(app, repo, monkeypatch, outcome):
     import json
     manager, _ = await prepare(app, repo)
     stage = stage_at(manager.home)
@@ -212,9 +211,6 @@ async def test_activation_revalidation_has_current_keys_only_during_validate(app
     before = (stage / 'shared-config/settings.yaml').read_bytes()
     state = app.state['updates']
     state.update(phase='staged', pendingRelease=stage.name)
-    if rollback:
-        (manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': stage.name}))
-        state.pop('pendingRelease')
     app.state['sessions'][0]['status'] = 'working'  # Stop after validation, before replacement.
     seen = []
     async def validate(target, release):
@@ -228,10 +224,10 @@ async def test_activation_revalidation_has_current_keys_only_during_validate(app
             raise asyncio.CancelledError()
     monkeypatch.setattr(manager, 'validate', validate)
     if outcome == 'success':
-        await manager.activate(rollback=rollback)
+        await manager.activate()
     else:
         with pytest.raises(LookupError if outcome == 'failure' else asyncio.CancelledError):
-            await manager.activate(rollback=rollback)
+            await manager.activate()
     assert seen == [True]
     assert (stage / 'shared-config/keys.env').exists() == (outcome == 'cancelled')
     assert (stage / 'shared-config/settings.yaml').read_bytes() == before
@@ -239,8 +235,7 @@ async def test_activation_revalidation_has_current_keys_only_during_validate(app
 
 
 @pytest.mark.parametrize('reason', ['refused', 'io'])
-@pytest.mark.parametrize('rollback', [False, True])
-async def test_a_refused_refresh_does_not_fail_the_activation(app, repo, monkeypatch, reason, rollback):
+async def test_a_refused_refresh_does_not_fail_the_activation(app, repo, monkeypatch, reason):
     """Validation then runs without a keys file in the stage: the old copy is removed first."""
     import json
     manager, _ = await prepare(app, repo)
@@ -249,9 +244,6 @@ async def test_a_refused_refresh_does_not_fail_the_activation(app, repo, monkeyp
     assert (stage / 'shared-config/keys.env').is_file()
     state = app.state['updates']
     state.update(phase='staged', pendingRelease=stage.name)
-    if rollback:
-        (manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': stage.name}))
-        state.pop('pendingRelease')
     app.state['sessions'][0]['status'] = 'working'  # Stop after validation, before replacement.
     asked = []
     def refuse(home, target, source):
@@ -262,7 +254,7 @@ async def test_a_refused_refresh_does_not_fail_the_activation(app, repo, monkeyp
     async def validate(target, release):
         seen.append((stage / 'shared-config/keys.env').exists())
     monkeypatch.setattr(manager, 'validate', validate)
-    await manager.activate(rollback=rollback)
+    await manager.activate()
     # The refresh did not write the copy that the stage held. Validation never saw that copy.
     assert asked == [(manager.home, stage)] and seen == [False]
     assert state.get('error') is None
@@ -311,8 +303,7 @@ def test_refresh_gives_none_only_for_a_current_copy_or_for_no_copy(tmp_path):
     assert storage.refresh_stage_keys(tmp_path, stage, source) is None and not copy.exists()
 
 
-@pytest.mark.parametrize('rollback', [False, True])
-async def test_an_old_copy_never_stands_in_for_a_keys_file_that_the_person_removed(app, repo, monkeypatch, tmp_path, rollback):
+async def test_an_old_copy_never_stands_in_for_a_keys_file_that_the_person_removed(app, repo, monkeypatch, tmp_path):
     """Qualification never reads a copy that the refresh did not write, whatever the refresh answered."""
     import json
     from amplifier_web.update_health import STALE_STAGE_KEYS
@@ -328,10 +319,6 @@ async def test_an_old_copy_never_stands_in_for_a_keys_file_that_the_person_remov
     second = held_copy(stage, tmp_path)
     state = app.state['updates']
     state.update(phase='staged', pendingRelease=stage.name)
-    if rollback:
-        (manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': stage.name}))
-        state.pop('pendingRelease')
-    pointer = (manager.directory / 'active.json').read_bytes() if rollback else None
     app.state['sessions'][0]['status'] = 'working'  # A later pass stops after validation, before replacement.
     seen = []
     async def validate(target, release):
@@ -346,10 +333,8 @@ async def test_an_old_copy_never_stands_in_for_a_keys_file_that_the_person_remov
         assert (stage / 'shared-config/keys.env').read_bytes() == legacy
         # Only the text changes. The phase stays, so the next request tries again.
         assert (state['phase'], state['error']) == ('staged', STALE_STAGE_KEYS)
-        assert state.get('pendingRelease') == (None if rollback else stage.name)
-        if rollback:
-            assert (manager.directory / 'active.json').read_bytes() == pointer
-        # The page says it, for an update and for a rollback, and names no failed attempt.
+        assert state.get('pendingRelease') == (stage.name)
+        # The page says it, for an update, and names no failed attempt.
         status = state['currentStatus']
         assert (status['status'], status['title'], status['detail']) == (
             'action-required', 'Update needs attention', STALE_STAGE_KEYS)
@@ -357,57 +342,51 @@ async def test_an_old_copy_never_stands_in_for_a_keys_file_that_the_person_remov
                           sort_keys=True) == failures
         assert_preserved(stage)
 
-    await manager.activate(rollback=rollback)  # It raises nothing.
+    await manager.activate()  # It raises nothing.
     held()
     # The same request again changes nothing while the copy still cannot be removed,
     # and it publishes nothing: the owner's pass comes here every minute.
     published = []
     publish = app._publish_changes
     monkeypatch.setattr(app, '_publish_changes', lambda *args, **kwargs: published.append(True) or publish(*args, **kwargs))
-    await manager.activate(rollback=rollback)
+    await manager.activate()
     held()
     assert published == []
     # Another answer of the refresh does not end the refusal. Now a live entry exists and cannot be
     # read as a file (a real refusal of the read, not a stub); the old copy is still in the stage.
     os.mkfifo(live)
     assert storage.refresh_stage_keys(manager.home, stage, amplifier_home()) == 'refused'
-    await manager.activate(rollback=rollback)
+    await manager.activate()
     held()
     assert published == []
     # The same for a live keys file that Amplifier can read but cannot copy over the held copy.
     live.unlink()
     live.write_text('FIXTURE_KEY=fake-new-current\n')
-    await manager.activate(rollback=rollback)
+    await manager.activate()
     held()
     assert published == []
     live.unlink()
-    if not rollback:
-        # The owner's pass comes to the same place by itself. Its first pass publishes its own facts
-        # (the workers, what it waits for). The next pass publishes nothing: the text is said once.
-        await manager.tick()
-        held()
-        published.clear()
-        await manager.tick()
-        held()
-        assert published == []
+    await manager.tick()
+    held()
+    published.clear()
+    await manager.tick()
+    held()
+    assert published == []
     monkeypatch.setattr(app, '_publish_changes', publish)
     # The removal works again. The next request removes the old copy first, then qualifies without it.
     second.unlink()
-    if rollback:
-        await manager.activate(rollback=True)
-    else:
-        await manager.tick()
+    await manager.tick()
     assert seen == [False]
     assert json.loads((stage / 'validated.json').read_text())['hostVersion'] == __import__('amplifier_web').__version__
     assert not (stage / 'shared-config/keys.env').exists()
-    # The refusal is over, and its text is taken back, for an update and for a rollback.
+    # The refusal is over, and its text is taken back, for an update.
     assert state.get('error') is None
     assert state['currentStatus']['detail'] != STALE_STAGE_KEYS
     assert state['currentStatus']['title'] != 'Update needs attention'
 
 
 @pytest.mark.parametrize('failure', ['command', 'other'])
-@pytest.mark.parametrize('path', ['install-request', 'rollback-request', 'owner'])
+@pytest.mark.parametrize('path', ['install-request', 'owner'])
 async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown(app, repo, monkeypatch, tmp_path, path, failure):
     """The refresh is refused, the old copy is removed, and the validation then fails.
 
@@ -430,10 +409,6 @@ async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown
     state = app.state['updates']
     # An earlier request was held, and its text is still there.
     state.update(phase='staged', pendingRelease=stage.name, error=STALE_STAGE_KEYS)
-    rollback = path == 'rollback-request'
-    if rollback:
-        (manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': stage.name}))
-        state.pop('pendingRelease')
     active = manager.directory / 'active.json'
     pointer = active.read_bytes() if active.exists() else None
     assert 'lastFailure' not in manager.diagnostics.state
@@ -462,7 +437,7 @@ async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown
         monkeypatch.setattr(manager, 'wait_for_work', one_pass)
         await manager.loop()  # It raises nothing.
     else:
-        await manager.command('rollback' if rollback else 'install', None, 'c' * 32)  # It raises nothing.
+        await manager.command('install', None, 'c' * 32)  # It raises nothing.
     # The validation ran once, and it saw no keys file in the stage.
     assert seen == [False]
     # Nothing was switched, no receipt for this app version was written, and the old copy is gone.
@@ -472,7 +447,7 @@ async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown
     assert_preserved(stage)
     # The failure is recorded: by the validation for its own command, else by the caller's handler.
     step = ('ecosystem-compatibility' if failure == 'command' else
-            {'install-request': 'install', 'rollback-request': 'rollback', 'owner': 'background-update'}[path])
+            {'install-request': 'install', 'owner': 'background-update'}[path])
     recorded = manager.diagnostics.state['lastFailure']
     assert (recorded['phase'], recorded['status']) == (step, 'failed')
     assert recorded.get('exitCode') == (1 if failure == 'command' else None)
@@ -488,14 +463,14 @@ async def test_a_validation_that_fails_without_a_keys_file_is_recorded_and_shown
     status = state['currentStatus']
     assert (status['status'], status['actionRequired'], status['detail'], status['action']) == (
         'action-required', True, text, 'diagnostics')
-    assert status['title'] == ('Update could not finish' if rollback else 'Update needs attention')
+    assert status['title'] == ('Update needs attention')
     # A prepared update stays prepared.
-    assert state.get('pendingRelease') == (None if rollback else stage.name)
+    assert state.get('pendingRelease') == (stage.name)
 
 
 @pytest.mark.parametrize('phase', ['installed', 'checked', 'error'])
 def test_the_refusal_text_shows_without_a_pending_update_and_before_an_earlier_failure(phase):
-    """A rollback has no pending release, and an earlier failure record must not speak in its place."""
+    """A refused validation has no new attempt, and earlier history must not speak in its place."""
     from amplifier_web import update_health as health
     failure = {'id': 'f' * 32, 'at': 5, 'attemptId': 'a' * 32, 'kind': 'ecosystem',
                'phase': 'ecosystem-validation', 'status': 'failed'}
@@ -868,7 +843,7 @@ async def test_a_chat_setup_that_cannot_record_its_end_promises_no_later_removal
 
 @pytest.mark.parametrize('blocker', ['lock', 'checking', 'staging', 'validating', 'activating',
                                     'pendingRestart', 'pendingReplacement', 'pendingRelease',
-                                    'pendingApp', 'pendingRollback', 'check-task', 'closed'])
+                                    'pendingApp', 'check-task', 'closed'])
 async def test_scrub_never_runs_during_update(app, blocker):
     manager = app.update_manager
     stage = stage_at(manager.home, validated=True, age=25 * 3600)

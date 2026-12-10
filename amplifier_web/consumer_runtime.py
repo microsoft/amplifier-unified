@@ -273,6 +273,11 @@ def load_runtime(folder: Path, *, expected_sha256: str, check_cancelled=None) ->
     """
     folder = Path(folder).absolute()
     manifest = validate_bundle(folder, expected_sha256=expected_sha256, check_cancelled=check_cancelled)
+    return _from_verified_manifest(folder, manifest, expected_sha256, check_cancelled=check_cancelled)
+
+
+def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelled=None):
+    """Finish the same synchronous verification; never reuse across a probe or wait."""
     descriptor = manifest.get("runtime")
     if (not isinstance(descriptor, dict) or set(descriptor) != {"schema_version", "sources", "profiles", "local_roots"}
             or descriptor["schema_version"] != 1 or descriptor["sources"] != "runtime/sources.json"

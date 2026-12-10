@@ -117,26 +117,17 @@ def activation(manager):
 
 
 def browser_view(updates):
-    """Adapt live app progress for the bundled page without changing saved state.
+    """Project current controls without rewriting the operation's state.
 
-    The page reads any replacement marker as an unconfirmed outcome and any
-    prepared app as waiting for work. The server knows these two states better.
-    Remove this view when the page reads updates.activation itself.
-
-    `activation` is derived at the manager's own publications. Other owners
-    publish `updates` too, so the field alone is never enough. `installing`
-    also needs this process to execute that exact attempt (_EXECUTING), and
-    `starting` needs every saved condition that allowed it. A claim that fails
-    this changes nothing: the page then gets the real marker, phase and error.
-
-    The page offers "Interrupt work and restart" whenever it gets
-    `forceRestartTarget`. It gets none when no work delays the update, and none
-    on Windows, where a forced restart is always refused (update_restart.require).
-    The saved field stays: task.waitForUpdate names it.
+    The bundled client reads currentStatus and activation directly. In-progress
+    replacement markers remain visible as facts, without masquerading as failure.
+    A saved activation claim has no authority after its resident owner ends.
     """
     claim = updates.get('activation')
     live = bool(claim == 'installing' and _replacing(updates)
                 or claim == 'starting' and _starting(updates))
+    if claim in {'starting', 'installing'} and not live:
+        updates = {**updates, 'activation': None}
     drain = updates.get('drain') or {}
     if drain.get('safeUpdate') and drain.get('phase') != 'released':
         from .safe_update import adoption_target
@@ -152,8 +143,6 @@ def browser_view(updates):
     if live:
         if view.get('safeResumeTarget'):
             view['safeResumeTarget'] = None
-        view['phase'] = 'activating'
-        view.pop('pendingReplacement', None)
     return view
 
 
@@ -558,7 +547,7 @@ def reconcile_preparation(manager):
 
     Called under the update lock. A settled snapshot can be retired by explicit
     intent in its own host; later preparation requires a successor host. Neither
-    path permits a validated candidate, activation or rollback effects.
+    path permits a validated candidate or activation effects.
     """
     diagnostics = manager.diagnostics.state
     batch = diagnostics.get('componentPreparation') or {}
@@ -573,7 +562,7 @@ def reconcile_preparation(manager):
             or batch.get('revision') != candidate
             or not (settled_copy or stopped and proof.get('boundary') in {'copy-only', 'preparing'})
             or not proof.get('interruptedAt') or 'activeBefore' not in proof
-            or any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRollback',
+            or any(state.get(key) for key in ('pendingApp', 'pendingRelease',
                                               'pendingRestart', 'pendingReplacement', 'pendingSmartTools'))
             or state.get('phase') == 'activating'):
         return False
@@ -621,7 +610,7 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
     batch = diagnostics.get('batch') or {}
     phase = state.get('phase')
     desired_current = seq.get('stage') == 'complete' and app.get('status') == 'current'
-    updates_available = (state.get('available') or seq.get('nextStage') or any(
+    updates_available = (state.get('available') or any(
         (seq.get(tier) or {}).get('available') for tier in ('included', 'other')))
     def result(status, title, detail, *, action=None, component=None, failure=None):
         retry_check = state.get('retryCheck') or {}
@@ -679,14 +668,9 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         return result('working', 'Checking for updates' if phase == 'checking' else 'Updating Amplifier',
                       state.get('detail') or 'Preparing and checking the requested update.')
     if state.get('error') == STALE_STAGE_KEYS:
-        # An activation or a rollback that changed nothing (updates._activate).
-        # A rollback has no pending release, and an earlier failure record must
-        # not speak in place of this text.
+        # A refused activation changed nothing. Its current explanation takes
+        # precedence over earlier failure records.
         return result('action-required', 'Update needs attention', STALE_STAGE_KEYS, action='diagnostics')
-    if 'pendingRollback' in state:
-        return result('action-required', 'Rollback needs attention',
-                      'The requested return to earlier components is not confirmed. Check the update log before trying again.',
-                      action='diagnostics')
     if state.get('pendingApp') or state.get('pendingRelease'):
         if any(row.get('kind') == 'checkout-handoff' or row.get('reasonCode') in {
                 'management-tasks-unavailable', 'management-lock-unavailable', 'runtime-observer-unavailable'}
@@ -696,9 +680,16 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                           action='diagnostics')
         if state.get('activation') == 'starting' and _starting(state):
             return result('working', 'Updating Amplifier', PREPARED_STARTING)
+        if (state.get('pendingRelease') and not state.get('pendingApp')
+                and not state.get('error') and phase not in {'error', 'interrupted'}
+                and (state.get('plan') or {}).get('activation') == 'per-worker'
+                and all(row.get('runnerSource') or row.get('failure')
+                        for row in state.get('pendingSmartTools', []))):
+            return result('working', 'Finishing your update',
+                          'You can keep working while Amplifier finishes the update.')
         return result('action-required' if state.get('error') else 'waiting',
                       'Update needs attention' if state.get('error') else 'Update ready; waiting for work',
-                      state.get('error') or 'The qualified update continues automatically when its activation boundary is ready.',
+                      state.get('error') or 'Amplifier will finish updating when current work is finished.',
                       action='diagnostics' if state.get('error') else None)
     if pending_preparation(diagnostics):
         return result('action-required', 'Component preparation was interrupted',
@@ -763,6 +754,11 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         # The checked inputs still meet the preparation owner's retry hold.
         # Independent app/tool work and current connection guidance take priority.
         return failed(retry_failure)
+    if seq.get('nextStage'):
+        # This is continuation of the accepted request, not another offer to
+        # install. The same projection must describe the busy controls.
+        return result('working', 'Finishing your update',
+                      'Amplifier is finishing the remaining update steps. This continues automatically.')
     if updates_available:
         return result('available', 'Updates available',
                       'Eligible component updates can continue independently. The application release check still needs attention.'

@@ -203,6 +203,15 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
         if hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise ValueError("Bundle differs from the selected release")
     value = json.loads(raw, object_pairs_hook=_object)
+    wanted = _bundle_inventory(value, target=target, extra_files=extra_files, check_cancelled=check_cancelled)
+    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
+    if seen != wanted.keys():
+        raise ValueError("Bundle is missing release files")
+    return value
+
+
+def _bundle_inventory(value, *, target=None, extra_files=(), check_cancelled=None):
+    """Validate identity and member declarations without reading payload bytes."""
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
             or value["schema_version"] != 1 or value.get("product") != "amplifier-unified"
             or value.get("target") not in TARGETS
@@ -240,10 +249,7 @@ def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(
         wanted[name] = entry
     if python not in wanted or (not value["target"].startswith("windows-") and not wanted[python]["mode"] & 0o100):
         raise ValueError("Bundle has no executable private interpreter")
-    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
-    if seen != wanted.keys():
-        raise ValueError("Bundle is missing release files")
-    return value
+    return wanted
 
 
 def _stage_directory(path, root):
@@ -292,9 +298,14 @@ def stage_bundle(source, destination, *, expected_sha256, target):
             "directory": str(destination), "python": str(destination / value["python"])}
 
 
-def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
-                  check_cancelled=None):
-    """Expand a sealed release payload without altering it during desktop signing."""
+def _extract_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
+                     check_cancelled=None):
+    """Extract selected members; the caller verifies the completed payload before use.
+
+    Composition adds the application before that verification. Keeping extraction
+    here lets both callers enforce the same archive/path limits without hashing
+    every runtime member once before composition and again immediately afterward.
+    """
     archive, destination = Path(archive).absolute(), Path(destination).absolute()
     for checksum in (expected_archive_sha256, expected_sha256):
         if not isinstance(checksum, str) or not re.fullmatch("[a-f0-9]{64}", checksum):
@@ -317,18 +328,7 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
         if hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise ValueError("Archive manifest differs from the selected release")
         value = json.loads(raw, object_pairs_hook=_object)
-        if not isinstance(value, dict) or not isinstance(value.get("files"), list):
-            raise ValueError("Invalid archive inventory")
-        wanted = {}
-        for row in value["files"]:
-            if check_cancelled is not None:
-                check_cancelled()
-            if not isinstance(row, dict):
-                raise ValueError("Invalid archive inventory entry")
-            path = str(_path(row.get("path")))
-            if path in wanted or path == MANIFEST:
-                raise ValueError("Duplicate or reserved archive member")
-            wanted[path] = row
+        wanted = _bundle_inventory(value, target=target, check_cancelled=check_cancelled)
         if set(names) != {*wanted, MANIFEST}:
             raise ValueError("Archive members differ from the release inventory")
         for info in entries:
@@ -352,11 +352,24 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
                 with package.open(info) as incoming, path.open("xb") as outgoing:
                     _copy_member(incoming, outgoing, info.file_size, check_cancelled=check_cancelled)
                 path.chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])
-            checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target,
-                                      check_cancelled=check_cancelled)
         except BaseException:
             shutil.rmtree(destination)
             raise
+    return value
+
+
+def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha256, target,
+                  check_cancelled=None):
+    """Expand and verify a complete sealed release payload before returning it."""
+    destination = Path(destination).absolute()
+    _extract_archive(archive, destination, expected_archive_sha256=expected_archive_sha256,
+                     expected_sha256=expected_sha256, target=target, check_cancelled=check_cancelled)
+    try:
+        checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target,
+                                  check_cancelled=check_cancelled)
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
     return {"schema_version": 1, "status": "staged", "version": checked["version"],
             "source": checked["source"], "target": target, "manifest_sha256": expected_sha256,
             "archive_sha256": expected_archive_sha256, "directory": str(destination),

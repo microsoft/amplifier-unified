@@ -678,7 +678,9 @@ class UpdateManager:
         state['available']=sum(row.get('status')=='update' for row in state['items'])
         state.setdefault('lastCheck', None)
         state['release'] = active_release(self.home).get('current')
-        state['canRollback'] = 'previous' in active_release(self.home)
+        # Old downgrade offers are inert history, not a second activation intent.
+        state.pop('canRollback', None)
+        state.pop('pendingRollback', None)
         from .update_diagnostics import UpdateDiagnostics
         self.diagnostics=UpdateDiagnostics(self)
         from .update_health import activation, publish as publish_health
@@ -726,9 +728,7 @@ class UpdateManager:
         fields = ('blockers', 'activation', 'detail', 'currentStatus', 'forceRestartTarget', 'safeResumeTarget', 'updateAction')
         before = tuple(state.get(key) for key in fields)
         from .update_health import activation, publish as publish_health, PREPARED_STARTING, PREPARED_WAITING
-        from .update_blockers import app_replacement_wait
-        state['blockers'] = (self.app_blockers() if app_replacement_wait(state)
-                             else self.blockers()) if self.requires_idle(state) else []
+        state['blockers'] = self.blockers() if self.requires_idle(state) else []
         state['activation'] = activation(self)
         if (state['activation'] in {'starting', 'waiting'}
                 and state.get('detail') in (PREPARED_STARTING, PREPARED_WAITING)):
@@ -763,10 +763,6 @@ class UpdateManager:
         state = self.service.state['updates']
         if self.closed:
             return
-        if settled_session_id is not None and getattr(self, '_settlement_due', False):
-            # A native lifecycle event can release a deferred launcher finish.
-            # Publication alone must not rescan saved references or rearm it.
-            self.wakeup.set()
         if state.get('phase') not in {'staged', 'app-staged'} or not self.requires_idle(state):
             return
         drain = state.get('drain') or {}
@@ -784,7 +780,7 @@ class UpdateManager:
     @staticmethod
     def requires_idle(state):
         return bool(state.get('pendingApp') or state.get('pendingRelease')
-            or state.get('application', {}).get('waitingForSettlement') or any(
+            or any(
             not item.get('runnerSource') and not item.get('failure') for item in state.get('pendingSmartTools', [])))
 
     def blockers(self):
@@ -799,7 +795,7 @@ class UpdateManager:
 
     def app_blockers(self):
         from .update_blockers import blockers
-        return blockers(self.service, app_replacement=True)
+        return blockers(self.service)
 
     async def inventory_sources(self, *, indexed=False):
         """Checks use the app index; an explicit audit also inspects saved scopes."""
@@ -923,7 +919,7 @@ class UpdateManager:
                 await activate(self, force=args)
             elif action == 'featureInstall':
                 await self.featureInstall(args['feature'], args['hostInstanceId'], command_id)
-            elif action in {'smartToolRollback', 'smartToolRetry', 'smartToolSkip'}:
+            elif action in {'smartToolRetry', 'smartToolSkip'}:
                 await getattr(self, action)(args['id'])
             elif action == 'app':
                 if self.check_task and not self.check_task.done():
@@ -1035,7 +1031,7 @@ class UpdateManager:
             and bool(batch.get('attemptId')) and failure.get('attemptId') == batch['attemptId']
             and failure.get('kind') == 'ecosystem' and failure.get('status') == 'failed'
             and (batch.get('retry') or {}).get('mode') == 'changed-inputs'
-            and not any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRollback',
+            and not any(state.get(key) for key in ('pendingApp', 'pendingRelease',
                                                   'pendingRestart', 'pendingReplacement', 'pendingSmartTools')))
 
     @staticmethod
@@ -1070,13 +1066,6 @@ class UpdateManager:
         self.check_request = (tier, install, fresh, automatic)
         self.check_task = asyncio.create_task(run())
         result = await asyncio.shield(self.check_task)
-        if (not automatic and tier == 'application'
-                and self.service.state['updates'].get('application', {}).get('waitingForSettlement')):
-            # Checking a newer release also reconsiders its unfinished launcher
-            # prerequisite through the existing maintenance owner, after this
-            # check releases admission. It never bypasses settlement's guards.
-            self._settlement_due = True
-            self.wakeup.set()
         return result
 
     async def _check(self, *, tier='application', install=False, fresh=True, automatic=False):
@@ -1833,27 +1822,23 @@ class UpdateManager:
         failed = getattr(self, '_activation_failed', None)
         return failed is not None and failed == self._activation_inputs(target)
 
-    async def activate(self, rollback=False):
+    async def activate(self):
         async with self.service.runtime_lifecycle():
-            await self._activate(rollback)
+            await self._activate()
 
-    async def _activate(self, rollback=False):
+    async def _activate(self):
         if self.lock.locked() or self.awaiting_restart(): return
         async with self.lock:
             if self.closed: return
             from .update_health import pending_preparation
             if pending_preparation(self.diagnostics.state):
-                raise ValueError('The interrupted component preparation must be reconciled before activation or rollback.')
+                raise ValueError('The interrupted component preparation must be reconciled before activation.')
             pointer=active_release(self.home)
             state=self.service.state['updates']
-            retrying_rollback=rollback and 'pendingRollback' in state
-            target=state.get('pendingRollback') if retrying_rollback else pointer.get('previous') if rollback else state.get('pendingRelease')
+            target=state.get('pendingRelease')
             if target is not None and (not isinstance(target,str) or not re.fullmatch(r'[a-f0-9]{32}',target)):
                 raise ValueError('Invalid ecosystem release identity')
-            if rollback and not retrying_rollback and 'previous' not in pointer: return
-            if not rollback and not target: return
-            if rollback and (not retrying_rollback or self.diagnostics.state.get('kind')!='rollback'):
-                self.diagnostics.begin('rollback',target)
+            if not target: return
             if target and not (self.directory/'releases'/target/'validated.json').exists():
                 raise ValueError('This ecosystem release has not passed validation')
             if target:
@@ -1865,7 +1850,7 @@ class UpdateManager:
                     target_stage = self.directory / 'releases' / target
                     # Taken before the keys file is read: a change during the
                     # validation is then a change for the owner's next pass.
-                    inputs = None if rollback else self._activation_inputs(target)
+                    inputs = self._activation_inputs(target)
                     refused = refresh_stage_keys(self.home, target_stage, amplifier_home())
                     if refused is not None and remove_stage_keys(self.home, target_stage) is not None:
                         # One rule, and it keeps no memory: qualification never
@@ -1880,8 +1865,7 @@ class UpdateManager:
                         # owner now (_activation_held): this request validated
                         # nothing, and only the owner's pass finds the end of
                         # this refusal by itself.
-                        if not rollback:
-                            self._activation_failed = None
+                        self._activation_failed = None
                         if state.get('error') != STALE_STAGE_KEYS:
                             await self.publish(error=STALE_STAGE_KEYS)
                         return
@@ -1895,17 +1879,15 @@ class UpdateManager:
                         raise  # Qualification may still have a reader; keep the copy.
                     except Exception:
                         remove_stage_keys(self.home, target_stage)
-                        if not rollback:
-                            self._activation_failed = inputs  # See _activation_held.
+                        self._activation_failed = inputs  # See _activation_held.
                         raise
                     else:
                         remove_stage_keys(self.home, target_stage)
-                        if not rollback:
-                            self._activation_failed = None
+                        self._activation_failed = None
                     marker['hostVersion']=__import__('amplifier_web').__version__
                     write_private(self.directory/'releases'/target/'validated.json',json.dumps(marker))
             from .update_partial import read as partial_read, verify_pointer, adopted_items, public_results
-            partial = partial_read(self.directory / 'releases' / target) if target and not rollback else None
+            partial = partial_read(self.directory / 'releases' / target)
             if pointer.get('current') != target:
                 verify_pointer(self, partial)
             hot = bool(target and marker.get('generationSchema') == 1 and marker.get('workerProtocol') == 1
@@ -1914,14 +1896,9 @@ class UpdateManager:
                 if self.service.closed:
                     return
                 if not hot and self.busy():
-                    self.service.state['updates'].update(detail='Waiting for active work and calls to finish. Try rollback again when idle.' if rollback else 'Update ready; it will activate when work and calls finish.')
+                    self.service.state['updates'].update(detail='Update ready; it will activate when work and calls finish.')
                     self.service._publish_changes(globals={'updates','settings'})
                     return
-                if rollback:
-                    # Persist the requested target before promotion.  A retry
-                    # after committing active.json must not reinterpret the
-                    # swapped pointer and roll forward again.
-                    self.service.state['updates']['pendingRollback'] = target
                 self.service.state['updates'].update(phase='activating',detail='Switching ecosystem version…')
                 self.service._publish_changes(globals={'updates','settings'})
             candidate = None
@@ -1936,15 +1913,14 @@ class UpdateManager:
                 # its terminal close can leave this host unable to admit work.
                 candidate = None if hot else self.service.runtime_candidate()
                 # A promotion may have committed before a runtime replacement
-                # or state publication failed.  Its durable pointer already
-                # retains the rollback identity, so finish it without
-                # rewriting previous to the target itself.
+                # or state publication failed. Finish the committed target
+                # without replacing its durable selection receipt.
                 if pointer.get('current') != target:
-                    if not rollback and 'appSelection' in marker:
+                    if 'appSelection' in marker:
                         # Settings can change while a qualified candidate waits
                         # for activation. Bind new promotions to the selection
-                        # actually checked; never reinterpret rollback or an
-                        # already committed uncertain promotion as fresh intent.
+                        # actually checked; never reinterpret an already
+                        # committed uncertain promotion as fresh intent.
                         from .update_sequence import verify_app_selection, StaleAppSelection
                         try:
                             verify_app_selection(self, [{'appSelection': marker['appSelection']}],
@@ -1962,14 +1938,7 @@ class UpdateManager:
                                 items=[row for row in state.get('items', []) if row.get('id') == 'application'],
                                 detail='Component choices changed while this candidate waited. Check for updates to qualify the current configuration; the unused candidate and its receipts are preserved.')
                             return
-                    write_private(self.directory/'active.json',json.dumps({'current':target,'previous':pointer.get('current'),'at':time.time()}))
-                    if not rollback and 'pendingRollback' in self.service.state['updates']:
-                        # The pointer is now the durable rollback authority for
-                        # this normal promotion.  Discard an older failed
-                        # rollback intent before any later publication can fail.
-                        async with self.service.lock:
-                            self.service.state['updates'].pop('pendingRollback', None)
-                            self.service._publish_changes(globals={'updates','settings'})
+                    write_private(self.directory/'active.json',json.dumps({'current':target,'at':time.time()}))
                 if hot:
                     def protected(sid):
                         voice = self.service.state.get('voice', {})
@@ -1979,13 +1948,9 @@ class UpdateManager:
                     self.service.runtime.promote_generation(target, protected=protected)
                 else:
                     await self.service.replace_runtime(candidate)
-                if rollback:
-                    async with self.service.lock:
-                        self.service.state['settings']['updates']['autoInstall'] = False
                 tier = marker.get('updateTier') if target else None
                 current_items = self.service.state['updates'].get('items', [])
                 items = adopted_items(current_items, partial) if partial else (
-                    [row for row in current_items if row.get('id')=='application'] if rollback else
                     [{**row, **({'status':'current','current':row['latest']} if row.get('status')=='update' and row.get('id')!='application' and row.get('kind')!='smart tool' and (not tier or row.get('updateTier') == tier) else {})} for row in current_items])
                 if partial:
                     from .update_partial import adopted_inventory
@@ -1996,10 +1961,7 @@ class UpdateManager:
                     from .update_sequence import summary
                     tier_summary = summary([row for row in items if row.get('updateTier') == tier])
                     sequence = {**sequence}
-                    if rollback:
-                        sequence.update(stage='complete', install=False)
-                        sequence.pop('nextStage', None)
-                    elif tier == 'included':
+                    if tier == 'included':
                         # Promotion can qualify a profile whose included sources
                         # were absent from the old generation's inventory. Check
                         # the new closure before moving on to optional sources.
@@ -2013,18 +1975,14 @@ class UpdateManager:
                 # below ends, the page gets no result from an earlier component
                 # failure record (update_health.publish).
                 self._update_proof_unread = True
-                await self.publish(phase='installed',release=target,pendingRelease=None,canRollback=True,items=items,error=None,
+                await self.publish(phase='installed',release=target,pendingRelease=None,items=items,error=None,
                     componentResults=public_results(partial, adopted=True),
                     includedCanProceed=False,
                     **({'sequence': sequence} if sequence else {}),
-                    available=sum(row.get('status')=='update' for row in items),installedAt=time.time(),detail='Amplifier went back to the earlier components. "Keep Amplifier up to date" is now off, so that the same update is not installed again by itself.' if rollback else 'Update ready for new work. Active conversations adopt it after their current work finishes.')
+                    available=sum(row.get('status')=='update' for row in items),installedAt=time.time(),detail='Update ready for new work. Active conversations adopt it after their current work finishes.')
                 unsettled = True  # The page has the new selection now.
-                if rollback or 'pendingRollback' in self.service.state['updates']:
-                    async with self.service.lock:
-                        self.service.state['updates'].pop('pendingRollback', None)
-                        self.service._publish_changes(globals={'updates','settings'})
                 self.diagnostics.clear_failure()
-                self.diagnostics.record('ecosystem-rollback' if rollback else 'ecosystem-activation','succeeded')
+                self.diagnostics.record('ecosystem-activation','succeeded')
                 from .update_health import refresh as refresh_health
                 await refresh_health(self)
                 self._update_proof_unread = False  # This switch's own read ended, with or without a proof.
@@ -2089,32 +2047,6 @@ class UpdateManager:
         from .smart_tool_update_batch import skip
         await skip(self, identity)
 
-    async def smartToolRollback(self, identity):
-        if self.lock.locked(): raise ValueError('Wait for the current update to finish.')
-        async with self.lock:
-            state = self.service.state['updates']
-            pending = list(state.get('pendingSmartTools', []))
-            if any(state.get(key) for key in ('pendingApp', 'pendingRelease')) or any(not item.get('failure') for item in pending):
-                raise ValueError('Finish or inspect the pending update before restoring a tool.')
-            from .managed_runner_updates import rollback as runner_rollback
-            if await asyncio.to_thread(runner_rollback, self.service, identity):
-                async with self.service.lock:
-                    self.service.state['settings']['updates']['autoInstall'] = False
-                await self.publish(phase='installed', error=None, detail='The previous test runner is selected for future checks. Existing checks keep their exact runner.')
-                self.inventory = []
-                return
-            row = next((item for item in self.service.smart_tools.state['installations'] if item['id'] == identity), {})
-            previous = row.get('previousInstallationId')
-            if not previous: raise ValueError('No previous Smart Tool revision is available.')
-            self.diagnostics.begin('smart-tools')
-            await self.publish(pendingSmartTools=[*pending, {'previous': identity, 'target': previous}], phase='staged', sequence={**state.get('sequence', {}), 'install': False})
-            async with self.service.lock:
-                self.service.state['settings']['updates']['autoInstall'] = False
-        await self.activateSmartTools()
-
-    async def rollback(self):
-        await self.activate(rollback=True)
-
     def check_due(self):
         """Why the update owner checks by itself now: 'start', 'timed' or None.
 
@@ -2178,30 +2110,6 @@ class UpdateManager:
         if storage_due:
             self._storage_policy_due = False
             self._storage_last_pass = time.time()
-            self._settlement_due = True
-        if getattr(self, '_settlement_due', False) and cleanup_idle:
-            from .update_retention import maintenance_blocked
-            if sys.platform not in {'linux', 'darwin'} or not os.path.lexists(self.directory / 'application-active.json'):
-                self._settlement_due = False  # No POSIX candidate needs this owner.
-            elif not maintenance_blocked(self):
-                async with self.service.lock:
-                    operations = getattr(self.service, 'operations', None)
-                    if operations is not None:
-                        operations.reconcile_app_dependencies()
-                    blocked = self.app_busy()
-                if not blocked:
-                    self._settlement_due = False
-                    # Spend the opportunity only after current work clears. A
-                    # retained reference or qualification refusal keeps the hourly
-                    # cadence; publication never repeats native ownership scans.
-                    from .consumer_setup_operations import settle_running
-                    if await settle_running(self):
-                        return  # The existing restart owner now fences maintenance.
-                    from .app_updates import settle_uv_running
-                    if await settle_uv_running(self):
-                        return
-                    if maintenance_blocked(self) or self.app_busy():
-                        self._settlement_due = True
         if storage_due:
             self.cleanup_task = asyncio.create_task(self.retire_storage())
         usage = getattr(self.service.runtime, 'generation_usage', lambda: [])()
@@ -2211,9 +2119,7 @@ class UpdateManager:
                 if not self.cleanup_task or self.cleanup_task.done():
                     self.cleanup_task = asyncio.create_task(self.retire_storage())
             await self.publish(adoption=adoption)
-        from .update_blockers import app_replacement_wait
-        blockers = (self.app_blockers() if app_replacement_wait(state)
-                    else self.blockers()) if self.requires_idle(state) else []
+        blockers = self.blockers() if self.requires_idle(state) else []
         if state.get('blockers', []) != blockers:
             await self.publish(blockers=blockers)
         if (state.get('applicationIntent') or {}).get('scope') == 'app':

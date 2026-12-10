@@ -1392,8 +1392,8 @@ async def run(args, evidence):
                     'Production install did not finish')
             active = updates.active_release(home)
             generation = active['current']
-            require(active.get('previous') == (retained[-1]['generation'] if retained else None), 'Wrong rollback pointer')
-            require(generation and generation != active.get('previous'), 'No new generation was promoted')
+            require('previous' not in active, 'Unexpected previous-version selector')
+            require(generation and (not retained or generation != retained[-1]['generation']), 'No new generation was promoted')
             leases.append(acquire(home, generation, os.getpid()))
             stage = environments.receipt_directory(home, generation)
             project = environments.project_path(home, generation)
@@ -1502,7 +1502,7 @@ async def run(args, evidence):
                              'graph': graph, 'payload': payload, 'receiptHashes': receipt_hashes,
                              'sourceHashes': source_hashes, 'nativePid': native_pid})
             evidence.report['cycles'].append({'cycle': cycle, 'generation': generation, 'revision': checked,
-                'previous': active.get('previous'), 'packageVersion': '0.1.0', 'packageCount': len(graph),
+                'packageVersion': '0.1.0', 'packageCount': len(graph),
                 'installedPayloadSha256': payload, 'fixturePayloadSha256': payload_hash,
                 'receiptHashes': receipt_hashes, 'probeFacts': facts, 'workerCommand': command,
                 'nativePid': native_pid, 'mounts': actual, 'firstProofPreserved': cycle == 2})

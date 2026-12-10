@@ -56,7 +56,7 @@ async def staged(tmp_path, monkeypatch):
     monkeypatch.setattr(service.runtime, 'close', close)
     original_promote = application_generations.promote
     def promote(*args):
-        assert calls == ['stop']
+        assert calls == ['stop', 'probe']
         assert work_paused(service.state)
         calls.append('promote')
         return original_promote(*args)
@@ -91,7 +91,7 @@ async def test_busy_waits_normally_but_confirmed_restart_fences_stops_then_promo
     assert not staged.calls
     assert any(row['kind'] == 'checkout-handoff' for row in staged.manager.blockers())
     await app_updates.activate(staged.manager, force=staged.args)
-    assert staged.calls == ['stop', 'promote', 'probe', 'restart']
+    assert staged.calls == ['stop', 'probe', 'promote', 'restart']
     assert session['configurationBusy'] is True
     assert session['worktreeHandoffs'] == [{'id': 'unknown', 'phase': 'unknown'}]
     assert session['messages'] == before and not s.runtime.sent
@@ -100,7 +100,7 @@ async def test_busy_waits_normally_but_confirmed_restart_fences_stops_then_promo
         await s.dispatch('conversation.send', {'text': 'Must not slip into restart'})
     with pytest.raises(RestartRejected):
         await app_updates.activate(staged.manager, force=staged.args)
-    assert staged.calls == ['stop', 'promote', 'probe', 'restart']
+    assert staged.calls == ['stop', 'probe', 'promote', 'restart']
 
 
 @pytest.mark.parametrize('field', ['confirm', 'hostInstanceId', 'revision', 'generation', 'attemptId'])
@@ -127,7 +127,7 @@ async def test_action_returns_owned_request_receipt_and_duplicate_does_not_repla
     await asyncio.wait_for(staged.restarted.wait(), 5)
     repeated = await staged.service.dispatch('updates.forceRestart', staged.args, command_id='confirmed-restart')
     assert repeated['requestId'] == receipt['requestId']
-    assert staged.calls == ['stop', 'promote', 'probe', 'restart']
+    assert staged.calls == ['stop', 'probe', 'promote', 'restart']
 
 
 async def test_action_without_explicit_id_generates_correlatable_receipt(staged):
@@ -135,7 +135,7 @@ async def test_action_without_explicit_id_generates_correlatable_receipt(staged)
     assert receipt['accepted'] and isinstance(receipt['requestId'], str) and receipt['requestId']
     await asyncio.wait_for(staged.restarted.wait(), 5)
     assert staged.service.state['updates']['forceRestartResult']['requestId'] == receipt['requestId']
-    assert staged.calls == ['stop', 'promote', 'probe', 'restart']
+    assert staged.calls == ['stop', 'probe', 'promote', 'restart']
 
 
 @pytest.mark.parametrize('fault', ['marker', 'components', 'bootstrap'])
@@ -176,8 +176,9 @@ async def test_failed_interruption_or_promotion_keeps_admission_fenced(staged, m
     assert work_paused(staged.service.state)
     assert staged.service.state['updates']['pendingReplacement']['forceRestart']['revision'] == 'a'*40
     assert not staged.service.state['updates'].get('pendingRestart')
-    assert 'restart' not in staged.calls and 'probe' not in staged.calls
-    assert staged.calls == ([] if fault == 'stop-error' else ['stop'])
+    assert 'restart' not in staged.calls
+    assert staged.calls == ([] if fault == 'stop-error' else
+                            ['stop', 'probe'] if fault == 'promotion' else ['stop'])
 
 
 async def test_real_owned_runtime_exits_before_promotion(staged, monkeypatch):
@@ -212,7 +213,7 @@ async def test_real_owned_runtime_exits_before_promotion(staged, monkeypatch):
             staged.calls.append('stop')
         monkeypatch.setattr(runtime, 'close', closed)
         await app_updates.activate(staged.manager, force=staged.args)
-        assert staged.calls == ['stop', 'promote', 'probe', 'restart']
+        assert staged.calls == ['stop', 'probe', 'promote', 'restart']
         result, = await asyncio.gather(sending, return_exceptions=True)
         from amplifier_web.runtime import RuntimeHostClosingError
         assert isinstance(result, RuntimeHostClosingError)

@@ -114,6 +114,37 @@ async def test_constructor_waits_for_real_listener_readiness(tmp_path,monkeypatc
         await service.close()
 
 
+async def test_readiness_publishes_confirmation_with_current_progress_and_controls(tmp_path, monkeypatch):
+    service, manager = make_manager(tmp_path, monkeypatch)
+    published = []
+    publish = service._publish_changes
+
+    def capture(**scope):
+        published.append(deepcopy(service.state['updates']))
+        return publish(**scope)
+
+    monkeypatch.setattr(service, '_publish_changes', capture)
+    try:
+        before = service.state['updates']
+        assert before['currentStatus']['title'] == 'Waiting for restart confirmation'
+        assert before['updateAction']['phase'] == 'applying'
+        assert await manager.confirm_readiness(health(manager))
+        assert published
+        for state in published:
+            assert state['applicationResult']['phase'] == 'restart-ack'
+            assert state['pendingRestart'] is None
+            assert state['sequence']['nextStage'] == 'included'
+            assert state['currentStatus']['status'] == 'working'
+            assert state['currentStatus']['title'] == 'Finishing your update'
+            assert state['currentStatus']['action'] is None
+            assert not state['currentStatus']['actionRequired']
+            assert state['updateAction']['phase'] == 'unavailable'
+            assert state['forceRestartTarget'] is None
+            assert state['safeResumeTarget'] is None
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize('outcome', ['stable', 'still-staged', 'changed-target'])
 async def test_same_version_settlement_requires_exact_stable_installation(tmp_path, monkeypatch, outcome):
     from amplifier_web import app_updates
@@ -189,7 +220,7 @@ async def test_settlement_continues_the_newer_application_check_once(
     try:
         await manager.check(install=install)
         state = service.state['updates']
-        assert manager._settlement_due and state['application']['waitingForSettlement']
+        assert state['application']['waitingForSettlement']  # Historical saved transition remains readable.
         assert not state['application']['canInstall']
         # The existing settlement owner writes this exact restart target.
         state.update(phase='activating', pendingRestart=deepcopy(target))
@@ -739,7 +770,7 @@ async def test_failed_legacy_health_probe_retains_original_failure(tmp_path,monk
         await runner.cleanup();sock.close();await service.close()
 
 
-@pytest.mark.parametrize('operation',['check','app','install','activate','rollback','tick'])
+@pytest.mark.parametrize('operation',['check','app','install','activate','tick'])
 async def test_pending_restart_blocks_later_updates_from_erasing_receipt(tmp_path,monkeypatch,operation):
     service,manager=make_manager(tmp_path,monkeypatch)
     service.state['updates']['error']='Pending restart needs review'

@@ -40,6 +40,15 @@ example, an adapter that requires `--model-env` still requires that explicit opt
 and the intended environment references. Deterministic inspection, review, and
 export need not invoke a model.
 
+## Updates
+
+Updates qualify a new package before switching its connections. They do not offer
+an earlier-version selector or retain a predecessor solely for downgrade. A failed
+uncommitted connection switch keeps its original connections; this transaction
+recovery does not expose a rollback action. Managed test runners retain current
+and unsettled candidates, plus installations that actual resource owners still
+need. Historical qualification and failed-attempt records remain evidence.
+
 ## Shared actions and state
 
 The UI, `window.amplifier`, and agent `app_control` use the same actions:

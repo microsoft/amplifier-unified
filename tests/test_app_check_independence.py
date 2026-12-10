@@ -130,7 +130,11 @@ async def test_failed_app_metadata_still_discovers_stages_and_activates_componen
     validate.assert_awaited_once()
     c.stage_sources.assert_awaited_once()
     assert state['phase'] == 'staged' and state['pendingRelease']
-    assert state['currentStatus']['status'] == 'waiting'
+    assert state['plan']['activation'] == 'per-worker'
+    assert state['currentStatus']['status'] == 'working'
+    assert state['currentStatus']['title'] == 'Finishing your update'
+    assert state['currentStatus']['detail'] == 'You can keep working while Amplifier finishes the update.'
+    assert not state['currentStatus']['actionRequired']
     assert state['application'] == failed_app
     assert state['applicationResult'] == application_result
     assert next(row for row in state['items'] if row['id'] == 'application') == failed_app
