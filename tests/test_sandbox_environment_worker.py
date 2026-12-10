@@ -1,5 +1,6 @@
 """Public-library provider calls with no engine, guest or model effects."""
 from copy import deepcopy
+import os
 
 import pytest
 
@@ -235,6 +236,7 @@ def test_setup_never_offers_retired_or_unsettled_baseline(tmp_path, field, value
     assert worker.setup_check({}, lib)['choices'] == []
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='Explicit Sandbox state-folder admission currently uses POSIX private ownership and modes.')
 def test_setup_rejects_foreign_or_linked_explicit_folder_before_library(tmp_path):
     lib, _, _ = setup_library(tmp_path)
     folder = tmp_path / 'public'

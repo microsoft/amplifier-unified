@@ -473,6 +473,8 @@ def test_completion_capability_excludes_cleaned_or_unproven_setup():
 
 @pytest.fixture
 def sandbox_app(app, monkeypatch):
+    if os.name != 'posix':
+        pytest.skip('Sandbox setup records are POSIX-only; native Windows setup is explicitly unsupported.')
     from amplifier_web import sandbox_environments as sandbox
     app.lock = asyncio.Lock()
     app.configuration_authority = SimpleNamespace(check=lambda authority: None)
