@@ -330,9 +330,10 @@ def _bind_bundle_content(bundle, admit, roots):
         if not any(Path(path).resolve().is_relative_to(root) for root in roots):
             raise ValueError("Extension namespace escaped its content")
     bundle.resolve_pending_context()
-    for path in bundle.context.values():
-        if isinstance(path, Path) and not any(path.resolve().is_relative_to(root) for root in roots):
-            raise ValueError("Extension context escaped its content")
+    for name, path in list(bundle.context.items()):
+        if isinstance(path, Path):
+            if not any(path.resolve().is_relative_to(root) for root in roots):
+                raise ValueError("Extension context escaped its content")
     plan = bundle.to_mount_plan()
     for row in declarations(plan):
         if row.get("module") != "tool-skills":
@@ -354,6 +355,14 @@ def _bind_bundle_content(bundle, admit, roots):
                         selected.append(source)
                         continue
                     source = str(Path(bundle.source_base_paths[namespace]) / str(_path(suffix)))
+                elif not source.startswith(("git+", "https://")):
+                    path = Path(source).expanduser()
+                    if not path.is_absolute():
+                        path = (bundle.base_path or Path.cwd()) / path
+                    if not path.exists():
+                        # Optional local discovery directories may not exist.
+                        selected.append(source)
+                        continue
                 path = admit(source, base_path=bundle.base_path or Path.cwd(), purpose="source").active_path
                 selected.append(str(path))
             config[key] = selected[0] if isinstance(value, str) else selected
@@ -372,6 +381,51 @@ def bind_bundle_content(bundle):
             _bind_bundle_content(bundle, runtime.admit, roots)
         except Exception:
             raise ContentRuntimeUnavailable() from None
+
+
+def portable_content_plan(plan):
+    """Remove this root's private capture locations from saved configuration.
+
+    Forks copy configuration, not another root's content or execution ownership.
+    Only known content fields are translated. Their authored source/location is
+    qualified anew on the next fresh start; a continuation keeps its exact binding.
+    No filesystem inspection occurs during checkpoint persistence.
+    """
+    runtime = _selected_content_runtime.get()
+    if runtime is None or not runtime.content:
+        return plan
+    import copy
+    from .host.components import declarations
+    from urllib.parse import quote
+    result = copy.deepcopy(plan)
+
+    def original(value):
+        if isinstance(value, list):
+            return [original(item) for item in value]
+        if not isinstance(value, (str, Path)):
+            return value
+        path = Path(value)
+        if not path.is_absolute():
+            return value
+        for row in runtime.content:
+            root = Path(row["root"])
+            if path.is_relative_to(root):
+                relative = path.relative_to(root).as_posix()
+                if row["uri"]:
+                    return row["uri"] + ("" if relative == "." else "#subdirectory=" + quote(relative))
+                return str(Path(row["origin"]) / relative)
+        return value
+
+    for row in declarations(result):
+        if row.get("module") == "tool-skills":
+            config = row.get("config", {})
+            for key in ("skills", "skills_dirs", "skills_dir"):
+                if key in config:
+                    config[key] = original(config[key])
+    context = result.get("context")
+    if isinstance(context, dict):
+        result["context"] = {key: original(value) for key, value in context.items()}
+    return result
 
 
 def source_identity(uri: str) -> tuple[str, str]:

@@ -546,3 +546,53 @@ async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, mo
         assert [row["uri"] for row in selected.content] == [uri]
         assert selected.admit(uri, base_path=tmp_path).active_path.is_dir()
         assert not (home / "updates/active.json").exists()
+
+
+async def test_persisted_content_configuration_forks_without_source_capture_custody(tmp_path, monkeypatch):
+    import shutil
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.session_store import fork_session
+    from test_session_fork import source, transcript
+    from test_task_continuity import controls
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await owner.qualify_content(runtime, config, "work", "source-session")
+    captured = Path(selected.content[0]["root"])
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(config.home))
+    control = controls("source-session")
+    physical = {"tools": [{"module": "tool-skills", "config": {
+        "skills": [str(captured / "skills")], "unrelated": str(captured / "skills")}}]}
+    control.coordinator.config.update(physical)
+    token = owner._selected_content_runtime.set(selected)
+    try:
+        control.persist()
+    finally:
+        owner._selected_content_runtime.reset(token)
+        await control.close()
+    effective = json.loads((config.home / "sessions/source-session/effective-configuration.json").read_text())
+    assert effective["tools"][0]["config"]["skills"] == [str(root / "skills")]
+    assert effective["tools"][0]["config"]["unrelated"] == str(captured / "skills")
+    store = SessionStore.for_app(config.home, config.workspace)
+    store.save("source-session", transcript(), {"bundle_name": "work"}, preserve_system=True)
+    fork_session(config.home, {**source(), "workspace": str(config.workspace)}, "fork-session")
+    fork_plan = json.loads((config.home / "sessions/fork-session/configuration.json").read_text())
+    assert fork_plan["tools"][0]["config"]["skills"] == [str(root / "skills")]
+    # Source-owned capture removal cannot break the fork's authored skill input.
+    shutil.rmtree(config.home / "sessions/source-session/runtime-content")
+    target = await owner.qualify_content(runtime, config, "work", "fork-session")
+    with source_resolution_policy(target.admit):
+        loaded = await BundleRegistry(home=tmp_path / "fork-registry", strict=True,
+                                      persist=False, read_persisted=False).load(str(root))
+        loaded.tools = fork_plan["tools"]
+        token = owner._selected_content_runtime.set(target)
+        try:
+            owner.bind_bundle_content(loaded)
+        finally:
+            owner._selected_content_runtime.reset(token)
+        path = Path(loaded.tools[0]["config"]["skills"][0])
+        assert path.is_relative_to(config.home / "sessions/fork-session/runtime-content")
+        assert (path / "SKILL.md").read_text().endswith("Synthetic skill.\n")
