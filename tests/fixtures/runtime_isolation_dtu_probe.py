@@ -45,7 +45,8 @@ STATUS_BASELINE = [
 ]
 # The shared channel tests occur once in STATUS_TESTS, not in both groups.
 RUNTIME_TESTS = ['test_runtime_preparation.py', 'test_consumer_runtime.py', 'test_execution_suspension.py',
-                 'test_packaged_execution_suspension.py', 'test_host_children_suspension.py']
+                 'test_packaged_execution_suspension.py', 'test_host_children_suspension.py',
+                 'test_runtime_controls.py', 'test_session_fork.py']
 
 
 def save(name, value):
@@ -116,7 +117,7 @@ def pytest_group(name, selectors, *, python=sys.executable, packaged=False):
     dependency_path = str(Path(sys.prefix) / 'lib/python3.13/site-packages') if packaged else str(ROOT)
     return run(name, [str(python), '-B', '-I', '-c', code, str(ROOT / 'tests'), dependency_path,
         '-p', 'pytest_asyncio.plugin', '-p', 'no:cacheprovider', '-o', 'asyncio_mode=auto',
-        '--rootdir=' + str(ROOT), '-v', '--tb=short', '-ra',
+        '--rootdir=' + str(ROOT), '--basetemp=' + str(WORK / (name + '-tmp')), '-v', '--tb=short', '-ra',
         '--junitxml=' + str(OUT / (name + '.xml')), *[str(ROOT / 'tests' / s) for s in selectors]],
         env=env, check=False, timeout=900)
 
@@ -133,7 +134,7 @@ def compose_candidates(contract):
         stamp = json.loads(archive.read('amplifier_web/release-source.json'))
         assert stamp == {'schema': 1, 'repository': 'microsoft/amplifier-unified',
                          'revision': selected['revision'], 'version': selected['version']}
-        for name in ('consumer_runtime', 'runtime', 'runtime_preparation', 'execution_suspension',
+        for name in ('consumer_runtime', 'runtime', 'runtime_preparation', 'runtime_controls', 'execution_suspension',
                      'host/session', 'update_sequence', 'update_health', 'update_report', 'updates'):
             member = 'amplifier_web/' + name + '.py'
             assert archive.read(member) == (ROOT / member).read_bytes()
@@ -180,6 +181,16 @@ def main():
     assert not any(os.environ.get(k) for k in ('GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN'))
     assert not WORK.exists() and not (OUT / 'comparison.json').exists(), 'Inspect the original attempt; do not replay'
     WORK.mkdir(mode=0o700)
+    # The prepared guest's /tmp is a small bounded tmpfs. Ordinary suites create
+    # many private fixtures; keep their temp files on this owned writable disk,
+    # not in the immutable runtime and not in the retained artifact selection.
+    temporary = WORK / 'tmp'
+    temporary.mkdir(mode=0o700)
+    os.environ['TMPDIR'] = str(temporary)
+    import tempfile
+    tempfile.tempdir = str(temporary)
+    save('storage-before.json', {name: dict(zip(('total', 'used', 'free'), shutil.disk_usage(path)))
+                               for name, path in (('workspace', WORK), ('tmpfs', '/tmp'))})
     contract = json.loads(Path(os.environ['AMPLIFIER_TEST_CONTRACT']).read_bytes())
     sys.path.insert(0, str(ROOT))
     from amplifier_foundation.sources.policy import SOURCE_RESOLUTION_POLICY_VERSION
@@ -206,12 +217,14 @@ def main():
     runtime = candidate['runtime']
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV')}
     env.update(runtime.environment())
-    run('packaged-native', [str(runtime.python), '-B', '-I', str(probe),
+    code = run('packaged-native', [str(runtime.python), '-B', '-I', str(probe),
         '--home', str(candidate['home']), '--payload', str(runtime.folder),
-        '--manifest-sha256', runtime.sha256, '--output', str(OUT / 'packaged-native.json')], env=env, timeout=900)
+        '--manifest-sha256', runtime.sha256, '--output', str(OUT / 'packaged-native.json')],
+        env=env, timeout=900, check=False)
     native = json.loads((OUT / 'packaged-native.json').read_bytes())
-    assert native['passed'] is True
-    outcome['native'] = 'passed'
+    outcome['native'] = 'passed' if code == 0 and native.get('passed') is True else 'failed'
+    save('comparison.json', outcome)
+    assert outcome['native'] == 'passed', native
     baseline = outcome['results']['status-baseline']
     assert baseline == {'exit': 1, 'cases': 5, 'failure': 5, 'error': 0, 'skipped': 0}, baseline
     for name in ('status-source', 'runtime-source'):
