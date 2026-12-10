@@ -50,6 +50,13 @@ REUSED_EVIDENCE = {
     'basis': 'Original independently inspected JUnit, not tests executed by this attempt. '
              'Recheck changed content/channel boundary; retain unrelated status and original public baseline.',
 }
+SOURCE_EVIDENCE = {
+    'run': 48634187557, 'candidate': '3c23f73dc0066b20905ebe44fb2612d48f5520a4',
+    'artifactTarSha256': '729f02d201af1bc88532644c16ae1bef76969cb0d93da71ebfde9d80d43c2a43',
+    'runtimePasses': 371, 'boundaryPasses': 110, 'skipped': 0,
+    'inputCount': 2149,
+    'inputSha256': '44d6f0c631c417c80c2c101f77342654f60909f358a602b54410c4062144a81e',
+}
 # The shared channel tests occur once in STATUS_TESTS, not in both groups.
 RUNTIME_TESTS = ['test_runtime_preparation.py', 'test_consumer_runtime.py', 'test_execution_suspension.py',
                  'test_packaged_execution_suspension.py', 'test_host_children_suspension.py',
@@ -223,10 +230,30 @@ def main():
         'packages': {d.metadata['Name']: d.version for d in metadata.distributions()}})
     outcome = {'passed': False, 'results': {}, 'native': 'unrun', 'reused': REUSED_EVIDENCE}
     save('comparison.json', outcome)
-    # Independent source groups finish even if another group has known failures.
-    for name, selectors in (('status-source', STATUS_TESTS), ('runtime-source', RUNTIME_TESTS)):
-        outcome['results'][name] = result(name, pytest_group(name, selectors))
-        save('comparison.json', outcome)
+    # A native-fixture repair does not change passing source tests. Bind all
+    # product/test Python inputs and dependency declarations, excluding only this
+    # orchestration entry and the separately exercised native fixture. If any
+    # source input changes, execute the maintained groups rather than reuse them.
+    excluded = {'tests/fixtures/runtime_isolation_packaged.py',
+                'tests/fixtures/runtime_isolation_dtu_probe.py'}
+    source_paths = [path for folder in ('amplifier_web', 'tests')
+                    for path in (ROOT / folder).rglob('*.py')
+                    if path.relative_to(ROOT).as_posix() not in excluded]
+    source_paths += [ROOT / name for name in ('pyproject.toml', 'uv.lock')]
+    source_inputs = {path.relative_to(ROOT).as_posix(): digest(path) for path in source_paths}
+    source_hash = hashlib.sha256(json.dumps(source_inputs, sort_keys=True).encode()).hexdigest()
+    reuse_source = (len(source_inputs) == SOURCE_EVIDENCE['inputCount']
+                    and source_hash == SOURCE_EVIDENCE['inputSha256'])
+    save('source-check-inputs.json', {'count': len(source_inputs), 'sha256': source_hash,
+                                     'reused': reuse_source, 'priorEvidence': SOURCE_EVIDENCE})
+    if reuse_source:
+        outcome['reusedSourceChecks'] = SOURCE_EVIDENCE
+    else:
+        # Independent source groups finish even if another group has failures.
+        for name, selectors in (('status-source', STATUS_TESTS), ('runtime-source', RUNTIME_TESTS)):
+            outcome['results'][name] = result(name, pytest_group(name, selectors))
+            save('comparison.json', outcome)
+    save('comparison.json', outcome)
     staged = compose_candidates(contract)
     # Runtime writer provides this maintained stdlib entry accepting the exact
     # real staged home/payload. Its absence is a prerequisite failure, not skip.
@@ -245,8 +272,8 @@ def main():
     outcome['native'] = 'passed' if code == 0 and native.get('passed') is True else 'failed'
     save('comparison.json', outcome)
     assert outcome['native'] == 'passed', native
-    for name in ('status-source', 'runtime-source'):
-        passed(outcome['results'][name])
+    for value in outcome['results'].values():
+        passed(value)
     outcome['passed'] = True
     save('comparison.json', outcome)
 
