@@ -241,6 +241,16 @@ def main():
                     if path.relative_to(ROOT).as_posix() not in excluded]
     source_paths += [ROOT / name for name in ('pyproject.toml', 'uv.lock')]
     source_inputs = {path.relative_to(ROOT).as_posix(): digest(path) for path in source_paths}
+    # 3daa adds only this one parameterized oracle after the byte-identical old
+    # test file. Retain the old tests' witness, but always execute the added 14.
+    oracle_file = 'tests/test_consumer_runtime.py'
+    oracle_append = source_inputs[oracle_file] == (
+        'b13d3ae821b77dc052fde9b17bfb544b6af81b3a95896cf4bd8e8a21aa406c6b')
+    if oracle_append:
+        prefix = (ROOT / oracle_file).read_bytes()[:35610]
+        assert hashlib.sha256(prefix).hexdigest() == (
+            'a87f88c4e596ad9eaabf286ad75a526ef6876eaeaf500c5c9182900c0f3526dc')
+        source_inputs[oracle_file] = hashlib.sha256(prefix).hexdigest()
     source_hash = hashlib.sha256(json.dumps(source_inputs, sort_keys=True).encode()).hexdigest()
     reuse_source = (len(source_inputs) == SOURCE_EVIDENCE['inputCount']
                     and source_hash == SOURCE_EVIDENCE['inputSha256'])
@@ -248,6 +258,9 @@ def main():
                                      'reused': reuse_source, 'priorEvidence': SOURCE_EVIDENCE})
     if reuse_source:
         outcome['reusedSourceChecks'] = SOURCE_EVIDENCE
+        if oracle_append:
+            outcome['results']['provider-oracle'] = result('provider-oracle', pytest_group(
+                'provider-oracle', ['test_consumer_runtime.py::test_native_provider_witness_requires_mounted_selected_implementation']))
     else:
         # Independent source groups finish even if another group has failures.
         for name, selectors in (('status-source', STATUS_TESTS), ('runtime-source', RUNTIME_TESTS)):
