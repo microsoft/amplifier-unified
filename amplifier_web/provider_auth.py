@@ -21,7 +21,7 @@ async def main():
         mode=request.get('authMode','chatgpt_codex')
         if mode=='chatgpt_plan':
             from amplifier_module_provider_openai_chatgpt.plan_auth import login
-            tokens=await login(token_file_path=str(path),host_file_path=request['hostFile'],app_name='Amplifier Unified',
+            tokens=await login(token_file_path=str(path),host_file_path=request['hostFile'],app_name='Amplifier',
                 source_token_file_path=request.get('sourceTokenFile'),registration_file_path=request.get('registrationFile'),
                 request_plan_permission=bool(request.get('enablePlan')),print_fn=lambda text:emit(status='waiting',instruction=str(text)))
         elif mode in {'chatgpt_codex','legacy_codex'}:

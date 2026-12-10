@@ -809,7 +809,7 @@ def run(args):
                 raise RuntimeError("Older-backup cleanup incomplete; inspect the reported errors and retry --cleanup-only.")
             return
         service = service_commands(home)
-        print("Amplifier Unified · " + ("Repair preview" if args.dry_run else "Repair"))
+        print("Amplifier · " + ("Repair preview" if args.dry_run else "Repair"))
         print("\nWe’ll reinstall Unified and rebuild its downloaded components.")
         print("Your chats, settings, sign-ins, and files will be kept.")
         print("A recovery backup will be saved. A successful reset automatically replaces the previous reset recovery point.")
@@ -852,7 +852,7 @@ def run(args):
             message = "Unified's files could not be accessed. Run reset using the account that installed Unified. See the repair report for details."
         elif isinstance(error, subprocess.SubprocessError):
             executable = Path(str(error.cmd[0])).name if getattr(error, 'cmd', None) else ''
-            message = ("GitHub access could not be confirmed. Run gh auth login with an account that can access Amplifier Unified, then try again."
+            message = ("GitHub access could not be confirmed. Run gh auth login with an account that can access Amplifier, then try again."
                        if executable == 'gh' else "A repair step could not finish. Check your internet connection and GitHub access, then try again. Technical details are in the repair report.")
         raise SystemExit("\nRepair needs attention. " + message) from None
     finally:

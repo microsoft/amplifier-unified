@@ -359,7 +359,7 @@ def classify(home, rows, *, selection=None):
                      'eligible': not pinned(source['ref']),
                      **({'missing': True} if current is None else {'provenance': 'verified packaged runtime'}),
                      **({'appSelection': selection['witness']} if selection is not None else {}),
-                     'usage': 'configured', 'usageEvidence': ['Included with Amplifier Unified']})
+                     'usage': 'configured', 'usageEvidence': ['Included with Amplifier']})
     if packages and not environment and packaged is None and not any(row.get('id') == 'runtime:environment' for row in rows):
         rows.insert(0, {'id': 'runtime:environment', 'label': 'Conversation worker environment',
                        'kind': 'runtime environment', 'updateTier': 'included', 'status': 'update',

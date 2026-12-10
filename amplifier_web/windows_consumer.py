@@ -274,7 +274,7 @@ async def launch(root, *, open_browser=True, progress=None):
         # its entry exists (after an uninstall, setup adds it again).
         owner_notice("Amplifier may not have opened in your browser.\n\n"
                      "Look for an Amplifier tab in your browser. If there is none, " + (
-            "open Amplifier from the Start menu: Amplifier Unified. "
+            "open Amplifier from the Start menu: Amplifier. "
             "If this message appears again, restart this PC." if listed(root) else
             _setup_again(root) + "."))
     return result
@@ -448,7 +448,7 @@ def entry_notice(purpose, entry, retry, *, listed=True):
                # Not "Amplifier does not open": the launcher refuses only when its look finds the journal.
                "removal": "Amplifier could not finish its removal from this PC. "
                           "Do not open Amplifier before it has finished: its folder can be incomplete."}[purpose]
-    opens = ("Open Amplifier from the Start menu: Amplifier Unified." if listed else
+    opens = ("Open Amplifier from the Start menu: Amplifier." if listed else
              "Run the Amplifier setup file again.")
     again = {"start": opens, "status": opens, "stop": "Select Stop Amplifier again.",
              "uninstall": "Uninstall Amplifier again.", "removal": "Uninstall Amplifier again."}[purpose]
@@ -1056,7 +1056,7 @@ def start_failure(root, step=None, error=None):
         # The start-at-sign-in entry exists and Amplifier does not use it. This
         # is not a failed download, and a restart alone does not change it.
         return entry_notice("start", error.entry, error.retry, listed=has_entries)
-    next_step = ("open Amplifier from the Start menu: Amplifier Unified" if has_entries else
+    next_step = ("open Amplifier from the Start menu: Amplifier" if has_entries else
                  _setup_again(root))
     if step == "prepare":
         return ("Amplifier could not prepare the remaining parts of the app. It downloads them from the internet.\n\n"

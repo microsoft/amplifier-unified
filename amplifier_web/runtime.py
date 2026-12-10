@@ -2228,7 +2228,7 @@ class RuntimeManager:
             store = SharedSessionStore(session['workspace'],
                 session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'])
             result = await request_release(store, expected_owner=busy.owner, request_id=uuid.uuid4().hex,
-                requester_app='Amplifier Unified', timeout=timeout)
+                requester_app='Amplifier', timeout=timeout)
             # Attempt the real acquisition even if the final reply was lost.
             try:
                 await self.start(session, emit)

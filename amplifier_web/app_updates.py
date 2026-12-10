@@ -216,7 +216,7 @@ def application_state():
         editable=bool(json.loads(metadata.distribution('amplifier-unified').read_text('direct_url.json') or '{}').get('dir_info',{}).get('editable'))
     except (metadata.PackageNotFoundError,ValueError,TypeError):
         editable=False
-    return {'id':'application','label':'Amplifier Unified','kind':'app','current':__version__,'repository':SOURCE,
+    return {'id':'application','label':'Amplifier','kind':'app','current':__version__,'repository':SOURCE,
             'channel':'recommended','canInstall':not editable,'status':'not_checked','detail':'Check your selected update channel.',
             'releaseNotes':history()}
 
@@ -1022,7 +1022,7 @@ with open(logpath,'a') as log:
     try:
         await manager.diagnostics.run('restart-helper',asyncio.create_subprocess_exec,str(helper_python),str(helper),str(os.getpid()),json.dumps(options),str(manager.directory/'restart.log'),start_new_session=True,stdout=asyncio.subprocess.DEVNULL,stderr=asyncio.subprocess.DEVNULL,env=worker_environment())
     except (OSError,ValueError):
-        await manager.publish(phase='activating',error='The update installed, but its restart helper could not start. Restart Amplifier Unified from the terminal.',
+        await manager.publish(phase='activating',error='The update installed, but its restart helper could not start. Restart Amplifier from the terminal.',
                               detail='Waiting for a healthy restarted host. New work remains paused.')
         return
     import signal

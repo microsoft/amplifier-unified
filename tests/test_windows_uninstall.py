@@ -1319,7 +1319,7 @@ def test_both_questions_have_no_as_their_default_and_only_the_first_can_be_cance
     for flags in (first, second):
         assert flags & 0xF00 == 0x100, "the second button, No, is the default"
         assert flags & 0x51000 == 0x51000, "in front of other windows, as every launcher message"
-    assert shown[0][:3] == (None, "one", "Amplifier Unified")
+    assert shown[0][:3] == (None, "one", "Amplifier")
 
 
 @pytest.mark.parametrize("error", [OSError("Cannot locate Windows PowerShell."),
@@ -3068,7 +3068,7 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
 WINDOWS, ABOUT = "Windows' own screens", "about the sentences of this item"
 GUIDE_UNINSTALL = [
     [  # The first paragraph and the three buttons of the first question.
-        [("open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
+        [("open **Settings > Apps > Installed apps**, find **Amplifier**, select "
           "**More options (…)**, then **Uninstall**, then **Uninstall** again.", WINDOWS),
          ('Amplifier first asks: "Do you also want to delete your chats, settings and saved accounts?"',
           [("first question", "Do you also want to delete your chats, settings and saved accounts?")])],
@@ -3194,7 +3194,7 @@ def test_guide_uninstall_item_is_sentence_for_sentence_what_the_product_shows(de
     #    Only these sentences rest on no text of the product.
     assert [sentence for paragraph in GUIDE_UNINSTALL for part in paragraph for sentence, rests_on in part
             if isinstance(rests_on, str)] == [
-        "open **Settings > Apps > Installed apps**, find **Amplifier Unified (unsigned preview)**, select "
+        "open **Settings > Apps > Installed apps**, find **Amplifier**, select "
         "**More options (…)**, then **Uninstall**, then **Uninstall** again.",
         "These are the results of an uninstall that finishes.",
         "An uninstall can stop before its end."]
@@ -3520,7 +3520,7 @@ def native_installation(tmp_path, request):
     outside = Path.home() / ("au-delete-outside-" + tag)
     with windows_files.directory(root, owned_root=root, create=True):
         pass
-    entries = shell.programs() / ("Amplifier Unified - " + shell.identity(root))
+    entries = shell.programs() / ("Amplifier - " + shell.identity(root))
     links = []
     try:
         registration = _install_native_entries(root)
@@ -3727,7 +3727,7 @@ def test_native_uninstall_deletes_the_python_it_runs_from_and_still_ends_cleanly
     tag = uuid.uuid4().hex[:10]
     root = windows_files.address(Path.home() / ("au-self-test-" + tag))
     outside = Path.home() / ("au-self-outside-" + tag)
-    entries = shell.programs() / ("Amplifier Unified - " + shell.identity(root))
+    entries = shell.programs() / ("Amplifier - " + shell.identity(root))
     with windows_files.directory(root, owned_root=root, create=True):
         pass
     try:

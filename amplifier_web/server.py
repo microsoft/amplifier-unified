@@ -141,7 +141,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         raise web.HTTPSeeOther("/oauth/mcp/complete", headers={"Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
 
     async def mcp_oauth_complete(request):
-        return web.Response(text="Authorization response received. Return to Amplifier Unified to check the connection.")
+        return web.Response(text="Authorization response received. Return to Amplifier to check the connection.")
 
     app.router.add_get("/oauth/mcp/callback", mcp_oauth_callback, allow_head=False)
     app.router.add_get("/oauth/mcp/complete", mcp_oauth_complete)

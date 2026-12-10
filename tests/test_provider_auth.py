@@ -27,7 +27,7 @@ async def test_plan_auth_worker_passes_candidate_contract_and_only_emits_progres
     assert seen['source_token_file_path']=='/saved/old.json'
     assert seen['registration_file_path']=='/private/registration.json'
     assert seen['request_plan_permission'] is True
-    assert seen['app_name']=='Amplifier Unified'
+    assert seen['app_name']=='Amplifier'
     output=capsys.readouterr().out
     assert 'fixture-secret' not in output and 'fixture-refresh' not in output
     assert json.loads(output.splitlines()[-1])=={'status':'completed'}

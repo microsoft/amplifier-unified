@@ -172,7 +172,7 @@ def _message_of_another_program(user):
     second Amplifier installation has. So the title cannot be what tells it
     from a message of this program: only the process can.
     """
-    title = "Amplifier Unified"
+    title = "Amplifier"
     program = ("import ctypes as C, sys, time\n"
                "user = C.WinDLL('user32')\n"
                "user.CreateWindowExW.restype = C.c_void_p\n"
@@ -186,7 +186,7 @@ def _message_of_another_program(user):
     try:
         found = int(other.stdout.readline().strip() or 0)  # A window handle is the same number in every process.
         assert found and user.IsWindowVisible(found), "The other program's message is not on this desktop."
-        assert user.text(found) == "Amplifier Unified"
+        assert user.text(found) == "Amplifier"
     except BaseException:
         other.kill()
         raise
@@ -217,7 +217,7 @@ def test_native_sign_is_on_the_screen_for_the_time_of_a_start_takes_no_focus_and
         shown.step("task")
         _until(lambda: user.text(label) == windows_start.STARTING, "The sign kept the text of the long step.")
         # A message of this program is on the screen: the sign hides, and comes back after it.
-        message = user.CreateWindowExW(0, "#32770", "Amplifier Unified", 0x80000000 | 0x10000000,
+        message = user.CreateWindowExW(0, "#32770", "Amplifier", 0x80000000 | 0x10000000,
                                        0, 0, 240, 120, None, None, None, None)
         assert message
         try:
@@ -227,7 +227,7 @@ def test_native_sign_is_on_the_screen_for_the_time_of_a_start_takes_no_focus_and
         _until(lambda: user.IsWindowVisible(window), "The sign did not come back after the message.")
         assert user.GetForegroundWindow() != window
         # Only a message that the person can see hides the sign: a hidden window of that kind does not.
-        hidden = user.CreateWindowExW(0, "#32770", "Amplifier Unified", 0x80000000, 0, 0, 240, 120,
+        hidden = user.CreateWindowExW(0, "#32770", "Amplifier", 0x80000000, 0, 0, 240, 120,
                                       None, None, None, None)
         assert hidden and not user.IsWindowVisible(hidden)
         try:

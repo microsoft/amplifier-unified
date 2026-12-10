@@ -595,7 +595,7 @@ class BundleManager:
                         result["source"] = "git+https://github.com/microsoft/amplifier-module-loop-streaming@main"
                         result.get("config", {}).pop("configured_bundle", None)
                         result.get("config", {}).pop("background_delegate", None)
-                        warnings.append("Amplifier Unified reapplies its live engine when this bundle loads; other hosts use the portable streaming engine.")
+                        warnings.append("Amplifier reapplies its live engine when this bundle loads; other hosts use the portable streaming engine.")
                     else:
                         raise ValueError("A module has a local source without a portable Git equivalent.")
                 return result

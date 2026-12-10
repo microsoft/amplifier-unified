@@ -630,7 +630,7 @@ class AppService:
             "releaseNoticeStartVersion": __version__,
             "updates": {"initialPreparation": True},
             "settings": {"preferredVoice": "gpt-live-1", "fallbackVoice": "gpt-realtime-2.1", "bundle": "work", "workspace": self.default_workspace},
-            "theme": {"name": "Amplifier Unified", "css": self.default_theme()},
+            "theme": {"name": "Amplifier", "css": self.default_theme()},
             "view": {"setupJourney":"welcome", "mode": "chat", "panel": None, "draft": "", "scheme": "system", "layout": "balanced"},
             "voice": {"status": "disconnected"}, "runtime": {"available": runtime is not None}, "devices": {}, "events": [],
         }

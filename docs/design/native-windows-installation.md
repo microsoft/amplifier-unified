@@ -1184,7 +1184,7 @@ seconds). Without the confirmation line the launcher knows only that
 the browser was not confirmed: after its limit, a command that a generation
 took over still runs and can open the browser. So its one message says that
 Amplifier may not have opened in the browser, to look for an Amplifier tab
-first, and otherwise to open it from the Start menu: Amplifier Unified. When
+first, and otherwise to open it from the Start menu: Amplifier. When
 the Start-menu entry does not exist, the message names the setup file instead,
 by the same two facts as the launcher's failure message. The message does not
 say that Amplifier is running; the launcher made no new check of that.
@@ -3250,7 +3250,7 @@ as described under "Uninstall stops the app before it removes an entry".
 
 - Listed, the question: "Amplifier is already installed on this PC.", "Select
   Yes to open it now." and "You can also open it from the Start menu:
-  Amplifier Unified."
+  Amplifier."
 - Not listed, the question: "Amplifier is already installed on this PC, but
   setup did not find it in the Start menu." and "Select Yes to add it to the
   Start menu again and start it now."
@@ -5192,7 +5192,7 @@ A browser on the PC that is not signed in gets the sign-in page, or a refusal
 of its ticket. Both name one next step (`browser_entry.next_step`). The step is
 a text of the host, and a text says only what this host knows.
 
-- **The Start menu.** "Open Amplifier from the Start menu: Amplifier Unified.
+- **The Start menu.** "Open Amplifier from the Start menu: Amplifier.
   Amplifier then opens in your browser." Only when all of these hold. This
   host can give a ticket (it has its ticket store); without one it would
   refuse the entry's `open`. The
@@ -5877,7 +5877,7 @@ wording below is checked against the product's actual prompts and outcomes.
   - **ChatGPT Subscription**, **Google Gemini API** and
     **OpenAI Compatible API:** we have not tested this.
 - **Uninstall:** open **Settings > Apps > Installed apps**, find
-  **Amplifier Unified (unsigned preview)**, select **More options (…)**, then
+  **Amplifier**, select **More options (…)**, then
   **Uninstall**, then **Uninstall** again. Amplifier first asks: "Do you also
   want to delete your chats, settings and saved accounts?"
   - **No** uninstalls Amplifier and keeps the folder. Your chats, settings and
@@ -5952,3 +5952,18 @@ client replacement currently belongs to Setup/repair; application-only updates d
 not claim to update this separately selected client. General automatic native
 component delivery must use the existing release selection/update owner before
 that all-layers promise can be marked complete.
+
+### Amplifier naming transition
+
+New setup uses **Amplifier** for its window, Start-menu entry and Apps-list name.
+An explicit reinstall replaces the old branded entries through the existing
+receipt-bound shell removal and installation steps. The old registration key is
+an internal ownership identity; keeping it prevents two registrations for one
+installation. An ordinary app update can still update the version or remove an
+older installation using its exact recorded names. A changed shortcut, unrelated
+entry or pending version transaction is preserved. If reinstall stops after
+removal, ordinary setup resumes from that existing removal record. Chats, settings,
+channel choice and user-added files in the old menu folder are not moved or removed.
+
+Certificate and executable-name transitions are separate installed identities;
+this shell-entry change does not rotate certificates or rename a running service.

@@ -608,7 +608,7 @@ result = []
 def show():
     if sys.argv[1] == "earlier-flags":   # Foreground and topmost flags, as released in 0.94.0.
         result.append(ctypes.WinDLL("user32").MessageBoxW(
-            None, "Measurement of the earlier flags.", "Amplifier Unified", 0x50040) == 1)
+            None, "Measurement of the earlier flags.", "Amplifier", 0x50040) == 1)
     else:
         from amplifier_web import windows_installation as launcher
         result.append(launcher.owner_notice("Test of the launcher message."))
@@ -650,7 +650,7 @@ def show_message(code, arguments, other):
         while message is None and time.monotonic() < deadline and child.poll() is None:
             pump()
             message = next((row[0] for row in windows() if row[0] not in before
-                            and row[1:] == ("#32770", "Amplifier Unified")), None)
+                            and row[1:] == ("#32770", "Amplifier")), None)
             time.sleep(0.01)
         if message is None:
             return facts

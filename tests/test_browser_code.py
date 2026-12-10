@@ -472,12 +472,12 @@ def step(app, **options):
 
 def test_a_pc_from_the_setup_file_is_sent_to_its_start_menu_entry(host, monkeypatch):
     root, looked = from_setup(host, monkeypatch)
-    assert step(host) == ("Open Amplifier from the Start menu: Amplifier Unified. "
+    assert step(host) == ("Open Amplifier from the Start menu: Amplifier. "
                           "Amplifier then opens in your browser.")
     assert looked == [root]                                 # The record of this installation, and no other.
     # The name in the text is the name of the entry that setup makes.
     from amplifier_web import windows_consumer_shell
-    assert "Amplifier Unified.lnk" in windows_consumer_shell.LINKS
+    assert "Amplifier.lnk" in windows_consumer_shell.LINKS
     # Every local name of this computer gets the same text. The fixture's host accepts an
     # Origin of its first local address only, so these requests carry none.
     for at in ("https://localhost:8941", "https://[::1]:8941", "https://LOCALHOST.:8941", "https://127.0.0.2:8941"):

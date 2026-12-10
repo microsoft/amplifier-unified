@@ -37,7 +37,7 @@ def run(root):
         report["install"] = shell.install(root, __version__)
         report["phase"] = "installed"
         save()
-        folder = shell.programs() / ("Amplifier Unified - " + shell.identity(root))
+        folder = shell.programs() / ("Amplifier - " + shell.identity(root))
         python, links = shell.entries(root)
         observed = {}
         for name, args in links.items():

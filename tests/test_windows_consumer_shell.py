@@ -30,7 +30,7 @@ def model(tmp_path, monkeypatch):
     root.mkdir()
     programs = tmp_path / "Programs"
     programs.mkdir()
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     state = {"registry": None, "links": {}, "icons": {}, "calls": [], "pins": set(), "writes": []}
     monkeypatch.setattr(windows_files, "address", Path)
     monkeypatch.setattr(shell, "programs", lambda: programs)
@@ -121,7 +121,8 @@ def model(tmp_path, monkeypatch):
     @contextmanager
     def registry_change(root, values, *, remove=False):
         # Every shortcut that still exists is pinned before the registry is staged.
-        assert remove and state["pins"] == {name for name in shell.LINKS if (folder / name).exists()}
+        row = json.loads((root / shell.FILE).read_text())
+        assert remove and state["pins"] == {name for name in row["links"] if (Path(row["folder"]) / name).exists()}
         if state["registry"] is None:
             raise FileNotFoundError(2, "The installed-app entry is absent")
         if state["registry"] != values:
@@ -140,11 +141,85 @@ def versioned(model):
     root, programs, state = model
     shell.install(root, "1.0.0")
     state["writes"].clear()
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     return SimpleNamespace(root=root, home=root / "app", state=state,
                            row=json.loads((root / shell.FILE).read_text()),
                            note=root / "app/config/services" / shell.NOTE,
                            shortcuts={path: path.read_bytes() for path in folder.iterdir()})
+
+
+@pytest.fixture
+def legacy_entries(versioned):
+    """An earlier setup's exact persisted names and existing shortcut bytes."""
+    root, state = versioned.root, versioned.state
+    row = versioned.row
+    current = Path(row["folder"])
+    old = current.with_name("Amplifier Unified - " + shell.identity(root))
+    current.rename(old)
+    (old / "Amplifier.lnk").rename(old / "Amplifier Unified.lnk")
+    for field in ("links", "icons"):
+        state[field] = {str(old / ("Amplifier Unified.lnk" if Path(path).name == "Amplifier.lnk"
+                                  else Path(path).name)): value for path, value in state[field].items()}
+    row["folder"] = str(old)
+    row["links"]["Amplifier Unified.lnk"] = row["links"].pop("Amplifier.lnk")
+    row["registry"]["DisplayName"] = "Amplifier Unified (unsigned preview)"
+    state["registry"] = dict(row["registry"])
+    (root / shell.FILE).write_text(json.dumps(row))
+    (versioned.home / "config/services").mkdir(parents=True, exist_ok=True)
+    return SimpleNamespace(root=root, home=versioned.home, row=row, state=state, old=old, current=current)
+
+
+def test_reinstall_replaces_only_recorded_legacy_entries_and_keeps_data(legacy_entries):
+    old = legacy_entries
+    saved = old.home / "saved-chat.txt"
+    saved.write_text("Retain this chat")
+    personal = old.old / "My note.txt"
+    personal.write_text("Not an app shortcut")
+    assert shell.listed(old.root)
+    assert shell.set_version(old.root, "1.1.0", home=old.home)["changed"]
+    assert old.state["registry"]["DisplayName"] == "Amplifier Unified (unsigned preview)"
+    result = shell.preserve(old.root, "2.0.0", home=old.home)
+    assert result["renamed"] and result["version"] == "2.0.0"
+    assert old.state["registry"]["DisplayName"] == "Amplifier"
+    assert (old.current / "Amplifier.lnk").is_file() and shell.listed(old.root)
+    assert sorted(path.name for path in old.old.iterdir()) == ["My note.txt"]
+    assert personal.read_text() == "Not an app shortcut" and saved.read_text() == "Retain this chat"
+    assert shell.preserve(old.root, "2.0.0", home=old.home)["preserved"]
+
+
+@pytest.mark.parametrize("change", ["new-name-collision", "old-shortcut", "old-registry", "pending-version"])
+def test_legacy_rename_keeps_existing_entries_when_current_ownership_is_not_clear(legacy_entries, change):
+    old = legacy_entries
+    if change == "new-name-collision":
+        old.current.mkdir()
+        (old.current / "Amplifier.lnk").write_text("Another entry")
+    elif change == "old-shortcut":
+        (old.old / "Amplifier Unified.lnk").write_text("Changed by the person")
+    elif change == "old-registry":
+        old.state["registry"]["DisplayName"] = "Changed by the person"
+    else:
+        (old.home / "config/services" / shell.NOTE).write_text("Pending earlier result")
+    before = (old.root / shell.FILE).read_bytes()
+    with pytest.raises((ValueError, OSError)):
+        shell.preserve(old.root, "2.0.0", home=old.home)
+    assert (old.root / shell.FILE).read_bytes() == before
+    assert (old.old / "Amplifier Unified.lnk").is_file()
+    assert not any(call[0] in {"remove", "registry-remove"} for call in old.state["calls"])
+
+
+def test_legacy_rename_can_resume_setup_after_old_entries_were_removed(legacy_entries, monkeypatch):
+    old = legacy_entries
+    install = shell.install
+    def fail(*args):
+        raise OSError("New entries could not be installed")
+    monkeypatch.setattr(shell, "install", fail)
+    with pytest.raises(OSError, match="New entries"):
+        shell.preserve(old.root, "2.0.0", home=old.home)
+    assert json.loads((old.root / shell.FILE).read_text())["status"] == "removed"
+    assert old.state["registry"] is None
+    monkeypatch.setattr(shell, "install", install)
+    install(old.root, "2.0.0")
+    assert shell.listed(old.root) and old.state["registry"]["DisplayName"] == "Amplifier"
 
 
 @pytest.mark.parametrize("change", ["none", "version", "value", "extra", "type", "children", "absent", "commit"])
@@ -548,7 +623,7 @@ def uninstaller(model, monkeypatch):
     from amplifier_web import windows_installation, windows_service
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     state.update(notices=[], answers=[], working=None, task="running", task_failure=None,
                  certificate=None, windows_answer="removed")
     from amplifier_web import windows_trust
@@ -599,7 +674,7 @@ def test_user_shell_entries_have_windowless_exact_root_and_normal_remove(model):
     root, programs, state = model
     result = shell.install(root, "1.0.0")
     assert result["shortcuts"] == 4 and result["installedAppEntry"]
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     assert set(p.name for p in folder.iterdir()) == set(shell.LINKS)
     for target, args in state["links"].values():
         assert target == str(root / "tools/amplifier-unified/Scripts/pythonw.exe")
@@ -739,9 +814,9 @@ def test_a_record_that_still_says_installed_with_every_entry_gone_does_not_block
 def test_a_record_of_entries_in_another_place_is_never_replaced(model, tmp_path):
     """The Start-menu location changed after setup: the recorded entries are still there."""
     root, _, state = model
-    elsewhere = tmp_path / "Earlier Programs" / "Amplifier Unified - earlier"
+    elsewhere = tmp_path / "Earlier Programs" / "Amplifier - earlier"
     elsewhere.mkdir(parents=True)
-    (elsewhere / "Amplifier Unified.lnk").write_bytes(b"shortcut")
+    (elsewhere / "Amplifier.lnk").write_bytes(b"shortcut")
     record = json.dumps({"status": "installed", "folder": str(elsewhere)})
     (root / shell.FILE).write_text(record)
     # Setup and the launcher read the same folder: the one that the record names.
@@ -781,7 +856,7 @@ def test_unreadable_receipt_refuses_install_and_is_not_listed(model, monkeypatch
 def test_listed_needs_the_installed_record_and_the_entry_that_opens_amplifier(
         model, status, named, shortcut, expected):
     root, programs, _ = model
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     if status in ("[]", "not json"):
         (root / shell.FILE).write_text(status)
     elif status is not None:
@@ -789,7 +864,7 @@ def test_listed_needs_the_installed_record_and_the_entry_that_opens_amplifier(
             {"status": status, **({"folder": str(folder)} if named else {})}))
     if shortcut:
         folder.mkdir()
-        (folder / "Amplifier Unified.lnk").write_bytes(b"shortcut")
+        (folder / "Amplifier.lnk").write_bytes(b"shortcut")
     assert shell.listed(root) is expected
 
 
@@ -822,7 +897,7 @@ def test_entries_are_not_added_where_one_of_them_or_something_foreign_is_there(m
     root, programs, state = model
     if record:
         (root / shell.FILE).write_text(record)
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "theirs.txt").write_text("theirs")
@@ -864,7 +939,7 @@ def test_entries_are_not_added_when_windows_refuses_the_look_at_the_folder(model
     root, programs, state = model
     if record:
         (root / shell.FILE).write_text(record)
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     folder.mkdir()
     (folder / "My own note.txt").write_bytes(b"mine")
     before = _everything(programs)
@@ -891,7 +966,7 @@ def test_entries_are_added_to_a_start_menu_folder_that_stayed_and_holds_none_of_
     root, programs, state = model
     if record:
         (root / shell.FILE).write_text(record)
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     folder.mkdir()
     if there != "nothing":
         (folder / "My own note.txt").write_bytes(b"mine")
@@ -965,7 +1040,7 @@ def test_shortcut_that_another_program_still_lists_refuses_once_and_then_the_ent
 def test_removed_folder_keeps_a_file_the_person_added(model):
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     (folder / "My own note.txt").write_text("mine")
     shell.remove(root)
     assert [path.name for path in folder.iterdir()] == ["My own note.txt"]
@@ -975,7 +1050,7 @@ def test_removed_folder_keeps_a_file_the_person_added(model):
 def test_modified_shell_entries_never_remove_anything(model, change):
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     name = next(iter(shell.LINKS))
     if change == "bytes": (folder / name).write_bytes(b"foreign")
     elif change == "binding": state["links"][str(folder / name)] = ("other.exe", "")
@@ -1010,14 +1085,14 @@ def test_existing_or_partial_registration_does_not_replay(model):
 
 
 @pytest.mark.parametrize("gone", [
-    {"Amplifier Unified.lnk"}, set(shell.LINKS), {"registry"}, set(shell.LINKS) | {"registry"},
+    {"Amplifier.lnk"}, set(shell.LINKS), {"registry"}, set(shell.LINKS) | {"registry"},
     {"folder", "registry"}])
 def test_removal_finishes_what_an_interrupted_removal_left(model, gone):
     # The state after a removal that stopped part-way: some entries are gone and
     # the receipt still says "installed". The next removal takes the rest.
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     for name in gone & set(shell.LINKS):
         (folder / name).unlink()
     if "folder" in gone:
@@ -1039,7 +1114,7 @@ def test_refused_receipt_write_after_removal_is_reported_not_raised(model):
     # whose Foundation is older than e37a946b.
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     state["refuse_write"] = lambda path: path.name == shell.FILE
     result = shell.remove(root)
     assert isinstance(result["receiptError"], PermissionError) and result["shortcutsRemoved"]
@@ -1058,7 +1133,7 @@ def test_receipt_write_waits_for_a_closing_app_and_then_reports_instead_of_faili
     # stopped. Until then Windows refuses the receipt; setup reads its status.
     root, programs, state = model
     shell.install(root, "1.0.0")
-    folder = programs / ("Amplifier Unified - " + shell.identity(root))
+    folder = programs / ("Amplifier - " + shell.identity(root))
     waits = []
     monkeypatch.setattr(shell, "SETTLE_SECONDS", 4)
     monkeypatch.setattr(shell.time, "sleep", waits.append)
@@ -1656,7 +1731,7 @@ def test_native_uninstall_order_failure_and_second_uninstall(monkeypatch):
     root = windows_files.address(Path.home() / ("au-uninstall-test-" + uuid.uuid4().hex[:12]))
     with windows_files.directory(root, owned_root=root, create=True):
         pass
-    folder = shell.programs() / ("Amplifier Unified - " + shell.identity(root))
+    folder = shell.programs() / ("Amplifier - " + shell.identity(root))
     key = shell.REGISTRY + shell.identity(root)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.restype = ctypes.c_void_p
@@ -1802,7 +1877,7 @@ def native_uninstall(monkeypatch):
     root = windows_files.address(Path.home() / ("au-held-test-" + uuid.uuid4().hex[:12]))
     with windows_files.directory(root, owned_root=root, create=True):
         pass
-    folder = shell.programs() / ("Amplifier Unified - " + shell.identity(root))
+    folder = shell.programs() / ("Amplifier - " + shell.identity(root))
     events, waits, at_wait, sleep = [], [], {}, time.sleep
     monkeypatch.setattr(consumer, "installation", lambda value: (windows_files.address(value), {}))
     monkeypatch.setattr(consumer, "environment", lambda *a: {})

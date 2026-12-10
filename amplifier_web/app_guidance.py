@@ -8,7 +8,7 @@ from .coordination_guidance import NATIVE_CHILD_GUIDANCE, PLANNING_GUIDANCE, REA
 
 # Historical export name retained for installed-runtime consumers. Detailed recipes
 # live in the packaged unified-app skill; this is the always-present orientation.
-COMMON_GUIDANCE = '''You are running in Amplifier Unified. When the user says "this app", use its mounted app_control tool unless they identify another application. Use ordinary file/tools for their tasks; app controls are not a prerequisite for every step.
+COMMON_GUIDANCE = '''You are running in Amplifier. When the user says "this app", use its mounted app_control tool unless they identify another application. Use ordinary file/tools for their tasks; app controls are not a prerequisite for every step.
 
 Discover the relevant current action schemas with app_control operation:list_actions and args:{prefix:"domain."}; invoke with operation:dispatch and args:{action:"domain.action",args:{...}}. Use the complete envelope, not parameters. Reuse known schemas within their catalog revision. Follow nextOffset with the same prefix/revision; an oversized schema's schemaRead and nextSchemaOffset supply the complete schemaText. Do not invent action names or fetch the whole catalog by default.
 

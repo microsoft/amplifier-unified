@@ -284,9 +284,9 @@ def test_doctor_marks_fit_the_output_encoding(monkeypatch, encoding):
     stream.flush()
     output = stream.buffer.getvalue().decode(encoding).replace("\r\n", "\n")
     if encoding == "utf-8":
-        assert output == "Amplifier Unified · Installation check\n✓ Ready\n• Needs repair\n"
+        assert output == "Amplifier · Installation check\n✓ Ready\n• Needs repair\n"
     else:
-        assert output == "Amplifier Unified - Installation check\n[ok] Ready\n[!] Needs repair\n"
+        assert output == "Amplifier - Installation check\n[ok] Ready\n[!] Needs repair\n"
 
 
 @pytest.mark.parametrize("encoding", ["cp1252", "ascii"])
@@ -510,7 +510,7 @@ def test_posix_doctor_rows_output_and_exit_are_unchanged(doctor_home, monkeypatc
          "Sign-in support needs repair. Try amplifier-unified reset."), "Secure connection is configured"]
     health.display(value)
     assert capsys.readouterr().out == (
-        "Amplifier Unified · Installation check\n✓ Setup helper is available\n"
+        "Amplifier · Installation check\n✓ Setup helper is available\n"
         "✓ Component download support is available\n✓ Settings are valid\n"
         + ("✓ Sign-in support is available\n" if pam_ready else
            "• Sign-in support needs repair. Try amplifier-unified reset.\n")

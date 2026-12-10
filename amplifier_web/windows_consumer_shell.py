@@ -36,8 +36,12 @@ SETTLE_SECONDS = 15  # Longest wait for a closing app to release the installatio
 # refused deletes. The waits are twenty times the longest of those refusals.
 # A shortcut that is still held then stops the uninstall as before.
 HOLD_SECONDS = 5
-LINKS = {"Amplifier Unified.lnk": "", "Amplifier status.lnk": " --status",
+LINKS = {"Amplifier.lnk": "", "Amplifier status.lnk": " --status",
          "Stop Amplifier.lnk": " --stop", "Uninstall Amplifier.lnk": " --uninstall"}
+# Installed schema-1 records retain the names actually created by old setup.
+# Only their exact record authorizes removal during the one-time reinstall.
+LEGACY_LINKS = {"Amplifier Unified.lnk" if name == "Amplifier.lnk" else name: suffix
+                for name, suffix in LINKS.items()}
 REGISTRY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AmplifierUnified-"
 
 
@@ -58,7 +62,7 @@ def identity(root):
     return hashlib.sha256(str(root).casefold().encode()).hexdigest()[:16]
 
 
-def entries(root):
+def entries(root, *, legacy=False):
     python = Path(root) / "tools/amplifier-unified/Scripts/pythonw.exe"
     if (Path(root) / "host/python/pythonw.exe").is_file():
         from .windows_consumer_payload import read
@@ -66,7 +70,7 @@ def entries(root):
         python = Path(root) / "host/python/pythonw.exe"
     flags = ["-B", "-I"] if python.parent == Path(root) / "host/python" else ["-I"]
     args = subprocess.list2cmdline([*flags, "-m", "amplifier_web.windows_consumer", "--root", str(root)])
-    return python, {name: args + suffix for name, suffix in LINKS.items()}
+    return python, {name: args + suffix for name, suffix in (LEGACY_LINKS if legacy else LINKS).items()}
 
 def _icon(root, python):
     # Use the stable launcher's shipped asset, never the active app generation:
@@ -79,7 +83,7 @@ def registration_values(root, version):
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("The consumer app version is invalid.")
     python, _ = entries(root)
-    return {"DisplayName": "Amplifier Unified (unsigned preview)", "DisplayVersion": version,
+    return {"DisplayName": "Amplifier", "DisplayVersion": version,
             "InstallLocation": str(root), "DisplayIcon": f'"{_icon(root, python)}",0',
             "UninstallString": subprocess.list2cmdline(
                 [str(python), *(["-B"] if python.parent == Path(root) / "host/python" else []), "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root), "--uninstall"]),
@@ -116,7 +120,7 @@ def shell_link():
         class Link:
             def create(self, path, python, args, cwd, *, icon=None):
                 for slot, text in ((20, str(python)), (11, args), (9, str(cwd)),
-                                   (7, "Amplifier Unified - your Windows account")):
+                                   (7, "Amplifier - your Windows account")):
                     if call(pointer, slot, C.c_long, [W.LPCWSTR], text) != 0:
                         raise OSError("The Windows shortcut binding could not be set.")
                 if icon is not None and call(pointer, 17, C.c_long, [W.LPCWSTR, C.c_int], str(icon), 0) != 0:
@@ -280,8 +284,11 @@ def _receipt(root):
 
 def _entry_record(root):
     row = _receipt(root)
-    folder = programs() / ("Amplifier Unified - " + identity(root))
-    _, links = entries(root)
+    menu = programs()
+    legacy = isinstance(row, dict) and row.get("folder") == str(
+        menu / ("Amplifier Unified - " + identity(root)))
+    folder = menu / (("Amplifier Unified - " if legacy else "Amplifier - ") + identity(root))
+    _, links = entries(root, legacy=legacy)
     if (not isinstance(row, dict) or set(row) != {"schema", "root", "folder", "status", "links", "registry"}
             or type(row["schema"]) is not int or row["schema"] != 1
             or row["root"] != str(root) or row["folder"] != str(folder)
@@ -289,6 +296,8 @@ def _entry_record(root):
             or set(row["links"]) != set(links) or not isinstance(row["registry"], dict)):
         raise ValueError("The Windows app entry receipt is incomplete; inspect before removal.")
     expected = registration_values(root, row["registry"].get("DisplayVersion"))
+    if legacy:
+        expected["DisplayName"] = "Amplifier Unified (unsigned preview)"
     # Earlier schema-1 receipts have exactly the same values without an icon.
     # Keep their exact shape for version updates/removal; never rewrite entries
     # to add branding, and never accept a different icon in a newer receipt.
@@ -428,7 +437,8 @@ def listed(root) -> bool:
         if (not isinstance(row, dict) or row.get("status") != "installed"
                 or not isinstance(row.get("folder"), str)):
             return False
-        return (Path(row["folder"]) / next(iter(LINKS))).is_file()
+        return any((Path(row["folder"]) / name).is_file()
+                   for name in ("Amplifier.lnk", "Amplifier Unified.lnk"))
     except (OSError, ValueError):
         return False
 
@@ -500,7 +510,7 @@ def install(root, version):
             again = False
         if not again:
             raise ValueError("Windows shell integration already has a receipt; inspect it before retrying.")
-    folder = programs() / ("Amplifier Unified - " + identity(root))
+    folder = programs() / ("Amplifier - " + identity(root))
     # Before the first write: a refusal here leaves the record as it was.
     if registry(root) is not None or not _free(folder):
         raise ValueError("The Windows app entries already exist; nothing was overwritten.")
@@ -540,7 +550,7 @@ def install(root, version):
 
 
 def preserve(root, version, *, home):
-    """Keep the exact installed entries; only their confirmed app version may change."""
+    """Keep current entries; explicit reinstall replaces exact old branded entries."""
     from .windows_files import address, directory
     root, home = address(root), address(home)
     row = _entry_record(root)
@@ -553,6 +563,13 @@ def preserve(root, version, *, home):
             pass
         else:
             raise ValueError('An earlier Apps-list version change needs its saved result checked.')
+    if "Amplifier Unified.lnk" in row["links"]:
+        # Reuse ordinary identity-bound removal and installation. An interrupted
+        # replacement keeps the existing removal/install receipt for setup.
+        if not _free(programs() / ("Amplifier - " + identity(root))):
+            raise ValueError('The Amplifier Start-menu entries already exist; existing entries were kept.')
+        remove(root)
+        return {**install(root, version), "renamed": True, "version": version}
     folder = Path(row['folder'])
     python, links = entries(root)
     with ExitStack() as pins:
@@ -631,7 +648,7 @@ def removal(root, *, progress=None):
     root = address(root)
     row = _entry_record(root)
     folder = Path(row["folder"])
-    python, links = entries(root)
+    python, links = entries(root, legacy="Amplifier Unified.lnk" in row["links"])
     result = {"shortcutsRemoved": True, "installedAppEntryRemoved": True, "userDataRetained": True}
     if row["status"] == "removed":
         # A completed earlier removal. A second removal changes nothing.

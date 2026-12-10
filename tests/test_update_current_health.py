@@ -455,7 +455,7 @@ def test_failed_application_check_does_not_replace_component_progress(phase, pen
     if status == 'action-required':
         assert result['title'] == 'Application check needs attention'
         assert result['action'] == 'check'
-        assert result['component'] == 'Amplifier Unified'
+        assert result['component'] == 'Amplifier'
     if status == 'available':
         assert 'independently' in result['detail']
 

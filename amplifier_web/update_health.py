@@ -771,7 +771,7 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
     if app.get('status') in {'check_failed', 'release_channel_needed'}:
         return result('action-required', 'Application check needs attention',
                       app.get('detail') or 'The application release could not be checked. Component results remain separate; check for updates again.',
-                      action='check', component='Amplifier Unified')
+                      action='check', component='Amplifier')
     if local_changes or desired_current:
         if evidence.get('configurationChanged'):
             # Nothing failed, and nothing is required of the person: a saved AI

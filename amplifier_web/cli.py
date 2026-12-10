@@ -263,7 +263,7 @@ def _doctor_details(data_dir: Path) -> None:
     except ImportError:
         pam_state = "unavailable (install python-pam and the system PAM library)"
     from .tls import ca_bytes, ca_fingerprint, tls_ready
-    print(f"Amplifier Unified {__version__}")
+    print(f"Amplifier {__version__}")
     print(f"Configuration: {data_dir / 'config' / 'server.yaml'}")
     print(f"Private update command details (review before sharing): {data_dir / 'updates' / 'command-details'}")
     print("PAM:", pam_state)
@@ -471,7 +471,7 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         nonlocal timer
         if task_runner is not None:
             task_runner.phase("listening")
-        print(f"Amplifier Unified · listening on {', '.join(config['bind'])}, port {config['port']} ({scheme})\n"
+        print(f"Amplifier · listening on {', '.join(config['bind'])}, port {config['port']} ({scheme})\n"
               f"Workspace: {args.workspace}\nState: {data_dir}")
         if config['public_origins']:
             for origin in config['public_origins']:
@@ -762,7 +762,7 @@ def _open_background_service(args, data_dir):
     from .installation_health import status, display
     import subprocess
     try:
-        print('Starting Amplifier Unified in the background…', flush=True)
+        print('Starting Amplifier in the background…', flush=True)
         if service.managed(data_dir):
             service.command('start', data_dir)
         else:

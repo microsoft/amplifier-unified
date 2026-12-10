@@ -148,7 +148,7 @@ def render_setup_page(platform: Platform, certificate_available: bool, fingerpri
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Amplifier Unified secure setup</title>
+<title>Amplifier secure setup</title>
 <style>
 body {{ color: #17212b; font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f4f7f9; }}
 main {{ background: white; box-sizing: border-box; margin: 2rem auto; max-width: 52rem; padding: clamp(1rem, 4vw, 3rem); }}

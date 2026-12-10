@@ -44,7 +44,7 @@ _SCRYPT = "scrypt 15 8 1 "           # The start of a password's record: N = 2**
 # and the command also needs that installation's data folder. A full command
 # with both paths would put the Windows user name on a page that needs no
 # sign-in; that was decided against. macOS and Linux have no Start-menu entry.
-START_MENU = ("Open Amplifier from the Start menu: Amplifier Unified. "
+START_MENU = ("Open Amplifier from the Start menu: Amplifier. "
               "Amplifier then opens in your browser.")
 ON_THE_PC = "Open Amplifier again on the Windows PC that runs it."
 RUN_OPEN = "To open Amplifier, run this: amplifier-unified open."
