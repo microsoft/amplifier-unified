@@ -52,7 +52,10 @@ try{
  await expect(install).toBeEnabled();await expect(results).toBeVisible();
  await page.screenshot({path:out+'/runner-app-desktop.png'});
  await install.click();
- await expect(updates).toContainText('Waiting for work to finish');
+ // No work is running in this fixture, so the host's current status is the
+ // update itself and not a wait for work.
+ await expect(updates.getByRole('heading',{name:'Updating Amplifier',exact:true})).toBeVisible();
+ await expect(updates).toContainText('No work is running. Amplifier installs the update and restarts by itself.');
  await expect(install).toHaveCount(0);
  assert.deepEqual((await evidence()).calls.application,['stage']);
  assert.deepEqual((await evidence()).pending,runnerAttempt);
@@ -69,7 +72,7 @@ try{
  assert.deepEqual((await evidence()).calls.checks,['available']);
  assert.deepEqual((await evidence()).pending,runnerAttempt);
  assert.deepEqual(errors,[]);
- result.status='passed';result.checks={partialSuccess:true,namedFailure:true,noSecretOutput:true,reloadRetainsFailure:true,retryOnlyFailed:true,skipNoInstall:true,desktopAndNarrow:true,runnerWaitAllowsApp:true,runnerReceiptRetained:true,appIdleWaitRetained:true,refreshQueuesDuringObservation:true};
+ result.status='passed';result.checks={partialSuccess:true,namedFailure:true,noSecretOutput:true,reloadRetainsFailure:true,retryOnlyFailed:true,skipNoInstall:true,desktopAndNarrow:true,runnerWaitAllowsApp:true,runnerReceiptRetained:true,appStagedOnce:true,refreshQueuesDuringObservation:true};
 }catch(error){result.status='failed';result.error=String(error);if(page)await page.screenshot({path:out+'/failed.png'});throw error}
 finally{
  await browser?.close();fixture.kill('SIGTERM');
