@@ -119,7 +119,9 @@ async def test_history_tool_does_not_wait_for_unrelated_browser_history(
     native_session(workspace, 'browser-history')
     native_session(workspace, 'requested-history')
     app = app_factory(workspace=workspace)
-    await app.history.refresh()
+    # Discovery is bounded: both sessions are known before the contention starts.
+    await refresh_kind(app, 'browser-history', 'root')
+    await refresh_kind(app, 'requested-history', 'root')
     selected = app._session('browser-history', hydrate=False)
     caller = app._session('requested-history', hydrate=False)
     app.state['selectedSessionId'] = selected['id']
@@ -149,17 +151,26 @@ async def test_history_tool_does_not_wait_for_unrelated_browser_history(
         args = {'action': action}
         if action == 'read':
             args['session_id'] = caller['id']
-        query = asyncio.create_task(app.app_bridge('history', args, caller['id']))
-        done, _ = await asyncio.wait({query}, timeout=2)
-        assert query in done, 'History tool waited for an unrelated browser transcript'
-        result = query.result()
-        assert not refreshing.done()
-        if action == 'read':
-            assert [row['text'] for row in result['messages']] == [
-                'Saved CLI question', 'Saved CLI answer']
-        else:
-            assert {row['id'] for row in result['items']} == {
-                selected['id'], caller['id'], 'new-history'}
+        # One tool call advances one bounded discovery slice; it is not a
+        # complete scan. Repeat the actual call until its own refresh has
+        # discovered the new session. Each call returns while the browser
+        # read is held, and each answer is exact for what is known by then.
+        known = {selected['id'], caller['id']}
+        for _ in range(64):
+            query = asyncio.create_task(app.app_bridge('history', args, caller['id']))
+            done, _pending = await asyncio.wait({query}, timeout=2)
+            assert query in done, 'History tool waited for an unrelated browser transcript'
+            result = query.result()
+            assert not refreshing.done()
+            if app.directory.resolve('new-history') is not None:
+                known.add('new-history')
+            if action == 'read':
+                assert [row['text'] for row in result['messages']] == [
+                    'Saved CLI question', 'Saved CLI answer']
+            else:
+                assert {row['id'] for row in result['items']} == known
+            if 'new-history' in known:
+                break
         assert app.directory.resolve('new-history')['id'] == 'new-history'
         assert reads.count(selected['id']) == 1
         assert app.state['selectedSessionId'] == selected['id']
