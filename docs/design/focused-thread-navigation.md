@@ -1,6 +1,6 @@
 # Focused thread navigation
 
-Status: accepted design direction; implementation and paired qualification pending.
+Status: implemented in linked review candidates; focused isolated host/browser checks passed. See the [validation record](../validation/focused-thread-navigation.md) for exact source, corrections and limitations. Not released or deployed.
 
 The observable navigation promises belong to [work discovery](../shell/work-discovery.v1.md). This note explains the problem, UX, rollout, implementation sequence and verification approach. It does not claim that the feature has shipped.
 
