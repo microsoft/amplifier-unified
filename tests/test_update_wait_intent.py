@@ -239,14 +239,27 @@ async def test_publication_reuses_blockers_and_index_without_another_history_pas
         app.state['sessions'] = original
 
 
-async def test_derive_state_assesses_blockers_only_once(prepared, monkeypatch):
+@pytest.mark.parametrize('current_work', [False, True], ids=['idle', 'working'])
+async def test_derive_state_assesses_blockers_only_once(prepared, monkeypatch, current_work):
     from unittest.mock import Mock
-    manager = prepared.update_manager
-    blockers = Mock(return_value=[])
-    monkeypatch.setattr(manager, 'app_blockers', blockers)
+    from amplifier_web import update_blockers
+    app, manager = prepared, prepared.update_manager
+    session = app._session()
+    if current_work:
+        session['status'] = 'working'
+        app.runtime.workers[session['id']] = {'runtimeOwnerId': 'current'}
+    # Observe the shared assessment, including publication's reuse of it.
+    assessment = Mock(wraps=update_blockers.assess)
+    monkeypatch.setattr(update_blockers, 'assess', assessment)
     manager._derive_state()
-    blockers.assert_called_once_with()
-    assert prepared.state['updates']['updateAction']['canApply']
+    assessment.assert_called_once_with(app)
+    state = app.state['updates']
+    assert [(row['kind'], row.get('sessionId')) for row in state['blockers']] == (
+        [('conversation', session['id'])] if current_work else [])
+    action = state['updateAction']
+    assert action['canApply'] is (not current_work)
+    assert action['canWait'] is current_work
+    assert action['blockingWorkCount'] == int(current_work)
 
 
 async def test_wait_finishes_naturally_and_applying_target_is_not_actionable(prepared):
