@@ -61,6 +61,10 @@ def main():
     output = ROOT / 'output' / suite
     output.mkdir(parents=True, exist_ok=True)
     source = Path(os.environ.get('NATIVE_CANDIDATE_ROOT', str(ROOT))).resolve()
+    if suite == 'runtime-isolation-native':
+        # The source stamp requires a clean candidate. Harness logs belong to
+        # ROOT/output, never inside the separately checked-out product source.
+        assert os.environ.get('CANDIDATE_REF') and source != ROOT
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     assert root.parent == Path(os.environ['RUNNER_TEMP']).resolve() and not root.exists()
     root.mkdir(mode=0o700)
@@ -90,8 +94,28 @@ def main():
     # The selected app's lock owns its dependencies. No development/provider extras.
     run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
     dist = output / 'dist'
+    if suite == 'runtime-isolation-native':
+        # Real candidate provenance through the normal source owner. This is
+        # neither a version change nor a claim that the candidate is published.
+        version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
+        run([sys.executable, 'scripts/release.py', 'stage-source', '--version', version,
+             '--repository', 'microsoft/amplifier-unified', '--revision', selected['candidate']], cwd=source)
     run(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=source)
     wheel, = dist.glob('*.whl')
+    if suite == 'runtime-isolation-native':
+        # Ordinary copied-source snapshots include explicit untracked inputs.
+        # Transfer the one built wheel, not a second build from a Git-less copy.
+        inputs = source / 'native-test-inputs'
+        assert not inputs.exists()
+        inputs.mkdir()
+        copied = inputs / wheel.name
+        shutil.copyfile(wheel, copied)
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
+        record(inputs / 'candidate.json', {'revision': selected['candidate'],
+            'tree': selected['candidateTree'], 'version': version,
+            'wheel': {'name': wheel.name, 'sha256': digest, 'size': wheel.stat().st_size},
+            'published': False})
     packages = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(source / '.venv/bin/python')], text=True)
     requirements = output / 'requirements.txt'
     requirements.write_text('\n'.join(p for p in packages.splitlines() if not p.startswith(('#', '-e ', 'amplifier-unified'))) + '\n')

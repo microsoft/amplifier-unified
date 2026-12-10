@@ -57,6 +57,23 @@ def test_source_suite_uses_same_manual_hosted_runner_and_one_guest_case(suite, f
     assert suite not in [k for k in value['jobs'] if k != 'prepared-runtime-native']
 
 
+def test_isolation_candidate_is_stamped_once_and_copied_with_its_original_hash():
+    import ast
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "assert os.environ.get('CANDIDATE_REF') and source != ROOT" in driver
+    assert driver.index("'stage-source'") < driver.index("run(['uv', 'build'")
+    assert "hashlib.sha256(copied.read_bytes()).hexdigest() == digest" in driver
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
+    assert "selected['revision'] == contract['source']['sourceHead']" in probe
+    assert "archive.read(member) == (ROOT / member).read_bytes()" in probe
+    assert "runtime_input = public_manifest['composition']['runtimeInputSha256']" in probe
+    assert "expected_runtime_inputs=runtime_input" in probe
+    assert "consumer_updates.stage_candidate" in probe and "run=run" not in probe
+    assert "monkeypatch" not in probe
+    assert not any(isinstance(node, ast.Attribute) and node.attr == 'prefix'
+                   and isinstance(node.ctx, ast.Store) for node in ast.walk(ast.parse(probe)))
+
+
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):
     from native_cleanup_fixture import CheckoutGate
     from amplifier_web import environment_cleanup_execution as execution
