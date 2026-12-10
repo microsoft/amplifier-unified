@@ -3,7 +3,7 @@
 ## Update policy contract — accepted direction
 
 **Status:** user-directed product requirements, accepted November 9, 2026.
-This section owns the intended update behavior for Amplifier Unified, not a
+This section owns the intended update behavior for Amplifier, not a
 system-wide agent preference. It is not a claim that every requirement is
 implemented or qualified. The implementation descriptions below retain their
 existing evidence boundaries; in particular, shared dependency batches and host
@@ -75,7 +75,7 @@ owns integrated native lifecycle promises; the existing agent continuation
 owner remains responsible for pause/resume. These commitments introduce no
 second scheduler, operation database or checkpoint store.
 
-For example, if Unified is already current, two providers have newer commits on
+For example, if Amplifier is already current, two providers have newer commits on
 `main`, and one provider fails installation, Update must still adopt the other
 provider where compatible. It retains the failed provider's working version and
 reports the partial result. A session already using the older provider may

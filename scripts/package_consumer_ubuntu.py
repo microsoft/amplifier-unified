@@ -171,8 +171,9 @@ def compose(*, archive, archive_sha256, target, cache, output, desktop=None, des
             + (" Includes complete software for installation and repair without downloads.\n" if complete else
                " Downloads a compatible release over public HTTPS.\n")
             + " Keeps personal chats, settings and credentials outside package-owned files.\n"
-            " Run amplifier-setup\n"
-            " as your regular account after installing this package.\n")
+            + (" Open Amplifier from your applications to finish setup or repair.\n" if native else
+               " Run amplifier-setup\n"
+               " as your regular account after installing this package.\n"))
         # Native maintainer scripts load/remove only the native owner's AppArmor
         # profile. No service, trust, account or home setup runs under dpkg/root.
         for path in package.rglob("*"):
