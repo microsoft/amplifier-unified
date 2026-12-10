@@ -45,7 +45,7 @@ try:
     if not launch.is_file() or not os.access(launch, os.X_OK):
         raise ValueError()
 except (OSError, ValueError, KeyError, TypeError):
-    print('Terminal setup is incomplete. Finish setup from your Unified service before launching.', file=sys.stderr)
+    print('Terminal setup is incomplete. Finish setup from your Amplifier service before launching.', file=sys.stderr)
     raise SystemExit(1)
 os.execv(str(launch), [str(launch), *sys.argv[2:]])
 """
@@ -76,7 +76,7 @@ def create_terminal_command(root, environment):
 
 def create_shortcut(root, connection, server, identity):
     """Launch directly in Terminal, without typing into an interactive login shell."""
-    label = re.sub('[^A-Za-z0-9.-]', '-', urllib.parse.urlsplit(server).hostname or '')[:60] or 'Unified'
+    label = re.sub('[^A-Za-z0-9.-]', '-', urllib.parse.urlsplit(server).hostname or '')[:60] or 'Amplifier'
     if sys.platform == 'darwin':
         directory = Path.home() / 'Applications' if root == Path.home() / '.local/share/amplifier-terminal' else root
         shortcut = directory / f'Amplifier Terminal - {label} - {identity[:8]}.terminal'

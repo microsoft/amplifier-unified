@@ -874,7 +874,7 @@ class AppService:
             path = Path(__file__).parent / "static" / name
             if path.exists():
                 return path.read_text()
-        return "/* Amplifier Unified uses the app's bundled default styling. */"
+        return "/* Amplifier uses the app's bundled default styling. */"
 
     def _refresh_shared_preferences(self):
         from collections import OrderedDict
@@ -2725,7 +2725,7 @@ class AppService:
         if action.startswith('terminal.'):
             manager = getattr(self, 'terminal_setup', None)
             if manager is None:
-                raise AppError('Terminal setup is available through the running Unified service.', 503)
+                raise AppError('Terminal setup is available through the running Amplifier service.', 503)
             try:
                 return await manager.perform(action, args, command_id)
             except (ValueError, OSError, TimeoutError) as exc:

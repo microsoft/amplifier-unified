@@ -1,4 +1,4 @@
-"""Per-user service integration for Amplifier Unified."""
+"""Per-user service integration for Amplifier."""
 from __future__ import annotations
 
 import os
@@ -57,10 +57,10 @@ def _launchd_plist() -> dict:
         with launchd_path().open("rb") as stream:
             contents = plistlib.load(stream)
     except (OSError, plistlib.InvalidFileException) as error:
-        raise RuntimeError("Amplifier Unified's launch agent could not be read.") from error
+        raise RuntimeError("Amplifier's launch agent could not be read.") from error
     if (contents.get("Label") != LAUNCHD_LABEL
             or contents.get("AmplifierUnifiedMarker") != LAUNCHD_MARKER):
-        raise RuntimeError("Amplifier Unified's generated launch agent is not installed.")
+        raise RuntimeError("Amplifier's generated launch agent is not installed.")
     return contents
 
 
@@ -577,7 +577,7 @@ def command(name: str, data_dir: Path | None = None, *, expected_registration_sh
         return windows_service.command(name, data_dir)
     if sys.platform == "darwin":
         if not (managed_launchd(data_dir) if data_dir is not None else managed_launchd()):
-            raise RuntimeError("Amplifier Unified's generated launch agent is not installed.")
+            raise RuntimeError("Amplifier's generated launch agent is not installed.")
         uid = os.getuid()
         if name == "start":
             if _launchd_loaded(uid):
@@ -604,7 +604,7 @@ def command(name: str, data_dir: Path | None = None, *, expected_registration_sh
             raise ValueError(f"Unknown service command: {name}")
         return
     if not (managed_unit(data_dir) if data_dir is not None else managed_unit()):
-        raise RuntimeError("Amplifier Unified's generated service is not installed.")
+        raise RuntimeError("Amplifier's generated service is not installed.")
     if name in {"start", "stop", "restart"}:
         prepare_managed_shutdown(data_dir)
     if checked is not None and registration(data_dir) != (checked[0], checked[2]):

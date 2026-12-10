@@ -729,7 +729,7 @@ def command(name: str, data_dir=None):
         from .windows_task_runtime import read_log
         _, spec = _read(data_dir)
         if spec is None:
-            raise WindowsServiceError("Amplifier Unified's owner-logon task is not installed.")
+            raise WindowsServiceError("Amplifier's owner-logon task is not installed.")
         try:
             print(read_log(spec), end="")
         except FileNotFoundError:
@@ -737,7 +737,7 @@ def command(name: str, data_dir=None):
         return
     value, spec = _read(data_dir)
     if spec is None:
-        raise WindowsServiceError("Amplifier Unified's owner-logon task is not installed.")
+        raise WindowsServiceError("Amplifier's owner-logon task is not installed.")
     if name in {"stop", "restart"}:
         value = _stop(value, spec)
     if name in {"start", "restart"}:
