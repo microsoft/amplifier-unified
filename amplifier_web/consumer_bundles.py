@@ -26,6 +26,19 @@ MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_FILES = 200_000
 
 
+def _io_path(path):
+    """Use Windows' long-path form only for I/O, never payload identities."""
+    path = Path(path)
+    if os.name != "nt":
+        return path
+    value = str(path.absolute())
+    if value.startswith("\\\\?\\"):
+        return path
+    if value.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + value[2:])
+    return Path("\\\\?\\" + value)
+
+
 def _object(pairs):
     result = {}
     for key, value in pairs:
@@ -49,7 +62,7 @@ def _path(value):
 
 
 def _regular(path):
-    info = path.lstat()
+    info = _io_path(path).lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("Bundle members must be regular, unlinked files")
     return info
@@ -57,7 +70,7 @@ def _regular(path):
 
 def _digest(path, *, check_cancelled=None):
     _regular(path)
-    with path.open("rb") as stream:
+    with _io_path(path).open("rb") as stream:
         if check_cancelled is None:
             return hashlib.file_digest(stream, "sha256").hexdigest()
         digest = hashlib.sha256()
@@ -98,12 +111,12 @@ def repair_snapshot(folder, *, expected_sha256, target):
     changed; links, hardlinks and unlisted files remain refused.
     """
     folder = Path(folder)
-    if folder.is_symlink() or not folder.is_dir():
+    if _io_path(folder).is_symlink() or not _io_path(folder).is_dir():
         raise ValueError("The previous payload is not an owned directory.")
     manifest = folder / MANIFEST
     if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
         raise ValueError("The previous payload manifest exceeds its bound.")
-    raw = manifest.read_bytes()
+    raw = _io_path(manifest).read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("The previous payload manifest changed.")
     value = json.loads(raw, object_pairs_hook=_object)
@@ -131,19 +144,21 @@ def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelle
 
 
 def _members(folder, wanted):
-    for directory, dirs, names in os.walk(folder, followlinks=False):
+    folder = Path(folder)
+    root = _io_path(folder)
+    for directory, dirs, names in os.walk(root, followlinks=False):
         for name in dirs:
             if (Path(directory) / name).is_symlink():
                 raise ValueError("Bundle cannot contain directory links")
         for name in names:
             path = Path(directory) / name
-            relative = path.relative_to(folder).as_posix()
+            relative = path.relative_to(root).as_posix()
             if relative == MANIFEST:
                 continue
             entry = wanted.get(relative)
             if entry is None:
                 raise ValueError("Bundle contains an unlisted file")
-            yield relative, path, entry
+            yield relative, folder / relative, entry
 
 
 def _verify_member(path, entry, *, check_cancelled=None):
@@ -192,12 +207,12 @@ def _verify_members(folder, wanted, *, check_cancelled=None):
 def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(), check_cancelled=None):
     """Internal recovery check of exact extra facts; public validation stays strict."""
     folder = Path(folder).absolute()
-    if folder.is_symlink() or not folder.is_dir():
+    if _io_path(folder).is_symlink() or not _io_path(folder).is_dir():
         raise ValueError("Bundle must be a real directory")
     manifest = folder / MANIFEST
     if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
         raise ValueError("Bundle manifest is too large")
-    raw = manifest.read_bytes()
+    raw = _io_path(manifest).read_bytes()
     if expected_sha256 is not None:
         if not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256):
             raise ValueError("Invalid selected bundle digest")
@@ -258,13 +273,13 @@ def _stage_directory(path, root):
     if path == root:
         return
     try:
-        path.mkdir(mode=0o700)
+        _io_path(path).mkdir(mode=0o700)
     except FileNotFoundError:
         # mkdir(parents=True) does not apply its mode to intermediate parents.
         _stage_directory(path.parent, root)
-        path.mkdir(mode=0o700)
+        _io_path(path).mkdir(mode=0o700)
     except FileExistsError:
-        if not path.is_dir() or path.is_symlink():
+        if not _io_path(path).is_dir() or _io_path(path).is_symlink():
             raise
 
 
@@ -276,23 +291,23 @@ def stage_bundle(source, destination, *, expected_sha256, target):
     source, destination = Path(source).absolute(), Path(destination).absolute()
     if destination == source or source in destination.parents:
         raise ValueError("Staging destination cannot be inside the source bundle")
-    if destination.parent.resolve() != destination.parent:
+    if _io_path(destination.parent).resolve() != _io_path(destination.parent):
         raise ValueError("Staging parent cannot contain links")
-    destination.mkdir(mode=0o700)  # No existing directory is ever reused or removed.
+    _io_path(destination).mkdir(mode=0o700)  # No existing directory is ever reused or removed.
     try:
         for entry in value["files"]:
             relative = _path(entry["path"])
             output = destination / relative
             _stage_directory(output.parent, destination)
-            with (source / relative).open("rb") as incoming, output.open("xb") as outgoing:
+            with _io_path(source / relative).open("rb") as incoming, _io_path(output).open("xb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
-            output.chmod(entry["mode"])
-        with (destination / MANIFEST).open("xb") as output:
-            output.write((source / MANIFEST).read_bytes())
+            _io_path(output).chmod(entry["mode"])
+        with _io_path(destination / MANIFEST).open("xb") as output:
+            output.write(_io_path(source / MANIFEST).read_bytes())
         # Detect source changes during copying before giving a caller the stage.
         validate_bundle(destination, expected_sha256=expected_sha256, target=target)
     except BaseException:
-        shutil.rmtree(destination)
+        shutil.rmtree(_io_path(destination))
         raise
     return {"schema_version": 1, "status": "staged", "version": value["version"],
             "source": value["source"], "target": target, "manifest_sha256": expected_sha256,
@@ -309,7 +324,7 @@ def _selected_archive(archive, *, expected_archive_sha256, expected_sha256, targ
             raise ValueError("Archive staging requires both selected release digests")
     if _digest(archive, check_cancelled=check_cancelled) != expected_archive_sha256:
         raise ValueError("Host archive differs from the selected release")
-    with zipfile.ZipFile(archive) as package:
+    with zipfile.ZipFile(_io_path(archive)) as package:
         entries = package.infolist()
         if len(entries) > MAX_FILES + 1 or sum(i.file_size for i in entries) > 8 * 1024**3:
             raise ValueError("Host archive exceeds its unpacking limit")
@@ -387,20 +402,20 @@ def _extract_archive(archive, destination, *, expected_archive_sha256, expected_
     with _selected_archive(archive, expected_archive_sha256=expected_archive_sha256,
                            expected_sha256=expected_sha256, target=target,
                            check_cancelled=check_cancelled) as (package, value, wanted):
-        if destination.parent.resolve() != destination.parent:
+        if _io_path(destination.parent).resolve() != _io_path(destination.parent):
             raise ValueError("Staging parent cannot contain links")
-        destination.mkdir(mode=0o700)
+        _io_path(destination).mkdir(mode=0o700)
         try:
             for info in package.infolist():
                 if check_cancelled is not None:
                     check_cancelled()
                 path = destination / _path(info.filename)
                 _stage_directory(path.parent, destination)
-                with package.open(info) as incoming, path.open("xb") as outgoing:
+                with package.open(info) as incoming, _io_path(path).open("xb") as outgoing:
                     _copy_member(incoming, outgoing, info.file_size, check_cancelled=check_cancelled)
-                path.chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])
+                _io_path(path).chmod(0o644 if info.filename == MANIFEST else wanted[info.filename]["mode"])
         except BaseException:
-            shutil.rmtree(destination)
+            shutil.rmtree(_io_path(destination))
             raise
     return value
 
@@ -415,7 +430,7 @@ def stage_archive(archive, destination, *, expected_archive_sha256, expected_sha
         checked = validate_bundle(destination, expected_sha256=expected_sha256, target=target,
                                   check_cancelled=check_cancelled)
     except BaseException:
-        shutil.rmtree(destination)
+        shutil.rmtree(_io_path(destination))
         raise
     return {"schema_version": 1, "status": "staged", "version": checked["version"],
             "source": checked["source"], "target": target, "manifest_sha256": expected_sha256,

@@ -44,7 +44,11 @@ Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
 #endif
 
 [Code]
-var SetupFailed: Boolean;
+var
+  SetupFailed: Boolean;
+#ifdef HostArchiveSHA256
+  IncludedHostFolder: String;
+#endif
 
 function GetLongPathNameW(ShortPath, LongPath: String; BufferSize: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
@@ -194,7 +198,15 @@ begin
     RaiseException('Setup needs a new folder for its included software.');
   if not ForceDirectories(HostFolder) then
     RaiseException('Setup could not prepare its included software folder.');
-  ExtractArchive(HostArchive, HostFolder, '', True, nil);
+  // Only filesystem access uses the extended spelling. The ordinary source
+  // paths still go to the backend, which owns identity and payload validation.
+  // No machine-wide long-path policy or shorter temporary root is required.
+  HostFolder := SetupSourcePath('included-host');
+  if Copy(HostFolder, 1, 2) = '\\' then
+    IncludedHostFolder := '\\?\UNC\' + Copy(HostFolder, 3, Length(HostFolder) - 2)
+  else
+    IncludedHostFolder := '\\?\' + HostFolder;
+  ExtractArchive(HostArchive, IncludedHostFolder, '', True, nil);
 end;
 #else
 var ArchiveFolder, TarFile: String; Entry: TFindRec;
@@ -213,6 +225,19 @@ begin
     FindClose(Entry);
   end;
   ExtractArchive(TarFile, ExpandConstant('{tmp}'), '', True, nil);
+end;
+#endif
+
+#ifdef HostArchiveSHA256
+procedure DeinitializeSetup;
+var Removed: Boolean;
+begin
+  if IncludedHostFolder = '' then Exit;
+  // Inno's normal temporary-directory cleanup uses an ordinary path. Remove
+  // only this invocation's newly created payload with the same long-path form
+  // used to extract it, including after a partial extraction failure.
+  Removed := DelTree(IncludedHostFolder, True, True, True);
+  Log('AmplifierSetupCleanup|included-host|' + IntToStr(Ord(Removed)));
 end;
 #endif
 

@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import threading
 import zipfile
@@ -32,6 +33,8 @@ def test_stage_preserves_exact_bundle_and_never_runs_an_installer(tmp_path, monk
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("must not execute"))
     result = bundles.stage_bundle(source, tmp_path / "stage", expected_sha256=digest, target=value["target"])
     assert result["status"] == "staged"
+    assert result["directory"] == str((tmp_path / "stage").absolute())
+    assert result["python"] == str((tmp_path / "stage" / value["python"]).absolute())
     assert bundles.validate_bundle(tmp_path / "stage", expected_sha256=digest) == value
     assert (source / "bundle.json").read_bytes() == (tmp_path / "stage/bundle.json").read_bytes()
 
@@ -76,6 +79,28 @@ def test_existing_destination_unchanged(tmp_path):
     with pytest.raises(FileExistsError):
         bundles.stage_bundle(source, destination, expected_sha256=digest, target=value["target"])
     assert (destination / "keep").read_text() == "existing installation"
+
+
+@pytest.mark.parametrize("kind", ["bundle", "archive"])
+def test_staging_parent_link_is_refused_before_creating_a_stage(tmp_path, kind):
+    source, value, digest = fixture_bundle(tmp_path)
+    parent, link = tmp_path / "real-parent", tmp_path / "linked-parent"
+    parent.mkdir()
+    try:
+        link.symlink_to(parent, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem does not permit fixture directory links")
+    archive = tmp_path / "host.zip"
+    archive_hash = archive_bundle(source, archive)
+    with pytest.raises(ValueError, match="parent cannot contain links"):
+        if kind == "bundle":
+            bundles.stage_bundle(source, link / "stage", expected_sha256=digest, target=value["target"])
+        else:
+            bundles.stage_archive(archive, link / "stage", expected_archive_sha256=archive_hash,
+                                  expected_sha256=digest, target=value["target"])
+    assert list(parent.iterdir()) == []
+    assert link.is_symlink()
+    assert bundles.validate_bundle(source, expected_sha256=digest) == value
 
 
 def test_source_changed_during_copy_removes_only_new_stage(tmp_path, monkeypatch):
@@ -156,7 +181,113 @@ def test_sealed_archive_stages_identical_payload_without_executing(tmp_path):
     result = bundles.stage_archive(archive, tmp_path / "stage", expected_archive_sha256=archive_hash,
                                   expected_sha256=digest, target=value["target"])
     assert result["archive_sha256"] == archive_hash
+    assert result["directory"] == str((tmp_path / "stage").absolute())
+    assert result["python"] == str((tmp_path / "stage" / value["python"]).absolute())
     assert bundles.validate_bundle(tmp_path / "stage", expected_sha256=digest) == value
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Real Windows long-path I/O requires native Windows")
+def test_long_paths_off_archive_copy_verification_and_failed_stage_cleanup(tmp_path, monkeypatch):
+    # Establish the native limit in this process, without changing its machine's
+    # policy. The ordinary Windows path-length runner can require this control.
+    root = tmp_path / "owned-bundle-long-paths"
+    parent = root
+    while len(str(parent)) < 280:
+        parent /= "nested-bundle-inputs"
+
+    def native(path):
+        # Independent fixture setup/teardown, never passed to the product API.
+        return Path("\\\\?\\" + str(path))
+
+    native(parent).mkdir(parents=True)
+    try:
+        control = parent / "control.bin"
+        native(control).write_bytes(b"owned path-limit control")
+        try:
+            control.read_bytes()
+        except OSError as error:
+            assert error.winerror in (3, 206) or error.errno == 2, error
+        else:
+            reason = "This Windows process accepts ordinary paths over 260 characters"
+            if os.environ.get("AMPLIFIER_REQUIRE_LONG_PATHS_OFF") == "1":
+                pytest.fail(reason)
+            pytest.skip(reason)
+
+        member = "runtime/sources/" + "nested-package/" * 10 + "value.bin"
+        bodies = {"python/python.exe": b"fixture interpreter, never invoked", member: b"exact long member"}
+        value = {"schema_version": 1, "product": "amplifier-unified", "version": "0.134.0",
+                 "source": "a" * 40, "target": "windows-x86_64", "python": "python/python.exe",
+                 "files": [{"path": name, "sha256": hashlib.sha256(body).hexdigest(),
+                            "size": len(body), "mode": 0o644} for name, body in bodies.items()]}
+        raw = json.dumps(value).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+
+        def archive(name, *, damaged=False):
+            path = parent / name
+            with zipfile.ZipFile(native(path), "w") as package:
+                package.writestr(bundles.MANIFEST, raw)
+                for name, body in bodies.items():
+                    package.writestr(name, b"!" + body[1:] if damaged and name == member else body)
+            return path, hashlib.sha256(native(path).read_bytes()).hexdigest()
+
+        sealed, sealed_hash = archive("source.zip")
+        source, copied = parent / "extracted", parent / "copied"
+        result = bundles.stage_archive(sealed, source, expected_archive_sha256=sealed_hash,
+                                      expected_sha256=digest, target=value["target"])
+        assert result["directory"] == str(source)
+        assert result["python"] == str(source / value["python"])
+        assert bundles.validate_archive(sealed, expected_archive_sha256=sealed_hash,
+                                        expected_sha256=digest, target=value["target"]) == value
+        assert bundles.validate_bundle(source, expected_sha256=digest) == value
+        assert bundles.manifest_digest(source) == digest
+        before = bundles.repair_snapshot(source, expected_sha256=digest, target=value["target"])
+        result = bundles.stage_bundle(source, copied, expected_sha256=digest, target=value["target"])
+        assert result["directory"] == str(copied)
+        assert result["python"] == str(copied / value["python"])
+        assert native(copied / member).read_bytes() == bodies[member]
+        assert bundles.validate_bundle(copied, expected_sha256=digest) == value
+        with pytest.raises(FileExistsError):
+            bundles.stage_bundle(source, copied, expected_sha256=digest, target=value["target"])
+
+        damaged, damaged_hash = archive("damaged.zip", damaged=True)
+        failed_verify = parent / "failed-verification"
+        with pytest.raises(ValueError, match="differs from its release inventory"):
+            bundles.stage_archive(damaged, failed_verify, expected_archive_sha256=damaged_hash,
+                                  expected_sha256=digest, target=value["target"])
+        assert not native(failed_verify).exists()
+
+        failed_extract = parent / "cancelled-extraction"
+
+        def cancel_after_long_file_created():
+            if native(failed_extract / member).is_file():
+                raise InterruptedError("cancel after creating the long member")
+
+        with pytest.raises(InterruptedError, match="long member"):
+            bundles.stage_archive(sealed, failed_extract, expected_archive_sha256=sealed_hash,
+                                  expected_sha256=digest, target=value["target"],
+                                  check_cancelled=cancel_after_long_file_created)
+        assert not native(failed_extract).exists()
+
+        failed_copy = parent / "failed-copy"
+        copy = shutil.copyfileobj
+
+        def corrupt_copy(incoming, outgoing, **kwargs):
+            copy(incoming, outgoing, **kwargs)
+            if str(outgoing.name).endswith("value.bin"):
+                outgoing.write(b"changed during copy")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bundles.shutil, "copyfileobj", corrupt_copy)
+            with pytest.raises(ValueError, match="differs from its release inventory"):
+                bundles.stage_bundle(source, failed_copy, expected_sha256=digest, target=value["target"])
+        assert not native(failed_copy).exists()
+        assert bundles.repair_snapshot(source, expected_sha256=digest, target=value["target"]) == before
+        assert bundles.repair_snapshot(copied, expected_sha256=digest, target=value["target"]) == before
+        assert hashlib.sha256(native(sealed).read_bytes()).hexdigest() == sealed_hash
+        assert native(control).read_bytes() == b"owned path-limit control"
+    finally:
+        shutil.rmtree(native(root))
+        assert not root.exists()
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -349,7 +480,7 @@ def test_member_failure_waits_for_second_reader_and_preserves_first_error(tmp_pa
     # Fixed traversal makes the refusal order observable, independent of the
     # filesystem's enumeration order. The third member must never be started.
     wanted = {name: {} for name in ("first", "second", "third")}
-    monkeypatch.setattr(bundles.os, "walk", lambda *a, **k: [(str(source), [], list(wanted))])
+    monkeypatch.setattr(bundles.os, "walk", lambda folder, **k: [(str(folder), [], list(wanted))])
     second_started, first_failed = threading.Event(), threading.Event()
     release_second, finished = threading.Event(), threading.Event()
     starts, errors = [], []
@@ -392,7 +523,7 @@ def test_member_failure_waits_for_second_reader_and_preserves_first_error(tmp_pa
 @pytest.mark.parametrize("reader_fails", [False, True])
 def test_traversal_failure_settles_earlier_read_and_keeps_serial_error_order(tmp_path, monkeypatch, reader_fails):
     source, _, _ = fixture_bundle(tmp_path)
-    monkeypatch.setattr(bundles.os, "walk", lambda *a, **k: [(str(source), [], ["first", "unlisted"])])
+    monkeypatch.setattr(bundles.os, "walk", lambda folder, **k: [(str(folder), [], ["first", "unlisted"])])
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     errors = []
 
@@ -475,7 +606,7 @@ def test_checked_hash_stops_at_a_chunk_boundary_and_closes_its_input(
 
     def checked_open(current, *args, **kwargs):
         stream = original_open(current, *args, **kwargs)
-        return Reader(stream) if current == path else stream
+        return Reader(stream) if current == bundles._io_path(path) else stream
 
     def check_cancelled():
         if cancelled.is_set():
@@ -556,6 +687,7 @@ def test_archive_cancellation_joins_real_readers_before_waiting_for_owned_cleanu
     kept.write_bytes(b"unrelated installation")
     first, second = destination / value["python"], destination / "second"
     started = {first: threading.Event(), second: threading.Event()}
+    opened_paths = {bundles._io_path(path): path for path in started}
     releases = {first: threading.Event(), second: threading.Event()}
     first_read_finished, cleanup_started = threading.Event(), threading.Event()
     release_cleanup, finished, cancelled = threading.Event(), threading.Event(), threading.Event()
@@ -586,7 +718,7 @@ def test_archive_cancellation_joins_real_readers_before_waiting_for_owned_cleanu
 
     def checked_open(path, *args, **kwargs):
         stream = original_open(path, *args, **kwargs)
-        return Reader(path, stream) if path in started and args == ("rb",) else stream
+        return Reader(opened_paths[path], stream) if path in opened_paths and args == ("rb",) else stream
 
     def ordered_members(folder, wanted):
         if folder == destination:
@@ -600,9 +732,9 @@ def test_archive_cancellation_joins_real_readers_before_waiting_for_owned_cleanu
             raise InterruptedError("preparation cancelled")
 
     def remove(path):
-        assert path == destination
+        assert path == bundles._io_path(destination)
         assert len(opened) == 2 and all(stream.closed for _, stream in opened)
-        cleaned.append(path)
+        cleaned.append(destination)
         cleanup_started.set()
         assert release_cleanup.wait(10), "test did not release its owned cleanup"
         if outcome == "cleanup-error":
