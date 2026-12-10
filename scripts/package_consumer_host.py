@@ -224,6 +224,75 @@ def native_dependency_audit(payload, python, target):
     return None
 
 
+def sandbox_engine_selection(app_wheel):
+    """Read exact selected bytes before acquiring or building native engines."""
+    from amplifier_web import consumer_composition as composition
+    with zipfile.ZipFile(app_wheel) as package:
+        name = composition.SANDBOX_SELECTION
+        if name not in package.namelist():
+            return None
+        if package.namelist().count(name) != 1 or package.getinfo(name).file_size > 128 * 1024:
+            raise ValueError('Application needs one bounded Sandbox engine selection')
+        content = package.read(name)
+    selected = json.loads(content)
+    if (not isinstance(selected, dict) or selected.get('schemaVersion') != 1
+            or selected.get('kind') != 'amplifier-included-sandbox-engines'
+            or selected.get('targets') != ['linux-aarch64', 'linux-x86_64', 'darwin-aarch64', 'darwin-x86_64']):
+        raise ValueError('Invalid application Sandbox engine selection')
+    return content
+
+
+def capture_sandbox_engines(app_wheel, prefix, receipt, payload, target):
+    """Capture verified producer output selected by the original app wheel."""
+    from amplifier_web import consumer_composition as composition
+    from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES, _regular
+    content = sandbox_engine_selection(app_wheel)
+    if content is None:
+        if prefix is not None or receipt is not None:
+            raise ValueError('The original application does not select Sandbox engines')
+        return None
+    selected = json.loads(content)
+    binding = {'selectionSha256': hashlib.sha256(content).hexdigest(), 'path': None}
+    if target.startswith('windows-'):
+        if prefix is not None or receipt is not None:
+            raise ValueError('Windows uses its native Sandbox capability')
+        return binding
+    if target not in selected['targets'] or prefix is None or receipt is None:
+        raise ValueError('Supply the selected Sandbox engine prefix and its original build receipt')
+    prefix, receipt = Path(prefix).absolute(), Path(receipt).absolute()
+    if prefix.is_symlink() or not prefix.is_dir() or _regular(receipt).st_size > MAX_MANIFEST_BYTES:
+        raise ValueError('Sandbox engine build inputs are unavailable')
+    with receipt.open('rb') as stream:
+        raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError('Sandbox build receipt exceeds its bound')
+    proof = json.loads(raw)
+    rows = inventory(prefix)
+    expected = [{'path': row['path'], 'sha256': row['sha256'], 'bytes': row['size'],
+                 'executable': row['mode'] == 0o755} for row in rows]
+    sources = [{key: row[key] for key in ('name', 'version', 'url')} | {'archiveSha256': row['sha256']}
+               for row in selected['sources'] if target.split('-')[0] in row['platforms']]
+    observed = [{key: row.get(key) for key in ('name', 'version', 'url', 'archiveSha256')}
+                for row in proof.get('sources', [])]
+    if (proof.get('schemaVersion') != 1 or proof.get('status') != 'built' or proof.get('target') != target
+            or proof.get('selectionSha256') != binding['selectionSha256']
+            or proof.get('inventory') != expected or sources != observed
+            or not composition._sha(proof.get('producerSha256'))):
+        raise ValueError('Sandbox engine build differs from the application selection or original files')
+    destination = payload / composition.SANDBOX_PREFIX
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(prefix, destination)
+    if (inventory(destination) != rows or inventory(prefix) != rows
+            or _regular(receipt).st_size != len(raw) or digest(receipt) != hashlib.sha256(raw).hexdigest()):
+        raise ValueError('Sandbox engine inputs changed during capture')
+    receipt_path = payload / composition.SANDBOX_RECEIPT
+    receipt_path.write_bytes(raw)
+    receipt_path.chmod(0o644)
+    return {**binding, 'path': composition.SANDBOX_PREFIX,
+            'receipt': {'path': composition.SANDBOX_RECEIPT,
+                        'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}}
+
+
 def check_closure(wheels: dict[str, Wheel], roots: list[Requirement], bindings: dict,
                   environment: dict[str, str], python_version: str) -> list[dict]:
     """Validate active dependencies/extras without resolving URLs or executing code."""
@@ -330,7 +399,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           features: list[str] | None = None, mac_signing_identity: str | None = None,
           native_prerequisites: Path | None = None,
           composition_application: Path | None = None, runtime_output: Path | None = None,
-          windows_bootstrap: bool = False, reach_archive: Path | None = None) -> dict:
+          windows_bootstrap: bool = False, reach_archive: Path | None = None,
+          sandbox_engine_prefix: Path | None = None, sandbox_engine_receipt: Path | None = None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -405,6 +475,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         payload = work / "payload"
         payload.mkdir()
         reach = capture_reach(wheels[app.name].path, reach_archive, payload, target)
+        sandbox_engines = capture_sandbox_engines(wheels[app.name].path, sandbox_engine_prefix,
+                                                  sandbox_engine_receipt, payload, target)
         prerequisite_receipt = None
         if native_prerequisites is not None:
             from prepare_consumer_native_prerequisites import capture
@@ -479,6 +551,10 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
             manifest["build_inputs"]["windows_bootstrap"] = windows_setup
         if reach is not None:
             manifest["build_inputs"]["reach"] = reach
+        if sandbox_engines is not None:
+            manifest['build_inputs']['sandbox_engines'] = sandbox_engines
+            from amplifier_web.consumer_composition import sandbox_engines as validate_engines
+            validate_engines(manifest, sandbox_engines['selectionSha256'])
         if runtime_descriptor is not None:
             runtime_descriptor["local_roots"] = ["python/Lib/site-packages" if target.startswith("windows-")
                                                  else "python/lib/python3.13/site-packages"]
@@ -509,6 +585,10 @@ def main() -> None:
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
     parser.add_argument("--reach-archive", type=Path,
                         help="Exact selected frozen caller archive, already acquired by the build producer")
+    parser.add_argument('--sandbox-engine-prefix', type=Path,
+                        help='Exact native engine output from the included-engine producer')
+    parser.add_argument('--sandbox-engine-receipt', type=Path,
+                        help='Original source/compiler/file receipt for that engine prefix')
     parser.add_argument("--mac-signing-identity",
                         help="Sign native runtime before inventory; '-' is explicitly ad-hoc candidate signing")
     parser.add_argument("--native-prerequisites", type=Path,

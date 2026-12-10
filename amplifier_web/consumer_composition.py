@@ -27,6 +27,9 @@ from . import consumer_bundles as bundles
 APPLICATION = "application.json"
 REACH_SELECTION = "amplifier_web/component_delivery/reach.json"
 REACH_ARCHIVE = "runtime/reach/package"
+SANDBOX_SELECTION = "amplifier_web/component_delivery/sandbox-engines.json"
+SANDBOX_PREFIX = "runtime/sandbox"
+SANDBOX_RECEIPT = "runtime/sandbox-build.json"
 REACH_PLATFORMS = {
     "darwin-aarch64": "macos-arm64", "darwin-x86_64": "macos-x86_64",
     "windows-aarch64": "windows-arm64", "windows-x86_64": "windows-x86_64",
@@ -130,13 +133,15 @@ def site_packages(target):
     return "python/Lib/site-packages" if target.startswith("windows-") else "python/lib/python3.13/site-packages"
 
 
-def _contract(metadata, worker, reach=None):
+def _contract(metadata, worker, reach=None, sandbox=None):
     value = {"requiresPython": metadata.get("Requires-Python", ""),
             "requiresDist": sorted(metadata.get_all("Requires-Dist", [])),
             "providesExtra": sorted(metadata.get_all("Provides-Extra", [])),
             "workerSha256": hashlib.sha256(worker).hexdigest()}
     if reach is not None:
         value["reachSelectionSha256"] = hashlib.sha256(reach).hexdigest()
+    if sandbox is not None:
+        value["sandboxEnginesSelectionSha256"] = hashlib.sha256(sandbox).hexdigest()
     return value
 
 
@@ -145,13 +150,44 @@ def _validate_contract(value):
     # Immutable original app/runtime pairs retain their original meaning. A
     # Reach-complete app adds an explicit requirement; old bootstrap readers
     # refuse it, rather than silently treating a Python-only runtime as complete.
-    if (not isinstance(value, dict) or set(value) not in (original, original | {"reachSelectionSha256"})
+    additions = {"reachSelectionSha256", "sandboxEnginesSelectionSha256"}
+    if (not isinstance(value, dict) or not original <= set(value) <= original | additions
             or not isinstance(value["requiresPython"], str) or not _sha(value["workerSha256"])
-            or ("reachSelectionSha256" in value and not _sha(value["reachSelectionSha256"]))
+            or any(not _sha(value[key]) for key in additions & value.keys())
             or any(not isinstance(value[name], list) or any(not isinstance(item, str) for item in value[name])
                    or value[name] != sorted(value[name]) for name in ("requiresDist", "providesExtra"))):
         raise ValueError("Invalid application dependency contract")
     return value
+
+
+def sandbox_engines(manifest, selection_sha256, *, files=None):
+    """An engine requirement belongs to the ordinary immutable runtime closure."""
+    record = manifest.get('build_inputs', {}).get('sandbox_engines')
+    windows = manifest.get('target', '').startswith('windows-')
+    fields = {'path', 'selectionSha256'} | (set() if windows else {'receipt'})
+    if (not isinstance(record, dict) or set(record) != fields
+            or not _sha(selection_sha256) or record['selectionSha256'] != selection_sha256
+            or record['path'] != (None if windows else SANDBOX_PREFIX)):
+        raise ValueError("Runtime does not contain the application's selected Sandbox engines")
+    if files is None:
+        files = _inventory(manifest.get('files'), target=manifest.get('target'), reserved=(bundles.MANIFEST,))
+    if windows:
+        if any(name.startswith(SANDBOX_PREFIX + '/') or name == SANDBOX_RECEIPT for name in files):
+            raise ValueError('Windows uses its native Sandbox capability, not POSIX engines')
+        return record
+    receipt = record['receipt']
+    if (not isinstance(receipt, dict) or set(receipt) != {'path', 'sha256', 'size'}
+            or receipt['path'] != SANDBOX_RECEIPT or not _sha(receipt['sha256'])
+            or type(receipt['size']) is not int or not 0 < receipt['size'] <= bundles.MAX_MANIFEST_BYTES
+            or files.get(SANDBOX_RECEIPT) != {**receipt, 'mode': 0o644}):
+        raise ValueError('Sandbox build receipt differs from the runtime inventory')
+    system = 'qemu-system-aarch64' if manifest['target'].endswith('-aarch64') else 'qemu-system-x86_64'
+    for name in (system, 'qemu-img', 'xorriso'):
+        if files.get(SANDBOX_PREFIX + '/bin/' + name, {}).get('mode') != 0o755:
+            raise ValueError('Sandbox runtime omits a required engine executable')
+    if not any(name.startswith(SANDBOX_PREFIX + '/share/qemu/') for name in files):
+        raise ValueError('Sandbox runtime omits its engine data')
+    return record
 
 
 def reach_archive(manifest, selection_sha256):
@@ -194,6 +230,11 @@ def application_descriptor(value):
         if (reach is None or reach["size"] > 128 * 1024
                 or reach["sha256"] != value["contract"]["reachSelectionSha256"]):
             raise ValueError("Application dependency contract differs from its Reach selection")
+    if 'sandboxEnginesSelectionSha256' in value['contract']:
+        selected = files.get(SANDBOX_SELECTION)
+        if (selected is None or selected['size'] > 128 * 1024
+                or selected['sha256'] != value['contract']['sandboxEnginesSelectionSha256']):
+            raise ValueError('Application dependency contract differs from its Sandbox selection')
     return value
 
 
@@ -231,10 +272,13 @@ def _application_archive(path):
             if REACH_SELECTION not in wanted or wanted[REACH_SELECTION]["size"] > 128 * 1024:
                 raise ValueError("Application archive lacks its bounded Reach selection")
             reach = package.read(REACH_SELECTION)
+        sandbox = None
+        if 'sandboxEnginesSelectionSha256' in value['contract']:
+            sandbox = package.read(SANDBOX_SELECTION)
         metadata = BytesParser().parsebytes(package.read(metadata_name))
         if (metadata.get("Name", "").replace("_", "-").lower() != "amplifier-unified"
                 or metadata.get("Version") != value["version"]
-                or _contract(metadata, package.read(worker_name), reach) != value["contract"]
+                or _contract(metadata, package.read(worker_name), reach, sandbox) != value["contract"]
                 or json.loads(package.read(stamp_name), object_pairs_hook=bundles._object) != {
                     "schema": 1, "repository": "microsoft/amplifier-unified",
                     "version": value["version"], "revision": value["revision"]}
@@ -266,11 +310,13 @@ def runtime_descriptor(value):
             or descriptor.get("kind") != "amplifier-runtime"):
         raise ValueError("Selected archive is not a reusable runtime")
     contract = _validate_contract(descriptor["applicationContract"])
+    files = _inventory(value.get("files"), target=value.get("target"), reserved=(bundles.MANIFEST,))
     if "reachSelectionSha256" in contract:
         reach_archive(value, contract["reachSelectionSha256"])
+    if 'sandboxEnginesSelectionSha256' in contract:
+        sandbox_engines(value, contract['sandboxEnginesSelectionSha256'], files=files)
     if descriptor["applicationVersion"] is not None and descriptor["applicationVersion"] != value.get("version"):
         raise ValueError("Runtime reverse application dependency changed")
-    _inventory(value.get("files"), target=value.get("target"), reserved=(bundles.MANIFEST,))
     if (not _sha(descriptor["inputSha256"])
             or runtime_input_digest(value, contract, application_version=descriptor["applicationVersion"]) != descriptor["inputSha256"]):
         raise ValueError("Reusable runtime input closure changed")
@@ -458,7 +504,7 @@ def package_application(wheel, output, *, version, revision):
     files[record_name] = record.getvalue().encode()
     descriptor = {"schemaVersion": 1, "kind": "amplifier-application", "version": version, "revision": revision,
                   "wheel": {"filename": wheel.name, "sha256": wheel_hash, "size": wheel_size, "origin": wheel.as_uri()},
-                  "contract": _contract(metadata, worker, files.get(REACH_SELECTION)),
+                  "contract": _contract(metadata, worker, files.get(REACH_SELECTION), files.get(SANDBOX_SELECTION)),
                   "files": [_facts(name, value, modes.get(name, 0o644)) for name, value in sorted(files.items())]}
     application_descriptor(descriptor)
     if bundles._digest(wheel) != wheel_hash:

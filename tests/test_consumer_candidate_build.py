@@ -98,7 +98,8 @@ def test_native_candidate_refuses_unfrozen_source_resolution(tmp_path):
 
 
 @pytest.mark.parametrize('retained_python', [False, True])
-def test_native_candidate_passes_original_caches_to_hash_verifying_owners(tmp_path, monkeypatch, retained_python):
+@pytest.mark.parametrize('target', ['linux-aarch64', 'darwin-aarch64', 'windows-aarch64'])
+def test_native_candidate_passes_original_caches_to_hash_verifying_owners(tmp_path, monkeypatch, retained_python, target):
     import package_consumer_linux
     wheel_cache = tmp_path / 'original-delivery'
     python_cache = tmp_path / ('retained-python' if retained_python else 'python-cache')
@@ -115,7 +116,7 @@ def test_native_candidate_passes_original_caches_to_hash_verifying_owners(tmp_pa
         observed['compose'] = kw
     monkeypatch.setattr(candidate, 'materialize', materialize)
     monkeypatch.setattr(candidate, 'build', build)
-    monkeypatch.setattr(candidate, 'native_target', lambda: 'linux-aarch64')
+    monkeypatch.setattr(candidate, 'native_target', lambda: target)
     monkeypatch.setattr(candidate, 'acquire_reach', lambda *a, **kw: None)
     monkeypatch.setattr(candidate, 'common_application', lambda *a: None)
     monkeypatch.setattr(candidate, 'digest', lambda *a: 'b' * 64)
@@ -128,11 +129,24 @@ def test_native_candidate_passes_original_caches_to_hash_verifying_owners(tmp_pa
             '--runtime-lock', str(tmp_path / 'lock'), '--wheel-cache', str(wheel_cache)]
     if retained_python:
         args += ['--python-cache', str(python_cache)]
+    if target.startswith('darwin-'):
+        args += ['--mac-signing-identity=-']
+    prefix, receipt = None, None
+    if not target.startswith('windows-'):
+        prefix, receipt = tmp_path / 'engines/runtime/sandbox', tmp_path / 'engine-build.json'
+        args += ['--sandbox-engine-prefix', str(prefix), '--sandbox-engine-receipt', str(receipt)]
     monkeypatch.setattr(sys, 'argv', args)
     candidate.main()
     assert observed['materialize']['wheel_cache'] == wheel_cache
     assert observed['materialize']['resolve'] is True
-    assert observed['build']['cache'] == observed['compose']['cache'] == python_cache
+    assert observed['build']['cache'] == python_cache
+    assert observed['build']['sandbox_engine_prefix'] == prefix
+    assert observed['build']['sandbox_engine_receipt'] == receipt
+    assert 'sandbox_engine_prefix' not in observed['materialize']
+    if target.startswith('linux-'):
+        assert observed['compose']['cache'] == python_cache
+    else:
+        assert 'compose' not in observed
 
 
 def test_native_reach_acquisition_uses_original_app_selection_and_existing_bounded_downloader(tmp_path, monkeypatch):
@@ -195,6 +209,46 @@ def test_workflow_selects_only_requested_native_targets(tmp_path, target, expect
         # Public signer/retained-worker selectors use this original job identity.
         assert workflow['jobs']['native']['name'] == 'native (${{ matrix.target }}, ${{ matrix.runner }}, ${{ matrix.architecture }})'
         assert workflow['jobs']['freeze']['name'] == "${{ matrix.configurationGroup == 'windows' && 'freeze-windows' || 'freeze' }}"
+
+
+def test_native_workflow_binds_engines_before_build_and_retains_finite_originals(tmp_path):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    events = workflow.get('on', workflow.get(True))
+    for event in ('workflow_dispatch', 'workflow_call'):
+        option = events[event]['inputs']['macos_engine_deployment_target']
+        assert option['type'] == 'string' and option['required'] is False and 'default' not in option
+    native = workflow['jobs']['native']
+    step = next(row for row in native['steps'] if row.get('name') == 'Materialize native wheels and seal the complete payload')
+    command = step['run']
+    preparation = 'python -B scripts/build_sandbox_engines.py '
+    assert command.count(preparation) == 1
+    assert command.index(preparation) < command.index('python -B scripts/build_consumer_candidate.py ')
+    assert '--application-source "$APPLICATION_SOURCE"' in command
+    assert '--application-distributions original-distributions' in command
+    assert '--sandbox-engine-prefix ' in command and '--sandbox-engine-receipt ' in command
+    assert step['env']['MACOS_ENGINE_DEPLOYMENT_TARGET'] == '${{ inputs.macos_engine_deployment_target }}'
+    assert all('build_sandbox_engines.py' not in row.get('run', '') for row in workflow['jobs']['freeze']['steps'])
+    artifact = next(row for row in native['steps'] if row.get('name') == 'Retain exact candidate assets and finite producer evidence')
+    assert artifact['if'] == 'always()'
+    retained = [line.strip() for line in artifact['with']['path'].splitlines() if 'sandbox-engine' in line]
+    assert retained == ['${{ runner.temp }}/native-consumer/sandbox-engines/preparation.json',
+                        '${{ runner.temp }}/native-consumer/sandbox-engines/build-receipt.json',
+                        '${{ runner.temp }}/native-consumer/sandbox-engines/work/logs/attempt-*.json']
+    retain = next(row for row in native['steps'] if row.get('name') == 'Retain finite engine preparation evidence')
+    assert retain['if'] == 'always()'
+    script = retain['run'].split("python - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    originals = {'preparation.json': b'preparation', 'build-receipt.json': b'receipt',
+                 'work/logs/attempt-001.json': b'original failure'}
+    for name, value in {**originals, 'work/logs/001-001.log': b'compiler log', 'sources/source.c': b'source'}.items():
+        path = tmp_path / 'sandbox-engines' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value)
+    subprocess.run([sys.executable, '-c', script], env=dict(os.environ, RUNNER_TEMP=str(tmp_path)), check=True)
+    output = tmp_path / 'native-consumer/sandbox-engines'
+    assert {p.relative_to(output).as_posix(): p.read_bytes() for p in output.rglob('*') if p.is_file()} == originals
+    assert all(line.strip().startswith('${{ runner.temp }}/native-consumer/')
+               for line in artifact['with']['path'].splitlines())
 
 
 def application_fixture(tmp_path):

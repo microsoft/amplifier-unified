@@ -254,7 +254,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
               native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None,
-              reach_archive=None, python_cache=None):
+              reach_archive=None, python_cache=None, sandbox_engine_prefix=None, sandbox_engine_receipt=None):
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
@@ -291,7 +291,9 @@ def candidate(*, distributions, host_resolution, source, output, frozen_sources=
                      runtime_requirements=inputs / 'runtime-roots.txt', source_bindings=inputs / 'source-bindings.json',
                      runtime_sources=inputs / 'runtime-sources.json', source=source, target=target,
                      cache=python_cache, output=host, uv=uv, mac_signing_identity=mac_signing_identity,
-                     native_prerequisites=native_prerequisites, reach_archive=reach_archive, **composition)
+                     native_prerequisites=native_prerequisites, reach_archive=reach_archive,
+                     sandbox_engine_prefix=sandbox_engine_prefix,
+                     sandbox_engine_receipt=sandbox_engine_receipt, **composition)
     sealed = seal(host, archive, expected_sha256=digest(host / 'bundle.json'), target=target)
     result = {**sealed, 'schema_version': 1, 'candidate': True, 'published': False,
               'qualification': qualify(host, inputs=inputs),
@@ -350,6 +352,8 @@ def main():
     parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
     parser.add_argument('--python-cache', type=Path, help='Reuse the pinned private Python archive through its existing checksum verifier')
     parser.add_argument('--reach-archive', type=Path, help='Reuse the selected frozen caller original instead of downloading it again')
+    parser.add_argument('--sandbox-engine-prefix', type=Path, help='Exact native engine output already built for this target')
+    parser.add_argument('--sandbox-engine-receipt', type=Path, help='Original build receipt for that engine prefix')
     parser.add_argument('--freeze-only', action='store_true')
     parser.add_argument('--mac-signing-identity')
     parser.add_argument('--native-prerequisites', type=Path)
