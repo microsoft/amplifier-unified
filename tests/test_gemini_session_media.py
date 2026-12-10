@@ -43,7 +43,9 @@ async def gemini_media(tmp_path, monkeypatch, request):
                  "GOOGLE_GENAI_USE_ENTERPRISE"):
         monkeypatch.delenv(name, raising=False)
 
-    model = getattr(request, "param", "gemini-3.7-flash")
+    selected = getattr(request, "param", "gemini-3.7-flash")
+    model = selected[0] if isinstance(selected, tuple) else selected
+    managed = isinstance(selected, tuple)
 
     class Loader(ActualConsumerLoader):
         async def load(self, module_id, config, **kwargs):
@@ -51,11 +53,18 @@ async def gemini_media(tmp_path, monkeypatch, request):
                 async def mount(coordinator):
                     return await gemini.mount(coordinator, config)
                 return mount
+            if module_id == "context-managed":
+                from amplifier_module_context_managed import mount as context_mount
+                async def mount(coordinator):
+                    return await context_mount(coordinator, config)
+                return mount
             return await super().load(module_id, config, **kwargs)
 
     plan = {
         "session": {"orchestrator": {"module": "loop-live", "config": {
-            "configured_bundle": True}}, "context": {"module": "context-simple"}},
+            "configured_bundle": True}}, "context": {
+                "module": "context-managed" if managed else "context-simple",
+                "config": {"foreground_continuation": True} if managed else {}}},
         "providers": [{"module": "provider-gemini", "config": {
             "api_key": "offline-placeholder", "default_model": model, "max_retries": 0}}],
     }
@@ -134,7 +143,14 @@ async def test_plain_text_skips_projection_without_media_refusal(gemini_media, o
     request = ChatRequest(messages=[Message(role="user", content="Hi")], max_output_tokens=32)
     before = request.model_dump_json()
     assert await media.prepare_media(rig.coordinator, rig.provider, request) is None
-    await invoke(rig, request, operation)
+    try:
+        await invoke(rig, request, operation)
+    except InvalidRequestError:
+        # The old full package must fail before either Google boundary, not
+        # merely return an error after a count or partial generation.
+        assert not rig.counted
+        assert_no_generation(rig)
+        raise
     assert request.model_dump_json() == before
     assert not rig.wrapper._media
     assert not rig.coordinator.get_capability("web.media.request_only").requests
@@ -221,3 +237,54 @@ async def test_forged_inline_image_is_not_plain_text(gemini_media, operation):
         await invoke(rig, request, operation)
     assert not rig.counted
     assert_no_generation(rig)
+
+
+@pytest.mark.parametrize("gemini_media", ["gemini-4-neon"], indirect=True)
+async def test_neon_unavailable_count_reaches_normal_loop_completion(gemini_media, monkeypatch):
+    """Do not fabricate provider-count support to force the measured branch."""
+    rig = gemini_media
+    rig.provider.use_streaming = False
+    decisions = []
+    original = rig.wrapper.request_budget
+    async def observe(request, *, request_options=None, **kwargs):
+        result = await original(request, request_options=request_options, **kwargs)
+        decisions.append(result)
+        return result
+    monkeypatch.setattr(rig.wrapper, "request_budget", observe)
+    diagnostic = AsyncMock(wraps=rig.provider._report_request_budget_unavailable)
+    monkeypatch.setattr(rig.provider, "_report_request_budget_unavailable", diagnostic)
+    monkeypatch.setattr(rig.coordinator.get("orchestrator"), "root_provider", rig.wrapper)
+    assert "request_budget:provider_count" not in rig.provider.get_info().capabilities
+    assert await rig.session.execute("Hi") == "OK"
+    assert decisions and all(value is None for value in decisions)
+    assert diagnostic.await_count and all(call.args[:2] == ("unsupported_model", "gemini-4-neon")
+                                         for call in diagnostic.await_args_list)
+    assert not rig.counted
+    rig.models.generate_content.assert_awaited_once()
+    rig.models.generate_content_stream.assert_not_awaited()
+    assert rig.capability.enabled and not rig.wrapper._media
+
+
+@pytest.mark.parametrize("gemini_media", [("gemini-4-neon", "context-managed")], indirect=True)
+async def test_neon_context_managed_final_count_keeps_local_fit(gemini_media):
+    """Real Context final-count capability; not loop-driven measured selection."""
+    rig = gemini_media
+    rig.provider.use_streaming = False
+    await rig.coordinator.get("context").set_messages([{"role": "user", "content": "Hi"}])
+    attempts = []
+    async def count_view(rows):
+        request = ChatRequest(messages=[Message(**row) for row in rows], max_output_tokens=32)
+        decision = await rig.wrapper.request_budget(request, context_estimate=100)
+        attempt = {"dispatch": request, "budget_decision": decision}
+        attempts.append(attempt)
+        return attempt
+    measured = rig.coordinator.get_capability("context.measured_request_view")
+    result = await measured(provider=rig.wrapper, retain_contents=[], count_view=count_view)
+    final = result["final_attempt"]
+    assert any(final is attempt for attempt in attempts)
+    assert final["budget_decision"] is None
+    assert result["measured_before"] is result["measured_after"] is None
+    assert result["outcome"] == "unchanged"
+    assert (await rig.wrapper.complete(final["dispatch"])).content[0].text == "OK"
+    assert not rig.counted
+    rig.models.generate_content.assert_awaited_once()

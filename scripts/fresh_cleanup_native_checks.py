@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = {'fresh-cleanup-native': ('test_environment_fresh_cleanup_native.py',
                                   ['test_native_unknown_cleanup_keeps_history_and_preserves_current_files']),
           'prepared-runtime-native': ('test_prepared_preset_native.py',
-              ['test_native_default_prepared_preset_runtime[' + p + ']' for p in ('python-project', 'browser-test')])}
+              ['test_native_default_prepared_preset_runtime[' + p + ']' for p in ('python-project', 'browser-test')]),
+          'gemini-media-native': ('test_gemini_media_dtu_native.py',
+                                  ['test_gemini_media_in_independent_prepared_guest'])}
 
 
 def run(args, *, cwd=ROOT, **kwargs):
@@ -72,6 +74,15 @@ def main():
     core = ROOT / '.ci/dtu-core'
     assert git(core, 'rev-parse', 'HEAD') == fixed['DTU_COMMIT']
     run(['docker', 'version']); run(['docker', 'compose', 'version'])
+    if suite == 'gemini-media-native':
+        daemon = subprocess.check_output(
+            ['docker', '--host', 'unix:///var/run/docker.sock', 'info', '--format', '{{.ID}}'],
+            text=True, timeout=30).strip()
+        assert daemon and daemon != 'ea270c64-da9b-4e45-b998-c097d9914fca', 'Do not use the unresolved local daemon'
+        record(output / 'independent-daemon.json', {'engineId': daemon,
+            'runnerName': os.environ.get('RUNNER_NAME'), 'runnerEnvironment': os.environ.get('RUNNER_ENVIRONMENT')})
+        assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+        run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=source)
     # The selected app's lock owns its dependencies. No development/provider extras.
     run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
     dist = output / 'dist'
@@ -110,10 +121,12 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
     with (output / 'installed-origins.json').open('w') as stream:
         run([str(python), '-I', '-c', code, str(wheel), str(source)], cwd=root, stdout=stream)
     harness = root / 'harness'; harness.mkdir()
-    for name in (filename, 'native_cleanup_fixture.py'):
+    helpers = ('test_prepared_preset_native.py',) if suite == 'gemini-media-native' else ()
+    for name in (filename, 'native_cleanup_fixture.py', *helpers):
         shutil.copyfile(ROOT / 'tests' / name, harness / name)
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV', 'GH_TOKEN', 'GITHUB_TOKEN')}
     env.update(CLEANUP_NATIVE_ROOT=str(root), CLEANUP_NATIVE_OUTPUT=str(output),
+               NATIVE_SOURCE_ROOT=str(source),
                UNIFIED_DTU_PYTHON=str(core_environment / 'bin/python'),
                PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
     bootstrap = 'import sys;sys.path.insert(0,sys.argv.pop(1));import pytest;raise SystemExit(pytest.main(sys.argv[1:]))'
