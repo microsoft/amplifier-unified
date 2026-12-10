@@ -24,6 +24,70 @@ def current_plan():
     return runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')[0]
 
 
+def focused_threads_browser_addition(rows, readiness_scripts=()):
+    """Validate the real-host owner before excluding it from frozen inventories."""
+    name = 'thread-hierarchy-host'
+    script = 'tests/web/thread-hierarchy-host-browser.mjs'
+    expected = {'id': name, 'command': ['node', script],
+                'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
+                        'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/' + name}}
+    owners = [row for row in rows if row['id'] == name
+              or any(Path(part).name == Path(script).name for part in row['command'])]
+    assert owners == [expected], 'focused-threads: expected one exact host owner'
+    assert not any(Path(part).name == Path(script).name for part in readiness_scripts), (
+        'focused-threads: duplicate readiness owner')
+    return {name}
+
+
+def test_focused_threads_host_owner_preserves_all_previous_scenarios_and_order():
+    host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
+    plan = current_plan()
+    identities = focused_threads_browser_addition(plan['scenarios'])
+    assert identities == focused_threads_browser_addition(host['scenarios'])
+    assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
+    assert host['scenarioOrder'][:2] == ['thread-hierarchy-host', 'last-reported-plan']
+    previous = [name for name in host['scenarioOrder'] if name not in identities]
+    # Exact accepted 5b4b5258 inventory, including every independent client owner.
+    assert len(previous) == len(set(previous)) == 220
+    assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
+        '1bfe6005c65a020d1c410d438a73eead9d7075e527b7007c625c282462530d73')
+    assert len(plan['scenarios']) == 221
+    assert (ROOT / 'tests/web/thread-hierarchy-host-browser.mjs').is_file()
+    assert (ROOT / 'tests/fixtures/thread_hierarchy_ui_server.py').is_file()
+    assert not identities & {row['id'] for row in coverage_plan()['scenarios']}
+
+
+@pytest.mark.parametrize('fault', [
+    'missing', 'duplicate', 'renamed', 'command', 'extra-argument', 'environment',
+    'python', 'artifacts', 'extra-environment', 'cwd', 'client-copy', 'readiness',
+])
+def test_focused_threads_rejects_changed_owner_before_historical_exclusion(monkeypatch, fault):
+    plan = current_plan()
+    rows = plan['scenarios']
+    owner = next(row for row in rows if row['id'] == 'thread-hierarchy-host')
+    readiness = ()
+    if fault == 'missing': rows.remove(owner)
+    elif fault == 'duplicate': rows.append({**owner, 'id': 'renamed-copy'})
+    elif fault == 'renamed': owner['id'] += '-other'
+    elif fault == 'command': owner['command'] = ['node', 'tests/web/other.mjs']
+    elif fault == 'extra-argument': owner['command'].append('--skip')
+    elif fault == 'environment': owner.pop('env')
+    elif fault == 'python': owner['env']['AMPLIFIER_TEST_PYTHON'] = 'python'
+    elif fault == 'artifacts': owner['env']['AMPLIFIER_TEST_ARTIFACTS'] += '-other'
+    elif fault == 'extra-environment': owner['env']['UNEXPECTED'] = '1'
+    elif fault == 'cwd': owner['cwd'] = '.build/web-client'
+    elif fault == 'client-copy':
+        rows.append({'id': 'client-copy', 'cwd': '.build/web-client',
+                     'command': ['node', 'tests/thread-hierarchy-host-browser.mjs']})
+    else: readiness = ('tests/thread-hierarchy-host-browser.mjs',)
+    with pytest.raises(AssertionError, match='focused-threads'):
+        focused_threads_browser_addition(rows, readiness)
+    if not readiness:
+        monkeypatch.setattr(sys.modules[__name__], 'current_plan', lambda: plan)
+        with pytest.raises(AssertionError, match='focused-threads'):
+            coverage_plan()
+
+
 def accessible_ux_owners():
     """Exact additive owners; retirement is recorded in the client, not passed."""
     names = (
@@ -84,7 +148,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     additions = accessible_ux_browser_additions(plan['scenarios'])
     later = (sidebar_preferences_browser_addition(plan['scenarios'])
              | update_channels_browser_addition(plan['scenarios'])
-             | consumer_update_settings_browser_additions(plan['scenarios']))
+             | consumer_update_settings_browser_additions(plan['scenarios'])
+             | focused_threads_browser_addition(plan['scenarios']))
     assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
@@ -181,13 +246,14 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
         assert host['scenarioOrder'][index - 1:index + 2] == [previous, name, following]
         assert host['scenarioOrder'].count(name) == 1
         assert (client_path.parent / Path(script).name).is_file()
-    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions]
+    later = focused_threads_browser_addition(plan['scenarios'])
+    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
     # Accepted .41/d8e37b28 order: no existing owner is removed or moved.
     assert len(previous) == len(set(previous)) == 217
     assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
         'c438a5dff2a5bd3ea1e2c0a16b23a2f0d9e1c546621ae1da8df9ff8c8a01dcf8')
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
-    assert len(plan['scenarios']) == 217 + len(additions)
+    assert len(plan['scenarios']) == 217 + len(additions) + len(later)
     assert not additions & {row['id'] for row in coverage_plan()['scenarios']}
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
 
@@ -1630,7 +1696,8 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
                  | sidebar_preferences_browser_addition(plan['scenarios'])
                  | update_channels_browser_addition(plan['scenarios'])
                  | consumer_update_settings_browser_additions(plan['scenarios'])
-                 | accessible_ux_browser_additions(plan['scenarios']))
+                 | accessible_ux_browser_additions(plan['scenarios'])
+                 | focused_threads_browser_addition(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
     assert len(previous) == len(set(previous)) == 178
@@ -1734,7 +1801,8 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | sidebar_preferences_browser_addition(rows, readiness_scripts)
             | update_channels_browser_addition(rows, readiness_scripts)
             | consumer_update_settings_browser_additions(rows, readiness_scripts)
-            | accessible_ux_browser_additions(rows, readiness_scripts))
+            | accessible_ux_browser_additions(rows, readiness_scripts)
+            | focused_threads_browser_addition(rows, readiness_scripts))
 
 
 def grouped_work_browser_addition(rows, readiness_scripts=()):
