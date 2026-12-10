@@ -23,7 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 sys.path.insert(1, str(ROOT))
-from collect_consumer_inputs import freeze_sources, git_spec, prepare_project, read_configuration
+from collect_consumer_inputs import freeze_sources, git_spec, prepare_project, read_configuration, validate_overrides
 from materialize_consumer_inputs import build_environment, materialize
 from package_consumer_archive import seal
 from package_consumer_host import application_source, build, digest, native_target, read_wheel, worker_declaration, selected_reach, python_support
@@ -171,6 +171,22 @@ def configuration_bytes(path):
     return (json.dumps(value, indent=2) + '\n').encode('utf-8')
 
 
+def source_override_bytes(path):
+    """Capture explicit initial collection choices, never replace frozen proof."""
+    if path is None:
+        return None
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('Source overrides must be an ordinary JSON file')
+    with path.open('rb') as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError('Source overrides are too large')
+    rows = json.loads(raw)
+    validate_overrides(rows)
+    return (json.dumps(rows, indent=2) + '\n').encode('utf-8')
+
+
 def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_manifest, producer, host_graph_sha256,
                          common=None, configuration=None):
     receipt = json.loads((Path(runtime_lock).parent / 'producer-inputs.json').read_bytes())
@@ -188,13 +204,17 @@ def verify_frozen_inputs(frozen_sources, runtime_lock, *, wheel, source, worker_
 
 
 def prepare_collection(*, distributions, host_resolution, source, output, frozen_sources=None,
-                       runtime_lock=None, uv='uv', application_checkout=None, configuration=None):
+                       runtime_lock=None, uv='uv', application_checkout=None, configuration=None,
+                       source_overrides=None):
     if sys.version_info[:2] != (3, 13):
         raise ValueError('Native candidate builders require Python 3.13')
     output = Path(output).resolve()
     if output.exists():
         raise ValueError('Use a new candidate build directory')
+    if source_overrides is not None and frozen_sources is not None:
+        raise ValueError('Initial source overrides cannot replace frozen source inputs')
     declared = configuration_bytes(configuration)
+    overrides = source_override_bytes(source_overrides)
     wheel = application_wheel(distributions, source)
     common = common_application(distributions, wheel, source)
     runtime_manifest = application_manifest(wheel, source, application_checkout)
@@ -213,6 +233,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
     output.mkdir(parents=True)
     if declared is not None:
         (output / 'runtime-configuration.json').write_bytes(declared)
+    if overrides is not None:
+        (output / 'source-overrides.json').write_bytes(overrides)
     env = build_environment()
     collector = output / 'collector-project'
     collector.mkdir()
@@ -234,6 +256,8 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
         command.extend(['--profile', 'work'])
     if frozen_sources:
         command.extend(['--source-overrides', Path(frozen_sources).resolve(), '--frozen'])
+    elif overrides is not None:
+        command.extend(['--source-overrides', output / 'source-overrides.json'])
     run(command, cwd=output, env=env)
     receipt = {'schema_version': 1, 'source': source, 'target': native_target(),
                'applicationSource': source,
@@ -242,6 +266,7 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
                'hostGraphSha256': graph_sha256,
                'workerDeclarationSha256': hashlib.sha256(runtime_manifest.encode('utf-8')).hexdigest(),
                'configurationSha256': hashlib.sha256(declared).hexdigest() if declared is not None else None,
+               'sourceOverridesSha256': hashlib.sha256(overrides).hexdigest() if overrides is not None else None,
                'runtimeLockSha256': digest(collector / 'uv.lock'),
                'sharedRuntimeLockSha256': digest(Path(runtime_lock)) if runtime_lock else None,
                'frozenSourcesSha256': digest(Path(frozen_sources)) if frozen_sources else None}
@@ -254,13 +279,16 @@ def prepare_collection(*, distributions, host_resolution, source, output, frozen
 def candidate(*, distributions, host_resolution, source, output, frozen_sources=None,
               runtime_lock=None, uv='uv', freeze_only=False, mac_signing_identity=None,
               native_prerequisites=None, application_checkout=None, wheel_cache=None, configuration=None,
-              reach_archive=None, python_cache=None, sandbox_engine_prefix=None, sandbox_engine_receipt=None):
+              reach_archive=None, python_cache=None, sandbox_engine_prefix=None, sandbox_engine_receipt=None,
+              source_overrides=None):
+    if source_overrides is not None and (not freeze_only or frozen_sources is not None):
+        raise ValueError('Source overrides require an initial --freeze-only collection')
     if not freeze_only and (frozen_sources is None or runtime_lock is None):
         raise ValueError('Native payload builds require the shared frozen source receipt')
     wheel, output, collector, uv = prepare_collection(
         distributions=distributions, host_resolution=host_resolution, source=source,
         output=output, frozen_sources=frozen_sources, runtime_lock=runtime_lock, uv=uv,
-        application_checkout=application_checkout, configuration=configuration)
+        application_checkout=application_checkout, configuration=configuration, source_overrides=source_overrides)
     collection = output / 'collection/collection.json'
     if freeze_only:
         frozen = freeze_sources(json.loads(collection.read_bytes()))
@@ -348,6 +376,8 @@ def main():
     parser.add_argument('--application-checkout', type=Path)
     parser.add_argument('--frozen-sources', type=Path)
     parser.add_argument('--runtime-lock', type=Path)
+    parser.add_argument('--source-overrides', type=Path,
+                        help='Explicit authored selector/commit/reason choices for initial --freeze-only collection')
     parser.add_argument('--configuration', type=Path, help='Explicit credential-free supported feature/source declaration')
     parser.add_argument('--wheel-cache', type=Path, help='Reuse only original wheels matching the newly selected lock hashes')
     parser.add_argument('--python-cache', type=Path, help='Reuse the pinned private Python archive through its existing checksum verifier')

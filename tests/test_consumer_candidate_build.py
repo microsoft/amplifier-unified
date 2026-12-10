@@ -302,6 +302,69 @@ def test_separate_application_never_inherits_producer_runtime_or_source_override
     assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
 
 
+@pytest.mark.parametrize('freeze_only, frozen', [(False, False), (False, True), (True, True)])
+def test_initial_source_choices_cannot_replace_native_frozen_proof(tmp_path, monkeypatch, freeze_only, frozen):
+    def unexpected(**kwargs):
+        pytest.fail('Invalid source choices must be refused before preparation')
+    monkeypatch.setattr(candidate, 'prepare_collection', unexpected)
+    with pytest.raises(ValueError, match='initial --freeze-only'):
+        candidate.candidate(distributions=tmp_path, host_resolution=tmp_path, source='a' * 40,
+                            output=tmp_path / 'new', freeze_only=freeze_only,
+                            frozen_sources=tmp_path / 'frozen' if frozen else None,
+                            source_overrides=tmp_path / 'choices')
+    assert not (tmp_path / 'new').exists()
+
+
+def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(tmp_path, monkeypatch):
+    checkout, source, wheel, raw = application_fixture(tmp_path)
+    host = tmp_path / 'host'; host.mkdir(); host_receipt(host)
+    output = tmp_path / 'output'; commands = []
+    uri = 'git+https://github.com/microsoft/example@main'
+    selected = [{'uri': uri, 'revision': 'a' * 40, 'reason': 'Match the selected host lock'}]
+    path = tmp_path / 'choices.json'; path.write_text(json.dumps(selected))
+    admitted = candidate.source_override_bytes(path)
+    monkeypatch.setattr(candidate, 'application_wheel', lambda *a: wheel)
+    monkeypatch.setattr(candidate.shutil, 'which', lambda *a: sys.executable)
+    def run(command, **kwargs):
+        command = [str(value) for value in command]; commands.append(command)
+        if 'lock' in command:
+            (output / 'collector-project/uv.lock').write_text('version=1\n')
+            path.write_text('[]')  # Later input changes cannot alter admitted choices.
+        if 'collect' in command:
+            supplied = Path(command[command.index('--source-overrides') + 1])
+            assert supplied == output / 'source-overrides.json'
+            assert supplied.read_bytes() == admitted
+            assert '--frozen' not in command
+            (output / 'collection').mkdir()
+            (output / 'collection/collection.json').write_text(json.dumps({'authored_sources': [
+                {'uri': uri + '#subdirectory=behaviors/example.yaml', 'revision': 'a' * 40}]}))
+    monkeypatch.setattr(candidate, 'run', run)
+    result = candidate.candidate(distributions=tmp_path, host_resolution=host, source=source,
+                                 output=output, application_checkout=checkout, freeze_only=True,
+                                 source_overrides=path)
+    receipt = json.loads((output / 'producer-inputs.json').read_text())
+    frozen = output / 'frozen-sources.json'
+    assert result['sources'] == 1
+    assert receipt['sourceOverridesSha256'] == hashlib.sha256(admitted).hexdigest()
+    assert receipt['collectedFrozenSourcesSha256'] == candidate.digest(frozen)
+    assert json.loads(frozen.read_text())[0]['revision'] == 'a' * 40
+    assert receipt['applicationSource'] == source
+    assert receipt['producerSource'] != source
+    candidate.verify_frozen_inputs(frozen, output / 'runtime-seed.lock', wheel=wheel, source=source,
+                                  worker_manifest=raw.decode(), producer=receipt['producerSource'],
+                                  host_graph_sha256=receipt['hostGraphSha256'])
+
+
+def test_initial_source_choices_preserve_immutable_selector_refusal(tmp_path):
+    path = tmp_path / 'choices.json'
+    path.write_text(json.dumps([{'uri': 'git+https://github.com/microsoft/example@' + 'b' * 40,
+                                'revision': 'a' * 40, 'reason': 'Cannot change an authored commit'}]))
+    with pytest.raises(ValueError, match='immutable'):
+        candidate.prepare_collection(distributions=tmp_path, host_resolution=tmp_path,
+                                     source='a' * 40, output=tmp_path / 'new', source_overrides=path)
+    assert not (tmp_path / 'new').exists()
+
+
 def declared_configuration():
     return {'schema_version': 1, 'profiles': ['work'],
             'providers': [{'module': 'provider-example',
