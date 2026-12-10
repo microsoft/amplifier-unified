@@ -1,6 +1,6 @@
 """Private JSON worker using only Sandbox Computer's public 0.21 library.
 
-No engine imports, host shell, model credentials, setup or automatic recovery.
+No engine imports, host shell, model credentials or automatic recovery.
 The host resource owner supplies the installed interpreter and retained identity.
 """
 from __future__ import annotations
@@ -38,8 +38,7 @@ def refusal(code, message):
     return {'ok': False, 'effectAdmitted': False, 'status': 'not-started', 'code': code, 'message': message}
 
 
-def setup_check(payload, lib):
-    """Explicit prerequisite observation; Store initialization belongs to this action."""
+def setup_state(payload, lib):
     explicit = payload.get('stateRoot')
     state = Path(explicit) if explicit else lib.state_location()
     if not state.is_absolute() or '..' in state.parts or any(p.is_symlink() for p in (state, *state.parents)):
@@ -48,6 +47,31 @@ def setup_check(payload, lib):
         info = state.stat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('The Sandbox directory is not private to this account.')
+    return state
+
+
+def setup_identity(state, expected=None):
+    """Witness existing private objects, never initialize a missing registry."""
+    directory, registry = state.lstat(), (state / 'registry.sqlite3').lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISREG(registry.st_mode)
+            or directory.st_uid != os.getuid() or registry.st_uid != os.getuid()
+            or directory.st_mode & 0o077 or registry.st_mode & 0o077
+            or registry.st_nlink != 1 or registry.st_size == 0):
+        raise ValueError('The original private Sandbox registry could not be confirmed.')
+    identity = {'rootDevice': directory.st_dev, 'rootInode': directory.st_ino,
+                'registryDevice': registry.st_dev, 'registryInode': registry.st_ino}
+    if expected is not None and (not isinstance(expected, dict) or expected != identity
+                                or any(type(item) is not int for item in expected.values())):
+        raise ValueError('The original Sandbox directory or registry was replaced. Its setup was not repeated.')
+    return identity
+
+
+def setup_check(payload, lib):
+    """Explicit prerequisite observation; Store initialization belongs to this action."""
+    state = setup_state(payload, lib)
+    expected = payload.get('stateIdentity')
+    if expected is not None:
+        setup_identity(state, expected)
     # These public calls may initialize/upgrade the library registry. Never use
     # them from passive Settings reads, and never import its private Store.
     engines = [plain(item) for item in lib.engines(state_root=state)]
@@ -70,11 +94,74 @@ def setup_check(payload, lib):
             'token': hashlib.sha256(json.dumps(baseline, sort_keys=True).encode()).hexdigest(),
             'label': ' '.join(str(candidate.get(key) or '') for key in ('guest_os', 'guest_release', 'guest_architecture')).strip(),
             'available': not reasons, 'reasons': reasons[:16]})
+    identity = setup_identity(state, expected) if payload.get('captureIdentity') or expected is not None else None
     return {'ok': True, 'stateRoot': str(state), 'guestReady': False,
+            **({'stateIdentity': identity} if payload.get('captureIdentity') else {}),
             'engines': [{key: item.get(key) for key in ('name', 'installed', 'host_compatible', 'accelerator_accessible')} for item in engines],
             'choices': choices,
             'reason': ('Choose a prepared starting image. Guest readiness is checked only when work starts.' if choices else
-                       'No usable prepared starting image was found. Prepare an image with Sandbox’s supported setup, then check again. Amplifier does not install engines or download images here.')}
+                       'No usable starting image was found. Set up Sandbox to prepare Ubuntu for this computer.')}
+
+
+def setup_source(payload, lib):
+    """Continue one public source operation without bypassing its import receipt."""
+    from sandbox_computer.schemas import SandboxComputerError
+    state = setup_state(payload, lib)
+    expected = payload.get('stateIdentity')
+    if expected is None:
+        raise ValueError('The original Sandbox registry identity is missing. Its setup was not repeated.')
+    setup_identity(state, expected)
+    operation = payload.get('sourceOperationId')
+    if not isinstance(operation, str) or not re.fullmatch(r'amplifier-setup-[0-9a-f]{32}', operation):
+        raise ValueError('The original Ubuntu setup identity is missing.')
+    name = 'amplifier-ubuntu-' + operation[-32:]
+    args = {'name': name, 'operation_id': operation, 'preset': 'ubuntu-command', 'state_root': state}
+    def onboard(action):
+        setup_identity(state, expected)
+        try:
+            return plain(lib.source_onboard(**args, action=action))
+        finally:
+            setup_identity(state, expected)
+    prepare = payload['action'] == 'setup-prepare'
+    if payload['action'] == 'setup-recover':
+        try:
+            value = onboard('status')
+        except SandboxComputerError as error:
+            if error.code != 'onboarding-not-found':
+                raise
+            # Only this typed answer from the same existing registry proves no
+            # import record. Public apply reacquires the source lock, rereads the
+            # exact operation and commits its receipt before any image import.
+            # Cached seed/media reuse is the source owner's existing behavior.
+            prepare = True
+        if not prepare and value.get('stage') == 'importing':
+            # The public owner rechecks the exact original fingerprint and only
+            # finalizes a uniquely committed import. It never repeats a download.
+            value = onboard('reconcile')
+    if prepare:
+        plan = onboard('plan')
+        if plan.get('action') == 'plan':
+            preset = plan.get('preset', {})
+            missing = preset.get('missing_prerequisites')
+            if (preset.get('preset') != 'ubuntu-command' or not isinstance(missing, list)
+                    or len(missing) > 32 or any(not isinstance(item, str) or len(item) > 1000 for item in missing)
+                    or plan.get('eligible_declarations') is not True):
+                raise ValueError('The fixed Ubuntu setup plan could not be confirmed.')
+            if missing:
+                return {'ok': True, 'stateRoot': str(state), 'source': {'stage': 'blocked',
+                    'reason': 'Ubuntu setup needs: ' + '; '.join(missing), 'missingPrerequisites': missing}}
+            value = onboard('apply')
+        else:
+            value = plan
+    if (value.get('operation_id') != operation or value.get('baseline_name') != name
+            or value.get('preset') != 'ubuntu-command'
+            or value.get('stage') not in {'imported-unobserved', 'observed-instance'}
+            or not isinstance(value.get('baseline_id'), str) or not 1 <= len(value['baseline_id']) <= 200
+            or type(value.get('revision')) is not int or value['revision'] < 1):
+        raise RuntimeError('The original Ubuntu import is not confirmed. Its records were kept; no import was repeated.')
+    return {'ok': True, 'stateRoot': str(state), 'source': {
+        'preset': 'ubuntu-command', 'stage': value['stage'],
+        'baselineId': value['baseline_id'], 'baselineRevision': value['revision']}}
 
 
 def bind(value, payload, *, advancing=False):
@@ -128,12 +215,14 @@ def execute_call(payload, lib):
     if not (included_version(version) if included is not None else version == '0.21.0'):
         return refusal('sandbox_version_unqualified', 'This adapter requires its selected Sandbox Computer library.')
     action = payload['action']
-    if ((action == 'setup-check' and os.name == 'nt')
+    if ((action in {'setup-check', 'setup-prepare', 'setup-recover'} and os.name == 'nt')
             or payload.get('sandbox', {}).get('kind') == 'windows-desktop'):
         from amplifier_web.sandbox_native_desktop import execute
-        return execute(payload, lib)
+        return execute({**payload, 'action': 'setup-check'} if action.startswith('setup-') else payload, lib)
     if action == 'setup-check':
         return setup_check(payload, lib)
+    if action in {'setup-prepare', 'setup-recover'}:
+        return setup_source(payload, lib)
     state = Path(payload['sandbox']['stateRoot'])
     owner = payload['sandboxOwner']
     prior = payload.get('sandboxBinding')

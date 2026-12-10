@@ -48,8 +48,10 @@ guest readiness, hardware acceleration or supported minimum OS versions; those
 remain actual platform qualification outcomes.
 
 The existing environment resource ledger retains the exact included engine
-prefix before a guest starts. Public Sandbox inspection supplies the actual
-dependency; an uncertain result keeps the original reference. Stopping a guest
+prefix before a guest starts. An unfinished setup keeps that same dependency in
+its existing private setup record; confirmed completion releases it. Public
+Sandbox inspection supplies the actual dependency; an uncertain result keeps
+the original reference. Stopping a guest
 keeps its engine, and confirmed removal releases it. Application housekeeping
 reads that ledger without initializing Sandbox and protects referenced runtimes
 through its existing snapshot checks. App updates do not switch an existing

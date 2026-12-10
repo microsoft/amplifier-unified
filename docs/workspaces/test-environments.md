@@ -17,16 +17,42 @@ Computer library or an explicitly configured managed installation. This provider
 is separate from Docker and Incus: existing resources retain their original
 instance, owner, baseline and configuration. It calls the installed public Python library in the existing
 isolated helper, not engine commands or MCP, and adds no manager, scheduler or
-registry. The provider does not install software, prepare an image, enable an
-engine, or create a guest during setup/readiness reads.
+registry. Passive setup/readiness reads do not initialize the library, probe an
+engine, prepare an image or create a guest.
 
 The application dependency lock and native runtime composition select and include
 the library during installation or explicit Repair, including the offline
 dependency closure. Ordinary startup, status reads and first use do not fetch or
 prepare it. Missing or incompatible software calls for Repair. Package installation
-does not establish engine access or baseline readiness: an operator must still
-provide an authorized prepared baseline and its private existing Sandbox state
-directory. The existing private `test-environments.json` selects
+does not establish engine access or baseline readiness. In Testing settings,
+**Set up Sandbox** reuses an available prepared image or prepares the fixed
+Ubuntu command image through Sandbox's public `source_onboard` owner. This
+explicit action can download verified official media and the fixed offline
+preparation seed into the library's private state directory. It uses a compatible
+installed or included engine set; it does not install engines, change host
+permissions, start a guest or call a model. Missing virtualization access or
+other prerequisites remain visible instead of triggering system changes.
+
+`testing.sandbox.read` stays passive. `testing.sandbox.check` explicitly inventories
+engines and existing images without downloading. `testing.sandbox.setup` owns
+preparation in the existing setup record and lock. If its result is interrupted,
+**Continue setup** sends that same request again and observes the original source
+operation. A pending import uses the library's reconciliation without repeating
+the import. If the source owner confirms that no import was admitted in the same
+original private registry, its ordinary operation can finish preparation using
+the same ID and verified cached inputs. An interrupted initial availability
+check can also continue before its first preparation. Missing or replaced state,
+conflicting receipts and ambiguous imports remain unresolved; they are never
+treated as proof that nothing happened. The original state directory, source
+operation and included engine prefix stay bound across application updates.
+Confirmed preparation refreshes the existing image chooser; it does not claim a
+booted or ready guest. **Use this image** is the separate explicit selection for
+future work. Docker/Incus selections and existing environments remain unchanged.
+On Windows the same setup action only checks the existing desktop capability;
+it does not download Ubuntu or create a desktop.
+
+An operator can also provide an authorized prepared baseline and its existing
+private state directory. The existing private `test-environments.json` selects
 `backend: "sandbox"`, `enabled`, and a `sandbox` object containing `stateRoot`,
 `baselineId`, `baselineRevision`, `name`, `location`, `retention`, `network`, and
 `profile`. The labels name the environment and the local computer; they do not

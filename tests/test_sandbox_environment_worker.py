@@ -273,3 +273,185 @@ def test_setup_rejects_foreign_or_linked_explicit_folder_before_library(tmp_path
     with pytest.raises(ValueError):
         worker.setup_check({'stateRoot': str(link)}, lib)
     assert not lib.calls
+
+
+def source_library(tmp_path):
+    import sqlite3
+    lib, _, _ = setup_library(tmp_path)
+    state = tmp_path / 'private-source'
+    state.mkdir(mode=0o700)
+    registry = state / 'registry.sqlite3'
+    with sqlite3.connect(registry) as db:
+        db.execute('CREATE TABLE owned_test_identity (value TEXT)')
+    registry.chmod(0o600)
+    operation = 'amplifier-setup-' + 'a' * 32
+    request = {'action': 'setup-prepare', 'stateRoot': str(state), 'sourceOperationId': operation,
+               'stateIdentity': worker.setup_identity(state),
+               'sandboxPackage': worker.included_contract()}
+    imported = {'operation_id': operation, 'baseline_name': 'amplifier-ubuntu-' + 'a' * 32,
+                'preset': 'ubuntu-command', 'stage': 'imported-unobserved',
+                'baseline_id': 'protected-ubuntu', 'revision': 1, 'token': 'private-token'}
+    plan = {'action': 'plan', 'eligible_declarations': True,
+            'preset': {'preset': 'ubuntu-command', 'missing_prerequisites': []}}
+    def onboard(**kwargs):
+        lib.calls.append(('source', (), kwargs))
+        return deepcopy(plan if kwargs['action'] == 'plan' else imported)
+    lib.source_onboard = onboard
+    return lib, request, plan, imported
+
+
+def test_setup_prepares_only_fixed_public_ubuntu_recipe_without_boot_or_selection(tmp_path):
+    lib, request, _, _ = source_library(tmp_path)
+    result = worker.execute_call(request, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['plan', 'apply']
+    assert all(call[2] == {'name': 'amplifier-ubuntu-' + 'a' * 32,
+        'operation_id': request['sourceOperationId'], 'preset': 'ubuntu-command',
+        'state_root': worker.Path(request['stateRoot']), 'action': call[2]['action']} for call in lib.calls)
+    assert result == {'ok': True, 'stateRoot': request['stateRoot'], 'source': {
+        'preset': 'ubuntu-command', 'stage': 'imported-unobserved',
+        'baselineId': 'protected-ubuntu', 'baselineRevision': 1}}
+    assert 'token' not in result['source']
+
+
+def test_setup_captures_existing_private_identity_only_for_setup_transport(tmp_path):
+    lib, request, _, _ = source_library(tmp_path)
+    result = worker.execute_call({**request, 'action': 'setup-check', 'captureIdentity': True}, lib)
+    assert result['stateIdentity'] == request['stateIdentity']
+    assert [call[0] for call in lib.calls] == ['engines', 'inventory', 'baselines']
+
+
+def test_setup_canonical_absent_operation_can_continue_same_request_before_first_import(tmp_path):
+    from sandbox_computer import lib as public
+    lib, request, _, _ = source_library(tmp_path)
+    original = lib.source_onboard
+    def onboard(**kwargs):
+        if kwargs['action'] == 'status':
+            lib.calls.append(('source', (), kwargs))
+            # Actual public status and canonical SQLite/flock/name/error owner;
+            # only later preparation calls are controlled, so no download occurs.
+            return public.source_onboard(**kwargs)
+        return original(**kwargs)
+    lib.source_onboard = onboard
+    result = worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert result['source']['stage'] == 'imported-unobserved'
+    assert [call[2]['action'] for call in lib.calls] == ['status', 'plan', 'apply']
+    assert {call[2]['operation_id'] for call in lib.calls} == {request['sourceOperationId']}
+    assert worker.setup_identity(worker.Path(request['stateRoot'])) == request['stateIdentity']
+
+
+@pytest.mark.parametrize('error_kind', ['generic-missing', 'forged-code', 'operation-busy', 'registry-unavailable',
+    'onboarding-recovery-required', 'operation-conflict', 'download-recovery-required'])
+def test_setup_only_accepts_typed_canonical_absence_for_continuation(tmp_path, error_kind):
+    from sandbox_computer.schemas import SandboxComputerError
+    lib, request, _, _ = source_library(tmp_path)
+    error = (ValueError('missing') if error_kind in {'generic-missing', 'forged-code'}
+             else SandboxComputerError(error_kind, 'Controlled refusal', 'Inspect original'))
+    if error_kind == 'forged-code':
+        error.code = 'onboarding-not-found'
+    def onboard(**kwargs):
+        lib.calls.append(('source', (), kwargs))
+        raise error
+    lib.source_onboard = onboard
+    with pytest.raises(type(error)):
+        worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status']
+
+
+@pytest.mark.parametrize('change', ['deleted-registry', 'replaced-registry', 'replaced-directory', 'empty-registry'])
+def test_setup_missing_or_replaced_private_state_never_initializes_or_resumes(tmp_path, change):
+    lib, request, _, _ = source_library(tmp_path)
+    state = worker.Path(request['stateRoot'])
+    registry = state / 'registry.sqlite3'
+    if change == 'deleted-registry':
+        registry.unlink()
+    elif change == 'empty-registry':
+        registry.write_bytes(b'')
+    elif change == 'replaced-registry':
+        registry.rename(state / 'retained-original.sqlite3')
+        registry.write_bytes(b'Changed registry object')
+        registry.chmod(0o600)
+    else:
+        state.rename(tmp_path / 'retained-original-state')
+        state.mkdir(mode=0o700)
+        registry.write_bytes(b'Changed state directory and registry')
+        registry.chmod(0o600)
+    with pytest.raises((ValueError, OSError)):
+        worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert not lib.calls
+    if change == 'deleted-registry':
+        assert not registry.exists()
+
+
+def test_setup_canonical_absence_does_not_hide_registry_replacement_during_status(tmp_path):
+    from sandbox_computer.schemas import SandboxComputerError
+    lib, request, _, _ = source_library(tmp_path)
+    def onboard(**kwargs):
+        lib.calls.append(('source', (), kwargs))
+        registry = worker.Path(request['stateRoot']) / 'registry.sqlite3'
+        registry.rename(registry.with_suffix('.original'))
+        registry.write_bytes(b'New registry at the same location')
+        registry.chmod(0o600)
+        raise SandboxComputerError('onboarding-not-found', 'Absent in replacement', 'Not original proof')
+    lib.source_onboard = onboard
+    with pytest.raises(ValueError, match='replaced'):
+        worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status']
+
+
+def test_setup_reports_real_plan_prerequisites_before_any_download(tmp_path):
+    lib, request, plan, _ = source_library(tmp_path)
+    plan['preset']['missing_prerequisites'] = ['read/write access to /dev/kvm', 'qemu-img']
+    result = worker.execute_call(request, lib)
+    assert result['source']['stage'] == 'blocked'
+    assert result['source']['missingPrerequisites'] == plan['preset']['missing_prerequisites']
+    assert [call[2]['action'] for call in lib.calls] == ['plan']
+
+
+@pytest.mark.parametrize('stage', ['imported-unobserved', 'importing'])
+def test_setup_recovery_reads_original_and_only_reconciles_a_pending_import(tmp_path, stage):
+    lib, request, _, imported = source_library(tmp_path)
+    original = lib.source_onboard
+    def onboard(**kwargs):
+        value = original(**kwargs)
+        return {**value, 'stage': stage} if kwargs['action'] == 'status' else value
+    lib.source_onboard = onboard
+    result = worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert result['source']['baselineId'] == imported['baseline_id']
+    assert [call[2]['action'] for call in lib.calls] == (['status', 'reconcile'] if stage == 'importing' else ['status'])
+
+
+@pytest.mark.parametrize('failure', ['missing', 'ambiguous', 'changed-tools'])
+def test_setup_recovery_never_reapplies_when_original_cannot_be_confirmed(tmp_path, failure):
+    lib, request, _, _ = source_library(tmp_path)
+    calls = []
+    def onboard(**kwargs):
+        calls.append(kwargs['action'])
+        if failure == 'missing' or kwargs['action'] == 'reconcile':
+            raise ValueError(failure)
+        return {'stage': 'importing'}
+    lib.source_onboard = onboard
+    with pytest.raises(ValueError, match=failure):
+        worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert calls == (['status'] if failure == 'missing' else ['status', 'reconcile'])
+
+
+@pytest.mark.parametrize('field,value', [('operation_id', 'other'), ('baseline_name', 'other'),
+    ('preset', 'other'), ('revision', True), ('stage', 'unlinked'), ('baseline_id', '')])
+def test_setup_recovery_refuses_changed_or_uncommitted_source_identity(tmp_path, field, value):
+    lib, request, _, imported = source_library(tmp_path)
+    imported[field] = value
+    with pytest.raises(RuntimeError, match='not confirmed'):
+        worker.execute_call({**request, 'action': 'setup-recover'}, lib)
+    assert [call[2]['action'] for call in lib.calls] == ['status']
+
+
+@pytest.mark.parametrize('action', ['setup-prepare', 'setup-recover'])
+def test_windows_setup_only_checks_native_capability(tmp_path, monkeypatch, action):
+    from types import SimpleNamespace
+    from amplifier_web import sandbox_native_desktop
+    lib, request, _, _ = source_library(tmp_path)
+    monkeypatch.setattr(worker, 'os', SimpleNamespace(name='nt'))
+    calls = []
+    monkeypatch.setattr(sandbox_native_desktop, 'execute', lambda payload, library: calls.append(payload) or {'ok': True})
+    assert worker.execute_call({**request, 'action': action}, lib) == {'ok': True}
+    assert calls[0]['action'] == 'setup-check' and not lib.calls

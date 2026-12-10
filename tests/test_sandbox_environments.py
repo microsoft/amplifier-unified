@@ -154,6 +154,144 @@ def test_engine_reference_read_does_not_initialize_sdk_or_resource_ledger(tmp_pa
     assert list(tmp_path.iterdir()) == original
 
 
+def saved_sandbox_setup(home, *, state='outcome_unknown', prefix=None, request='interrupted-setup'):
+    from amplifier_web import test_environment_setup as setup
+    import hashlib
+    identity = hashlib.sha256(('sandbox-settings:' + request).encode()).hexdigest()[:32]
+    folder = setup.root(SimpleNamespace(data_dir=home))
+    record = {'id': identity,
+              'intent': {'action': 'testing.sandbox.setup', 'requestId': request, 'expectedRevision': 'b' * 64},
+              'state': state, 'phase': 'preparing-source', 'detail': 'Synthetic setup record',
+              'createdAt': 1.0, 'updatedAt': 2.0, 'priorConfiguration': None,
+              'stateRoot': str(home / 'sandbox-state'), 'sourceOperationId': 'amplifier-setup-' + identity,
+              'sandboxEnginePrefix': prefix}
+    path = folder / (identity + '.json')
+    setup.write_json(path, record)
+    setup.write_json(folder / 'sandbox-latest.json', {'id': identity})
+    return path, record
+
+
+@pytest.mark.parametrize('state', ['accepted', 'running', 'outcome_unknown'])
+def test_incomplete_setup_protects_original_engine_until_confirmed_completion(tmp_path, monkeypatch, state):
+    from amplifier_web import application_retention as applications
+    from amplifier_web import runtime_environment_retention as retention
+    from amplifier_web import test_environment_setup as setup
+    old, unrelated = str(tmp_path / 'applications/old'), str(tmp_path / 'applications/other')
+    prefix = old + '/runtime/sandbox'
+    path, record = saved_sandbox_setup(tmp_path, state=state, prefix=prefix)
+    monkeypatch.setattr(applications, 'process_text', lambda: '')
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home=None: pytest.fail('Retention selected current engines'))
+    snapshot = applications.references(tmp_path, [], [old, unrelated])
+    assert snapshot['protected'] == [old]
+    assert retention.references_unchanged(snapshot)
+    assert sandbox.retained_engine_references(tmp_path)['prefixes'] == [prefix]
+    record.update(state='completed', phase='checking-image', updatedAt=3.0)
+    setup.write_json(path, record)
+    assert not retention.references_unchanged(snapshot)
+    assert sandbox.retained_engine_references(tmp_path)['prefixes'] == []
+    assert applications.references(tmp_path, [], [old, unrelated])['protected'] == []
+    assert setup.read_json(path)['sandboxEnginePrefix'] == prefix, 'Completion retains the original receipt'
+
+
+def test_confirmed_blocked_setup_releases_engine_without_deleting_failed_record(tmp_path):
+    from amplifier_web import test_environment_setup as setup
+    prefix = str(tmp_path / 'applications/old/runtime/sandbox')
+    path, record = saved_sandbox_setup(tmp_path, prefix=prefix)
+    record.update(state='failed', phase='prerequisites', sourceResult={
+        'stage': 'blocked', 'reason': 'Synthetic missing prerequisite', 'missingPrerequisites': ['synthetic']})
+    setup.write_json(path, record)
+    original = path.read_bytes()
+    assert sandbox.retained_engine_references(tmp_path)['prefixes'] == []
+    assert path.read_bytes() == original
+
+
+def test_unfinished_setup_without_bundled_engine_has_no_engine_reference(tmp_path):
+    path, _ = saved_sandbox_setup(tmp_path, prefix=None)
+    original = path.read_bytes()
+    assert sandbox.retained_engine_references(tmp_path)['prefixes'] == []
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize('change', ['record', 'directory'])
+def test_setup_engine_snapshot_is_invalidated_by_record_or_directory_changes(tmp_path, change):
+    from amplifier_web import runtime_environment_retention as retention
+    prefix = str(tmp_path / 'applications/old/runtime/sandbox')
+    path, _ = saved_sandbox_setup(tmp_path, prefix=prefix)
+    snapshot = sandbox.retained_engine_references(tmp_path)
+    assert snapshot['prefixes'] == [prefix]
+    assert retention.references_unchanged(snapshot)
+    if change == 'record':
+        # An in-place change leaves the discovery directory untouched.
+        folder_before = retention.stat_witness(path.parent)
+        path.write_bytes(path.read_bytes() + b' ')
+        assert retention.stat_witness(path.parent) == folder_before
+    else:
+        record_before = retention.stat_witness(path)
+        saved_sandbox_setup(tmp_path, prefix=prefix, request='another-setup')
+        assert retention.stat_witness(path) == record_before
+    assert not retention.references_unchanged(snapshot)
+
+
+@pytest.mark.parametrize('change', ['record', 'directory'])
+def test_setup_engine_reference_change_during_read_refuses_snapshot(tmp_path, monkeypatch, change):
+    from amplifier_web import test_environment_setup as setup
+    prefix = str(tmp_path / 'applications/old/runtime/sandbox')
+    path, _ = saved_sandbox_setup(tmp_path, prefix=prefix)
+    read = setup.read_json
+    changed = False
+    def changing(candidate):
+        nonlocal changed
+        result = read(candidate)
+        if candidate == path and not changed:
+            changed = True
+            if change == 'record':
+                path.write_bytes(path.read_bytes() + b' ')
+            else:
+                saved_sandbox_setup(tmp_path, prefix=prefix, request='appeared-during-read')
+        return result
+    monkeypatch.setattr(setup, 'read_json', changing)
+    with pytest.raises(ValueError):
+        sandbox.retained_engine_references(tmp_path)
+    assert changed
+
+
+@pytest.mark.parametrize('change', ['invalid-json', 'not-object', 'missing-state', 'unknown-state',
+                                   'relative-prefix', 'non-string-prefix', 'nonprivate'])
+def test_malformed_setup_engine_record_keeps_retention_closed(tmp_path, change):
+    from amplifier_web import test_environment_setup as setup
+    path, record = saved_sandbox_setup(tmp_path, prefix=str(tmp_path / 'applications/old/runtime/sandbox'))
+    if change == 'invalid-json':
+        path.write_text('{')
+    elif change == 'not-object':
+        setup.write_json(path, [])
+    elif change == 'nonprivate':
+        path.chmod(0o644)
+    else:
+        if change == 'missing-state':
+            record.pop('state')
+        elif change == 'unknown-state':
+            record['state'] = 'future-unknown-state'
+        elif change == 'relative-prefix':
+            record['sandboxEnginePrefix'] = 'relative/runtime/sandbox'
+        else:
+            record['sandboxEnginePrefix'] = 42
+        setup.write_json(path, record)
+    with pytest.raises(ValueError):
+        sandbox.retained_engine_references(tmp_path)
+
+
+@pytest.mark.parametrize('target', ['windows-aarch64', 'windows-x86_64'])
+def test_windows_included_engine_binding_uses_native_sandbox_without_posix_prefix(tmp_path, monkeypatch, target):
+    from amplifier_web import consumer_updates
+    runtime = SimpleNamespace(folder=tmp_path, manifest={'target': target, 'build_inputs': {
+        'sandbox_engines': {'selectionSha256': 'a' * 64, 'path': None}}})
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: runtime)
+    monkeypatch.setenv('SANDBOX_COMPUTER_ENGINE_PREFIX', '/foreign/input')
+    assert sandbox.engine_prefix(tmp_path) is None
+    assert sandbox.engine_environment(tmp_path) == {}
+    assert list(tmp_path.iterdir()) == []
+
+
 async def test_stale_revision_foreign_owner_and_wrong_backend_arguments_do_not_execute(app, backend):
     row = (await start(app))['resource']
     with pytest.raises(AppError, match='changed'):
@@ -477,8 +615,8 @@ async def test_sandbox_settings_actions_require_existing_global_authority(app, m
     current = (await app.dispatch('testing.sandbox.read', {}))['result']
     source = app.state['sessions'][0]
     args = {'requestId': 'authorized-check', 'expectedRevision': current['revision']}
-    for action in ('check', 'select'):
-        extra = {} if action == 'check' else {'inspectionId': 'a'*32, 'candidateId': 'image-r1'}
+    for action in ('check', 'setup', 'select'):
+        extra = {'inspectionId': 'a'*32, 'candidateId': 'image-r1'} if action == 'select' else {}
         with pytest.raises(AppError, match='authority'):
             await agent(app, source, 'testing.sandbox.' + action, {**args, **extra}, 'denied-' + action)
     assert calls == []
@@ -501,3 +639,24 @@ def test_setup_worker_uses_included_isolated_python_without_forwarding_credentia
     assert result == {'ok': True, 'isolated': 1, 'credentialForwarded': False,
                       'request': {'action': 'setup-check', 'stateRoot': None,
                                   'sandboxPackage': worker.included_contract()}}
+
+
+@pytest.mark.parametrize('prefix', [None, '/original/runtime/sandbox'])
+def test_setup_worker_keeps_original_engine_selection_and_bounded_source_identity(tmp_path, monkeypatch, prefix):
+    import json
+    monkeypatch.setattr(sandbox.metadata, 'version', lambda _: '0.21.1')
+    monkeypatch.setattr(sandbox, '__file__', str(tmp_path / 'owner.py'))
+    monkeypatch.setattr(sandbox, 'engine_prefix', lambda home=None: pytest.fail('Recovery selected current engines'))
+    monkeypatch.setenv('SANDBOX_COMPUTER_ENGINE_PREFIX', '/foreign')
+    monkeypatch.setenv('OPENAI_API_KEY', 'not-forwarded')
+    (tmp_path / 'sandbox_environment_worker.py').write_text(
+        "import json,os,sys\np=json.load(sys.stdin)\n"
+        "print(json.dumps({'ok':True,'request':p,'prefix':os.getenv('SANDBOX_COMPUTER_ENGINE_PREFIX'),"
+        "'credentialForwarded':'OPENAI_API_KEY' in os.environ}))\n")
+    identity = {'rootDevice': 1, 'rootInode': 2, 'registryDevice': 1, 'registryInode': 3}
+    result = sandbox.check_setup('/original/state', action='setup-recover', state_identity=identity,
+        source_operation='amplifier-setup-' + 'a' * 32, engine_reference={'sandboxEnginePrefix': prefix})
+    assert result == {'ok': True, 'prefix': prefix, 'credentialForwarded': False, 'request': {
+        'action': 'setup-recover', 'stateRoot': '/original/state',
+        'sourceOperationId': 'amplifier-setup-' + 'a' * 32, 'stateIdentity': identity,
+        'sandboxPackage': worker.included_contract()}}

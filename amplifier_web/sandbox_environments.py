@@ -31,6 +31,9 @@ def engine_prefix(home=None):
     included = runtime.manifest['build_inputs'].get('sandbox_engines')
     if included is None:
         return None  # Earlier immutable runtimes do not contain engines.
+    if (runtime.manifest.get('target', '').startswith('windows-')
+            and isinstance(included, dict) and included.get('path') is None):
+        return None  # Windows uses the operating system's Sandbox capability.
     if not isinstance(included, dict) or included.get('path') != 'runtime/sandbox':
         raise ValueError('The included Sandbox engine binding is invalid. Repair Amplifier.')
     prefix = runtime.folder / 'runtime/sandbox'
@@ -48,11 +51,12 @@ def engine_environment(home=None, *, row=None):
 
 
 def retained_engine_references(home):
-    """Read our existing resource ledger, without initializing the Sandbox SDK.
+    """Read existing resource/setup records without initializing the Sandbox SDK.
 
     The candidate prefix is saved before acquisition and retained on unknown
     outcomes. A successful SDK result replaces it with its actual dependency.
-    Normal Stop keeps it; only confirmed removal releases it.
+    Normal Stop keeps it; only confirmed removal releases it. An interrupted
+    source import also keeps its original tools until setup has settled.
     """
     from .runtime_environment_retention import stat_witness, references_unchanged
     folder = Path(home) / 'workspace-resources'
@@ -60,6 +64,13 @@ def retained_engine_references(home):
     snapshot = {'witnesses': [(str(p), stat_witness(p)) for p in (
         folder, path, path.with_name(path.name + '-wal'), path.with_name(path.name + '-journal'))]}
     prefixes = set()
+    def retain(prefix):
+        if prefix is None:
+            return
+        if (not isinstance(prefix, str) or not Path(prefix).is_absolute()
+                or '..' in Path(prefix).parts or '\x00' in prefix):
+            raise ValueError('A retained Sandbox engine dependency is invalid.')
+        prefixes.add(prefix)
     if path.exists():
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError('The resource ledger is unavailable; included engines are retained.')
@@ -76,13 +87,27 @@ def retained_engine_references(home):
                     raise ValueError('A retained resource record is invalid.')
                 if row.get('backendType') != 'sandbox':
                     continue
-                prefix = row.get('sandboxEnginePrefix')
-                if prefix is None:
+                retain(row.get('sandboxEnginePrefix'))
+    from . import test_environment_setup as setup
+    folder = Path(home) / 'test-runner-setup'
+    snapshot['witnesses'].append((str(folder), stat_witness(folder)))
+    if folder.exists():
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not re.fullmatch(r'[a-f0-9]{32}\.json', entry.name):
                     continue
-                if (not isinstance(prefix, str) or not Path(prefix).is_absolute()
-                        or '..' in Path(prefix).parts or '\x00' in prefix):
-                    raise ValueError('A retained Sandbox engine dependency is invalid.')
-                prefixes.add(prefix)
+                path = Path(entry.path)
+                snapshot['witnesses'].append((str(path), stat_witness(path)))
+                row = setup.read_json(path)
+                if not isinstance(row, dict) or not isinstance(row.get('intent'), dict):
+                    raise ValueError('A retained Sandbox setup record is invalid.')
+                if row['intent'].get('action') != 'testing.sandbox.setup':
+                    continue
+                if (row.get('id') != path.stem or 'sandboxEnginePrefix' not in row
+                        or row.get('state') not in setup.ACTIVE | {'outcome_unknown', 'completed', 'failed'}):
+                    raise ValueError('A retained Sandbox setup dependency is invalid.')
+                if row['state'] in setup.ACTIVE | {'outcome_unknown'}:
+                    retain(row['sandboxEnginePrefix'])
     if not references_unchanged(snapshot):
         raise ValueError('Sandbox engine references changed during inspection.')
     return {**snapshot, 'prefixes': sorted(prefixes)}
@@ -109,28 +134,36 @@ def installed_package():
             'status': 'installed' if compatible else 'incompatible' if version is not None else 'missing'}
 
 
-def check_setup(state_root=None):
+def check_setup(state_root=None, *, action='setup-check', source_operation=None, engine_reference=None,
+                state_identity=None, capture_identity=False):
     """Only the explicit setup owner calls this included-library worker."""
     from .sandbox_environment_worker import included_contract
     _included(included_contract())
+    if action not in {'setup-check', 'setup-prepare', 'setup-recover'}:
+        raise ValueError('Choose the existing Sandbox setup operation.')
+    payload = {'action': action, 'stateRoot': state_root, 'sandboxPackage': included_contract()}
+    if source_operation is not None:
+        payload['sourceOperationId'] = source_operation
+    if state_identity is not None:
+        payload['stateIdentity'] = state_identity
+    if capture_identity:
+        payload['captureIdentity'] = True
     if os.name == 'nt':
-        return native_call({'action': 'setup-check', 'stateRoot': state_root,
-                            'sandboxPackage': included_contract()})
+        return native_call({**payload, 'action': 'setup-check'})
     environment = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(Path.home()), 'LANG': 'C.UTF-8'}
-    environment.update(engine_environment())
+    environment.update(engine_environment(row=engine_reference))
     if 'XDG_STATE_HOME' in os.environ:
         environment['XDG_STATE_HOME'] = os.environ['XDG_STATE_HOME']
     process = subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).with_name('sandbox_environment_worker.py'))],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment)
     # Library probes own their finite time limits. Do not detach a registry
     # initialization/upgrade while releasing the existing setup lock.
-    output, _ = process.communicate(json.dumps({'action': 'setup-check', 'stateRoot': state_root,
-                                                'sandboxPackage': included_contract()}).encode())
+    output, _ = process.communicate(json.dumps(payload).encode())
     if process.returncode or len(output) > 48 * 1024:
-        raise RuntimeError('Sandbox did not confirm its availability check. Its existing records were kept.')
+        raise RuntimeError('Sandbox did not confirm its setup result. Its existing records were kept.')
     result = json.loads(output)
     if not isinstance(result, dict) or result.get('ok') is not True:
-        raise RuntimeError('Sandbox did not confirm its availability check. Inspect its existing setup before checking again.')
+        raise RuntimeError('Sandbox did not confirm its setup result. Continue the original setup to inspect it; nothing was replayed.')
     return result
 
 
