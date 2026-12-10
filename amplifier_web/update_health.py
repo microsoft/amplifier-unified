@@ -597,7 +597,7 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
     batch = diagnostics.get('batch') or {}
     phase = state.get('phase')
     desired_current = seq.get('stage') == 'complete' and app.get('status') == 'current'
-    updates_available = (state.get('available') or seq.get('nextStage') or any(
+    updates_available = (state.get('available') or any(
         (seq.get(tier) or {}).get('available') for tier in ('included', 'other')))
     def result(status, title, detail, *, action=None, component=None, failure=None):
         retry_check = state.get('retryCheck') or {}
@@ -739,6 +739,11 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         # The checked inputs still meet the preparation owner's retry hold.
         # Independent app/tool work and current connection guidance take priority.
         return failed(retry_failure)
+    if seq.get('nextStage'):
+        # This is continuation of the accepted request, not another offer to
+        # install. The same projection must describe the busy controls.
+        return result('working', 'Finishing your update',
+                      'Amplifier is finishing the remaining update steps. This continues automatically.')
     if updates_available:
         return result('available', 'Updates available',
                       'Eligible component updates can continue independently. The application release check still needs attention.'

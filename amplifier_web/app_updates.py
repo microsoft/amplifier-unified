@@ -437,10 +437,8 @@ async def _stage(manager, *, selected=None, extras):
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage','succeeded',observedVersion=installed)
     intent = manager.service.state['updates'].get('applicationIntent')
-    # The publication derives the text: with no work running it says that the update starts now.
-    from .update_health import PREPARED_WAITING
-    await manager.publish(phase='app-staged',pendingApp={**release,'attemptId':manager.diagnostics.state['attemptId'],'generation':generation,'extras':extras,
-        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})},detail=PREPARED_WAITING)
+    await _publish_staged(manager, {**release,'attemptId':manager.diagnostics.state['attemptId'],'generation':generation,'extras':extras,
+        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})})
     if selected:
         from .app_features import record
         await record(manager, selected['requestId'], 'qualified', selection=selected,
@@ -486,10 +484,21 @@ async def _stage_consumer(manager, release, extras):
     manager.diagnostics.clear_failure()
     manager.diagnostics.record('stage', 'succeeded', observedVersion=version)
     intent = manager.service.state['updates'].get('applicationIntent')
-    from .update_health import PREPARED_WAITING
-    await manager.publish(phase='app-staged', pendingApp={**release, 'attemptId': record['attemptId'],
+    await _publish_staged(manager, {**release, 'attemptId': record['attemptId'],
         'generation': generation, 'extras': extras,
-        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})}, detail=PREPARED_WAITING)
+        **({'updateIntent': copy.deepcopy(intent)} if intent is not None else {})})
+
+
+async def _publish_staged(manager, release):
+    # Historical unknown outcomes are not evidence of running work. Observe
+    # their current owners before the first prepared-state publication; final
+    # activation still rechecks and retains native ownership through replacement.
+    operations = getattr(manager.service, 'operations', None)
+    if operations is not None:
+        async with manager.service.lock:
+            operations.reconcile_app_dependencies()
+    from .update_health import PREPARED_WAITING
+    await manager.publish(phase='app-staged', pendingApp=release, detail=PREPARED_WAITING)
 
 
 async def activate(manager, *, force=None):

@@ -483,6 +483,64 @@ async def test_real_app_stage_through_restart_never_claims_attention_or_waiting(
     managed.restart.assert_awaited_once_with(manager)
 
 
+@pytest.mark.parametrize('complete_payload', [False, True], ids=['wheel', 'complete-payload'])
+@pytest.mark.parametrize('writer_present', [False, True], ids=['absent-writer', 'live-writer'])
+async def test_first_prepared_publication_uses_current_operation_ownership(
+        managed, monkeypatch, tmp_path, complete_payload, writer_present):
+    from amplifier_foundation.session import SharedSessionStore
+    from amplifier_web.runtime import RuntimeManager
+    from test_update_wait_operations import journal_bytes, legacy_ended
+
+    service, manager = managed.service, managed.manager
+    runtime = RuntimeManager(command=['unused'])
+    runtime.home = service.data_dir
+    monkeypatch.setattr(service, 'runtime', runtime)
+    original_native = 'historical-command-owner'
+    sid = await legacy_ended(service, original_native)
+    saved = journal_bytes(service)
+    assert service.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
+    assert manager.app_busy()  # Restored history has not yet checked its current owner.
+    records = record_publications(service, monkeypatch)
+    writer = (SharedSessionStore(service._session()['workspace'], original_native).acquire(app='live-writer')
+              if writer_present else None)
+    try:
+        if complete_payload:
+            from amplifier_web import app_worker_qualification, consumer_updates, updates
+            from test_consumer_updates import payload, fake_runner
+            archive, delivery, rows = payload(tmp_path / 'consumer-input')
+            run, calls = fake_runner(rows)
+            monkeypatch.setattr(updates, 'process', run)
+            monkeypatch.setattr(app_updates.components, 'installed_graph', lambda: [])
+            monkeypatch.setattr(app_updates, 'installed_extras', lambda: [])
+            monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: None)
+
+            async def download(*args, **kwargs):
+                return archive
+
+            monkeypatch.setattr(consumer_updates, 'download', download)
+            service.state['updates']['application'] = {
+                'status': 'update', 'latest': rows[0]['version'],
+                'revision': rows[0]['stamp']['revision'], 'consumerBundle': delivery}
+            await app_updates.stage(manager)
+            assert len(calls) == 2
+        else:
+            await stage_replacement(managed, 'app')
+        first = next(row for row in records if row[0] == 'app-staged')
+        assert first[1] == ('waiting' if writer_present else 'starting')
+        assert first[7] == (WAITING if writer_present else STARTING)
+        blockers = service.state['updates']['blockers']
+        assert {row['sessionId'] for row in blockers if row['kind'] == 'operation'} == (
+            {sid} if writer_present else set())
+        assert manager.app_busy() is writer_present
+        # Neither the current absence nor the live owner changes the old outcome.
+        assert journal_bytes(service) == saved
+        assert service.operations.active_session_ids() == {sid}
+        managed.restart.assert_not_awaited()
+    finally:
+        if writer:
+            writer.release()
+
+
 async def test_real_probe_failure_keeps_marker_visible_and_health_unverified(managed, monkeypatch):
     await fail_replacement(managed, monkeypatch, 'app', 'probe')
     state = managed.service.state['updates']

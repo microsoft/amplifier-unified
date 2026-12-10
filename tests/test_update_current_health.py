@@ -98,6 +98,30 @@ def test_activation_retention_limit_alone_is_neutral_and_not_reinstallation():
     assert 'selectedFailure' not in result
 
 
+@pytest.mark.parametrize('stage', ['application', 'included', 'other'])
+@pytest.mark.parametrize('available', [0, 1])
+def test_queued_update_continuation_is_progress_not_another_install_offer(stage, available):
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='installed', available=available,
+                 sequence={'stage': stage, 'nextStage': stage, 'install': True})
+    before = copy.deepcopy(state)
+    result = health.current(state, proof)
+    assert result['status'] == 'working'
+    assert result['title'] == 'Finishing your update'
+    assert result['action'] is None and not result['actionRequired']
+    assert state == before
+
+
+def test_queued_continuation_never_hides_a_current_failure():
+    state, proof = acknowledged_app_with_old_component_history()
+    state.update(phase='error', error='The current update could not finish.',
+                 sequence={'stage': 'included', 'nextStage': 'other', 'install': True})
+    result = health.current(state, proof)
+    assert result['status'] == 'action-required'
+    assert result['title'] == 'Update could not finish'
+    assert result['actionRequired']
+
+
 @pytest.mark.parametrize('boundary', ['unavailable', 'failed-operation', 'pending-replacement',
                                      'app-update', 'tool-update', 'no-installed-proof'])
 def test_prebuilt_unavailable_preserves_failure_and_independent_update_priority(boundary):
