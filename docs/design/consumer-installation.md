@@ -38,6 +38,15 @@ package registry or build missing dependencies. Disposable offline journeys prov
 this separately from network access to published releases and AI providers.
 Developer source installs are not a substitute for this consumer path.
 
+Included Sandbox engines use the same immutable platform runtime as Python,
+for native and headless installations. The producer checks each engine's loader
+dependencies independently of Python: macOS permits system libraries and the
+captured engine closure; Linux records its required glibc versions and permits
+the system C ABI plus captured libraries. Only QEMU's system executable receives
+the upstream macOS Hypervisor entitlement. These package checks do not establish
+guest readiness, hardware acceleration or supported minimum OS versions; those
+remain actual platform qualification outcomes.
+
 Complete native and shell installations carry the selected frozen Reach archive
 in their qualified runtime. The application/runtime contract binds that selection;
 the existing bootstrap extracts the local archive into its ordinary cache. Missing

@@ -214,12 +214,14 @@ def capture_reach(app_wheel: Path, archive: Path | None, payload: Path, target: 
 
 
 def native_dependency_audit(payload, python, target):
-    if not target.startswith('darwin-'):
-        return None
     if str(ROOT / 'scripts') not in sys.path:
         sys.path.insert(0, str(ROOT / 'scripts'))
-    from consumer_native_dependencies import prepare_macos
-    return prepare_macos(payload, python=python, target=target)
+    from consumer_native_dependencies import audit_linux_engines, prepare_macos
+    if target.startswith('darwin-'):
+        return prepare_macos(payload, python=python, target=target)
+    if target.startswith('linux-') and (payload / 'runtime/sandbox').exists():
+        return audit_linux_engines(payload, target=target)
+    return None
 
 
 def check_closure(wheels: dict[str, Wheel], roots: list[Requirement], bindings: dict,

@@ -25,16 +25,22 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def native_files(root):
+def native_files(root, *, magic=MACHO):
     result = []
     for path in sorted(root.rglob('*')):
         if path.is_symlink():
             raise ValueError('Sign only captured ordinary payload files')
         if path.is_file():
             with path.open('rb') as stream:
-                if stream.read(4) in MACHO:
+                if stream.read(4) in magic:
                     result.append(path)
     return result
+
+
+def runtime_native_files(root):
+    """Only installed native inputs, never captured Git source trees."""
+    root = Path(root)
+    return native_files(root / 'python') + native_files(root / 'runtime/sandbox')
 
 
 def update_records(site_packages, changed):
@@ -67,9 +73,9 @@ def sign_runtime(root: Path, *, python: Path, identity: str, run=subprocess.run)
     root, python = root.resolve(), python.resolve()
     if not identity or identity.startswith('--') or any(c in identity for c in '\r\n\0'):
         raise ValueError('An explicit macOS code-signing identity is required')
-    # Git source snapshots are immutable author inputs. Only installed private
-    # Python bytes are code-signing outputs; never transform a source snapshot.
-    files = native_files(root / 'python')
+    # Git source snapshots are immutable author inputs. Sign the private Python
+    # and included engines only; never transform a source snapshot.
+    files = runtime_native_files(root)
     if python not in files:
         raise ValueError('Private interpreter is not a captured Mach-O executable')
     # Sign the interpreter last. Do not use --deep, which can silently rewrite
@@ -84,12 +90,19 @@ def sign_runtime(root: Path, *, python: Path, identity: str, run=subprocess.run)
             'com.apple.security.cs.disable-library-validation': True,
             'com.apple.security.cs.allow-unsigned-executable-memory': True,
         }))
+        hypervisor = Path(temporary) / 'qemu.plist'
+        # This is QEMU's upstream accel/hvf/entitlements.plist. Neither its
+        # image tool nor the ISO writer needs permission to run a virtual CPU.
+        hypervisor.write_bytes(plistlib.dumps({'com.apple.security.hypervisor': True}))
         for path in files:
             before = sha256(path)
             command = ['/usr/bin/codesign', '--force', '--sign', identity, '--options', 'runtime']
             command += ['--timestamp=none'] if identity == '-' else ['--timestamp']
             if path == python:
                 command += ['--entitlements', str(entitlements)]
+            elif path.parent == root / 'runtime/sandbox/bin' and path.name in {
+                    'qemu-system-aarch64', 'qemu-system-x86_64'}:
+                command += ['--entitlements', str(hypervisor)]
             command.append(str(path))
             run(command, check=True)
             run(['/usr/bin/codesign', '--verify', '--strict', '--verbose=2', str(path)], check=True)
