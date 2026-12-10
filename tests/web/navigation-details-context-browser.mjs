@@ -19,6 +19,11 @@ try{
  if(process.env.AMPLIFIER_TEST_DEV){vite=await createServer({configFile:false,root:source,cacheDir:out+'/vite-cache',server:{host:'127.0.0.1',port:0,hmr:false,proxy:{'/api':{target,changeOrigin:true,ws:true,configure(proxy){for(const event of ['proxyReq','proxyReqWs'])proxy.on(event,req=>req.setHeader('Origin',target))}},'/branding':target}},optimizeDeps:{include:['react','react-dom/client','react/jsx-dev-runtime']}});await vite.listen()}
  browser=await chromium.launch({headless:true,args:process.env.CHROMIUM_SINGLE_PROCESS==='1'?['--no-zygote','--single-process','--disable-gpu']:[]});
  page=await browser.newPage({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
+ // The page's events socket passes through the scenario, so a step can hold the
+ // frames that bring a chosen chat while the request that chose it is answered.
+ let frames=Promise.resolve();
+ await page.routeWebSocket(/\/api\/events\/ws/,socket=>{const host=socket.connectToServer();let order=Promise.resolve();host.onMessage(message=>{order=order.then(()=>frames).then(()=>socket.send(message))});socket.onMessage(message=>host.send(message))});
+ const holdFrames=()=>{let release;frames=new Promise(resolve=>{release=resolve});return release};
  const errors=[],requests=[];page.on('pageerror',error=>errors.push(error.message));page.on('request',req=>{if(new URL(req.url()).pathname==='/api/shell/resources')requests.push(req.postDataJSON())});
  const shell=()=>page.evaluate(()=>window.amplifier.getShellState().snapshots.chats);
  const act=(action,args)=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
@@ -53,14 +58,43 @@ try{
  await expect(details.locator('h3')).toHaveText(title);
  // Keyboard selection has no outside pointerdown to dismiss the old panel.
  // Select a distinct visible row, keeping the inspected row mounted.
- const next=await rows.evaluateAll((rows,ids)=>rows.find(row=>!ids.includes(row.dataset.sessionId))?.dataset.sessionId,[selected,inspected]);
- const nextButton=recent.locator(`[data-session-id="${next}"] .a-nav-chat-select`);
- await nextButton.focus();await page.keyboard.press('Enter');
- await expect.poll(async()=>(await shell()).selectedSessionId).toBe(next);
- await expect(row).toBeVisible();
- await expect(details,'old chat actions close when the selected chat changes').toHaveCount(0);
  const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});
- await expect(composer).toBeEditable();
+ const shown=()=>page.evaluate(()=>window.amplifier.getState().selectedSessionId);
+ // Choose a chat with Enter while the frames that bring it are held. The
+ // request is answered first, so the page knows the choice but does not have
+ // the chat: the old panel is still open and the history is not there. That
+ // order once spent the single focus claim before the chat had arrived.
+ const choose=async id=>{
+  const before=await shown(),release=holdFrames();
+  const answered=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/actions'&&response.request().postDataJSON()?.args?.action==='session.select');
+  const button=recent.locator(`[data-session-id="${id}"] .a-nav-chat-select`);
+  await button.focus();await page.keyboard.press('Enter');await answered;
+  assert.equal(await shown(),before,'The chosen chat has not arrived while its frames are held');
+  await expect(composer).not.toBeFocused();
+  return {button,release};
+ };
+ const arrived=async id=>{
+  await expect.poll(async()=>(await shell()).selectedSessionId).toBe(id);
+  await expect.poll(shown).toBe(id);
+  await expect(row).toBeVisible();
+  await expect(details,'old chat actions close when the selected chat changes').toHaveCount(0);
+  await expect(composer).toBeEditable();
+ };
+ // A person who moves on while the chat loads keeps the focus they took.
+ const other=await rows.evaluateAll((rows,ids)=>rows.find(row=>!ids.includes(row.dataset.sessionId))?.dataset.sessionId,[selected,inspected]);
+ const waiting=await choose(other);
+ await expect(waiting.button).toBeFocused();await page.keyboard.press('Tab');
+ const taken=recent.locator(`[data-session-id="${other}"]`).getByRole('button',{name:/Details and actions/});
+ await expect(taken).toBeFocused();
+ waiting.release();await arrived(other);
+ await expect(taken).toBeFocused();await expect(composer).not.toBeFocused();
+ // Open the peek again for the selection that keeps the keyboard's focus.
+ await more.focus();await page.keyboard.press('Enter');await expect(details).toBeVisible();
+ await page.mouse.move(1200,20);
+ const next=await rows.evaluateAll((rows,ids)=>rows.find(row=>!ids.includes(row.dataset.sessionId))?.dataset.sessionId,[selected,inspected,other]);
+ const pending=await choose(next);
+ await expect(pending.button).toBeFocused();
+ pending.release();await arrived(next);
  await expect(composer).toBeFocused();
  // A fresh explicit peek is still allowed without selecting its target.
  await more.focus();await page.keyboard.press('Enter');await expect(details).toBeVisible();
