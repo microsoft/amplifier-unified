@@ -253,6 +253,27 @@ def _never_selected(pointer):
     return not pointer.get('current') and not pointer.get('previous')
 
 
+def packaged_evidence(manager):
+    """Observe the serving base, not extension or existing-worker readiness.
+
+    None means the legacy generation/setup owners apply. An invalid claimed
+    payload gives no proof and must not borrow an older generation's health.
+    Full payload verification is cached by the serving owner; this read occurs
+    at refresh, never on each status publication.
+    """
+    from .consumer_updates import running_runtime
+    from .consumer_runtime import channel_selected
+    try:
+        runtime = running_runtime(manager.home)
+        if runtime is None or not channel_selected(runtime):
+            return None
+        return {'packagedRuntime': {
+            'bundleSha256': runtime.sha256,
+            'packageCount': len(runtime.manifest['build_inputs']['wheels'])}}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {}
+
+
 def setup_evidence(manager):
     """Verify setup's own record on an installation that never selected a generation.
 
@@ -746,6 +767,10 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
                       action='check', component='Amplifier Unified')
     if local_changes or desired_current:
         if evidence.get('configurationChanged'):
+            if evidence.get('packagedRuntime'):
+                return result('unchecked', 'Application is up to date',
+                              'The packaged components match this application. Custom component status needs a new check for your current settings.',
+                              action='check')
             # Nothing failed, and nothing is required of the person: a saved AI
             # connection gives this state. A quiet status, so no unread mark.
             # Known here: the key of the settings is not the key of the record,
@@ -767,6 +792,15 @@ def current(state, evidence=None, *, explicit_retry=False, connection=None, retr
         if local_changes:
             return result('unchecked', 'Custom sources kept',
                           'Local source changes are kept as configured and are not replaced automatically. Source details remain available; no repair is required for intentional customization.')
+        if evidence.get('packagedRuntime'):
+            # A base inventory is not a claim that custom extensions qualify or
+            # that retained workers loaded these versions. Keep that boundary
+            # visible without turning extension coverage into a global failure.
+            if any(row.get('prebuiltUnavailable') for row in state.get('items', [])):
+                return result('unchecked', 'Application is up to date',
+                              'The packaged components match this application. Custom components are kept separately; no packaged update covers them.')
+            return result('current', 'You’re up to date',
+                          'The application and its packaged components are up to date. Custom extensions and existing conversations are checked separately.')
         if any(row.get('prebuiltUnavailable') for row in state.get('items', [])):
             # Coverage limits a future replacement, not the verified installation.
             # Current failures, pending effects and missing installed proof keep
@@ -852,12 +886,14 @@ async def refresh(manager):
     """Read the installed proof and the facts beside it; the caller publishes."""
     import asyncio
     revision = manager.service.state.get('configurationRevision')
-    # Health accepts a package that the record does not name (active_evidence).
-    evidence = await asyncio.to_thread(active_evidence, manager, explain_configuration=True,
-                                       allow_additions=True)
-    if not evidence:
-        # With no selected generation, setup's record is the only installed proof.
-        evidence = await asyncio.to_thread(setup_evidence, manager)
+    evidence = await asyncio.to_thread(packaged_evidence, manager)
+    if evidence is None:
+        # Nonpackaged installations retain their existing proof owner. Health
+        # accepts a package that the record does not name (active_evidence).
+        evidence = await asyncio.to_thread(active_evidence, manager, explain_configuration=True,
+                                           allow_additions=True)
+        if not evidence:
+            evidence = await asyncio.to_thread(setup_evidence, manager)
     from .update_partial import retained_after_check
     from .update_sequence import StaleAppSelection, verify_app_selection
     def retry_action():
@@ -882,14 +918,16 @@ async def refresh(manager):
                         batch['attemptId'], dict(batch['retry']), copy.deepcopy(failure))
             return available, hold
         except StaleAppSelection:
-            if evidence.get('setupRecord'):
-                # Setup proves installed inventory, not a changed desired
+            if evidence.get('setupRecord') or evidence.get('packagedRuntime'):
+                # Installed inventory does not prove a changed desired
                 # configuration. Reuse this already-required witness read.
                 evidence['configurationChanged'] = True
             return False, None
         except (OSError, ValueError, TypeError, KeyError):
             if evidence.get('setupRecord'):
                 evidence.clear()  # Unreadable current settings prove no completed desired check.
+            elif evidence.get('packagedRuntime'):
+                evidence['configurationChanged'] = True
             return False, None  # Missing/stale selection proof never offers a retry.
     retry_available, retry_hold = await asyncio.to_thread(retry_action)
     waiting = await asyncio.to_thread(read_connection, manager)

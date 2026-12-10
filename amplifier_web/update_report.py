@@ -213,7 +213,8 @@ async def collect(manager):
     report['updateState'].update(
         activationUnknown=limitation.get('activationUnknown') is True,
         configurationChanged=limitation.get('configurationChanged') is True)
-    report['updateState']['healthProof'] = ('generation' if proof.get('generation') else
+    report['updateState']['healthProof'] = ('packaged-runtime' if proof.get('packagedRuntime') else
+                                            'generation' if proof.get('generation') else
                                             'setup-record' if proof.get('setupRecord') else 'none')
     from .app_updates import RELEASE_CHECK_STAGES, RELEASE_CHECK_REASONS
     application = state.get('application') or {}

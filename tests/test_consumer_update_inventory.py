@@ -14,6 +14,7 @@ import pytest
 
 from amplifier_web import consumer_updates, update_sequence, updates
 from amplifier_web.host import config as configuration
+from test_consumer_channel_runtime import channel, unchanged  # noqa: F401 -- real composed payload fixture
 from test_consumer_updates import stage
 
 
@@ -91,7 +92,7 @@ async def test_legacy_sealed_check_does_not_query_component_branches_or_registri
 
 @pytest.mark.parametrize('change', ['extension', 'provider-source', 'module-override', 'instance-override',
                                   'local-behavior', 'local-profile', 'custom-selected-profile'])
-async def test_custom_configuration_requires_prebuilt_coverage(packaged, monkeypatch, change):
+async def test_custom_configuration_does_not_remove_installed_base_inventory(packaged, monkeypatch, change):
     if change == 'extension':
         packaged.config.settings['bundle'] = {'added': {'custom': 'git+https://example.invalid/custom@main'}}
     elif change == 'provider-source':
@@ -109,8 +110,8 @@ async def test_custom_configuration_requires_prebuilt_coverage(packaged, monkeyp
     else:
         packaged.config.settings['bundle'] = {'active': 'anchors'}
     rows = classify(packaged)
-    assert len(rows) == 5 and all(row.get('missing') for row in rows)
-    assert rows[0]['id'] == 'runtime:environment'
+    assert len(rows) == 4 and not any(row.get('missing') for row in rows)
+    assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
     assert all(row['status'] == 'unavailable' and not row['eligible'] for row in rows)
 
 
@@ -190,7 +191,7 @@ async def test_existing_source_row_keeps_its_newer_revision_and_policy(packaged)
     assert row['status'] == 'local_changes' and not row['eligible']
 
 
-async def test_repeated_inventory_reuses_payload_proof_but_observes_configuration_changes(packaged, monkeypatch):
+async def test_repeated_inventory_reuses_payload_proof_across_configuration_changes(packaged, monkeypatch):
     original = consumer_updates.load_runtime
     calls = []
     def load(*args, **kwargs):
@@ -201,7 +202,8 @@ async def test_repeated_inventory_reuses_payload_proof_but_observes_configuratio
         assert len(classify(packaged)) == 4
     assert len(calls) == 1
     packaged.config.settings['sources'] = {'modules': {'new': 'git+https://example.invalid/custom@main'}}
-    assert classify(packaged)[0]['id'] == 'runtime:environment'
+    assert len(classify(packaged)) == 4
+    assert not any(row.get('missing') for row in classify(packaged))
     assert len(calls) == 1
 
 
@@ -252,4 +254,216 @@ async def test_inventory_fences_changes_while_payload_classification_yields(pack
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
+        await service.close()
+
+
+@pytest.mark.parametrize('custom', ['registered', 'active', 'local', 'provider-pin'])
+async def test_channel_base_and_custom_source_have_independent_inventory(channel, custom):
+    uri = 'git+https://example.invalid/extension@main'
+    if custom == 'registered':
+        channel.config.settings['bundle'] = {'added': {'custom': uri}}
+    elif custom == 'active':
+        channel.config.settings['bundle'] = {'active': 'custom', 'added': {'custom': uri}}
+    elif custom == 'local':
+        channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+    else:
+        uri = 'git+https://example.invalid/provider@' + 'e' * 40
+        channel.config.settings['config']['providers'][0]['source'] = uri
+    extension = update_sequence.git_source(uri)
+    settings = copy.deepcopy(channel.config.settings)
+    rows = update_sequence.classify(channel.home, [
+        {'id': 'worker', 'kind': 'runtime dependency', 'package': 'worker',
+         'current': '1.0.0', 'status': 'not_checked', 'eligible': True},
+    ], selection={'sources': [channel.source.copy(), extension], 'witness': 'f' * 64})
+    base = next(row for row in rows if row['id'] == 'worker')
+    assert base['current'] == base['latest'] == '2.0.0'
+    assert base['channelManaged'] and base['status'] == 'current' and not base['eligible']
+    assert base['channelManifestSha256'] == channel.runtime.sha256
+    assert 'Existing conversations' in base['detail']
+    extra = next(row for row in rows if row.get('url') == extension['url'])
+    assert extra['ref'] == extension['ref'] and extra['current'] is None
+    assert not extra.get('channelManaged') and extra['prebuiltUnavailable']
+    assert extra['status'] == ('pinned' if custom == 'provider-pin' else 'unavailable')
+    assert not extra['eligible']
+    assert len(rows) == 3
+    # Reclassification is not a second inventory owner and must not duplicate
+    # the synthetic declaration rows it published on the first observation.
+    assert len(update_sequence.classify(channel.home, rows, selection={
+        'sources': [channel.source.copy(), extension], 'witness': 'f' * 64})) == 3
+    assert channel.config.settings == settings
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('choice', ['pinned', 'local', 'local_changes', 'check_failed', 'fork', 'other-ref', 'smart-tool'])
+async def test_channel_inventory_never_substitutes_an_explicit_source_choice(channel, choice):
+    row = {**channel.source, 'id': 'choice', 'kind': 'bundle / module',
+           'package': 'worker', 'current': 'e' * 40, 'eligible': False, 'status': choice}
+    if choice == 'fork':
+        row.update(url='https://example.invalid/fork', status='not_checked')
+    elif choice == 'other-ref':
+        row.update(ref='custom-branch', status='not_checked')
+    elif choice == 'smart-tool':
+        row.update(kind='smart tool', status='update', eligible=True)
+    before = copy.deepcopy(row)
+    rows = update_sequence.classify(channel.home, [row], selection={
+        'sources': [channel.source.copy()], 'witness': 'f' * 64})
+    result = rows[0]
+    assert all(result[key] == before[key] for key in ('url', 'ref', 'current', 'package'))
+    assert not result.get('channelManaged') and 'channelManifestSha256' not in result
+    assert result['status'] == ('unavailable' if choice in {'fork', 'other-ref'} else before['status'])
+    assert result['eligible'] is (choice == 'smart-tool')
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('change', ['fork', 'pin', 'failure'])
+async def test_changed_row_must_not_reuse_an_earlier_channel_claim(channel, change):
+    rows = update_sequence.classify(channel.home, [], selection={
+        'sources': [channel.source.copy()], 'witness': 'f' * 64})
+    row = rows[0]
+    assert row['channelManaged']
+    if change == 'fork':
+        row['url'] = 'https://example.invalid/fork'
+    else:
+        row['status'] = 'pinned' if change == 'pin' else 'check_failed'
+        row['detail'] = 'Independent source outcome'
+    result = update_sequence.classify(channel.home, rows, selection={
+        'sources': [channel.source.copy()], 'witness': 'f' * 64})[0]
+    assert not result.get('channelManaged') and 'channelManifestSha256' not in result
+    assert 'provenance' not in result and result['prebuiltUnavailable']
+    assert result['status'] == {'fork': 'unavailable', 'pin': 'pinned', 'failure': 'check_failed'}[change]
+    if change != 'fork':
+        assert result['detail'] == 'Independent source outcome'
+
+
+async def test_channel_health_proves_base_without_qualifying_extensions_or_old_workers(channel, monkeypatch):
+    from amplifier_web import update_health as health
+    channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'},
+             'application': {'status': 'current'}, 'items': []}
+    manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',
+        diagnostics=SimpleNamespace(state={}), service=SimpleNamespace(state={'updates': state}), inventory=[])
+    def forbidden(*args, **kwargs):
+        pytest.fail('Base health consulted an unrelated extension generation or setup record')
+    monkeypatch.setattr(health, 'active_evidence', forbidden)
+    monkeypatch.setattr(health, 'setup_evidence', forbidden)
+    await health.refresh(manager)
+    assert manager._active_update_evidence == {'packagedRuntime': {
+        'bundleSha256': channel.runtime.sha256,
+        'packageCount': len(channel.runtime.manifest['build_inputs']['wheels'])}}
+    result = health.projection(manager)
+    assert result['status'] == 'current'
+    assert 'Custom extensions and existing conversations are checked separately' in result['detail']
+    assert 'qualified components are ready' not in result['detail']
+    state['items'] = [{'id': 'custom', 'status': 'unavailable', 'prebuiltUnavailable': True}]
+    result = health.projection(manager)
+    assert result['status'] == 'unchecked' and not result['actionRequired']
+    assert 'packaged components match' in result['detail']
+    assert 'Custom components are kept separately' in result['detail']
+    unchanged(channel)
+
+
+@pytest.mark.parametrize('boundary', ['source-failure', 'failed-operation', 'replacement',
+                                     'restart', 'preparation', 'app-update', 'tool-update'])
+def test_packaged_base_proof_cannot_hide_current_failures_or_independent_updates(boundary):
+    from amplifier_web import update_health as health
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'},
+             'application': {'status': 'current'}, 'items': []}
+    if boundary == 'source-failure':
+        state['items'] = [{'status': 'check_failed', 'detail': 'Source unavailable'}]
+    elif boundary == 'failed-operation':
+        state.update(phase='error', error='The current attempt failed.')
+    elif boundary == 'replacement':
+        state['pendingReplacement'] = {'attemptId': 'a' * 32}
+    elif boundary == 'restart':
+        state['pendingRestart'] = {'requestStatus': 'uncertain'}
+    elif boundary == 'preparation':
+        state['diagnostics'] = {'componentPreparation': {'retry': {'mode': 'inspect'}}}
+    elif boundary == 'app-update':
+        state.update(available=1, appAvailable=True, application={'status': 'update'})
+    else:
+        state.update(available=1, items=[{'kind': 'smart tool', 'status': 'update'}])
+    before = copy.deepcopy(state)
+    original = health.current(state)
+    observed = health.current(state, {'packagedRuntime': {'bundleSha256': 'f' * 64, 'packageCount': 5}})
+    assert observed == original and observed['status'] not in {'current', 'unchecked'}
+    assert state == before
+
+
+@pytest.mark.parametrize('damage', ['missing-proof', 'manifest', 'interpreter'])
+async def test_invalid_channel_health_does_not_fall_back_to_an_old_extension_graph(channel, monkeypatch, damage):
+    from amplifier_web import update_health as health
+    if damage == 'missing-proof':
+        (channel.candidate['folder'] / 'validated.json').unlink()
+    elif damage == 'manifest':
+        (channel.runtime.folder / 'bundle.json').write_text('{}')
+    else:
+        monkeypatch.setattr(consumer_updates.sys, 'prefix', '/different/python')
+    manager = SimpleNamespace(home=channel.home, directory=channel.home / 'updates',
+        diagnostics=SimpleNamespace(state={}), inventory=[],
+        service=SimpleNamespace(state={'updates': {'phase': 'checked', 'sequence': {'stage': 'complete'},
+                                                  'application': {'status': 'current'}, 'items': []}}))
+    def forbidden(*args, **kwargs):
+        pytest.fail('An invalid serving claim borrowed legacy installed proof')
+    monkeypatch.setattr(health, 'active_evidence', forbidden)
+    monkeypatch.setattr(health, 'setup_evidence', forbidden)
+    await health.refresh(manager)
+    assert manager._active_update_evidence == {}
+    assert health.projection(manager)['status'] == 'unverified'
+    unchanged(channel)
+
+
+async def test_channel_health_and_inventory_share_one_payload_verification(channel, monkeypatch):
+    from amplifier_web import update_health as health
+    original = consumer_updates.load_runtime
+    reads = []
+    def load(*args, **kwargs):
+        reads.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(consumer_updates, 'load_runtime', load)
+    manager = SimpleNamespace(home=channel.home)
+    for _ in range(4):
+        rows = update_sequence.classify(channel.home, [], selection={
+            'sources': [channel.source.copy()], 'witness': 'f' * 64})
+        assert rows[0]['channelManaged']
+        assert health.packaged_evidence(manager)['packagedRuntime']['bundleSha256'] == channel.runtime.sha256
+    assert len(reads) == 1
+    unchanged(channel)
+
+
+async def test_channel_check_reports_extension_limit_without_freezing_base(channel, monkeypatch):
+    from amplifier_web import app_updates
+    from amplifier_web.service import AppService
+    channel.config.settings['bundle'] = {'app': ['git+https://example.invalid/extension@main']}
+    async def close():
+        pass
+    service = AppService(channel.home, SimpleNamespace(close=close), workspace=channel.home)
+    manager = updates.UpdateManager(service)
+    service.update_manager = manager
+    async def application(**kwargs):
+        return {'id': 'application', 'kind': 'app', 'status': 'current'}
+    async def inventory(**kwargs):
+        return update_sequence.classify(channel.home, [{
+            'id': 'worker', 'kind': 'runtime dependency', 'package': 'worker',
+            'current': '1.0.0', 'status': 'not_checked', 'eligible': True}],
+            selection=update_sequence.app_selection(channel.home))
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Read-only packaged check contacted a component resolver')
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', forbidden)
+    monkeypatch.setattr('amplifier_web.runtime_registry_updates.check', forbidden)
+    try:
+        await manager.check()
+        state = service.state['updates']
+        assert state['error'] is None and state['available'] == 0
+        assert 'No packaged update covers some custom components' in state['detail']
+        assert 'update separately' in state['detail']
+        assert state['currentStatus']['status'] == 'unchecked'
+        assert not state['currentStatus']['actionRequired']
+        base = next(row for row in manager.inventory if row['id'] == 'worker')
+        assert base['channelManaged'] and base['status'] == 'current' and base['current'] == '2.0.0'
+        extension = next(row for row in manager.inventory if row.get('url') == 'https://example.invalid/extension')
+        assert extension['prebuiltUnavailable'] and not extension.get('channelManaged')
+        assert not state.get('pendingRelease')
+    finally:
         await service.close()

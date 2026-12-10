@@ -60,6 +60,29 @@ async def test_diagnostics_action_reads_without_changing_state(tmp_path):
     assert not service.update_manager.lock.locked()
     await service.close()
 
+
+@pytest.mark.parametrize('proof,expected', [
+    ({'packagedRuntime': {'bundleSha256': 'f' * 64, 'packageCount': 5}}, 'packaged-runtime'),
+    ({'generation': 'a' * 32}, 'generation'),
+    ({'setupRecord': True}, 'setup-record'),
+    ({}, 'none'),
+])
+async def test_support_report_names_installed_proof_without_claiming_worker_readiness(tmp_path, monkeypatch, proof, expected):
+    import copy
+    from types import SimpleNamespace
+    state = {'phase': 'checked', 'sequence': {'stage': 'complete'},
+             'application': {'status': 'current'}, 'items': []}
+    manager = SimpleNamespace(home=tmp_path, lock=asyncio.Lock(), requires_idle=lambda state: False,
+        service=SimpleNamespace(state={'updates': state}), _active_update_evidence=proof)
+    monkeypatch.setattr(update_report, 'runtime_report', lambda home: {})
+    before = copy.deepcopy(state)
+    report = await update_report.collect(manager)
+    assert report['updateState']['healthProof'] == expected
+    assert 'workerReady' not in report['updateState']
+    assert 'bundleSha256' not in json.dumps(report)  # The category needs no extra inventory disclosure.
+    assert state == before
+
+
 async def test_support_report_includes_the_exact_health_selection_outside_recent_events(tmp_path, monkeypatch):
     import copy
     from types import SimpleNamespace
