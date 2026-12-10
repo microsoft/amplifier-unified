@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build an Ubuntu bootstrap package; personal setup runs only on first launch.
+"""Build an online or complete Ubuntu package; personal setup runs on first launch.
 
 dpkg owns this bootstrap and its Python. Amplifier owns its separate per-user
 application, services and data; package upgrade/removal never walks user homes.
@@ -16,11 +16,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from package_consumer_bootstrap import TARGETS, bootstrap, branding, digest
+from package_consumer_bootstrap import MODULES, TARGETS, bootstrap, branding, digest
 from package_consumer_host import python_support
+from amplifier_web.consumer_bundles import _regular, stage_archive
 
 ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 LAUNCHER = """#!/bin/sh
@@ -84,13 +87,26 @@ def _desktop(archive, expected, destination):
     return {"sha256": expected, "version": metadata["Version"], "depends": metadata["Depends"]}
 
 
-def compose(*, archive, archive_sha256, target, cache, output, desktop=None, desktop_sha256=None):
+def compose(*, archive, archive_sha256, target, cache, output, desktop=None, desktop_sha256=None,
+            host_archive=None, host_archive_sha256=None, host_manifest_sha256=None):
     if target not in ARCHITECTURES:
         raise ValueError("The Ubuntu package requires a Linux target")
     archive, output = Path(archive), Path(output)
     if (desktop is None) != (desktop_sha256 is None):
         raise ValueError("Select the native package and its exact checksum together")
     metadata = bootstrap(archive, archive_sha256)
+    complete = any(item is not None for item in (host_archive, host_archive_sha256, host_manifest_sha256))
+    if complete:
+        if any(item is None for item in (host_archive, host_archive_sha256, host_manifest_sha256)):
+            raise ValueError("Select the complete host archive and both exact checksums together")
+        # Old immutable bootstraps remain valid for online packages. A complete
+        # package must carry this producer's exact reader, including its verifier.
+        with zipfile.ZipFile(archive) as package:
+            for name in MODULES:
+                member = f"amplifier_web/{name}.py"
+                if (member not in package.namelist()
+                        or package.read(member) != (ROOT / member).read_text(encoding="utf-8").encode("utf-8")):
+                    raise ValueError("Complete setup needs the bootstrap built from this producer's source")
     if output.exists() or output.is_symlink():
         raise ValueError("Use a new Ubuntu package output file")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -102,9 +118,29 @@ def compose(*, archive, archive_sha256, target, cache, output, desktop=None, des
         program.mkdir(parents=True)
         python = python_support().prepare(TARGETS[target], Path(cache), program / "python")
         shutil.copyfile(archive, program / "bootstrap.pyz")
+        host = None
+        launcher = LAUNCHER
+        if complete:
+            # Copy the unchanged canonical ZIP, then verify the bytes that will
+            # actually ship. Package-manager installation never enters its code.
+            _regular(Path(host_archive))
+            shutil.copyfile(host_archive, program / "host.zip")
+            verified = Path(temporary) / "verified-host"
+            staged = stage_archive(program / "host.zip", verified,
+                expected_archive_sha256=host_archive_sha256, expected_sha256=host_manifest_sha256, target=target)
+            manifest = json.loads((verified / "bundle.json").read_bytes())
+            if python != manifest["build_inputs"]["python"]:
+                raise ValueError("Bootstrap Python differs from the selected host runtime")
+            host = {"version": staged["version"], "source": staged["source"], "target": target,
+                    "sha256": host_archive_sha256, "manifestSha256": host_manifest_sha256}
+            shutil.rmtree(verified)
+            launcher = launcher.replace(' "$@"',
+                ' --host-archive /usr/lib/amplifier-setup/host.zip'
+                ' --host-archive-sha256 ' + host_archive_sha256 +
+                ' --host-manifest-sha256 ' + host_manifest_sha256 + ' "$@"')
         entry = package / "usr/bin/amplifier-setup"
         entry.parent.mkdir(parents=True)
-        entry.write_text(LAUNCHER)
+        entry.write_text(launcher)
         entry.chmod(0o755)
         desktop_entry = package / "usr/share/applications/amplifier-setup.desktop"
         desktop_entry.parent.mkdir(parents=True)
@@ -132,8 +168,10 @@ def compose(*, archive, archive_sha256, target, cache, output, desktop=None, des
             + ("Replaces: amplifier-desktop\nConflicts: amplifier-desktop\n" if native else "")
             + "Installed-Size: " + str((installed_size + 1023) // 1024) + "\n"
             "Description: Install or repair Amplifier for your account\n"
-            " Downloads a compatible release over public HTTPS. Keeps personal chats,\n"
-            " settings and credentials outside package-owned files. Run amplifier-setup\n"
+            + (" Includes complete software for installation and repair without downloads.\n" if complete else
+               " Downloads a compatible release over public HTTPS.\n")
+            + " Keeps personal chats, settings and credentials outside package-owned files.\n"
+            " Run amplifier-setup\n"
             " as your regular account after installing this package.\n")
         # Native maintainer scripts load/remove only the native owner's AppArmor
         # profile. No service, trust, account or home setup runs under dpkg/root.
@@ -148,11 +186,12 @@ def compose(*, archive, archive_sha256, target, cache, output, desktop=None, des
                        check=True, capture_output=True, text=True, timeout=180)
     if digest(archive) != archive_sha256:
         raise ValueError("The selected setup bootstrap changed during packaging")
-    return {"schemaVersion": 1, "kind": "ubuntu-online-bootstrap", "target": target,
+    return {"schemaVersion": 1, "kind": "ubuntu-complete-installer" if complete else "ubuntu-online-bootstrap", "target": target,
             "version": metadata["version"], "source": metadata["source"],
             "file": str(output), "sha256": digest(output), "bootstrapSha256": archive_sha256,
             "python": python, "installsApplication": False, "changesUserData": False,
-            "desktop": native, "installsNativeClient": native is not None}
+            "desktop": native, "installsNativeClient": native is not None,
+            **({"host": host, "includesApplication": True} if complete else {})}
 
 
 def main():
@@ -163,6 +202,9 @@ def main():
     parser.add_argument("--target", choices=ARCHITECTURES, required=True)
     parser.add_argument("--desktop", type=Path)
     parser.add_argument("--desktop-sha256")
+    parser.add_argument("--host-archive", type=Path, help="Include this complete host ZIP for offline installation and repair")
+    parser.add_argument("--host-archive-sha256")
+    parser.add_argument("--host-manifest-sha256")
     print(json.dumps(compose(**vars(parser.parse_args()))))
 
 

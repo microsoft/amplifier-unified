@@ -1,5 +1,6 @@
 """Combine exact native and bootstrap packages without installing either."""
 from pathlib import Path
+import json
 import shutil
 import subprocess
 
@@ -92,5 +93,78 @@ def test_invalid_native_selection_never_produces_combined_package(tmp_path, monk
         selected.pop('desktop_sha256')
     with pytest.raises(ValueError):
         ubuntu.compose(**args, **selected)
+    assert not args['output'].exists()
+    assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
+
+
+def complete_inputs(tmp_path, monkeypatch):
+    from scripts.package_consumer_archive import seal
+    from amplifier_web.consumer_bundles import manifest_digest
+    from test_consumer_bundles import fixture_bundle
+
+    args = compose_inputs(tmp_path, monkeypatch)
+    Path(args['archive']).unlink()
+    selected = shared.build(args['archive'], version='1.2.3', source='b' * 40)
+    args['archive_sha256'] = selected['sha256']
+    folder, manifest, _ = fixture_bundle(tmp_path)
+    manifest['build_inputs'] = {'python': {'target': shared.TARGETS[args['target']], 'fixture': True}}
+    (folder / 'bundle.json').write_text(json.dumps(manifest))
+    sealed = seal(folder, tmp_path / 'complete', expected_sha256=manifest_digest(folder), target=args['target'])
+    args.update(host_archive=Path(sealed['archive']), host_archive_sha256=sealed['sha256'],
+                host_manifest_sha256=sealed['manifestSha256'])
+    return args, manifest
+
+
+def test_complete_combined_package_keeps_exact_media_and_fixed_native_setup_entry(tmp_path, monkeypatch):
+    args, manifest = complete_inputs(tmp_path, monkeypatch)
+    desktop, files = native_package(tmp_path)
+    result = ubuntu.compose(**args, desktop=desktop, desktop_sha256=shared.digest(desktop))
+    assert result['kind'] == 'ubuntu-complete-installer'
+    assert result['includesApplication'] and result['installsNativeClient']
+    assert result['changesUserData'] is False and result['installsApplication'] is False
+    assert result['host'] == {'version': manifest['version'], 'source': manifest['source'],
+        'target': args['target'], 'sha256': args['host_archive_sha256'], 'manifestSha256': args['host_manifest_sha256']}
+    payload, control = tmp_path / 'payload', tmp_path / 'control'
+    subprocess.run(['dpkg-deb', '--extract', str(args['output']), str(payload)], check=True)
+    subprocess.run(['dpkg-deb', '--control', str(args['output']), str(control)], check=True)
+    assert (payload / 'usr/lib/amplifier-setup/host.zip').read_bytes() == args['host_archive'].read_bytes()
+    assert shared.digest(payload / 'usr/lib/amplifier-setup/bootstrap.pyz') == args['archive_sha256']
+    entry = payload / 'usr/bin/amplifier-setup'
+    launcher = entry.read_text()
+    assert '--host-archive /usr/lib/amplifier-setup/host.zip' in launcher
+    assert '--host-archive-sha256 ' + args['host_archive_sha256'] in launcher
+    assert '--host-manifest-sha256 ' + args['host_manifest_sha256'] in launcher
+    assert '"$@"' in launcher and '--channel' not in launcher
+    assert subprocess.run(['sh', '-n', str(entry)], capture_output=True).returncode == 0
+    assert len(list((payload / 'usr/share/applications').iterdir())) == 1
+    assert (payload / 'usr/lib/amplifier-desktop/amplifier_desktop/setup.py').read_bytes() == files['usr/lib/amplifier-desktop/amplifier_desktop/setup.py']
+    assert 'without downloads' in (control / 'control').read_text()
+    assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
+
+
+@pytest.mark.parametrize('failure', ['archive', 'manifest', 'target', 'python', 'missing-hash', 'old-bootstrap'])
+def test_invalid_complete_selection_produces_no_package(tmp_path, monkeypatch, failure):
+    args, _ = complete_inputs(tmp_path, monkeypatch)
+    if failure == 'archive':
+        args['host_archive'].write_bytes(b'changed')
+    elif failure == 'manifest':
+        args['host_manifest_sha256'] = '0' * 64
+    elif failure == 'target':
+        args['target'] = 'linux-x86_64'
+    elif failure == 'python':
+        class Python:
+            def prepare(self, target, cache, destination):
+                destination.mkdir()
+                return {'different': 'locked input'}
+        monkeypatch.setattr(ubuntu, 'python_support', Python)
+    elif failure == 'missing-hash':
+        args.pop('host_manifest_sha256')
+    elif failure == 'old-bootstrap':
+        earlier = tmp_path / 'earlier'
+        earlier.mkdir()
+        archive, selected = fixture_bootstrap(earlier)
+        args.update(archive=archive, archive_sha256=selected['sha256'])
+    with pytest.raises(ValueError):
+        ubuntu.compose(**args)
     assert not args['output'].exists()
     assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))

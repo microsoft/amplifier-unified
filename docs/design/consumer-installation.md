@@ -51,6 +51,21 @@ guidance and desktop entry, just as online setup does. Its bare bootstrap copies
 only the archive verifier. A completion failure retains the confirmed installation
 and operation identity; it does not replay setup or lose that result.
 
+Ubuntu's combined native package can also include an exact complete host ZIP.
+The existing Ubuntu producer takes `--host-archive`, `--host-archive-sha256` and
+`--host-manifest-sha256` together, verifies the complete inventory and its locked
+Python, and embeds the unchanged ZIP beside the bootstrap. Its fixed
+`amplifier-setup` launcher supplies that selection to the same setup reader, so
+native Install and Repair need no catalog, release download or package registry.
+The bootstrap still verifies the archive before running its backend; missing,
+damaged or wrong-platform media refuses without an online fallback. This mode
+keeps the existing channel preference (Recommended for a new installation),
+does not select a published recipe or claim publication, and does not switch
+channels during setup. Normal Settings can change the channel later. Discovery,
+confirmation, privacy consent, preparation, activation, stopped-state retention
+and native completion remain the same existing owners. dpkg installs only the
+shared native app and setup media, never a person's host, trust or data.
+
 ### Product name and installed command
 
 New installations present **Amplifier**, and the public terminal entry is
