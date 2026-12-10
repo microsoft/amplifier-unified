@@ -1164,11 +1164,11 @@ def test_receipt_write_does_not_wait_for_a_failure_that_waiting_cannot_cure(mode
 
 # The last message's sentence about a certificate that Windows did not delete, complete. A No is Windows'
 # own answer: it kept the certificate. After another failure the text does not say that Windows kept it.
-KEPT = 'Windows kept the certificate "{name}". It works only for Amplifier on this PC.'
-UNKNOWN = 'Windows can still hold the certificate "{name}". It works only for Amplifier on this PC.'
-KEPT_OF_2 = ('Windows kept at least one of the 2 certificates named "{name}". '
+KEPT = "Windows kept this installation's local certificate. It works only for Amplifier on this PC."
+UNKNOWN = "Windows can still hold this installation's local certificate. It works only for Amplifier on this PC."
+KEPT_OF_2 = ("Windows kept at least one of the 2 local certificates from this installation. "
              "Each works only for Amplifier on this PC.")
-UNKNOWN_OF_2 = ('Windows can still hold one or more of the 2 certificates named "{name}". '
+UNKNOWN_OF_2 = ("Windows can still hold one or more of the 2 local certificates from this installation. "
                 "Each works only for Amplifier on this PC.")
 
 
@@ -1176,7 +1176,6 @@ UNKNOWN_OF_2 = ('Windows can still hold one or more of the 2 certificates named 
     ("removed", None), ("absent", None), ("declined", KEPT), ("blocked", UNKNOWN), (OSError("store"), UNKNOWN)])
 def test_uninstall_asks_windows_once_to_delete_its_certificate_and_every_answer_finishes(
         uninstaller, monkeypatch, answer, kept):
-    from amplifier_web.windows_trust import ROOT_NAME
     state, consumer = uninstaller.state, uninstaller.consumer
     state["certificate"], state["windows_answer"] = b"this installation's root", answer
     monkeypatch.setattr(consumer.sys, "stdout", None)
@@ -1185,11 +1184,11 @@ def test_uninstall_asks_windows_once_to_delete_its_certificate_and_every_answer_
     # One attempt, after the stop, the task and every entry.
     assert state["calls"].count(("certificate",)) == 1 and state["calls"][-1] == ("certificate",)
     (question, _), (confirmation, _) = state["notices"]
-    assert f'delete the certificate "{ROOT_NAME}"' in question and "Select Yes there to remove it" in question
+    assert "delete this installation's local certificate" in question and "Select Yes there to remove it" in question
     assert "Amplifier is uninstalled" in confirmation
     # A certificate that stays is said plainly, and it is not an error. The message ends with that sentence.
     folder = "Your chats, settings, accounts and the program files are still in this folder:\n" + str(uninstaller.root)
-    assert confirmation.endswith(folder + ("\n\n" + kept.format(name=ROOT_NAME) if kept else ""))
+    assert confirmation.endswith(folder + ("\n\n" + kept if kept else ""))
     assert ("certificate" in confirmation.replace(str(uninstaller.root), "")) is bool(kept)
     assert "could not" not in confirmation and "Reference:" not in confirmation
 
@@ -1250,7 +1249,6 @@ def test_only_roots_that_windows_trusts_for_this_installation_count_as_its_certi
     ([OSError("store"), "declined"], "declined", KEPT_OF_2)])
 def test_uninstall_asks_windows_once_for_each_certificate_that_windows_holds(
         uninstaller, monkeypatch, answers, outcome, kept):
-    from amplifier_web.windows_trust import ROOT_NAME
     state, consumer = uninstaller.state, uninstaller.consumer
     # The current certificate, and one that `setup-tls force` replaced and the person kept.
     state["certificate"], state["windows_answer"] = [b"current root", b"replaced root"], list(answers)
@@ -1260,28 +1258,27 @@ def test_uninstall_asks_windows_once_for_each_certificate_that_windows_holds(
     # Two attempts, one for each, after the stop, the task and every entry. A No does not stop the second.
     assert state["calls"][-2:] == [("certificate",), ("certificate",)] and state["calls"].count(("certificate",)) == 2
     (question, _), (confirmation, _) = state["notices"]
-    assert (f'At the end, Windows asks 2 times whether to delete a certificate named "{ROOT_NAME}". '
+    assert ("At the end, Windows asks 2 times whether to delete a local certificate from this installation. "
             "Windows holds 2 of them. Select Yes each time to remove them.") in question
     assert "Amplifier is uninstalled" in confirmation
     # The text gives the number that Windows was asked about, and no number of those that stay.
     folder = "Your chats, settings, accounts and the program files are still in this folder:\n" + str(uninstaller.root)
-    assert confirmation.endswith(folder + ("\n\n" + kept.format(name=ROOT_NAME) if kept else ""))
+    assert confirmation.endswith(folder + ("\n\n" + kept if kept else ""))
     words = confirmation.replace(str(uninstaller.root), "")  # The folder's path is not the product's text.
     assert ("certificate" in words) is bool(kept) and "the certificate" not in words
 
 
 def test_the_uninstall_question_says_how_often_windows_asks():
     from amplifier_web import windows_consumer as consumer
-    from amplifier_web.windows_trust import ROOT_NAME
     assert consumer._certificate_sentence(None, at_the_end=True) == ""
     assert consumer._certificate_sentence([b"a"], at_the_end=True) == (
-        f'\n\nAt the end, Windows asks whether to delete the certificate "{ROOT_NAME}". '
+        "\n\nAt the end, Windows asks whether to delete this installation's local certificate. "
         "Select Yes there to remove it.")
     assert consumer._certificate_sentence([b"a"], at_the_end=False) == (
-        f'\n\nDuring the uninstall, Windows asks whether to delete the certificate "{ROOT_NAME}". '
+        "\n\nDuring the uninstall, Windows asks whether to delete this installation's local certificate. "
         "That is a separate question.")
     assert consumer._certificate_sentence([b"a", b"b", b"c"], at_the_end=False) == (
-        f'\n\nDuring the uninstall, Windows asks 3 times whether to delete a certificate named "{ROOT_NAME}". '
+        "\n\nDuring the uninstall, Windows asks 3 times whether to delete a local certificate from this installation. "
         "Windows holds 3 of them. Those are separate questions.")
 
 

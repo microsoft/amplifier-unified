@@ -260,18 +260,18 @@ def review_browser_trust(root, urls, pin, *, fresh=None):
                "Thumbprint in the Windows message:\n" + windows_trust.thumbprint(certificate))
     if not earlier:
         owner_notice(
-            "Windows will now ask one question: whether to install a certificate named \""
-            + windows_trust.ROOT_NAME + "\". Select Yes.\n\n" + purpose)
+            "Windows will now ask one question: whether to install this installation's local certificate. "
+            "Select Yes.\n\n" + purpose)
     else:
         owner_notice(
             f"Windows will now ask {len(earlier) + 1} questions.\n\n"
-            "First: whether to install a certificate named \"" + windows_trust.ROOT_NAME + "\". Select Yes.\n\n"
+            "First: whether to install this installation's local certificate. Select Yes.\n\n"
             + purpose + "\n\n"
-            + ("Then, after your Yes: whether to delete the earlier certificate of the same name. Amplifier "
+            + ("Then, after your Yes: whether to delete this installation's earlier local certificate. Amplifier "
                "made a new certificate and no longer uses the earlier one. Select Yes.\n\n"
                "Thumbprint in that Windows message:\n" if len(earlier) == 1 else
-               f"Then, after your Yes, {len(earlier)} times: whether to delete an earlier certificate of the "
-               "same name. Amplifier made a new certificate and no longer uses the earlier ones. "
+               f"Then, after your Yes, {len(earlier)} times: whether to delete an earlier local certificate "
+               "from this installation. Amplifier made a new certificate and no longer uses the earlier ones. "
                "Select Yes each time.\n\n"
                "Thumbprints in those Windows messages:\n")
             # At most five lines of them: the message must stay on the screen.

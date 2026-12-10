@@ -94,11 +94,11 @@ def _local_certificate_names(ca, leaf, stable_name):
     from datetime import UTC, datetime
 
     now = datetime.now(UTC)
-    common_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
+    names = [x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]) for name in tls.LOCAL_CA_NAMES]
     basic = ca.extensions.get_extension_for_class(x509.BasicConstraints)
     usage = ca.extensions.get_extension_for_class(x509.KeyUsage)
     constraints = ca.extensions.get_extension_for_class(x509.NameConstraints)
-    if (ca.subject != common_name or ca.issuer != common_name or not basic.critical
+    if (ca.subject not in names or ca.issuer != ca.subject or not basic.critical
             or not basic.value.ca or basic.value.path_length != 0
             or not usage.critical or not usage.value.key_cert_sign or not usage.value.crl_sign
             or usage.value.digital_signature or usage.value.content_commitment

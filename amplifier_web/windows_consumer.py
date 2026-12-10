@@ -631,15 +631,14 @@ def _forget_root(certificate):
 
 def _certificate_sentence(certificate, *, at_the_end):
     """The uninstall question's sentence on what Windows asks: once for each certificate that it holds."""
-    from .windows_trust import ROOT_NAME
     if not certificate:
         return ""
     when = "At the end" if at_the_end else "During the uninstall"
     if len(certificate) == 1:
-        return (f'\n\n{when}, Windows asks whether to delete the certificate "{ROOT_NAME}". '
+        return (f"\n\n{when}, Windows asks whether to delete this installation's local certificate. "
                 + ("Select Yes there to remove it." if at_the_end else "That is a separate question."))
-    return (f'\n\n{when}, Windows asks {len(certificate)} times whether to delete a certificate named '
-            f'"{ROOT_NAME}". Windows holds {len(certificate)} of them. '
+    return (f"\n\n{when}, Windows asks {len(certificate)} times whether to delete a local certificate "
+            f"from this installation. Windows holds {len(certificate)} of them. "
             + ("Select Yes each time to remove them." if at_the_end else "Those are separate questions."))
 
 
@@ -655,17 +654,16 @@ def _certificate_left(certificate, trust):
     Neither outcome says for which certificate, so the text for several gives no number of those
     that stay.
     """
-    from .windows_trust import ROOT_NAME
     if trust not in {"declined", "blocked"}:
         return ""
     count = len(certificate or ())
     if count < 2:
-        return ("\n\n" + (f'Windows kept the certificate "{ROOT_NAME}".' if trust == "declined" else
-                          f'Windows can still hold the certificate "{ROOT_NAME}".')
+        return ("\n\n" + ("Windows kept this installation's local certificate." if trust == "declined" else
+                          "Windows can still hold this installation's local certificate.")
                 + " It works only for Amplifier on this PC.")
-    return ("\n\n" + (f'Windows kept at least one of the {count} certificates named "{ROOT_NAME}".'
+    return ("\n\n" + (f"Windows kept at least one of the {count} local certificates from this installation."
                       if trust == "declined" else
-                      f'Windows can still hold one or more of the {count} certificates named "{ROOT_NAME}".')
+                      f"Windows can still hold one or more of the {count} local certificates from this installation.")
             + " Each works only for Amplifier on this PC.")
 
 

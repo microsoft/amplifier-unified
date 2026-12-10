@@ -889,7 +889,9 @@ certificates again, as in step 4 of
 
 This is for a PC that was set up with the Windows setup file. Each
 `amplifier-unified setup-tls force` there makes a new certificate named
-"Amplifier Unified (this PC only)". Windows keeps the earlier one in your list
+"Amplifier (this PC only)". Existing installations can still have certificates
+named "Amplifier Unified (this PC only)"; their identity and trust are preserved.
+Windows keeps the earlier one in your list
 of trusted root certificates until it is deleted. Nobody can use an earlier
 certificate: no signing key exists for it, and it names only addresses of this
 PC.
@@ -949,8 +951,8 @@ still holds. You can delete those, and only those.
 
 1. Press the Windows key and **R**, type `certmgr.msc` and press Enter.
 2. Open **Trusted Root Certification Authorities**, then **Certificates**.
-3. Double-click a certificate named "Amplifier Unified (this PC only)". Select
-   the **Details** tab and look at **Thumbprint**. Windows can show the 40
+3. Double-click a certificate named "Amplifier (this PC only)" or the earlier
+   "Amplifier Unified (this PC only)". Select the **Details** tab and look at **Thumbprint**. Windows can show the 40
    characters in small letters and without spaces.
 4. If that thumbprint is on a line below "Earlier certificates that Windows
    still holds" in the output above, close the window and delete the

@@ -26,7 +26,8 @@ import ipaddress
 import os
 import threading
 
-from .windows_tls import ROOT_NAME  # The name Windows shows in its confirmation.
+from .windows_tls import ROOT_NAME  # The subject of a newly created identity.
+from .windows_tls import ROOT_NAMES
 
 _PROVIDER_SYSTEM = 10              # CERT_STORE_PROV_SYSTEM_W
 _ENCODING = 0x00010001             # X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
@@ -55,12 +56,12 @@ def _shape(root):
     """
     from cryptography import x509
     from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ROOT_NAME)])
+    names = [x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]) for name in ROOT_NAMES]
     basic = root.extensions.get_extension_for_class(x509.BasicConstraints)
     usage = root.extensions.get_extension_for_class(x509.KeyUsage).value
     purposes = root.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     constraints = root.extensions.get_extension_for_class(x509.NameConstraints)
-    if (root.subject != name or root.issuer != name
+    if (root.subject not in names or root.issuer != root.subject
             or not basic.critical or not basic.value.ca or basic.value.path_length != 0
             or not usage.key_cert_sign or list(purposes) != [ExtendedKeyUsageOID.SERVER_AUTH]
             or not constraints.critical or constraints.value.excluded_subtrees

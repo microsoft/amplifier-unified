@@ -1116,8 +1116,12 @@ with it. The private store holds `ca.crt`, `leaf.crt` and `leaf.key`, and no
 
 | Certificate | Shape |
 | --- | --- |
-| Root | `Amplifier Unified (this PC only)`, path length 0, server-authentication use only, 825 days. Critical name constraints permit only `localhost`, `127.0.0.1`, `::1` and addresses the owner configured, as exact hosts and full-length address masks. The constraints are a second barrier. |
+| Root | `Amplifier (this PC only)`, path length 0, server-authentication use only, 825 days. Critical name constraints permit only `localhost`, `127.0.0.1`, `::1` and addresses the owner configured, as exact hosts and full-length address masks. The constraints are a second barrier. |
 | Server | No subject name. A critical subject alternative name with the same names, so every name lies inside the root's constraints. Valid exactly as long as the root. Its key stays on disk because the host needs it. The computer name is left out: nothing opens the app by that name, and a renamed PC must not need a certificate that cannot be issued. |
+
+Existing roots named `Amplifier Unified (this PC only)` retain their exact
+certificate bytes and trust. The naming change creates no replacement certificate
+and never identifies a root for removal by its name.
 
 `windows_trust.py` owns the Windows step. When the launcher's check finds the
 connection untrusted, it:

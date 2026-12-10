@@ -126,13 +126,19 @@ def test_windows_tls_paths_are_lexical(monkeypatch):
     assert tls.tls_dir(Path("relative")) == wf.address("relative") / "config/tls"
 
 
-def test_create_then_read_then_force_keeps_ca_and_real_handshake(simulated, sample):
+@pytest.mark.parametrize("ca_name", ["Amplifier Local CA", "Amplifier Unified Local CA"])
+def test_create_then_read_then_force_keeps_ca_and_real_handshake(simulated, sample, monkeypatch, ca_name):
+    from cryptography.x509.oid import NameOID
     root, pinned, state = simulated
-    configured = tls.setup_local_ca(root, sample[0])
+    with monkeypatch.context() as initial:
+        initial.setattr(tls, "LOCAL_CA_NAME", ca_name)
+        configured = tls.setup_local_ca(root, sample[0])
     assert configured["tls"] == {"method": "ca", **wt._LAYOUT}
     assert state["publications"] == [
         ("ca.key", False), ("ca.crt", False), ("leaf.key", False), ("leaf.crt", False)]
     before = {p.name: p.read_bytes() for p in pinned.path.iterdir()}
+    assert x509.load_pem_x509_certificate(before["ca.crt"]).subject == x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, ca_name)])
     context = tls.ssl_context(root, configured)
     peer = handshake(context, before["ca.crt"])
     assert peer == x509.load_pem_x509_certificate(before["leaf.crt"]).public_bytes(serialization.Encoding.DER)
@@ -174,7 +180,7 @@ def test_keyless_root_and_server_certificate_have_the_local_only_shape(simulated
     wt.create_identity(root, sample[0])
     certificate = x509.load_pem_x509_certificate((pinned.path / "ca.crt").read_bytes())
     leaf = x509.load_pem_x509_certificate((pinned.path / "leaf.crt").read_bytes())
-    assert certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == wt.ROOT_NAME
+    assert certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "Amplifier (this PC only)"
     basic = certificate.extensions.get_extension_for_class(x509.BasicConstraints)
     assert basic.critical and basic.value.ca and basic.value.path_length == 0
     constraints = certificate.extensions.get_extension_for_class(x509.NameConstraints)
@@ -231,15 +237,21 @@ def test_identity_with_a_signing_key_on_disk_is_not_keyless(simulated, sample):
     assert wt.keyless_identity(root) is None
 
 
-def test_keyless_identity_is_checked_unchanged_by_the_ordinary_setup_command(simulated, sample):
+@pytest.mark.parametrize("root_name", ["Amplifier (this PC only)", "Amplifier Unified (this PC only)"])
+def test_keyless_identity_is_checked_unchanged_by_the_ordinary_setup_command(simulated, sample, monkeypatch, root_name):
+    from amplifier_web import windows_trust
     root, pinned, state = simulated
-    wt.create_identity(root, sample[0])
+    with monkeypatch.context() as initial:
+        initial.setattr(wt, "ROOT_NAME", root_name)
+        wt.create_identity(root, sample[0])
     before = {p.name: p.read_bytes() for p in pinned.path.iterdir()}
     count = len(state["publications"])
     configured = tls.setup_local_ca(root, sample[0])  # What setup's CLI check runs.
     assert configured["tls"] == {"method": "ca", **wt._LAYOUT}
     assert len(state["publications"]) == count
     assert {p.name: p.read_bytes() for p in pinned.path.iterdir()} == before
+    windows_trust.check(*wt.keyless_identity(root), configured)
+    handshake(tls.ssl_context(root, configured), before["ca.crt"], strict=True)
     # A missing server certificate is never reissued silently: no key can sign it.
     (pinned.path / "leaf.crt").unlink()
     (pinned.path / "leaf.key").unlink()
@@ -249,9 +261,13 @@ def test_keyless_identity_is_checked_unchanged_by_the_ordinary_setup_command(sim
     assert [p.name for p in pinned.path.iterdir()] == ["ca.crt"]
 
 
-def test_force_replaces_a_keyless_identity_with_a_new_one_for_the_configured_names(simulated, sample):
+@pytest.mark.parametrize("root_name", ["Amplifier (this PC only)", "Amplifier Unified (this PC only)"])
+def test_force_replaces_a_keyless_identity_with_a_new_one_for_the_configured_names(simulated, sample, monkeypatch, root_name):
+    from cryptography.x509.oid import NameOID
     root, pinned, state = simulated
-    old = wt.create_identity(root, sample[0])
+    with monkeypatch.context() as initial:
+        initial.setattr(wt, "ROOT_NAME", root_name)
+        old = wt.create_identity(root, sample[0])
     old_leaf = (pinned.path / "leaf.crt").read_bytes()
     wider = deployment.validate_server({
         "public_origins": ["https://pc.example.ts.net:23456"], "tls": {"method": "ca", **wt._LAYOUT}})
@@ -267,6 +283,9 @@ def test_force_replaces_a_keyless_identity_with_a_new_one_for_the_configured_nam
     assert sorted(p.name for p in pinned.path.iterdir()) == ["ca.crt", "leaf.crt", "leaf.key", wt._REPLACED]
     new, leaf = wt.keyless_identity(root)
     assert new != old and (pinned.path / "leaf.crt").read_bytes() != old_leaf
+    assert wt.replaced_roots(root) == [old]
+    assert x509.load_der_x509_certificate(old).subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == root_name
+    assert x509.load_der_x509_certificate(new).subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == "Amplifier (this PC only)"
     saved = (pinned.path / "ca.crt").read_bytes()
     assert b"PRIVATE KEY" not in saved
     context = tls.ssl_context(root, configured)

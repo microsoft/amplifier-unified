@@ -760,7 +760,7 @@ def test_trust_step_explains_then_windows_asks_once_for_the_exact_fresh_root(tru
     text, options = events[2][1:]
     assert options == {}  # One OK: the single extra click of the journey.
     assert "Windows will now ask one question" in text and "Select Yes" in text
-    assert '"Amplifier Unified (this PC only)"' in text
+    assert "this installation's local certificate" in text
     assert "only for the private connection between your browser and Amplifier on this PC" in text
     assert "71A44501 61589BA0 7236E01B 8BF48F15 5B4A7606" in text
     assert len(text) < 520
@@ -779,9 +779,9 @@ def test_after_force_one_message_names_both_questions_and_windows_is_asked_to_de
     text, options = events[2][1:]
     assert options == {}  # Still one Amplifier message with one OK.
     assert text.startswith("Windows will now ask 2 questions.") and "one question" not in text
-    assert 'First: whether to install a certificate named "Amplifier Unified (this PC only)". Select Yes.' in text
+    assert "First: whether to install this installation's local certificate. Select Yes." in text
     # The second question comes only after the person's Yes to the first, and the message says so.
-    assert ("Then, after your Yes: whether to delete the earlier certificate of the same name. Amplifier "
+    assert ("Then, after your Yes: whether to delete this installation's earlier local certificate. Amplifier "
             "made a new certificate and no longer uses the earlier one. Select Yes.") in text
     # Each thumbprint stands with its own question.
     assert text.index("print of saved-root") < text.index("Then, after") < text.index("print of earlier-root")

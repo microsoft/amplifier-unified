@@ -407,14 +407,13 @@ def test_yes_twice_deletes_in_the_one_order_that_keeps_every_interruption_safe(d
 def test_certificate_answer_never_stops_the_removal_and_is_said_in_the_confirmation(
         deleter, monkeypatch, roots, answer, outcome, said):
     """A No is Windows' own answer: it kept the certificate. After another failure the text does not say that."""
-    from amplifier_web.windows_trust import ROOT_NAME
     state, root, consumer = deleter.state, deleter.root, deleter.consumer
     state["choices"], state["windows_answer"] = ["yes", "yes"], answer
     state["certificate"] = b"root" if roots == 1 else [b"current root", b"replaced root"]
     monkeypatch.setattr(consumer.sys, "stdout", None)
     assert deleter.run()["certificate"] == outcome and state["calls"].count(("certificate",)) == roots
     (confirmation, _), = state["notices"]
-    sentence = CERTIFICATE_LEFT[said].format(certificate=ROOT_NAME) if said else ""
+    sentence = CERTIFICATE_LEFT[said] if said else ""
     assert confirmation == LAST_MESSAGES["delete"].format(folder=root) + sentence
     words = confirmation.replace(str(root), "")  # The folder's path is not the product's text.
     assert ("certificate" in words) is bool(said)
@@ -426,7 +425,6 @@ def test_certificate_answer_never_stops_the_removal_and_is_said_in_the_confirmat
 @pytest.mark.parametrize("trust", ["declined", "blocked"])
 def test_further_message_after_a_confirmation_that_windows_did_not_show_says_the_same_about_the_certificate(
         deleter, monkeypatch, roots, trust):
-    from amplifier_web.windows_trust import ROOT_NAME
     state, root, consumer = deleter.state, deleter.root, deleter.consumer
     state["choices"], state["windows_answer"] = ["yes", "yes"], trust
     state["certificate"] = b"root" if roots == 1 else [b"current root", b"replaced root"]
@@ -434,7 +432,7 @@ def test_further_message_after_a_confirmation_that_windows_did_not_show_says_the
     refused = not_shown_once(monkeypatch, "Amplifier is uninstalled.")
     with pytest.raises(SystemExit):
         consumer.main(["--root", str(root), "--uninstall"])
-    sentence = CERTIFICATE_LEFT[trust, roots].format(certificate=ROOT_NAME)
+    sentence = CERTIFICATE_LEFT[trust, roots]
     (again, _), = state["notices"]
     assert refused[0] == LAST_MESSAGES["delete"].format(folder=root) + sentence
     assert again == (LAST_MESSAGES["delete, and Windows did not show the confirmation"].format(folder=root)
@@ -2809,7 +2807,7 @@ QUESTIONS = {
         "Select Yes to delete them, together with the program files. Amplifier asks you once more before it "
         "deletes anything.\n\n"
         "Select Cancel to keep Amplifier installed.\n\n"
-        'During the uninstall, Windows asks whether to delete the certificate "{certificate}". That is a '
+        "During the uninstall, Windows asks whether to delete this installation's local certificate. That is a "
         "separate question.",
     "second question":
         "Delete everything that Amplifier keeps in this folder?\n\n{folder}\n\n"
@@ -2888,12 +2886,12 @@ DELETED = UNINSTALLED + "Your chats, settings, saved accounts and stored keys ar
 # least one the deletion failed in another way. In some of those cases the program does not know whether
 # Windows still holds it, so the text does not say that Windows kept it.
 CERTIFICATE_LEFT = {
-    ("declined", 1): '\n\nWindows kept the certificate "{certificate}". It works only for Amplifier on this PC.',
-    ("blocked", 1): '\n\nWindows can still hold the certificate "{certificate}". '
+    ("declined", 1): "\n\nWindows kept this installation's local certificate. It works only for Amplifier on this PC.",
+    ("blocked", 1): "\n\nWindows can still hold this installation's local certificate. "
                     "It works only for Amplifier on this PC.",
-    ("declined", 2): '\n\nWindows kept at least one of the 2 certificates named "{certificate}". '
+    ("declined", 2): "\n\nWindows kept at least one of the 2 local certificates from this installation. "
                      "Each works only for Amplifier on this PC.",
-    ("blocked", 2): '\n\nWindows can still hold one or more of the 2 certificates named "{certificate}". '
+    ("blocked", 2): "\n\nWindows can still hold one or more of the 2 local certificates from this installation. "
                     "Each works only for Amplifier on this PC.",
 }
 LAST_MESSAGES = {
@@ -2926,18 +2924,17 @@ LAST_MESSAGES = {
 
 
 def test_every_question_and_every_text_of_a_stop_is_exactly_this_text(deleter, monkeypatch):
-    from amplifier_web.windows_trust import ROOT_NAME
     consumer = deleter.consumer
     shown = shown_by_the_product(deleter, monkeypatch, as_shown=True)
     for name, text in QUESTIONS.items():
-        assert shown[name] == text.format(folder=deleter.root, certificate=ROOT_NAME), name
+        assert shown[name] == text.format(folder=deleter.root), name
     # With several working chats only the first sentence of that question differs.
     assert shown["working question with three chats"] == QUESTIONS["working question"].replace(
         "Amplifier is working on a chat right now.", "Amplifier is working on 3 chats right now.")
     # With two certificates only the last sentence of the first question differs.
     one, two = shown["first question"], shown["first question with two certificates"]
     assert one.rsplit("\n\n", 1)[0] == two.rsplit("\n\n", 1)[0] and two.rsplit("\n\n", 1)[1] == (
-        f'During the uninstall, Windows asks 2 times whether to delete a certificate named "{ROOT_NAME}". '
+        "During the uninstall, Windows asks 2 times whether to delete a local certificate from this installation. "
         "Windows holds 2 of them. Those are separate questions.")
     for name, text in STOPS.items():
         assert consumer._UNFINISHED[name] == text, name
@@ -2969,12 +2966,11 @@ def test_every_question_and_every_text_of_a_stop_is_exactly_this_text(deleter, m
 
 def test_every_last_message_and_both_forms_of_the_two_questions_are_exactly_these_texts(deleter, monkeypatch):
     """The texts that `test_every_question_...` does not reach: they need another answer or another folder."""
-    from amplifier_web.windows_trust import ROOT_NAME
     state, root, consumer = deleter.state, deleter.root, deleter.consumer
     monkeypatch.setattr(consumer.sys, "stdout", None)
 
     def text(name, table=LAST_MESSAGES):
-        return table[name].format(folder=root, certificate=ROOT_NAME)
+        return table[name].format(folder=root)
 
     # What `_removed_notice` and `_last_files` build, for each kind of folder at the end.
     several = list("abcdefg")
@@ -2995,15 +2991,15 @@ def test_every_last_message_and_both_forms_of_the_two_questions_are_exactly_thes
     two = [b"current root", b"replaced root"]
     for (answer, count), sentence in CERTIFICATE_LEFT.items():
         asked = two if count == 2 else [b"root"]
-        left = sentence.format(certificate=ROOT_NAME)
+        left = sentence
         assert consumer._certificate_left(asked, answer) == left
         assert consumer._removed_notice(root, [], answer, certificate=asked) == text("delete") + left
         assert consumer._removed_notice(root, None, answer, last=False, certificate=asked) == text(
             "delete, Windows did not show the confirmation, entries that are not Amplifier's") + left
     # Three certificates: only the number differs.
     for answer in ("declined", "blocked"):
-        assert consumer._certificate_left([b"a", b"b", b"c"], answer) == CERTIFICATE_LEFT[answer, 2].format(
-            certificate=ROOT_NAME).replace("of the 2 certificates", "of the 3 certificates")
+        assert consumer._certificate_left([b"a", b"b", b"c"], answer) == CERTIFICATE_LEFT[answer, 2].replace(
+            "of the 2 local certificates", "of the 3 local certificates")
     # Every other answer says nothing about a certificate, for one and for several.
     for answer in ("removed", "absent", "none"):
         assert consumer._certificate_left(two, answer) == consumer._certificate_left(None, answer) == ""
@@ -3013,7 +3009,7 @@ def test_every_last_message_and_both_forms_of_the_two_questions_are_exactly_thes
     deleter.run()
     (first, cancel), (second, _) = state["questions"]
     # Without a trusted certificate the first question ends with its Cancel sentence.
-    with_certificate = QUESTIONS["first question"].format(folder=root, certificate=ROOT_NAME)
+    with_certificate = QUESTIONS["first question"].format(folder=root)
     assert cancel and first == with_certificate.rsplit("\n\n", 1)[0]
     assert first.endswith("Select Cancel to keep Amplifier installed.") and "certificate" not in first
     assert second == QUESTIONS["second question"].format(folder=root)
@@ -3026,7 +3022,6 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
         deleter, monkeypatch, journal, certificate):
     """The keep path: a whole installation (No to the first question), and a journal that proves no delete choice."""
     from amplifier_web import windows_trust
-    from amplifier_web.windows_trust import ROOT_NAME
     state, root, consumer = deleter.state, deleter.root, deleter.consumer
     monkeypatch.setattr(consumer.sys, "stdout", None)
     if certificate:
@@ -3043,7 +3038,7 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
     expected = LAST_MESSAGES["keep, with a journal that proves no delete choice" if journal else "keep"].format(
         folder=root)
     assert not plain and last == expected + (
-        CERTIFICATE_LEFT[certificate, 1].format(certificate=ROOT_NAME) if certificate in ("declined", "blocked") else "")
+        CERTIFICATE_LEFT[certificate, 1] if certificate in ("declined", "blocked") else "")
     if journal:
         # The only question: two buttons. It says what this uninstall does, and what Windows asks at the end.
         (question, confirm), _ = state["notices"]
@@ -3052,7 +3047,7 @@ def test_two_button_question_and_last_message_of_a_keeping_uninstall_are_exactly
             "Amplifier will stop and will no longer start when you sign in. Its entries in the Start menu and the "
             "Apps list will be removed.\n\n"
             "This uninstall deletes none of your chats, settings, accounts or program files in this folder:\n"
-            + str(root) + (f'\n\nAt the end, Windows asks whether to delete the certificate "{ROOT_NAME}". '
+            + str(root) + ("\n\nAt the end, Windows asks whether to delete this installation's local certificate. "
                            "Select Yes there to remove it." if certificate else ""))
     else:
         assert len(state["notices"]) == 1 and len(state["questions"]) == 1
@@ -3105,9 +3100,9 @@ GUIDE_UNINSTALL = [
                            "Start menu and the Apps list will be removed.")]),
       # Windows asks only when it trusts a certificate of this installation, and once for each that it holds.
       ("If Windows asks whether to delete a certificate, select **Yes** each time.",
-       [("first question", "During the uninstall, Windows asks whether to delete the certificate"),
+       [("first question", "During the uninstall, Windows asks whether to delete this installation's local certificate"),
         ("first question with two certificates", "During the uninstall, Windows asks 2 times whether to delete a "
-                                                 "certificate named")])]],
+                                                 "local certificate from this installation")])]],
     [[('After a delete, Amplifier says "Amplifier is uninstalled."',
        [("confirmation of a delete", "Amplifier is uninstalled. It no longer runs, and it no longer starts when "
                                      "you sign in.")]),
