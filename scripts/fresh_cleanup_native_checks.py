@@ -18,7 +18,11 @@ SUITES = {'fresh-cleanup-native': ('test_environment_fresh_cleanup_native.py',
           'prepared-runtime-native': ('test_prepared_preset_native.py',
               ['test_native_default_prepared_preset_runtime[' + p + ']' for p in ('python-project', 'browser-test')]),
           'gemini-media-native': ('test_gemini_media_dtu_native.py',
-                                  ['test_gemini_media_in_independent_prepared_guest'])}
+                                  ['test_gemini_media_in_independent_prepared_guest']),
+          'runtime-isolation-native': ('test_runtime_isolation_dtu_native.py',
+                                       ['test_runtime_isolation_in_independent_prepared_guest'])}
+
+SOURCE_SUITES = {'gemini-media-native', 'runtime-isolation-native'}
 
 
 def run(args, *, cwd=ROOT, **kwargs):
@@ -74,7 +78,7 @@ def main():
     core = ROOT / '.ci/dtu-core'
     assert git(core, 'rev-parse', 'HEAD') == fixed['DTU_COMMIT']
     run(['docker', 'version']); run(['docker', 'compose', 'version'])
-    if suite == 'gemini-media-native':
+    if suite in SOURCE_SUITES:
         daemon = subprocess.check_output(
             ['docker', '--host', 'unix:///var/run/docker.sock', 'info', '--format', '{{.ID}}'],
             text=True, timeout=30).strip()
@@ -121,7 +125,9 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
     with (output / 'installed-origins.json').open('w') as stream:
         run([str(python), '-I', '-c', code, str(wheel), str(source)], cwd=root, stdout=stream)
     harness = root / 'harness'; harness.mkdir()
-    helpers = ('test_prepared_preset_native.py',) if suite == 'gemini-media-native' else ()
+    helpers = ('test_prepared_preset_native.py',) if suite in SOURCE_SUITES else ()
+    if suite == 'runtime-isolation-native':
+        helpers += ('test_gemini_media_dtu_native.py',)
     for name in (filename, 'native_cleanup_fixture.py', *helpers):
         shutil.copyfile(ROOT / 'tests' / name, harness / name)
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV', 'GH_TOKEN', 'GITHUB_TOKEN')}

@@ -24,6 +24,12 @@ pytestmark = pytest.mark.skipif(os.environ.get('CHECK_SUITE') != 'gemini-media-n
 
 
 async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
+    await run_in_independent_prepared_guest(monkeypatch, name='gemini',
+        probe='python tests/fixtures/gemini_media_dtu_probe.py')
+
+
+async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
+    """One fixed caller-selected probe; lifecycle and uncertain-effect rules shared."""
     assert os.environ.get('GITHUB_ACTIONS') == 'true'
     assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
@@ -33,14 +39,14 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
     assert engine and engine != 'ea270c64-da9b-4e45-b998-c097d9914fca'
     report = {'profile': 'python-project', 'engineId': engine, 'passed': False,
               'cleanupComplete': False, 'calls': []}
-    result_path = output / 'gemini-guest.json'
+    result_path = output / (name + '-guest.json')
     assert not result_path.exists(), 'Inspect the original attempt instead of replaying it'
     save(result_path, report)
-    monkeypatch.setenv('AMPLIFIER_HOME', str(root / 'gemini-home'))
+    monkeypatch.setenv('AMPLIFIER_HOME', str(root / (name + '-home')))
     app = AppService(root / 'app', NoModelRuntime(), workspace=source)
     app.smart_tools = SmartToolsManager(app)
     await app.dispatch('workspace.add', {'path': str(source)})
-    session = app._new_session({'title': 'Offline Gemini comparison'})
+    session = app._new_session({'title': 'Offline ' + name + ' qualification'})
     app.state['sessions'] = [session]
     app.state['selectedSessionId'] = session['id']
     app._publish()
@@ -62,7 +68,7 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
     async def act(action, **values):
         nonlocal row
         args = {'workspaceId': workspace['id'], 'sessionId': session['id'],
-                'requestId': 'gemini-' + action, **values}
+                'requestId': name + '-' + action, **values}
         if row:
             args.update(id=row['id'], expectedRevision=row['revision'])
         report['calls'].append({'action': action, 'phase': 'before-effect'})
@@ -90,8 +96,7 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
         row = owner.get(app.data_dir, session['id'], started['resource']['id'])
         report['owner'] = row
         report['executionContract'] = started['resource']['executionContract']
-        checked = await act('execute', command='python tests/fixtures/gemini_media_dtu_probe.py',
-                            timeoutSeconds=1800)
+        checked = await act('execute', command=probe, timeoutSeconds=1800)
         execution = checked['request']['result']['result']
         report['execution'] = execution
         assert execution['exit_code'] == 0, execution
@@ -112,13 +117,13 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
                 for archive in archives:
                     path = Path(archive['destination'])
                     assert hashlib.sha256(path.read_bytes()).hexdigest() == archive['sha256']
-                    shutil.copyfile(path, output / ('gemini-' + path.name))
+                    shutil.copyfile(path, output / (name + '-' + path.name))
                     if archive['source'] == '/artifacts' and report['passed']:
                         with tarfile.open(path) as stream:
                             matches = [m for m in stream.getmembers() if m.isfile() and m.name.endswith('/comparison.json')]
                             assert len(matches) == 1
                             assert json.loads(stream.extractfile(matches[0]).read())['passed'] is True
-                observed = owner.invoke(config, app.data_dir, row, 'reconcile', {'requestId': 'gemini-absence'})
+                observed = owner.invoke(config, app.data_dir, row, 'reconcile', {'requestId': name + '-absence'})
                 report['absence'] = observed
                 assert observed['observation']['absenceConfirmed'] is True
                 inspected = test_dependency_layers.inspect(app.data_dir)
@@ -136,7 +141,7 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
                 # Source snapshot is immutable and recoverable by Git; retain the
                 # bounded operation/preparation receipts, not its duplicate tar.
                 directory = owner.storage.directory(app.data_dir, row)
-                receipts = output / 'gemini-owner'
+                receipts = output / (name + '-owner')
                 receipts.mkdir(exist_ok=True)
                 for path in directory.rglob('*.json'):
                     if path.is_file() and not path.is_symlink() and path.stat().st_size < 1024 * 1024:

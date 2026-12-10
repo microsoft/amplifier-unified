@@ -35,23 +35,26 @@ def test_prepared_suite_is_one_ordinary_manual_job():
     assert driver.index('count = verify_cases(') < driver.index("'native': 'passed'")
 
 
-def test_gemini_suite_uses_same_manual_hosted_runner_and_one_guest_case():
+@pytest.mark.parametrize('suite, filename, case', [
+    ('gemini-media-native', 'test_gemini_media_dtu_native.py', 'test_gemini_media_in_independent_prepared_guest'),
+    ('runtime-isolation-native', 'test_runtime_isolation_dtu_native.py', 'test_runtime_isolation_in_independent_prepared_guest'),
+])
+def test_source_suite_uses_same_manual_hosted_runner_and_one_guest_case(suite, filename, case):
     import yaml
     from fresh_cleanup_native_checks import SUITES
     value = yaml.safe_load((ROOT / '.github/workflows/python-checks.yml').read_text())
     events = value.get('on', value.get(True))
-    assert 'gemini-media-native' in events['workflow_dispatch']['inputs']['suite']['options']
+    assert suite in events['workflow_dispatch']['inputs']['suite']['options']
     job = value['jobs']['prepared-runtime-native']
-    assert "inputs.suite == 'gemini-media-native'" in job['if']
+    assert "inputs.suite == '" + suite + "'" in job['if']
     assert job['runs-on'] == 'ubuntu-24.04'
     assert job['env']['CHECK_SUITE'] == '${{ inputs.suite }}'
-    assert "inputs.suite != 'gemini-media-native'" in value['jobs']['python']['if']
-    assert SUITES['gemini-media-native'] == ('test_gemini_media_dtu_native.py',
-                                            ['test_gemini_media_in_independent_prepared_guest'])
+    assert "inputs.suite != '" + suite + "'" in value['jobs']['python']['if']
+    assert SUITES[suite] == (filename, [case])
     driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
     assert "RUNNER_ENVIRONMENT') == 'github-hosted'" in driver
     assert driver.index("daemon != 'ea270c64") < driver.index("run(['docker', 'pull'")
-    assert 'gemini-media-native' not in [k for k in value['jobs'] if k != 'prepared-runtime-native']
+    assert suite not in [k for k in value['jobs'] if k != 'prepared-runtime-native']
 
 
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):
