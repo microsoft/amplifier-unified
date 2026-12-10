@@ -43,6 +43,7 @@ REPOSITORY = "microsoft/amplifier-unified"
 REGENERABLE = ("updates", "runtime", "foundation", "source-store")
 UNIT = "amplifier-unified.service"
 LABEL = "com.microsoft.amplifier-unified"
+PUBLIC_COMMANDS = ("amplifier", "amplifier-unified")
 
 
 def find_uv():
@@ -60,10 +61,10 @@ def options(parser):
     parser.add_argument("--dry-run", action="store_true", help="Show what would be repaired without changing anything")
     parser.add_argument("--source", help="Override the latest published release with a trusted wheel or Git source")
     parser.add_argument("--no-start", action="store_true", help="Leave the managed service stopped after repair")
-    parser.add_argument("--cleanup-only", action="store_true", help="Retry older successful reset recovery cleanup without resetting or starting Unified")
+    parser.add_argument("--cleanup-only", action="store_true", help="Retry older successful reset recovery cleanup without resetting or starting Amplifier")
     parser.add_argument("--anonymous", action="store_true", help="Download public sources without GitHub sign-in or personal Git configuration")
     # Also accept the customary post-command spelling, retaining a global value.
-    parser.add_argument("--data-dir", default=argparse.SUPPRESS, help="Unified data directory to repair")
+    parser.add_argument("--data-dir", default=argparse.SUPPRESS, help="Amplifier data directory to repair")
 
 
 def home_path(args):
@@ -138,7 +139,7 @@ def service_manager_help():
     import getpass
     import shlex
     return ("Linux's background service manager is unavailable for your account. "
-            "Sign in directly as the account that installed Unified and try again. "
+            "Sign in directly as the account that installed Amplifier and try again. "
             "If this machine runs without a desktop login, an administrator can enable your background services with: "
             "sudo loginctl enable-linger " + shlex.quote(getpass.getuser()) +
             ". Then sign in again and retry. Do not run reset with sudo.")
@@ -553,7 +554,7 @@ def assert_no_processes(prefix, home):
         ):
             if _REPORT:
                 _REPORT.write(f"Installation still in use by process {parts[0]}")
-            raise RuntimeError("Unified is still closing or is running in another terminal. Close that copy and try reset again.")
+            raise RuntimeError("Amplifier is still closing or is running in another terminal. Close that copy and try reset again.")
 
 
 def stop_service(service, *, timeout=30):
@@ -565,14 +566,14 @@ def stop_service(service, *, timeout=30):
         if result.returncode:
             if any(text in (result.stderr or '').lower() for text in ('connect to bus', 'no medium found', 'bus connection')):
                 raise RuntimeError(service_manager_help())
-            raise RuntimeError("Unified could not be stopped. No installation files were changed. See the repair report for details.")
+            raise RuntimeError("Amplifier could not be stopped. No installation files were changed. See the repair report for details.")
     else:
         command(*stop)
     if loaded:
         deadline = time.monotonic() + timeout
         while command(*loaded, capture=True, check=False).returncode == 0:
             if time.monotonic() >= deadline:
-                raise RuntimeError("Unified is taking too long to close. No installation files were changed. Wait a moment and try reset again.")
+                raise RuntimeError("Amplifier is taking too long to close. No installation files were changed. Wait a moment and try reset again.")
             time.sleep(.25)
     return True
 
@@ -603,7 +604,7 @@ def post_checks(prefix, home, *, wait=60):
     results = {}
     for name, args in (("doctor", ["doctor", "--json"]),
                        ("service status", ["service", "status", "--json", "--wait", str(wait)])):
-        progress("Checking installation" if name == "doctor" else "Checking that Unified is responding")
+        progress("Checking installation" if name == "doctor" else "Checking that Amplifier is responding")
         try:
             result = command(prefix / "bin/python", "-I", "-m", "amplifier_web", "--data-dir", home,
                              *args, env=environment(), capture=True, check=False, timeout=120)
@@ -619,7 +620,7 @@ def post_checks(prefix, home, *, wait=60):
         value['ok'] = result.returncode == 0 and value.get('ok') is True
         results[name] = value
         if value['ok']:
-            progress("Installation check passed" if name == "doctor" else "Unified is running and responding", done=True)
+            progress("Installation check passed" if name == "doctor" else "Amplifier is running and responding", done=True)
     return results
 
 
@@ -630,8 +631,68 @@ def tool_recovery_root(tool_root):
     return tool_root.parent / (tool_root.name + "-amplifier-unified-recovery")
 
 
+def launcher_state(path):
+    """Observe a public entry without reading or following another program."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+    target = os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
+    current = path.lstat()
+    if identity != (current.st_dev, current.st_ino, current.st_mode, current.st_uid):
+        raise ValueError("A public command changed while checking it; no command was replaced.")
+    return identity, target
+
+
+def owned_launcher(path, prefix, state):
+    # uv publishes POSIX entry points as links into its exact tool environment.
+    # A dangling link is useful evidence when that environment is damaged. Do
+    # not follow links or adopt a same-name regular script, even with equal bytes.
+    if state is None or state[1] is None or state[0][3] != os.getuid():
+        return False
+    target = os.path.abspath(path.parent / state[1])
+    return target == str(prefix / "bin" / path.name)
+
+
+def script_launchers(prefix, bin_root):
+    if prefix.is_symlink():
+        raise ValueError("The uv tool environment is redirected; no command was replaced.")
+    entries = {name: launcher_state(bin_root / name) for name in PUBLIC_COMMANDS}
+    for name, state in entries.items():
+        if state is not None and not owned_launcher(bin_root / name, prefix, state):
+            raise ValueError(f"The command {bin_root / name} is not owned by this installation. "
+                             "Keep it in place; Reset will not replace another command.")
+    return entries
+
+
+def restore_launchers(bin_root, before, installed, removed):
+    """Restore exact saved links, never overwrite a concurrent public entry."""
+    conflicts = []
+    for name in PUBLIC_COMMANDS:
+        path = bin_root / name
+        try:
+            current = launcher_state(path)
+            if name not in removed and name not in installed:
+                if current != before[name]:
+                    conflicts.append(str(path))
+                continue
+            if current is not None:
+                if current != installed.get(name):
+                    conflicts.append(str(path))
+                    continue
+                path.unlink()
+            if before[name] is not None:
+                # symlink creation refuses an entry that appears after the read.
+                path.symlink_to(before[name][1])
+        except (OSError, ValueError):
+            conflicts.append(str(path))
+    return conflicts
+
+
 def repair(home, uv, tool_root, bin_root, source, env, service, no_start):
     require_script_installation(home)
+    script_launchers(tool_root / "amplifier-unified", bin_root)
     # Different profiles can share one uv tool directory. Acquire in the same
     # order as explicit/in-app retention; never invert these two process leases.
     with reset_retention.lease(home) as owner:
@@ -648,7 +709,7 @@ def repair(home, uv, tool_root, bin_root, source, env, service, no_start):
             owner.succeed(operation)
             result = owner.cleanup()
             if result["errors"]:
-                print("Reset succeeded; older-backup cleanup incomplete. Retry: amplifier-unified reset --cleanup-only")
+                print("Reset succeeded; older-backup cleanup incomplete. Retry: amplifier reset --cleanup-only")
                 for error in result["errors"]:
                     print("  " + error)
             if result["preservedUnresolved"] or result["legacyReview"]:
@@ -656,7 +717,7 @@ def repair(home, uv, tool_root, bin_root, source, env, service, no_start):
             if _REPORT:
                 _REPORT.write("Reset retention: " + json.dumps(result))
         except (OSError, ValueError, RuntimeError) as error:
-            print("Reset succeeded; older-backup cleanup incomplete. Retry: amplifier-unified reset --cleanup-only")
+            print("Reset succeeded; older-backup cleanup incomplete. Retry: amplifier reset --cleanup-only")
             if _REPORT:
                 _REPORT.write("Retention cleanup: " + str(error))
         return backup
@@ -664,18 +725,21 @@ def repair(home, uv, tool_root, bin_root, source, env, service, no_start):
 
 def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, operation):
     prefix = tool_root / "amplifier-unified"
-    launcher = bin_root / "amplifier-unified"
+    launchers = script_launchers(prefix, bin_root)
     backup = home / "reset-backups" / operation
     recovery = tool_recovery_root(tool_root) / backup.name
     tool_backup = recovery / "previous"
     moves = []
-    had_launcher = launcher.exists() or launcher.is_symlink()
-    # A public launcher may be a symlink or an installer-created script.
-    if had_launcher:
-        shutil.copy2(launcher, backup / "launcher", follow_symlinks=False)
+    removed = set()
+    installed = {}
+    (backup / "launchers").mkdir(mode=0o700)
+    for name, state in launchers.items():
+        if state is not None:
+            (backup / "launchers" / name).symlink_to(state[1])
     (backup / "manifest.json").write_text(json.dumps({
         "dataDir": str(home), "tool": str(prefix), "toolBackup": str(tool_backup),
-        "launcher": str(launcher), "regenerable": list(REGENERABLE), "source": source,
+        "launchers": {name: str(bin_root / name) for name, state in launchers.items() if state is not None},
+        "regenerable": list(REGENERABLE), "source": source,
     }, indent=2) + "\n")
     if _REPORT:
         _REPORT.write(f"Recovery backup: {backup}\nPrevious installation: {tool_backup}")
@@ -684,10 +748,10 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
     locks = ExitStack()
     try:
         if service:
-            progress("Stopping Unified")
+            progress("Stopping Amplifier")
             stopped = stop_service(service)
         wait_until_unused(locks, prefix, home, timeout=30 if service else 0)
-        progress("Unified is stopped", done=True)
+        progress("Amplifier is stopped", done=True)
         extras = installed_extras(prefix)
         # Put extras on the source requirement itself. uv rejects --from SOURCE
         # combined with a separate NAME[extras] install request. Local paths need
@@ -705,6 +769,15 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
             if "://" not in origin and Path(origin).exists():
                 origin = Path(origin).resolve().as_uri()
             requirement = name + ("[" + ",".join(extras) + "]" if extras else "") + " @ " + origin
+        if script_launchers(prefix, bin_root) != launchers:
+            raise ValueError("A public command changed during Reset; no command was replaced.")
+        for name, state in launchers.items():
+            if state is not None:
+                path = bin_root / name
+                if launcher_state(path) != state:
+                    raise ValueError("A public command changed during Reset; no command was replaced.")
+                path.unlink()
+                removed.add(name)
         if prefix.exists() or prefix.is_symlink():
             prefix.rename(tool_backup)
             moves.append((prefix, tool_backup))
@@ -713,14 +786,50 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
         progress("Recovery backup saved", done=True)
         installing = True
         progress("Installing a fresh copy")
-        download_command(uv, "tool", "install", "--force", "--python", "3.13", requirement,
-                env=env, timeout=1800)
+        try:
+            # The old owned links were retired above. Without --force, uv also
+            # refuses an unrelated command that appears during installation.
+            download_command(uv, "tool", "install", "--python", "3.13", requirement,
+                    env=env, timeout=1800)
+        finally:
+            # Capture even a partial install before later verification can fail.
+            # Unknown/replaced entries are never rollback deletion candidates.
+            for name in PUBLIC_COMMANDS:
+                try:
+                    state = launcher_state(bin_root / name)
+                except (OSError, ValueError):
+                    continue
+                if owned_launcher(bin_root / name, prefix, state):
+                    installed[name] = state
         progress("Fresh copy installed", done=True)
+        current = script_launchers(prefix, bin_root)
+        selected = next((name for name in PUBLIC_COMMANDS if current[name] is not None
+                         and (prefix / "bin" / name).is_file()), None)
+        if selected is None:
+            raise ValueError("The fresh installation has no verified public command.")
+        # A generated service may still name an observed older public entry.
+        # Preserve that exact link through the new installed command. Do not
+        # create a legacy alias for a fresh installation or rewrite its service.
+        for name, state in launchers.items():
+            if state is not None and current[name] is None:
+                entry = prefix / "bin" / name
+                if not os.path.lexists(entry):
+                    entry.symlink_to(selected)
+                if not entry.is_file():
+                    raise ValueError("The retained service command could not be restored.")
+                path = bin_root / name
+                path.symlink_to(state[1])  # Refuses a concurrent public entry.
+                observed = launcher_state(path)
+                if owned_launcher(path, prefix, observed):
+                    installed[name] = observed
+        current = script_launchers(prefix, bin_root)
         progress("Checking installed components")
         probe_env = env
         verify(prefix, probe_env, extras)
         progress("Installed components checked", done=True)
         prepare_saved_configurations(prefix, home, backup, env, moves)
+        if script_launchers(prefix, bin_root) != current:
+            raise ValueError("A public command changed during Reset; the previous installation will be restored.")
         for name in REGENERABLE:
             path = home / name
             if path.exists() or path.is_symlink():
@@ -733,16 +842,16 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
             prefix.rename(recovery / "failed")
         for original, saved in reversed(moves):
             saved.rename(original)
-        if had_launcher:
-            if launcher.exists() or launcher.is_symlink():
-                launcher.unlink()
-            shutil.copy2(backup / "launcher", launcher, follow_symlinks=False)
-        elif launcher.exists() or launcher.is_symlink():
-            launcher.unlink()
+        conflicts = restore_launchers(bin_root, launchers, installed, removed)
         locks.close()
-        if installing:
+        if conflicts:
+            print("The previous installation and data were kept. Commands changed during Reset were not replaced.")
+            print("Saved command links: " + str(backup / "launchers"))
+            if _REPORT:
+                _REPORT.write("Public commands needing attention: " + json.dumps(conflicts))
+        elif installing:
             print("The repair could not finish. Your previous installation was restored.")
-        if stopped and not no_start:
+        if stopped and not no_start and not conflicts:
             try:
                 start_service(service)
             except (OSError, subprocess.SubprocessError):
@@ -752,7 +861,7 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
     progress("Downloaded components will rebuild when needed", done=True)
     start_error = None
     if not no_start:
-        progress("Restarting Unified" if service else "Setting up Unified's background service")
+        progress("Restarting Amplifier" if service else "Setting up Amplifier's background service")
         try:
             if service:
                 start_service(service)
@@ -765,19 +874,19 @@ def _repair(home, uv, tool_root, bin_root, source, env, service, no_start, opera
     # Always run both checks, even if startup failed or was explicitly skipped.
     results = post_checks(prefix, home, wait=0 if no_start else 60)
     if not results['doctor']['ok']:
-        print("\nUnified was reinstalled, but its settings or sign-in setup need attention.")
+        print("\nAmplifier was reinstalled, but its settings or sign-in setup need attention.")
         for row in results['doctor'].get('checks', []):
             if not row.get('ok'):
                 print(row['message'])
-        raise RuntimeError("Run amplifier-unified doctor for the next steps. Your data and recovery backup are preserved.")
+        raise RuntimeError(f"Run {selected} doctor for the next steps. Your data and recovery backup are preserved.")
     if no_start:
-        print("\nUnified was reinstalled. It has been left stopped.")
-        print("To start it: amplifier-unified service start" if service else
-              "To set it up: amplifier-unified service install")
+        print("\nAmplifier was reinstalled. It has been left stopped.")
+        print(f"To start it: {selected} service start" if service else
+              f"To set it up: {selected} service install")
     elif start_error or not results['service status']['ok']:
-        raise RuntimeError("Unified was reinstalled, but could not be confirmed ready. Run amplifier-unified service status for guidance. Your data and recovery backup are preserved.")
+        raise RuntimeError(f"Amplifier was reinstalled, but could not be confirmed ready. Run {selected} service status for guidance. Your data and recovery backup are preserved.")
     else:
-        print("\nUnified is ready on this computer.")
+        print("\nAmplifier is ready on this computer.")
         if results['service status'].get('url'):
             print("Host listener: " + results['service status']['url'])
         for url in results['service status'].get('publicUrls', []):
@@ -797,7 +906,7 @@ def run(args):
                              "to keep your chats and settings. WSL installations are separate.")
         home = home_path(args)
         if home in {Path.home().resolve(), Path(home.anchor)}:
-            raise ValueError("Use a dedicated Unified data directory, not a home or filesystem root.")
+            raise ValueError("Use a dedicated Amplifier data directory, not a home or filesystem root.")
         require_script_installation(home)
         if getattr(args, "cleanup_only", False):
             if args.dry_run:
@@ -810,7 +919,7 @@ def run(args):
             return
         service = service_commands(home)
         print("Amplifier · " + ("Repair preview" if args.dry_run else "Repair"))
-        print("\nWe’ll reinstall Unified and rebuild its downloaded components.")
+        print("\nWe’ll reinstall Amplifier and rebuild its downloaded components.")
         print("Your chats, settings, sign-ins, and files will be kept.")
         print("A recovery backup will be saved. A successful reset automatically replaces the previous reset recovery point.")
         if args.source:
@@ -818,15 +927,15 @@ def run(args):
         else:
             print("Install the latest released version.")
         if service:
-            print("Unified will stop temporarily and " + ("stay stopped." if args.no_start else "restart automatically."))
+            print("Amplifier will stop temporarily and " + ("stay stopped." if args.no_start else "restart automatically."))
         else:
-            print("Close any copy of Unified running in another terminal before continuing.")
+            print("Close any copy of Amplifier running in another terminal before continuing.")
         print("The installation and service will be checked after repair.")
         print("This can take a few minutes.")
         if args.dry_run:
             print("\nNothing has changed. To proceed, run:")
             import shlex
-            print("  amplifier-unified " + shlex.join([a for a in sys.argv[1:] if a != '--dry-run']) if __package__ else
+            print("  amplifier " + shlex.join([a for a in sys.argv[1:] if a != '--dry-run']) if __package__ else
                   "  python3 " + shlex.join([a for a in sys.argv if a != '--dry-run']))
             return
         if not args.yes:
@@ -849,7 +958,7 @@ def run(args):
             message = ("GitHub CLI is needed to download this release. Install it and run gh auth login, then try reset again."
                        if tool == 'gh' else "A required file or tool could not be found. See the repair report for details.")
         elif isinstance(error, PermissionError):
-            message = "Unified's files could not be accessed. Run reset using the account that installed Unified. See the repair report for details."
+            message = "Amplifier's files could not be accessed. Run reset using the account that installed Amplifier. See the repair report for details."
         elif isinstance(error, subprocess.SubprocessError):
             executable = Path(str(error.cmd[0])).name if getattr(error, 'cmd', None) else ''
             message = ("GitHub access could not be confirmed. Run gh auth login with an account that can access Amplifier, then try again."
