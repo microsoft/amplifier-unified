@@ -30,25 +30,39 @@ SignTool={#BootstrapSignTool}
 ReadyLabel1=Install or repair Amplifier on this computer.
 
 [Files]
-Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
-Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion; Check: FullSetup
+Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: FullSetup
 #ifdef HostArchiveSHA256
-Source: "host.zip"; DestDir: "{tmp}"; Flags: ignoreversion nocompression
+Source: "host.zip"; DestDir: "{tmp}"; Flags: ignoreversion nocompression; Check: FullSetup
 #else
-Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion
+Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion; Check: FullSetup
 #endif
 
 #ifdef DesktopManifestSHA256
-Source: "native\*"; DestDir: "{tmp}\native"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
+; Exclude this inventory from Inno rollback too. Only its owner may retire an
+; external native stage; normal setup's copy still lives in Inno's own {tmp}.
+Source: "native\*"; DestDir: "{code:NativeDestination}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
+Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion; Check: FullSetup
 #endif
 
 [Code]
 var
   SetupFailed: Boolean;
+  NativeStage: String;
 #ifdef HostArchiveSHA256
   IncludedHostFolder: String;
 #endif
+
+function FullSetup: Boolean;
+begin
+  Result := NativeStage = '';
+end;
+
+function NativeDestination(Param: String): String;
+begin
+  Result := NativeStage;
+  if Result = '' then Result := ExpandConstant('{tmp}\native');
+end;
 
 function GetLongPathNameW(ShortPath, LongPath: String; BufferSize: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
@@ -158,9 +172,45 @@ begin
 end;
 
 function InitializeSetup: Boolean;
-var Channel: String;
+var Channel, Argument: String; Entry: TFindRec; Index, StageParameters: Integer;
 begin
+  NativeStage := ExpandConstant('{param:NATIVESTAGE|}');
   Channel := ExpandConstant('{param:CHANNEL|}');
+  StageParameters := 0;
+  for Index := 1 to ParamCount do begin
+    Argument := ParamStr(Index);
+    if (CompareText(Argument, '/NATIVESTAGE') = 0) or
+       (CompareText(Copy(Argument, 1, 13), '/NATIVESTAGE=') = 0) then
+      StageParameters := StageParameters + 1;
+  end;
+  // An invalid extraction request must never fall through to ordinary Repair.
+  if (StageParameters > 0) and ((StageParameters <> 1) or (NativeStage = '')) then begin
+    Result := False;
+    Exit;
+  end;
+  if NativeStage <> '' then begin
+    Result := False;
+#ifdef DesktopManifestSHA256
+    // The installed owner creates and holds this fresh private folder. Setup
+    // only extracts its fixed native inventory; it neither removes this path
+    // nor interprets a host request, interpreter or executable from it.
+    if (Length(NativeStage) < 4) or (NativeStage[2] <> ':') or
+       (NativeStage[3] <> '\') or (ExpandFileName(NativeStage) <> NativeStage) or
+       (Channel <> '') or HasParameter('NOSTART') or HasParameter('NOOPEN') or
+       (not DirExists(NativeStage)) then Exit;
+    if FindFirst(NativeStage + '\*', Entry) then begin
+      try
+        repeat
+          if (Entry.Name <> '.') and (Entry.Name <> '..') then Exit;
+        until not FindNext(Entry);
+      finally
+        FindClose(Entry);
+      end;
+    end;
+    Result := True;
+#endif
+    Exit;
+  end;
 #ifdef HostArchiveSHA256
   Result := Channel = '';
   if not Result then
@@ -269,6 +319,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var ExitCode, Index: Integer; Output: TExecOutput; Started, CaptureError: Boolean; Phase: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  if NativeStage <> '' then begin
+    // The parent verifies the exact extracted inventory before app exit.
+    // Its private stage survives both successful and uncertain Setup results.
+    Exit;
+  end;
   // An exception in this callback must not leave a successful Setup exit code.
   SetupFailed := True;
   Started := False;

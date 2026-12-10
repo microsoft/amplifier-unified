@@ -84,6 +84,29 @@ its installed identity. Keep the host process, delivery receipt, saved channel,
 work and held input unchanged. Interrupted setup uses its existing saved finish
 operation; an unconfirmed result is never a new submission.
 
+Windows staging uses the same final installer in its fixed `/NATIVESTAGE`
+extraction mode. The installed owner verifies that EXE, creates the private
+`temp/native-<operation>/source` folder, and holds its exact directory identity
+without delete sharing until the original extractor exits and the native
+inventory is verified. This mode extracts only native files: no host, Python,
+WebView preparation, bootstrap, service or app-close action. The native file
+entry is excluded from Inno's rollback log; Inno never retires the caller's
+folder. The existing setup request family retains
+`online-<operation>-native-stage.json` with the captured input, host witness,
+source identity and extraction phase. Only a verified ready result permits the
+caller to request app-only exit. Reobserving an incomplete result never runs the
+extractor again; cancellation retains process ownership until that original
+extractor ends. Ordinary Repair still requires external source files. Its only
+inside-installation exception is this exact ready native operation, whose input
+and source identity are checked again before replacement and continuation.
+
+The initial v2 native promotion requires a final installer produced from this
+extraction-mode source and its actual stage-only qualification. Earlier Inno
+installers may ignore an unknown switch and enter full Repair; they must never
+be selected for this path, even if their old artifact digest is valid. Reuse
+their unchanged host/native payloads when composing the new final installer,
+then bind that new immutable EXE and its producer evidence in the v2 release.
+
 Windows keeps the five-field installed native inventory as the file authority.
 Its existing completion record may also retain
 `desktop.releaseSelection = {sequence, recipeSha256}`: the last accepted ordered

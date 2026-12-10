@@ -226,6 +226,34 @@ def _verify_members(root, raw, value, *, complete, contents):
         raise ValueError('Run Amplifier Setup to restore its missing app files.')
 
 
+def stage_directory(root, request):
+    """One operation-owned source location; never an arbitrary inside-root repair."""
+    from .windows_files import address
+    operation, incoming = request.get('operation'), request.get('windowsDesktop')
+    if (request.get('nativeOnly') is not True or not isinstance(operation, str)
+            or not re.fullmatch('[a-f0-9]{32}', operation) or not isinstance(incoming, dict)
+            or set(incoming) != {'directory', 'sha256'} or not isinstance(incoming['directory'], str)
+            or not isinstance(incoming['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', incoming['sha256'])):
+        raise ValueError('Choose the exact native operation’s private source folder.')
+    source = address(root) / 'temp' / ('native-' + operation) / 'source'
+    if incoming['directory'] != str(source):
+        raise ValueError('Keep native extraction in its exact operation’s private source folder.')
+    return source
+
+
+def source_location(root, request):
+    """Ordinary Repair stays external; only a confirmed native stage is internal."""
+    incoming = request.get('windowsDesktop')
+    source = Path(incoming['directory']) if incoming is not None else None
+    # A replaced parent must not turn the operation's internal spelling into
+    # an apparently external source and bypass its saved directory identity.
+    if source is not None and (source.is_relative_to(root) or source.resolve().is_relative_to(Path(root).resolve())):
+        from .consumer_online_windows import native_stage_source
+        stage_directory(root, request)
+        return native_stage_source(root, request)
+    return None
+
+
 def prepare(root, request, *, pending=None):
     """Selection and live-process refusal happen before Setup starts an effect."""
     from .application_retention import process_references
@@ -236,8 +264,7 @@ def prepare(root, request, *, pending=None):
         if pending is not None:
             raise ValueError('The pending native app requires its exact source package.')
         return earlier
-    if Path(incoming['directory']).resolve().is_relative_to(Path(root).resolve()):
-        raise ValueError('Keep the selected native app outside the installation being repaired.')
+    source_location(root, request)
     selected, raw, value = source_info(incoming['directory'], incoming['sha256'], request['target'])
     # A captured native release carries ordering even when the host is current.
     # An offline installer has no self-referential final recipe and keeps the floor.

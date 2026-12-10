@@ -339,6 +339,22 @@ def test_invalid_source_refuses_before_installation(tmp_path, change):
     assert not (tmp_path / 'not-created').exists()
 
 
+@pytest.mark.parametrize('native,exact', [(None, True), (False, True), (True, False), (True, True)])
+def test_inside_installation_source_requires_exact_ready_native_operation(tmp_path, private, native, exact):
+    value = request(tmp_path)
+    root = tmp_path / 'install'; root.mkdir()
+    incoming = root / 'temp' / ('native-' + value['operation'] if exact else 'unrelated') / 'source'
+    shutil.copytree(value['windowsDesktop']['directory'], incoming)
+    value['windowsDesktop']['directory'] = str(incoming)
+    if native is not None:
+        value['nativeOnly'] = native
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+    with pytest.raises(ValueError):
+        desktop.prepare(root, value)
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()} == before
+    assert not (root / 'bin').exists()
+
+
 def test_running_native_app_refuses_new_software_before_setup_effects(tmp_path, monkeypatch):
     value = request(tmp_path)
     monkeypatch.setattr(application_retention, 'process_references', lambda paths: True)

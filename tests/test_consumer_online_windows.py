@@ -112,13 +112,30 @@ def native_update(tmp_path, monkeypatch, private):
     (root / 'app/config/services').mkdir(parents=True)
     (root / 'temp').mkdir()
     monkeypatch.setattr(application_retention, 'process_references', lambda paths: [])
+    held_folders = []
     @contextmanager
     def folder(path):
         path = Path(path)
+        if path.is_symlink():
+            raise ValueError('The private folder is redirected')
         class Owned:
+            def names(self):
+                return sorted(item.name for item in path.iterdir())
             def identity(self, name):
                 item = (path / name).stat()
                 return [item.st_dev, item.st_ino, 0, 0, 0]
+            @contextmanager
+            def child(self, name, *, expected):
+                if self.identity(name) != expected or (path / name).is_symlink():
+                    raise ValueError('The retained child directory changed')
+                held_folders.append(path / name)
+                try:
+                    with folder(path / name) as child:
+                        yield child
+                    if self.identity(name) != expected:
+                        raise ValueError('The retained child directory changed')
+                finally:
+                    held_folders.remove(path / name)
             def remove(self, names, *, expected_folders=None):
                 for name in names:
                     assert expected_folders is None or self.identity(name) == expected_folders[name]
@@ -188,7 +205,207 @@ def native_update(tmp_path, monkeypatch, private):
              'operation': 'e' * 32, 'yes': True}
     return SimpleNamespace(root=root, value=value, original=complete_raw, protected=protected, current=current,
         old=previous, incoming=incoming, task=task, run=run, owner=owner, children=children,
+        held_folders=held_folders,
         path=root / 'temp' / ('online-' + value['operation'] + '-finish.json'))
+
+
+@pytest.fixture
+def native_stage(native_update, monkeypatch):
+    t = native_update
+    t.extracted = Path(t.value['windowsDesktop']['directory'])
+    t.source = t.root / 'temp' / ('native-' + t.value['operation']) / 'source'
+    t.value['windowsDesktop'] = {**t.value['windowsDesktop'], 'directory': str(t.source)}
+    t.stage_request = t.root / online._native_stage_name(t.value)
+    t.extract_calls = []
+    def extract(argv, **options):
+        t.extract_calls.append(argv)
+        assert argv == [t.value['nativeInstaller'], '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-',
+                        '/NORESTART', '/NATIVESTAGE=' + str(t.source)]
+        assert options['cwd'] == str(t.source.parent)
+        assert options['stdout'] == options['stderr'] == online.subprocess.DEVNULL
+        assert options['env']['NoDefaultCurrentDirectoryInExePath'] == '1'
+        assert t.source in t.held_folders
+        saved = json.loads(t.stage_request.read_bytes())
+        assert saved['phase'] == 'extracting' and saved['request'] == t.value
+        assert not (t.root / online.uninstall.STARTED).exists()
+        assert (t.root / online.uninstall.COMPLETE).read_bytes() == t.original
+        shutil.copytree(t.extracted, t.source, dirs_exist_ok=True)
+        return SimpleNamespace(returncode=0)
+    t.extract = extract
+    monkeypatch.setattr(online.subprocess, 'run', extract)
+    return t
+
+
+async def test_native_stage_verifies_before_exit_and_reuses_exact_ready_result(native_stage, monkeypatch):
+    from amplifier_web import application_retention, windows_consumer_desktop as desktop
+    t = native_stage
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: ['still-running-native'])
+    ready = await online.stage_native(t.value)
+    assert ready['status'] == 'native-ready' and ready['readyToExit'] is True
+    assert ready['hostRun'] == t.run and ready['desktop'] == t.incoming['desktopSelection']
+    assert desktop.installed(t.root) == t.old['desktopSelection']
+    assert not t.children and not t.path.exists() and not (t.root / online.uninstall.STARTED).exists()
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert (await online.stage_native(t.value)) == ready
+    assert len(t.extract_calls) == 1
+    with pytest.raises(ValueError, match='Quit Amplifier'):
+        await online.run(t.value)
+    monkeypatch.setattr(application_retention, 'process_references', lambda paths: [])
+    installed = await online.run(t.value)
+    assert installed['status'] == 'installed' and installed['hostRun'] == ready['hostRun']
+    assert desktop.installed(t.root) == ready['desktop']
+    assert t.source.exists() and t.stage_request.exists() and t.path.exists()
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+async def test_native_stage_accepts_only_the_exact_download_already_in_operation_folder(native_stage):
+    t = native_stage
+    t.source.parent.mkdir()
+    installer = t.source.parent / 'installer.exe'
+    shutil.copyfile(t.value['nativeInstaller'], installer)
+    t.value['nativeInstaller'] = str(installer)
+    assert (await online.stage_native(t.value))['readyToExit'] is True
+    assert installer.exists() and len(t.extract_calls) == 1
+
+
+@pytest.mark.parametrize('failure', ['exit', 'lost-result', 'foreign-file', 'directory-link', 'host-change'])
+async def test_native_stage_failure_keeps_original_inputs_without_extraction_replay(native_stage, monkeypatch, failure):
+    t = native_stage
+    def extract(argv, **options):
+        result = t.extract(argv, **options)
+        if failure == 'exit': return SimpleNamespace(returncode=7)
+        if failure == 'lost-result': raise OSError('synthetic lost extractor result')
+        if failure == 'foreign-file': (t.source / 'foreign.txt').write_text('not selected')
+        if failure == 'directory-link': (t.source / 'linked').symlink_to(t.extracted, target_is_directory=True)
+        if failure == 'host-change': t.run['pid'] += 1
+        return result
+    monkeypatch.setattr(online.subprocess, 'run', extract)
+    with pytest.raises((OSError, ValueError)):
+        await online.stage_native(t.value)
+    saved = json.loads(t.stage_request.read_bytes())
+    assert saved['phase'] == ('extracting' if failure == 'lost-result' else 'failed')
+    again = await online.stage_native(t.value)
+    assert again['readyToExit'] is False and again['requestRetained'] is True
+    assert again['status'] == ('unknown' if failure == 'lost-result' else 'failed')
+    assert len(t.extract_calls) == 1 and not t.children and t.source.exists()
+    assert not (t.root / online.uninstall.STARTED).exists()
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == t.original
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('change', ['request', 'source-identity', 'source-parent-link',
+                                  'host-run', 'source-bytes', 'installer'])
+async def test_native_ready_stage_rechecks_before_exit_or_replacement(native_stage, change):
+    t = native_stage
+    await online.stage_native(t.value)
+    if change == 'request': t.value['channel'] = 'preview'
+    elif change == 'source-identity':
+        t.source.rename(t.source.with_name('retained-original'))
+        shutil.copytree(t.extracted, t.source)
+    elif change == 'source-parent-link':
+        original = t.root.parent / 'retained-operation'
+        t.source.parent.rename(original)
+        t.source.parent.symlink_to(original, target_is_directory=True)
+    elif change == 'host-run': t.run['pid'] += 1
+    elif change == 'source-bytes': (t.source / 'Amplifier.exe').write_bytes(b'changed selected bytes')
+    elif change == 'installer': Path(t.value['nativeInstaller']).write_bytes(b'changed installer')
+    with pytest.raises(ValueError): await online.stage_native(t.value)
+    with pytest.raises(ValueError): await online.run(t.value)
+    assert len(t.extract_calls) == 1 and not t.children
+    assert not (t.root / online.uninstall.STARTED).exists()
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == t.original
+
+
+@pytest.mark.parametrize('change', ['outside-source', 'other-operation', 'preexisting-source',
+                                  'foreign-stage-file', 'installer', 'headless'])
+async def test_native_extraction_preflight_refuses_before_launch(native_stage, change):
+    t = native_stage
+    if change == 'outside-source': t.value['windowsDesktop']['directory'] = str(t.extracted)
+    elif change == 'other-operation': t.value['operation'] = 'f' * 32
+    elif change == 'preexisting-source': t.source.mkdir(parents=True)
+    elif change == 'foreign-stage-file':
+        t.source.parent.mkdir(); (t.source.parent / 'keep').write_text('owned elsewhere')
+    elif change == 'installer': Path(t.value['nativeInstaller']).write_bytes(b'wrong installer')
+    elif change == 'headless':
+        complete = json.loads(t.original); complete.pop('desktop')
+        (t.root / online.uninstall.COMPLETE).write_bytes(online._json(complete))
+    with pytest.raises(ValueError): await online.stage_native(t.value)
+    assert not t.extract_calls and not t.stage_request.exists() and not t.children
+    assert not (t.root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.parametrize('sequence', [11, 12])
+async def test_native_stage_rejects_changed_same_or_older_release_order_before_extraction(native_stage, sequence):
+    t = native_stage
+    complete = json.loads(t.original)
+    complete['desktop']['releaseSelection'] = {'sequence': sequence, 'recipeSha256': 'f' * 64}
+    (t.root / online.uninstall.COMPLETE).write_bytes(online._json(complete))
+    # The candidate's native version is newer, but its recipe is sequence 11.
+    with pytest.raises(ValueError, match='older or changed its accepted sequence'):
+        await online.stage_native(t.value)
+    assert not t.extract_calls and not t.source.exists() and not t.stage_request.exists()
+    assert not (t.root / online.uninstall.STARTED).exists()
+    assert json.loads((t.root / online.uninstall.COMPLETE).read_bytes()) == complete
+
+
+async def test_native_extraction_requires_existing_private_installer_parent(native_stage, monkeypatch):
+    t = native_stage
+    original = windows_files.directory
+    @contextmanager
+    def directory(path, *, owned_root, create=False):
+        if Path(path) == Path(t.value['nativeInstaller']).parent:
+            assert Path(owned_root) == Path(path) and create is False
+            raise PermissionError('synthetic other-account writable installer directory')
+        with original(path, owned_root=owned_root, create=create) as owner:
+            yield owner
+    monkeypatch.setattr(windows_files, 'directory', directory)
+    with pytest.raises(PermissionError): await online.stage_native(t.value)
+    assert not t.extract_calls and not t.stage_request.exists() and not t.source.exists()
+
+
+async def test_native_unknown_result_observation_does_not_require_missing_extractor(native_stage, monkeypatch):
+    t = native_stage
+    parent = t.root.parent / 'retained-download'; parent.mkdir()
+    installer = parent / 'installer.exe'
+    shutil.copyfile(t.value['nativeInstaller'], installer)
+    t.value['nativeInstaller'] = str(installer)
+    def unknown(argv, **options):
+        t.extract(argv, **options)
+        raise OSError('synthetic lost result')
+    monkeypatch.setattr(online.subprocess, 'run', unknown)
+    with pytest.raises(OSError): await online.stage_native(t.value)
+    installer.unlink(); parent.rmdir()
+    assert (await online.stage_native(t.value))['status'] == 'unknown'
+    assert len(t.extract_calls) == 1 and t.source.exists()
+
+
+async def test_native_extraction_cancellation_keeps_folder_held_until_original_exit(native_stage, monkeypatch):
+    import threading
+    t = native_stage
+    entered, finish = threading.Event(), threading.Event()
+    def extract(argv, **options):
+        result = t.extract(argv, **options)
+        entered.set()
+        assert finish.wait(5), 'fixture did not release its one original extractor'
+        assert t.source in t.held_folders
+        return result
+    monkeypatch.setattr(online.subprocess, 'run', extract)
+    pending = asyncio.create_task(online.stage_native(t.value))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done() and t.source in t.held_folders
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not pending.done() and t.source in t.held_folders
+    finally:
+        finish.set()
+    with pytest.raises(asyncio.CancelledError): await pending
+    assert t.held_folders == []
+    assert json.loads(t.stage_request.read_bytes())['phase'] == 'extracting'
+    assert (await online.stage_native(t.value))['readyToExit'] is False
+    assert len(t.extract_calls) == 1 and not (t.root / online.uninstall.STARTED).exists()
 
 
 async def test_native_only_replacement_keeps_running_host_and_original_completion_fields(native_update):

@@ -88,6 +88,31 @@ def test_inno_keeps_failure_exit_and_logs_only_validated_closed_facts(tmp_path):
     assert "'|validate|resolve|prepare|discover|plan|confirm|install|result-write|'" in source
 
 
+def test_inno_native_stage_only_extracts_inventory_without_full_setup_or_caller_cleanup():
+    source = (Path(__file__).resolve().parents[1] / 'packaging/consumer/windows/setup.iss').read_text()
+    rows = [line for line in source.split('[Files]', 1)[1].split('[Code]', 1)[0].splitlines()
+            if line.startswith('Source:')]
+    native = [line for line in rows if line.startswith('Source: "native\\*";')]
+    assert len(native) == 1 and 'DestDir: "{code:NativeDestination}"' in native[0]
+    assert 'uninsneveruninstall' in native[0]  # No caller-stage rollback deletion.
+    assert all('Check: FullSetup' in line for line in rows if line not in native)
+    initial = source.split('function InitializeSetup:', 1)[1].split('function UpdateReadyMemo', 1)[0]
+    assert "(StageParameters <> 1) or (NativeStage = '')" in initial
+    assert initial.index('Result := False;') < initial.index("if NativeStage <> '' then begin")
+    native_mode = initial.split("if NativeStage <> '' then begin", 1)[1].split('\n#ifdef HostArchiveSHA256', 1)[0]
+    assert '#ifdef DesktopManifestSHA256' in native_mode
+    assert "ExpandFileName(NativeStage) <> NativeStage" in native_mode
+    assert "(not DirExists(NativeStage))" in native_mode
+    assert "if (Entry.Name <> '.') and (Entry.Name <> '..') then Exit;" in native_mode
+    step = source.split('procedure CurStepChanged', 1)[1]
+    assert step.index("if NativeStage <> '' then begin") < step.index('PreparePython;')
+    branch = step.split("if NativeStage <> '' then begin", 1)[1].split('end;', 1)[0]
+    assert 'Exit;' in branch and 'Exec' not in branch and 'Prepare' not in branch
+    cleanup = source.split('procedure DeinitializeSetup;', 1)[1].split('#endif', 1)[0]
+    assert 'NativeStage' not in cleanup
+    assert source.count('DelTree(') == 1  # Only the original Inno-owned included host.
+
+
 def test_bootstrap_is_reproducible_runnable_and_hash_bound(tmp_path):
     archive, selected = fixture_bootstrap(tmp_path)
     another = tmp_path / 'second.pyz'
