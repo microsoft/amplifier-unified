@@ -29,7 +29,7 @@ import pytest
 
 from amplifier_web import update_storage as storage
 from test_update_stage_config import (
-    app_files, held, holds_the_mark, request_to_a_stage_of_an_earlier_app_version)
+    app_files, held, holds_the_mark)
 from test_update_stage_keys import ordinary_default_owner, stage_at
 from test_updates import app, repo  # noqa: F401 -- existing real manager fixture
 
@@ -228,7 +228,7 @@ async def test_the_removal_does_not_start_the_24_hours_of_a_keys_file_again(app,
 
 @pytest.mark.parametrize('blocker', ['lock', 'checking', 'staging', 'validating', 'activating',
                                     'pendingRestart', 'pendingReplacement', 'pendingRelease',
-                                    'pendingApp', 'pendingRollback', 'check-task', 'closed'])
+                                    'pendingApp', 'check-task', 'closed'])
 async def test_the_pass_leaves_the_copies_while_an_update_operation_runs_or_waits(app, blocker):
     manager = app.update_manager
     app_files(manager.home)
@@ -1041,41 +1041,7 @@ def test_an_empty_folder_that_takes_a_name_before_the_removal_of_a_folder_stays(
     assert held(home) == before
 
 
-# Case 7 (b): a restore to a stage of an earlier app version, after the pass.
 
-@posix
-@pytest.mark.parametrize('copies', ['removed', 'partly removed'])
-async def test_a_restore_to_a_stage_of_an_earlier_app_version_after_the_pass_removed_its_copies(
-        app, repo, tmp_path, monkeypatch, copies):
-    """"Restore previous components" to a stage that had the copies, after the idle pass.
-
-    The request, its second validation and the probe are those of the case in
-    ``tests/test_update_stage_config.py``, with the same stand-ins. Here the
-    idle pass runs directly before the request, when the stage is settled and
-    is the previous stage: it removes the copies, or it removes all of them but
-    one file that is refused. The request validates and selects the stage in
-    both states, and it changes nothing of what is left. A pass after the
-    request removes the rest.
-    """
-    refused = ['config', 'config/tls', 'config/tls/leaf.key']
-
-    async def idle_pass(manager, stage):
-        assert (stage / 'validated.json').is_file() and holds_the_mark(stage)
-        if copies == 'removed':
-            await storage.scrub_stage_keys(manager)
-            assert gone(stage)
-        else:
-            with refusing(monkeypatch, 'leaf.key'):
-                await storage.scrub_stage_keys(manager)
-            assert left(stage) == refused
-
-    manager, stage = await request_to_a_stage_of_an_earlier_app_version(
-        app, repo, tmp_path, monkeypatch, 'restore', 'before the change', idle_pass)
-    if copies == 'partly removed':
-        assert left(stage) == refused
-        await storage.scrub_stage_keys(manager)
-    assert gone(stage) and holds_the_mark(stage) == []
-    assert (stage / 'foundation').is_dir() and (stage / 'shared-config/settings.yaml').is_file()
 
 
 # The walk that Windows uses, with a stand-in for the private-file boundary. Not Windows.

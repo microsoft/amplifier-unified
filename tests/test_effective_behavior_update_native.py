@@ -149,12 +149,12 @@ def fixture_module(root, wheels, distribution, package):
     return root
 
 
-@pytest.mark.parametrize('case',['shared-rollback','missing-async-acquire','old-pin','custom-pin','failed-qualification','dirty-source','retain-pin'])
+@pytest.mark.parametrize('case',['shared-forward','missing-async-acquire','old-pin','custom-pin','failed-qualification','dirty-source','retain-pin'])
 async def test_actual_check_install_qualifies_selected_app_behavior(tmp_path,monkeypatch,case):
     routing_target=ROLD if case in {'old-pin','retain-pin'} else RNEW
     foundation_target=OLD if case=='retain-pin' else PRE_ASYNC_ACQUIRE if case=='missing-async-acquire' else NEW
-    positive=case=='shared-rollback'
-    shared_case=case in {'shared-rollback','missing-async-acquire'}
+    positive=case=='shared-forward'
+    shared_case=case in {'shared-forward','missing-async-acquire'}
     global OUT
     artifacts=Path(os.environ.get('AMPLIFIER_EFFECTIVE_UPDATE_ROOT','/artifacts'))
     OUT=artifacts/'effective-full'/case
@@ -405,12 +405,10 @@ async def test_actual_check_install_qualifies_selected_app_behavior(tmp_path,mon
         selected=read_config(work,home=home,global_only=True)
         assert selected.registry_home==stage/'foundation'
         assert runtime_environment.project_path(home,updates.active_release(home)['current'])==final
-        await manager.rollback()
-        assert updates.active_release(home).get('current') is None
-        assert runtime_environment.project_path(home)==project
+        assert updates.active_release(home).get('current') == generation
         assert (project/'uv.lock').read_bytes()==beforelock
         assert all((home/path).read_bytes()==data for path,data in beforebindings.items())
-        (OUT/'rollback.json').write_text(json.dumps({'pointer':updates.active_release(home),
+        (OUT/'baseline-preserved.json').write_text(json.dumps({'pointer':updates.active_release(home),
             'baselineLockSha256':hashlib.sha256(beforelock).hexdigest(),'oldSources':beforeheads}))
     finally:
         (OUT/'commands.json').write_text(json.dumps(observed,indent=2))

@@ -3,6 +3,8 @@ import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import pytest
 
 from amplifier_web import app_updates, application_generations as generations, consumer_updates
 from amplifier_web.updates import work_paused
@@ -10,7 +12,8 @@ from test_app_features import managed
 from test_app_promotion_recovery import promoted
 
 
-async def test_consumer_replacement_probe_failure_uses_existing_verified_rollback(promoted, monkeypatch):
+@pytest.mark.parametrize('readable', [True, False])
+async def test_consumer_probe_failure_leaves_old_selection_without_rollback(promoted, monkeypatch, readable):
     manager = promoted.manager
     pending = manager.service.state['updates']['pendingApp']
     folder = generations.directory(manager.home, pending['revision'], pending['generation'])
@@ -33,12 +36,21 @@ async def test_consumer_replacement_probe_failure_uses_existing_verified_rollbac
     monkeypatch.setattr(consumer_updates, 'selected_runtime', lambda *args: runtime)
     async def read(*args): return graph
     monkeypatch.setattr(consumer_updates, 'read_graph', read)
+    monkeypatch.setattr(generations, 'can_read_candidate', AsyncMock(return_value=readable))
+    if not readable:
+        with pytest.raises(ValueError, match='launcher cannot select'):
+            await app_updates.activate(manager)
+        assert not promoted.probe_calls
+        assert generations.active(manager.home) is None
+        assert not manager.service.state['updates'].get('pendingReplacement')
+        promoted.restart.assert_not_awaited()
+        return
     await app_updates.activate(manager)
     assert generations.active(manager.home) is None
     assert not work_paused(promoted.service.state)
     assert manager.service.state['updates']['phase'] == 'error'
-    assert 'restored' in manager.service.state['updates']['detail'].lower()
-    assert promoted.probe_calls == [python, promoted.old_python]
+    assert 'No application was replaced' in manager.service.state['updates']['detail']
+    assert promoted.probe_calls == [python]
     promoted.restart.assert_not_awaited()
     assert not any('install' in args and not options.get('env',{}).get('UV_TOOL_DIR')
                    for args,options in promoted.calls)

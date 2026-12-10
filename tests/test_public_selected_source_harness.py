@@ -151,7 +151,7 @@ class PublicSelectedHarness(unittest.TestCase):
         self.assertIn('await manager.check(fresh=True)', source)
         self.assertIn('await manager.install()', source)
         self.assertIn('verify_recorded(final, stage)', source)
-        self.assertIn('await manager.rollback()', source)
+        self.assertIn("save(case + '-baseline-preserved'", source)
         self.assertIn('http://127.0.0.1:9', source)
 
 

@@ -100,6 +100,5 @@ def compose(config_path, current, candidate, engine_path):
         old_selection = selection(directory, current, probe.read) or {}
         controller.write(directory / ('selection-' + generations.digest(candidate) + '.json'),
                          {'configuration': candidate, 'policy': carried, 'engineUpdateId': engine_path.name,
-                          **({'updateId': old_selection['updateId'],
-                              'coreConfiguration': old_selection.get('coreConfiguration', current)}
+                          **({'updateId': old_selection['updateId']}
                              if old_selection.get('updateId') else {})})

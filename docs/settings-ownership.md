@@ -88,7 +88,7 @@ observation-transfer consent and affects new conversations only. See
 | Diagnostic destinations | Keep Save destination: URL, authentication reference, routing streams, workspace filter and enabled state form one outbound policy. Test is a separate explicit network operation. |
 | Ready conversations | Count/lifetime save on valid blur or Enter. Opening history does not prepare a runtime. Each write changes only that field. |
 | File permissions | Keep Save permissions for coordinated allowed/denied paths and scope; deny precedence must be validated on the complete policy. |
-| Updates | Preferences already apply on change; checking, installing and rollback are explicit operations. |
+| Updates | Preferences already apply on change; checking and installing are explicit operations. Updates do not offer a previous-version restore action. |
 | Saved work, backup, repair and reset | Import/export/backup saves are operations. Keep reviewed destructive-action confirmation; these are not preference controls. |
 | Adjacent chat controls | Mode selection now applies immediately while idle. Keep explicit edits for conversation name, goal/task text, coordinated budgets/context limits, memory notes, publishing targets, schedule creation, bundle switching and output snapshots. These affect existing work or create records rather than changing a standalone global preference. |
 | Extension settings | Extensions own their UI/actions and must follow the same rule; the host cannot safely auto-submit arbitrary extension forms. |

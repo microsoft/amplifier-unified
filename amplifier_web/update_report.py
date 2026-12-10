@@ -155,7 +155,7 @@ def runtime_report(home):
 
 async def collect(manager):
     from . import __version__
-    from .update_blockers import assess, app_replacement_wait
+    from .update_blockers import assess
     # Snapshot only the update resource. Never serialize all service state.
     state = copy.deepcopy(manager.service.state['updates'])
     diagnostics = state.get('diagnostics', {})
@@ -170,7 +170,7 @@ async def collect(manager):
     # "busy" above is the updater lock, not the activation gate. Use the same
     # evaluator as busy()/blockers(), not cached labels or a second predicate.
     try:
-        gate = assess(manager.service, app_replacement=app_replacement_wait(state))
+        gate = assess(manager.service)
         report['activationGate'] = {
             **gate['observation'],
             'blockerCounts': {kind: sum(row['kind'] == kind for row in gate['blockers'])

@@ -86,8 +86,8 @@ including exact source-byte hashing and refusal of intervening mutations. Compar
 actual copy/publication paths and preserve source HEAD, staged blobs/modes, failure
 and cancellation cleanup; a manual index refresh is not production qualification.
 
-Application retention and stable-launcher settlement inspect every authoritative
-source once per maintenance pass, outside runtime admission. The shared reference
+Application retention inspects every authoritative source once per maintenance
+pass, outside runtime admission. The shared reference
 reader bounds each body to 128 MiB, consumes one body at a time and retains only
 its file witnesses and matched paths. A cumulative saved-history byte cap must
 not prevent an otherwise valid update. Complete discovery, final witness
@@ -99,18 +99,12 @@ measuring read counts and temporary allocation, and covers an oversized or growi
 file, intervening edits and redirects. This is not a constant-time or live-host
 latency claim.
 
-Stable-launcher settlement keeps that reference pass and payload verification
-outside runtime admission. A change to the application database or its WAL may
-be an unrelated status write. Only in that case, final admission performs one
-additional canonical protected-state snapshot under the existing service,
-lifecycle and update locks; it compares meaning before recording restart intent.
-Unchanged database witnesses retain the no-rescan path. Other file, process,
-registration and selection checks still run after the conditional read. This is
-one update-boundary read, not work on state publication. A read-only Linux
-observation of 684 saved sessions took 1.15 seconds; that is the measured workload,
-not a universal bound. The focused settlement cases count the one conditional read and
-cover unrelated database/WAL writes, changed Stop/settings/input, pending work,
-and an intervening registration change.
+Ordinary POSIX updates leave the qualified application at its selected generation.
+Removing routine stable-copy settlement also removes its payload copy, saved-work
+snapshot and conditional snapshot repeat, and second managed restart. Retention
+still performs its independent reference checks before deleting unused software;
+explicit installer repair and the Windows launcher transaction retain their own
+replacement admission. This is removal of work, not a measured live-host speedup.
 
 Fresh installed-graph verification reads each physical checkout once with at most
 two readers per call, preserves failure ordering, and settles all started reads
@@ -129,14 +123,24 @@ verification, reducing complete inventories from three to two: one before the
 graph probe and one afterward. Focused cases count those reads and still refuse
 same-size byte changes and added files after the probe, while retaining legacy
 launch, arguments and environment. The delegate runs from the installed stable
-launcher, so normal Windows launcher refresh or POSIX stable settlement must
+launcher, so normal Windows launcher refresh or a POSIX installer update must
 deliver this code before that launch path benefits.
 
-After application promotion, executable verification runs off the host loop
+Composed application preparation now makes two complete payload inventories
+instead of four: one after extraction and one after package probes. Archive
+identity/member validation remains before extraction, and a changed or added
+payload member after the probe still refuses qualification. The runtime archive
+digest is read once instead of twice. Focused checks count the reads and preserve
+malformed identity, byte mutation, mode and member refusal; these work counts do
+not establish a wall-clock improvement on a person's computer.
+
+During application activation, executable verification runs off the host loop
 through the existing settled-thread owner. Cancellation waits for that read to
 finish; the exact launch pointer and replacement/restart fences are rechecked
-before probing. Focused cases prove a usable heartbeat, repeated cancellation,
-late failure and guarded recovery. The earlier pre-drain payload read remains
+before probing. On POSIX these probes now precede the atomic selection, so a
+refused candidate leaves the serving application unchanged. Windows retains its
+separately qualified promotion and recovery ordering. Focused cases prove a usable
+heartbeat, repeated cancellation, late failure and guarded recovery. The earlier pre-drain payload read remains
 synchronous. Alienware's 0.141.38 update had a 142.899-second gap between promotion
 and the replacement probe, but no per-call trace attributes it to this read.
 Neither change establishes a live latency improvement or adds a cache.

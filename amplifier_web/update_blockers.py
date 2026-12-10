@@ -7,13 +7,6 @@ from .execution_working_set import current as current_execution
 from .session_navigation import is_top_level
 
 
-def app_replacement_wait(state):
-    """Select the existing visible gate, without granting replacement admission."""
-    return bool(state.get('pendingApp') or (
-        state.get('application', {}).get('waitingForSettlement')
-        and not any(state.get(key) for key in ('pendingRelease', 'pendingRollback', 'pendingSmartTools'))))
-
-
 def _hold(reason, label, scope='session', *, quiescent=False):
     return {'quiescent': quiescent, 'reasonCode': reason, 'label': label, 'scope': scope}
 
@@ -42,9 +35,9 @@ def operation_holds(service):
              if _configuration_owner(row)}
     operations = getattr(service, 'operations', None)
     if operations is not None:
-        for sid, revisions in operations.app_dependency_holds().items():
+        for sid, natives in operations.native_dependency_holds().items():
             holds.setdefault(sid, _hold_binding(service._session(sid, hydrate=False)))
-            holds[sid]['endedOperations'] = revisions
+            holds[sid]['operationNativeIds'] = natives
     return holds
 
 
@@ -63,11 +56,13 @@ def retain_operation_holds(service, expected, stack):
     for sid, binding in expected.items():
         session = service._session(sid, hydrate=False)
         natives = {binding['nativeSessionId']}
-        natives.update(row['runtimeSessionId'] for row in binding.get('endedOperations', {}).values())
+        natives.update(binding.get('operationNativeIds', ()))
         for native in sorted(natives):
             key = (session['workspace'], native)
             if key not in held:
-                stack.enter_context(service.runtime.stopped_boundary({**session, 'runtimeSessionId': native}))
+                options = {'retained_workspace': True} if binding.get('operationNativeIds') else {}
+                stack.enter_context(service.runtime.stopped_boundary(
+                    {**session, 'runtimeSessionId': native}, **options))
                 held.add(key)
     # No yield occurred: the service lock still owns these same bindings.
 
@@ -166,7 +161,7 @@ def working_sessions(service):
                for row in service.state.get('sessions', []))
 
 
-def assess(service, *, session_id=None, app_replacement=False):
+def assess(service, *, session_id=None):
     """One synchronous gate evaluation; diagnostic detail never grants recovery."""
     state = service.state
     observed_at = time.time()
@@ -222,8 +217,10 @@ def assess(service, *, session_id=None, app_replacement=False):
             add('runtime', 'Preparing or finishing background runtime work')
     operation_owner = getattr(service, 'operations', None)
     if operation_owner is not None:
-        for sid in sorted(operation_owner.active_session_ids(app_replacement=app_replacement)):
+        for sid in sorted(operation_owner.active_session_ids()):
             add('operation', 'Background command or computation has not finished', sid)
+        for sid in sorted(operation_owner.native_blocked_session_ids()):
+            add('runtime-owner', 'Waiting for access to this conversation', sid)
     activity = _configuration_activity(service, runtime_observation) if any(
         _configuration_owner(row) for row in sessions.values()) else None
     operations = [op for op in state.get('smartTools', {}).get('operations', []) if op.get('status') in {'queued', 'running'}]
@@ -276,5 +273,5 @@ def assess(service, *, session_id=None, app_replacement=False):
     return {'blockers': result, 'observation': observation, 'selectedHold': selected_hold}
 
 
-def blockers(service, *, app_replacement=False):
-    return assess(service, app_replacement=app_replacement)['blockers']
+def blockers(service):
+    return assess(service)['blockers']

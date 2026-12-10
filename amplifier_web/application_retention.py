@@ -354,6 +354,11 @@ async def _current(manager):
 
 
 def _protected(item, current):
+    selected = current['active']
+    if (item.get('runtimeSelection') and selected
+            and selected.get('generation') == item['generation']
+            and ((selected.get('consumerBundle') or {}).get('recipe') or {}).get('runtime') == item['runtimeSelection']):
+        return True  # The next app can reuse this exact selected runtime archive.
     path = Path(item['path'])
     return (Path(current['runtime']).is_relative_to(path)
             or Path(current['bootstrap']).is_relative_to(path)
@@ -363,6 +368,8 @@ def _protected(item, current):
 
 def archives(item):
     folder = Path(item['folder'])
+    if (item.get('delivery') or {}).get('kind') == 'composed':
+        return []  # Original composition inputs belong to _downloads.
     if item.get('delivery'):
         path, sha = folder / 'host.zip', item['delivery']['sha256']
     elif isinstance(item.get('artifact'), dict):
@@ -509,25 +516,43 @@ def candidates(manager, current):
 
 def _downloads(manager):
     from .consumer_updates import validate_delivery
+    from .release_channels import validate_recipe
     root = Path(manager.directory) / 'consumer-downloads'
     if not root.exists():
         return
     if root.resolve() != root.absolute():
         raise ValueError('Download storage is redirected')
     for folder in root.iterdir():
-        if not re.fullmatch('[a-f0-9]{32}', folder.name) or not (folder / 'host.zip').exists():
+        if not re.fullmatch('[a-f0-9]{32}', folder.name) or folder.is_symlink():
             continue
         try:
+            marker = folder / 'selection.json'
+            if marker.exists():
+                raw = _read(marker)
+                value = json.loads(raw)
+                if (set(value) != {'schemaVersion', 'kind', 'recipe'} or value['schemaVersion'] != 1
+                        or value['kind'] != 'amplifier-release-download'):
+                    raise ValueError('Unknown composed download ownership')
+                recipe = validate_recipe(value['recipe'])
+                for part, name in (('application', 'application.zip'), ('runtime', 'runtime.zip'), ('manifest', 'manifest.json')):
+                    if (folder / name).exists():
+                        yield {'kind': 'download', 'folder': str(folder), 'path': str(folder / name),
+                            'generation': folder.name, 'archive': recipe[part]['sha256'],
+                            **({'runtimeSelection': recipe[part]} if part == 'runtime' else {}),
+                            'witnesses': [[str(marker), hashlib.sha256(raw).hexdigest()]]}
+                continue
+            if not (folder / 'host.zip').exists():
+                continue
             raw = _read(folder / 'download.json')
             value = json.loads(raw)
             if set(value) != {'schema', 'version', 'delivery'} or value['schema'] != 1:
                 raise ValueError('Unknown download ownership')
             delivery = validate_delivery(value['delivery'], version=value['version'], target=value['delivery']['target'])
+            yield {'kind': 'download', 'folder': str(folder), 'path': str(folder / 'host.zip'),
+                   'generation': folder.name, 'archive': delivery['sha256'],
+                   'witnesses': [[str(folder / 'download.json'), hashlib.sha256(raw).hexdigest()]]}
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        yield {'kind': 'download', 'folder': str(folder), 'path': str(folder / 'host.zip'),
-               'generation': folder.name, 'archive': delivery['sha256'],
-               'witnesses': [[str(folder / 'download.json'), hashlib.sha256(raw).hexdigest()]]}
 
 
 def _settled_backup(home, item):

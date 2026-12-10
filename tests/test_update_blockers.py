@@ -30,8 +30,9 @@ def test_operation_warning_links_independent_fork_or_delegated_parent(classifica
             {'id': 'parent', 'title': 'Completed parent', 'status': 'idle'},
             {'id': 'fork', 'title': 'Independent fork', 'parentId': 'parent',
              'status': 'idle', **classification}]},
-        operations=SimpleNamespace(active_session_ids=lambda **kwargs: {'fork'}))
-    rows = blockers(service, app_replacement=True)
+        operations=SimpleNamespace(active_session_ids=lambda: {'fork'},
+                                   native_blocked_session_ids=lambda: set()))
+    rows = blockers(service)
     assert rows == [{'kind': 'operation', 'label': 'Background command or computation has not finished',
                      'sessionId': target,
                      'title': 'Independent fork' if target == 'fork' else 'Completed parent'}]

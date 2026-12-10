@@ -202,11 +202,14 @@ Current targets, interrupted or uncertain replacement outcomes, and component
 problems keep their existing precedence. Normal host shutdown ends the update
 loop; its typed closed-admission refusal is not a new update failure.
 
-App replacement also separates an earlier command or computation's unknown outcome
-from its current dependency. The existing [operation owner](../OPERATIONS.md#truthful-completion-and-limitations)
-checks current activity and retains exact native writer exclusions through
-replacement; it needs no historical runtime-end marker. Live or uncertain current
-activity still blocks. The original operation remains unknown in its log and
+Saved command and computation outcomes are history, not present activity. The
+existing [operation owner](../OPERATIONS.md#truthful-completion-and-limitations)
+does not restore historical unknown outcomes into app or component update
+blockers. Current observations protect live work; original native identities are
+only hints for checking actual ownership. App replacement retains that native
+writer exclusion through activation. A current owner or uncertain current
+observation can still delay replacement, without requiring an old command's
+missing final event. The original operation remains unknown in its log and
 history, with no replay, invented completion or acknowledgment task for the person.
 
 The adapter binds either an immutable qualified component generation or the exact

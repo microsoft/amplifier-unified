@@ -21,6 +21,9 @@ def manager_fixture(tmp_path, monkeypatch):
         (folder / 'runtime-installed.json').write_text('[]')
         (folder / 'runtime-project.json').write_text(json.dumps({'project': project.name}))
     (directory / 'active.json').write_text(json.dumps({'current': names[0], 'previous': names[1]}))
+    # A worker still using an older generation protects it independently of the pointer.
+    from amplifier_web.generation_leases import acquire
+    acquire(home, names[1], os.getpid())
     state = {'updates': {}}
     lifecycle = asyncio.Lock()
     manager = SimpleNamespace(home=home, directory=directory, service=SimpleNamespace(
@@ -39,7 +42,7 @@ def manager_fixture(tmp_path, monkeypatch):
     return manager, names, project
 
 
-async def test_cleanup_keeps_current_rollback_referenced_and_shared_runtime(tmp_path, monkeypatch):
+async def test_cleanup_keeps_current_live_worker_referenced_and_shared_runtime(tmp_path, monkeypatch):
     manager, names, project = manager_fixture(tmp_path, monkeypatch)
     result = await retention.reclaim(manager)
     assert result == {'removed': 1, 'retained': 3, 'generationCursor': names[3]}
@@ -187,7 +190,7 @@ async def test_scheduled_retirement_does_not_wrap_inspection_in_lifecycle(tmp_pa
     assert published[0]['storage']['durationMs'] >= 0
 
 
-@pytest.mark.parametrize('pending', ['pendingRelease', 'pendingRollback', 'pendingApp', 'pendingSmartTools'])
+@pytest.mark.parametrize('pending', ['pendingRelease', 'pendingApp', 'pendingSmartTools'])
 async def test_pending_update_defers_all_storage_inspection(tmp_path, monkeypatch, pending):
     manager, names, project = manager_fixture(tmp_path, monkeypatch)
     manager.service.state['updates'][pending] = names[3]
@@ -561,3 +564,16 @@ async def test_saved_module_link_keeps_generation_until_repointed(tmp_path, monk
                                           'config': {'path': str(unrelated)}}]}))
     assert (await retention.reclaim(manager, selected={old.name}))['removed'] == 1
     assert link.resolve() == replacement and not old.exists()
+
+
+async def test_previous_pointer_and_old_rollback_intent_do_not_retain_unused_generation(tmp_path, monkeypatch):
+    manager, names, project = manager_fixture(tmp_path, monkeypatch)
+    lease, = (manager.directory / 'worker-leases').glob('*.json')
+    lease.unlink()
+    manager.service.state['updates']['pendingRollback'] = names[1]
+    result = await retention.reclaim(manager)
+    assert result['removed'] == 2 and result['retained'] == 2
+    assert not (manager.directory / 'releases' / names[1]).exists()
+    assert (manager.directory / 'releases' / names[0]).exists()
+    assert (manager.directory / 'releases' / names[2]).exists()
+    assert project.exists()

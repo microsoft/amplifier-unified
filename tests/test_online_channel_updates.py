@@ -58,7 +58,7 @@ async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch,
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
     value = await app_updates.check()
     assert value['status'] == 'update' and value['canInstall'] is False
-    assert value['waitingForSettlement'] is True
+    assert 'waitingForSettlement' not in value
     assert value['consumerBundle']['recipe'] == chosen
     assert value['detail'] == app_updates.COMPOSED_BOOTSTRAP_WAIT
 
@@ -74,37 +74,30 @@ async def test_editable_app_cannot_install_or_wait_for_launcher(monkeypatch):
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', ready)
     value = await app_updates.check()
     assert value['status'] == 'update' and value['canInstall'] is False
-    assert value['waitingForSettlement'] is False
+    assert 'waitingForSettlement' not in value
     assert value['consumerBundle']['recipe'] == chosen
     ready.assert_not_awaited()
 
 
-async def test_old_launch_pointer_cannot_admit_composed_candidate(tmp_path, monkeypatch):
+@pytest.mark.parametrize('selected,source_in_prefix,binding_matches,expected', [
+    (False, True, True, True), (True, True, True, True),
+    (True, False, True, False), (True, True, False, False)])
+async def test_composed_reader_accepts_bound_selected_generation_without_stable_copy(
+        tmp_path, monkeypatch, selected, source_in_prefix, binding_matches, expected):
     from amplifier_web import application_generations as generations
-    pointer = {'prefix': tmp_path / 'old-bootstrap'}
-    monkeypatch.setattr(generations, 'active', lambda home: pointer)
-    target = AsyncMock(side_effect=AssertionError('No target process before settlement'))
-    monkeypatch.setattr(app_updates, 'installed_target', target)
-    assert not await app_updates._composed_bootstrap_ready(tmp_path)
-    target.assert_not_awaited()
-    assert pointer == {'prefix': tmp_path / 'old-bootstrap'}
-
-
-@pytest.mark.parametrize('source_in_prefix,pointer_appears,prefix_matches,expected', [
-    (True, False, True, True), (False, False, True, False),
-    (True, True, True, False), (True, False, False, False)])
-async def test_composed_reader_must_be_the_settled_launcher(
-        tmp_path, monkeypatch, source_in_prefix, pointer_appears, prefix_matches, expected):
-    from amplifier_web import application_generations as generations
-    current = tmp_path / 'installed'
+    stable = tmp_path / 'bootstrap'
+    current = tmp_path / 'generation' if selected else stable
+    identity = {'prefix': str(stable), 'digest': 'a' * 64}
+    pointer = {'prefix': current, 'bootstrap': identity if binding_matches else {}} if selected else None
     monkeypatch.setattr(app_updates.sys, 'prefix', str(current))
     monkeypatch.setattr(app_updates, '__file__', str(
         (current if source_in_prefix else tmp_path / 'checkout') / 'amplifier_web/app_updates.py'))
-    pointers = iter([None, {'generation': 'later'} if pointer_appears else None])
-    monkeypatch.setattr(generations, 'active', lambda home: next(pointers))
+    monkeypatch.setattr(generations, 'active', lambda home: pointer)
+    monkeypatch.setattr(generations, 'supports', lambda prefix: prefix == stable)
+    monkeypatch.setattr(generations, 'bootstrap_identity', lambda prefix: identity)
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: None)
     monkeypatch.setattr(app_updates, 'installed_target', AsyncMock(return_value=(
-        None, 'launcher', current / 'bin/python',
-        {'installation': str(current if prefix_matches else tmp_path / 'old-bootstrap')})))
+        None, 'launcher', current / 'bin/python', {'installation': str(stable)})))
     assert await app_updates._composed_bootstrap_ready(tmp_path) is expected
 
 
@@ -114,11 +107,11 @@ async def test_composed_stage_refuses_before_download_and_activation_before_drai
     monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', AsyncMock(return_value=False))
     monkeypatch.setattr(consumer_updates, 'download', AsyncMock(side_effect=AssertionError('No download')))
     manager = SimpleNamespace(home=tmp_path)
-    with pytest.raises(ValueError, match='launcher first'):
+    with pytest.raises(ValueError, match='launcher update'):
         await app_updates._stage_consumer(manager, release, [])
     consumer_updates.download.assert_not_awaited()
     manager.service = SimpleNamespace(state={'updates': {'pendingApp': release}})
-    with pytest.raises(ValueError, match='launcher first'):
+    with pytest.raises(ValueError, match='launcher update'):
         await app_updates._activate(manager)
     assert not list(tmp_path.iterdir())
     assert manager.service.state['updates']['pendingApp'] == release
@@ -130,6 +123,7 @@ async def test_packaged_transition_reuses_serving_verification(monkeypatch, tmp_
     monkeypatch.setattr(app_updates.sys, 'prefix', str(prefix))
     monkeypatch.setattr(app_updates, '__file__', str(prefix / 'lib/amplifier_web/app_updates.py'))
     monkeypatch.setattr(generations, 'active', lambda home: None)
+    monkeypatch.setattr(generations, 'supports', lambda prefix: True)
     monkeypatch.setattr(consumer_updates, 'running_runtime', lambda home: object())
     monkeypatch.setattr(consumer_installation, 'record', lambda home: {'bootstrap': str(prefix)})
     monkeypatch.setattr(app_updates, 'installed_target',
@@ -170,6 +164,32 @@ async def test_composed_download_uses_selected_recipe(monkeypatch, tmp_path):
     result = await consumer_updates.download(tmp_path / "inputs", release_channels.delivery(selected),
         version=recipe()["version"], target=recipe()["target"])
     assert seen == [(recipe(), result)]
+
+
+@pytest.mark.parametrize("selection", ["same", "different-runtime", "different-target", "legacy", "none"])
+async def test_composed_download_reuses_only_current_generation_exact_runtime(monkeypatch, tmp_path, selection):
+    import copy
+    from amplifier_web import application_generations
+    previous = release_channels.delivery({"recipe": recipe()})
+    if selection == "different-runtime":
+        previous["recipe"]["runtime"]["sha256"] = "f" * 64
+    elif selection == "different-target":
+        previous["target"] = "windows-aarch64"
+    elif selection == "legacy":
+        previous = {"url": "old"}
+    current = {"generation": "a" * 32, "consumerBundle": copy.deepcopy(previous)} if selection != "none" else None
+    monkeypatch.setattr(application_generations, "active", lambda home: current)
+    seen = []
+
+    def download(value, folder, **kwargs):
+        seen.append(kwargs)
+        return folder
+
+    monkeypatch.setattr(release_channels, "download", download)
+    await consumer_updates.download(tmp_path / "inputs", release_channels.delivery({"recipe": recipe()}),
+        version=recipe()["version"], target=recipe()["target"], home=tmp_path / "home")
+    expected = tmp_path / "home/updates/consumer-downloads" / ("a" * 32) / "runtime.zip"
+    assert seen[0].get("retained_runtime") == (expected if selection == "same" else None)
 
 
 async def test_cancelled_download_settles_its_file_writer_before_return(monkeypatch, tmp_path):

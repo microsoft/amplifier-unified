@@ -399,18 +399,6 @@ async def test_successful_peer_does_not_replace_the_receipt_for_failed_validatio
     assert manager.diagnostics.state['lastFailure']==primary
 
 
-async def test_rollback_does_not_mark_the_failed_new_batch_installed(app,repo):
-    manager,_=await prepare(app,repo)
-    async def validate(*args):pass
-    manager.validate=validate
-    await manager.install()
-    installed=list(manager.diagnostics.state['completedBatches'])
-    failed=manager.diagnostics.begin('ecosystem','f'*32,tier='other',components=['never-installed'])
-    manager.diagnostics.record('ecosystem-stage','failed')
-    await manager.rollback()
-    assert manager.diagnostics.state['completedBatches']==installed
-    assert manager.diagnostics.state['latest']['phase']=='ecosystem-rollback'
-    assert manager.diagnostics.state['attemptId']!=failed
 
 
 async def test_partial_tool_staging_lists_only_the_tools_that_activated(app,monkeypatch):

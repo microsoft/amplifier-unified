@@ -92,8 +92,12 @@ runtime. Source declarations and portable tests alone do not qualify that packag
 Compose both into the existing complete payload layout, verify its full selected
 inventory, then use the ordinary preparation, activation and recovery owners.
 There is no overlay loader, live package resolution or second update service.
-Keep one settled application; candidates and rollback copies are temporary as
-already specified by the update policy.
+On POSIX the selected qualified application generation is its final serving
+location. Routine updates do not copy it back, restart a second time, or retain
+a predecessor for deliberate downgrade. Existing retention removes unused owned
+copies after real process and continuation references end. Windows keeps its
+separately qualified interrupted file-switch recovery; that transaction repair
+is distinct from an earlier-version restore feature.
 
 ## Familiar installation, shared behavior
 
@@ -151,8 +155,11 @@ The transition release retains the complete payload understood by older
 launchers. Publishing new assets does not itself advertise that transition.
 Before advertising it, all declared targets need verified public Recommended
 recipes and the complete-payload bridge. The running app admits a composed
-update only after its current reader is installed in the verified stable
-bootstrap and the previous application pointer has been retired. Normal
-settlement or external setup establishes that state; a channel listing alone
-does not. Check, preparation and activation enforce this boundary, and the
-existing final launcher/candidate compatibility probe remains required.
+update from either its bound stable bootstrap or an exact selected generation.
+Activation proves that the actual installed bootstrap can read the candidate;
+publication alone does not. A compatible immutable generation remains the final
+application location, so subsequent application updates need no routine stable
+copy or second restart. A real incompatible or security-sensitive bootstrap
+change uses the existing installer/launcher owner, separately from ordinary app
+selection. Existing unfinished transition records keep their exact recovery
+meaning.

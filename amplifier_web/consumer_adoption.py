@@ -72,7 +72,7 @@ def settlement_restart_matches(updates, expected):
     return (updates.get("phase") == "activating"
             and owns_settlement_restart(updates.get("pendingRestart"), expected)
             and not any(updates.get(key) for key in
-                ("pendingApp", "pendingReplacement", "pendingRelease", "pendingRollback", "pendingSmartTools", "activation"))
+                ("pendingApp", "pendingReplacement", "pendingRelease", "pendingSmartTools", "activation"))
             and (updates.get("drain") or {}).get("phase") not in {"waiting", "draining", "replacing", "releasing"})
 
 
@@ -126,7 +126,7 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
                 or any((row.get("collaborationGeneration") or {}).get("terminal") is False for row in active)):
             raise ValueError("Wait for existing work and its workers to finish before using this setup.")
         if (any(updates.get(key) for key in ("pendingApp", "pendingRestart", "pendingReplacement",
-                                           "pendingRelease", "pendingRollback", "activation"))
+                                           "pendingRelease", "activation"))
                 or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing", "releasing"}
                 or updates.get("phase") in {"checking", "staging", "installing", "restarting"}):
             raise ValueError("An existing update still owns this installation.")

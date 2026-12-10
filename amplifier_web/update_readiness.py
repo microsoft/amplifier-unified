@@ -504,6 +504,9 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 row.update(requestId=selected['requestId'], feature=selected['feature'], phase='installed',
                            updatedAt=time.time(), detail='The restarted host is healthy and the exact qualified feature components are installed.')
                 state['detail'] = row['detail']
+            # Commit the confirmation and its current presentation together.
+            # Generic service publication does not derive updater fields.
+            manager._derive_state()
             if command_id:
                 manager.diagnostics.record('restart-readiness', 'superseded' if successor else 'succeeded', commandId=command_id,
                                            observedVersion=identity['version'], observedRevision=identity['revision'])

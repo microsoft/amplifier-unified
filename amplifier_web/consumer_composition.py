@@ -267,11 +267,15 @@ def _read_runtime_manifest(archive):
     return raw, runtime_descriptor(json.loads(raw, object_pairs_hook=bundles._object))
 
 
-def compose(application_archive, runtime_archive, manifest_path, destination, *, recipe, check_cancelled=None):
-    """Create one new complete payload; failure removes only that owned stage."""
+def _compose(application_archive, runtime_archive, manifest_path, destination, *, recipe, check_cancelled=None):
+    """Extract both inputs and verify their complete combined inventory once."""
     recipe = validate_recipe(recipe)
     application_archive = verify_artifact(application_archive, recipe["application"], check_cancelled=check_cancelled)
-    runtime_archive = verify_artifact(runtime_archive, recipe["runtime"], check_cancelled=check_cancelled)
+    runtime_archive = Path(runtime_archive)
+    # Extraction checks the runtime digest at consumption. Do not read the
+    # complete archive here only to hash it again in that same owner below.
+    if bundles._regular(runtime_archive).st_size != recipe["runtime"]["size"]:
+        raise ValueError("Composition artifact differs from the selected release")
     manifest_path = verify_artifact(manifest_path, recipe["manifest"], check_cancelled=check_cancelled)
     destination = Path(destination).absolute()
     if destination.exists() or destination.is_symlink():
@@ -287,7 +291,7 @@ def compose(application_archive, runtime_archive, manifest_path, destination, *,
         expected = _json(composed_manifest(application, runtime))
         if manifest_path.read_bytes() != expected:
             raise ValueError("Composed inventory differs from the published exact combination")
-        bundles.stage_archive(runtime_archive, destination, expected_archive_sha256=recipe["runtime"]["sha256"],
+        bundles._extract_archive(runtime_archive, destination, expected_archive_sha256=recipe["runtime"]["sha256"],
                               expected_sha256=hashlib.sha256(raw_runtime).hexdigest(), target=recipe["target"],
                               check_cancelled=check_cancelled)
         try:
@@ -300,16 +304,32 @@ def compose(application_archive, runtime_archive, manifest_path, destination, *,
                 with package.open(row["path"]) as incoming, path.open("xb") as outgoing:
                     bundles._copy_member(incoming, outgoing, row["size"], check_cancelled=check_cancelled)
                 path.chmod(row["mode"])
-                bundles._verify_member(path, row, check_cancelled=check_cancelled)
             (destination / bundles.MANIFEST).write_bytes(expected)
-            bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"], target=recipe["target"],
-                                    check_cancelled=check_cancelled)
+            checked = bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"],
+                                               target=recipe["target"], check_cancelled=check_cancelled)
         except BaseException:
             shutil.rmtree(destination)
             raise
+    return checked
+
+
+def compose(application_archive, runtime_archive, manifest_path, destination, *, recipe, check_cancelled=None):
+    """Create one new complete payload; failure removes only that owned stage."""
+    checked = _compose(application_archive, runtime_archive, manifest_path, destination,
+                       recipe=recipe, check_cancelled=check_cancelled)
+    destination = Path(destination).absolute()
     return {"schema_version": 1, "status": "staged", "version": recipe["version"], "source": recipe["revision"],
             "target": recipe["target"], "sequence": recipe["sequence"], "manifest_sha256": recipe["manifest"]["sha256"],
-            "directory": str(destination), "python": str(destination / runtime["python"])}
+            "directory": str(destination), "python": str(destination / checked["python"])}
+
+
+def compose_runtime(application_archive, runtime_archive, manifest_path, destination, *, recipe, check_cancelled=None):
+    """Return the runtime from this verification, before any subprocess can run."""
+    from .consumer_runtime import _from_verified_manifest
+    checked = _compose(application_archive, runtime_archive, manifest_path, destination,
+                       recipe=recipe, check_cancelled=check_cancelled)
+    return _from_verified_manifest(Path(destination).absolute(), checked, recipe["manifest"]["sha256"],
+                                   check_cancelled=check_cancelled)
 
 
 def _write_zip(output, files, manifest_name, descriptor):

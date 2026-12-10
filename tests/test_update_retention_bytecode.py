@@ -149,7 +149,7 @@ async def test_subdirectory_install_proof_covers_tracked_siblings(tmp_path, monk
     assert cached.exists() and folder.exists()
 
 
-@pytest.mark.parametrize('guard', ['lease', 'configuration', 'process', 'rollback'])
+@pytest.mark.parametrize('guard', ['lease', 'configuration', 'process', 'current'])
 async def test_import_cache_does_not_waive_generation_protection(tmp_path, monkeypatch, guard):
     manager, names, project, folder, source, cached = imported_generation(tmp_path, monkeypatch)
     if guard == 'lease':
@@ -160,7 +160,9 @@ async def test_import_cache_does_not_waive_generation_protection(tmp_path, monke
     elif guard == 'process':
         monkeypatch.setattr(retention, 'process_references', lambda home: str(folder))
     else:
-        (manager.directory / 'active.json').write_text(json.dumps({'current': names[0], 'previous': names[3]}))
+        from amplifier_web.generation_leases import acquire
+        acquire(manager.home, names[0], os.getpid())
+        (manager.directory / 'active.json').write_text(json.dumps({'current': names[3]}))
     assert (await retention.reclaim(manager))['removed'] == 0
     assert cached.exists()
 

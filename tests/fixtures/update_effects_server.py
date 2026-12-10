@@ -1,4 +1,4 @@
-"""Public update actions with synthetic staging/rollback effects in private state.
+"""Public update actions with synthetic staging effects in private state.
 
 The real command dispatcher and UI run; no installer, network or host restart
 is called. This proves UI intent/retention, not installation acceptance.
@@ -41,7 +41,7 @@ async def serve():
                                 'text': 'Keep this saved conversation.', 'createdAt': 1}]
         original_messages = copy.deepcopy(session['messages'])
         calls = []
-        generation = {'active': 'original-generation', 'previous': 'previous-generation'}
+        generation = {'active': 'original-generation'}
         application = {'id': 'application', 'label': 'Amplifier Unified', 'kind': 'app', 'current': '0.20.165', 'latest': '99.0.0', 'revision': 'a'*40, 'status': 'update', 'canInstall': True}
         target = {'revision': 'a'*40, 'latest': '99.0.0', 'generation': 'b'*32, 'attemptId': 'fixture-staging-attempt'}
         available = copy.deepcopy(application)
@@ -62,14 +62,7 @@ async def serve():
             await manager.publish(phase='app-staged', pendingApp=target,
                                   blockers=[{'kind': 'conversation', 'sessionId': session['id'], 'label': 'Settings test is working'}])
 
-        async def rollback():
-            calls.append({'operation': 'rollback', 'target': generation['previous']})
-            generation['active'] = generation['previous']
-            await manager.publish(phase='installed', canRollback=False, error=None,
-                                  sequence={'stage': 'complete'}, application={**application, 'status': 'current', 'latest': '0.20.165'})
-
         manager.install = install
-        manager.rollback = rollback
         await manager.publish(phase='available', initialPreparation=False, items=[],
                               pendingApp=None, pendingRelease=None, pendingRestart=None,
                               sequence={}, error=None, application=application)
@@ -112,10 +105,10 @@ async def serve():
                 elif mode == 'known-failure':
                     await manager.publish(phase='error', pendingApp=None, pendingReplacement=None,
                                           error='Synthetic staging failed; original generation retained.')
-                elif mode == 'rollback-ready':
+                elif mode == 'completed':
                     await manager.publish(phase='installed', pendingApp=None, pendingReplacement=None,
                                           pendingRelease=None, pendingRestart=None, error=None,
-                                          sequence={'stage': 'complete'}, canRollback=True,
+                                          sequence={'stage': 'complete'},
                                           application={**application, 'status': 'current', 'latest': '0.20.165'})
                 else:
                     raise web.HTTPBadRequest()

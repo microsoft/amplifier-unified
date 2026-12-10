@@ -17,7 +17,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
-from .consumer_bundles import TARGETS, _object
+from .consumer_bundles import TARGETS, _object, _regular
 from .consumer_composition import validate_artifact, validate_recipe
 
 CHANNELS = ("recommended", "preview", "experimental")
@@ -192,12 +192,37 @@ def fetch(artifact, destination, *, open_url=_open, cancelled=None):
             temporary.unlink(missing_ok=True)
 
 
-def download(recipe, folder, *, fetch_asset=fetch, cancelled=None):
+def _reuse_runtime(artifact, source, destination, *, cancelled=None):
+    """Copy selected bytes through the normal bounded digest-checking writer."""
+    source = Path(source).absolute()
+    try:
+        if source.resolve() != source or _regular(source).st_size != artifact["size"]:
+            return False
+        fetch(artifact, destination, open_url=lambda _: source.open("rb"), cancelled=cancelled)
+        return True
+    except InterruptedError:
+        raise
+    except (OSError, ValueError):
+        # Reuse is optional. Missing, changed or redirected retained inputs are
+        # never authority; fetch the exact selected public artifact instead.
+        return False
+
+
+def download(recipe, folder, *, fetch_asset=fetch, cancelled=None, retained_runtime=None):
     recipe = validate_recipe(recipe)
-    folder = Path(folder)
+    folder = Path(folder).absolute()
+    if folder.parent.resolve() != folder.parent:
+        raise ValueError("Download storage cannot contain links.")
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    # Own partial composed downloads too, so the existing retention owner can
+    # reclaim exactly these inputs after cancellation or a later replacement.
+    with os.fdopen(os.open(folder / "selection.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+        json.dump({"schemaVersion": 1, "kind": "amplifier-release-download", "recipe": recipe}, output)
     for name, filename in FILES.items():
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError('The release download was interrupted.')
+        if (name == "runtime" and retained_runtime is not None
+                and _reuse_runtime(recipe[name], retained_runtime, folder / filename, cancelled=cancelled)):
+            continue
         fetch_asset(recipe[name], folder / filename, **({'cancelled': cancelled} if cancelled is not None else {}))
     return folder

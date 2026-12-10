@@ -241,30 +241,6 @@ async def test_a_request_that_stops_at_a_refused_keys_refresh_ends_the_hold(prep
     assert not (p.first / 'shared-config/keys.env').exists()
 
 
-@pytest.mark.parametrize('rollback', ['its-validation-fails', 'its-validation-passes', 'stops-at-a-refused-keys-refresh'])
-async def test_a_rollback_neither_makes_nor_ends_the_hold_of_a_prepared_update(prepared, monkeypatch, tmp_path,
-                                                                              rollback):
-    """A rollback validates another stage: the version before. What that validation says is about that
-    stage, and a rollback that stops before its validation says nothing. The prepared update whose
-    validation failed stays held, and the owner's pass validates nothing for it."""
-    p = prepared
-    before = p.stage('b' * 32)
-    (p.manager.directory / 'active.json').write_text(json.dumps({'current': None, 'previous': before.name}))
-    await p.passes(2)
-    assert p.calls == [p.first.name] and p.manager._activation_held(p.first.name) is True
-    held = p.manager._activation_failed
-    if rollback == 'its-validation-passes':
-        p.outcome['error'] = None
-        monkeypatch.setattr(p.manager, 'busy', lambda: True)   # The rollback waits for work after its validation.
-    if rollback == 'stops-at-a-refused-keys-refresh':
-        held_copy(before, tmp_path)   # That stage's copy of the keys file can be neither replaced nor removed.
-    await p.manager.command('rollback', None, 'c' * 32)   # It raises nothing.
-    p.outcome['error'] = 'command'
-    validated = [p.first.name] + [before.name] * (rollback != 'stops-at-a-refused-keys-refresh')
-    assert p.calls == validated
-    assert p.manager._activation_failed == held and p.manager._activation_held(p.first.name) is True
-    await p.passes(2)
-    assert p.calls == validated
 
 
 async def test_a_new_start_of_the_app_validates_once_more(prepared):
@@ -325,13 +301,13 @@ async def test_a_validation_that_passes_ends_the_hold_and_the_update_waits_for_w
     assert p.state['detail'] == 'Update ready; it will activate when work and calls finish.'
     activations, activate = [], p.manager.activate
 
-    async def counted(rollback=False):
-        activations.append(rollback)
-        await activate(rollback)
+    async def counted():
+        activations.append(True)
+        await activate()
 
     monkeypatch.setattr(p.manager, 'activate', counted)
     await p.passes(3)
-    assert activations == [False] * 3 and p.calls == [p.first.name] * 2
+    assert activations == [True] * 3 and p.calls == [p.first.name] * 2
     # The work ends. The next pass switches to the update and validates nothing again.
     monkeypatch.setattr(p.manager, 'busy', lambda: False)
     await p.passes(1)

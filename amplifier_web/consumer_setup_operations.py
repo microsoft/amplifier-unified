@@ -8,14 +8,12 @@ from __future__ import annotations
 import hashlib
 import asyncio
 import copy
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
-import time
 import uuid
 
 from filelock import FileLock
@@ -183,134 +181,8 @@ def owns_settlement_restart(current, expected):
     return status in {None, "requesting", "accepted", "rejected", "uncertain"} and actual == expected
 
 
-class _SettlementDeferred(ValueError):
-    """A known pre-effect wait can use the same prepared operation later."""
-
-
-async def settle_running(manager):
-    """After acknowledged B boot, settle its program into the unused stable slot.
-
-    This is ordinary update maintenance, not an external repair permission.
-    Preparation copies the verified current payload. Final admission keeps the
-    existing runtime/update locks, records the ordinary restart fence, and uses
-    the same Setup journal and byte swap as stopped external repair.
-    """
-    from . import application_generations as generations, update_retention as retention
-    from .runtime_environment_retention import references_unchanged
-    from . import app_updates, consumer_adoption as adoption
-    from .update_blockers import operation_holds, retain_operation_holds
-    if (sys.platform not in {"linux", "darwin"} or not os.path.lexists(manager.home / installation.BINDING)
-            or not os.path.lexists(manager.home / "updates/application-active.json")
-            or retention.maintenance_blocked(manager) or manager.app_blockers()):
-        return False
-    identity = dict(manager.running_identity)
-    result = manager.service.state["updates"].get("applicationResult") or {}
-    if (result.get("phase") != "restart-ack"
-            or any(result.get(key) != identity.get(key) for key in ("version", "revision"))):
-        return False
-    admitted, saved, root = False, None, None
-    try:
-        async with manager.service.lock:
-            if manager.app_blockers():
-                return False
-            held_configuration = operation_holds(manager.service)
-        original, selected, _, _ = await _settled_thread(installation.running_selection, manager.home, identity)
-        root = Path(original["root"])
-        prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
-        waiting = bool(prior and prior.get("phase") == "waiting" and not (prior.get("repair") or {}).get("expectedRestart")
-                       and (prior.get("settlement") or {}).get("generation") == selected["generation"])
-        if prior and not waiting and (not _finished(prior) or (prior.get("settlement") or {}).get("generation") == selected["generation"]):
-            return False
-        workspaces = retention.workspace_paths(manager)
-        query = {"home": str(manager.home), "workspaces": workspaces,
-                 "paths": [str(root / "bootstrap")]}
-        references = await retention._probe("application-references", query, timeout=45)
-        if references["protected"]:
-            return False
-        with ExitStack() as holds, FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
-            current = read(root / RECORD) if os.path.lexists(root / RECORD) else None
-            if current != prior:
-                return False
-            saved = {"schemaVersion": 1, "id": prior["id"] if waiting else uuid.uuid4().hex, "root": str(root),
-                     "kind": "consumer", "phase": "preparing", "startup": True,
-                     "home": str(manager.home), "launcher": original["launcher"],
-                     "version": identity["version"], "revision": identity["revision"],
-                     "settlement": {"generation": selected["generation"], "sourceInstanceId": identity["instanceId"]}}
-            folder = installation.repair_folder(root, saved["id"])
-            if not waiting:
-                folder.mkdir(mode=0o700)
-            if prior and not waiting:
-                installation._write(folder / "previous-operation.json", prior, max_bytes=MAX_RECORD_BYTES)
-            _save(root, saved)
-            repair, captured, admission = await _settled_thread(installation.prepare_settlement, manager.home, saved["id"], identity)
-            if captured != selected:
-                raise ValueError("The selected application changed during preparation.")
-            prepared = {**saved, "phase": "prepared", "repair": repair, "network": repair["network"]}
-            _save(root, prepared)
-            saved = prepared
-            async with manager.service.runtime_lifecycle():
-                async with manager.lock:
-                    if retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers():
-                        raise _SettlementDeferred("Work or another update started during preparation.")
-                    if not references_unchanged(references) or retention.workspace_paths(manager) != workspaces:
-                        raise _SettlementDeferred("The old program is still referenced; its files were kept.")
-                    if not references_unchanged(admission):
-                        raise _SettlementDeferred("Retained work changed; the update will finish when it is idle.")
-                    graph = repair["replacement"]["componentGraph"]
-                    marker = {"version": identity["version"], "revision": identity["revision"],
-                        "attemptId": saved["id"], "sourceInstanceId": identity["instanceId"], "requestedAt": time.time(),
-                        "qualification": {"app": next(row for row in graph if row["name"] == "amplifier-unified"),
-                            "extras": repair["replacement"]["extras"], "consumerBundle": repair["replacement"]["delivery"],
-                            "dependencyDigest": app_updates.components.digest([row for row in graph if row["name"] != "amplifier-unified"])}}
-                    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
-                        async with manager.service.lock:
-                            if not references_unchanged(admission["database"]):
-                                current = await _settled_thread(adoption._snapshot_existing, manager.home,
-                                    locations=installation.paths(root, repair["original"]), allow_idle_workers=True)
-                                if current != repair["snapshot"]:
-                                    raise _SettlementDeferred("Work, Stop or settings changed; the existing data was kept.")
-                            # The conditional read can yield. Repeat all small
-                            # current-owner checks before recording restart intent.
-                            processes = await retention._probe("application-processes", {"paths": query["paths"]}, timeout=15)
-                            if processes or retention.workspace_paths(manager) != workspaces:
-                                raise _SettlementDeferred("The old program is still referenced; its files were kept.")
-                            installation.settlement_unchanged(root, repair, selected, identity)
-                            if (retention.maintenance_blocked(manager, owned_lock=True) or manager.app_blockers()
-                                    or manager.running_identity != identity or not references_unchanged(references)
-                                    or not references_unchanged(admission)
-                                    or generations.binding_bytes(manager.home) != bytes.fromhex(repair["pointerBytes"])):
-                                raise _SettlementDeferred("The installation changed before restart admission.")
-                            try:
-                                retain_operation_holds(manager.service, held_configuration, holds)
-                            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-                                raise _SettlementDeferred("Earlier work has not confirmed its native writer boundary.") from None
-                            repair["expectedRestart"] = copy.deepcopy(marker)
-                            saved.update(phase="activating", message="Finishing the application update.")
-                            _save(root, saved)
-                            manager.diagnostics.begin("application", identity["revision"], saved["id"],
-                                application_extras=marker["qualification"]["extras"])
-                            # Synchronous publication under the ordinary service lock:
-                            # no work can enter between the final gate and its fence.
-                            manager.service.state["updates"].update(phase="activating", pendingRestart=marker,
-                                error=None, detail="Finishing the application update, then restarting Amplifier.")
-                            admitted = True
-                            manager._derive_state()
-                            manager.service._publish_changes(globals={"updates"})
-                        await _settled_thread(installation._replace_payload, root, saved["id"], repair, manager.home)
-                        await app_updates.request_managed_restart(manager)
-        return True
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError, asyncio.CancelledError) as error:
-        if saved is not None:
-            saved.update(phase="unknown" if admitted else "waiting" if isinstance(error, _SettlementDeferred) else "failed",
-                         message=str(error) or "Maintenance was interrupted; no operation will be replayed.")
-            _save(root, saved)
-        if isinstance(error, asyncio.CancelledError):
-            raise
-        return admitted
-
-
 async def acknowledge_settlement(manager, health, target):
-    """Persist stable-B completion only at the ordinary authenticated restart ack.
+    """Acknowledge an unfinished historical stable-copy transaction.
 
     True also means this is an unrelated ordinary restart. A matching unfinished
     settlement must prove its stable bytes and exact successor before admission.

@@ -443,7 +443,9 @@ def test_later_desired_check_and_real_setup_inventory_report_current_without_qua
     elif case == 'unknown-preparation':state['diagnostics']['componentPreparation'] = {'retry': {'mode': 'inspect'}}
     elif case == 'pending-restart':state['pendingRestart'] = {'requestStatus': 'rejected'}
     elif case == 'pending-replacement':state['pendingReplacement'] = {'unconfirmed': True}
-    elif case == 'pending-rollback':state['pendingRollback'] = {'target': 'c' * 32}
+    elif case == 'pending-rollback':
+        # The retired control may remain in old state but cannot block current health.
+        state['pendingRollback'] = {'target': 'c' * 32}
     elif case == 'pending-app':state['pendingApp'] = {'revision': 'c' * 40}
     elif case == 'available':
         state['available'] = 1
@@ -456,8 +458,8 @@ def test_later_desired_check_and_real_setup_inventory_report_current_without_qua
     if case == 'changed-settings':proof['configurationChanged'] = True
     before = copy.deepcopy(state)
     value = health.current(state, proof)
-    assert (value['status'] == 'current') is (case in {'checked', 'older-check'})
-    if case in {'checked', 'older-check'}:
+    assert (value['status'] == 'current') is (case in {'checked', 'older-check', 'pending-rollback'})
+    if case in {'checked', 'older-check', 'pending-rollback'}:
         assert value['detail'] == UP_TO_DATE and not value['actionRequired']
         assert 'selectedFailure' not in value and 'qualified' not in value['detail']
     assert state == before and failure['status'] in {'failed', 'interrupted'}

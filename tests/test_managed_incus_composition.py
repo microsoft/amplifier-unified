@@ -31,9 +31,8 @@ async def selected_core(app, engine, monkeypatch):
     return current
 
 
-async def test_core_engine_composition_preserves_runtime_binding_rollback_and_old_owners(app, engine, monkeypatch):
+async def test_core_engine_composition_preserves_runtime_binding_and_old_owners(app, engine, monkeypatch):
     current = await selected_core(app, engine, monkeypatch)
-    previous_id = core.rollback_target(app, current)
     candidate = {**current, 'incus': qualify(engine)['incus']}
     monkeypatch.setattr(composition, 'runtime_identity', lambda python: copy.deepcopy(RUNTIME))
     composition.compose(app.data_dir / 'test-environments.json', current, candidate, engine.path)
@@ -45,10 +44,6 @@ async def test_core_engine_composition_preserves_runtime_binding_rollback_and_ol
     assert proof['proof']['kind'] == 'composed-core-engine'
     assert set(proof['composition']) == {'core', 'engine'}
     assert core.trusted_installation(app, current) and core.trusted_installation(app, candidate)
-    assert core.rollback_target(app, candidate) == previous_id
-    assert core.referenced(app.data_dir, previous_id)
-    assert core.rollback(app, candidate['installationId'])
-    assert core.raw_configuration(app)['installationId'] == previous_id
 
 
 @pytest.mark.parametrize('damage', ['missing-core', 'bad-core-proof', 'core-bytes', 'other-setting', 'other-engine-owner'])
@@ -84,11 +79,10 @@ async def test_mutable_limits_keep_core_and_engine_policy_and_valid_binding(app,
     assert core.setup_policy(app, candidate)['ref'] == 'main'
     edited = copy.deepcopy(candidate); edited['incus']['maxRunning'] = 6
     assert core.setup_policy(app, edited)['ref'] == 'main'
-    assert core.rollback_target(app, edited)
     assert core.trusted_installation(app, edited)
 
 
-async def test_core_only_capacity_edits_keep_setup_policy_and_qualified_rollback(app, monkeypatch):
+async def test_core_only_capacity_edits_keep_setup_policy_and_qualification(app, monkeypatch):
     current = core.raw_configuration(app)
     current['incus']['maxRunning'] = 8
     private.write_json(app.data_dir / 'test-environments.json', current)
@@ -101,5 +95,4 @@ async def test_core_only_capacity_edits_keep_setup_policy_and_qualified_rollback
     selected['incus']['maxInstances'] = 12
     private.write_json(app.data_dir / 'test-environments.json', selected)
     assert core.setup_policy(app, selected)['ref'] == 'main'
-    assert core.rollback_target(app, selected) == current['installationId']
     assert core.trusted_installation(app, selected)

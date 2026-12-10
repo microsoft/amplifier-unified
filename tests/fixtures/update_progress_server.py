@@ -49,7 +49,9 @@ async def main(home):
             ('0.20.205', 'Earlier installed release', 'Earlier improvements.')]]
     summary_notes[1]['notices'] = [{'id': 'summary-guidance', 'title': 'Example important guidance',
         'detail': 'Synthetic guidance retained separately.', 'action': 'Review your settings.'}]
-    service.state['updates'].update(initialPreparation=False,phase='validating',error=None,pendingRelease=None,
+    # Derive the same current outcome as a real updater publication. Changing
+    # phase alone leaves the initialized currentStatus from settings_app behind.
+    await manager.publish(initialPreparation=False,phase='validating',error=None,pendingRelease=None,
         sequence={'stage':'other','install':True},
         probeProgress={'attemptId':attempt,'phase':'prepare','completed':24,'total':37,'startedAt':time.time()})
     async def transition(request):

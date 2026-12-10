@@ -31,7 +31,6 @@ def _state_witness(manager, *, snapshot=True):
     from .update_health import pending_preparation
     _require(not manager.closed and state.get('pendingReplacement') is None
              and state.get('pendingRestart') is None and state.get('pendingRelease') is None
-             and state.get('pendingRollback') is None
              and not state.get('pendingSmartTools') and not pending_preparation(manager.diagnostics.state)
              and state.get('phase') == 'error'
              and not (state.get('drain') or {}).get('phase') in {'waiting', 'draining', 'replacing', 'releasing'}
@@ -429,7 +428,6 @@ async def verify_current(manager, *, full=False):
     proof = await asyncio.to_thread(_proof, manager, result)
     _require(manager.service.state['updates'].get('pendingReplacement') is None
              and manager.service.state['updates'].get('pendingRestart') is None
-             and manager.service.state['updates'].get('pendingRollback') is None
              and not manager.service.state['updates'].get('pendingApp'))
     verified = getattr(manager, '_manual_handoff_verified', None)
     manager._manual_handoff_verified = None
@@ -446,7 +444,6 @@ async def verify_current(manager, *, full=False):
              and manager.service.state['updates'].get('intentRevision', 0) == intent)
     _require(manager.service.state['updates'].get('pendingReplacement') is None
              and manager.service.state['updates'].get('pendingRestart') is None
-             and manager.service.state['updates'].get('pendingRollback') is None
              and not manager.service.state['updates'].get('pendingApp'))
     manager._manual_handoff_verified = result['requestId']
     return True

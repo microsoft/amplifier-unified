@@ -703,7 +703,7 @@ async def _reset(manager,args,operation=None):
                     for session in service.state['sessions']:
                         if not session.get('historyManaged'):session['configurationPending']=True
                 if 'cache' in parts:
-                    service.state['updates'].update(release=None,pendingRelease=None,canRollback=False,items=[],available=0)
+                    service.state['updates'].update(release=None,pendingRelease=None,items=[],available=0)
                     service.update_manager.inventory=[]
                 service.state['updates'].update(phase='idle',pendingApp=None)
                 result.update(retained=str(retained),resetOperationId=operation,detail='Selected app data reset. Backup and original files are retained privately; your workspaces and CLI data were untouched.')

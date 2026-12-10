@@ -163,7 +163,7 @@ class ManagedUpdates:
                 def replace(state):
                     nonlocal replaced
                     # One durable snapshot binds new commands, schemas and the
-                    # rollback pointer only after every connection is qualified.
+                    # selection only after every connection is qualified.
                     if any(candidates[key]['catalogEpoch'] != connection.catalog_epoch or connection.task.done()
                            for key, connection in connections.items()):
                         raise ValueError('A tool changed or disconnected before activation. Check again.')
@@ -177,21 +177,20 @@ class ManagedUpdates:
                             self.schemas.pop(key, None)
                             candidates[key].update(status='disconnected', connectionState='disconnected', catalogState='stale', loadedSchemas={})
                     state['servers'] = [candidates.get(row['id'], row) for row in state['servers']]
-                    # Compress existing ordinary update pointers, including a
-                    # rollback, so selection does not depend on retaining every
-                    # intermediate package or a mutable rollback backlink.
+                    # Superseded packages point directly to the selected one;
+                    # intermediate packages need no retention for this link.
                     for item in state['installations']:
                         if item.get('supersededBy') == previous_id and item['id'] != target_id:
                             item['supersededBy'] = target_id
                     previous['supersededBy'] = target_id
                     target.pop('supersededBy', None)
                     target.pop('stagedFrom', None)
-                    target['previousInstallationId'] = previous_id
+                    target.pop('previousInstallationId', None)
                 await self._change(replace)
                 committed = True
                 for key in active: connections[key].changed = self._connection_changed
             await asyncio.gather(*(connection.close() for connection in [*old_connections.values(), *(connection for key, connection in connections.items() if key not in active)] if connection), return_exceptions=True)
-            return {'installationId': target_id, 'previousInstallationId': previous_id}
+            return {'installationId': target_id}
         except BaseException:
             if committed:
                 raise  # Retiring old transports must never undo the committed switch.

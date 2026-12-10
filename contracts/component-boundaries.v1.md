@@ -69,8 +69,8 @@ repository owns the policy/store source and standalone tests. Unified is the
 sole installed distribution owner and carries the selected artifact provenance,
 license and runtime requirements. Component source/test changes can proceed without
 changing the app default; source handoff does not rewrite historical selected
-receipts. This does not claim independent pip replacement; returning
-to a prior app uses ordinary app rollback and preserves newer scheduling state.
+receipts. This does not claim independent pip replacement. Forward app updates
+and installation repair preserve newer scheduling state.
 
 ## Current workspace metadata delivery
 
@@ -88,7 +88,7 @@ owns operation observations, delivery cursors and direct tests. Unified selects
 its published artifact and remains the sole installed owner. The host retains
 admission, permissions, Stop, cancellation and execution policy. Source handoff
 and publication do not rewrite historical receipts or refresh the selected app
-default; returning to prior app code preserves newer operation state.
+default. Forward app updates and installation repair preserve newer operation state.
 
 ## Current Worktrees mechanism delivery
 
@@ -111,7 +111,7 @@ ranges do not replace the host's tighter constraints. Admission, native writer
 fencing, execution authority, transport and data projection remain in the host.
 Source handoff and publication do not change the selected default, replay uncertain
 effects, rewrite historical evidence or authorize a user-state migration. Retained
-receipts and newer state survive ordinary app rollback. The
+receipts and newer state survive forward app updates and installation repair. The
 [selection guide](../components/README.md#select-worktrees-and-portability-artifacts)
 records the current artifact and any pending delivery qualification.
 
@@ -137,7 +137,7 @@ and Stop. Durable notes, versions, settings, command receipts and suppression
 records retain their existing formats and recovery behavior. This handoff moves
 no user data and does not replace native history or Foundation's separate optional
 Recall API. Publication and app selection remain separate; historical receipts
-and newer user state survive ordinary app rollback.
+and newer user state survive forward app updates and installation repair.
 
 ## Current Status and Kernels delivery
 
