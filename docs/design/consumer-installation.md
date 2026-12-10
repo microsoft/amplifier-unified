@@ -38,6 +38,11 @@ package registry or build missing dependencies. Disposable offline journeys prov
 this separately from network access to published releases and AI providers.
 Developer source installs are not a substitute for this consumer path.
 
+The offline Linux installer uses the verified full package for final browser
+guidance and desktop entry, just as online setup does. Its bare bootstrap copies
+only the archive verifier. A completion failure retains the confirmed installation
+and operation identity; it does not replay setup or lose that result.
+
 ### Product name and installed command
 
 New installations present **Amplifier**, and the public terminal entry is

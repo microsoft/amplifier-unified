@@ -390,7 +390,7 @@ def test_installer_preserves_installed_host_but_requires_confirmed_windows_start
     entry = runpy.run_path(str(Path(__file__).parents[1] / 'packaging/consumer/linux/setup.py'))
     scope = entry['main'].__globals__
     monkeypatch.setitem(scope, '__file__', str(tmp_path / 'setup.py'))
-    monkeypatch.setitem(scope, 'browser_guidance', lambda result: {'guide': str(tmp_path / 'guide.html')})
+    monkeypatch.setitem(scope, 'finish_setup', lambda python, result, args: result)
     monkeypatch.setenv('WSL_DISTRO_NAME', 'My Ubuntu')
     monkeypatch.setattr(os, 'getuid', lambda: 1000)
     machine = entry['platform'].machine().lower()

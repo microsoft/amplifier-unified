@@ -5,8 +5,10 @@ This owner exports only the existing public CA; it never changes browser trust.
 """
 from __future__ import annotations
 
+import argparse
 import html
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -214,7 +216,7 @@ def open_browser(address):
     return opened.returncode == 0
 
 
-def finish(result, *, no_open=False, native_client=False):
+def finish(result, *, no_open=False, native_client=False, headless=False):
     """Complete ordinary Linux entry; headless and stopped hosts stay quiet."""
     if sys.platform != "linux" or result.get("ok") is not True or result.get("status") not in {"ready", "installed"}:
         return result
@@ -223,7 +225,7 @@ def finish(result, *, no_open=False, native_client=False):
     if guidance is not None:
         result["browserSetup"] = guidance
         result["browserTrustVerified"] = False
-    display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    display = not headless and bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     if display or native_client:
         data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         if not data.is_absolute():
@@ -250,3 +252,23 @@ def finish(result, *, no_open=False, native_client=False):
         message += "\nBrowser setup: " + guidance["guide"]
     result["message"] = message
     return result
+
+
+def main(argv=None):
+    """The bare .run entry delegates completion to its verified full package."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--no-open", action="store_true")
+    args = parser.parse_args(argv)
+    result = json.load(sys.stdin)
+    try:
+        result = finish(result, no_open=args.no_open, headless=args.headless)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        result = {**result, "ok": False, "completion": {"status": "failed"},
+                  "message": "Amplifier is installed, but its shortcut or browser guidance needs attention: " + str(error)}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get("ok") is True else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

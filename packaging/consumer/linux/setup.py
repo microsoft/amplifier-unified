@@ -7,22 +7,30 @@ import os
 from pathlib import Path
 import platform
 import runpy
-import shlex
 import subprocess
 import sys
 
 
-# The composed .run carries this exact source from its selected wheel. Source
-# checks import the canonical owner directly; neither route authors a copy.
-_browser_companion = Path(__file__).with_name("consumer_browser_setup.py")
-if _browser_companion.is_file():
-    _browser = runpy.run_path(str(_browser_companion))
-    desktop_entry = _browser["desktop_entry"]
-    browser_guidance = _browser["browser_guidance"]
-    open_browser_setup = _browser["open_browser_setup"]
-    open_browser = _browser["open_browser"]
-else:
-    from amplifier_web.consumer_browser_setup import desktop_entry, browser_guidance, open_browser_setup, open_browser
+def finish_setup(python, result, args):
+    """Use the verified package's ordinary completion, not a copied module."""
+    command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_browser_setup"]
+    if args.headless:
+        command.append("--headless")
+    if args.no_open or args.foreground or args.no_start:
+        command.append("--no-open")
+    try:
+        completed = subprocess.run(command, input=json.dumps(result), capture_output=True,
+                                   text=True, timeout=90)
+        finished = json.loads(completed.stdout.splitlines()[-1])
+        if (not isinstance(finished, dict) or type(finished.get("ok")) is not bool
+                or (completed.returncode and finished["ok"])):
+            raise ValueError("Setup completion did not return its result")
+        return finished
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        # Installation already confirmed its outcome. Preserve that identity
+        # and report only this final step as unknown; never replay setup here.
+        return {**result, "ok": False, "completion": {"status": "unknown"},
+                "message": "Amplifier is installed, but its shortcut and browser guidance did not confirm completion. Your installation and chats are kept."}
 
 
 def setup_action(python, base, request):
@@ -196,9 +204,7 @@ def main(argv=None):
     installed = result.get("ok") is True and (result.get("status") == "ready" or (
         result.get("status") == "installed" and result.get("service", {}).get("requested") is False))
     if installed:
-        guidance = browser_guidance(result)
-        if guidance is not None:
-            result["browserSetup"] = guidance
+        result = finish_setup(staged["python"], result, args)
         launcher = Path(result["launcher"])
         if args.windows_sign_in and result["service"].get("ready") is not True:
             result["windowsStartup"] = {"registered": False, "outcome": "not-requested"}
@@ -218,28 +224,11 @@ def main(argv=None):
                 result["windowsStartup"] = {"registered": None, "outcome": "unknown"}
                 result["ok"] = False
                 result["message"] = "The host is installed. Windows sign-in startup needs inspection before retrying."
-        if not args.headless:
-            data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-            if not data.is_absolute():
-                raise ValueError("The desktop data folder must be absolute")
-            result["shortcut"] = desktop_entry(launcher, data / "applications/amplifier-unified.desktop")
-        if result["service"].get("ready") is True and not (args.headless or args.no_open or args.foreground or args.no_start):
-            result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
-                                                 else open_browser(result["network"]["origin"]))
-            result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
-        if guidance is not None:
-            result["browserTrustVerified"] = False
-        print("Amplifier is installed. " + ("The background host is ready." if result["service"].get("ready") else "Start it when you are ready."))
-        print("Address: " + result["network"]["origin"])
-        if guidance is not None:
-            print("Browser trust is a separate operating-system step; this installer has not changed the system trust store.")
-            print("Browser setup guide: " + guidance["guide"])
-        print("Launch again: " + shlex.quote(str(launcher)))
+        print(result.get("message") or "Amplifier is installed.",
+              file=sys.stdout if result.get("ok") else sys.stderr)
         if args.windows_sign_in and result["windowsStartup"].get("registered") is True:
             print("Windows sign-in startup keeps this WSL host available while you are signed in. It does not run before sign-in.")
             print("Stopping the distro or Linux service ends that run; Amplifier does not start it again automatically.")
-        elif args.windows_sign_in:
-            print(result["message"], file=sys.stderr)
     else:
         print(result.get("message") or result.get("service", {}).get("message") or "Amplifier setup needs attention.", file=sys.stderr)
         print("Your installed files and setup evidence are preserved.", file=sys.stderr)
