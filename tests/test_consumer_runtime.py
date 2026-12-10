@@ -349,3 +349,162 @@ def test_packaged_worker_requires_purpose_aware_foundation_policy(tmp_path, monk
     with pytest.raises(RuntimeError, match="compatible Foundation source policy"):
         with source_scope():
             pytest.fail("Incompatible packaged worker started")
+
+
+def content_fixture(tmp_path, runtime, uri):
+    """Five private-style YAML documents, with six external includes.
+
+    Four includes select base content and two select separate local content
+    roots. Names and text are synthetic; no private source is a test input.
+    """
+    from amplifier_web.host.config import HostConfig
+    root = tmp_path / "extension"
+    root.mkdir()
+    (root / "context").mkdir()
+    (root / "context/guide.md").write_text("Synthetic support instructions.\n")
+    (root / "skills").mkdir()
+    (root / "skills/SKILL.md").write_text("---\nname: fixture\ndescription: fixture\n---\nSynthetic skill.\n")
+    external = []
+    for index in range(2):
+        other = tmp_path / f"external-{index}"
+        other.mkdir()
+        (other / "bundle.yaml").write_text(f"bundle:\n  name: external-{index}\n  version: 1.0.0\n")
+        external.append(str(other))
+    (root / "bundle.yaml").write_text(
+        "bundle:\n  name: extension\n  version: 1.0.0\nincludes:\n" +
+        "".join(f"  - bundle: extension:part-{index}.yaml\n" for index in range(4)))
+    for index in range(4):
+        includes = [uri, *([external[index]] if index < 2 else [])]
+        body = (f"bundle:\n  name: part-{index}\n  version: 1.0.0\nincludes:\n" +
+                "".join(f"  - bundle: {value}\n" for value in includes))
+        if index < 2:
+            body += f"tools:\n  - module: tool-example\n    config:\n      option{index}: true\n"
+        if index == 3:
+            body += "context:\n  include:\n    - extension:context/guide.md\n"
+        (root / f"part-{index}.yaml").write_text(body)
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    config = HostConfig(home, tmp_path, {"bundle": {"app": [str(root)]}}, home / "foundation")
+    return config, root
+
+
+async def test_transitive_content_uses_base_modules_without_install_or_import_overlay(
+        tmp_path, monkeypatch, no_source_preparation):
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    from amplifier_web.consumer_runtime import qualify_content
+    payload, uri = bundle(tmp_path)
+    base = payload / ("runtime/sources/" + "b" * 24)
+    (base / "bundle.md").write_text(
+        '---\nbundle:\n  name: packaged-example\n  version: 1.0.0\ntools:\n'
+        f'  - module: tool-example\n    source: {uri}\n---\n')
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    original = {path: path.read_bytes() for path in payload.rglob("*") if path.is_file()}
+    settings = json.dumps(config.settings, sort_keys=True)
+    path_before = sys.path[:]
+    selected = await qualify_content(runtime, config, "work", "chat")
+    assert len(selected.content) == 3 and not runtime.content
+    assert selected.python == runtime.python and selected.sha256 == runtime.sha256
+    assert sys.path == path_before
+    try:
+        with source_resolution_policy(selected.admit):
+            registry = BundleRegistry(home=tmp_path / "worker-registry", strict=True,
+                                      persist=False, read_persisted=False)
+            loaded = await registry.load(str(root))
+            tools = loaded.to_mount_plan()["tools"]
+            assert tools[0]["source"] == uri
+            assert tools[0]["config"] == {"option0": True, "option1": True}
+            prepared = await loaded.prepare(install_deps=False, strict=True,
+                                            cache_dir=tmp_path / "absent")
+            assert prepared.resolver.resolve("tool-example", uri).resolve() == base
+            # A child/lazy attempt cannot borrow the content admission as code.
+            async def child():
+                from amplifier_foundation.modules import ModuleActivator
+                with pytest.raises(SourceResolutionDenied):
+                    await ModuleActivator(cache_dir=tmp_path / "absent", install_deps=False,
+                        strict=True).activate("tool-example", str(root))
+            await asyncio.create_task(child())
+    finally:
+        sys.path[:] = path_before
+    assert settings == json.dumps(config.settings, sort_keys=True)
+    assert all(path.read_bytes() == value for path, value in original.items())
+
+
+@pytest.mark.parametrize("change", ["original", "snapshot", "link", "new-file"])
+async def test_content_snapshot_binds_reads_and_refuses_changed_captured_bytes(tmp_path, change):
+    from amplifier_web.consumer_runtime import qualify_content, content_bindings
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await qualify_content(runtime, config, "work", "chat")
+    captured = Path(selected.content[0]["root"])
+    expected = (captured / "context/guide.md").read_bytes()
+    if change == "original":
+        (root / "context/guide.md").write_text("Later local edit")
+        assert selected.admit(str(root / "context/guide.md"), base_path=tmp_path).active_path.read_bytes() == expected
+        assert content_bindings(list(selected.content), home=config.home, identity="chat")
+    else:
+        selected.admit(str(root), base_path=tmp_path)
+        if change == "snapshot":
+            (captured / "context/guide.md").write_text("Changed snapshot")
+        elif change == "link":
+            (captured / "escape").symlink_to(root, target_is_directory=True)
+        else:
+            (captured / "new-file").write_text("unexpected")
+        with pytest.raises(SourceResolutionDenied):
+            selected.admit(str(root), base_path=tmp_path)
+        with pytest.raises(ValueError):
+            content_bindings(list(selected.content), home=config.home, identity="chat")
+
+
+async def test_content_owner_binding_and_unchanged_admission_hash_budget(tmp_path, monkeypatch):
+    from amplifier_web import consumer_runtime as owner
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await owner.qualify_content(runtime, config, "work", "chat")
+    with pytest.raises(ValueError, match="another session"):
+        owner.content_bindings(list(selected.content), home=config.home, identity="other")
+    original, reads = owner.content_digest, []
+    def observe(path, **kwargs):
+        if not kwargs.get("witness"):
+            reads.append(path)
+        return original(path, **kwargs)
+    monkeypatch.setattr(owner, "content_digest", observe)
+    for _ in range(10):
+        selected.admit(str(root / "context/guide.md"), base_path=tmp_path)
+    assert len(reads) == 1  # Metadata witnesses remain checked on every admission.
+
+
+@pytest.mark.parametrize("fault", ["missing-remote", "namespace-escape", "executable"])
+async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closure(
+        tmp_path, no_source_preparation, fault):
+    from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    if fault == "missing-remote":
+        (root / "part-3.yaml").write_text(
+            "bundle: {name: absent}\nincludes:\n  - bundle: git+https://example.invalid/absent@main\n")
+    elif fault == "namespace-escape":
+        (root / "bundle.yaml").write_text("bundle: {name: escaped, namespace_root: '..'}\n")
+    else:
+        (root / "bundle.yaml").write_text(
+            "bundle: {name: executable}\ntools:\n  - module: tool-example\n    source: ./module\n")
+        (root / "module").mkdir()
+        (root / "module/tool.py").write_text("raise AssertionError('must never import')\n")
+    if fault != "executable":
+        with pytest.raises(ContentRuntimeUnavailable):
+            await qualify_content(runtime, config, "work", "chat")
+    else:
+        selected = await qualify_content(runtime, config, "work", "chat")
+        with source_resolution_policy(selected.admit):
+            loaded = await BundleRegistry(home=tmp_path / "registry", strict=True,
+                                          persist=False, read_persisted=False).load(str(root))
+            with pytest.raises(SourceResolutionDenied):
+                await loaded.prepare(install_deps=False, strict=True, cache_dir=tmp_path / "absent")

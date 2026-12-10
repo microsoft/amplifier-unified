@@ -43,4 +43,6 @@ def preparation_scope():
         if packaged is not None:
             report["runtimePreparation"].update(sourceResolution="packaged",
                 bundleSha256=packaged.sha256, sourceCount=len(packaged.sources))
+            if packaged.content:
+                report["runtimePreparation"]["contentSources"] = len(packaged.content)
         yield report

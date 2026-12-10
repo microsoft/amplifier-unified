@@ -220,12 +220,14 @@ def packaged_binding(home, runtime):
     qualification, _ = runtime_qualification(home, runtime.folder)
     runtime_delivery(runtime, qualification)
     return {"kind": "packaged", "folder": str(runtime.folder),
-            "manifestSha256": runtime.sha256, "qualificationSha256": digest(qualification)}
+            "manifestSha256": runtime.sha256, "qualificationSha256": digest(qualification),
+            **({"content": list(runtime.content)} if runtime.content else {})}
 
 
 def packaged_folder(binding):
     if (not isinstance(binding, dict)
-            or set(binding) != {"kind", "folder", "manifestSha256", "qualificationSha256"}
+            or set(binding) not in ({"kind", "folder", "manifestSha256", "qualificationSha256"},
+                                   {"kind", "folder", "manifestSha256", "qualificationSha256", "content"})
             or binding["kind"] != "packaged" or not isinstance(binding["folder"], str)
             or not Path(binding["folder"]).is_absolute()
             or '..' in Path(binding['folder']).parts or str(Path(binding['folder'])) != binding['folder']
@@ -235,7 +237,7 @@ def packaged_folder(binding):
     return Path(binding["folder"])
 
 
-def verify_packaged_runtime(home, binding, *, load=None):
+def verify_packaged_runtime(home, binding, *, load=None, identity=None):
     """Remount the same package without following today's channel or selector."""
     from .consumer_runtime import load_runtime
     folder = packaged_folder(binding)
@@ -250,6 +252,11 @@ def verify_packaged_runtime(home, binding, *, load=None):
     runtime = (load(folder, binding["manifestSha256"],
                     qualification=(binding["qualificationSha256"], signature)) if load else
                load_runtime(folder, expected_sha256=binding["manifestSha256"]))
+    if "content" in binding:
+        from dataclasses import replace
+        from .consumer_runtime import content_bindings
+        rows = content_bindings(binding["content"], home=home, identity=identity)
+        runtime = replace(runtime, content=rows, _content_verified={})
     if packaged_binding(home, runtime) != binding:
         raise ValueError("The paused execution's exact package is unavailable; nothing was resumed")
     return runtime

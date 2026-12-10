@@ -7,17 +7,20 @@ only exact source bindings; it does not select an update or change user settings
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import tomllib
 from urllib.parse import unquote, urlsplit
 
 from .consumer_bundles import _object, _path, _regular, validate_bundle
 
+_selected_content_runtime = ContextVar("unified_content_runtime", default=None)
 
 PREBUILT_UNAVAILABLE = (
     "No packaged update covers your configured components yet. "
@@ -30,6 +33,338 @@ class PrebuiltRuntimeUnavailable(RuntimeError):
 
     def __init__(self):
         super().__init__(PREBUILT_UNAVAILABLE)
+
+
+class ContentRuntimeUnavailable(RuntimeError):
+    """An extension cannot change the selected executable graph implicitly."""
+
+    def __init__(self):
+        super().__init__(
+            "This chat's extension needs content or a module that is not available "
+            "with the installed runtime. Its source choices were kept; no older "
+            "runtime was selected and no dependencies were installed."
+        )
+
+
+def content_digest(root, *, witness=False):
+    """Bound one selected content tree, never the installation or cache census.
+
+    Git administration is not bundle content. Everything else, including ignored
+    and added files, participates. No link or special file can become a reader's
+    escape. Rechecked at launch, source admission and exact continuation remount.
+    """
+    root = Path(root)
+    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+        raise ValueError("Extension content root is redirected or unavailable")
+    digest = hashlib.sha256()
+    count = size = 0
+    for parent, directories, files in os.walk(root, followlinks=False):
+        directories.sort()
+        files.sort()
+        for name in [*directories, *files]:
+            path = Path(parent) / name
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError("Extension content contains a link")
+            if name == ".git" and Path(parent) == root:
+                if name in directories:
+                    directories.remove(name)
+                continue
+            relative = path.relative_to(root).as_posix()
+            digest.update(json.dumps([relative, stat.S_IFMT(info.st_mode)]).encode())
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Extension content contains a special file")
+            count += 1
+            size += info.st_size
+            if count > 16384 or size > 128 * 1024 * 1024:
+                raise ValueError("Extension content exceeds the qualification read budget")
+            if witness:
+                digest.update(json.dumps([info.st_dev, info.st_ino, info.st_size,
+                                          info.st_mtime_ns, info.st_ctime_ns]).encode())
+            else:
+                with path.open("rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        raise ValueError("Extension content changed while opening")
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+            after = path.lstat()
+            if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError("Extension content changed while reading")
+    return digest.hexdigest()
+
+
+def content_bindings(value, *, home, identity=None):
+    """Validate private launch evidence, not portable package coverage."""
+    if not isinstance(value, list) or len(value) > 64:
+        raise ValueError("Invalid extension content selection")
+    result, identities = [], set()
+    for row in value:
+        if (not isinstance(row, dict) or set(row) != {"uri", "root", "origin", "sha256", "owner"}
+                or not isinstance(row["uri"], str) or (row["uri"] or row["origin"]) in identities
+                or not isinstance(row["root"], str)
+                or not isinstance(row["origin"], str) or not Path(row["origin"]).is_absolute()
+                or not isinstance(row["sha256"], str)
+                or not re.fullmatch("[a-f0-9]{64}", row["sha256"])):
+            raise ValueError("Invalid extension content binding")
+        from .session_files import validate_id
+        owner = validate_id(row["owner"])
+        root = Path(row["root"])
+        expected = Path(home).resolve() / "sessions" / owner / "runtime-content"
+        if (root.parent != expected or not re.fullmatch("[a-f0-9]{64}", root.name)
+                or identity is not None and owner != identity):
+            raise ValueError("Extension content belongs to another session")
+        if row["uri"]:
+            base, suffix = source_identity(row["uri"])
+            if suffix or base != row["uri"]:
+                raise ValueError("Invalid extension content source identity")
+        if content_digest(Path(row["root"])) != row["sha256"]:
+            raise ValueError("The selected extension content changed")
+        identities.add(row["uri"] or row["origin"])
+        result.append(dict(row))
+    return tuple(result)
+
+
+def _content_snapshot(root, destination, home, check_cancelled):
+    """Copy data only into this session's retained content, never onto sys.path."""
+    from .deployment import write_private
+    import uuid
+    if destination.resolve() != destination or destination.is_relative_to(root):
+        raise ValueError("Extension capture destination overlaps or redirects its source")
+    before = content_digest(root)
+    identity = hashlib.sha256((str(root) + before).encode()).hexdigest()
+    target = destination / identity
+    if not target.exists():
+        # A failed copy stays an unselected staging directory, never a poisoned
+        # content-addressed result. Session retention owns both; no broad cleanup.
+        staging = destination / ("capture-" + uuid.uuid4().hex)
+        for parent, directories, files in os.walk(root, followlinks=False):
+            if Path(parent) == root and ".git" in directories:
+                directories.remove(".git")
+            relative = Path(parent).relative_to(root)
+            check_cancelled()
+            if os.name == "nt":
+                from .windows_files import directory
+                with directory(staging / relative, owned_root=home, create=True):
+                    pass
+            else:
+                (staging / relative).mkdir(parents=True, mode=0o700, exist_ok=True)
+            for name in files:
+                if name == ".git" and Path(parent) == root:
+                    continue
+                check_cancelled()
+                path = Path(parent) / name
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError("Extension content changed during capture")
+                write_private(staging / relative / name, path.read_bytes(), owned_root=home)
+        if content_digest(root) != before or content_digest(staging) != before:
+            raise ValueError("Extension content changed during capture")
+        check_cancelled()
+        staging.rename(target)
+    if content_digest(root) != before or content_digest(target) != before:
+        raise ValueError("Extension content changed during capture")
+    return target, before
+
+
+class _ContentDiscovery:
+    """Read only the exact existing sources requested by native composition."""
+
+    def __init__(self, runtime, config, destination, check_cancelled):
+        self.runtime, self.config = runtime, config
+        self.destination, self.check_cancelled = destination, check_cancelled
+        self.rows, self.verified = [], {}
+
+    def capture(self, uri, root):
+        target, digest = _content_snapshot(root, self.destination, self.config.home, self.check_cancelled)
+        row = {"uri": uri, "origin": str(root), "root": str(target), "sha256": digest,
+               "owner": self.destination.parent.name}
+        self.rows.append(row)
+        return row
+
+    def admit(self, uri, *, base_path, purpose="source"):
+        from amplifier_foundation.sources.policy import SourceResolutionDenied
+        # Never treat corruption of a selected base source as custom content.
+        if self.runtime.covers(uri, base_path=base_path):
+            return self.runtime.admit(uri, base_path=base_path, purpose=purpose)
+        if purpose != "source":
+            raise SourceResolutionDenied("An extension module needs a qualified runtime package")
+        try:
+            if uri.startswith("git+"):
+                base, suffix = source_identity(uri)
+                row = next((row for row in self.rows if row["uri"] == base), None)
+                if row is None:
+                    from amplifier_foundation.sources.shared import SharedSourceStore
+                    from .update_sources import store_environment
+                    store = SharedSourceStore(store_environment(self.config.home)["AMPLIFIER_SOURCE_STORE"])
+                    root = store.cached(base, self.config.registry_home / "cache")
+                    if root is None:
+                        raise ValueError("Extension content has not been acquired")
+                    # cached() may return a legacy mutable checkout. Admit only
+                    # the existing immutable store object's verified identity.
+                    metadata = json.loads((root / ".amplifier_cache_meta.json").read_text())
+                    url = base[4:].rsplit("@", 1)[0]
+                    authored = urlsplit(base[4:]).path.rpartition("@")[2]
+                    if re.fullmatch("[a-f0-9]{40}", authored) and metadata["commit"] != authored:
+                        raise ValueError("Extension content changed an authored pin")
+                    if store.verify(url, metadata["commit"]) != root:
+                        raise ValueError("Extension content is not a verified source object")
+                    row = self.capture(base, root)
+                active = Path(row["root"]) / suffix if suffix else Path(row["root"])
+            else:
+                active = _content_path(uri, base_path)
+                row = next((row for row in self.rows if any(
+                    active.is_relative_to(Path(row[key])) for key in ("root", "origin"))), None)
+                if row is None:
+                    root = active if active.is_dir() else active.parent
+                    row = self.capture("", root)
+                if active.is_relative_to(Path(row["origin"])):
+                    active = Path(row["root"]) / active.relative_to(Path(row["origin"]))
+            if len(self.rows) > 64:
+                raise ValueError("Extension content selection is too large")
+            return _admit_content(row, active, purpose, self.verified)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            raise SourceResolutionDenied("The selected extension content is unavailable or changed") from None
+
+
+def _content_path(uri, base_path, *, existing=True):
+    from amplifier_foundation.paths.resolution import parse_uri, strip_uri_drive_prefix
+    parsed = parse_uri(uri)
+    if not parsed.is_file:
+        raise ValueError("Extension content must already be available locally")
+    text = parsed.path
+    if uri.startswith("file://"):
+        address = urlsplit(uri)
+        if address.netloc:
+            raise ValueError("Extension content cannot name a remote file authority")
+        text = unquote(address.path)
+    path = Path(strip_uri_drive_prefix(text)).expanduser()
+    if not path.is_absolute():
+        path = Path(base_path) / path
+    if parsed.subpath:
+        path /= str(_path(parsed.subpath))
+    path = Path(os.path.abspath(path))
+    # Do not turn a symlink into apparent content ownership.
+    if existing and path.absolute() != path.resolve(strict=True):
+        raise ValueError("Extension content path is redirected")
+    return path.absolute()
+
+
+def _admit_content(row, active, purpose, verified):
+    from amplifier_foundation.paths.resolution import ResolvedSource
+    root = Path(row["root"])
+    active = Path(active)
+    if (purpose != "source" or not active.is_relative_to(root)
+            or active.resolve(strict=True) != active):
+        raise ValueError("Extension content cannot activate a package or change after qualification")
+    witness = content_digest(root, witness=True)
+    if verified.get(str(root)) != (row["sha256"], witness):
+        if content_digest(root) != row["sha256"] or content_digest(root, witness=True) != witness:
+            raise ValueError("Extension content changed after qualification")
+        verified[str(root)] = (row["sha256"], witness)
+    return ResolvedSource(active_path=active, source_root=root)
+
+
+async def qualify_content(runtime, config, profile, identity, *, check_cancelled=lambda: None):
+    """Discover native transitive content, without preparation or module imports.
+
+    Only selected custom roots/app behaviors are inspected. An unused registered
+    alias does not select dependencies. This is NOT executable qualification:
+    normal worker preparation checks the final merged modules, including
+    source-less configuration-only overrides, under package-purpose admission.
+    """
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    from .host.session import session_registry, load_configured_bundle
+    from .host.bundle_paths import configured_bundle_reference, local_bundle_path
+    from .builtin_behaviors import DEFAULT_BEHAVIORS
+    from .session_files import validate_id
+    destination = config.home / "sessions" / validate_id(identity) / "runtime-content"
+    policy = _ContentDiscovery(runtime, config, destination, check_cancelled)
+    registry = session_registry(config)
+    registry.register(config.registrations)
+    references = [profile, *(uri for uri in config.app_bundles if uri not in DEFAULT_BEHAVIORS)]
+    try:
+        with source_resolution_policy(policy.admit):
+            for reference in references:
+                check_cancelled()
+                if (reference in runtime.profiles and not config.resolve_source(reference)
+                        and local_bundle_path(config, reference) is None):
+                    continue
+                chosen = configured_bundle_reference(config, reference, registry.find)
+                if not runtime.covers(chosen, base_path=config.workspace):
+                    loaded, _ = await load_configured_bundle(registry, config, reference)
+                    # Namespace/context readers access files directly, not the
+                    # source resolver. Their resource roots must stay captured.
+                    roots = [Path(row["root"]) for row in policy.rows]
+                    roots += [runtime.folder / row["root"] for row in runtime.sources]
+                    roots += list(runtime.local_roots)
+                    for path in loaded.source_base_paths.values():
+                        if not any(Path(path).resolve().is_relative_to(root) for root in roots):
+                            raise ValueError("Extension namespace escaped its content")
+                    _bind_bundle_content(loaded, policy.admit, roots)
+        # Do not share a mutable declaration list with the cached base runtime.
+        rows = content_bindings(policy.rows, home=config.home, identity=identity)
+        return replace(runtime, content=rows, _content_verified={})
+    except Exception:
+        # Native exception text can contain private paths, URLs and bundle names.
+        raise ContentRuntimeUnavailable() from None
+
+
+def _bind_bundle_content(bundle, admit, roots):
+    """Keep native namespace/context and configured skills on captured content.
+
+    This changes the prepared view, not saved settings or source intent. Ordinary
+    workspace/user instructions and discovery defaults retain their own dynamic
+    owners. Do this before the host adds those instruction files.
+    """
+    from .host.components import declarations
+    for path in bundle.source_base_paths.values():
+        if not any(Path(path).resolve().is_relative_to(root) for root in roots):
+            raise ValueError("Extension namespace escaped its content")
+    bundle.resolve_pending_context()
+    for path in bundle.context.values():
+        if isinstance(path, Path) and not any(path.resolve().is_relative_to(root) for root in roots):
+            raise ValueError("Extension context escaped its content")
+    plan = bundle.to_mount_plan()
+    for row in declarations(plan):
+        if row.get("module") != "tool-skills":
+            continue
+        config = row.get("config", {})
+        for key in ("skills", "skills_dirs", "skills_dir"):
+            if key not in config:
+                continue
+            value = config[key]
+            sources = [value] if isinstance(value, str) else value
+            if not isinstance(sources, list) or any(not isinstance(item, str) for item in sources):
+                raise ValueError("Unsupported configured skill content")
+            selected = []
+            for source in sources:
+                if source.startswith("@"):
+                    namespace, separator, suffix = source[1:].partition(":")
+                    if not separator or namespace not in bundle.source_base_paths:
+                        # Explicit workspace/user discovery is not bundle content.
+                        selected.append(source)
+                        continue
+                    source = str(Path(bundle.source_base_paths[namespace]) / str(_path(suffix)))
+                path = admit(source, base_path=bundle.base_path or Path.cwd(), purpose="source").active_path
+                selected.append(str(path))
+            config[key] = selected[0] if isinstance(value, str) else selected
+    for key in ("tools", "agents"):
+        if key in plan:
+            setattr(bundle, key, plan[key])
+
+
+def bind_bundle_content(bundle):
+    runtime = _selected_content_runtime.get()
+    if runtime is not None and runtime.content:
+        roots = [Path(row["root"]) for row in runtime.content]
+        roots += [runtime.folder / row["root"] for row in runtime.sources]
+        roots += list(runtime.local_roots)
+        try:
+            _bind_bundle_content(bundle, runtime.admit, roots)
+        except Exception:
+            raise ContentRuntimeUnavailable() from None
 
 
 def source_identity(uri: str) -> tuple[str, str]:
@@ -129,6 +464,8 @@ class PackagedRuntime:
     sha256: str
     sources: tuple[dict, ...]
     local_roots: tuple[Path, ...]
+    content: tuple[dict, ...] = ()
+    _content_verified: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def python(self) -> Path:
@@ -139,12 +476,32 @@ class PackagedRuntime:
         return tuple(self.manifest["runtime"]["profiles"])
 
     def environment(self) -> dict[str, str]:
-        return {
+        result = {
             "AMPLIFIER_CONSUMER_BUNDLE": str(self.folder),
             "AMPLIFIER_CONSUMER_BUNDLE_SHA256": self.sha256,
             "AMPLIFIER_RUNTIME_IMMUTABLE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if self.content:
+            encoded = json.dumps(list(self.content), separators=(",", ":"))
+            if len(encoded.encode()) > 16384:
+                raise ValueError("Extension content launch selection is too large")
+            result["AMPLIFIER_RUNTIME_CONTENT"] = encoded
+        return result
+
+    def covers(self, uri, *, base_path):
+        """Identity membership only; admit() still verifies bytes and purpose."""
+        if not isinstance(uri, str):
+            return False
+        if uri.startswith("git+"):
+            base, _ = source_identity(uri)
+            return any(row["uri"] == base for row in self.sources)
+        try:
+            active = _content_path(uri, base_path)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        return any(active.is_relative_to(self.folder / row["root"]) for row in self.sources) or any(
+            active.is_relative_to(root) for root in self.local_roots)
 
     def _verify_tree(self, root: Path) -> None:
         """Recheck selected source bytes, including added files, at admission."""
@@ -178,6 +535,20 @@ class PackagedRuntime:
         try:
             if purpose not in ("source", "package"):
                 raise ValueError("Unknown packaged source admission purpose")
+            if self.content and not self.covers(uri, base_path=base_path):
+                if uri.startswith("git+"):
+                    base, suffix = source_identity(uri)
+                    row = next((row for row in self.content if row["uri"] == base), None)
+                    active = Path(row["root"]) / suffix if row else None
+                else:
+                    active = _content_path(uri, base_path, existing=False)
+                    row = next((row for row in self.content if any(
+                        active.is_relative_to(Path(row[key])) for key in ("root", "origin"))), None)
+                    if row and active.is_relative_to(Path(row["origin"])):
+                        active = Path(row["root"]) / active.relative_to(Path(row["origin"]))
+                if row is None:
+                    raise ValueError("Source is outside the selected extension content")
+                return _admit_content(row, active, purpose, self._content_verified)
             selected = None
             if uri.startswith("git+"):
                 base, suffix = source_identity(uri)
@@ -348,5 +719,16 @@ def source_scope():
     if SOURCE_RESOLUTION_POLICY_VERSION != 2:
         raise RuntimeError("Packaged runtime requires compatible Foundation source policy")
     runtime = load_runtime(Path(folder), expected_sha256=digest)
-    with source_resolution_policy(runtime.admit):
-        yield runtime
+    content = os.environ.get("AMPLIFIER_RUNTIME_CONTENT")
+    if content:
+        if len(content.encode()) > 16384:
+            raise ValueError("Extension content launch selection is too large")
+        from .host.config import app_home
+        runtime = replace(runtime, content=content_bindings(json.loads(content), home=app_home()),
+                          _content_verified={})
+    token = _selected_content_runtime.set(runtime)
+    try:
+        with source_resolution_policy(runtime.admit):
+            yield runtime
+    finally:
+        _selected_content_runtime.reset(token)

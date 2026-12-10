@@ -118,7 +118,8 @@ async def test_exact_captured_custom_configuration_selects_prebuilt(channel, cho
 
 
 @pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior', 'remote-behavior'])
-async def test_uncaptured_configuration_preserves_old_graph_without_false_current(channel, choice):
+async def test_uncaptured_choices_do_not_downgrade_the_packaged_graph(channel, choice):
+    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
     uri = channel.runtime.sources[0]['uri']
     if choice in {'source-pin', 'missing-alias'}:
         channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + (
@@ -132,15 +133,18 @@ async def test_uncaptured_configuration_preserves_old_graph_without_false_curren
         channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
     settings = copy.deepcopy(channel.config.settings)
     manager = RuntimeManager()
-    assert manager._consumer_runtime(channel.old, home=channel.home,
-        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}) is None
+    if choice in {'source-pin', 'missing-alias'}:
+        with pytest.raises(ContentRuntimeUnavailable):
+            manager._consumer_runtime(channel.old, home=channel.home,
+                session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'})
+    else:
+        assert manager._consumer_runtime(channel.old, home=channel.home,
+            session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == channel.runtime.sha256
     rows = classify(channel, [{'kind': 'runtime dependency', 'id': 'worker', 'package': 'worker',
                               'eligible': True, 'status': 'not_checked', 'current': '1.0.0'}])
-    assert rows[0]['current'] == '1.0.0'  # Never substituted with the unrelated 2.0.0 bundle.
-    assert all(not row.get('channelManaged') and not row['eligible'] for row in rows)
-    assert rows[0]['status'] == 'unavailable'
-    # The source remains unavailable, not substituted with the channel's graph.
-    # No eligible replacement or failed check requires attention in this summary.
+    assert rows[0]['current'] == '2.0.0'  # Installed base, not every running worker.
+    assert rows[0]['channelManaged'] and not rows[0]['eligible']
+    assert rows[0]['status'] == 'current'
     assert update_sequence.summary(rows) == {
         'status': 'current', 'available': 0, 'missing': 0, 'protected': 0, 'issues': 0}
     assert channel.config.settings == settings
@@ -151,7 +155,7 @@ async def test_new_captured_configuration_clears_only_derived_unavailability(cha
     original = copy.deepcopy(channel.config.settings)
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     rows = classify(channel)
-    assert rows and all(row.get('prebuiltUnavailable') for row in rows)
+    assert rows and any(row.get('channelManaged') for row in rows)
     channel.config.settings = original
     rows = classify(channel, rows)
     assert all(row.get('channelManaged') and row['status'] == 'current' for row in rows)
@@ -159,8 +163,7 @@ async def test_new_captured_configuration_clears_only_derived_unavailability(cha
     assert update_sequence.summary(rows)['status'] == 'current'
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     rows = classify(channel, rows)
-    assert all(row.get('prebuiltUnavailable') and row['status'] == 'unavailable' for row in rows)
-    assert not any(row.get('channelManaged') for row in rows)
+    assert any(row.get('channelManaged') and row['status'] == 'current' for row in rows)
     unchanged(channel)
 
 
@@ -276,7 +279,7 @@ async def test_saved_captured_module_edit_recreates_from_prebuilt_without_prepar
 
 
 @pytest.mark.parametrize('retained', ['none', 'unqualified', 'qualified', 'qualified-profile', 'changed-configuration', 'changed-lock', 'changed-graph', 'missing-interpreter'])
-async def test_uncovered_worker_reuses_only_qualified_matching_generation(channel, worker, monkeypatch, retained):
+async def test_unused_module_alias_never_selects_a_retained_generation(channel, worker, monkeypatch, retained):
     from amplifier_web import runtime_profiles
     from amplifier_web.runtime_environment import project_path, _WINDOWS
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
@@ -326,19 +329,11 @@ async def test_uncovered_worker_reuses_only_qualified_matching_generation(channe
         elif retained == 'missing-interpreter':
             python.unlink()
     before = {path: path.read_bytes() for path in (channel.home / 'updates').rglob('*') if path.is_file()}
-    if retained in {'qualified', 'qualified-profile'}:
-        await worker.manager.start(worker.session, worker.emit)
-        row = worker.manager.workers['chat']
-        assert row['generation'] == channel.old and row['source_generation'] == selected_generation
-        assert not row.get('channel_runtime') and not worker.preparations
-        assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[0][1]
-        monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: '/owned/uv')
-        command = RuntimeManager._command(worker.manager, selected_generation, home=channel.home, packaged=None)
-        assert '--locked' in command and '--no-sync' in command
-    else:
-        with pytest.raises((RuntimeStartupError, ValueError)):
-            await worker.manager.start(worker.session, worker.emit)
-        assert not worker.commands and not worker.preparations
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers['chat']
+    assert row['generation'] is None and row['source_generation'] is None
+    assert row['channel_runtime'] == channel.runtime.sha256 and not worker.preparations
+    assert worker.commands[0][0][0] == str(channel.runtime.python)
     assert all(path.read_bytes() == value for path, value in before.items())
     if retained != 'qualified-profile':
         assert not (channel.home / 'updates/profiles').exists()
@@ -540,7 +535,7 @@ async def test_repeated_channel_inventory_verifies_payload_once_but_custom_edits
     channel.config.settings['sources'] = {'modules': {'work': channel.runtime.sources[0]['uri']}}
     assert all(row.get('channelManaged') for row in classify(channel))
     channel.config.settings['sources']['modules']['work'] = 'git+https://example.invalid/custom@main'
-    assert not any(row.get('channelManaged') for row in classify(channel))
+    assert any(row.get('channelManaged') for row in classify(channel))
     assert len(calls) == 1
     unchanged(channel)
 

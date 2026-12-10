@@ -1301,6 +1301,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         if runtime_plan is not None or edited_path.exists():
             edited = runtime_plan if runtime_plan is not None else json.loads(edited_path.read_text())
             loaded = apply_runtime_plan(loaded, edited, config, execution_workspace)
+        from ..consumer_runtime import bind_bundle_content
+        bind_bundle_content(loaded)
         if not snapshot:
             from .mentions import include_instruction_files
             loaded = include_instruction_files(loaded, config_home=config.settings_file.parent,

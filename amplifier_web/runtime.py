@@ -604,11 +604,12 @@ class RuntimeManager:
         return cached[1]
 
     def _consumer_runtime(self, generation, *, home=None, session=None):
-        """Use the release-selected payload for an exactly captured configuration.
+        """Choose executable bytes, independently of custom content readiness.
 
-        Uncaptured custom setup may reuse a qualified generation only. A composed
-        release owns captured starts even when an older component pointer is
-        retained; existing/suspended workers keep their original binding.
+        A composed release never silently downgrades a provider because a custom
+        behavior is enabled. Content is qualified separately before spawn; an
+        uncaptured executable choice refuses this start. Existing/suspended
+        workers keep their original binding.
         Payload verification is once per selected immutable
         bundle per manager, rather than a full installation scan for each chat.
         """
@@ -626,10 +627,13 @@ class RuntimeManager:
         if generation and not channel:
             return None
         if session is not None:
+            from .consumer_runtime import ContentRuntimeUnavailable
             from .host.config import read_config
             config = read_config(session['workspace'], home=home,
                                  session_id=session.get('runtimeSessionId') or session['id'])
             if session.get('bundleReplacement') is not None:
+                if channel:
+                    raise ContentRuntimeUnavailable()
                 return None
             runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
             from .session_files import validate_id
@@ -638,10 +642,26 @@ class RuntimeManager:
             edited = None
             if edited_path.exists():
                 if edited_path.stat().st_size > 1024 * 1024:
+                    if channel:
+                        raise ContentRuntimeUnavailable()
                     return None
                 edited = json.loads(edited_path.read_text())
                 if not isinstance(edited, dict):
+                    if channel:
+                        raise ContentRuntimeUnavailable()
                     return None
+            if channel:
+                from .consumer_runtime import ContentRuntimeUnavailable
+                from .host.components import declarations
+                # Only actual executable declarations select another graph.
+                # Config-only module overrides inherit their composed source.
+                references = [row["source"] for plan in (config.settings.get("config", {}), edited or {})
+                              for row in declarations(plan) if row.get("source")]
+                for reference in references:
+                    if not selected.covers(reference, base_path=config.workspace):
+                        raise ContentRuntimeUnavailable()
+                    selected.admit(reference, base_path=config.workspace, purpose="package")
+                return selected
             # A normal AI connection can carry its authored provider source.
             # Use the bundled interpreter when each such source is explicitly
             # captured in this release; unknown sources need retained proof.
@@ -656,6 +676,15 @@ class RuntimeManager:
                 # to resolve a fresh copy or quietly contact a package index.
                 selected.admit(reference, base_path=config.workspace)
         return selected
+
+    def _consumer_content(self, runtime, home, session, *, check_cancelled):
+        """Own the finite native composition read/copy outside the host loop."""
+        from .host.config import read_config
+        from .consumer_runtime import qualify_content
+        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+        config = read_config(session['workspace'], home=home, session_id=identity)
+        return asyncio.run(qualify_content(runtime, config,
+            session.get('bundle') or config.active_bundle, identity, check_cancelled=check_cancelled))
 
     def _command(self, release=_CURRENT_GENERATION, *, home=None, packaged=_CURRENT_GENERATION):
         if self.command:
@@ -842,7 +871,7 @@ class RuntimeManager:
                         raise RuntimeStartupError('The saved execution is unconfirmed or was canceled; no work was resumed.')
                     if suspended['runtime'].get('kind') == 'packaged':
                         packaged_runtime = await asyncio.to_thread(verify_packaged_runtime, home, suspended['runtime'],
-                            load=self._load_consumer_runtime)
+                            load=self._load_consumer_runtime, identity=runtime_id)
                         generation = source_generation = None
                     else:
                         generation, source_generation = verify_runtime(home, suspended['runtime'])
@@ -856,6 +885,12 @@ class RuntimeManager:
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
+                    if packaged_runtime is not None:
+                        from .consumer_runtime import channel_selected
+                        if channel_selected(packaged_runtime):
+                            from .consumer_updates import _preparation_file_work
+                            packaged_runtime = await _preparation_file_work(
+                                self._consumer_content, packaged_runtime, home, session)
                 if packaged_runtime is not None:
                     # The installed package has its own exact lifetime binding;
                     # it never borrows the older component generation's receipt.
@@ -898,7 +933,7 @@ class RuntimeManager:
                 environment = {**worker_environment(), 'AMPLIFIER_WEB_HOME': str(home),
                                'AMPLIFIER_UNIFIED_RELEASE': source_generation or ''}
                 for name in ('AMPLIFIER_CONSUMER_BUNDLE', 'AMPLIFIER_CONSUMER_BUNDLE_SHA256',
-                             'AMPLIFIER_RUNTIME_IMMUTABLE'):
+                             'AMPLIFIER_RUNTIME_IMMUTABLE', 'AMPLIFIER_RUNTIME_CONTENT'):
                     environment.pop(name, None)
                 if packaged_runtime is not None:
                     environment.update(packaged_runtime.environment())
