@@ -58,7 +58,9 @@ def content_digest(root, *, witness=False):
         raise ValueError("Extension content root is redirected or unavailable")
     digest = hashlib.sha256()
     count = size = 0
-    for parent, directories, files in os.walk(root, followlinks=False):
+    def unreadable(error):
+        raise error
+    for parent, directories, files in os.walk(root, followlinks=False, onerror=unreadable):
         directories.sort()
         files.sort()
         for name in [*directories, *files]:
@@ -71,14 +73,16 @@ def content_digest(root, *, witness=False):
                     directories.remove(name)
                 continue
             relative = path.relative_to(root).as_posix()
+            count += 1
+            if count > 16384:
+                raise ValueError("Extension content exceeds the qualification entry budget")
             digest.update(json.dumps([relative, stat.S_IFMT(info.st_mode)]).encode())
             if stat.S_ISDIR(info.st_mode):
                 continue
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError("Extension content contains a special file")
-            count += 1
             size += info.st_size
-            if count > 16384 or size > 128 * 1024 * 1024:
+            if size > 128 * 1024 * 1024:
                 raise ValueError("Extension content exceeds the qualification read budget")
             if witness:
                 digest.update(json.dumps([info.st_dev, info.st_ino, info.st_size,
@@ -140,7 +144,9 @@ def _content_snapshot(root, destination, home, check_cancelled):
         # A failed copy stays an unselected staging directory, never a poisoned
         # content-addressed result. Session retention owns both; no broad cleanup.
         staging = destination / ("capture-" + uuid.uuid4().hex)
-        for parent, directories, files in os.walk(root, followlinks=False):
+        def unreadable(error):
+            raise error
+        for parent, directories, files in os.walk(root, followlinks=False, onerror=unreadable):
             if Path(parent) == root and ".git" in directories:
                 directories.remove(".git")
             relative = Path(parent).relative_to(root)
@@ -289,6 +295,7 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
             for reference in references:
                 check_cancelled()
                 if (reference in runtime.profiles and not config.resolve_source(reference)
+                        and reference not in config.settings.get("bundle", {}).get("added", {})
                         and local_bundle_path(config, reference) is None):
                     continue
                 chosen = configured_bundle_reference(config, reference, registry.find)

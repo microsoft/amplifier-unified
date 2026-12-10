@@ -30,9 +30,78 @@ def refuse(function, *args, **kwargs):
     raise AssertionError("Expected refusal did not occur")
 
 
+async def native_start(home, workspace, extension, runtime):
+    """Ordinary host admission, real worker, no command or provenance substitutes."""
+    import yaml
+    from amplifier_web.deployment import write_private
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+    shared = workspace / "shared"
+    shared.mkdir()
+    os.environ["AMPLIFIER_HOME"] = str(shared)
+    os.environ["AMPLIFIER_SOURCE_STORE"] = str(home / "source-store")
+    settings = {"bundle": {"active": "work", "app": [str(extension)]},
+                "config": {"providers": [{
+                    "module": "provider-openai",
+                    "source": "git+https://github.com/microsoft/amplifier-module-provider-openai@main",
+                    "config": {"api_key": "synthetic-unused-fixture-key", "default_model": "gpt-4.1-mini",
+                               "base_url": "http://127.0.0.1:1/v1", "max_retries": 0}}]}}
+    write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=home)
+    # Deliberately incomplete historical generation: it must not be selected,
+    # repaired or promoted merely because custom content is enabled.
+    old = "c" * 32
+    receipt = home / "updates/releases" / old
+    receipt.mkdir(parents=True)
+    write_private(receipt / "runtime.lock", "retained fixture lock\n", owned_root=home)
+    write_private(home / "updates/active.json", json.dumps({"current": old}), owned_root=home)
+    retained = {path: path.read_bytes() for path in (
+        home / "updates/active.json", receipt / "runtime.lock")}
+    manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
+    app = AppService(home, manager, workspace=workspace)
+    app.management = Management(app)
+    manager.app_bridge = app.app_bridge
+    observed = None
+    processes = []
+    events = []
+    try:
+        await app.dispatch("session.create", {"workspace": str(workspace), "bundle": "work"})
+        session = app._session()
+        async def emit(kind, data):
+            events.append({"type": kind, **data})
+            await app.on_runtime_event(kind, data)
+        await manager.start(session, emit)
+        row = manager.workers[session["id"]]
+        processes.append(row["process"])
+        require(row["generation"] is None and row["source_generation"] is None,
+                "Fresh worker selected old generation")
+        require(row["channel_runtime"] == runtime.sha256, "Fresh worker did not select packaged base")
+        require(row["execution_runtime"]["content"], "Fresh worker lost custom content binding")
+        observed = await manager.provenance(session["id"], ["amplifier_module_provider_openai"])
+        require(observed["status"] == "observed" and observed["identityStable"], "Worker provenance unavailable")
+        require(Path(observed["python"]).resolve() == runtime.python.resolve(), "Wrong actual worker Python")
+        provider = next(row for row in observed["modules"] if row["module"] == "amplifier_module_provider_openai")
+        require(provider["loaded"] and Path(provider["origin"]).resolve().is_relative_to(runtime.folder / "python"),
+                "Actual worker provider did not load from packaged base")
+        require(all(path.read_bytes() == content for path, content in retained.items()),
+                "Retained generation was changed")
+        return {"started": True, "oldGenerationUnchanged": True,
+                "pythonInsidePayload": True, "providerLoadedInsidePayload": True,
+                "providerFileSha256": provider.get("currentFileSha256"),
+                "importedBytesVerified": provider.get("importedBytesVerified", False),
+                "noInputSent": True}
+    finally:
+        processes += [row["process"] for row in manager.workers.values() if row["process"] not in processes]
+        await asyncio.wait_for(app.close(), 45)
+        require(all(process.returncode is not None for process in processes), "Native worker cleanup unconfirmed")
+        (workspace / "worker-start-events.json").write_text(json.dumps(events, default=str, indent=2) + "\n")
+
+
 async def check(home, payload, checksum):
     from amplifier_foundation import BundleRegistry
     from amplifier_foundation.modules import ModuleActivator, dependency_installation_policy
+    from amplifier_foundation.modules import DependencyInstallationDenied
+    from amplifier_foundation.modules.install_policy import assert_installation_allowed
     from amplifier_foundation.sources.policy import (
         SOURCE_RESOLUTION_POLICY_VERSION, SourceResolutionDenied, source_resolution_policy,
     )
@@ -97,6 +166,12 @@ async def check(home, payload, checksum):
     require(manager._command(None, home=home, packaged=selected)[0] == str(runtime.python),
             "Worker command did not select current base")
     with dependency_installation_policy(False), source_resolution_policy(selected.admit):
+        try:
+            assert_installation_allowed(sys.executable)
+        except DependencyInstallationDenied:
+            pass
+        else:
+            raise AssertionError("Installation denial policy was not active")
         registry = BundleRegistry(home=fixture / "registry", strict=True,
                                   persist=False, read_persisted=False)
         loaded = await registry.load(str(root))
@@ -117,6 +192,7 @@ async def check(home, payload, checksum):
                 return
             raise AssertionError("Custom content activated as an executable")
         await asyncio.create_task(lazy_child())
+    actual_start = await native_start(home, fixture, root, runtime)
     # Preparation can add only verified base source paths, never content roots.
     require(not any(Path(row["root"]) == Path(path) for row in selected.content for path in sys.path if path),
             "Content snapshot became an import overlay")
@@ -150,8 +226,9 @@ async def check(home, payload, checksum):
                 "version": distribution.version, "insidePayload": True,
                 "moduleSha256": hashlib.sha256(provider_path.read_bytes()).hexdigest()},
             "transitiveContentRoots": len(selected.content), "currentBaseSelected": True,
-            "configOnlyOverrides": True, "lazyChildExecutableRefused": True,
-            "exactContinuation": True, "foreignOwnerRefused": True,
+            "configOnlyOverrides": True, "lazyTaskExecutableRefused": True,
+            "exactBindingRemount": True, "actualWorkerStart": actual_start,
+            "installationPolicyDenied": True, "foreignOwnerRefused": True,
             "contentTamperRefused": True, "basePayloadUnchanged": True,
             "liveInference": False, "nativeMacAcceptance": False}
 

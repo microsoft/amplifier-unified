@@ -592,3 +592,64 @@ async def test_same_application_new_runtime_selects_new_captured_source(channel,
     assert worker._consumer_runtime(channel.old, home=channel.home,
         session={'id': 'new-chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == selected.sha256
     unchanged(channel)
+
+
+@pytest.mark.parametrize("fault", ["replacement", "oversize", "not-object", "malformed", "executable"])
+async def test_fresh_channel_refusal_never_enters_retained_runtime(channel, worker, fault):
+    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
+    if fault == "replacement":
+        worker.session["bundleReplacement"] = {"bundle": "other"}
+    elif fault == "executable":
+        channel.config.settings["config"]["tools"] = [
+            {"module": "tool-uncovered", "source": "git+https://example.invalid/uncovered@main"}]
+    else:
+        path = channel.home / "sessions/chat/configuration.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(" " * (1024 * 1024 + 1) if fault == "oversize" else
+                        "[]" if fault == "not-object" else "{")
+    with pytest.raises((ContentRuntimeUnavailable, RuntimeStartupError, ValueError)):
+        await worker.manager.start(worker.session, worker.emit)
+    assert not worker.commands and not worker.preparations
+    unchanged(channel)
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+async def test_content_worker_and_own_paused_binding_keep_current_base(channel, worker, monkeypatch, tamper):
+    from pathlib import Path
+    root = channel.home / "synthetic-local"
+    root.mkdir()
+    (root / "bundle.yaml").write_text("bundle: {name: synthetic-local, version: 1.0.0}\n")
+    channel.config.settings["bundle"] = {"app": [str(root)]}
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers["chat"]
+    binding = row["execution_runtime"]
+    assert row["channel_runtime"] == channel.runtime.sha256
+    assert row["generation"] is None and row["source_generation"] is None
+    assert binding["content"][0]["owner"] == "chat"
+    assert json.loads(worker.commands[0][1]["AMPLIFIER_RUNTIME_CONTENT"]) == binding["content"]
+    await worker.manager.close()
+    # Same identity, original package/content; changed original text is not the
+    # snapshot a continuation promised. No new source discovery is permitted.
+    (root / "bundle.yaml").write_text("bundle: {name: later-local, version: 1.0.0}\n")
+    record = {"version": 1, "state": "paused", "epoch": "saved", "sessionId": "chat",
+              "revision": 1, "interruptionRevision": 0, "runtime": binding, "frame": {}, "children": [],
+              "envelope": {"session_id": "chat", "epoch": "saved", "turn": {"continuation": {}}}}
+    execution_suspension.save(channel.home, "chat", record, lambda: None)
+    if tamper:
+        (Path(binding["content"][0]["root"]) / "bundle.yaml").write_text("tampered")
+    manager = RuntimeManager()
+    manager.home = channel.home
+    manager.retention.wake = lambda: None
+    monkeypatch.setattr(manager, "_consumer_content",
+                        lambda *a, **k: pytest.fail("Paused content was reselected"))
+    try:
+        if tamper:
+            with pytest.raises((RuntimeStartupError, ValueError)):
+                await manager.start(worker.session, worker.emit)
+        else:
+            await manager.start(worker.session, worker.emit)
+            assert manager.workers["chat"]["execution_runtime"] == binding
+    finally:
+        await manager.close()
+    assert execution_suspension.path(channel.home, "chat").exists()
+    unchanged(channel)

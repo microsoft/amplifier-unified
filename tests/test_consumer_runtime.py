@@ -508,3 +508,41 @@ async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closur
                                           persist=False, read_persisted=False).load(str(root))
             with pytest.raises(SourceResolutionDenied):
                 await loaded.prepare(install_deps=False, strict=True, cache_dir=tmp_path / "absent")
+
+
+@pytest.mark.parametrize("selector", ["main", "pin", "wrong-pin", "missing-alias"])
+async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, monkeypatch, selector):
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
+    from amplifier_web.host.config import HostConfig
+    payload, _ = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    origin = tmp_path / "authored"
+    origin.mkdir()
+    (origin / "bundle.yaml").write_text("bundle: {name: synthetic-private, version: 1.0.0}\n")
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "add", "bundle.yaml"], check=True)
+    subprocess.run(["git", "-C", str(origin), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "content"], check=True)
+    revision = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+    home = tmp_path / "home"
+    home.mkdir()
+    store_path = home / "source-store"
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(store_path))
+    store = SharedSourceStore(store_path)
+    url = "https://example.invalid/private-content"
+    ref = revision if selector == "pin" else "a" * 40 if selector == "wrong-pin" else "main"
+    await store.bind(home / "foundation/cache", url, ref, revision, existing=origin)
+    uri = "git+" + url + "@" + ("unbound-alias" if selector == "missing-alias" else ref)
+    config = HostConfig(home, tmp_path, {"bundle": {"app": [uri]}}, home / "foundation")
+    from amplifier_foundation.sources.git import GitSourceHandler
+    monkeypatch.setattr(GitSourceHandler, "resolve",
+                        lambda *args, **kwargs: pytest.fail("Content attempted acquisition"))
+    if selector in {"wrong-pin", "missing-alias"}:
+        with pytest.raises(ContentRuntimeUnavailable):
+            await qualify_content(runtime, config, "work", "chat")
+    else:
+        selected = await qualify_content(runtime, config, "work", "chat")
+        assert [row["uri"] for row in selected.content] == [uri]
+        assert selected.admit(uri, base_path=tmp_path).active_path.is_dir()
+        assert not (home / "updates/active.json").exists()

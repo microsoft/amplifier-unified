@@ -1042,7 +1042,8 @@ class RuntimeManager:
                 probe = None
             kind = (probe or {}).get('errorType') or exception_type(exc)
             detail = failure_details('', kind)
-            public = str(exc) if isinstance(exc, RuntimeStartupError) else ('The conversation worker could not start. This attempt did not send your message.'
+            from .consumer_runtime import ContentRuntimeUnavailable
+            public = str(exc) if isinstance(exc, (RuntimeStartupError, ContentRuntimeUnavailable)) else ('The conversation worker could not start. This attempt did not send your message.'
                       if detail['category'] == 'unknown' else f"{kind}: {detail['summary']} {detail['guidance']}")
             diagnostic = await asyncio.to_thread(save_startup_failure,
                 {'runtime_id': session.get('runtimeSessionId') or session.get('nativeIdentity') or sid,
