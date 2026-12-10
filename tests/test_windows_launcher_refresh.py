@@ -203,6 +203,22 @@ def unchanged(installed, pointer):
     assert refresher.unfinished(installed.home) is None  # nothing is left to recover
 
 
+def later_generation(installed):
+    """A separate qualified selection of the same app, under the same launcher."""
+    validated = {**installed.validated, "generation": "e" * 32, "attemptId": "f" * 32}
+    folder = generations.directory(installed.home, validated["revision"], validated["generation"])
+    folder.mkdir(parents=True)
+    source = folder / Path(validated["artifact"]["path"]).name
+    source.write_bytes(Path(validated["artifact"]["path"]).read_bytes())
+    prefix = folder / "tools/amplifier-unified"
+    install(prefix, validated["version"], validated["revision"], source, installed.root / "python/cpython")
+    validated.update(artifact={**validated["artifact"], "path": str(source)},
+                     installation=generations.bootstrap_identity(prefix))
+    (folder / "validated.json").write_text(json.dumps(validated))
+    (folder / "components.txt").write_text(components.requirements(validated["componentGraph"]))
+    return validated, prefix
+
+
 def test_check_reports_the_plan_and_changes_nothing(installed):
     pointer, service = installed.pointer.read_bytes(), Service(installed.root)
     result = run(installed, service, check=True)
@@ -437,23 +453,27 @@ def test_a_launch_record_that_something_else_changed_is_never_overwritten(instal
         generations.restore_binding(installed.home, b'{"bootstrap": {"prefix": "x"}}')
 
 
-def test_an_app_update_that_finished_while_the_app_stopped_ends_cleanly(installed):
+def test_an_app_update_that_finished_while_the_app_stopped_ends_cleanly(installed, monkeypatch):
     service = Service(installed.root)
     stop = service.stop
+    later, prefix = later_generation(installed)
 
     def stop_after_an_update():
-        # The app promoted a version under the same launcher just before it stopped.
-        generations.promote(installed.home, installed.validated, installed.launcher)
+        # The app selected a different qualified generation just before it stopped.
+        generations.promote(installed.home, later, installed.launcher)
         stop()
     service.stop = stop_after_an_update
     result = run(installed, service)
     assert not result["ok"] and result["state"] == "unchanged" and result["changed"] is False
-    assert result["message"] == ("The installation changed while Amplifier stopped. Nothing was changed. "
-                                 "Amplifier is running.")
+    assert result["message"] == ("Start this command with the Python of the active app version: "
+                                 + str(prefix / "bin/python") + " Nothing was changed. Amplifier is running.")
     # The update's own launch record stays, nothing waits for a recovery, and a new run can decide again.
-    assert "previous" in json.loads(installed.pointer.read_text())
+    assert generations.active(installed.home)["generation"] == later["generation"]
+    assert "previous" not in json.loads(installed.pointer.read_text())
     assert refresher.unfinished(installed.home) is None and service.up and installed.calls == []
     assert generations.bootstrap_identity(installed.launcher) == installed.old
+    # A new invocation runs from the newly selected app's interpreter.
+    monkeypatch.setattr(sys, "prefix", str(prefix))
     assert run(installed, service, check=True)["action"] == "refresh"
 
 
@@ -647,7 +667,8 @@ def test_restore_binding_puts_back_only_the_launcher_binding(installed):
     saved = installed.pointer.read_bytes()
     assert generations.restore_binding(installed.home, saved) is False  # nothing differs
     # A later app update under the same launcher: the binding is already the saved one.
-    generations.promote(installed.home, installed.validated, installed.launcher)
+    validated, _ = later_generation(installed)
+    generations.promote(installed.home, validated, installed.launcher)
     later = installed.pointer.read_bytes()
     assert later != saved and generations.restore_binding(installed.home, saved) is False
     assert installed.pointer.read_bytes() == later  # the update's record is not overwritten

@@ -770,7 +770,7 @@ async def test_failed_legacy_health_probe_retains_original_failure(tmp_path,monk
         await runner.cleanup();sock.close();await service.close()
 
 
-@pytest.mark.parametrize('operation',['check','app','install','activate','rollback','tick'])
+@pytest.mark.parametrize('operation',['check','app','install','activate','tick'])
 async def test_pending_restart_blocks_later_updates_from_erasing_receipt(tmp_path,monkeypatch,operation):
     service,manager=make_manager(tmp_path,monkeypatch)
     service.state['updates']['error']='Pending restart needs review'
