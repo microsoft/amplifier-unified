@@ -12,7 +12,7 @@ are tracked separately. This note refines the [update policy](../UPDATES.md) and
 | Preview | Exact public packages whose declared post-publication checks passed |
 | Experimental | New releases after required publication checks; later checks may be pending |
 
-Recommended is the default. Setup offers an optional choice; Settings → Updates
+Recommended is the default. Setup offers an optional choice; Settings → Updates & repair
 can change it later. Repair retains the choice. The setting belongs to the host
 installation, including when a browser connects remotely. A version may be current
 in several channels. Switching to an older selection waits for that channel to
@@ -41,6 +41,58 @@ configuration retains its qualified environment without online package resolutio
 A newer app, runtime or installer is never selected
 independently in the middle of an operation. Withdrawal stops new selections;
 installed users still need a corrective release or compatible repair.
+
+### Native app in the same selection
+
+**Integrated experience, private qualification in progress.** Extend this recipe,
+not the catalog or the number of update owners. A v2 recipe can also bind the
+native app's source, version, installed inventory and final installer asset.
+The first supported binding is the complete Windows installer. Platform-specific
+replacement still belongs to the existing installer; a recipe never supplies
+commands or executable paths. Mac keeps its signing/Sparkle replacement owner;
+Ubuntu keeps its system package owner. Their adapters need separate qualification.
+
+The recipe's sequence orders the entire delivery. The host comparison separately
+uses its application/runtime/manifest identities: a later sequence that changes
+only the native app must not prepare a host generation or stop the service.
+Native comparison uses the observed installation-owned app record, not the host's
+version or a remote viewer's claim. A missing native record is not proof of a
+headless installation, and an offer alone never installs or removes a desktop.
+Headless installations continue to fetch only their host artifacts.
+
+Produce and qualify the final installer first, then bind its immutable digest in
+the recipe. The installer embeds the independently verified host and native
+inputs, not a recipe containing its own hash. New recipes include their sequence
+in the asset name, allowing a native-only change without a new host version or
+replacement of an existing public asset. Packaging and source checks do not
+establish signing, installed acceptance or channel readiness.
+
+Brian accepted a one-time reinstall for this transition. Qualified complete
+media carries the new reader before the single catalog cutover. Keep strict v1
+decoding in that same reader for actual retained installation/recovery receipts
+and the current catalog during private qualification; no parallel catalog or
+permanent legacy channel is introduced. Old immutable assets stay unchanged.
+The release owner must account for the actual older installations before
+promotion; old readers are not promised an automatic v2 migration.
+
+The first replacement slice is an explicit local Windows native-only update.
+Reuse the UpdateManager intent and the setup owner's request, lock and result.
+Download and verify before app exit; preserve presentation through its existing
+owner. An app-only maintenance exit must not invoke ordinary Quit/Stop. Replace
+only native files and their completion record, then reopen the app and confirm
+its installed identity. Keep the host process, delivery receipt, saved channel,
+work and held input unchanged. Interrupted setup uses its existing saved finish
+operation; an unconfirmed result is never a new submission.
+
+This ordering is the implementation plan, not an installed-update claim. Full
+Repair currently replaces host files and is not a substitute for native-only
+maintenance. Channel promotion currently refuses recipes with a native binding;
+enable it alongside the installed replacement proof and its exact package binding.
+Host package smoke alone must not advertise native replacement. Automatic,
+stopped-service, combined host/native and remote-viewer
+updates remain explicit follow-up slices. Remove each platform's independent
+update controls as its common path becomes usable, not before its replacement
+exists. No new scheduler, updater service or parts database is needed.
 
 ## Reuse packages without another runtime loader
 

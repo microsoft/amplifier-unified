@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import io
 import json
@@ -70,7 +71,136 @@ def test_switching_to_older_channel_waits_and_new_runtime_same_app_updates():
     assert channels.compare(recipe(), version="1.2.4") == "ahead"
     assert channels.compare(recipe(sequence=2), version="1.2.3", installed_recipe=recipe(sequence=3)) == "ahead"
     assert channels.compare(recipe(), version="1.2.3", installed_recipe=recipe()) == "current"
-    assert channels.compare(recipe(sequence=3), version="1.2.3", installed_recipe=recipe()) == "update"
+    assert channels.compare(recipe(sequence=3), version="1.2.3", installed_recipe=recipe()) == "current"
+    changed_runtime = {**recipe(sequence=3), "runtime": artifact("new-runtime.zip", b"new runtime")}
+    assert channels.compare(changed_runtime, version="1.2.3", installed_recipe=recipe()) == "update"
+
+
+def native_recipe(*, sequence=2, version="0.1.0"):
+    return {**recipe(sequence=sequence), "schemaVersion": 2, "target": "windows-x86_64", "native": {
+        "product": "amplifier-client-windows", "version": version, "source": "b" * 40,
+        "manifestSha256": "c" * 64, "packageKind": "windows-inno-complete-installer",
+        "installer": artifact("AmplifierSetup.exe", b"final native installer")}}
+
+
+def observed_desktop(selected):
+    return {key: selected["native"][key] for key in ("source", "version", "manifestSha256")} | {
+        "target": selected["target"], "entrypoint": "Amplifier.exe"}
+
+
+def test_native_only_delivery_keeps_host_current_but_reports_observed_native_change():
+    old = native_recipe()
+    installed = observed_desktop(old)
+    current = native_recipe(sequence=3, version="0.1.1")
+    current["native"].update(source="d" * 40, manifestSha256="e" * 64)
+    saved = copy.deepcopy((old, installed, current))
+    assert channels.compare(current, version="1.2.3", installed_recipe=old) == "current"
+    assert channels.compare_native(current, installed=installed) == "update"
+    assert (old, installed, current) == saved
+    # A new wrapper around the same native inventory is not an app replacement.
+    current["native"] = {**old["native"], "installer": artifact("new-wrapper.exe")}
+    assert channels.compare_native(current, installed=installed) == "current"
+
+
+def test_v1_installed_recipe_can_compare_host_bytes_without_inventing_native_receipt():
+    old = {**recipe(), "target": "windows-x86_64"}
+    current = native_recipe(sequence=3)
+    assert channels.compare(current, version="1.2.3", installed_recipe=old) == "current"
+    assert channels.compare_native(current) is None
+    assert channels.compare_native(old, installed=observed_desktop(current)) is None
+    headless = {key: value for key, value in current.items() if key != "native"}
+    assert channels.compare_native(headless, installed=observed_desktop(current)) is None
+
+
+@pytest.mark.parametrize("change", ["native", "schema", "host-downgrade"])
+def test_sequence_collision_remains_a_refusal_even_without_a_host_upgrade(change):
+    old = native_recipe()
+    current = copy.deepcopy(old)
+    if change == "native": current["native"]["manifestSha256"] = "d" * 64
+    elif change == "schema":
+        old.pop("native"); old["schemaVersion"] = 1
+    else: current["version"] = "1.2.2"
+    with pytest.raises(ValueError, match="sequence changed"):
+        channels.compare(current, version="1.2.3", installed_recipe=old)
+
+
+def test_native_only_recipe_cannot_bypass_host_or_sequence_downgrade_checks():
+    old = native_recipe(sequence=5)
+    assert channels.compare(native_recipe(sequence=4, version="0.2.0"),
+                            version="1.2.3", installed_recipe=old) == "ahead"
+    current = native_recipe(sequence=6, version="0.2.0")
+    current["version"] = "1.2.2"
+    assert channels.compare(current, version="1.2.3", installed_recipe=old) == "ahead"
+
+
+@pytest.mark.parametrize("field", ["version", "revision", "application", "runtime", "manifest"])
+def test_each_changed_host_binding_still_requires_host_update(field):
+    old = native_recipe()
+    current = native_recipe(sequence=3)
+    current[field] = ("1.2.4" if field == "version" else "d" * 40 if field == "revision"
+                      else artifact("changed-" + field, b"changed bytes"))
+    assert channels.compare(current, version="1.2.3", installed_recipe=old) == "update"
+
+
+@pytest.mark.parametrize("installed_version,selected_version,outcome", [
+    ("0.1.0-preview.4", "0.1.0-preview.10", "update"),
+    ("0.1.0-preview.10", "0.1.0-preview.4", "ahead"),
+    ("0.1.0-preview.4", "0.1.0", "update"),
+    ("0.1.0", "0.1.0-preview.4", "ahead"),
+    ("0.2.0-preview.1", "0.1.0", "ahead"),
+    ("0.1.0+build.10", "0.1.0+build.4", "update"),
+    ("0.1.0", "0.1.0", "current"),
+])
+def test_native_comparison_keeps_installer_version_order(installed_version, selected_version, outcome):
+    from amplifier_web import consumer_composition, windows_consumer_desktop
+    selected = native_recipe(version=selected_version)
+    installed = observed_desktop(native_recipe(version=installed_version))
+    assert windows_consumer_desktop._version is consumer_composition.native_version
+    assert channels.compare_native(selected, installed=installed) == outcome
+
+
+@pytest.mark.parametrize("field", ["source", "manifestSha256"])
+def test_native_same_version_different_installed_identity_is_an_update(field):
+    selected = native_recipe()
+    installed = observed_desktop(selected)
+    installed[field] = "d" * (40 if field == "source" else 64)
+    assert channels.compare_native(selected, installed=installed) == "update"
+
+
+@pytest.mark.parametrize("patch", [
+    {"target": "windows-aarch64"}, {"entrypoint": "../other.exe"},
+    {"source": None}, {"version": "not-a-version"}, {"manifestSha256": True},
+    {"directory": "C:\\other"},
+])
+def test_native_comparison_refuses_unbound_installed_metadata(patch):
+    selected = native_recipe()
+    installed = observed_desktop(selected) | patch
+    with pytest.raises(ValueError, match="installed native app selection"):
+        channels.compare_native(selected, installed=installed)
+
+
+def test_one_catalog_resolves_v2_and_headless_download_still_fetches_only_host(tmp_path):
+    selected = native_recipe()
+    raw = json.dumps(selected).encode()
+    item = artifact("recipe-v2.json", raw)
+    catalog = listing(item)
+    catalog["channels"]["recommended"] = {selected["target"]: item}
+    reads = []
+    def read(url):
+        reads.append(url)
+        return json.dumps(catalog).encode() if url == channels.CATALOG_URL else raw
+    resolved = channels.resolve(platform_target=selected["target"], read=read)
+    assert resolved["recipe"] == selected
+    assert reads == [channels.CATALOG_URL, item["url"]]
+    fetched = []
+    def fetch(artifact, destination, **options):
+        fetched.append(artifact["url"])
+        destination.write_bytes(b"package")
+    folder = channels.download(resolved["recipe"], tmp_path / "headless", fetch_asset=fetch)
+    assert fetched == [selected[name]["url"] for name in ("application", "runtime", "manifest")]
+    assert selected["native"]["installer"]["url"] not in fetched
+    assert {p.name for p in folder.iterdir()} == {"selection.json", *channels.FILES.values()}
+    assert json.loads((folder / "selection.json").read_bytes())["recipe"] == selected
 
 
 def test_download_checks_complete_content_and_never_overwrites(tmp_path):

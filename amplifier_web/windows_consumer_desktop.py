@@ -13,26 +13,13 @@ import re
 import subprocess
 
 from .consumer_bundles import _path, _object, _regular
+from .consumer_composition import native_version as _version
 
 FOLDER = 'bin/desktop'
 MANIFEST = 'client-manifest.json'
 MAX_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 4096
 MAX_MANIFEST_BYTES = 1024 * 1024
-
-
-def _version(value):
-    """Native SemVer order: previews precede final; build labels do not rank."""
-    if not isinstance(value, str):
-        return None
-    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?'
-                         r'(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?', value)
-    if match is None:
-        return None
-    preview = match[4]
-    parts = tuple((0, int(part)) if part.isdecimal() else (1, part)
-                  for part in preview.split('.')) if preview is not None else ()
-    return (*map(int, match.group(1, 2, 3)), preview is None, parts)
 
 
 def inventory(raw, target):

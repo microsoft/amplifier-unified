@@ -394,6 +394,118 @@ def test_recipe_is_strict_and_bounds_metadata(tmp_path, change):
         composition.validate_recipe(recipe)
 
 
+def native_recipe(tmp_path, *, target="windows-x86_64"):
+    _, _, _, recipe, _, _ = selected(tmp_path, target=target)
+    installer = tmp_path / "AmplifierSetup.exe"
+    installer.write_bytes(b"final installer identity; never executed by the recipe reader")
+    return {**recipe, "schemaVersion": 2, "native": {
+        "product": "amplifier-client-windows", "version": "0.1.0-preview.4",
+        "source": "b" * 40, "manifestSha256": "c" * 64,
+        "packageKind": "windows-inno-complete-installer", "installer": asset(installer)}}
+
+
+@pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
+def test_v2_native_recipe_copies_bindings_without_changing_the_input(tmp_path, target):
+    recipe = native_recipe(tmp_path, target=target)
+    raw = composition._json(recipe)
+    decoded = json.loads(raw)
+    parsed = composition.validate_recipe(decoded, target=target)
+    assert parsed == recipe
+    parsed["native"]["source"] = "d" * 40
+    parsed["native"]["installer"]["sha256"] = "e" * 64
+    parsed["runtime"]["sha256"] = "f" * 64
+    assert decoded == recipe
+    assert composition._json(recipe) == raw
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_host_only_recipes_remain_valid_without_an_inferred_native_app(tmp_path, schema):
+    _, _, _, recipe, _, _ = selected(tmp_path)
+    recipe["schemaVersion"] = schema
+    assert composition.validate_recipe(recipe) == recipe
+    assert "native" not in recipe
+
+
+def test_recipe_name_preserves_v1_and_distinguishes_v2_sequences(tmp_path):
+    _, _, _, old, _, _ = selected(tmp_path)
+    assert composition.recipe_name(old) == "amplifier-release-1.0.0-linux-x86_64.json"
+    current = {**old, "schemaVersion": 2, "sequence": 2}
+    assert composition.recipe_name(current) == "amplifier-release-1.0.0-linux-x86_64-2.json"
+    assert composition.recipe_name({**current, "sequence": 3}) == "amplifier-release-1.0.0-linux-x86_64-3.json"
+    with pytest.raises(ValueError):
+        composition.recipe_name({**current, "target": "../outside"})
+
+
+@pytest.mark.parametrize("patch", [
+    {"product": "amplifier-client-macos"}, {"product": None},
+    {"packageKind": "windows-inno-online-bootstrap"},
+    {"version": None}, {"version": True}, {"version": "0.1"},
+    {"version": "0.1.0-preview..4"}, {"version": "0.1.0+"},
+    {"source": "main"}, {"source": True}, {"manifestSha256": "c" * 63},
+    {"manifestSha256": None}, {"command": "cmd.exe"}, {"path": "C:\\other\\app.exe"},
+    {"arguments": ["/SILENT"]}, {"signed": True},
+])
+def test_native_recipe_refuses_ambiguous_or_executable_metadata(tmp_path, patch):
+    recipe = native_recipe(tmp_path)
+    recipe["native"].update(patch)
+    with pytest.raises(ValueError, match="native Windows release"):
+        composition.validate_recipe(recipe)
+
+
+@pytest.mark.parametrize("change", ["v1", "posix", "null", "missing", "extra", "schema-boolean", "schema-unknown"])
+def test_native_recipe_requires_its_exact_supported_schema(tmp_path, change):
+    recipe = native_recipe(tmp_path)
+    if change == "v1": recipe["schemaVersion"] = 1
+    elif change == "posix": recipe["target"] = "linux-aarch64"
+    elif change == "null": recipe["native"] = None
+    elif change == "missing": del recipe["native"]["installer"]
+    elif change == "extra": recipe["fallback"] = "headless"
+    elif change == "schema-boolean": recipe["schemaVersion"] = True
+    else: recipe["schemaVersion"] = 3
+    with pytest.raises(ValueError):
+        composition.validate_recipe(recipe)
+
+
+@pytest.mark.parametrize("patch", [
+    {"url": "https://example.com/Amplifier.exe"},
+    {"url": composition.RELEASE_URL + "latest/download/Amplifier.exe"},
+    {"url": composition.RELEASE_URL + "v1/Amplifier.exe?command=run"},
+    {"url": composition.RELEASE_URL + "v1/%2e%2e"},
+    {"url": "file:///C:/Amplifier.exe"},
+    {"size": True}, {"size": 0}, {"sha256": "wrong"}, {"command": "execute"},
+])
+def test_native_installer_uses_the_same_immutable_artifact_boundary(tmp_path, patch):
+    recipe = native_recipe(tmp_path)
+    recipe["native"]["installer"].update(patch)
+    with pytest.raises(ValueError):
+        composition.validate_recipe(recipe)
+
+
+def test_native_installer_cannot_alias_a_host_payload(tmp_path):
+    recipe = native_recipe(tmp_path)
+    recipe["native"]["installer"] = dict(recipe["runtime"])
+    with pytest.raises(ValueError, match="distinct release asset"):
+        composition.validate_recipe(recipe)
+
+
+def test_v1_retained_receipt_and_v2_native_recipe_compose_identical_host_bytes(tmp_path):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path, target="windows-x86_64")
+    retained = composition._json(recipe)
+    original = composition.compose(app, runtime, manifest, tmp_path / "original", recipe=json.loads(retained))
+    installer = tmp_path / "AmplifierSetup.exe"
+    installer.write_bytes(b"qualified separately; never a host composition input")
+    newer = {**recipe, "schemaVersion": 2, "sequence": 2, "native": {
+        "product": "amplifier-client-windows", "version": "0.1.0", "source": "b" * 40,
+        "manifestSha256": "c" * 64, "packageKind": "windows-inno-complete-installer",
+        "installer": asset(installer)}}
+    current = composition.compose(app, runtime, manifest, tmp_path / "current", recipe=newer)
+    assert current["manifest_sha256"] == original["manifest_sha256"]
+    assert {p.relative_to(tmp_path / "current"): p.read_bytes() for p in (tmp_path / "current").rglob("*") if p.is_file()} == {
+        p.relative_to(tmp_path / "original"): p.read_bytes() for p in (tmp_path / "original").rglob("*") if p.is_file()}
+    assert composition._json(recipe) == retained
+    assert composition.validate_recipe(json.loads(retained)) == recipe
+
+
 def test_source_application_distribution_cannot_share_runtime_files(tmp_path):
     app, descriptor = application(tmp_path)
     host, value = complete_host(tmp_path, app, descriptor, "linux-x86_64")

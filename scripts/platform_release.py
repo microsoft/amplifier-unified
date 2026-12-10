@@ -176,7 +176,7 @@ def _bootstrap_assets(root, dist, receipt, *, version, revision):
     return path
 
 
-def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner):
+def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner, recipe=None):
     from package_consumer_bootstrap import python_asset, TARGETS
     value = load(receipt)
     kind = value.get('kind')
@@ -214,6 +214,20 @@ def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner
             or value.get('bootstrapSha256') != sha(bootstrap)):
         raise ValueError('Online installer differs from the selected bootstrap')
     target = value.get('target')
+    if kind == 'windows-inno-complete-installer':
+        from package_consumer_composition import native_installer
+        if recipe is None or recipe.get('native') is None or recipe['target'] != target:
+            raise ValueError('Complete Windows publication needs its exact native release recipe')
+        native = recipe['native']
+        selected_tag, name = native['installer']['url'].rsplit('/', 2)[1:]
+        if selected_tag != 'v' + version:
+            raise ValueError('A new native installer must belong to the selected release')
+        path = _original_file(dist, native['installer'], name=name)
+        host = {'version': recipe['version'], 'source': recipe['revision'], 'target': target}
+        if native_installer(path, receipt, native['installer']['url'], host,
+                            recipe['manifest']['sha256']) != native:
+            raise ValueError('The complete installer differs from the native release selection')
+        return path
     if kind == 'windows-inno-online-bootstrap':
         if (target not in {'windows-x86_64', 'windows-aarch64'} or value.get('compiled') is not True
                 or value.get('pythonArchiveSha256') != python_asset(target, root=root)['sha256']):
@@ -242,7 +256,7 @@ def _verify_runtime_origin(runtime, origin_recipe, *, version, target, confirmed
     origin = composition.validate_recipe(load(origin_recipe), target=target)
     tag = 'v' + origin['version']
     if (origin['version'] == version
-            or origin_recipe.name != f'amplifier-release-{origin["version"]}-{target}.json'):
+            or origin_recipe.name != composition.recipe_name(origin)):
         raise ValueError('Runtime origin must be an earlier public composition recipe')
     confirmed(origin_recipe, tag, required=True)
     if sha(origin_recipe) != original_digest:
@@ -271,10 +285,10 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
     if (value.get('status') != 'prepared' or value.get('version') != version
             or value.get('revision') != revision or value.get('runtimeRebuilt') is not False):
         raise ValueError('Composition receipt differs from the selected application')
-    recipe_path = _original_file(dist, value['recipe'],
-        name=f'amplifier-release-{version}-{value.get("target")}.json')
+    recipe_path = _original_file(dist, value['recipe'])
     recipe = composition.validate_recipe(load(recipe_path), target=value.get('target'))
-    if any(recipe[key] != value[key] for key in ('version', 'revision', 'sequence')):
+    if (recipe_path.name != composition.recipe_name(recipe)
+            or any(recipe[key] != value[key] for key in ('version', 'revision', 'sequence'))):
         raise ValueError('Composition recipe differs from the original selection')
     paths, tags = {}, {}
     for key in ('application', 'runtime', 'manifest'):
@@ -393,6 +407,7 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
     for path in (app, dist / f'amplifier_unified-{version}-py3-none-any.whl', dist / f'amplifier_unified-{version}.tar.gz'):
         confirmed(path, tag, required=True)
     payloads, recipes = [], []
+    recipe, native_path, native_tag = None, None, None
     if recipe_receipt:
         selected, recipe, paths, tags = _composition_assets(dist, recipe_receipt, native_original,
             version=version, revision=revision, owner=owner,
@@ -404,13 +419,22 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
         if tags['runtime'] == tag:
             payloads.insert(0, paths['runtime'])
         recipes.append(selected)
+        if recipe.get('native') is not None:
+            installer = recipe['native']['installer']
+            native_tag, name = installer['url'][len(composition.RELEASE_URL):].split('/')
+            native_path = _original_file(dist, installer, name=name)
     if bootstrap_receipt:
         bootstrap = _bootstrap_assets(root, dist, bootstrap_receipt, version=version, revision=revision)
         payloads.append(bootstrap)
-        payloads.extend(_installer_asset(root, dist, receipt, bootstrap, version=version, revision=revision, owner=owner)
+        payloads.extend(_installer_asset(root, dist, receipt, bootstrap, version=version, revision=revision,
+                                        owner=owner, recipe=recipe)
                         for receipt in installer_receipts)
     elif installer_receipts:
         raise ValueError('Online installers require their original common bootstrap receipt')
+    if native_path is not None and native_path not in payloads:
+        # Reusing an installer needs its original public bytes. A new one must
+        # pass the typed producer path above before its recipe can be exposed.
+        confirmed(native_path, native_tag, required=True)
     paths = payloads + recipes
     if len({p.name for p in paths}) != len(paths):
         raise ValueError('Consumer publication selects duplicate asset names')

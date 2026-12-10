@@ -39,6 +39,7 @@ async def test_app_check_uses_one_public_recipe_without_registry_git_or_api(monk
 async def test_same_app_new_runtime_and_older_channel(monkeypatch, ready_launcher):
     old = recipe(version=app_updates.__version__, sequence=10)
     new = recipe(version=app_updates.__version__, sequence=11)
+    new['runtime'] = artifact('new-runtime.zip', b'new runtime')
     monkeypatch.setattr(consumer_updates, "current_delivery", lambda: {"recipe": old})
     monkeypatch.setattr(release_channels, "resolve", lambda name: {"channel": name, "recipe": new, "artifact": artifact("release.json")})
     value = await app_updates.check()
@@ -48,6 +49,62 @@ async def test_same_app_new_runtime_and_older_channel(monkeypatch, ready_launche
     monkeypatch.setattr(release_channels, "resolve", lambda name: {"channel": name, "recipe": old, "artifact": artifact("release.json")})
     value = await app_updates.check()
     assert value["status"] == "current" and value["releaseBehind"]
+
+
+@pytest.mark.parametrize('change', ['sequence', 'native'])
+async def test_unchanged_host_selection_does_not_offer_or_prepare_host_update(monkeypatch, installed_application, change):
+    from test_release_channels import native_recipe
+    from amplifier_web import consumer_online_setup, windows_consumer_upgrade
+    old = {**native_recipe(sequence=10), 'version': app_updates.__version__}
+    selected = {**old, 'sequence': 11}
+    if change == 'native':
+        selected['native'] = {**old['native'], 'version': '0.1.1', 'source': 'd' * 40,
+                              'manifestSha256': 'e' * 64}
+    before = release_channels.delivery({'recipe': old})
+    incoming = release_channels.delivery({'recipe': selected})
+    monkeypatch.setattr(consumer_updates, 'current_delivery', lambda: before)
+    monkeypatch.setattr(release_channels, 'resolve', lambda name: {
+        'channel': name, 'recipe': selected, 'artifact': artifact('release.json')})
+    ready = AsyncMock(side_effect=AssertionError('No host preparation or launcher settlement'))
+    monkeypatch.setattr(app_updates, '_composed_bootstrap_ready', ready)
+    value = await app_updates.check()
+    assert value['status'] == 'current' and not value['releaseBehind']
+    assert value['releaseSequence'] == 11 and value['consumerBundle'] == incoming
+    ready.assert_not_awaited()
+    current = {'version': old['version'], 'revision': old['revision'], 'delivery': before}
+    assert consumer_online_setup.selection_order(incoming, selected['version'], current) == 'current'
+    # Explicit Repair remains available; host equivalence never cancels a
+    # person's separate request to replace damaged copies of the same bytes.
+    assert windows_consumer_upgrade._same_or_forward({
+        'version': selected['version'], 'source': selected['revision'], 'delivery': incoming},
+        version=old['version'], revision=old['revision'], delivery=before)
+    plan = consumer_online_setup.plan_result({
+        'delivery': incoming, 'version': selected['version'], 'channel': 'recommended'},
+        {'kind': 'consumer', 'status': 'installed'}, {}, current)
+    assert plan['plan']['action'] == 'repair' and plan['plan']['canConfirm']
+
+
+@pytest.mark.parametrize('change', ['sequence', 'native'])
+def test_host_equivalent_offer_cannot_resume_another_captured_recipe(tmp_path, monkeypatch, change):
+    from amplifier_web import consumer_installation, consumer_online_setup
+    from test_release_channels import native_recipe
+    old = native_recipe(sequence=10)
+    selected = {**old, 'sequence': 11}
+    if change == 'native':
+        selected['native'] = {**old['native'], 'source': 'd' * 40}
+    before = release_channels.delivery({'recipe': old})
+    incoming = release_channels.delivery({'recipe': selected})
+    assert release_channels.compare(selected, version=old['version'], installed_recipe=old) == 'current'
+    saved = {'phase': 'prepared', 'root': str(tmp_path), 'releaseChannel': 'recommended',
+             'version': old['version'], 'revision': old['revision'],
+             'repair': {'replacement': {'delivery': before}}}
+    monkeypatch.setattr(consumer_installation, '_read', lambda _: {'delivery': before})
+    value = {'delivery': before, 'channel': 'recommended',
+             'version': old['version'], 'revision': old['revision']}
+    assert consumer_online_setup._same_prepared(saved, value)
+    assert not consumer_online_setup._same_prepared(saved, {**value, 'delivery': incoming})
+    assert saved['repair']['replacement']['delivery'] == before
+    assert not list(tmp_path.iterdir())
 
 
 async def test_channel_keeps_update_visible_until_launcher_is_ready(monkeypatch, installed_application):
@@ -249,3 +306,22 @@ async def test_external_repair_refuses_same_app_older_runtime_before_effects(tmp
             delivery=release_channels.delivery({'recipe': selected}), revision=selected['revision'],
             version=selected['version'], target=selected['target'])
     assert not list(tmp_path.iterdir())
+
+
+def test_sequence_only_posix_repair_order_keeps_exact_saved_receipt_without_staging(tmp_path, monkeypatch):
+    from amplifier_web import consumer_installation as installation
+    old = recipe(sequence=10)
+    selected = recipe(sequence=11)
+    original = {'version': old['version'], 'target': old['target'],
+                'delivery': release_channels.delivery({'recipe': old})}
+    monkeypatch.setattr(installation, 'installation_home', lambda root: root / 'app')
+    monkeypatch.setattr(installation, '_target', lambda: old['target'])
+    monkeypatch.setattr(installation, 'record', lambda *a, **k: original)
+    assert installation._pointer_bytes(tmp_path / 'app') is None
+    before = {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
+    assert installation.repair_selection(tmp_path,
+        delivery=release_channels.delivery({'recipe': selected}),
+        version=selected['version'], target=selected['target']) == (original, None, original)
+    assert original['delivery']['recipe'] == old
+    assert {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()} == before
+    assert not list(tmp_path.glob('repair-*'))

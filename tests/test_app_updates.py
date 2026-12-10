@@ -193,15 +193,19 @@ async def test_release_check_requires_exact_recipe_revision(monkeypatch):
     assert calls==['recommended'] and result['releaseNotesWarning']
 
 
-@pytest.mark.parametrize('new_runtime', [False, True], ids=['unchanged', 'new-runtime'])
-async def test_same_application_version_tracks_selected_runtime_recipe(monkeypatch, new_runtime):
+@pytest.mark.parametrize('change', ['unchanged', 'new-runtime', 'sequence', 'native'])
+async def test_same_application_version_tracks_selected_runtime_recipe(monkeypatch, change):
     from amplifier_web import release_channels, consumer_updates
     from test_release_channels import recipe, artifact
     current = recipe('1.2.3', sequence=2)
-    selected = recipe('1.2.3', sequence=3 if new_runtime else 2)
-    if new_runtime:
+    selected = recipe('1.2.3', sequence=2 if change == 'unchanged' else 3)
+    if change == 'new-runtime':
         selected['runtime'] = artifact('runtime-next.zip', b'new compatible runtime')
         selected['manifest'] = artifact('manifest-next.json', b'new composed inventory')
+    if change == 'native':
+        from test_release_channels import native_recipe
+        current['target'] = selected['target'] = 'windows-x86_64'
+        selected.update(schemaVersion=2, native=native_recipe()['native'])
     selected_artifact = artifact('recipe.json', json.dumps(selected).encode())
     selection = {'channel': 'recommended', 'recipe': selected, 'artifact': selected_artifact}
     calls = []
@@ -227,12 +231,15 @@ async def test_same_application_version_tracks_selected_runtime_recipe(monkeypat
 
     result = await app_updates.check()
     assert calls == ['recommended']
-    assert result['status'] == ('update' if new_runtime else 'current')
+    assert result['status'] == ('update' if change == 'new-runtime' else 'current')
     assert result['latest'] == 'v1.2.3' and result['revision'] == current['revision']
     assert result['channel'] == 'recommended' and result['releaseBehind'] is False
     assert result['consumerBundle'] == release_channels.delivery(selection)
     assert result['releaseRecipe'] == selected_artifact and result['releaseSequence'] == selected['sequence']
     assert result['componentUpdates'] == []
+    if change in {'sequence', 'native'}:
+        # Delivery changes alone must not even ask to prepare the host launcher.
+        app_updates._composed_bootstrap_ready.assert_not_awaited()
     no_fallback.assert_not_awaited()
 
 

@@ -141,7 +141,7 @@ async def test_repair_replaces_damaged_active_selection_without_using_its_bytes(
         generations.verify_candidate(target)
     # The online entry and replacement both use saved selection identity for
     # ordering. Neither needs to execute or copy the damaged active package.
-    online._not_older({"kind": "consumer", "home": str(t.home)}, composed())
+    online._not_older({"kind": "consumer", "home": str(t.home)}, composed(), t.new[0])
     before = originals(t)
     t.fault["audit"] = rollback
     result = await run(t)

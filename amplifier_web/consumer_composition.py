@@ -55,6 +55,20 @@ def _identity(version, revision):
         raise ValueError("Invalid composed application identity")
 
 
+def native_version(value):
+    """Native SemVer order: previews precede final; build labels do not rank."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?'
+                         r'(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?', value)
+    if match is None:
+        return None
+    preview = match[4]
+    parts = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                  for part in preview.split('.')) if preview is not None else ()
+    return (*map(int, match.group(1, 2, 3)), preview is None, parts)
+
+
 def validate_artifact(value):
     """Only immutable assets from the product's public release owner."""
     if (not isinstance(value, dict) or set(value) != {"url", "sha256", "size"}
@@ -73,8 +87,9 @@ def validate_artifact(value):
 
 def validate_recipe(value, *, target=None):
     """Validate a published exact combination; this grants no channel selection."""
-    if (not isinstance(value, dict) or set(value) != RECIPE_FIELDS
-            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+    if (not isinstance(value, dict)
+            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] not in {1, 2}
+            or not RECIPE_FIELDS <= set(value) <= RECIPE_FIELDS | ({"native"} if value["schemaVersion"] == 2 else set())
             or value.get("kind") != "amplifier-release"
             or not isinstance(value.get("target"), str) or value["target"] not in bundles.TARGETS
             or type(value.get("sequence")) is not int or value["sequence"] <= 0):
@@ -89,7 +104,29 @@ def validate_recipe(value, *, target=None):
         raise ValueError("Composed manifest exceeds its size limit")
     if len({result[key]["url"] for key in ("application", "runtime", "manifest")}) != 3:
         raise ValueError("Composition inputs must be distinct release assets")
+    if "native" in result:
+        native = result["native"]
+        if (result["target"] not in {"windows-x86_64", "windows-aarch64"}
+                or not isinstance(native, dict)
+                or set(native) != {"product", "version", "source", "manifestSha256", "packageKind", "installer"}
+                or native["product"] != "amplifier-client-windows"
+                or native["packageKind"] != "windows-inno-complete-installer"
+                or native_version(native["version"]) is None
+                or not isinstance(native["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", native["source"])
+                or not _sha(native["manifestSha256"])):
+            raise ValueError("Invalid native Windows release selection")
+        installer = validate_artifact(native["installer"])
+        if installer["url"] in {result[key]["url"] for key in ("application", "runtime", "manifest")}:
+            raise ValueError("The native installer must be a distinct release asset")
+        result["native"] = {**native, "installer": installer}
     return result
+
+
+def recipe_name(recipe):
+    """Keep immutable v1 names; a v2 delivery also names its sequence."""
+    recipe = validate_recipe(recipe)
+    sequence = f'-{recipe["sequence"]}' if recipe["schemaVersion"] == 2 else ""
+    return f'amplifier-release-{recipe["version"]}-{recipe["target"]}{sequence}.json'
 
 
 def verify_artifact(path, artifact, *, check_cancelled=None):

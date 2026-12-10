@@ -25,6 +25,10 @@ def promote(current, selection, chosen, *, smoke=None, recommend=False):
     chosen = channels.channel(chosen)
     recipe = validate_recipe(selection["recipe"])
     artifact = validate_artifact(selection["artifact"])
+    if recipe.get("native") is not None:
+        # Package smoke covers the host only. Enable native promotion with its
+        # installed replacement proof, not merely a newly understood recipe.
+        raise ValueError("Native app promotion is not implemented; qualify its installed update first.")
     if chosen in {"preview", "recommended"}:
         if (not isinstance(smoke, dict) or smoke.get("schemaVersion") != 1
                 or smoke.get("scope") != "public-composed-package" or smoke.get("status") != "passed"
