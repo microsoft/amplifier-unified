@@ -605,10 +605,7 @@ async def installed_target():
         prefix, launcher = background
         return uv, str(launcher), Path(sys.prefix) / 'Scripts/python.exe', {
             'version': __version__, 'installation': str(prefix), 'source': None}
-    # Avoid PATHEXT manufacturing ".EXE" in an otherwise canonical pathname.
-    # The native owner deliberately compares exact component spellings.
-    executable=shutil.which('amplifier-unified.exe' if os.name=='nt' else 'amplifier-unified')
-    if not uv or not executable:
+    if not uv:
         raise ValueError('Install and launch this app with uv tool before applying application updates')
     env=git_environment()
     tool_root=Path(await process(uv,'tool','dir',env=env,timeout=10)).expanduser()
@@ -617,8 +614,13 @@ async def installed_target():
     if os.name!='nt':
         tool_root,bin_root=tool_root.resolve(),bin_root.resolve()
     prefix=tool_root/'amplifier-unified'
-    launcher=prefix/('Scripts/amplifier-unified.exe' if os.name=='nt' else 'bin/amplifier-unified')
-    public_launcher=bin_root/('amplifier-unified.exe' if os.name=='nt' else 'amplifier-unified')
+    folder, suffix = ('Scripts', '.exe') if os.name == 'nt' else ('bin', '')
+    # The installation owns its absolute entry. Another product earlier on PATH
+    # neither selects this update target nor blocks the existing installation.
+    # An old bootstrap keeps its original entry until explicit reinstall.
+    name = 'amplifier' if (prefix / folder / ('amplifier' + suffix)).is_file() else 'amplifier-unified'
+    launcher = prefix / folder / (name + suffix)
+    public_launcher = bin_root / (name + suffix)
     from .application_generations import active, supports
     from .host.config import app_home
     generation = active(app_home())
@@ -629,8 +631,8 @@ async def installed_target():
         raise ValueError('This host is not running from the active uv tool installation. Restart it using that installation before updating; no global tool was changed.')
     if os.name=='nt':
         from .windows_uv_tool import validate_launcher
-        validate_launcher(prefix,bin_root,executable)
-    elif Path(executable).resolve()!=launcher.resolve() or public_launcher.resolve()!=launcher.resolve():
+        validate_launcher(prefix,bin_root,str(public_launcher))
+    elif not launcher.is_file() or public_launcher.resolve()!=launcher.resolve():
         raise ValueError('This host is not running from the active uv tool installation. Restart it using that installation before updating; no global tool was changed.')
     python=Path(sys.prefix)/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
     previous={'version':__version__,'installation':str(prefix),'source':None}

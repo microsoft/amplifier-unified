@@ -30,6 +30,14 @@ owners. These tasks share assessment and operation identity, not destructive
 fallbacks or a second recovery store. The mechanics and current limits below
 remain evidence for individual paths, not a claim of complete parity.
 
+Managed computers cannot reach PyPI or pythonhosted.org. Native and shell/headless
+consumer installers, Repair and updates therefore use complete release payloads:
+Python, application and worker dependencies, and included Reach/Sandbox software
+are prepared before delivery. Installed consumer operations do not fall back to a
+package registry or build missing dependencies. Disposable offline journeys prove
+this separately from network access to published releases and AI providers.
+Developer source installs are not a substitute for this consumer path.
+
 ### Product name and installed command
 
 New installations present **Amplifier**, and the public terminal entry is
@@ -39,6 +47,9 @@ unrelated `amplifier` command is never overwritten with a forced tool install.
 The shell installer invokes the entry in its own package environment, including
 when an explicitly selected older release still calls that entry
 `amplifier-unified`; it does not use another product found on `PATH`.
+Likewise, an installed update uses the verified absolute entry owned by its
+installation. A different command earlier on `PATH` cannot redirect that update
+or block an otherwise usable installation.
 
 Existing service registrations, package records and certificates keep their
 identity until the operation that owns them replaces them. Historical technical
