@@ -55,7 +55,8 @@ def main():
     constraints.write_text(''.join(f'{d.metadata["Name"]}=={d.version}\n' for d in metadata.distributions()))
     supplemental = ROOT / '.gemini-test-dependencies'
     run('supplemental-install', [UV, 'pip', 'install', '--target', str(supplemental),
-        '--constraint', str(constraints), 'google-api-core==2.30.0'])
+        '--constraint', str(constraints), 'google-api-core==2.30.0',
+        'googleapis-common-protos==1.76.0', 'proto-plus==1.29.0', 'protobuf==6.33.6'])
     source = ROOT / '.gemini-provider'
     baseline = ROOT / '.gemini-baseline'
     run('provider-clone', ['git', 'clone', '--no-checkout',
@@ -87,8 +88,9 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:d.version for d i
             '-p', 'no:cacheprovider', '-o', 'asyncio_mode=auto', '-v', '--tb=short', '-ra',
             '--junitxml=' + str(OUT / (name + '.xml')), *targets], env=env, cwd=cwd, check=False)
 
-    code = pytest_run('baseline-plain', ['tests/test_gemini_session_media.py', '-k', 'plain_text'],
-                      dict(environments['baseline'], AMPLIFIER_TEST_GEMINI_BASELINE='1'))
+    code = pytest_run('baseline-plain',
+        ['tests/test_gemini_session_media.py::test_plain_text_skips_projection_without_media_refusal'],
+        environments['baseline'])
     rows = cases('baseline-plain')
     outcome['results']['baseline-plain'] = {'exit': code, 'cases': len(rows)}
     save('comparison.json', outcome)
