@@ -422,46 +422,52 @@ this explicit path as `--repair`, and uncertain setup restoration as
 `--restore-previous`. A native Mac client must offer the same existing
 discover/prepare/activate/observe/rollback actions before claiming this UX.
 
-After a full POSIX installation's application update has booted and received its normal authenticated
-restart acknowledgement, ordinary maintenance settles that running copy into the
-stable program folder. It first verifies the current managed service, selected
-payload and package graph, checks that no process or configuration still refers
-to the old stable program, and prepares a private copy of the running payload.
-This temporarily needs one extra program copy and a second managed restart; it
-does not download or install another dependency graph. The existing Setup
-operation record owns the copy and the previous stable program. There is no
-additional service, timer, launcher or operation database.
+**December 10 direction: one selection and one restart for ordinary POSIX app updates.**
+A qualified application stays in its immutable generation folder. Before selecting
+it, the update owner verifies its installed package and graph and asks the actual
+stable bootstrap to read the exact candidate. It then atomically changes the
+existing application pointer, restarts through the normal service owner once,
+and confirms the exact successor through authenticated readiness. Later updates
+use that same launcher and selection owner. A selected generation is a normal
+installed application, not an unfinished installation.
 
-The Setup journal has one shared 8 MiB read/write budget: repair retains two
-installation identities and the original record in hex (four 1 MiB record
-budgets), plus current saved-work/worker evidence, pointer bytes and metadata.
-Installation records retain their 1 MiB limit. Setup, startup channel selection
-and retention use the journal's bound, including archived prior operations.
-The writer refuses an oversized record before publishing it or replacing program
-files; a size refusal is distinct from a private-file ownership refusal. Existing
-evidence is neither truncated nor reclassified to fit the limit.
+There is no routine copy back into the stable program folder, second restart,
+or same-version UV reinstall. A failed candidate check before selection leaves
+the current application unchanged and usable. An interrupted atomic selection
+keeps its existing replacement/restart record until the exact outcome is known;
+it never fabricates a success or replays user work. Application and component
+updates move forward; they offer no earlier-version rollback or downgrade action
+and retain no dedicated prior-version copy.
 
-Preparation and the saved-work scan run outside runtime admission. Final admission
-holds the runtime lifecycle owner followed by the update manager, rechecks file
-witnesses and current intent, and saves the ordinary same-version restart marker
-before replacing program files. The shared swap verifies the new stable payload
-before retiring the exact application pointer. Only the authenticated successor
-running from that stable payload makes the Setup operation ready. Normal retention
-can then remove the unused copies after its independent reference checks. Work
-that starts before admission defers the same prepared operation; an interrupted
-replacement or restart is never automatically repeated. Explicit stopped recovery
-restores only its exact software bindings and clears only its own restart intent,
-keeping the earlier failure and all chats, Stop state, queues and settings.
+Normal retention keeps the bootstrap, serving/selected payloads, in-progress
+operations and packages still referenced by work, and removes other verified
+unused payloads. Old conversation history is not a reason to replace or retain
+software; an actual saved continuation may retain its exact runtime for later
+use without blocking selection of the new app.
 
-App activation and stable settlement share the current-dependency rule for old
-operation outcomes. Only an observed end of the exact runtime owner, absence of
-current observations or preparation, and native writer exclusion can remove an
-app-replacement dependency. Final admission rechecks the captured operation and
-configuration bindings and holds both original and current native identities
-through asynchronous replacement, verification and restart. The unknown outcome
-and its history are unchanged; ordinary and component admission remain
-conservative. A launcher-settlement wait publishes its actual blockers without
-inventing a prepared app candidate or offering that candidate's controls.
+Only current execution or an actual resource dependency can hold replacement.
+Restored operation records keep their original outcomes without becoming current
+activity. The existing operation owner checks and holds the original and current
+native writer identities at final admission; a live writer still waits, while an
+old unknown outcome alone does not require another recovery step.
+
+Bootstrap compatibility remains a real requirement. A candidate the actual
+installed reader cannot verify is refused before selection. An installer repairs
+or updates the bootstrap when its reader, launcher or security dependencies need
+a change; merely differing from the app version is not such a requirement. The
+current stable launcher still uses its installed Python package, so this direction
+does not make those dependencies permanent or exempt them from security updates.
+Explicit installer repair retains its stopped-service consistency transaction.
+Windows keeps its separately qualified outside-Job launcher replacement and
+partial-file-operation restoration until its transition is qualified separately.
+That restoration repairs an incomplete swap; it is not a version-choice feature.
+
+Older unfinished stable-copy and UV-settlement records remain readable. Their
+exact authenticated successor can acknowledge completion, and explicit repair
+can restore an interrupted filesystem transaction's software bindings without
+restoring chats or settings. No new routine settlement is created. The Setup
+journal retains its shared 8 MiB read/write budget and installation records their
+1 MiB limit; old evidence is neither truncated nor reclassified.
 
 A later supported repair can also supersede an older pending app restart. The
 readiness owner verifies the exact installed release's public delivery, package
@@ -474,26 +480,11 @@ after later installations. Its historical coverage does not verify the newly
 running application or replace current component proof. New failures and pending
 or uncertain operations retain their own attention and recovery requirements.
 
-Older POSIX script installations use the same post-acknowledgement maintenance
-cadence but keep their uv installation owner. Their environments contain paths
-that cannot be relocated. Maintenance reinstalls the exact current official
-wheel and qualified component graph at the stable uv location, leaving the
-running candidate untouched. This can download dependencies, as ordinary script
-updates do. The existing replacement and restart records carry the stable prefix
-and installation digest; readiness requires that exact stable installation with
-no active candidate selector. The earlier version stays available until the
-candidate's initial healthy start, and obsolete copies are removed only after
-stable readiness and the final reference checks. An uncertain stable replacement
-remains fenced for explicit recovery through `reset`, never silently replayed.
-Older VCS-only candidates without an official artifact wait for an ordinary
-official application update; their historical receipts are not relabeled.
-
-Busy work does not consume a pending settlement opportunity. The existing update
-owner retains that opportunity until its normal idle boundary, independently of
-storage cleanup. A person's fresh update check also reconsiders an unfinished
-launcher prerequisite. A reference or qualification refusal keeps the maintenance
-cadence; ordinary state publication never repeats the saved-work scan. Every
-attempt still uses the same settlement admission and uncertain-effect fences.
+POSIX script installations with a compatible generation reader likewise keep
+their qualified UV environment at its original path. Installed virtual
+environments are never moved or copied to another prefix. Older readers retain
+the existing explicit installation transition; unsupported launchers cannot be
+made compatible by a version label or a public channel listing.
 
 Historical chats retain their original canonical workspace/session addresses even
 when a workspace folder has been removed. After revalidating the private saved

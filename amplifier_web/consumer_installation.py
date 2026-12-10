@@ -390,10 +390,8 @@ def replace_prepared(root, operation, repair):
 def _replace_payload(root, operation, repair, home):
     """Shared byte swap, only under the caller's demonstrated replacement authority.
 
-    External Setup owns stopped-service/repair/worker locks. Ordinary maintenance
-    instead owns live-B admission, its exact managed registration and a durable
-    restart fence; it has proved this stable A payload is unused. Neither caller
-    can obtain the other's authority by calling its public entry point.
+    External Setup owns stopped-service/repair/worker locks. Routine app updates
+    select immutable generations instead; they never overwrite this stable slot.
     """
     from . import application_generations as generations
     from .execution_suspension import require_package_unused
@@ -432,105 +430,6 @@ def _replace_payload(root, operation, repair, home):
     baseline_runtime(home)
     generations.replace_binding(home,
         bytes.fromhex(repair["pointerBytes"]) if repair["pointerBytes"] is not None else None, None)
-
-
-def running_selection(home, identity):
-    """Identify this installed managed B process; a source checkout is no owner."""
-    from . import application_generations as generations, deployment_service as services
-    value = record(home)
-    selected = generations.active(home)
-    prefix = Path(sys.prefix).resolve()
-    if (selected is None or not selected.get("consumerBundle")
-            or prefix != selected["prefix"].resolve() or prefix == Path(value["bootstrap"])
-            or not Path(__file__).resolve().is_relative_to(prefix)
-            or selected.get("bootstrap") != value["installation"]
-            or any(selected[key] != identity.get(key) for key in ("version", "revision"))
-            or not services.current_process_is_unit_managed(home)):
-        raise ValueError("Only the acknowledged managed application can settle its installation.")
-    service_path, service = services.registration(home)
-    locations = paths(Path(value["root"]), value)
-    if not services.registration_targets(service, home=home, launcher=value["launcher"],
-            workspace=locations["workspace"], ownership=locations["ownership"]):
-        raise ValueError("The managed registration does not target this installation.")
-    return value, selected, service_path, service
-
-
-def prepare_settlement(home, operation, identity):
-    """Copy already qualified B; no release lookup, package install or new service."""
-    from . import application_generations as generations, consumer_adoption as adoption
-    from .consumer_updates import verify_candidate
-    from .consumer_network import existing_network
-    from .app_component_graph import digest, validate_graph
-    from .consumer_bundles import stage_bundle
-    from .runtime_environment_retention import stat_witness, references_unchanged
-    original, selected, service_path, service = running_selection(home, identity)
-    root = Path(original["root"])
-    pointer = _pointer_bytes(home)
-    validated = _read(selected["folder"] / "validated.json")
-    graph = validate_graph(validated["componentGraph"])
-    if digest(graph) != selected["componentDigest"]:
-        raise ValueError("The running application's qualified graph changed.")
-    runtime = verify_candidate(selected["folder"], validated)
-    folder = repair_folder(root, operation)
-    # A known pre-effect wait can reuse this exact verified stage. Interrupted
-    # preparation never reaches this entry again without explicit recovery.
-    if not os.path.lexists(folder / "payload"):
-        stage_bundle(runtime.folder, folder / "payload", expected_sha256=runtime.sha256,
-                     target=original["target"])
-    copied = load_runtime(folder / "payload", expected_sha256=validated["consumerBundle"]["manifestSha256"])
-    locations = paths(root, original)
-    database = {"witnesses": [(str(path), stat_witness(path)) for path in
-                             (home / "app.sqlite3", home / "app.sqlite3-wal")]}
-    witness_paths = [home / "config/tls",
-                     locations["shared"] / "routing", root / RECORD, home / BINDING,
-                     Path(original["launcher"]), service_path, selected["folder"] / "validated.json"]
-    witnesses = {str(path): stat_witness(path) for path in witness_paths}
-    def read(path):
-        witnesses[str(path)] = stat_witness(path)
-        raw = path.read_bytes()
-        if stat_witness(path) != witnesses[str(path)]:
-            raise ValueError("Retained work changed during inspection.")
-        return raw
-    snapshot = adoption._snapshot_existing(home, locations=locations, allow_idle_workers=True, file_reader=read)
-    # Unrelated state publication and WAL housekeeping change these files too.
-    # Final admission compares protected meaning once if their bytes changed.
-    admission = {"witnesses": list(witnesses.items()), "database": database}
-    if not references_unchanged(admission):
-        raise ValueError("Retained work changed during inspection.")
-    installed = generations.bootstrap_identity(copied.python.parent.parent)
-    installed["prefix"] = original["bootstrap"]
-    replacement = {**original, **{key: validated[key] for key in
-        ("version", "revision", "probe", "componentGraph", "componentDigest", "extras")},
-        "delivery": validated["consumerBundle"], "installation": installed}
-    repair = {"original": original, "recordBytes": (root / RECORD).read_bytes().hex(),
-        "pointerBytes": pointer.hex(), "servicePath": str(service_path),
-        "serviceSha256": hashlib.sha256(service).hexdigest(), "serviceState": "running",
-        "snapshot": snapshot, "network": existing_network(home), "replacement": replacement,
-        "previousPayload": _directory_identity(root / "bootstrap"),
-        "previousPayloadSnapshot": _previous_payload_snapshot(root, original),
-        "newPayload": _directory_identity(folder / "payload"),
-        "retainedWorker": validated.get("retainedWorker"), "retainedWorkerResult": validated.get("retainedWorkerResult")}
-    if running_selection(home, identity) != (original, selected, service_path, service):
-        raise ValueError("The running application changed during preparation.")
-    if _pointer_bytes(home) != pointer:
-        raise ValueError("The selected application changed during preparation.")
-    return repair, selected, admission
-
-
-def settlement_unchanged(root, repair, selected, identity):
-    """Final small owner checks; no saved-session scan or payload inventory."""
-    from . import deployment_service as services, application_generations as generations
-    path, registration = services.registration(paths(root, repair["original"])["home"])
-    if (Path(sys.prefix).resolve() != selected["prefix"].resolve()
-            or not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-            or any(selected[key] != identity.get(key) for key in ("version", "revision"))
-            or not services.current_process_is_unit_managed(paths(root, repair["original"])["home"])
-            or str(path) != repair["servicePath"]
-            or hashlib.sha256(registration).hexdigest() != repair["serviceSha256"]
-            or (root / RECORD).read_bytes().hex() != repair["recordBytes"]
-            or _directory_identity(root / "bootstrap") != repair["previousPayload"]
-            or generations.binding_bytes(paths(root, repair["original"])["home"]) != bytes.fromhex(repair["pointerBytes"])):
-        raise ValueError("The installation changed before replacement.")
 
 
 def restore_repair(root, operation, repair):

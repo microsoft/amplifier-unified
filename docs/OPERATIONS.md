@@ -147,15 +147,21 @@ runtime cannot. External side effects may have happened even when outcome is
 unknown. This is durable observation, not a broker that keeps a process alive
 through host death.
 
-App replacement asks a separate question: does the operation still depend on the
-running app? The existing operation owner checks current observations, runtime
-workers and preparations, and obtains native writer exclusion for the recorded
-and current runtime identities. Final activation rechecks and holds that exclusion
-after candidate validation. An old `outcome_unknown` receipt needs no historical
-runtime-end marker once these current dependencies are absent. Live or uncertain
-current activity still blocks. The receipt, output and unknown outcome remain
-unchanged; replacement neither repeats the command nor claims that it completed.
-No acknowledgment of historical operations is required from the person.
+Update admission uses current activity, not the saved outcome of an earlier
+operation. Restoring `outcome_unknown` history never makes a conversation active
+or blocks app or component updates. Current observations still protect running
+commands, computations and callbacks. An ended observer releases that current
+dependency without claiming that its external effects completed.
+
+Old records supply only exact original native identities, including child
+runtimes. Before app replacement the existing operation owner checks those and
+the current identity through the native ownership boundary. Only an actually held
+or unobservable current owner delays the update. Final activation checks and holds
+that exclusion again after candidate validation. The receipt, output and unknown
+outcome remain unchanged; replacement neither repeats the command nor claims
+completion. No acknowledgment or age-based expiry of historical operations is
+required from the person. Component hot promotion continues to retain live
+workers on their existing leased generation.
 
 Output completeness has three separate fields:
 

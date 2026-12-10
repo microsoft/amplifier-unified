@@ -30,7 +30,7 @@ async def managed(tmp_path):
     yield manager
     await manager.close()
 
-async def test_activation_and_rollback_preserve_settings_and_never_call_tools(managed, tmp_path):
+async def test_activation_preserves_settings_and_never_calls_tools(managed, tmp_path):
     await managed.connect('board')
     before = copy.deepcopy(managed._server('board'))
     old = managed.connections['board']
@@ -47,11 +47,8 @@ async def test_activation_and_rollback_preserve_settings_and_never_call_tools(ma
     snapshot = snapshots[0]['smartTools']
     assert snapshot['servers'][0]['installationId'] == 'new'
     assert snapshot['installations'][0]['supersededBy'] == 'new'
-    assert snapshot['installations'][1]['previousInstallationId'] == 'old'
+    assert 'previousInstallationId' not in snapshot['installations'][1]
     assert [r['installationId'] for r in managed.update_sources()] == ['new']
-    await managed.activate_update('new', 'old')
-    assert managed._server('board')['command'] == before['command']
-    assert [r['installationId'] for r in managed.update_sources()] == ['old']
 
 async def test_failed_discovery_keeps_old_connection_and_saved_settings(managed, monkeypatch):
     await managed.connect('board')

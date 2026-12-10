@@ -214,6 +214,37 @@ def test_windows_short_folder_does_not_relax_revision_binding(qualified, monkeyp
     assert json.loads((folder / "validated.json").read_text()) == receipt
 
 
+@pytest.mark.parametrize('generation', ['e', 'f'])
+def test_successive_generations_use_same_real_bootstrap_without_copy_or_previous_slot(tmp_path, generation):
+    import os
+    import shutil
+    import subprocess
+    import venv
+    home, bootstrap, first, receipt = isolated_launchers(tmp_path, archive=False)
+    bootstrap_before = generations.bootstrap_identity(bootstrap)
+    python = bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    environment = {name: os.environ[name] for name in ('PATH', 'SystemRoot') if name in os.environ}
+    environment['AMPLIFIER_WEB_HOME'] = str(home)
+    def launched():
+        return json.loads(subprocess.check_output(
+            [str(python), '-I', '-m', 'amplifier_web'], env=environment, text=True))['prefix']
+    generations.promote(home, receipt, bootstrap)
+    assert Path(launched()).resolve() == first.resolve()
+    newer = {**receipt, 'generation': generation * 32}
+    folder = generations.directory(home, newer['revision'], newer['generation'])
+    prefix = folder / 'tools/amplifier-unified'
+    venv.EnvBuilder(with_pip=False, symlinks=os.name != 'nt').create(prefix)
+    site = next(prefix.glob('lib/python*/site-packages')) if os.name != 'nt' else prefix / 'Lib/site-packages'
+    original_site = next(first.glob('lib/python*/site-packages')) if os.name != 'nt' else first / 'Lib/site-packages'
+    shutil.copytree(original_site, site, dirs_exist_ok=True)
+    (folder / 'validated.json').write_text(json.dumps(newer))
+    selected = generations.promote(home, newer, bootstrap)
+    assert 'previous' not in selected
+    assert Path(launched()).resolve() == prefix.resolve()
+    assert generations.bootstrap_identity(bootstrap) == bootstrap_before
+    assert first.is_dir()  # Cleanup, not selection, owns old referenced packages.
+
+
 @pytest.mark.parametrize('previous_exists', [False, True])
 def test_restore_exact_promoted_target_preserves_previous_chain(qualified, previous_exists):
     home, bootstrap, _, original, _ = qualified
@@ -225,7 +256,7 @@ def test_restore_exact_promoted_target_preserves_previous_chain(qualified, previ
     folder = generations.directory(home, receipt['revision'], receipt['generation'])
     folder.mkdir(parents=True)
     (folder / 'validated.json').write_text(json.dumps(receipt))
-    promoted = generations.promote(home, receipt, bootstrap)
+    promoted = generations.promote(home, receipt, bootstrap, retain_previous=True)
     generations.restore(home, promoted, previous, bootstrap, expected_bootstrap=promoted['bootstrap'])
     assert generations.active(home) == previous
     assert (folder / 'validated.json').is_file()
@@ -240,7 +271,7 @@ def test_restore_cannot_overwrite_later_promoted_generation(qualified):
         folder = generations.directory(home, receipt['revision'], receipt['generation'])
         folder.mkdir(parents=True)
         (folder / 'validated.json').write_text(json.dumps(receipt))
-        targets.append(generations.promote(home, receipt, bootstrap))
+        targets.append(generations.promote(home, receipt, bootstrap, retain_previous=True))
     with pytest.raises(ValueError, match='changed'):
         generations.restore(home, targets[0], previous, bootstrap, expected_bootstrap=targets[0]['bootstrap'])
     assert generations.active(home) == targets[1]
@@ -329,7 +360,7 @@ def test_restored_bootstrap_executes_previous_real_isolated_interpreter(tmp_path
     folder = generations.directory(home, newer['revision'], newer['generation'])
     folder.mkdir(parents=True)
     (folder / 'validated.json').write_text(json.dumps(newer))
-    promoted = generations.promote(home, newer, bootstrap)
+    promoted = generations.promote(home, newer, bootstrap, retain_previous=True)
     generations.restore(home, promoted, previous, bootstrap, expected_bootstrap=promoted['bootstrap'])
     python = bootstrap / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     arguments = ['--data-dir', str(home), '--port', '8999']

@@ -354,8 +354,7 @@ Do not run pre-0.8 against the migrated database. To roll back, stop Unified,
 preserve the post-migration app directory and shared files, restore the retained
 pre-migration database and old app session files, then run the older release.
 That database represents the migration-time snapshot, not subsequent work. Do not
-roll back or delete shared CLI files as part of an app-only rollback. The settings
-rollback button changes ecosystem dependencies, not application storage versions.
+roll back or delete shared CLI files as part of an app-only rollback. Updates have no previous-version restore action; a deliberate backup restore is a separate recovery choice.
 
 ### Shared session projection index
 
@@ -389,8 +388,7 @@ observe the original receipt; they do not refresh authority or repeat an attempt
 Global reads and public results omit private authority and input identities.
 
 The policy asks the existing ecosystem-generation and purpose-installed test
-runner and qualified dependency-layer owners to remove only copies they can still prove unused. Current and
-rollback versions, live generation leases, configurations, observed process
+runner and qualified dependency-layer owners to remove only copies they can still prove unused. Current and pending versions, live generation leases, configurations, observed process
 references, local source edits/untracked files/unpublished commits, and uncertain
 operations protect a copy. Conventional untracked Python import caches in
 `__pycache__` are disposable when their regular tracked source is unchanged:
@@ -476,7 +474,7 @@ production installation or a remote runner has been cleaned.
 
 The same policy also discovers generated runtime `.venv` directories that no
 longer have a release or baseline reference. Its bounded inspection retains
-current/rollback/leased generations, all surviving release aliases, saved module
+current/pending/leased generations, all surviving release aliases, saved module
 source references, installer locks, running processes and changed or unknown
 installed files. Only an unused generated environment is detached for removal;
 its project source, manifest, lock, qualification and failed-attempt records stay.

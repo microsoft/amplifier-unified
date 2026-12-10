@@ -207,7 +207,7 @@ async def test_interrupted_and_inspect_retries_keep_existing_handling(manager, m
     assert manager.service.state['updates'].get('retryCheck') is None
 
 
-@pytest.mark.parametrize('key', ['pendingApp', 'pendingRelease', 'pendingRollback',
+@pytest.mark.parametrize('key', ['pendingApp', 'pendingRelease',
                                  'pendingRestart', 'pendingReplacement', 'pendingSmartTools'])
 async def test_pending_operations_are_not_component_retry_rechecks(manager, monkeypatch, key):
     await failed_component(manager)
@@ -305,8 +305,8 @@ async def test_a_retry_that_starts_an_update_of_another_kind_does_not_say_not_st
     assert NOT_STARTED not in state['currentStatus']['detail'] and RETRIED not in state['currentStatus']['detail']
 
 
-async def test_a_new_check_takes_back_the_refusal_text_of_a_rollback(manager):
-    """A rollback that changed nothing leaves only its text. No pass of the owner tries a rollback again."""
+async def test_a_new_check_takes_back_the_refusal_text_of_an_unstarted_update(manager):
+    """A refused update that changed nothing leaves only its text. A fresh check supersedes it."""
     manager.save(providers(PROVIDER))
     state = manager.service.state['updates']
     state['error'] = health.STALE_STAGE_KEYS

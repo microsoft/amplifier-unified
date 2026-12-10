@@ -236,7 +236,7 @@ def _idle(manager):
         and not (manager.check_task and not manager.check_task.done())
         and not (manager.readiness_task and not manager.readiness_task.done())
         and state.get('phase') not in {'checking', 'staging', 'validating', 'staged', 'app-staged', 'activating'}
-        and not any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRestart', 'pendingRollback'))
+        and not any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'pendingRestart'))
         and state.get('pendingReplacement') is None
         and not (state.get('pendingSmartTools') and not manager.independent_tool_results(state))
         and (state.get('drain') or {}).get('phase') in {None, 'released'})

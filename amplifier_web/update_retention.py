@@ -1,7 +1,7 @@
 """Retire proven update generations; unknown storage and user work are retained.
 
 Only successful app-owned ecosystem generations are eligible. Current,
-rollback, pending, process-referenced and configuration-referenced generations
+pending, process-referenced and configuration-referenced generations
 remain. This is not a global Amplifier/uv cache cleaner or a history migration.
 """
 
@@ -128,7 +128,7 @@ def maintenance_blocked(manager, *, owned_lock=False):
             or manager.awaiting_restart()
             or bool(not owned_lock and getattr(manager, 'lock', None) and manager.lock.locked())
             or bool(getattr(manager, 'check_task', None) and not manager.check_task.done())
-            or any(state.get(key) for key in ('pendingRelease', 'pendingRollback', 'pendingApp', 'pendingSmartTools'))
+            or any(state.get(key) for key in ('pendingRelease', 'pendingApp', 'pendingSmartTools'))
             or state.get('phase') in {'checking', 'staging', 'validating', 'activating', 'app-staged'})
 
 
@@ -295,9 +295,7 @@ def protected_generations(manager):
     pointer = active_release(manager.home)
     protected = {
         pointer.get("current"),
-        pointer.get("previous"),
         state.get("pendingRelease"),
-        state.get("pendingRollback"),
     }
     protected.update(worker_references(manager.home))
     from .execution_suspension import generation_references

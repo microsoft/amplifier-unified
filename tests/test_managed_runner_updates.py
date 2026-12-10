@@ -134,7 +134,7 @@ def qualified(*args):
     return 'qualified'
 
 
-async def test_qualified_selection_cold_reopen_old_owner_and_rollback(app, monkeypatch):
+async def test_qualified_selection_cold_reopen_preserves_old_owner_binding(app, monkeypatch):
     old = selected(app)
     old_normalized, _, _ = environments.validate_configuration_value(app, old)
     result = await updates.stage(app, source(app))
@@ -148,10 +148,9 @@ async def test_qualified_selection_cold_reopen_old_owner_and_rollback(app, monke
     normalized = environments.configuration(cold)[0]
     retained = {key: value for key, value in normalized.items() if key not in {'python', 'admissionRoot'}}
     assert environments.validate_configuration_value(cold, retained)[0] == normalized
-    assert updates.rollback(cold, new['installationId'])
-    assert selected(cold) == old
-    assert updates.referenced(app.data_dir, old['installationId'])
-    assert not updates.referenced(app.data_dir, new['installationId'])
+    assert selected(cold) == new
+    assert not updates.referenced(app.data_dir, old['installationId'])
+    assert updates.referenced(app.data_dir, new['installationId'])
 
 
 async def test_selection_loss_is_observed_without_probe_replay(app, monkeypatch):
@@ -479,7 +478,7 @@ async def test_changed_selection_retains_uncertain_start_without_replay(app, lif
     assert updates.referenced(app.data_dir, staged['id'])
 
 
-async def test_three_generations_retain_only_current_rollback_and_unsettled(app, monkeypatch):
+async def test_three_generations_retain_only_current_and_unsettled(app, monkeypatch):
     monkeypatch.setattr(probe, 'advance', qualified)
     first = selected(app)
     staged = await updates.stage(app, source(app))
@@ -496,7 +495,7 @@ async def test_three_generations_retain_only_current_rollback_and_unsettled(app,
     staged = await updates.stage(app, {**source(app), 'latest': next_install['commit']})
     await updates.advance(app, staged['runnerUpdate'])
     assert not updates.referenced(app.data_dir, first['installationId'])
-    assert updates.referenced(app.data_dir, middle['installationId'])
+    assert not updates.referenced(app.data_dir, middle['installationId'])
     assert updates.referenced(app.data_dir, next_install['id'])
     # Historical policy and qualification receipts remain intact as evidence.
     assert (updates.root(app) / ('selection-' + updates.key(first) + '.json')).is_file()
@@ -666,7 +665,6 @@ async def test_passive_inventory_without_posix_private_file_capabilities(tmp_pat
     for name in ('getuid', 'O_NOFOLLOW', 'O_DIRECTORY'):
         monkeypatch.delattr(updates.os, name)
     assert updates.update_sources(app) == []
-    assert not updates.rollback(app, 'unrelated-mcp-installation')
     assert not updates.referenced(tmp_path, 'unrelated-mcp-installation')
     await updates.retire(app)
     (tmp_path / 'test-environments.json').write_text('{}')

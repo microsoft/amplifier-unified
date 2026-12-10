@@ -297,10 +297,21 @@ async def stage_candidate(home, archive, *, delivery, revision, version, target,
     options = {"owned_root": home} if os.name == "nt" else {}
     write_private(folder / "selection.json", json.dumps({"schema": 1, "revision": revision,
         "generation": generation, "version": version, "consumerBundle": delivery}), **options)
-    await _preparation_file_work(stage_payload, archive, folder / "payload", delivery)
     validated = {"revision": revision, "generation": generation, "version": version,
                  "extras": [], "consumerBundle": delivery}
-    runtime = await _preparation_file_work(selected_runtime, folder, validated)
+    if delivery.get("kind") == "composed":
+        from .consumer_composition import compose_runtime
+        source = Path(archive).absolute()
+        if source.is_symlink() or not source.is_dir() or source.resolve() != source:
+            raise ValueError("Composition inputs must be an ordinary staged directory")
+        runtime = await _preparation_file_work(compose_runtime,
+            source / "application.zip", source / "runtime.zip", source / "manifest.json",
+            folder / "payload", recipe=delivery["recipe"])
+        if runtime.manifest["source"] != revision or runtime.manifest["version"] != version:
+            raise ValueError("Consumer payload differs from its qualified release")
+    else:
+        await _preparation_file_work(stage_payload, archive, folder / "payload", delivery)
+        runtime = await _preparation_file_work(selected_runtime, folder, validated)
     qualification = await qualify_runtime(runtime, run=run)
     validated.update(qualification)
     graph = qualification["componentGraph"]
@@ -492,7 +503,7 @@ async def available_release(read, legacy, target=None):
     return release, revision, delivery
 
 
-async def download(folder, delivery, *, version, target):
+async def download(folder, delivery, *, version, target, home=None):
     """Fetch only the selected sealed archive; never resolve packages."""
     import asyncio
     import hashlib
@@ -503,8 +514,17 @@ async def download(folder, delivery, *, version, target):
         from .consumer_setup_operations import _settled_thread
         from threading import Event
         cancelled = Event()
+        retained = None
+        if home is not None:
+            current = generations.active(home)
+            previous = (current or {}).get("consumerBundle") or {}
+            if (previous.get("kind") == "composed"
+                    and previous.get("recipe", {}).get("runtime") == delivery["recipe"]["runtime"]
+                    and previous.get("target") == delivery["target"]):
+                retained = Path(home) / "updates/consumer-downloads" / current["generation"] / "runtime.zip"
+        options = {"retained_runtime": retained} if retained is not None else {}
         return await _settled_thread(release_channels.download, delivery["recipe"], Path(folder),
-                                     cancelled=cancelled, on_cancel=cancelled.set)
+                                     cancelled=cancelled, on_cancel=cancelled.set, **options)
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     final = folder / "host.zip"

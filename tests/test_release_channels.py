@@ -114,3 +114,86 @@ def test_cancellation_after_network_read_removes_partial_and_starts_no_next_asse
     with pytest.raises(InterruptedError):
         channels.download(recipe(), tmp_path / 'inputs', cancelled=cancelled,
                           fetch_asset=lambda *a, **k: pytest.fail('No later asset may begin'))
+
+
+def test_download_reuses_exact_runtime_with_independent_files_and_owned_selection(tmp_path):
+    old = tmp_path / "retained-runtime.zip"
+    old.write_bytes(b"package")
+    reads = []
+
+    def fetch(item, destination, **options):
+        reads.append(item["url"])
+        return channels.fetch(item, destination, open_url=lambda _: io.BytesIO(b"package"), **options)
+
+    result = channels.download(recipe(), tmp_path / "inputs", retained_runtime=old, fetch_asset=fetch)
+    assert reads == [recipe()[name]["url"] for name in ("application", "manifest")]
+    assert (result / "runtime.zip").read_bytes() == old.read_bytes() == b"package"
+    assert (result / "runtime.zip").stat().st_ino != old.stat().st_ino
+    assert (result / "runtime.zip").stat().st_nlink == old.stat().st_nlink == 1
+    assert json.loads((result / "selection.json").read_text()) == {
+        "schemaVersion": 1, "kind": "amplifier-release-download", "recipe": recipe()}
+
+
+@pytest.mark.parametrize("invalid", ["missing", "bytes", "size", "link", "parent-link", "hardlink"])
+def test_unusable_retained_runtime_fetches_selected_public_bytes(tmp_path, invalid):
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    source = retained / "runtime.zip"
+    source.write_bytes(b"package")
+    if invalid == "missing":
+        source.unlink()
+    elif invalid == "bytes":
+        source.write_bytes(b"changed")
+    elif invalid == "size":
+        source.write_bytes(b"longer changed input")
+    elif invalid == "link":
+        link = tmp_path / "runtime-link.zip"
+        link.symlink_to(source)
+        source = link
+    elif invalid == "parent-link":
+        link = tmp_path / "linked-inputs"
+        link.symlink_to(retained, target_is_directory=True)
+        source = link / "runtime.zip"
+    else:
+        (tmp_path / "another-name.zip").hardlink_to(source)
+    reads = []
+
+    def fetch(item, destination, **options):
+        reads.append(item["url"])
+        return channels.fetch(item, destination, open_url=lambda _: io.BytesIO(b"package"), **options)
+
+    result = channels.download(recipe(), tmp_path / "inputs", retained_runtime=source, fetch_asset=fetch)
+    assert reads == [recipe()[name]["url"] for name in channels.FILES]
+    assert (result / "runtime.zip").read_bytes() == b"package"
+    assert not list(result.glob("*.part"))
+
+
+def test_cancelled_runtime_reuse_cleans_partial_without_network_or_later_asset(tmp_path, monkeypatch):
+    from pathlib import Path
+    from threading import Event
+    cancelled = Event()
+    source = tmp_path / "runtime.zip"
+    source.write_bytes(b"package")
+    original_open = Path.open
+
+    class Retained(io.BytesIO):
+        def read(self, size):
+            cancelled.set()
+            return super().read(size)
+
+    def open_file(path, *args, **kwargs):
+        return Retained(b"package") if path == source else original_open(path, *args, **kwargs)
+
+    def fetch(item, destination, **options):
+        assert item == recipe()["application"]
+        destination.write_bytes(b"package")
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises(InterruptedError):
+        channels.download(recipe(), tmp_path / "inputs", retained_runtime=source,
+                          fetch_asset=fetch, cancelled=cancelled)
+    assert source.is_file()
+    assert (tmp_path / "inputs/selection.json").is_file()
+    assert not (tmp_path / "inputs/runtime.zip").exists()
+    assert not (tmp_path / "inputs/runtime.zip.part").exists()
+    assert not (tmp_path / "inputs/manifest.json").exists()

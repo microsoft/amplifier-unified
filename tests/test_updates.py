@@ -13,173 +13,32 @@ class Runtime:
     async def close(self): self.closed+=1
 
 
-@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
-async def test_application_settlement_uses_maintenance_cadence_not_every_tick(app, monkeypatch):
-    from amplifier_web import app_updates, consumer_setup_operations
+@pytest.mark.parametrize('selected', [False, True])
+async def test_ready_application_keeps_its_generation_without_second_install_or_restart(app, monkeypatch, selected):
+    from amplifier_web import app_updates
     manager = app.update_manager
     manager._update_health_initial = False
-    (manager.directory / 'application-active.json').touch()
+    if selected:
+        (manager.directory / 'application-active.json').write_text('{"schema":1}')
     app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
     calls = []
-    async def settle(owner):
-        assert owner is manager
-        calls.append('settle')
-        return False
     async def cleanup():
         calls.append('cleanup')
-    async def settle_uv(owner):
-        assert owner is manager
-        calls.append('settle-uv')
-        return False
-    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
-    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
+    async def unexpected(*args, **kwargs):
+        pytest.fail('A healthy application needs no stable copy, installation or second restart')
+    monkeypatch.setattr(app_updates, 'process', unexpected)
+    monkeypatch.setattr(app_updates, 'request_managed_restart', unexpected)
     monkeypatch.setattr(manager, 'retire_storage', cleanup)
     await manager.tick()
     await asyncio.sleep(0)
-    for _ in range(4):
-        await manager.tick()
-    assert calls == ['settle', 'settle-uv', 'cleanup']
-    manager._storage_policy_due = True  # Exact restart acknowledgement wakes maintenance.
-    await manager.tick()
-    await asyncio.sleep(0)
-    assert calls == ['settle', 'settle-uv', 'cleanup', 'settle', 'settle-uv', 'cleanup']
-
-
-@pytest.mark.parametrize('busy', ['work', 'checking', 'lock'])
-@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
-async def test_busy_settlement_runs_after_idle_without_waiting_for_storage_hour(app, monkeypatch, busy):
-    from amplifier_web import app_updates, consumer_setup_operations
-    manager = app.update_manager
-    manager._update_health_initial = False
-    (manager.directory / 'application-active.json').touch()
-    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
-    app.state['updates'].update(phase='available', application={'waitingForSettlement': True})
-    calls, work = [], []
-    monkeypatch.setattr(manager, 'app_blockers', lambda: work)
-    async def settle(owner):
-        calls.append('consumer')
-        return False
-    async def settle_uv(owner):
-        calls.append('uv')
-        return False  # A retained reference still refuses: no repeated disk scans.
-    async def cleanup():
-        calls.append('cleanup')
-    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
-    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
-    monkeypatch.setattr(manager, 'retire_storage', cleanup)
-    if busy == 'work':
-        work.append('working conversation')
-    elif busy == 'checking':
-        manager.check_task = asyncio.get_running_loop().create_future()
-    else:
-        await manager.lock.acquire()
-    await manager.tick()
-    await asyncio.sleep(0)
-    for _ in range(4):
-        await manager.tick()
-    assert calls == ['cleanup']  # Unrelated cleanup still runs while work is busy.
-    if busy == 'work':
-        work.clear()
-    elif busy == 'checking':
-        manager.check_task.set_result(None)
-    else:
-        manager.lock.release()
-    manager.wakeup.clear()
-    manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
-    assert manager.wakeup.is_set()
-    await manager.tick()
-    assert calls == ['cleanup', 'consumer', 'uv']
-    manager.wakeup.clear()
-    for _ in range(4):
-        manager.notify_idle()
-        await manager.tick()
-    assert not manager.wakeup.is_set()
-    assert calls == ['cleanup', 'consumer', 'uv']
-
-
-@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
-async def test_settlement_reconsiders_work_that_arrived_during_preparation(app, monkeypatch):
-    from amplifier_web import app_updates, consumer_setup_operations
-    manager = app.update_manager
-    manager._update_health_initial = False
-    (manager.directory / 'application-active.json').touch()
-    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
-    calls, work = [], []
-    monkeypatch.setattr(manager, 'app_blockers', lambda: work)
-    async def settle(owner):
-        return False
-    async def settle_uv(owner):
-        calls.append('uv')
-        if len(calls) == 1:
-            work.append('new work before admission')
-        return False
-    async def cleanup():
-        pass
-    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
-    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
-    monkeypatch.setattr(manager, 'retire_storage', cleanup)
-    await manager.tick()
-    await asyncio.sleep(0)
-    await manager.tick()
-    assert calls == ['uv']
-    work.clear()
-    manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
-    await manager.tick()
-    assert calls == ['uv', 'uv']
-
-
-@pytest.mark.parametrize('automatic,waiting,expected', [(False, True, 1), (True, True, 0), (False, False, 0)])
-@pytest.mark.skipif(sys.platform not in {'linux', 'darwin'}, reason='POSIX launcher settlement')
-async def test_manual_check_reconsiders_only_unfinished_launcher(app, monkeypatch, automatic, waiting, expected):
-    from amplifier_web import app_updates, consumer_setup_operations
-    manager = app.update_manager
-    manager._update_health_initial = False
-    (manager.directory / 'application-active.json').touch()
-    manager._storage_last_pass = time.time()
-    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
-    calls = []
-    async def check(*, channel=None):
-        return {'id': 'application', 'label': 'Amplifier Unified', 'status': 'update',
-                'waitingForSettlement': waiting, 'canInstall': not waiting}
-    async def settle(owner):
-        calls.append('consumer')
-        return False
-    async def settle_uv(owner):
-        calls.append('uv')
-        return False
-    monkeypatch.setattr(app_updates, 'check', check)
-    monkeypatch.setattr(consumer_setup_operations, 'settle_running', settle)
-    monkeypatch.setattr(app_updates, 'settle_uv_running', settle_uv)
-    await manager.check(automatic=automatic)
-    assert not calls  # Check only wakes maintenance; it never installs inline.
-    await manager.tick()
-    assert calls == ['consumer', 'uv'] * expected
-    await manager.tick()
-    assert calls == ['consumer', 'uv'] * expected
-
-
-async def test_settlement_without_application_pointer_does_no_work_scan(app, monkeypatch):
-    from amplifier_web import app_updates, consumer_setup_operations
-    manager = app.update_manager
-    manager._update_health_initial = False
-    app.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
-    calls = []
-    def unexpected(*args):
-        pytest.fail('No launcher transition: do not scan work or invoke settlement')
-    async def cleanup():
-        calls.append('cleanup')
-    monkeypatch.setattr(manager, 'app_blockers', unexpected)
-    monkeypatch.setattr(consumer_setup_operations, 'settle_running', unexpected)
-    monkeypatch.setattr(app_updates, 'settle_uv_running', unexpected)
-    monkeypatch.setattr(manager, 'retire_storage', cleanup)
-    await manager.tick()
-    await asyncio.sleep(0)
-    manager.wakeup.clear()
     for _ in range(4):
         manager.notify_idle(settled_session_id=app.state['sessions'][0]['id'])
         await manager.tick()
-    assert not manager.wakeup.is_set()
     assert calls == ['cleanup']
+    manager._storage_policy_due = True
+    await manager.tick()
+    await asyncio.sleep(0)
+    assert calls == ['cleanup', 'cleanup']
 
 
 @pytest.mark.parametrize('shutdown', ['before-loop', 'initial-wait', 'tick', 'tick-refusal'])
@@ -316,7 +175,7 @@ async def prepare(app,repo):
                         'appSelection':app_selection(manager.home)['witness']}]
     return manager,root
 
-async def test_stage_activate_and_rollback_preserve_original_cache(app,repo):
+async def test_stage_activate_preserves_original_cache(app,repo):
     manager,root=await prepare(app,repo)
     from amplifier_web.session_files import amplifier_home
     shared = amplifier_home()
@@ -358,13 +217,8 @@ async def test_stage_activate_and_rollback_preserve_original_cache(app,repo):
     assert failure in manager.diagnostics.state['events']
     assert git(foundation_home(app.data_dir)/'cache/repository','rev-parse','HEAD')==repo[2]
     assert git(root,'rev-parse','HEAD')==repo[1]
-    await manager.rollback()
-    assert active_release(app.data_dir)['current'] is None
-    assert foundation_home(app.data_dir)==app.data_dir/'foundation'
-    # The text names the box that a person sees, and the restore did switch its setting off.
-    assert app.state['updates']['detail']==('Amplifier went back to the earlier components. "Keep Amplifier up to date" '
-        'is now off, so that the same update is not installed again by itself.')
-    assert app.state['settings']['updates']['autoInstall'] is False
+    assert 'previous' not in active_release(app.data_dir)
+    assert 'canRollback' not in app.state['updates']
 
 async def test_failed_validation_does_not_activate_or_close_sessions(app,repo):
     manager,root=await prepare(app,repo)
@@ -628,7 +482,7 @@ async def test_ecosystem_activation_does_not_claim_application_was_installed(app
     assert app.state['updates']['items'][1]['status']=='current'
 
 
-async def test_runtime_lifecycle_preserves_dispatch_across_update_repair_reset_and_rollback(app, repo, tmp_path, monkeypatch):
+async def test_runtime_lifecycle_preserves_dispatch_across_update_repair_and_reset(app, repo, tmp_path, monkeypatch):
     """Every host-continuing lifecycle operation retains AppService admission."""
     import sys
     from amplifier_web.management import Management
@@ -687,15 +541,6 @@ for line in sys.stdin:
     await app.on_runtime_event('runtime.status', {'sessionId': session['id'], 'status': 'idle'})
     updated_process = replacement.workers[session['id']]['process']
     updated_retention = replacement.retention.task
-    await manager.rollback()
-    assert active_release(app.data_dir)['current'] is None
-    assert updated_process.returncode is not None
-    assert updated_retention.done()
-    assert replacement._closed
-    restored = app.runtime
-    assert restored is not replacement
-    assert (await app.dispatch('conversation.send', {'text': 'after rollback'}, command_id='after-rollback'))['delivery'] == 'accepted'
-    await app.on_runtime_event('runtime.status', {'sessionId': session['id'], 'status': 'idle'})
     app.management = Management(app)
     async def repaired(*args, **kwargs):
         assert args[1] == 'sync'
@@ -703,14 +548,15 @@ for line in sys.stdin:
     monkeypatch.setattr(updates, 'process', repaired)
     await app.management.perform('maintenance.repair', {})
     repaired_runtime = app.runtime
-    assert repaired_runtime is not restored and restored._closed
+    assert repaired_runtime is not replacement and replacement._closed
+    assert updated_process.returncode is not None and updated_retention.done()
     assert (await app.dispatch('conversation.send', {'text': 'after repair'}, command_id='after-repair'))['delivery'] == 'accepted'
     await app.on_runtime_event('runtime.status', {'sessionId': session['id'], 'status': 'idle'})
     await app.management.perform('maintenance.reset', {'parts': ['settings'], 'apply': True, 'confirmation': 'RESET'})
     reset_runtime = app.runtime
     assert reset_runtime is not repaired_runtime and repaired_runtime._closed
     assert (await app.dispatch('conversation.send', {'text': 'after reset'}, command_id='after-reset'))['delivery'] == 'accepted'
-    assert log.read_text().splitlines() == ['before-update', 'after-update', 'after-rollback', 'after-repair', 'after-reset']
+    assert log.read_text().splitlines() == ['before-update', 'after-update', 'after-repair', 'after-reset']
 
 
 @pytest.mark.parametrize('failure', ['pointer', 'candidate'])
@@ -796,14 +642,10 @@ async def test_repair_finds_uv_project_without_fixed_command_offsets(app, monkey
 
 
 @pytest.mark.parametrize('failure', ['replacement', 'publication'])
-@pytest.mark.parametrize('rollback', [False, True])
-async def test_post_commit_promotion_retry_preserves_pointer_identity(app, repo, monkeypatch, failure, rollback):
+async def test_post_commit_promotion_retry_preserves_pointer_identity(app, repo, monkeypatch, failure):
     manager, _ = await prepare(app, repo)
     async def validate(*args): pass
     manager.validate = validate
-    if rollback:
-        await manager.install()
-    before = dict(active_release(app.data_dir))
     original_replace = app.replace_runtime
     original_publish = manager.publish
     failed = False
@@ -824,161 +666,26 @@ async def test_post_commit_promotion_retry_preserves_pointer_identity(app, repo,
 
     monkeypatch.setattr(app, 'replace_runtime', replace)
     monkeypatch.setattr(manager, 'publish', publish)
-    if rollback:
-        await manager.rollback()
-    else:
-        await manager.install()
+    await manager.install()
 
     committed = dict(active_release(app.data_dir))
     target = committed.get('current')
-    assert committed == {'current': target, 'previous': before.get('current'), 'at': committed['at']}
+    assert committed == {'current': target, 'at': committed['at']}
     assert app.state['updates']['phase'] == 'error'
     retained_failures = [event for event in manager.diagnostics.state['events'] if event['status']=='failed']
     assert retained_failures
-    if rollback:
-        assert 'pendingRollback' in app.state['updates']
-    else:
-        assert app.state['updates']['pendingRelease'] == target
+    assert app.state['updates']['pendingRelease'] == target
 
-    if rollback:
-        await manager.rollback()
-    else:
-        await manager.activate()
+    await manager.activate()
 
     assert active_release(app.data_dir) == committed
     assert app.state['updates']['phase'] == 'installed'
     assert all(event['id'] in manager.diagnostics.path.read_text() for event in retained_failures)
-    assert any(event['phase'] == ('ecosystem-rollback' if rollback else 'ecosystem-activation')
+    assert any(event['phase'] == 'ecosystem-activation'
                and event['status'] == 'succeeded' for event in manager.diagnostics.state['events'])
     assert app.state['updates'].get('error') is None
     assert app.state['updates'].get('pendingRelease') is None
     assert 'pendingRollback' not in app.state['updates']
-
-
-async def test_normal_promotion_supersedes_failed_rollback_target(app, repo, monkeypatch):
-    manager, _ = await prepare(app, repo)
-    from amplifier_web import updates
-
-    original_write = updates.write_private
-    release_a, release_b, release_c = 'a' * 32, 'b' * 32, 'c' * 32
-    for release in (release_a, release_b, release_c):
-        marker = manager.directory / 'releases' / release / 'validated.json'
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({'hostVersion': __import__('amplifier_web').__version__}))
-    original_write(manager.directory / 'active.json',
-                   json.dumps({'current': release_a, 'previous': release_b, 'at': 1}))
-    original_candidate = app.runtime_candidate
-    failed = True
-
-    def candidate():
-        nonlocal failed
-        if failed:
-            failed = False
-            raise OSError('failed rollback preflight')
-        return original_candidate()
-
-    monkeypatch.setattr(app, 'runtime_candidate', candidate)
-    await manager.rollback()
-    assert app.state['updates']['pendingRollback'] == release_b
-    assert active_release(app.data_dir)['current'] == release_a
-
-    app.state['updates']['pendingRelease'] = release_c
-    await manager.activate()
-    assert active_release(app.data_dir)['current'] == release_c
-    assert active_release(app.data_dir)['previous'] == release_a
-    assert 'pendingRollback' not in app.state['updates']
-
-    await manager.rollback()
-    assert active_release(app.data_dir)['current'] == release_a
-    assert active_release(app.data_dir)['previous'] == release_c
-
-
-async def test_committed_normal_promotion_invalidates_stale_rollback_before_final_publication(app, repo, monkeypatch):
-    manager, _ = await prepare(app, repo)
-    from amplifier_web import updates
-
-    original_write = updates.write_private
-    release_a, release_b, release_c = 'a' * 32, 'b' * 32, 'c' * 32
-    for release in (release_a, release_b, release_c):
-        marker = manager.directory / 'releases' / release / 'validated.json'
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({'hostVersion': __import__('amplifier_web').__version__}))
-    original_write(manager.directory / 'active.json',
-                   json.dumps({'current': release_a, 'previous': release_b, 'at': 1}))
-    original_candidate = app.runtime_candidate
-    failed_preflight = True
-
-    def candidate():
-        nonlocal failed_preflight
-        if failed_preflight:
-            failed_preflight = False
-            raise OSError('failed rollback preflight')
-        return original_candidate()
-
-    monkeypatch.setattr(app, 'runtime_candidate', candidate)
-    await manager.rollback()
-    assert app.state['updates']['pendingRollback'] == release_b
-
-    original_publish = manager.publish
-    failed_publication = True
-
-    async def publish(**values):
-        nonlocal failed_publication
-        if values.get('phase') == 'installed' and failed_publication:
-            failed_publication = False
-            raise OSError('final normal-promotion publication failed')
-        return await original_publish(**values)
-
-    monkeypatch.setattr(manager, 'publish', publish)
-    app.state['updates']['pendingRelease'] = release_c
-    await manager.activate()
-    assert active_release(app.data_dir)['current'] == release_c
-    assert active_release(app.data_dir)['previous'] == release_a
-    assert app.state['updates']['phase'] == 'error'
-    assert 'pendingRollback' not in app.state['updates']
-
-    await manager.rollback()
-    assert active_release(app.data_dir)['current'] == release_a
-    assert active_release(app.data_dir)['previous'] == release_c
-
-
-async def test_normal_promotion_supersedes_failed_base_runtime_rollback(app, repo, monkeypatch):
-    manager, _ = await prepare(app, repo)
-    from amplifier_web import updates
-
-    original_write = updates.write_private
-    release_a, release_c = 'a' * 32, 'c' * 32
-    for release in (release_a, release_c):
-        marker = manager.directory / 'releases' / release / 'validated.json'
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({'hostVersion': __import__('amplifier_web').__version__}))
-    original_write(manager.directory / 'active.json',
-                   json.dumps({'current': release_a, 'previous': None, 'at': 1}))
-    original_candidate = app.runtime_candidate
-    failed = True
-
-    def candidate():
-        nonlocal failed
-        if failed:
-            failed = False
-            raise OSError('failed base-runtime rollback preflight')
-        return original_candidate()
-
-    monkeypatch.setattr(app, 'runtime_candidate', candidate)
-    await manager.rollback()
-    assert 'pendingRollback' in app.state['updates']
-    assert app.state['updates']['pendingRollback'] is None
-    assert active_release(app.data_dir)['current'] == release_a
-
-    app.state['updates']['pendingRelease'] = release_c
-    await manager.activate()
-    assert active_release(app.data_dir)['current'] == release_c
-    assert active_release(app.data_dir)['previous'] == release_a
-    assert 'pendingRollback' not in app.state['updates']
-
-    await manager.rollback()
-    assert active_release(app.data_dir)['current'] == release_a
-    assert active_release(app.data_dir)['previous'] == release_c
 
 
 async def test_phased_install_waits_for_idle_then_continues_to_other_sources(app, repo, monkeypatch):
@@ -1249,25 +956,6 @@ async def test_skipped_smart_tool_revision_stays_skipped_until_new_revision(app,
     assert manager.inventory[0]['status'] == 'update'
     assert app.state['updates']['available'] == 1
 
-@pytest.mark.parametrize('unrelated_failure', [False, True])
-async def test_smart_tool_rollback_disables_reinstallation(app, monkeypatch, unrelated_failure):
-    manager=app.update_manager
-    from amplifier_web.smart_tools import SmartToolsManager
-    app.smart_tools=SmartToolsManager(app)
-    app.smart_tools.state['installations']=[{'id':'new','previousInstallationId':'old'}]
-    app.state['updates']['sequence']={'stage':'other','install':True}
-    failed = [{'previous': 'unrelated', 'failure': {'phase': 'stage'}}] if unrelated_failure else []
-    app.state['updates']['pendingSmartTools'] = list(failed)
-    activated = asyncio.Event()
-    async def activate(): activated.set()
-    monkeypatch.setattr(manager,'activateSmartTools',activate)
-    # Exercise the actual UI dispatcher: it must forward the installation ID.
-    await app.dispatch('updates.smartToolRollback', {'id': 'new'}, command_id='rollback-tool')
-    await asyncio.wait_for(activated.wait(), 2)
-    assert app.state['updates']['pendingSmartTools'] == [*failed, {'previous':'new','target':'old'}]
-    assert app.state['updates']['sequence']['install'] is False
-    assert app.state['settings']['updates']['autoInstall'] is False
-
 
 async def test_accepted_component_activation_refreshes_service_catalog_after_pointer_commit(app,repo):
     from types import SimpleNamespace
@@ -1284,3 +972,37 @@ async def test_accepted_component_activation_refreshes_service_catalog_after_poi
     assert observations==[(active_release(app.data_dir)['current'],'installed')]
     assert len(tasks)==1
     app.management=None
+
+
+def test_stale_settlement_and_rollback_fields_without_a_candidate_need_no_idle_hold():
+    assert not UpdateManager.requires_idle({'application': {'waitingForSettlement': True},
+                                           'pendingRollback': 'a' * 32})
+
+
+@pytest.mark.parametrize('action', ['updates.rollback', 'updates.smartToolRollback'])
+async def test_deliberate_downgrade_actions_are_not_advertised_or_admitted(app, action):
+    from amplifier_web.service import ACTION_DEFINITIONS, AppError
+    assert action not in ACTION_DEFINITIONS
+    with pytest.raises(AppError, match='Unknown action'):
+        await app.dispatch(action, {'id': 'old'}, command_id='removed-downgrade')
+
+
+async def test_old_downgrade_intent_does_not_block_forward_activation(app, repo):
+    manager, _ = await prepare(app, repo)
+    async def validate(*args): pass
+    manager.validate = validate
+    inventory = list(manager.inventory)
+    manager.diagnostics.begin('rollback', 'f' * 32)
+    failure = manager.diagnostics.record('ecosystem-activation', 'failed', errorType='OSError')
+    app.state['updates'].update(pendingRollback='f' * 32, canRollback=True)
+    # A cold owner retires only the obsolete offer; the original failure stays evidence.
+    manager.closed = True
+    app.update_manager = manager = UpdateManager(app)
+    assert 'pendingRollback' not in app.state['updates'] and 'canRollback' not in app.state['updates']
+    assert failure in manager.diagnostics.state['events']
+    manager.inventory = inventory
+    manager.validate = validate
+    await manager.install()
+    assert app.state['updates']['phase'] == 'installed'
+    assert 'previous' not in active_release(app.data_dir)
+    assert failure['id'] in manager.diagnostics.path.read_text()

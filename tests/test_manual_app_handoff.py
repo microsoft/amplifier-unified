@@ -85,7 +85,8 @@ async def test_exact_refusal_retires_only_pending_app_and_preserves_truth(manage
     assert state['diagnostics'] == before['diagnostics']
     assert 'applicationResult' not in state and not updates.active_release(manager.home)
     assert state['sequence']['nextStage'] == 'included' and state['sequence']['install']
-    assert update_health.current(state)['status'] == 'available'
+    # The already-requested included-component stage is still continuing.
+    assert update_health.current(state)['status'] == 'working'
     assert 'selectedFailure' not in update_health.current(state)
 
 
@@ -306,7 +307,7 @@ async def test_713_to_714_with_720_available_reaches_normal_component_stage(mana
 
 @pytest.mark.parametrize('key,value', [
     ('pendingRestart', {}), ('pendingRestart', {'unknown': True}),
-    ('pendingReplacement', {}), ('pendingRelease', 'later-generation'), ('pendingRollback', {}),
+    ('pendingReplacement', {}), ('pendingRelease', 'later-generation'),
     ('pendingSmartTools', [{'unknown': True}]), ('phase', 'activating'),
     ('drain', {'phase': 'replacing'}),
     ('featureResults', {'feature': {'phase': 'queued'}})])
@@ -612,7 +613,7 @@ async def test_private_proof_is_not_published_in_updates(manager, proof):
     assert handoff._saved_updates(manager)['manualHandoff'] == state['manualHandoff']
 
 
-@pytest.mark.parametrize('action', ['updates.check', 'updates.rollback'])
+@pytest.mark.parametrize('action', ['updates.check', 'updates.install'])
 async def test_new_dispatched_intent_during_continuation_health_refuses(manager, proof, monkeypatch, action):
     await handoff.reconcile(manager, target(manager), 'intent')
     state = manager.service.state['updates']

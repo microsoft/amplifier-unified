@@ -150,7 +150,7 @@ def test_a_saved_installing_claim_without_this_process_executing_it_hides_nothin
     state = {'activation': 'installing', 'phase': 'activating', 'pendingApp': {'revision': 'a' * 40},
              'pendingReplacement': {'attemptId': 'attempt'}, 'forceRestartTarget': None}
     before = copy.deepcopy(state)
-    assert health.browser_view(state) is state
+    assert health.browser_view(state) == {**state, 'activation': None}
     assert health.current(state)['status'] == 'unverified'
     assert health.activation(manager_for(state)) is None
     assert state == before
@@ -160,7 +160,7 @@ def test_a_saved_installing_claim_without_this_process_executing_it_hides_nothin
 def test_a_marker_identity_that_is_not_text_is_never_live(executing, identity):
     executing('attempt')
     state = {'activation': 'installing', 'phase': 'activating', 'pendingReplacement': {'attemptId': identity}}
-    assert health.browser_view(state) is state
+    assert health.browser_view(state) == {**state, 'activation': None}
     assert health.current(state)['status'] == 'unverified'
 
 
@@ -279,13 +279,13 @@ def live(activation):
 
 
 @pytest.mark.parametrize('activation', ['starting', 'installing'])
-def test_browser_view_is_shallow_and_does_not_change_saved_state(executing, activation):
+def test_browser_view_preserves_real_phase_and_marker_for_current_client(executing, activation):
     executing('live')
     state = live(activation)
     before = copy.deepcopy(state)
     view = health.browser_view(state)
-    assert view is not state and view['phase'] == 'activating'
-    assert 'pendingReplacement' not in view
+    assert view is not state and view['phase'] == state['phase']
+    assert view.get('pendingReplacement') == state.get('pendingReplacement')
     assert view['pendingApp'] is state['pendingApp']
     assert state == before
 
@@ -322,7 +322,7 @@ def test_a_claim_that_the_state_no_longer_supports_changes_nothing(executing, ac
     executing('live')
     state = {**live(activation), **change}
     before = copy.deepcopy(state)
-    assert health.browser_view(state) is state
+    assert health.browser_view(state) == {**state, 'activation': None}
     assert state == before
 
 
@@ -423,12 +423,9 @@ def test_browser_demand_uses_the_same_view_before_page_filter(executing, page, a
     before = copy.deepcopy(state)
     result = browser_demand.project({'updates': state, 'view': {'panel': 'settings', 'settingsExpanded': [page]}})
     assert state == before
-    if activation:
-        assert result['updates']['phase'] == 'activating'
-        assert 'pendingReplacement' not in result['updates']
-    else:
-        assert result['updates']['pendingReplacement'] == state['pendingReplacement']
-        assert result['updates']['phase'] == 'activating'
+    assert result['updates']['phase'] == state['phase']
+    assert result['updates'].get('pendingReplacement') == state.get('pendingReplacement')
+    assert result['updates'].get('activation') == (activation if page == 'updates' else None)
 
 
 def record_publications(service, monkeypatch):
@@ -474,7 +471,8 @@ async def test_real_app_stage_through_restart_never_claims_attention_or_waiting(
     print('A13 successful publication tuples:', repr(journey))
     assert journey and durable
     assert all(row[2] not in {'unverified', 'action-required', 'protected'} for row in journey)
-    assert all(row[4] and not row[5] and row[6] == 'activating' for row in journey)
+    assert all(row[4] and row[6] == row[0] for row in journey)
+    assert all(not row[5] or row[1] == 'installing' for row in journey)
     assert journey[0][1] == 'starting' and journey[0][7] == STARTING
     assert any(row[1] == 'installing' for row in journey)
     assert durable[0][1] == durable[0][0]['attemptId'] and durable[0][2] == {durable[0][1]}
@@ -499,7 +497,7 @@ async def test_first_prepared_publication_uses_current_operation_ownership(
     sid = await legacy_ended(service, original_native)
     saved = journal_bytes(service)
     assert service.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
-    assert manager.app_busy()  # Restored history has not yet checked its current owner.
+    assert not manager.app_busy()  # Historical uncertainty is not current work.
     records = record_publications(service, monkeypatch)
     writer = (SharedSessionStore(service._session()['workspace'], original_native).acquire(app='live-writer')
               if writer_present else None)
@@ -529,12 +527,12 @@ async def test_first_prepared_publication_uses_current_operation_ownership(
         assert first[1] == ('waiting' if writer_present else 'starting')
         assert first[7] == (WAITING if writer_present else STARTING)
         blockers = service.state['updates']['blockers']
-        assert {row['sessionId'] for row in blockers if row['kind'] == 'operation'} == (
+        assert {row['sessionId'] for row in blockers if row['kind'] == 'runtime-owner'} == (
             {sid} if writer_present else set())
         assert manager.app_busy() is writer_present
         # Neither the current absence nor the live owner changes the old outcome.
         assert journal_bytes(service) == saved
-        assert service.operations.active_session_ids() == {sid}
+        assert not service.operations.active_session_ids()
         managed.restart.assert_not_awaited()
     finally:
         if writer:
@@ -691,7 +689,8 @@ async def test_an_earlier_pause_text_does_not_follow_the_update_into_its_install
     assert state['pendingRestart'] and not state.get('error')
     assert records and any(row[1] == 'installing' for row in records)
     assert all(row[2] not in {'unverified', 'action-required', 'protected'} for row in records)
-    assert all(not row[5] for row in records)  # The page never got the marker.
+    assert all(not row[5] or row[1] == 'installing' for row in records)
+    # The marker remains visible as an in-progress installation, not a failure.
 
 
 async def test_the_owners_next_pass_installs_the_app_that_claims_starting(managed, monkeypatch):
@@ -762,7 +761,7 @@ async def test_busy_prepared_app_waits_then_starts_without_interrupt_offer(manag
     assert state['activation'] == 'starting'
     assert state['detail'] == (detail if detail == 'A different owner detail.' else STARTING)
     view = health.browser_view(state)
-    assert view['phase'] == 'activating' and view['forceRestartTarget'] is None
+    assert view['phase'] == 'app-staged' and view['activation'] == 'starting' and view['forceRestartTarget'] is None
     # The saved field is also the identity that task.waitForUpdate names: it stays.
     from amplifier_web.update_restart import target
     assert state['forceRestartTarget'] == target(manager) and state['forceRestartTarget']

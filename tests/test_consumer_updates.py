@@ -344,7 +344,7 @@ async def test_legacy_promotion_consumer_update_and_exact_pointer_rollback(tmp_p
     folder.mkdir(parents=True)
     (folder / "validated.json").write_text(json.dumps(legacy))
     previous = generations.promote(home, legacy, bootstrap)
-    promoted = generations.promote(home, candidate, bootstrap)
+    promoted = generations.promote(home, candidate, bootstrap, retain_previous=True)
     assert promoted["prefix"] == candidate["folder"] / "payload/python"
     monkeypatch.setattr(updates.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0, stdout=json.dumps(rows)))
     generations.verify_candidate(promoted)

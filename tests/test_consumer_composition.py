@@ -359,7 +359,7 @@ def staged_rows(folder):
     return sorted(rows, key=lambda row: row["name"])
 
 
-async def test_composed_candidate_uses_ordinary_graph_probe_and_no_activation(tmp_path):
+async def test_composed_candidate_uses_ordinary_graph_probe_and_no_activation(tmp_path, monkeypatch):
     from amplifier_web import consumer_updates as updates, application_generations as generations
     from test_consumer_updates import fake_runner
     source, delivery = downloaded_delivery(tmp_path)
@@ -367,12 +367,99 @@ async def test_composed_candidate_uses_ordinary_graph_probe_and_no_activation(tm
     updates.stage_payload(source, preview, delivery)
     runner, calls = fake_runner(staged_rows(preview))
     home = tmp_path / "home"
+    inventories, runtime_hashes = [], []
+    verify, digest = bundles._verify_members, bundles._digest
+
+    def inventory(folder, wanted, **options):
+        inventories.append((Path(folder), len(wanted)))
+        return verify(folder, wanted, **options)
+
+    def hash_file(path, **options):
+        if Path(path) == source / "runtime.zip":
+            runtime_hashes.append(path)
+        return digest(path, **options)
+
+    monkeypatch.setattr(bundles, "_verify_members", inventory)
+    monkeypatch.setattr(bundles, "_digest", hash_file)
     result = await updates.stage_candidate(home, source, delivery=delivery, version="1.0.0",
                                            revision="a" * 40, target="linux-x86_64", run=runner)
     assert result["consumerBundle"] == delivery
     assert len(calls) == 2 and (result["folder"] / "validated.json").is_file()
     assert generations.active(home) is None
+    # Exactly one complete inventory before the probes and one afterward;
+    # extraction and descriptor construction do not add runtime-wide scans.
+    count = len(json.loads((source / "manifest.json").read_bytes())["files"])
+    assert inventories == [(result["folder"] / "payload", count)] * 2
+    assert runtime_hashes == [source / "runtime.zip"]
     assert updates.selected_runtime(result["folder"], result).sha256 == delivery["manifestSha256"]
+
+
+@pytest.mark.parametrize("change", ["same-size", "extra", "link"])
+async def test_composed_candidate_refuses_probe_mutation_before_qualification(tmp_path, change):
+    from amplifier_web import consumer_updates as updates, application_generations as generations
+    from test_consumer_updates import fake_runner
+    source, delivery = downloaded_delivery(tmp_path)
+    preview = tmp_path / "readback"
+    updates.stage_payload(source, preview, delivery)
+    ordinary, calls = fake_runner(staged_rows(preview))
+    home = tmp_path / "home"
+
+    async def probe(*args, **options):
+        output = await ordinary(*args, **options)
+        if args[4] == updates.components.GRAPH_PROBE:
+            folder = Path(options["env"]["AMPLIFIER_CONSUMER_BUNDLE"])
+            member = folder / composition.site_packages("linux-x86_64") / "amplifier_web/cli.py"
+            if change == "same-size":
+                member.write_bytes(b"x" * member.stat().st_size)
+            elif change == "extra":
+                (folder / "extra.py").write_text("unexpected")
+            else:
+                member.unlink()
+                member.symlink_to(preview / composition.site_packages("linux-x86_64") / "amplifier_web/cli.py")
+        return output
+
+    with pytest.raises(ValueError):
+        await updates.stage_candidate(home, source, delivery=delivery, version="1.0.0",
+            revision="a" * 40, target="linux-x86_64", generation="d" * 32, run=probe)
+    folder = generations.directory(home, "a" * 40, "d" * 32)
+    assert len(calls) == 2
+    assert not (folder / "validated.json").exists()
+    assert generations.active(home) is None
+
+
+def test_corrupt_runtime_with_selected_transport_is_rejected_by_composed_inventory(tmp_path):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path)
+    replacement = tmp_path / "corrupt-runtime.zip"
+    with zipfile.ZipFile(runtime) as original, zipfile.ZipFile(replacement, "x") as changed:
+        for info in original.infolist():
+            body = original.read(info.filename)
+            if info.filename == "python/bin/python3.13":
+                body = b"x" * len(body)
+            changed.writestr(info, body)
+    recipe["runtime"] = asset(replacement)
+    with pytest.raises(ValueError, match="release inventory"):
+        composition.compose(app, replacement, manifest, tmp_path / "stage", recipe=recipe)
+    assert not (tmp_path / "stage").exists()
+
+
+@pytest.mark.parametrize("field", ["version", "source"])
+def test_composition_keeps_original_runtime_identity_checks(tmp_path, field):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path)
+
+    def invalid_identity(row, body):
+        if row.filename == bundles.MANIFEST:
+            value = json.loads(body)
+            value[field] = "not-a-release-identity"
+            body = composition._json(value)
+        return row, body
+
+    rewrite_zip(runtime, invalid_identity)
+    recipe["runtime"] = asset(runtime)
+    # The combined manifest replaces these fields with the app's valid identity.
+    # Extraction must still reject the malformed original runtime declaration.
+    with pytest.raises(ValueError, match="bundle identity"):
+        composition.compose(app, runtime, manifest, tmp_path / "stage", recipe=recipe)
+    assert not (tmp_path / "stage").exists()
 
 
 async def test_composed_candidate_cancellation_joins_its_application_copy_and_cleanup(tmp_path, monkeypatch):

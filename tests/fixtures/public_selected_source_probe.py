@@ -212,12 +212,10 @@ async def test_public_selected_source_manager(tmp_path, monkeypatch, case):
             'runtimeManifest': (final / 'pyproject.toml').read_text(),
             'runtimeLock': tomllib.loads((final / 'uv.lock').read_text()),
             'profiles': json.loads((stage / 'profiles-qualified.json').read_text())})
-        await manager.rollback()
-        assert updates.active_release(home).get('current') is None
-        assert runtime_environment.project_path(home) == project
+        assert updates.active_release(home).get('current') == generation
         assert (project / 'uv.lock').read_bytes() == beforelock
-        save(case + '-rollback', {'active': updates.active_release(home),
-                                 'baselineLockUnchanged': True, 'beforeHeads': beforeheads})
+        save(case + '-baseline-preserved', {'active': updates.active_release(home),
+                                           'baselineLockUnchanged': True, 'beforeHeads': beforeheads})
     finally:
         save(case + '-probes', probes)
         save(case + '-diagnostics', manager.diagnostics.state)

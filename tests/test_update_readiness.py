@@ -220,7 +220,7 @@ async def test_settlement_continues_the_newer_application_check_once(
     try:
         await manager.check(install=install)
         state = service.state['updates']
-        assert manager._settlement_due and state['application']['waitingForSettlement']
+        assert state['application']['waitingForSettlement']  # Historical saved transition remains readable.
         assert not state['application']['canInstall']
         # The existing settlement owner writes this exact restart target.
         state.update(phase='activating', pendingRestart=deepcopy(target))
