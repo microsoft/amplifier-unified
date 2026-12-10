@@ -208,6 +208,9 @@ try{
  const mutations=[];
  const holdDraft=async route=>{const request=route.request().postDataJSON();if(request.action==='session.draft'){draftRequested();await held}else if(['conversation.configure','view.update'].includes(request.action))mutations.push(request);await route.continue()};
  await page.route('**/api/actions',holdDraft);
+ // New chat is in the navigation, which is closed at this width. Settings
+ // opens from the header and no longer leaves the navigation open.
+ const openNavigation=page.getByRole('button',{name:'Open navigation',exact:true});if(await openNavigation.isVisible())await openNavigation.click();
  await page.getByRole('button',{name:'New chat',exact:true}).click();
  await requested;
  const options=page.locator('.a-composer').getByRole('button',{name:'Model and reasoning settings',exact:true});
@@ -229,7 +232,7 @@ try{
  let returning;const returnRequested=new Promise(resolve=>{returning=resolve}),returnHeld=new Promise(resolve=>{releaseDraft=resolve});
  const holdReturn=async route=>{if(route.request().postDataJSON().action==='session.draft'){returning();await returnHeld}await route.continue()};
  await page.route('**/api/actions',holdReturn);
- const openNavigation=page.getByRole('button',{name:'Open navigation',exact:true});if(await openNavigation.isVisible())await openNavigation.click();
+ if(await openNavigation.isVisible())await openNavigation.click();
  await page.getByRole('button',{name:'New chat',exact:true}).click();await returnRequested;
  await expect(options).toBeDisabled();await expect(composer).toHaveAttribute('aria-readonly','true');await composer.press('x');
  assert.equal(await composer.innerText(),'Keep the new chat draft');

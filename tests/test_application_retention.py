@@ -256,7 +256,7 @@ async def test_settled_app_removes_obsolete_complete_copies_and_archives_keeps_s
     assert calls.count('application-references') == 1
 
 
-@pytest.mark.parametrize('pending', ['pendingApp', 'pendingRelease', 'pendingRollback'])
+@pytest.mark.parametrize('pending', ['pendingApp', 'pendingRelease', 'pendingSmartTools'])
 async def test_pending_replacement_preserves_all_old_and_new_payloads(app_manager, pending):
     manager, _, calls = app_manager
     old, new = packaged(manager, 'a'), packaged(manager, 'b')
@@ -264,6 +264,21 @@ async def test_pending_replacement_preserves_all_old_and_new_payloads(app_manage
     assert (await applications.reclaim(manager))['deferred'] is True
     assert (old / 'payload').exists() and (new / 'payload').exists()
     assert calls == []
+
+
+async def test_legacy_pending_rollback_does_not_keep_unused_payloads(app_manager):
+    manager, current, _ = app_manager
+    old, serving = packaged(manager, 'a'), packaged(manager, 'b')
+    current.update(runtime=str(serving / 'payload'), bootstrap=str(serving / 'payload/python'))
+    legacy = {'id': 'old-rollback', 'generation': 'a' * 32}
+    manager.service.state['updates']['pendingRollback'] = dict(legacy)
+    receipts = {folder: (folder / 'validated.json').read_bytes() for folder in (old, serving)}
+
+    assert await applications.reclaim(manager) == {'removed': 1, 'retained': 0}
+    assert not (old / 'payload').exists()
+    assert (serving / 'payload/python/bin/python3.13').exists()
+    assert all((folder / 'validated.json').read_bytes() == raw for folder, raw in receipts.items())
+    assert manager.service.state['updates']['pendingRollback'] == legacy
 
 
 @pytest.mark.parametrize('where', ['configuration.json', 'effective-configuration.json', 'process'])

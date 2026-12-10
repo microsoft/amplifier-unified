@@ -66,7 +66,9 @@ try{
   await expect.poll(async()=>(await state()).view.panel).toBe(panel);await page.getByRole('button',{name:'Close panel',exact:true}).click();await expect(more).toBeFocused();
  }
  await openSettingsPage(page,'appearance');await expect(page.locator('.a-settings-experience[data-settings-page="appearance"]')).toBeVisible();
- await page.getByRole('button',{name:'Close panel',exact:true}).click();await expect(more).toBeFocused();await expect(menu).toHaveCount(0);
+ // Settings opens from the header's Settings button here, and closing it
+ // returns focus to that opener.
+ await page.getByRole('button',{name:'Close panel',exact:true}).click();await expect(settingsButton(page)).toBeFocused();await expect(menu).toHaveCount(0);
  await more.click();await expect(menu.getByRole('button',{name:'Customize appearance',exact:true})).toHaveCount(0);await page.keyboard.press('Escape');
  await action('view.update',{patch:{layout:'work'}});await expect(toggle.locator('.lucide-panel-left')).toHaveCount(1);await action('view.update',{patch:{layout:'balanced'}});await expect(toggle.locator('.lucide-panel-right')).toHaveCount(1);
  for(const scheme of ['light','dark']){

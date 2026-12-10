@@ -1,4 +1,4 @@
-import {readComposerDraft} from './composer-test-helpers.mjs';
+import {readComposerDraft,clearComposer} from './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {chromium,expect} from '@playwright/test';
@@ -15,17 +15,26 @@ try{
  await page.goto(url);await page.locator('.a-adaptive-home').getByRole('button',{name:'New chat',exact:true}).click();const composer=page.getByRole('textbox',{name:'Message Amplifier'});await composer.waitFor();
  const act=(action,args={})=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
  const client=()=>page.evaluate(()=>window.amplifier.getState().client.id);
+ // Replace a draft as a person does: select all and delete with the keyboard,
+ // then type. `fill` alone selects through the page's selection. The composer
+ // is a ProseMirror editor that writes its stored selection back 20 ms after it
+ // gets focus, and the page focuses it after a chat switch with the caret at
+ // the start. A `fill` that fell on that moment typed in front of the saved
+ // draft. Every replacement also checks its own result before the next step.
+ const replaceDraft=async text=>{await clearComposer(composer);if(text)await composer.fill(text);await expect(composer).toHaveDraft(text)};
+ // The composer holds the selected chat's own draft, in the state and on screen.
+ const showsDraft=async text=>{await expect(composer).toHaveDraft(text);await expect(composer).toHaveText(text)};
  await composer.fill('New chat draft before autosave');const firstClient=await client();
  await page.reload();await expect(composer).toHaveDraft('New chat draft before autosave');assert.notEqual(await client(),firstClient);
  await act('session.create');const first=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
  await act('session.create');const second=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);
- await act('session.select',{id:first});await composer.fill('Draft A before autosave');
- await act('session.select',{id:second});await composer.fill('Draft B before autosave');
+ await act('session.select',{id:first});await showsDraft('New chat draft before autosave');await replaceDraft('Draft A before autosave');
+ await act('session.select',{id:second});await showsDraft('');await replaceDraft('Draft B before autosave');
  await page.reload();await expect(composer).toHaveDraft('Draft B before autosave');await act('session.select',{id:first});await expect(composer).toHaveDraft('Draft A before autosave');
  // Offline pending edits are still recoverable once connectivity returns.
- await context.setOffline(true);await composer.fill('Offline edit retained');await context.setOffline(false);await page.reload();await expect(composer).toHaveDraft('Offline edit retained');
+ await context.setOffline(true);await replaceDraft('Offline edit retained');await context.setOffline(false);await page.reload();await expect(composer).toHaveDraft('Offline edit retained');
  // User clearing text must replace the older saved server draft after reload.
- await composer.fill('');await page.reload();await expect(composer).toHaveDraft('');
+ await replaceDraft('');await page.reload();await expect(composer).toHaveDraft('');
  // Pending and acknowledged sends never resurrect text or run again on reload.
  await page.route('**/api/actions',route=>{const body=route.request().postDataJSON();return body?.action==='view.update'&&body.args?.patch?.draft===''?route.abort('failed'):route.continue()});
  await composer.fill('Send exactly once');await page.getByRole('button',{name:'Send message',exact:true}).click();await page.getByText('Synthetic first response',{exact:true}).waitFor();await page.unroute('**/api/actions');await page.reload();await expect(composer).toHaveDraft('');
