@@ -44,7 +44,8 @@ STATUS_BASELINE = [
     'test_consumer_update_inventory.py::test_channel_health_proves_base_without_qualifying_extensions_or_old_workers',
 ]
 # The shared channel tests occur once in STATUS_TESTS, not in both groups.
-RUNTIME_TESTS = ['test_runtime_preparation.py', 'test_consumer_runtime.py', 'test_execution_suspension.py']
+RUNTIME_TESTS = ['test_runtime_preparation.py', 'test_consumer_runtime.py', 'test_execution_suspension.py',
+                 'test_packaged_execution_suspension.py', 'test_host_children_suspension.py']
 
 
 def save(name, value):
