@@ -798,7 +798,11 @@ def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelle
                      else "python/lib/python3.13/site-packages")
     if descriptor["local_roots"] != [allowed_local] or not (folder / allowed_local).is_dir():
         raise ValueError("Runtime local sources must be the packaged site-packages")
-    return PackagedRuntime(folder, manifest, expected_sha256, tuple(sources), (folder / allowed_local,))
+    runtime = PackagedRuntime(folder, manifest, expected_sha256, tuple(sources), (folder / allowed_local,))
+    # Complete ZIPs need no composition marker. If present, its shape is part
+    # of verified runtime admission, not an optional selector's interpretation.
+    channel_selected(runtime)
+    return runtime
 
 
 @contextmanager

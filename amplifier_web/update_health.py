@@ -298,10 +298,9 @@ def packaged_evidence(manager):
     at refresh, never on each status publication.
     """
     from .consumer_updates import running_runtime
-    from .consumer_runtime import channel_selected
     try:
         runtime = running_runtime(manager.home)
-        if runtime is None or not channel_selected(runtime):
+        if runtime is None:
             return None
         return {'packagedRuntime': {
             'bundleSha256': runtime.sha256,

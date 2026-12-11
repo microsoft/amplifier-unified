@@ -606,8 +606,8 @@ class RuntimeManager:
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Choose executable bytes, independently of custom content readiness.
 
-        A composed release never silently downgrades a provider because a custom
-        behavior is enabled. Content is qualified separately before spawn; an
+        A complete packaged release never silently downgrades a provider because
+        a custom behavior is enabled. Content is qualified separately before spawn; an
         uncaptured executable choice refuses this start. Existing/suspended
         workers keep their original binding.
         Payload verification is once per selected immutable
@@ -622,47 +622,13 @@ class RuntimeManager:
         if not bundle or not checksum:
             raise RuntimeStartupError('The packaged runtime selection is incomplete. Repair this installation before starting a chat.')
         selected = self._load_consumer_runtime(bundle, checksum)
-        from .consumer_runtime import channel_selected
-        channel = channel_selected(selected)
-        if generation and not channel:
-            return None
         if session is not None:
             from .consumer_runtime import ContentRuntimeUnavailable
             if session.get('bundleReplacement') is not None:
-                if channel:
-                    raise ContentRuntimeUnavailable()
-                return None
-            if channel:
-                # Preparation validates the effective plan and admits executable
-                # sources, including per-account provider failures. Raw saved
-                # configuration is not a second executable selection.
-                return selected
-            from .host.config import read_config
-            config = read_config(session['workspace'], home=home,
-                                 session_id=session.get('runtimeSessionId') or session['id'])
-            runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
-            from .session_files import validate_id
-            validate_id(runtime_id)
-            edited_path = Path(home) / 'sessions' / runtime_id / 'configuration.json'
-            edited = None
-            if edited_path.exists():
-                if edited_path.stat().st_size > 1024 * 1024:
-                    return None
-                edited = json.loads(edited_path.read_text())
-                if not isinstance(edited, dict):
-                    return None
-            # A normal AI connection can carry its authored provider source.
-            # Use the bundled interpreter when each such source is explicitly
-            # captured in this release; unknown sources need retained proof.
-            from .consumer_runtime import configuration_references
-            references = configuration_references(selected, config,
-                [session.get('bundle') or config.active_bundle], edited=edited)
-            if references is None:
-                return None
-            for reference in references:
-                # Corruption of an included source is an error, not a reason
-                # to resolve a fresh copy or quietly contact a package index.
-                selected.admit(reference, base_path=config.workspace)
+                raise ContentRuntimeUnavailable()
+        # Preparation validates the effective plan and admits executable
+        # sources, including per-account provider failures. Raw saved
+        # configuration is not a second executable selection.
         return selected
 
     def _consumer_content(self, runtime, home, session, *, check_cancelled):
@@ -685,7 +651,7 @@ class RuntimeManager:
         home = Path(home or self.home or os.environ.get("AMPLIFIER_WEB_HOME", Path.home() / ".amplifier-unified"))
         generation = active_release(home).get("current") if release is _CURRENT_GENERATION else release
         if packaged is _CURRENT_GENERATION:
-            # Fresh probes follow the installed channel package. An explicitly
+            # Fresh probes follow the installed package. An explicitly
             # selected component generation keeps its qualified interpreter.
             packaged = (self._consumer_runtime(generation, home=home)
                         if release is _CURRENT_GENERATION or not generation else None)
@@ -877,11 +843,9 @@ class RuntimeManager:
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
                     if packaged_runtime is not None:
-                        from .consumer_runtime import channel_selected
-                        if channel_selected(packaged_runtime):
-                            from .consumer_updates import _preparation_file_work
-                            packaged_runtime = await _preparation_file_work(
-                                self._consumer_content, packaged_runtime, home, session)
+                        from .consumer_updates import _preparation_file_work
+                        packaged_runtime = await _preparation_file_work(
+                            self._consumer_content, packaged_runtime, home, session)
                 if packaged_runtime is not None:
                     # The installed package has its own exact lifetime binding;
                     # it never borrows the older component generation's receipt.
@@ -892,9 +856,8 @@ class RuntimeManager:
                     from .consumer_runtime import PrebuiltRuntimeUnavailable
                     bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
                     checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
-                    # _consumer_runtime above already verified this selection.
-                    # Complete older ZIPs share the no-online-preparation rule;
-                    # only their selection/inventory policy remains distinct.
+                    # A claimed package must never permit online preparation,
+                    # even if the selection changes during this admission.
                     prebuilt = bool(bundle and checksum)
                     setup_started = time.monotonic()
                     async def preparation_progress(detail):
@@ -1075,9 +1038,8 @@ class RuntimeManager:
                "detail": "Preparing the pinned Amplifier runtime. First use may install dependencies."}
         self.workers[sid] = row
         if packaged_runtime is not None:
-            from .consumer_runtime import channel_selected
-            if channel_selected(packaged_runtime):
-                row['channel_runtime'] = packaged_runtime.sha256
+            # Retain the existing witness field for both complete payload formats.
+            row['channel_runtime'] = packaged_runtime.sha256
         if windows_owner is not None:
             row['windows_owner'] = windows_owner
         if session.get('bundleReplacement', {}).get('deferred'):

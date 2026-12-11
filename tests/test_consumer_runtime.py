@@ -143,6 +143,19 @@ def test_source_binding_rejects_escaping_or_ambiguous_subdirectories(suffix):
         source_identity("git+https://github.com/example/repo@main#subdirectory=" + suffix)
 
 
+@pytest.mark.parametrize("marker", [None, {}, {"schemaVersion": 1}, "unverified", {
+    "schemaVersion": 1, "kind": "amplifier-composed-payload", "runtimeInputSha256": "not-a-digest"}])
+def test_complete_runtime_reader_rejects_any_malformed_present_composition(tmp_path, marker):
+    payload, _ = bundle(tmp_path)
+    manifest = json.loads((payload / "bundle.json").read_bytes())
+    assert "composition" not in manifest
+    manifest["composition"] = marker
+    (payload / "bundle.json").write_text(json.dumps(manifest))
+    # The checksum matches: the verified reader must validate the marker itself.
+    with pytest.raises(ValueError, match="composition record"):
+        load_runtime(payload, expected_sha256=manifest_digest(payload))
+
+
 def test_authored_unversioned_selector_needs_its_own_exact_commit_binding(tmp_path):
     from amplifier_foundation.sources.policy import SourceResolutionDenied
     payload, uri = bundle(tmp_path, unversioned=True)
