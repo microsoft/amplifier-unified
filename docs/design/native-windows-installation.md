@@ -5965,6 +5965,15 @@ running host, saved channel and original receipt. No composed provenance is
 manufactured. An existing native release-order floor refuses an unsequenced
 different-native replacement; ordinary full Repair remains a separate operation.
 
+The retained-host Inno producer may explicitly select a different, clean application
+checkout to correct a private candidate without materializing its runtime again.
+It binds the original candidate's runtime archive and input closure, builds only
+the selected application with the ordinary offline build owners, and uses the
+canonical composition and sealing checks before compiling either native wrapper.
+Its receipt keeps producer, application and original runtime sources separate;
+the original outcome and worker evidence remain unchanged. Local recipe metadata
+is unpublished and grants no channel selection or installed qualification.
+
 The installed Windows owner copies the client into `bin/desktop` during its saved
 finish operation and binds its identity in `unified-setup-complete.json`. Existing
 `bin` ownership supplies uninstall and after-exit cleanup. Client preferences,

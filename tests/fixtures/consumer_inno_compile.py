@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from urllib.request import urlopen
 
@@ -585,14 +586,150 @@ def verify_bootstrap_source(host, *, github=None):
     return bindings
 
 
+def application_checkout_identity(checkout, source, version):
+    """Keep a corrected application separate from the fixture and old runtime."""
+    if not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source):
+        raise ValueError('Select the exact corrected application source.')
+    checkout = Path(checkout)
+    if checkout.is_symlink() or not checkout.is_dir():
+        raise ValueError('Use the selected clean application checkout.')
+    repository = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=checkout, text=True).strip()
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
+    dirty = subprocess.check_output(['git', 'status', '--porcelain'], cwd=checkout, text=True)
+    if (Path(repository).resolve() != checkout.resolve() or head != source or dirty
+            or tomllib.loads((checkout / 'pyproject.toml').read_text())['project']['version'] != version):
+        raise ValueError('The corrected application checkout/source/version changed.')
+    return checkout.resolve()
+
+
+def recompose_retained_application(folder, original, application_checkout, application_source, work, evidence):
+    """Compose a new small application with the exact original runtime, offline."""
+    from amplifier_web.consumer_bundles import _object, _regular
+    from consumer_release_handoff import MAX_ARTIFACT, UNIFIED
+    folder, work, evidence = Path(folder), Path(work), Path(evidence)
+    old = original['host']
+    checkout = application_checkout_identity(application_checkout, application_source, old['version'])
+
+    def read(path):
+        if _regular(path).st_size > 64 * 1024:
+            raise ValueError('The retained composition receipt is too large.')
+        return json.loads(path.read_bytes(), object_pairs_hook=_object)
+
+    candidate_path = folder / 'candidate.json'
+    candidate = read(candidate_path)
+    selected = read(folder / 'composition' / 'inputs.json')
+    if (digest(candidate_path) != original['candidateSha256']
+            or candidate.get('source') != old['source']
+            or candidate.get('version') != old['version'] or candidate.get('target') != old['target']
+            or not isinstance(selected, dict)
+            or set(selected) != {'application', 'runtime', 'completeManifestSha256'}
+            or candidate.get('composition') != selected
+            or selected['completeManifestSha256'] != old['manifestSha256']):
+        raise ValueError('The retained runtime is not bound to its original candidate.')
+    runtime = selected['runtime']
+    if (not isinstance(runtime, dict) or set(runtime) != {'name', 'sha256', 'size', 'inputSha256'}
+            or runtime['name'] != f'amplifier-runtime-{old["version"]}-{old["target"]}.zip'
+            or type(runtime['size']) is not int or not 0 < runtime['size'] <= MAX_ARTIFACT
+            or any(not isinstance(runtime[key], str) or not re.fullmatch('[a-f0-9]{64}', runtime[key])
+                   for key in ('sha256', 'inputSha256'))):
+        raise ValueError('Select the exact original runtime archive and input closure.')
+    runtime_path = folder / 'composition' / runtime['name']
+    if _regular(runtime_path).st_size != runtime['size'] or digest(runtime_path) != runtime['sha256']:
+        raise ValueError('The retained runtime archive changed.')
+    work.mkdir(parents=True, exist_ok=False)
+    evidence.mkdir(parents=True, exist_ok=False)
+    proof = {'schemaVersion': 1, 'status': 'preparing', 'applicationSource': application_source,
+             'runtimeOriginal': {'source': old['source'], 'runId': original['runId'],
+                                 'attempt': original['attempt'], 'candidateSha256': original['candidateSha256'],
+                                 'originalConclusion': original['originalConclusion'], **runtime},
+             'runtimeRebuilt': False, 'published': False, 'sequenceScope': 'private-local-only',
+             'nativeInstallQualified': False, 'commands': []}
+    environment = {key: value for key, value in os.environ.items()
+                   if key.upper() not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
+    environment.update(UV_OFFLINE='1', UV_PYTHON_DOWNLOADS='never')
+
+    def command(name, arguments, *, result=False):
+        log = evidence / (name + '.log')
+        row = {'name': name, 'arguments': list(map(str, arguments))}
+        proof['commands'].append(row)
+        started = time.monotonic()
+        try:
+            with log.open('x', encoding='utf-8') as stream:
+                completed = subprocess.run(row['arguments'], cwd=checkout, env=environment,
+                                           stdout=stream, stderr=subprocess.STDOUT, timeout=900, check=True)
+            row['exitCode'] = completed.returncode
+        finally:
+            row['elapsedSeconds'] = round(time.monotonic() - started, 3)
+            if log.exists():
+                row['log'] = {'name': log.name, 'sha256': digest(log), 'size': log.stat().st_size}
+        if result:
+            if log.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError('The composition result exceeds its finite log bound.')
+            return json.loads(log.read_text(encoding='utf-8').splitlines()[-1], object_pairs_hook=_object)
+
+    try:
+        python = [sys.executable, '-I', '-B']
+        release = python + [checkout / 'scripts/release.py']
+        version, target = old['version'], old['target']
+        distribution = work / 'dist'
+        command('stage-source', release + ['stage-source', '--repository', UNIFIED,
+                                          '--revision', application_source, '--version', version])
+        uv = shutil.which('uv')
+        if not uv:
+            raise ValueError('The existing application build tool is unavailable.')
+        command('build', [uv, 'build', '--offline', '--no-build-isolation', '--no-python-downloads',
+                          '--python', sys.executable, '--out-dir', distribution])
+        command('verify', release + ['verify', '--repository', UNIFIED, '--revision', application_source,
+                                     '--version', version, '--dist', distribution])
+        application = distribution / f'amplifier-application-{version}.zip'
+        composition = python + [checkout / 'scripts/package_consumer_composition.py']
+        prefix = f'https://github.com/{UNIFIED}/releases/download/v{version}/'
+        prepared = command('release', composition + ['release', '--application', application,
+            '--runtime', runtime_path, '--runtime-input-sha256', runtime['inputSha256'],
+            '--application-url', prefix + application.name, '--runtime-url', prefix + runtime['name'],
+            '--manifest-url', prefix + f'amplifier-unified-{version}-{target}.manifest.json',
+            '--sequence', '1', '--output', work / 'composition'], result=True)
+        if (prepared.get('revision') != application_source or prepared.get('version') != version
+                or prepared.get('target') != target or prepared.get('runtimeRebuilt') is not False):
+            raise ValueError('The corrected composition changed its selected inputs.')
+        command('compose', composition + ['compose', '--application', application, '--runtime', runtime_path,
+            '--manifest', prepared['manifest']['path'], '--recipe', prepared['recipe']['path'],
+            '--output', work / 'host'])
+        sealed = command('seal', python + [checkout / 'scripts/package_consumer_archive.py',
+            '--host', work / 'host', '--manifest-sha256', prepared['manifest']['sha256'],
+            '--target', target, '--output', work / 'archive'], result=True)
+        arguments, host = complete_host_inputs_value(sealed)
+        if (host['source'] != application_source or host['version'] != version or host['target'] != target
+                or host['manifestSha256'] != prepared['manifest']['sha256']):
+            raise ValueError('The corrected sealed host differs from its selected application.')
+        application_checkout_identity(checkout, application_source, version)
+        for path in (Path(sealed['manifest']), Path(prepared['recipe']['path']), distribution / 'SHA256SUMS'):
+            shutil.copyfile(path, evidence / path.name)
+        proof.update(status='prepared', host=host, composition=prepared,
+                     application={'name': application.name, 'sha256': digest(application),
+                                  'size': application.stat().st_size})
+        return arguments, host, proof
+    finally:
+        if proof['status'] == 'preparing':
+            proof['status'] = 'failed'
+        with (evidence / 'recomposition.json').open('x', encoding='utf-8') as stream:
+            json.dump(proof, stream, sort_keys=True)
+            stream.write('\n')
+
+
 def complete_host_inputs(path):
     """Read this job's candidate; the composer verifies its full ZIP inventory."""
     from amplifier_web.consumer_bundles import _object, _regular
-    from consumer_release_handoff import SOURCE
     path = Path(path)
     if _regular(path).st_size > 64 * 1024:
         raise ValueError('Choose the finite local host candidate receipt.')
     candidate = json.loads(path.read_bytes(), object_pairs_hook=_object)
+    return complete_host_inputs_value(candidate)
+
+
+def complete_host_inputs_value(candidate):
+    from amplifier_web.consumer_bundles import _regular
+    from consumer_release_handoff import SOURCE
     if (not isinstance(candidate, dict) or candidate.get('target') not in {'windows-x86_64', 'windows-aarch64'}
             or not isinstance(candidate.get('source'), str) or not SOURCE.fullmatch(candidate['source'])
             or not isinstance(candidate.get('version'), str) or not candidate['version']
@@ -645,7 +782,8 @@ def retain_originals(output, archive, bootstrap, compiled, *, host=None):
     return retained
 
 
-def run(compiler, receipt, output, *, native=None, complete_host=None, retained_host=None, baseline_client=None):
+def run(compiler, receipt, output, *, native=None, complete_host=None, retained_host=None, baseline_client=None,
+        application_source=None, application_checkout=None):
     if (sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'):
         raise ValueError('This source compilation check requires a disposable hosted Windows runner.')
@@ -656,10 +794,15 @@ def run(compiler, receipt, output, *, native=None, complete_host=None, retained_
         raise ValueError('Choose either the same-job host or one retained original host.')
     if baseline_client is not None and retained_host is None:
         raise ValueError('An optional baseline client requires the same retained host composition.')
+    if ((application_source is None) != (application_checkout is None)
+            or application_source is not None and retained_host is None):
+        raise ValueError('A corrected application needs its exact checkout and a retained runtime original.')
     if (complete_host is not None or retained_host is not None) and not native:
         raise ValueError('Complete composition requires the selected original native app and offline WebView2.')
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
+    if application_source is not None:
+        application_checkout = application_checkout_identity(application_checkout, application_source, version)
     result = {'schemaVersion': 1, 'source': source, 'version': version,
               'compilerSha256': digest(compiler), 'compiled': [],
               'setupExecuted': False, 'nativeInstallQualified': False, 'ok': False}
@@ -679,7 +822,14 @@ def run(compiler, receipt, output, *, native=None, complete_host=None, retained_
                 if retained_host is not None:
                     host_arguments, host, original = retained_host_inputs(retained_host, work)
                     result['retainedHost'] = original
-                    result['bootstrapInputs'] = verify_bootstrap_source(host)
+                    if application_source is not None:
+                        host_arguments, host, corrected = recompose_retained_application(
+                            host_arguments['host_archive'].parent.parent, original,
+                            application_checkout, application_source, work / 'corrected-application',
+                            receipt.with_name(receipt.stem + '-recomposition'))
+                        result['applicationRecomposition'] = corrected
+                    else:
+                        result['bootstrapInputs'] = verify_bootstrap_source(host)
                     bootstrap_source, bootstrap_version = host['source'], host['version']
                 else:
                     host_arguments, host = complete_host_inputs(complete_host)
@@ -692,7 +842,8 @@ def run(compiler, receipt, output, *, native=None, complete_host=None, retained_
                 arguments.update(host_arguments)
                 targets = (target,)
                 archive = work / 'amplifier-unified-bootstrap.pyz'
-                bootstrap = build(archive, version=bootstrap_version, source=bootstrap_source)
+                bootstrap = build(archive, version=bootstrap_version, source=bootstrap_source,
+                                  **({'root': application_checkout} if application_source is not None else {}))
                 result['bootstrapSource'] = bootstrap_source
                 result['version'] = bootstrap_version
                 # Cross-repository acquisition is over; do not pass its token to
@@ -777,9 +928,12 @@ if __name__ == '__main__':
     parser.add_argument('--complete-host', type=Path, help='Same-job sealed candidate.json; native inputs select the client and offline WebView2')
     parser.add_argument('--retained-host', help='Exact original sealed-host scope selection JSON; no host materialization')
     parser.add_argument('--baseline-client', help='Optional exact baseline client original for the same retained host')
+    parser.add_argument('--application-source', help='Exact corrected application source; reuse only the retained runtime')
+    parser.add_argument('--application-checkout', type=Path, help='Clean checkout of that exact corrected application')
     args = parser.parse_args()
     if args.native_path_probe:
-        if not args.native or args.compiler or args.output or args.complete_host or args.retained_host or args.baseline_client:
+        if (not args.native or args.compiler or args.output or args.complete_host or args.retained_host
+                or args.baseline_client or args.application_source or args.application_checkout):
             parser.error('Source-path mode requires only --native-inputs and --receipt.')
         raise SystemExit(0 if run_source_path_probe(args.receipt, args.native)['ok'] else 1)
     if not args.compiler or not args.output:
@@ -788,7 +942,11 @@ if __name__ == '__main__':
         parser.error('Choose only one complete host input.')
     if args.baseline_client and not args.retained_host:
         parser.error('Baseline composition requires --retained-host.')
+    if (bool(args.application_source) != (args.application_checkout is not None)
+            or args.application_source and not args.retained_host):
+        parser.error('Corrected application composition requires its exact source, checkout and --retained-host.')
     if (args.complete_host or args.retained_host) and not args.native:
         parser.error('Complete composition requires --native-inputs.')
     run(args.compiler, args.receipt, args.output, native=args.native,
-        complete_host=args.complete_host, retained_host=args.retained_host, baseline_client=args.baseline_client)
+        complete_host=args.complete_host, retained_host=args.retained_host, baseline_client=args.baseline_client,
+        application_source=args.application_source, application_checkout=args.application_checkout)

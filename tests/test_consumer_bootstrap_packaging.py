@@ -1562,8 +1562,194 @@ def test_retained_bootstrap_source_refuses_false_original_stamp(changed):
         fixture.verify_bootstrap_source(host, github=github)
 
 
+def recomposition_inputs(tmp_path, monkeypatch):
+    """Small original runtime; mock only source lookup and command execution."""
+    from amplifier_web import consumer_composition as composition
+    from scripts.package_consumer_archive import seal
+    from scripts.package_consumer_composition import release
+    from tests.test_consumer_composition import application, selected
+    fixture = inno_fixture()
+    original_root = tmp_path / 'original'; original_root.mkdir()
+    app, runtime, _, _, host_tree, manifest = selected(original_root, target='windows-x86_64')
+    sealed = seal(host_tree, original_root / 'archive',
+                  expected_sha256=shared.digest(host_tree / 'bundle.json'), target=manifest['target'])
+    originals = original_root / 'composition'; originals.mkdir()
+    runtime = runtime.rename(originals / 'amplifier-runtime-1.0.0-windows-x86_64.zip')
+    _, descriptor = composition._read_runtime_manifest(runtime)
+    inputs = {'application': {'name': app.name, 'sha256': shared.digest(app), 'size': app.stat().st_size},
+        'runtime': {'name': runtime.name, 'sha256': shared.digest(runtime), 'size': runtime.stat().st_size,
+                    'inputSha256': descriptor['composition']['inputSha256']},
+        'completeManifestSha256': sealed['manifestSha256']}
+    candidate = {**sealed, 'composition': inputs}
+    candidate_path = original_root / 'candidate.json'
+    inputs_path = originals / 'inputs.json'
+    host = {key: sealed[key] for key in ('source', 'version', 'target', 'sha256', 'manifestSha256')}
+    original = {'host': host, 'source': host['source'], 'runId': '101', 'attempt': 1,
+                'originalConclusion': 'failure'}
+    def bind():
+        candidate_path.write_text(json.dumps(candidate))
+        inputs_path.write_text(json.dumps(inputs))
+        original['candidateSha256'] = shared.digest(candidate_path)
+    bind()
+    checkout = tmp_path / 'application'; (checkout / 'scripts').mkdir(parents=True)
+    (checkout / 'pyproject.toml').write_text('[project]\nversion="1.0.0"\n')
+    for name in ('release.py', 'package_consumer_composition.py', 'package_consumer_archive.py'):
+        (checkout / 'scripts' / name).write_text('# Synthetic command path; never executed.\n')
+    source = '9' * 40
+    case = SimpleNamespace(fixture=fixture, folder=original_root, original=original, inputs=inputs,
+        candidate=candidate, candidate_path=candidate_path, inputs_path=inputs_path, runtime=runtime,
+        checkout=checkout, repository=checkout, source=source, head=source, dirty='', work=tmp_path / 'recomposed',
+        evidence=tmp_path / 'evidence', bind=bind, calls=[], git_reads=[], requires=('worker==2.0.0',))
+    def git(command, *, cwd, text):
+        assert Path(cwd) == checkout and text is True
+        case.git_reads.append(command)
+        if command == ['git', 'rev-parse', '--show-toplevel']:
+            return str(case.repository) + '\n'
+        if command == ['git', 'rev-parse', 'HEAD']:
+            return case.head + '\n'
+        assert command == ['git', 'status', '--porcelain']
+        return case.dirty
+    monkeypatch.setattr(fixture.subprocess, 'check_output', git)
+    monkeypatch.setattr(fixture.shutil, 'which', lambda name: '/existing/uv' if name == 'uv' else None)
+    monkeypatch.setenv('GH_TOKEN', 'private-artifact-token')
+    monkeypatch.setenv('GITHUB_TOKEN', 'private-workflow-token')
+    def execute(command, **kwargs):
+        assert Path(kwargs['cwd']) == checkout
+        assert kwargs['check'] is True and kwargs['timeout'] == 900
+        assert kwargs['stderr'] == subprocess.STDOUT
+        assert not {'GH_TOKEN', 'GITHUB_TOKEN'} & kwargs['env'].keys()
+        assert kwargs['env']['UV_OFFLINE'] == '1' and kwargs['env']['UV_PYTHON_DOWNLOADS'] == 'never'
+        command = list(map(str, command)); case.calls.append(command)
+        def option(name):
+            return command[command.index('--' + name) + 1]
+        if command[0] == '/existing/uv':
+            assert command[1:5] == ['build', '--offline', '--no-build-isolation', '--no-python-downloads']
+            assert option('python') == sys.executable
+            distribution = Path(option('out-dir')); distribution.mkdir()
+            packed, _ = application(distribution, revision=source, requires=case.requires)
+            packed.rename(distribution / 'amplifier-application-1.0.0.zip')
+            (distribution / 'SHA256SUMS').write_text('Synthetic build receipt.\n')
+            value = {'built': True}
+        else:
+            assert command[:3] == [sys.executable, '-I', '-B']
+            script = Path(command[3]); assert script.parent == checkout / 'scripts'
+            if script.name == 'release.py':
+                assert command[4] in {'stage-source', 'verify'}
+                assert option('revision') == source and option('version') == '1.0.0'
+                assert option('repository') == 'microsoft/amplifier-unified'
+                value = {'checked': True}
+            elif script.name == 'package_consumer_composition.py' and command[4] == 'release':
+                value = release(Path(option('application')), Path(option('runtime')), Path(option('output')),
+                    application_url=option('application-url'), runtime_url=option('runtime-url'),
+                    manifest_url=option('manifest-url'), runtime_input_sha256=option('runtime-input-sha256'),
+                    sequence=int(option('sequence')))
+            elif script.name == 'package_consumer_composition.py' and command[4] == 'compose':
+                value = composition.compose(Path(option('application')), Path(option('runtime')),
+                    Path(option('manifest')), Path(option('output')),
+                    recipe=json.loads(Path(option('recipe')).read_bytes()))
+            else:
+                assert script.name == 'package_consumer_archive.py'
+                value = seal(Path(option('host')), Path(option('output')),
+                    expected_sha256=option('manifest-sha256'), target=option('target'))
+        kwargs['stdout'].write('Finite command progress.\n' + json.dumps(value) + '\n')
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(fixture.subprocess, 'run', execute)
+    return case
+
+
+def test_retained_runtime_recomposition_binds_new_application_and_keeps_original_failure(tmp_path, monkeypatch):
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    before = {path: path.read_bytes() for path in case.folder.rglob('*') if path.is_file()}
+    arguments, host, proof = case.fixture.recompose_retained_application(case.folder, case.original,
+        case.checkout, case.source, case.work, case.evidence)
+    assert host['source'] == proof['applicationSource'] == case.source
+    assert host['version'] == '1.0.0' and host['target'] == 'windows-x86_64'
+    assert host['sha256'] == shared.digest(arguments['host_archive']) == arguments['host_archive_sha256']
+    assert host['manifestSha256'] == arguments['host_manifest_sha256']
+    assert proof['runtimeOriginal'] == {'source': 'a' * 40, 'runId': '101', 'attempt': 1,
+        'candidateSha256': case.original['candidateSha256'], 'originalConclusion': 'failure',
+        **case.inputs['runtime']}
+    assert proof['status'] == 'prepared' and proof['sequenceScope'] == 'private-local-only'
+    assert proof['runtimeRebuilt'] is proof['published'] is proof['nativeInstallQualified'] is False
+    assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release', 'compose', 'seal']
+    assert len(case.calls) == 6 and len(case.git_reads) == 6
+    assert json.loads((case.evidence / 'recomposition.json').read_bytes()) == proof
+    for row in proof['commands']:
+        assert row['exitCode'] == 0 and row['elapsedSeconds'] >= 0
+        assert shared.digest(case.evidence / row['log']['name']) == row['log']['sha256']
+    assert {path: path.read_bytes() for path in before} == before
+    assert case.original['originalConclusion'] == 'failure'
+    assert not any('materializ' in argument for command in case.calls for argument in command)
+
+
+@pytest.mark.parametrize('changed', ['source-shape', 'source-head', 'nested-checkout', 'dirty', 'version',
+    'candidate-digest', 'candidate-source', 'candidate-version', 'candidate-target',
+    'inputs-mismatch', 'original-manifest', 'runtime-name', 'runtime-size', 'runtime-hash', 'runtime-input-shape'])
+def test_retained_runtime_recomposition_refuses_unbound_source_or_original_before_build(tmp_path, monkeypatch, changed):
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    if changed == 'source-shape': case.source = 'HEAD'
+    elif changed == 'source-head': case.head = '8' * 40
+    elif changed == 'nested-checkout': case.repository = case.checkout.parent
+    elif changed == 'dirty': case.dirty = ' M amplifier_web/consumer_online_windows.py\n'
+    elif changed == 'version': (case.checkout / 'pyproject.toml').write_text('[project]\nversion="1.0.1"\n')
+    elif changed == 'candidate-digest': case.original['candidateSha256'] = '0' * 64
+    elif changed == 'candidate-source': case.candidate['source'] = '7' * 40; case.bind()
+    elif changed == 'candidate-version': case.candidate['version'] = '1.0.1'; case.bind()
+    elif changed == 'candidate-target': case.candidate['target'] = 'windows-aarch64'; case.bind()
+    elif changed == 'inputs-mismatch': case.inputs_path.write_text('{}')
+    elif changed == 'original-manifest': case.inputs['completeManifestSha256'] = '0' * 64; case.bind()
+    elif changed == 'runtime-name': case.inputs['runtime']['name'] = '../outside.zip'; case.bind()
+    elif changed == 'runtime-size': case.inputs['runtime']['size'] += 1; case.bind()
+    elif changed == 'runtime-hash': case.inputs['runtime']['sha256'] = '0' * 64; case.bind()
+    else: case.inputs['runtime']['inputSha256'] = 'unknown'; case.bind()
+    before = {path: path.read_bytes() for path in case.folder.rglob('*') if path.is_file()}
+    with pytest.raises(ValueError):
+        case.fixture.recompose_retained_application(case.folder, case.original,
+            case.checkout, case.source, case.work, case.evidence)
+    assert case.calls == [] and not case.work.exists() and not case.evidence.exists()
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize('changed', ['runtime-closure', 'application-contract'])
+def test_retained_runtime_recomposition_stops_before_payload_on_incompatible_inputs(tmp_path, monkeypatch, changed):
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    if changed == 'runtime-closure':
+        case.inputs['runtime']['inputSha256'] = '0' * 64; case.bind()
+    else:
+        case.requires = ('worker==3.0.0',)
+    before = {path: path.read_bytes() for path in case.folder.rglob('*') if path.is_file()}
+    with pytest.raises(ValueError):
+        case.fixture.recompose_retained_application(case.folder, case.original,
+            case.checkout, case.source, case.work, case.evidence)
+    proof = json.loads((case.evidence / 'recomposition.json').read_bytes())
+    assert proof['status'] == 'failed' and proof['runtimeRebuilt'] is False
+    assert proof['runtimeOriginal']['originalConclusion'] == 'failure'
+    assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release']
+    assert not (case.work / 'host').exists() and not (case.work / 'archive').exists()
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_retained_runtime_recomposition_rechecks_application_before_accepting_output(tmp_path, monkeypatch):
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    execute = case.fixture.subprocess.run
+    def source_changes(command, **kwargs):
+        result = execute(command, **kwargs)
+        if any(str(item).endswith('/scripts/package_consumer_archive.py') for item in command):
+            case.head = '8' * 40
+        return result
+    monkeypatch.setattr(case.fixture.subprocess, 'run', source_changes)
+    with pytest.raises(ValueError, match='checkout/source/version changed'):
+        case.fixture.recompose_retained_application(case.folder, case.original,
+            case.checkout, case.source, case.work, case.evidence)
+    proof = json.loads((case.evidence / 'recomposition.json').read_bytes())
+    assert proof['status'] == 'failed' and 'host' not in proof
+    assert proof['commands'][-1]['name'] == 'seal' and proof['commands'][-1]['exitCode'] == 0
+    assert case.original['originalConclusion'] == proof['runtimeOriginal']['originalConclusion'] == 'failure'
+
+
 @pytest.mark.parametrize('baseline', ['absent', 'success', 'refused'])
-def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identity(tmp_path, monkeypatch, baseline):
+@pytest.mark.parametrize('recompose', [False, True])
+def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identity(tmp_path, monkeypatch, baseline, recompose):
     import tomllib
     fixture = inno_fixture()
     version = tomllib.loads((shared.ROOT / 'pyproject.toml').read_text())['project']['version']
@@ -1572,6 +1758,31 @@ def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identi
     _, source_github = retained_bootstrap_source_github(original.candidate)
     original_candidate = original.candidate_path.read_bytes()
     original_archive = original.archive.read_bytes()
+    application_source = '9' * 40 if recompose else original.chosen['source']
+    composed_hosts = []
+    if recompose:
+        def application_identity(checkout, source, selected_version):
+            assert checkout == shared.ROOT and source == application_source and selected_version == version
+            return checkout
+        monkeypatch.setattr(fixture, 'application_checkout_identity', application_identity)
+        def recompose_application(folder, proof, application_checkout, selected_source, work, evidence):
+            from scripts.package_consumer_archive import seal
+            from tests.test_windows_packaged_host import payload
+            assert (folder / 'candidate.json').read_bytes() == original_candidate
+            assert proof['host']['source'] == original.chosen['source']
+            assert proof['originalConclusion'] == 'failure'
+            assert application_checkout == shared.ROOT
+            assert selected_source == application_source
+            root = work / 'corrected-host'
+            delivery = payload(root, version, application_source, target=selected['target'])
+            sealed = seal(root, work / 'corrected-archive',
+                          expected_sha256=delivery['manifestSha256'], target=selected['target'])
+            host = {key: sealed[key] for key in ('source', 'version', 'target', 'sha256', 'manifestSha256')}
+            composed_hosts.append(host)
+            return ({'host_archive': Path(sealed['archive']), 'host_archive_sha256': host['sha256'],
+                     'host_manifest_sha256': host['manifestSha256']}, host,
+                    {'applicationSource': application_source, 'runtimeRebuilt': False})
+        monkeypatch.setattr(fixture, 'recompose_retained_application', recompose_application)
     baseline_client = None
     if baseline != 'absent':
         baseline_root = tmp_path / 'baseline-original'
@@ -1626,7 +1837,7 @@ def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identi
         # Verify the actual graph and full original ZIP. Only compiler execution
         # is replaced; no interpreter or code from the payload is executed.
         result = inno.compose(**{**kwargs, 'compiler': None})
-        assert result['source'] == original.chosen['source']
+        assert result['source'] == application_source
         assert not {'GH_TOKEN', 'GITHUB_TOKEN'} & fixture.os.environ.keys()
         executable = Path(kwargs['output']) / f"AmplifierSetup-{version}-windows-x86_64.exe"
         executable.write_bytes(b'MZ retained composition ' + result['desktop']['source'].encode())
@@ -1635,6 +1846,8 @@ def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identi
     monkeypatch.setattr(fixture, 'compose', compile)
     receipt, output = tmp_path / 'composition.json', tmp_path / 'retained'
     arguments = {'native': json.dumps(selected), 'retained_host': json.dumps(original.chosen)}
+    if recompose:
+        arguments.update(application_source=application_source, application_checkout=shared.ROOT)
     if baseline_client is not None:
         arguments['baseline_client'] = json.dumps(baseline_client)
     if baseline == 'refused':
@@ -1645,16 +1858,22 @@ def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identi
     else:
         result = fixture.run(compiler, receipt, output, **arguments)
         assert result['ok'] is True
-    assert result['source'] == 'c' * 40 and result['bootstrapSource'] == original.chosen['source']
+    assert result['source'] == 'c' * 40 and result['bootstrapSource'] == application_source
     assert result['version'] == original.chosen['version']
     assert result['retainedHost']['scope'] == 'sealed-host-only'
     assert result['retainedHost']['originalConclusion'] == 'failure'
     assert original.run['conclusion'] == 'failure'
     assert result['setupExecuted'] is result['nativeInstallQualified'] is False
     bootstrap = json.loads((output / 'bootstrap-receipt.json').read_bytes())
-    assert bootstrap['source'] == original.chosen['source'] and bootstrap['version'] == version
+    assert bootstrap['source'] == application_source and bootstrap['version'] == version
     compiled = json.loads((output / 'windows-x86_64-receipt.json').read_bytes())
-    assert compiled['host']['sha256'] == original.chosen['archiveSha256']
+    if recompose:
+        assert len(composed_hosts) == 1
+        assert result['applicationRecomposition'] == {'applicationSource': application_source, 'runtimeRebuilt': False}
+        assert compiled['host'] == composed_hosts[0]
+        assert compiled['host']['sha256'] != original.chosen['archiveSha256']
+    else:
+        assert compiled['host']['sha256'] == original.chosen['archiveSha256']
     assert compiled['desktop']['source'] == selected['client']['source']
     assert shared.digest(output / Path(compiled['file']).name) == compiled['sha256']
     assert calls.count('host-download') == calls.count('download') == calls.count('signature') == 1
@@ -1687,10 +1906,18 @@ def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencie
     assert 'python -I -B tests/fixtures/consumer_inno_compile.py' in step['run']
     assert 'python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler' in step['run']
     assert 'GH_TOKEN' not in workflow.get('env', {}) and 'GH_TOKEN' not in job.get('env', {})
-    graph_reader = [item for item in job['steps'] if 'pip install' in item.get('run', '')]
+    graph_reader = [item for item in job['steps'] if "pip install 'packaging==" in item.get('run', '')]
     assert len(graph_reader) == 1
     assert graph_reader[0]['if'] == "inputs.retained_host != ''"
     assert re.search(r"pip install ['\"]packaging==[0-9.]+['\"]", graph_reader[0]['run'])
+    application_builder = [item for item in job['steps'] if "pip install 'hatchling==" in item.get('run', '')]
+    assert len(application_builder) == 1 and application_builder[0]['if'] == "inputs.application_source != ''"
+    assert "hatchling==1.32.4" in application_builder[0]['run']
+    assert step['env']['INNO_APPLICATION_SOURCE'] == '${{ inputs.application_source }}'
+    assert "@('--application-source', $env:INNO_APPLICATION_SOURCE, '--application-checkout'," in step['run']
+    assert any(item.get('with', {}).get('path') == '.ci/retained-runtime-application'
+               and item['with']['ref'] == '${{ inputs.application_source }}'
+               and item['with']['persist-credentials'] == 'false' for item in job['steps'])
     for name, other in workflow['jobs'].items():
         if name != 'online-bootstrap':
             assert "inputs.retained_host == ''" in other['if']
@@ -1706,6 +1933,25 @@ def test_retained_host_cli_refuses_mixed_or_incomplete_modes(tmp_path, mode):
         arguments += ['--compiler', 'must-not-run.exe', '--output', str(tmp_path / 'output')]
         if mode == 'same-job':
             arguments += ['--complete-host', 'must-not-read.json', '--native-inputs', '{}']
+    result = subprocess.run([sys.executable, '-I', '-S', '-B', str(fixture), *arguments],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('mode', ['source-only', 'checkout-only', 'missing-host', 'same-job', 'source-probe'])
+def test_recomposition_cli_requires_paired_source_checkout_and_retained_original(tmp_path, mode):
+    fixture = Path(__file__).with_name('fixtures') / 'consumer_inno_compile.py'
+    arguments = ['--compiler', 'must-not-run.exe', '--output', str(tmp_path / 'output'),
+                 '--receipt', str(tmp_path / 'result.json'), '--native-inputs', '{}']
+    if mode != 'checkout-only':
+        arguments += ['--application-source', '9' * 40]
+    if mode != 'source-only':
+        arguments += ['--application-checkout', str(tmp_path / 'must-not-read')]
+    if mode in {'source-only', 'checkout-only', 'source-probe'}:
+        arguments += ['--retained-host', '{}']
+    if mode == 'same-job': arguments += ['--complete-host', 'must-not-read.json']
+    if mode == 'source-probe': arguments += ['--native-path-probe']
     result = subprocess.run([sys.executable, '-I', '-S', '-B', str(fixture), *arguments],
         cwd=tmp_path, capture_output=True, text=True, timeout=20)
     assert result.returncode == 2

@@ -24,6 +24,10 @@ on:
         description: Optional exact baseline client JSON sharing the retained host and verified WebView2
         type: string
         default: ''
+      application_source:
+        description: Optional exact corrected app commit; recompose only its small app with the retained runtime
+        type: string
+        default: ''
   pull_request:
     paths:
       - .github/workflows/windows-private-shell.yml
@@ -56,7 +60,7 @@ permissions:
   contents: read
 jobs:
   online-bootstrap:
-    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_path_probe || inputs.native_inputs != '' || inputs.retained_host != '' || inputs.baseline_client != ''
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_path_probe || inputs.native_inputs != '' || inputs.retained_host != '' || inputs.baseline_client != '' || inputs.application_source != ''
     runs-on: windows-latest
     timeout-minutes: ${{ inputs.baseline_client != '' && 50 || inputs.retained_host != '' && 35 || 5 }}
     permissions:
@@ -73,12 +77,37 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
+      - name: Validate the explicit corrected application selection
+        if: inputs.application_source != ''
+        shell: pwsh
+        env:
+          APPLICATION_SOURCE: ${{ inputs.application_source }}
+          RETAINED_HOST: ${{ inputs.retained_host }}
+          NATIVE_PATH_PROBE: ${{ inputs.native_path_probe }}
+        run: |
+          if ($env:APPLICATION_SOURCE -cnotmatch '^[a-f0-9]{40}$' -or -not $env:RETAINED_HOST -or $env:NATIVE_PATH_PROBE -eq 'true') { throw 'Select the exact corrected application and retained runtime original.' }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.application_source != ''
+        with:
+          ref: ${{ inputs.application_source }}
+          path: .ci/retained-runtime-application
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        if: inputs.application_source != ''
+        with:
+          enable-cache: false
       - name: Prepare only the locked graph reader for retained host composition
         if: inputs.retained_host != ''
         shell: pwsh
         run: |
           python -m pip install 'packaging==25.0'
           if ($LASTEXITCODE -ne 0) { throw 'The retained host graph reader is unavailable.' }
+      - name: Prepare only the pinned application build backend
+        if: inputs.application_source != ''
+        shell: pwsh
+        run: |
+          python -m pip install 'hatchling==1.32.4'
+          if ($LASTEXITCODE -ne 0) { throw 'The application build backend is unavailable.' }
       - name: Compile Inno sources or observe the selected native source paths without running Setup
         shell: pwsh
         env:
@@ -87,9 +116,11 @@ jobs:
           INNO_NATIVE_PATH_PROBE: ${{ inputs.native_path_probe }}
           INNO_RETAINED_HOST: ${{ inputs.retained_host }}
           INNO_BASELINE_CLIENT: ${{ inputs.baseline_client }}
+          INNO_APPLICATION_SOURCE: ${{ inputs.application_source }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:INNO_BASELINE_CLIENT -and -not $env:INNO_RETAINED_HOST) { throw 'The optional baseline must share one retained host.' }
+          if ($env:INNO_APPLICATION_SOURCE -and -not $env:INNO_RETAINED_HOST) { throw 'The corrected application must reuse an exact retained runtime.' }
           if ($env:INNO_NATIVE_PATH_PROBE -eq 'true') {
             if ($env:INNO_RETAINED_HOST) { throw 'A source-path probe cannot compose a retained host.' }
             if (-not $env:INNO_NATIVE_INPUTS) { throw 'Choose the exact retained native client for the source-path probe.' }
@@ -105,7 +136,9 @@ jobs:
             if (-not $env:INNO_NATIVE_INPUTS) { throw 'Select the original native app and offline WebView2 for complete composition.' }
             $baseline = @()
             if ($env:INNO_BASELINE_CLIENT) { $baseline = @('--baseline-client', $env:INNO_BASELINE_CLIENT) }
-            python -I -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --retained-host "$env:INNO_RETAINED_HOST" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native @baseline
+            $application = @()
+            if ($env:INNO_APPLICATION_SOURCE) { $application = @('--application-source', $env:INNO_APPLICATION_SOURCE, '--application-checkout', (Join-Path $env:GITHUB_WORKSPACE '.ci/retained-runtime-application')) }
+            python -I -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --retained-host "$env:INNO_RETAINED_HOST" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native @baseline @application
             if ($LASTEXITCODE -ne 0) { throw 'Retained host composition failed; inspect its original scoped result.' }
             exit 0
           }
@@ -119,6 +152,7 @@ jobs:
           path: |
             ${{ runner.temp }}/online-bootstrap.json
             ${{ runner.temp }}/online-bootstrap/
+            ${{ runner.temp }}/online-bootstrap-recomposition/
           if-no-files-found: warn
           retention-days: 7
       - name: Retain only the finite source-path diagnostic
@@ -132,7 +166,7 @@ jobs:
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
-    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' && inputs.application_source == '' }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -162,7 +196,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
-    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' && inputs.application_source == '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:
