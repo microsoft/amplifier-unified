@@ -95,12 +95,14 @@ def publication(tmp_path, monkeypatch, request):
         assert folder == native and kwargs == {'source': 'a' * 40, 'version': '1.0.0', 'target': target}
         return json.loads((native / 'candidate.json').read_bytes()), []
     import consumer_release_handoff
+    original_qualifier = consumer_release_handoff.qualify_native
     monkeypatch.setattr(consumer_release_handoff, 'qualify_native', qualify)
     owner = SimpleNamespace(run=run, version_at=lambda root: '1.0.0', verify_dist=lambda *a: None,
                             common_application=lambda *a: [app])
     return SimpleNamespace(root=root, dist=dist, app=app, runtime=runtime, recipe=recipe, recipe_path=recipe_path,
         receipt=receipt, recipe_receipt=recipe_receipt, native=native, candidate=candidate, public=public,
-        owner=owner, calls=calls, uploads=uploads, fail=fail, missing=missing, digestless=digestless, qualification=qualification)
+        owner=owner, calls=calls, uploads=uploads, fail=fail, missing=missing, digestless=digestless,
+        qualification=qualification, original_qualifier=original_qualifier)
 
 
 def publish(c, **kwargs):
@@ -247,6 +249,112 @@ def refresh_composition(c):
     c.recipe_receipt.write_text(json.dumps(c.receipt))
     c.recipe_path = Path(c.receipt['recipe']['path'])
     c.recipe = json.loads(c.recipe_path.read_bytes())
+
+
+def retained_private_runtime(c, tmp_path, monkeypatch):
+    """An older qualified producer whose runtime has never been published."""
+    from amplifier_web.app_component_graph import digest
+    import consumer_release_handoff
+    old = tmp_path / 'private-original'; old.mkdir()
+    app, descriptor = application(old, version='0.9.0', revision='b' * 40)
+    host, manifest = complete_host(old, app, descriptor, c.recipe['target'])
+    shutil.rmtree(c.native); c.native.mkdir()
+    candidate = seal(host, c.native / 'archive',
+        expected_sha256=publisher.sha(host / 'bundle.json'), target=c.recipe['target'])
+    original_composition = c.native / 'composition'; original_composition.mkdir()
+    app.rename(original_composition / 'amplifier-application-0.9.0.zip')
+    app = original_composition / 'amplifier-application-0.9.0.zip'
+    c.runtime.unlink()
+    c.runtime = c.dist / f'amplifier-runtime-0.9.0-{c.recipe["target"]}.zip'
+    runtime = composition.package_runtime(host, app, c.runtime,
+        expected_manifest_sha256=candidate['manifestSha256'], target=c.recipe['target'])
+    candidate['composition'] = {
+        'application': {'name': app.name, 'sha256': publisher.sha(app), 'size': app.stat().st_size},
+        'runtime': {'name': c.runtime.name, 'sha256': publisher.sha(c.runtime), 'size': c.runtime.stat().st_size,
+                    'inputSha256': runtime['composition']['inputSha256']},
+        'completeManifestSha256': candidate['manifestSha256']}
+    inputs = c.native / 'inputs'; inputs.mkdir()
+    worker_url = 'https://example.invalid/worker.whl'
+    (inputs / 'uv.lock').write_text('[[package]]\nname="worker"\nversion="2.0.0"\n'
+        'source={registry="https://example.invalid"}\nwheels=[{url=' + json.dumps(worker_url)
+        + ',hash="sha256:' + 'b' * 64 + '"}]\n')
+    (inputs / 'wheel-receipts.json').write_text(json.dumps({'worker': {'sha256': 'b' * 64,
+        'acquisition': {'url': worker_url, 'sha256': 'b' * 64}}}))
+    (inputs / 'materialization.json').write_text(json.dumps({'target': manifest['target'],
+        'app': {'revision': manifest['source'], 'version': manifest['version'],
+                'wheel_sha256': descriptor['wheel']['sha256']},
+        'lock_sha256': publisher.sha(inputs / 'uv.lock'),
+        'files': {'wheel-receipts.json': publisher.sha(inputs / 'wheel-receipts.json')}}))
+    graph = [{'name': 'amplifier-unified', 'version': '0.9.0',
+              'url': 'https://github.com/microsoft/amplifier-unified', 'revision': 'b' * 40},
+             {'name': 'worker', 'version': '2.0.0'}]
+    candidate['qualification'] = {'schema_version': 1, 'manifestSha256': candidate['manifestSha256'],
+        'materializationSha256': publisher.sha(inputs / 'materialization.json'),
+        'runtime': {'probe': {'ok': True, 'isolated': True, 'packageInEnvironment': True,
+            'frontendPresent': True, 'loginAvailable': True, 'workerImportsAvailable': True,
+            'version': '0.9.0', 'stage': 'complete'},
+            'componentGraph': graph, 'componentDigest': digest(graph), 'extras': []}}
+    (c.native / 'candidate.json').write_text(json.dumps(candidate))
+    (original_composition / 'inputs.json').write_text(json.dumps(candidate['composition']))
+    c.candidate = candidate
+    def qualify(folder, **kwargs):
+        c.qualification.append((folder, kwargs))
+        return c.original_qualifier(folder, **kwargs)
+    monkeypatch.setattr(consumer_release_handoff, 'qualify_native', qualify)
+    refresh_composition(c)
+    return app
+
+
+@pytest.mark.parametrize('publication', ['linux-aarch64', 'linux-x86_64', 'windows-aarch64', 'windows-x86_64'], indirect=True)
+def test_first_publication_reuses_older_private_native_proof_without_rewriting_it(publication, tmp_path, monkeypatch):
+    c = publication; old_app = retained_private_runtime(c, tmp_path, monkeypatch)
+    originals = {p.relative_to(c.native): p.read_bytes() for p in c.native.rglob('*') if p.is_file()}
+    old_runtime = c.runtime.read_bytes()
+    assert publish(c)['published']
+    assert c.qualification == [(c.native, {'source': 'b' * 40, 'version': '0.9.0', 'target': c.recipe['target']})]
+    assert c.public['v1.0.0'][c.runtime.name] == old_runtime
+    assert c.uploads == [c.runtime.name, 'composed.manifest.json', c.recipe_path.name]
+    assert old_app.name not in c.public['v1.0.0'] and 'v0.9.0' not in c.public
+    assert c.recipe['version'] == '1.0.0' and c.recipe['revision'] == 'a' * 40
+    assert originals == {p.relative_to(c.native): p.read_bytes() for p in c.native.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('damage', ['missing-app', 'changed-app', 'substituted-app', 'original-archive',
+                                  'original-source', 'original-version', 'input-digest',
+                                  'locked-input', 'graph', 'runtime-members'])
+def test_older_private_runtime_refuses_changed_proof_before_upload(publication, tmp_path, monkeypatch, damage):
+    from amplifier_web.app_component_graph import digest
+    c = publication; old_app = retained_private_runtime(c, tmp_path, monkeypatch)
+    if damage == 'missing-app': old_app.unlink()
+    elif damage == 'changed-app': old_app.write_bytes(b'changed original')
+    elif damage == 'substituted-app':
+        other = tmp_path / 'other-app'; other.mkdir()
+        replacement, _ = application(other, version='0.9.0', revision='e' * 40)
+        old_app.write_bytes(replacement.read_bytes())
+        c.candidate['composition']['application'].update(sha256=publisher.sha(old_app), size=old_app.stat().st_size)
+    elif damage == 'original-archive': Path(c.candidate['archive']).write_bytes(b'changed original')
+    elif damage == 'original-source': c.candidate['source'] = 'e' * 40
+    elif damage == 'original-version': c.candidate['version'] = '0.8.0'
+    elif damage == 'input-digest': c.candidate['composition']['runtime']['inputSha256'] = 'f' * 64
+    elif damage == 'locked-input': (c.native / 'inputs/uv.lock').write_text('changed original')
+    elif damage == 'graph':
+        qualified = c.candidate['qualification']['runtime']
+        qualified['componentGraph'][-1]['version'] = '3.0.0'
+        qualified['componentDigest'] = digest(qualified['componentGraph'])
+    else:
+        with zipfile.ZipFile(c.runtime) as archive:
+            value = json.loads(archive.read('bundle.json'))
+            contents = {row['path']: archive.read(row['path']) for row in value['files']}
+        contents[value['python']] += b'changed native bytes'
+        value['files'] = [composition._facts(row['path'], contents[row['path']], row['mode']) for row in value['files']]
+        c.runtime.unlink(); composition._write_zip(c.runtime, contents, 'bundle.json', value)
+        c.candidate['composition']['runtime'].update(sha256=publisher.sha(c.runtime), size=c.runtime.stat().st_size)
+        refresh_composition(c)
+    (c.native / 'candidate.json').write_text(json.dumps(c.candidate))
+    (c.native / 'composition/inputs.json').write_text(json.dumps(c.candidate['composition']))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        publish(c)
+    assert not c.uploads
 
 
 @pytest.mark.parametrize('publication', sorted(composition.bundles.TARGETS), indirect=True)

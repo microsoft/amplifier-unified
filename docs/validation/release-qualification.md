@@ -109,9 +109,15 @@ python scripts/release.py publish-composition \
   --native-original /owned/original-native-artifact
 ```
 
-The recipe result comes from `package_consumer_composition.py release`. A newly
-split runtime needs its original native qualification; reuse of an older runtime
-instead verifies its existing public bytes. When only the split metadata changes,
+The recipe result comes from `package_consumer_composition.py release`. A runtime
+being published for the first time needs its original native qualification. That
+producer may name an earlier application: retain its unchanged candidate, full
+host, locked inputs and composition receipts, plus the exact original common
+application archive under `composition/` by its recorded name. The publisher
+verifies that original split before binding the unchanged runtime to the new
+compatible application; it does not rewrite the original producer's identity.
+Reuse of an already public runtime instead verifies its existing public bytes.
+When only the split metadata changes,
 replace `--native-original` with `--runtime-origin-recipe /owned/original-assets/amplifier-release-X.Y.Z-TARGET.json`.
 Keep that earlier public recipe and its original application, runtime and composed
 manifest together. Before uploading, the publisher confirms all four against
