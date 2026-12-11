@@ -219,6 +219,9 @@ those sources through the existing store, then captures them before worker
 preparation; it never installs dependencies or replaces packaged executable
 sources. Continuations retain that captured content. Ordinary user/workspace
 skill discovery stays with the skill loader, outside bundle-content capture.
+Fresh provider and metadata probes use the current channel package even when an
+older component generation remains saved. Explicitly qualified component
+generations and suspended workers keep their own interpreter binding.
 Source declarations and portable tests alone do not qualify executable packages.
 
 Compose both into the existing complete payload layout, verify its full selected

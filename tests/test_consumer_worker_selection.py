@@ -69,10 +69,10 @@ def test_invalid_payload_does_not_fall_back_to_uv(selection, monkeypatch):
         manager._command(None, home=manager.home)
 
 
-def test_existing_component_generation_uses_its_own_preparation(selection):
+def test_nonchannel_component_generation_uses_its_own_preparation(selection):
     manager, _, calls, _ = selection
     assert manager._consumer_runtime('b' * 32, home=manager.home) is None
-    assert calls == []
+    assert calls == [(manager.home / 'payload', 'a' * 64)]
 
 
 def test_standard_profile_allows_provider_settings_without_installation(selection):

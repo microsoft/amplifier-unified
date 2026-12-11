@@ -613,7 +613,7 @@ class RuntimeManager:
         Payload verification is once per selected immutable
         bundle per manager, rather than a full installation scan for each chat.
         """
-        if self.command or generation and session is None:
+        if self.command:
             return None
         bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
         checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
@@ -685,7 +685,10 @@ class RuntimeManager:
         home = Path(home or self.home or os.environ.get("AMPLIFIER_WEB_HOME", Path.home() / ".amplifier-unified"))
         generation = active_release(home).get("current") if release is _CURRENT_GENERATION else release
         if packaged is _CURRENT_GENERATION:
-            packaged = self._consumer_runtime(generation, home=home)
+            # Fresh probes follow the installed channel package. An explicitly
+            # selected component generation keeps its qualified interpreter.
+            packaged = (self._consumer_runtime(generation, home=home)
+                        if release is _CURRENT_GENERATION or not generation else None)
         if packaged is not None:
             # The worker script is delivered with this host; its dependencies
             # and declared module sources come from the selected private Python.
