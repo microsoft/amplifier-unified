@@ -277,15 +277,56 @@ This initial host profile supports:
 - User-clicked downloads from tool views. Other device permissions and network/asset
   domains are denied and the granted sandbox profile is advertised to the view.
 
-Legacy SSE transports, host sampling, elicitation, MCP Tasks,
-resource subscriptions, and external UI asset/network grants are not implemented.
-A server's native operation handle is not claimed to be an MCP Task. Model costs
+Modern forms/URL elicitation, MCP Tasks, resource subscriptions and Events are
+available only where the server advertises the corresponding capability.
+Legacy SSE transports, host sampling, webhook reception and external UI
+asset/network grants are not implemented.
+A server's unrelated native operation handle is not claimed to be an MCP Task. Model costs
 remain server-provided data; missing usage is unknown, not zero, and is not rolled
 into chat spending as if independently metered by Unified.
 
 The installer executes a package build only on an explicit install action. Connecting
 executes a configured local process or contacts the configured remote endpoint. The app scopes iframe access; it is not an OS sandbox
 for installed code. Tool metadata and rendered content remain untrusted data.
+
+## Configure the MCP App sandbox
+
+MCP App views require an explicitly configured separate origin. Upgrading does
+not invent a hostname, change DNS or grant certificate trust: existing views
+refuse to open until this setup is complete. Ordinary tool calls remain usable.
+The old same-origin `/api/smart-tools/app/` document route is disabled.
+
+In the installation's `config/server.yaml`, add `mcp_sandbox` alongside the
+existing server settings, then use the normal service restart:
+
+```yaml
+mcp_sandbox:
+  origin: https://mcp-apps.example.test:8942
+  bind: [127.0.0.1]
+  port: 8942
+  tls: true
+```
+
+Replace the example hostname with a dedicated name you control and can resolve
+from every client device. It must not be a main app hostname on another port,
+`localhost`, `127.0.0.1` or `::1`. `tls: true` uses the app's configured certificate
+and key; that certificate must also cover the sandbox hostname and be trusted
+by each client. A non-loopback listener requires TLS. An HTTPS app always needs
+an HTTPS sandbox origin. For a TLS-terminating reverse proxy, a dedicated HTTPS
+origin may forward only to this loopback sandbox listener with `tls: false`;
+preserve its configured Host, do not forward app authentication, and do not
+expose the main app's API at that origin.
+
+For local HTTP-only development, a distinct name such as
+`http://mcp-apps.localhost:8942`, loopback binding and `tls: false` is allowed.
+It is not a remote-device deployment or a TLS bypass for an HTTPS app.
+
+Verify `/sandbox.html` and its proxy asset at the configured origin with normal
+TLS validation, then open an MCP App from the authenticated main app. The
+sandbox has no sign-in, app API, credential store or CORS routes. Its effective
+profile denies external network domains and device permissions; a server's
+requested CSP is not an approved grant. A missing DNS route, certificate or
+listener is a setup failure, not permission to restore same-origin rendering.
 
 ## Validation
 
