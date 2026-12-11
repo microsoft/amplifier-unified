@@ -2010,3 +2010,220 @@ def test_confirmation_directory_identity_is_stable_then_changes_with_replacement
         for path in (root, moved):
             if path.exists():
                 path.rmdir()
+
+
+@pytest.fixture
+def native_preparation(native_stage, monkeypatch):
+    from amplifier_web import release_channels
+    t = native_stage
+    original = Path(t.value['nativeInstaller'])
+    t.value['nativeInstaller'] = str(t.source.parent / 'installer.exe')
+    t.downloads = []
+    def fetch(artifact, destination, *, cancelled):
+        assert artifact == t.value['delivery']['recipe']['native']['installer']
+        assert destination == Path(t.value['nativeInstaller']) and not cancelled.is_set()
+        assert not t.stage_request.exists()
+        t.downloads.append(destination)
+        shutil.copyfile(original, destination)
+        return destination
+    t.fetch = fetch
+    monkeypatch.setattr(release_channels, 'fetch', fetch)
+    monkeypatch.setattr(release_channels, 'resolve', lambda *args, **kw: pytest.fail('Use the captured recipe'))
+    return t
+
+
+async def prepare_native(t):
+    return await online.prepare_native_update(t.root / 'app', t.value['delivery'],
+                                              t.value['channel'], t.value['operation'])
+
+
+async def test_native_prepare_downloads_only_selected_exe_and_observes_same_original(native_preparation):
+    t = native_preparation
+    result = await prepare_native(t)
+    assert result['readyToExit'] and len(t.downloads) == len(t.extract_calls) == 1
+    assert result['requestSha256'] == hashlib.sha256(t.stage_request.read_bytes()).hexdigest()
+    assert (await prepare_native(t)) == result
+    observed = await online.observe_native_update(t.root / 'app', t.value['operation'])
+    assert observed['readyToExit'] and observed['requestSha256'] == result['requestSha256']
+    assert len(t.downloads) == len(t.extract_calls) == 1 and not t.children
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not (t.root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.parametrize('change', ['host', 'channel', 'hash', 'fetch-failure', 'extract-failure', 'prior-folder'])
+async def test_native_prepare_refusal_is_terminal_but_never_replays_unknown_work(native_preparation, monkeypatch, change):
+    from amplifier_web import release_channels
+    t = native_preparation
+    if change == 'host': t.current['revision'] = 'f' * 40
+    elif change == 'channel': t.value['channel'] = 'experimental'
+    elif change == 'hash': t.value['delivery']['recipe']['native']['installer']['sha256'] = 'f' * 64
+    elif change == 'fetch-failure':
+        def refused(*args, **kw): raise OSError('download stopped with private detail')
+        monkeypatch.setattr(release_channels, 'fetch', refused)
+    elif change == 'extract-failure': monkeypatch.setattr(online.subprocess, 'run', lambda *args, **kw: SimpleNamespace(returncode=7))
+    else: t.source.parent.mkdir()
+    result = await prepare_native(t)
+    assert result['status'] == ('unknown' if change == 'prior-folder' else 'failed')
+    assert result['readyToExit'] is False and not t.children
+    before = (len(t.downloads), len(t.extract_calls))
+    if change == 'extract-failure':
+        assert (await prepare_native(t))['status'] == 'failed'
+        assert (await online.observe_native_update(t.root / 'app', t.value['operation']))['status'] == 'failed'
+        assert (len(t.downloads), len(t.extract_calls)) == before
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert not (t.root / online.uninstall.STARTED).exists()
+
+
+async def test_cancelled_native_download_keeps_ownership_until_original_thread_ends(native_preparation, monkeypatch):
+    import threading
+    from amplifier_web import release_channels
+    t = native_preparation
+    entered, cancel_seen, release, ended = (threading.Event() for _ in range(4))
+    held = []
+    directory = windows_files.directory
+    @contextmanager
+    def tracked(path, **kwargs):
+        with directory(path, **kwargs) as owner:
+            held.append(Path(path))
+            try: yield owner
+            finally: held.remove(Path(path))
+    def fetch(*args, cancelled, **kw):
+        assert t.source.parent in held
+        entered.set()
+        assert cancelled.wait(5)
+        cancel_seen.set()
+        assert release.wait(5)
+        assert t.source.parent in held
+        ended.set()
+        raise InterruptedError('Original download completed its cancellation')
+    monkeypatch.setattr(windows_files, 'directory', tracked)
+    monkeypatch.setattr(release_channels, 'fetch', fetch)
+    pending = asyncio.create_task(prepare_native(t))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        pending.cancel()
+        assert await asyncio.to_thread(cancel_seen.wait, 5)
+        assert not pending.done() and t.source.parent in held
+    finally:
+        release.set()
+        with pytest.raises(online.NativePreparationCancelled): await pending
+    assert ended.is_set() and not held and not t.stage_request.exists() and not t.extract_calls
+    assert (await prepare_native(t))['status'] == 'unknown'
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('change', ['missing', 'extracting', 'changed-host', 'changed-source', 'partial-finish',
+                                  'complete', 'complete-restarted-host', 'complete-changed-inventory'])
+async def test_native_observation_never_replays_extraction_finish_or_launch(native_preparation, monkeypatch, change):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_preparation
+    await prepare_native(t)
+    if change == 'missing': t.stage_request.unlink()
+    elif change == 'extracting':
+        record = json.loads(t.stage_request.read_bytes())
+        record.update(phase='extracting', exitCode=None, desktopSelection=None)
+        t.stage_request.write_text(json.dumps(record))
+    elif change == 'changed-host': t.run['created'] = 'another-host-run'
+    elif change == 'changed-source': (t.source / 'Amplifier.exe').write_bytes(b'changed')
+    elif change == 'partial-finish' or change.startswith('complete'):
+        assert (await online.run(t.value))['status'] == 'installed'
+        if change == 'partial-finish':
+            saved = json.loads(t.path.read_bytes()); saved['nativePhase'] = 'copy'
+            t.path.write_text(json.dumps(saved))
+        elif change == 'complete-restarted-host':
+            t.run.update(pid=714, created='later-host-run')
+            async def unavailable(*args, **kwargs):
+                pytest.fail('A completed native update does not depend on later service health')
+            monkeypatch.setattr(online, '_native_observe', unavailable)
+        elif change == 'complete-changed-inventory':
+            (t.root / desktop.FOLDER / 'Amplifier.exe').write_bytes(b'changed')
+    def forbidden(*args, **kwargs): pytest.fail('Observation must have no native effects')
+    monkeypatch.setattr(online, '_native_extract', forbidden)
+    monkeypatch.setattr(online, '_native_run', forbidden)
+    monkeypatch.setattr(online, '_native_finish', forbidden)
+    monkeypatch.setattr(desktop, 'launch', forbidden)
+    before = {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()}
+    result = await online.observe_native_update(t.root / 'app', t.value['operation'])
+    assert result['status'] == ('installed' if change in {'complete', 'complete-restarted-host'} else 'unknown')
+    assert result['readyToExit'] is False
+    assert {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()} == before
+
+
+@pytest.mark.parametrize('case', ['success', 'eof', 'wrong-commit', 'extra-key', 'bool-schema', 'duplicate-key',
+                                 'oversized', 'wrong-pid', 'wrong-birth', 'wrong-image', 'exited', 'wait-failure',
+                                 'stage-changed', 'broken-terminal', 'broken-ready', 'launch-failure'])
+def test_native_apply_waits_for_exact_parent_and_one_committed_original(native_preparation, monkeypatch, case):
+    import io
+    from amplifier_web import windows_task_runtime, windows_consumer_desktop as desktop
+    t = native_preparation
+    ready = asyncio.run(prepare_native(t))
+    operation = t.value['operation']
+    events = []
+    stopped = {'value': case == 'exited'}
+    parent = {'pid': 801, 'created': '123456789', 'image': str(t.root / desktop.FOLDER / 'Amplifier.exe'),
+              'exited': lambda: stopped['value']}
+    if case == 'wrong-pid': parent['pid'] += 1
+    elif case == 'wrong-birth': parent['created'] = '123456788'
+    elif case == 'wrong-image': parent['image'] = str(t.root / 'another.exe')
+    def wait():
+        events.append('wait')
+        assert 'ready' in events and 'commit' in events
+        assert desktop.installed(t.root) == t.old['desktopSelection']
+        if case == 'wait-failure': raise OSError('Wait did not establish exit')
+        stopped['value'] = True
+    parent['wait'] = wait
+    @contextmanager
+    def process(pid):
+        assert pid == 801
+        events.append('hold')
+        try: yield parent
+        finally: events.append('release')
+    monkeypatch.setattr(windows_task_runtime, 'process', process)
+    commit = {'schemaVersion': 1, 'action': 'commit', 'operation': operation, 'requestSha256': ready['requestSha256']}
+    if case == 'wrong-commit': commit['operation'] = 'f' * 32
+    elif case == 'extra-key': commit['path'] = '/untrusted'
+    elif case == 'bool-schema': commit['schemaVersion'] = True
+    line = online._json(commit) + b'\n'
+    if case == 'eof': line = b''
+    elif case == 'oversized': line = b' ' * 1025 + line
+    elif case == 'duplicate-key': line = line.replace(b'{', b'{"operation":"discarded",', 1)
+    class Input(io.BytesIO):
+        def readline(self, size):
+            assert size == 1025 and events[-1] == 'ready'
+            events.append('commit')
+            if case == 'stage-changed': t.stage_request.write_bytes(t.stage_request.read_bytes() + b' ')
+            return super().readline(size)
+    class Output(io.BytesIO):
+        def write(self, raw):
+            value = json.loads(raw)
+            assert len(raw) <= 1024
+            if value['status'] == 'ready':
+                assert value == {'schemaVersion': 1, 'status': 'ready', 'operation': operation,
+                                 'requestSha256': ready['requestSha256']}
+                if case == 'broken-ready': raise BrokenPipeError()
+                events.append('ready')
+            elif case == 'broken-terminal': raise BrokenPipeError()
+            return super().write(raw)
+    def launch(root):
+        assert root == t.root and stopped['value'] and events[-1] == 'wait'
+        assert desktop.installed(root) == t.incoming['desktopSelection']
+        assert {p: p.read_bytes() for p in t.protected} == t.protected
+        events.append('launch')
+        if case == 'launch-failure': raise OSError('New app did not launch')
+        return True
+    monkeypatch.setattr(desktop, 'launch', launch)
+    output = Output()
+    result = online.apply_native_update_after_exit(t.root / 'app', operation, 801, '123456789', Input(line), output)
+    installed = case in {'success', 'broken-terminal', 'launch-failure'}
+    assert result['status'] == ('installed' if case in {'success', 'broken-terminal'} else
+                                'cancelled' if case == 'eof' else
+                                'unknown' if case in {'wait-failure', 'stage-changed', 'launch-failure'} else 'rejected')
+    assert len(t.children) == int(installed)
+    assert ('launch' in events) is installed
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+    assert desktop.installed(t.root) == (t.incoming['desktopSelection'] if installed else t.old['desktopSelection'])
+    if installed:
+        # A lost terminal callback cannot erase the completed original.
+        assert asyncio.run(online.observe_native_update(t.root / 'app', operation))['status'] == 'installed'
+    else:
+        assert not t.path.exists() and not (t.root / online.uninstall.STARTED).exists()

@@ -271,10 +271,15 @@ def native_application(recipe, *, home=None):
                 'detail': 'The desktop app installed on this computer has not been verified.'}
     try:
         root = from_home(Path(home) if home is not None else app_home())
-        saved = desktop.installed_record(root)
+        complete = desktop.installed_completion(root)
+        saved = complete.get('desktop') if complete is not None else None
         if saved is None:
-            # Absence is not evidence of a headless installation and never
-            # authorizes adding a desktop to one.
+            if (complete is not None and type(complete.get('schema')) is int
+                    and complete['schema'] == 1 and complete.get('packaged') is True
+                    and not os.path.lexists(root / desktop.FOLDER)):
+                return None  # Setup explicitly completed a service-only installation.
+            # Missing evidence or unexpected files never authorize adding or
+            # removing a desktop, or claiming a service-only installation.
             return observed
         installed = {key: saved[key] for key in desktop.SELECTION_FIELDS}
         desktop.verified(root, installed, contents=False)
@@ -296,6 +301,81 @@ def native_application(recipe, *, home=None):
         # Native observation must not erase independently verified host updates
         # or publish private paths/exception text as current status.
         return observed
+
+
+async def observe_native_update(manager):
+    """Refresh the current native request from setup's records, only at a check."""
+    previous = manager.service.state['updates'].get('nativeUpdate')
+    if sys.platform != 'win32' or not isinstance(previous, dict) or not previous.get('operation'):
+        return
+    if previous.get('status') in {'failed', 'unavailable', 'cancelled', 'rejected', 'installed'}:
+        # A confirmed pre-replacement refusal may have no stage record. Its
+        # absence must not turn a finished attempt into a new unresolved fence.
+        # Later installed-file changes belong to native_application, not to
+        # reclassifying this completed operation's historical result.
+        return
+    from .consumer_online_windows import observe_native_update as observe
+    try:
+        result = await observe(manager.home, previous['operation'])
+        current = {key: result[key] for key in
+                   ('status', 'readyToExit', 'requestSha256', 'message') if key in result}
+    except (OSError, ValueError, RuntimeError, KeyError):
+        current = {'status': 'unknown', 'readyToExit': False,
+                   'message': 'The desktop update has not confirmed its result. Its original request was kept.'}
+    await manager.publish(nativeUpdate={**previous, **current})
+
+
+async def stage_native_application(manager, request_id):
+    """One explicit native-only intent, using the same checked release and setup owner.
+
+    This current-result projection is not replacement authority. Setup's exact
+    stage/finish records own observation, continuation and the eventual install.
+    No host update, worker pause or automatic app exit is requested here.
+    """
+    if manager.check_task and not manager.check_task.done():
+        await asyncio.shield(manager.check_task)
+    async with manager.lock:
+        state = manager.service.state['updates']
+        prior = state.get('nativeUpdate') or {}
+        if prior.get('status') in {'preparing', 'ready', 'native-ready', 'unknown'}:
+            return  # Reobserve this original, never resubmit an uncertain effect.
+        unavailable = {'requestId': request_id, 'status': 'unavailable', 'readyToExit': False,
+                       'message': 'Check this installation for a desktop update before continuing.'}
+        application = state.get('application') or {}
+        native = application.get('native') or {}
+        if (sys.platform != 'win32' or manager.closed or manager.awaiting_restart()
+                or state.get('pendingApp') or state.get('appAvailable')
+                or application.get('status') != 'current'
+                or native.get('status') != 'update' or native.get('updateAvailable') is not True):
+            await manager.publish(nativeUpdate=unavailable)
+            return
+        from .release_channel_settings import selected as selected_channel
+        from .consumer_online_windows import NativePreparationCancelled, prepare_native_update
+        channel = selected_channel(manager.service)
+        delivery = copy.deepcopy(application.get('consumerBundle'))
+        operation = request_id if isinstance(request_id, str) and re.fullmatch('[a-f0-9]{32}', request_id) else uuid.uuid4().hex
+        result = {'requestId': request_id, 'operation': operation, 'status': 'preparing',
+                  'readyToExit': False, 'channel': channel,
+                  'message': 'Preparing the desktop update. Amplifier and its service are still running.'}
+        await manager.publish(nativeUpdate=result)
+        try:
+            prepared = await prepare_native_update(manager.home, delivery, channel, operation)
+            result = {**result, **{key: prepared[key] for key in
+                      ('status', 'readyToExit', 'requestSha256', 'message') if key in prepared}}
+        except NativePreparationCancelled:
+            await manager.publish(nativeUpdate={**result, 'status': 'cancelled', 'readyToExit': False,
+                'message': 'Desktop preparation was cancelled. The installed app was kept.'})
+            raise
+        except asyncio.CancelledError:
+            await manager.publish(nativeUpdate={**result, 'status': 'unknown', 'readyToExit': False,
+                'message': 'Desktop preparation was interrupted. Its original request was kept.'})
+            raise
+        except (OSError, ValueError, RuntimeError, KeyError):
+            # Inspect the same operation on the next Check; do not turn an
+            # uncertain extractor into a fresh update or a host-wide failure.
+            result = {**result, 'status': 'unknown', 'readyToExit': False,
+                      'message': 'The desktop update has not confirmed preparation. Check its existing result before continuing.'}
+        await manager.publish(nativeUpdate=result)
 
 
 async def check(*, channel=None):

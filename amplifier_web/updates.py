@@ -900,6 +900,9 @@ class UpdateManager:
     async def command(self, action, args=None, command_id=None, safe_update_retry=None):
         if getattr(self, '_manual_handoff_commit_unknown', False):
             return  # Saved commit is unreadable; reload observes it, never replay.
+        if action == 'install' and (args or {}).get('nativeOnly') is True:
+            from .app_updates import stage_native_application
+            return await stage_native_application(self, command_id)
         if action == 'reconcileManualHandoff':
             from .manual_app_handoff import reconcile
             return await reconcile(self, args, command_id)
@@ -1128,6 +1131,8 @@ class UpdateManager:
                     if checked_channel != selected_channel(self.service):
                         raise ValueError('The update channel changed. Check for updates again.')
                     previous=self.service.state['updates'].get('application',{})
+                    from .app_updates import observe_native_update
+                    await observe_native_update(self)
                     if application.get('status')=='check_failed':
                         from .release_notes import history
                         from .app_updates import version_tuple

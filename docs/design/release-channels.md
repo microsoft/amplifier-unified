@@ -84,6 +84,31 @@ its installed identity. Keep the host process, delivery receipt, saved channel,
 work and held input unchanged. Interrupted setup uses its existing saved finish
 operation; an unconfirmed result is never a new submission.
 
+The installed native client requests this through the ordinary local command:
+`update --native --json` submits `updates.install` with `nativeOnly: true`.
+The native caller retains its existing command identity before submitting it
+once with `--request-id`; a lost command reply is observed by that identity,
+never automatically submitted again. Confirmed pre-extraction refusals and
+settled download cancellations permit a new explicit attempt. Completed update
+results are retained as history; current installed parts are observed separately.
+UpdateManager captures its checked selection and keeps one current
+`nativeUpdate` result alongside the existing update state. The setup records,
+not that projection, authorize extraction and replacement. `service status
+--json` returns the current result without scanning files or replaying work;
+an admitted Check reobserves the original setup operation. A known service-only
+installation has no desktop part. Missing setup evidence is unverified, never
+permission to add a desktop.
+
+After verified staging and successful local view preparation, the app starts
+its installed completion helper with only the operation and its own process
+identity. A fixed private-pipe ready/commit exchange binds the retained stage
+digest. The helper retains the exact process handle, waits for that app to exit,
+then invokes the existing replacement and launch owners. Failure before commit
+leaves the app open; the app cancels view preparation and restores input. No
+elapsed time proves process exit, and no browser command supplies an executable
+or filesystem path. App launch submission and actual restored-window acceptance
+remain distinct evidence.
+
 Windows staging uses the same final installer in its fixed `/NATIVESTAGE`
 extraction mode. The installed owner verifies that EXE, creates the private
 `temp/native-<operation>/source` folder, and holds its exact directory identity

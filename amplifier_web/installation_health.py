@@ -284,16 +284,19 @@ async def status(home, wait=0, *, expected=None, maintenance=False):
         await asyncio.sleep(.5)
 
 
-async def maintenance_command(home, action, args=None):
+async def maintenance_command(home, action, args=None, *, request_id=None):
     """Submit once through the installed host after its normal owner/health proof.
 
     The host's existing action/update owners perform the operation. This caller
     neither starts a temporary host nor retries a lost effectful request.
     """
     import uuid
+    import re
     if action not in {'updates.check', 'updates.install', 'settings.update'}:
         raise ValueError('Choose an update or channel action.')
-    command = {'action': action, 'args': args or {}, 'id': uuid.uuid4().hex}
+    if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch('[a-f0-9]{32}', request_id)):
+        raise ValueError('Use the original maintenance request identity.')
+    command = {'action': action, 'args': args or {}, 'id': request_id or uuid.uuid4().hex}
     return await _status_once(home, maintenance=True, command=command)
 
 

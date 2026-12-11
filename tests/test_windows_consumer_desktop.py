@@ -40,6 +40,61 @@ def complete(root, value):
     (root / windows_uninstall.COMPLETE).write_text(json.dumps(online._complete(value)))
 
 
+@pytest.mark.parametrize('desktop_field', [{}, {'desktop': None}])
+def test_completion_presence_keeps_headless_distinct_from_missing(tmp_path, private, desktop_field):
+    root = tmp_path / 'install'; root.mkdir()
+    assert desktop.installed_completion(root) is None
+    assert desktop.installed_record(root) is None
+    saved = {'schema': 1, 'packaged': True, 'version': '2.0.0', 'revision': 'b' * 40,
+             **desktop_field}
+    path = root / windows_uninstall.COMPLETE
+    path.write_text(json.dumps(saved))
+    assert desktop.installed_completion(root) == saved
+    assert desktop.installed_record(root) is None
+    assert not (root / desktop.FOLDER).exists()
+    assert json.loads(path.read_bytes()) == saved
+
+
+def test_completion_reader_does_not_hide_unqualified_setup_or_unexpected_app_files(tmp_path, private):
+    root = tmp_path / 'install'; (root / desktop.FOLDER).mkdir(parents=True)
+    saved = {'schema': 1, 'packaged': False, 'version': '2.0.0'}
+    path = root / windows_uninstall.COMPLETE
+    path.write_text(json.dumps(saved))
+    # The observer gets the original completion facts, not a synthesized
+    # "headless" result from the absence of its desktop field.
+    assert desktop.installed_completion(root) == saved
+    assert desktop.installed_record(root) is None
+    assert (root / desktop.FOLDER).is_dir()
+    assert json.loads(path.read_bytes()) == saved
+
+
+@pytest.mark.parametrize('raw', ['{', 'null', '[]', '{"schema":2}', '{"schema":1,"desktop":[]}'])
+def test_completion_reader_preserves_invalid_evidence(tmp_path, private, raw):
+    root = tmp_path / 'install'; root.mkdir()
+    path = root / windows_uninstall.COMPLETE
+    path.write_text(raw)
+    for read in (desktop.installed_completion, desktop.installed_record):
+        with pytest.raises(ValueError): read(root)
+    assert path.read_text() == raw
+
+
+def test_installed_selection_comes_from_one_completion_read(tmp_path, monkeypatch, private):
+    value = request(tmp_path); root = tmp_path / 'install'; root.mkdir()
+    complete(root, value)
+    path = root / windows_uninstall.COMPLETE
+    original_read = Path.read_bytes
+    reads = []
+    def read_once(selected):
+        assert selected == path
+        reads.append(selected)
+        if len(reads) != 1:
+            raise AssertionError('Completion must not be reread for its desktop selection.')
+        return original_read(selected)
+    monkeypatch.setattr(Path, 'read_bytes', read_once)
+    assert desktop.installed_record(root) == value['desktopSelection']
+    assert reads == [path]
+
+
 @pytest.mark.parametrize('floor', [None, {}, {'sequence': True, 'recipeSha256': 'a' * 64},
                                  {'sequence': 0, 'recipeSha256': 'a' * 64},
                                  {'sequence': 1, 'recipeSha256': 'bad'},

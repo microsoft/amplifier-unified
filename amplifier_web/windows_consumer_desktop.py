@@ -127,8 +127,12 @@ def _identity(selected):
     return {key: selected[key] for key in SELECTION_FIELDS} if selected is not None else None
 
 
-def installed_record(root):
-    """Read inventory identity and its optional accepted-release ordering floor."""
+def installed_completion(root):
+    """Read the original completion once, keeping missing distinct from no desktop.
+
+    A present record is not by itself proof of a headless installation: the
+    caller must also establish packaged completion and absence of app files.
+    """
     from .windows_files import directory
     from .windows_uninstall import COMPLETE
     with directory(root, owned_root=root) as owner:
@@ -140,7 +144,13 @@ def installed_record(root):
         raise ValueError('The installed setup completion record is invalid.')
     selected = record.get('desktop')
     _identity(selected)
-    return selected
+    return record
+
+
+def installed_record(root):
+    """Read inventory identity and its optional accepted-release ordering floor."""
+    record = installed_completion(root)
+    return record.get('desktop') if record is not None else None
 
 
 def installed(root):

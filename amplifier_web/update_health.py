@@ -53,6 +53,9 @@ def maintenance_view(service):
         'channel': service.state.get('settings', {}).get('updates', {}).get('channel', 'recommended'),
         'updates': {key: state[key] for key in ('phase', 'detail', 'currentStatus', 'lastCheck',
             'applicationIntent', 'applicationResult', 'activation') if key in state},
+        **({'nativeUpdate': {key: state['nativeUpdate'][key] for key in
+            ('requestId', 'operation', 'status', 'readyToExit', 'requestSha256', 'channel', 'message')
+            if key in state['nativeUpdate']}} if isinstance(state.get('nativeUpdate'), dict) else {}),
         'parts': parts,
     })
 

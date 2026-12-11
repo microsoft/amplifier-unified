@@ -79,14 +79,14 @@ async def test_maintenance_submits_once_only_after_matching_installed_health(tmp
         monkeypatch.setattr(update_readiness, 'running_identity', lambda: {'version': __version__, 'revision': None})
         first = await health.status(tmp_path, maintenance=True)
         assert calls == []  # A status read never checks, downloads or starts work.
-        result = await health.maintenance_command(tmp_path, 'updates.install')
+        result = await health.maintenance_command(tmp_path, 'updates.install', request_id='a' * 32)
     finally:
         await runner.cleanup()
     if outcome in {'other-host', 'stopped'}:
         assert calls == [] and 'command' not in result
     else:
         assert len(calls) == 1 and calls[0]['action'] == 'updates.install'
-        assert result['command']['id'] == calls[0]['id']
+        assert result['command']['id'] == calls[0]['id'] == 'a' * 32
         assert result['command']['completed'] is False
         expected = {'accepted': 'accepted', 'refused': 'rejected',
                     'disconnected': 'unknown', 'redirect': 'unknown'}[outcome]
@@ -117,6 +117,8 @@ async def test_channel_uses_settings_owner_and_no_host_fallback(monkeypatch, tmp
 
 @pytest.mark.parametrize('arguments,expected', [
     (['update'], ('update', False)), (['update', '--check'], ('update', True)),
+    (['update', '--native'], ('update', False)),
+    (['update', '--native', '--request-id', 'a' * 32], ('update', False)),
     (['channel'], ('channel', None)), (['channel', 'preview'], ('channel', 'preview')),
 ])
 def test_cli_maintenance_arguments(monkeypatch, arguments, expected):
@@ -124,3 +126,42 @@ def test_cli_maintenance_arguments(monkeypatch, arguments, expected):
     monkeypatch.setattr(sys, 'argv', ['amplifier', *arguments])
     args = cli._parse()
     assert (args.command, args.check if args.command == 'update' else args.name) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('check', [False, True])
+@pytest.mark.parametrize('request_id', [None, 'b' * 32])
+async def test_native_cli_uses_existing_maintenance_owner_once(monkeypatch, tmp_path, check, request_id):
+    calls = []
+    async def submit(home, action, values, **options):
+        assert options == ({'request_id': request_id} if request_id else {})
+        calls.append((home, action, values))
+        return {'ok': True, 'command': {'id': 'original', 'accepted': None,
+            'completed': False, 'status': 'unknown', 'message': 'Read the existing result.'}}
+    monkeypatch.setattr(health, 'maintenance_command', submit)
+    result = await cli._maintenance(Namespace(command='update', native=True, check=check, request_id=request_id), tmp_path)
+    assert calls == [(tmp_path, 'updates.check' if check else 'updates.install',
+                      {} if check else {'nativeOnly': True})]
+    assert result['id'] == 'original' and result['status'] == 'unknown' and not result['ok']
+
+
+@pytest.mark.parametrize('arguments,valid', [
+    (['--finish-native', 'a' * 32, '--parent-pid', '123', '--parent-created', '123456'], True),
+    (['--finish-native', 'a' * 32], False),
+    (['--finish-native', 'bad', '--parent-pid', '123', '--parent-created', '123456'], False),
+    (['--finish-native', 'a' * 32, '--parent-pid', '0', '--parent-created', '123456'], False),
+    (['--finish-native', 'a' * 32, '--parent-pid', '123', '--parent-created', '123456', '--native'], False),
+    (['--finish-native', 'a' * 32, '--parent-pid', '123', '--parent-created', '123456', '--request-id', 'b' * 32], False),
+    (['--request-id', 'invalid'], False),
+    (['--parent-pid', '123'], False),
+])
+def test_native_finish_cli_only_accepts_fixed_operation_and_process(monkeypatch, arguments, valid):
+    import sys
+    monkeypatch.setattr(sys, 'argv', ['amplifier', 'update', *arguments])
+    if not valid:
+        with pytest.raises(SystemExit) as error:
+            cli._parse()
+        assert error.value.code == 2
+    else:
+        args = cli._parse()
+        assert args.finish_native == 'a' * 32 and args.parent_pid == 123 and args.parent_created == '123456'

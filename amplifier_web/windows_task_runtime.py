@@ -349,6 +349,12 @@ def process(pid, *, query_only=False, command_line=False):
                 raise failure("WaitForSingleObject")
             return result == 0
 
+        def wait():
+            # Only a signaled captured handle proves exit. This wait neither
+            # terminates a process nor substitutes an elapsed-time decision.
+            if kernel.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
+                raise failure("WaitForSingleObject")
+
         if not query_only and exited():
             yield None
             return
@@ -380,6 +386,7 @@ def process(pid, *, query_only=False, command_line=False):
             identity['commandLine'] = arguments
         if not query_only:
             identity["exited"] = exited
+            identity["wait"] = wait
         yield identity
     finally:
         if not kernel.CloseHandle(handle):
