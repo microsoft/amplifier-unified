@@ -199,7 +199,8 @@ async def _observe_installed(root, home, value):
     baseline = {"version": value["version"], "revision": value["revision"]}
     selected = started_identity(home, baseline)
     registered = await asyncio.to_thread(services.managed, home)
-    health = await status(home, wait=10)
+    # Read current state; explicit Start/Restart owns the readiness wait.
+    health = await status(home, wait=0)
     ready = (registered is True and health.get("ok") is True
              and started_identity(home, baseline) == selected)
     from .consumer_network import existing_network

@@ -175,7 +175,7 @@ async def test_observe_existing_installation_never_reinstalls_or_restarts(
     before = (root / setup.RECORD).read_bytes()
 
     async def health(home, *, wait):
-        assert home == root / "app" and wait == 10
+        assert home == root / "app" and wait == 0
         return {"ok": healthy, "message": "ready" if healthy else "not ready"}
 
     monkeypatch.setattr(installation_health, "status", health)
@@ -185,6 +185,35 @@ async def test_observe_existing_installation_never_reinstalls_or_restarts(
     result = await entry.observe_installed(root)
     assert result["ok"] is (healthy and registered)
     assert result["service"]["ready"] is (healthy and registered)
+    assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
+    assert (root / setup.RECORD).read_bytes() == before
+    assert not background
+
+
+async def test_stopped_observation_returns_current_state_without_waiting_for_start(
+        tmp_path, delivery, background, monkeypatch):
+    root, _ = await install(tmp_path, delivery)
+    from amplifier_web import installation_health
+    before = (root / setup.RECORD).read_bytes()
+    probes = []
+    stopped = {"ok": False, "responding": False, "service": "stopped"}
+
+    async def probe(home):
+        probes.append(home)
+        return stopped
+
+    async def retry(delay):
+        pytest.fail("A passive observation must not wait for the stopped service to start")
+
+    monkeypatch.setattr(installation_health, "_status_once", probe)
+    monkeypatch.setattr(installation_health.asyncio, "sleep", retry)
+    monkeypatch.setattr(service, "managed", lambda home: True)
+    monkeypatch.setattr(service, "command", lambda *a, **k: pytest.fail("Observation must not start or stop"))
+    result = await entry.observe_installed(root)
+    assert probes == [root / "app"]
+    assert result["ok"] is False and result["service"]["ready"] is False
+    assert result["service"]["registered"] is True
+    assert result["service"]["health"] == stopped
     assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
     assert (root / setup.RECORD).read_bytes() == before
     assert not background
@@ -244,7 +273,7 @@ def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_lat
     assert result["ok"] is healthy
     assert result["service"]["health"]["service"] == ("running" if healthy else "stopped")
     assert reads == [root / "bootstrap"]
-    assert probes == [(root / "app", 10)]
+    assert probes == [(root / "app", 0)]
     assert (root / setup.RECORD).read_bytes() == before
 
     # Reuse ends with this invocation: a later read still checks actual bytes.
@@ -254,7 +283,7 @@ def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_lat
     with pytest.raises(ValueError, match="inventory"):
         setup.launch(root, ["--consumer-setup-observe"])
     assert reads == [root / "bootstrap"] * 2
-    assert probes == [(root / "app", 10)]
+    assert probes == [(root / "app", 0)]
     assert (root / setup.RECORD).read_bytes() == before
 
 
