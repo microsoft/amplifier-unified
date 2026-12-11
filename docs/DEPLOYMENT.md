@@ -6,7 +6,7 @@ covers scripts, custom services and access over a LAN or Tailscale.
 ## Script installation
 
 The [native installers](INSTALL.md#downloads) are the easiest option. Bash remains
-available for Mac, Ubuntu and WSL. [Download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.141.4/install.sh), then run it as your usual
+available for Mac, Ubuntu and WSL. [Download install.sh](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/install.sh), then run it as your usual
 account, without `sudo`:
 
 ```sh

@@ -7,12 +7,19 @@ give it tasks, and follow its work. Use the AI accounts you already have.
 
 ## Install
 
-Choose your computer: [Windows](docs/INSTALL.md#windows) ·
-[Mac](docs/INSTALL.md#mac) · [Linux](docs/INSTALL.md#linux) · [WSL](docs/INSTALL.md#wsl).
-The [download table](docs/INSTALL.md#downloads) shows the available installers.
+Choose the native Amplifier app for [Windows](docs/INSTALL.md#windows),
+[Mac](docs/INSTALL.md#mac) or [Ubuntu](docs/INSTALL.md#linux).
+For a server, WSL or terminal-only computer, use the
+[shell/headless installation](docs/INSTALL.md#script-installation) and open its
+web workspace in a browser. See the [available downloads](docs/INSTALL.md#downloads).
 
-Already installed? Use **Settings → Updates**. Moving from an older installation?
-[Keep your existing chats](docs/INSTALL.md#keep-your-existing-chats).
+The complete packages include the service, web workspace and built-in tools.
+The default install and first-use setup of these included parts do not download
+Python dependencies.
+
+Already installed? Use **Settings → Updates & repair**. Older installations need
+[one installation of the complete package](docs/INSTALL.md#keep-your-existing-chats),
+keeping your existing chats and settings.
 
 ## Start a conversation
 
@@ -20,19 +27,18 @@ Already installed? Use **Settings → Updates**. Moving from an older installati
 2. Connect an AI account if you haven't already.
 3. Start a chat and describe what you want done.
 
-The first message can take a few minutes to prepare. Use **Enter** to send and
-**Shift+Enter** for a new line. Inside a code block, use the Send button.
-You can also attach files or images.
+Use **Enter** to send and **Shift+Enter** for a new line. Inside a code block,
+use the Send button. You can also attach files or images.
 
-To return later, use the installed launcher or the address Setup provides.
-On Windows, open **Amplifier Unified** from the Start menu.
+To return later, open **Amplifier** from the Windows Start menu, Mac Applications
+folder or Ubuntu app menu. For a headless installation, use the browser address
+Setup provides.
 
 ## More options
 
-- **Settings:** connect AI accounts and choose models and tools.
+- **Settings:** connect AI accounts, choose tools, and manage updates and repair.
 - [Repair Amplifier](docs/RESET.md): get running again while keeping your chats.
 - [Use another device](docs/DEPLOYMENT.md): connect over your network or Tailscale.
-- **Use an app window:** choose your browser's install option, Safari's **Add to Dock**, or **Add to Home Screen**. Keep Amplifier running at its usual address.
 
 ## Advanced installation and development
 

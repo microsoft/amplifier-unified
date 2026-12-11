@@ -15,7 +15,7 @@ If your organization blocks installation, ask IT for help.
 
 ## Updating or repairing
 
-Use **Settings → Updates** for routine updates. If Amplifier will not open or
+Use **Settings → Updates & repair** for routine updates. If Amplifier will not open or
 cannot update, [run Setup again](RESET.md). Let running work finish first;
 your chats and settings stay in place.
 
