@@ -44,8 +44,12 @@ not added to the payload's package sources or to Python import paths. Transitive
 includes and namespaces retain native composition; configuration-only module
 overrides retain their composed executable source. Discovery is not executable
 qualification: normal worker preparation and lazy/child package admission still
-require exact base coverage. Uncovered executables refuse that chat, never fall
-through to the older graph or online preparation. Missing compatible delivery is an
+require exact base coverage. Uncovered non-provider executables refuse that chat,
+never fall through to the older graph or online preparation. When native provider
+isolation is supported, an uncovered connection instead retains its exact
+unavailable-account outcome during preparation. Selecting that account still
+refuses; an explicitly selected healthy account can start without changing the
+saved connections or installing dependencies. Missing compatible delivery is an
 explicit unavailable outcome in source details, not proof that the retained graph
 is current. With no offered replacement or failed operation, that delivery limit
 does not require a configuration change or an attention badge. Current status

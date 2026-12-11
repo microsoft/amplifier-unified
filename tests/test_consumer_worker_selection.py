@@ -1,10 +1,14 @@
 from pathlib import Path
 from types import SimpleNamespace
+import copy
+import json
 
 import pytest
 
 from amplifier_web.consumer_runtime import PackagedRuntime
 from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+from test_consumer_runtime import no_source_preparation
+from test_host_session_resume import mounted_host
 
 
 @pytest.fixture
@@ -99,7 +103,7 @@ def test_included_connection_source_does_not_trigger_package_resolution(selectio
     assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
     # Composed payloads select their base independently of unused registrations.
     # A used override is admitted by native preparation (covered below).
-    expected = [] if composed and placement == 'unused-override' else [(uri, 'package' if composed else 'source')]
+    expected = [] if composed else [(uri, 'source')]
     assert admitted == expected
 
 
@@ -155,7 +159,7 @@ async def test_used_module_override_keeps_exact_package_admission(tmp_path, monk
             else:
                 with pytest.raises(SourceResolutionDenied):
                     await prepare()
-                assert (chosen, 'source') in admitted
+                assert (chosen, 'package') in admitted
                 assert sys.path == path_before
         assert config.settings['sources']['modules']['tool-example'] == chosen
         assert not (tmp_path / 'absent-cache').exists()
@@ -174,6 +178,145 @@ def test_damaged_included_connection_source_cannot_fall_back_to_network(selectio
     with pytest.raises(ValueError, match='source bytes changed'):
         manager._consumer_runtime(None, home=manager.home,
                                   session={'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'})
+
+
+@pytest.mark.parametrize('placement', ['root', 'child', 'nested'])
+@pytest.mark.parametrize('isolated', [False, True])
+async def test_packaged_provider_refusal_reaches_native_isolation_without_installing(
+        tmp_path, monkeypatch, no_source_preparation, placement, isolated):
+    from amplifier_core.module_sources import ModuleNotFoundError as CoreModuleNotFoundError
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    from amplifier_web.consumer_bundles import manifest_digest
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.provider_isolation import ProviderIsolation, ProviderUnavailable, UnavailableProvider, require_selected
+    from test_consumer_runtime import bundle, reseal
+    import sys
+    monkeypatch.setattr(sys, 'path', sys.path[:])
+
+    payload, included = bundle(tmp_path)
+    manifest = json.loads((payload / 'bundle.json').read_text())
+    manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                               'runtimeInputSha256': 'c' * 64}
+    (payload / 'bundle.json').write_text(json.dumps(manifest))
+    reseal(payload)
+    selected = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    unavailable = 'git+https://example.invalid/provider-other@main'
+    rows = [{'module': 'provider-example', 'instance_id': 'healthy', 'source': included},
+            *[{'module': 'provider-other', 'instance_id': name, 'source': unavailable}
+              for name in ('alternate-one', 'alternate-two')]]
+    original = copy.deepcopy(rows)
+    manager = RuntimeManager()
+    config = SimpleNamespace(workspace=tmp_path, home=tmp_path, settings={'config': {'providers': rows}})
+    monkeypatch.setattr('amplifier_web.host.config.read_config', lambda *a, **k: config)
+    monkeypatch.setattr(manager, '_load_consumer_runtime', lambda *a, **k: selected)
+    for key, value in selected.environment().items():
+        monkeypatch.setenv(key, value)
+    assert manager._consumer_runtime('b' * 32, home=tmp_path,
+        session={'id': 'chat', 'workspace': str(tmp_path), 'bundle': 'work'}) is selected
+
+    policy = ProviderIsolation()
+    plan = {'providers': rows}
+    if placement != 'root':
+        plan = {'agents': {'child': plan}}
+    if placement == 'nested':
+        plan = {'agents': {'outer': plan}}
+    loaded = Bundle(name='provider-isolation', base_path=payload / selected.sources[0]['root'], **plan)
+    original_plan = copy.deepcopy(loaded.to_mount_plan())
+    with source_resolution_policy(selected.admit):
+        options = {'provider_failure_policy': policy.preparation_failed} if isolated else {}
+        if not isolated:
+            with pytest.raises(SourceResolutionDenied):
+                await prepare_bundle(loaded, strict=True, install_deps=False,
+                                     cache_dir=tmp_path / 'absent-cache')
+            assert not (tmp_path / 'absent-cache').exists()
+            return
+        prepared = await prepare_bundle(loaded, strict=True, install_deps=False,
+            cache_dir=tmp_path / 'absent-cache', **options)
+        for row in rows[1:]:
+            with pytest.raises(CoreModuleNotFoundError) as refused:
+                prepared.resolver.resolve(row['module'], source_hint=row['source'])
+            assert isinstance(refused.value.__cause__, SourceResolutionDenied)
+    assert prepared.mount_plan == original_plan and rows == original
+    assert not policy.failure(rows[0])
+    assert len(prepared.provider_preparation_failures) == 2
+    markers = {row['instance_id']: UnavailableProvider(row, policy.failure(row)) for row in rows[1:]}
+    assert all(marker.failure['reason_code'] == 'provider_preparation_failed' for marker in markers.values())
+    healthy = object()
+    loop = SimpleNamespace(root_provider=healthy)
+    loop._select_provider = lambda _: loop.root_provider
+    coordinator = SimpleNamespace(get=lambda key: {'providers': {'healthy': healthy, **markers},
+                                                   'orchestrator': loop}[key])
+    require_selected(coordinator)
+    for marker in markers.values():
+        loop.root_provider = marker
+        with pytest.raises(ProviderUnavailable):
+            require_selected(coordinator)
+    assert not (tmp_path / 'absent-cache').exists()
+
+
+@pytest.mark.parametrize('section', ['tools', 'hooks', 'session', 'child', 'nested'])
+async def test_package_policy_still_refuses_non_provider_sources(
+        tmp_path, no_source_preparation, section):
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    from amplifier_web.consumer_bundles import manifest_digest
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.provider_isolation import ProviderIsolation
+    from test_consumer_runtime import bundle
+
+    payload, _ = bundle(tmp_path)
+    selected = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    row = {'module': 'provider-other', 'source': 'git+https://example.invalid/uncovered@main'}
+    plan = {'session': {'orchestrator': row}} if section == 'session' else {
+        section if section in {'tools', 'hooks'} else 'tools': [row]}
+    if section in {'child', 'nested'}:
+        plan = {'agents': {'child': plan}}
+    if section == 'nested':
+        plan = {'agents': {'outer': plan}}
+    # Sharing the same source with an isolated account cannot admit a tool/hook.
+    loaded = Bundle(name='strict-modules', providers=[row], **plan)
+    with source_resolution_policy(selected.admit), pytest.raises(SourceResolutionDenied):
+        await prepare_bundle(loaded, strict=True, install_deps=False,
+            provider_failure_policy=ProviderIsolation().preparation_failed,
+            cache_dir=tmp_path / 'absent-cache')
+    assert not (tmp_path / 'absent-cache').exists()
+
+
+@pytest.mark.parametrize('saved', ['malformed', 'not-object', 'large'])
+async def test_composed_selection_leaves_saved_plan_validation_to_session_owner(
+        mounted_host, monkeypatch, saved):
+    h = mounted_host
+    folder = h.home / 'sessions' / h.runtime.session_id
+    folder.mkdir(parents=True, exist_ok=True)
+    plan = {'session': {'orchestrator': {'module': 'loop-live'}, 'context': {'module': 'context-simple'}},
+            'providers': [{'module': 'provider-fixture'}], 'instruction': 'x' * (1024 * 1024)}
+    text = {'malformed': '{', 'not-object': '[]', 'large': json.dumps(plan)}[saved]
+    (folder / 'configuration.json').write_text(text)
+    selected = PackagedRuntime(folder=h.home, sha256='a' * 64, sources=(), local_roots=(),
+        manifest={'composition': {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                                  'runtimeInputSha256': 'b' * 64}})
+    manager = RuntimeManager()
+    monkeypatch.setattr(manager, '_load_consumer_runtime', lambda *a, **k: selected)
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(h.home))
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'a' * 64)
+    monkeypatch.setattr('amplifier_web.host.config.read_config',
+                        lambda *a, **k: pytest.fail('The selector reread saved configuration'))
+    assert manager._consumer_runtime('b' * 32, home=h.home,
+        session={'id': h.runtime.session_id, 'workspace': str(h.config.workspace)}) is selected
+    # The real session entry owns JSON parsing and mount-plan validation before
+    # preparation or input; the selector no longer adds its own byte limit.
+    if saved == 'large':
+        await h.prepare()
+        assert h.loaded.instruction == plan['instruction']
+        h.loaded.prepare.assert_awaited_once()
+    else:
+        with pytest.raises(ValueError):
+            await h.prepare()
+        h.loaded.prepare.assert_not_awaited()
+    h.session.execute.assert_not_called()
 
 
 @pytest.mark.parametrize('settings', [

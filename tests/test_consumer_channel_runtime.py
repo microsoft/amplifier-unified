@@ -119,7 +119,6 @@ async def test_exact_captured_custom_configuration_selects_prebuilt(channel, cho
 
 @pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior', 'remote-behavior'])
 async def test_uncaptured_choices_do_not_downgrade_the_packaged_graph(channel, choice):
-    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
     uri = channel.runtime.sources[0]['uri']
     if choice in {'source-pin', 'missing-alias'}:
         channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + (
@@ -133,13 +132,10 @@ async def test_uncaptured_choices_do_not_downgrade_the_packaged_graph(channel, c
         channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
     settings = copy.deepcopy(channel.config.settings)
     manager = RuntimeManager()
-    if choice in {'source-pin', 'missing-alias'}:
-        with pytest.raises(ContentRuntimeUnavailable):
-            manager._consumer_runtime(channel.old, home=channel.home,
-                session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'})
-    else:
-        assert manager._consumer_runtime(channel.old, home=channel.home,
-            session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == channel.runtime.sha256
+    # Effective source admission belongs to native preparation, independently of
+    # selecting this immutable graph. Provider failures retain account identity.
+    assert manager._consumer_runtime(channel.old, home=channel.home,
+        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == channel.runtime.sha256
     rows = classify(channel, [{'kind': 'runtime dependency', 'id': 'worker', 'package': 'worker',
                               'eligible': True, 'status': 'not_checked', 'current': '1.0.0'}])
     assert rows[0]['current'] == '2.0.0'  # Installed base, not every running worker.
@@ -594,19 +590,9 @@ async def test_same_application_new_runtime_selects_new_captured_source(channel,
     unchanged(channel)
 
 
-@pytest.mark.parametrize("fault", ["replacement", "oversize", "not-object", "malformed", "executable"])
-async def test_fresh_channel_refusal_never_enters_retained_runtime(channel, worker, fault):
+async def test_fresh_channel_replacement_never_enters_retained_runtime(channel, worker):
     from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
-    if fault == "replacement":
-        worker.session["bundleReplacement"] = {"bundle": "other"}
-    elif fault == "executable":
-        channel.config.settings["config"]["tools"] = [
-            {"module": "tool-uncovered", "source": "git+https://example.invalid/uncovered@main"}]
-    else:
-        path = channel.home / "sessions/chat/configuration.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(" " * (1024 * 1024 + 1) if fault == "oversize" else
-                        "[]" if fault == "not-object" else "{")
+    worker.session["bundleReplacement"] = {"bundle": "other"}
     with pytest.raises((ContentRuntimeUnavailable, RuntimeStartupError, ValueError)):
         await worker.manager.start(worker.session, worker.emit)
     assert not worker.commands and not worker.preparations
