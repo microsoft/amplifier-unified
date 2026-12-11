@@ -370,8 +370,8 @@ def test_current_app_revision_does_not_prove_failed_optional_features(extras):
 
 def mounted_fixture(tmp_path, monkeypatch):
     value, state = captured()
-    manager = SimpleNamespace(home=tmp_path, directory=tmp_path/'updates',
-        service=SimpleNamespace(state={'updates': state, 'configurationRevision': 1}, _save_changes=lambda **kw: None))
+    manager = SimpleNamespace(home=tmp_path, directory=tmp_path/'updates', closed=False,
+        service=SimpleNamespace(closed=False, state={'updates': state, 'configurationRevision': 1}, _save_changes=lambda **kw: None))
     manager.directory.mkdir()
     (manager.directory/'active.json').write_text(json.dumps(value['active']))
     generation = value['active']['current'];source = value['generations'][generation]
