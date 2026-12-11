@@ -714,7 +714,8 @@ async def auth_required(request: web.Request, handler):
     # every API, and all user-authored files/canvas documents.
     public = {"/oauth/mcp/callback", "/oauth/mcp/complete", "/login", "/setup", "/api/ca", "/ca.crt", "/api/health",
               "/manifest.webmanifest", "/sw.js", "/pwa.js", "/offline.html", "/app-pages.css", "/favicon.ico", "/browser-entry.js",
-              "/reset-status.js", "/branding/favicons/favicon.ico", "/branding/favicons/favicon-32.png",
+              "/reset-status.js", "/native-view-lifecycle.js", "/native-sign-in.js",
+              "/branding/favicons/favicon.ico", "/branding/favicons/favicon-32.png",
               "/branding/favicons/apple-touch-icon.png", "/branding/icons/amplifier-icon-128.png",
               "/branding/pwa/pwa-192.png", "/branding/pwa/pwa-512.png"}
     public.update(f'/instance-icon/{size}.png' for size in (32, 180, 192, 512))
