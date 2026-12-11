@@ -257,7 +257,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
     delivery = validate_delivery(delivery, version=version, target=target)
     locations = paths(root, original)
     service_state = installation_health.service_state(home)
-    if service_state not in {"running", "stopped"} and not removed:
+    if service_state not in {"running", "starting", "stopped"} and not removed:
         raise ValueError("Confirm Amplifier's background service before repair.")
     if removed:
         from . import consumer_uninstall as removal

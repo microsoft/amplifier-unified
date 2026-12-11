@@ -496,6 +496,10 @@ finished prior Setup operation. The same operation record owns a private repair
 folder containing the staged program, the original installation record and raw
 application-selection bytes. The new package is independently verified and its
 retained worker compatibility is qualified before the normal service pause.
+An owned service reported as starting, including a launchd job repeatedly
+failing to start, need not become healthy before Repair. Preparation retains
+that service state; activation uses the same exact-registration stop and
+confirms it stopped before replacement. An uncertain stop is never repeated.
 Under the stopped host's repair and native conversation leases, replacement
 moves only `bootstrap`, updates the installation record and retires the exact
 old application pointer. The stable launcher, service registration and all data

@@ -553,10 +553,11 @@ async def activate(operation, *, expected=None):
             return await observe(operation)
         if saved["kind"] in {"script", "consumer"} and not saved.get("reinstall"):
             state = installation_health.service_state(Path(saved["home"]))
-            if state == "running":
-                # This explicit Update action can pause the selected idle host
-                # through its original normal owner. Record intent before the
-                # manager call, and never replay an unconfirmed stop.
+            if state == "running" or (saved["kind"] == "consumer" and state == "starting"):
+                # This explicit setup action can pause the selected idle host
+                # or a consumer service which cannot finish starting through
+                # its normal owner. Record intent before the manager call,
+                # and never replay an unconfirmed stop.
                 saved.update(phase="stopping", message="Pausing Amplifier to finish the update.")
                 _save(root, saved)
                 try:

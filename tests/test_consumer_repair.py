@@ -136,12 +136,12 @@ async def test_stopped_repair_keeps_paused_execution_without_replaying_it(curren
     assert installation.baseline_runtime(home).manifest["source"] == SOURCE
 
 
-@pytest.mark.parametrize("owner", ["running", "unknown", "generation", "other-work"])
+@pytest.mark.parametrize("owner", ["running", "starting", "unknown", "generation", "other-work"])
 async def test_saved_pause_does_not_hide_live_or_unconfirmed_work(current, delivery, owner):
     from amplifier_web import generation_leases
     root, home, state, before, calls = current
     paused_chat(current, between_turns=True)
-    if owner in {"running", "unknown"}:
+    if owner in {"running", "starting", "unknown"}:
         state["value"] = owner
     elif owner == "generation":
         generation_leases.acquire(home, "existing-worker", os.getpid())
@@ -203,16 +203,45 @@ async def test_same_version_external_repair_preserves_data_and_replaces_corrupt_
     assert (installation.repair_folder(root, result["operation"]["id"]) / "previous").is_dir()
 
 
-async def test_running_repair_stops_once_through_normal_owner_and_uses_same_registration(current, delivery):
-    _, _, state, before, _ = current
-    state["value"] = "running"
+@pytest.mark.parametrize("service_state", ["running", "starting"])
+async def test_loaded_repair_stops_once_through_normal_owner_and_uses_same_registration(
+        current, delivery, service_state):
+    root, home, state, before, calls = current
+    state["value"] = service_state
+    original = (root / installation.RECORD).read_bytes()
     prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared", prepared
+    assert len(calls) == 2 and state["stops"] == state["starts"] == 0
+    assert (root / installation.RECORD).read_bytes() == original
+    saved = installation._read(root / operations.RECORD)
+    assert saved["repair"]["serviceState"] == state["value"] == service_state
+    assert saved["startup"] is (service_state == "running")
     result = await operations.activate(prepared["operation"])
-    assert result["status"] == "ready", result
-    assert state["stops"] == state["starts"] == 1
+    assert result["status"] == ("ready" if service_state == "running" else "installed"), result
+    assert state["stops"] == 1 and state["starts"] == (service_state == "running")
+    assert installation.baseline_runtime(home).manifest["source"] == SOURCE
     assert all(path.read_bytes() == raw for path, raw in before.items())
     await operations.activate(prepared["operation"])
-    assert state["stops"] == state["starts"] == 1
+    assert state["stops"] == 1 and state["starts"] == (service_state == "running")
+
+
+async def test_starting_repair_qualification_failure_does_not_stop_old_service(current, delivery, monkeypatch):
+    root, home, state, before, _ = current
+    state["value"] = "starting"
+    original = (root / installation.RECORD).read_bytes()
+    pointer = (home / "updates/application-active.json").read_bytes()
+    bad_run, calls = fake_runner(delivery[2], bad_probe=True)
+    qualify = consumer_updates.qualify_runtime
+    async def rejected(runtime, *, run=None):
+        return await qualify(runtime, run=bad_run)
+    monkeypatch.setattr(consumer_updates, "qualify_runtime", rejected)
+    result = await prepare(current, delivery)
+    assert result["status"] == "failed" and "installed-package probe" in result["message"], result
+    assert len(calls) == 1
+    assert state == {"value": "starting", "stops": 0, "starts": 0}
+    assert (root / installation.RECORD).read_bytes() == original
+    assert (home / "updates/application-active.json").read_bytes() == pointer
+    assert all(path.read_bytes() == raw for path, raw in before.items())
 
 
 @pytest.mark.parametrize("boundary", ["after-old-move", "after-new-move", "after-record", "after-pointer"])
@@ -301,10 +330,13 @@ async def test_new_explicit_repair_after_success_can_repair_later_corruption(cur
     assert installation.baseline_runtime(root / "app").manifest["version"] == VERSION
 
 
-async def test_unknown_normal_stop_is_never_replayed_and_can_restore_stopped_original(current, delivery, monkeypatch):
+@pytest.mark.parametrize("service_state", ["running", "starting"])
+async def test_unknown_normal_stop_is_never_replayed_and_can_restore_stopped_original(
+        current, delivery, monkeypatch, service_state):
     root, _, state, before, _ = current
-    state["value"] = "running"
+    state["value"] = service_state
     prepared = await prepare(current, delivery)
+    assert prepared["status"] == "prepared", prepared
     def uncertain(*args, **kwargs):
         state["stops"] += 1
         state["value"] = "stopped"
