@@ -88,6 +88,30 @@ def observed_desktop(selected):
         "target": selected["target"], "entrypoint": "Amplifier.exe"}
 
 
+def linux_native_recipe(*, sequence=2, version="0.1.0"):
+    selected = native_recipe(sequence=sequence, version=version)
+    selected["target"] = "linux-aarch64"
+    selected["native"].update(product="amplifier-client-linux", packageKind="ubuntu-complete-installer",
+                              installer=artifact("Amplifier.deb"))
+    return selected
+
+
+def test_linux_native_update_uses_same_order_and_cannot_change_platform_or_add_desktop():
+    current = linux_native_recipe()
+    installed = {**observed_desktop(current), "entrypoint": "/usr/bin/amplifier-desktop"}
+    newer = linux_native_recipe(sequence=3, version="0.2.0")
+    assert channels.compare(newer, version="1.2.3", installed_recipe=current) == "current"
+    assert channels.compare_native(newer, installed=installed) == "update"
+    assert channels.compare_native(newer) is None
+    assert channels.compare_native(current, installed=installed) == "current"
+    assert channels.compare_native(current, installed={**installed, "version": "0.3.0"}) == "ahead"
+    with pytest.raises(ValueError):
+        channels.compare_native(newer, installed={**installed, "entrypoint": "Amplifier.exe"})
+    newer["native"]["packageKind"] = "windows-inno-complete-installer"
+    with pytest.raises(ValueError):
+        channels.compare_native(newer, installed=installed)
+
+
 def test_native_only_delivery_keeps_host_current_but_reports_observed_native_change():
     old = native_recipe()
     installed = observed_desktop(old)

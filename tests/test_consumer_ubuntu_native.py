@@ -13,7 +13,7 @@ from tests.test_online_installer_script import fixture_bootstrap
 pytestmark = pytest.mark.skipif(shutil.which('dpkg-deb') is None, reason='Requires Debian package composition')
 
 
-def native_package(tmp_path, *, extra=None):
+def native_package(tmp_path, *, extra=None, identity=False):
     root = tmp_path / 'native'
     files = {
         'usr/bin/amplifier-desktop': b'#!/bin/sh\nexit 0\n',
@@ -30,6 +30,16 @@ def native_package(tmp_path, *, extra=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
         path.chmod(0o755 if name in {'usr/bin/amplifier-desktop', 'DEBIAN/postinst', 'DEBIAN/prerm'} else 0o644)
+    if identity:
+        import hashlib
+        value = {'schemaVersion': 1, 'product': 'amplifier-client-linux', 'version': '0.1.0',
+                 'source': 'c' * 40, 'entrypoint': '/usr/bin/amplifier-desktop', 'files': [
+                     {'path': '/' + name, 'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
+                      'mode': (root / name).stat().st_mode & 0o777}
+                     for name, raw in files.items() if not name.startswith('DEBIAN/')]}
+        path = root / 'usr/lib/amplifier-desktop/identity.json'
+        path.write_text(json.dumps(value, sort_keys=True) + '\n')
+        path.chmod(0o644)
     if extra:
         extra(root)
     for folder in [root, *(path for path in root.rglob('*') if path.is_dir())]:
@@ -174,6 +184,46 @@ def test_complete_combined_package_keeps_exact_media_and_fixed_native_setup_entr
     assert (payload / 'usr/lib/amplifier-desktop/amplifier_desktop/setup.py').read_bytes() == files['usr/lib/amplifier-desktop/amplifier_desktop/setup.py']
     assert 'without downloads' in (control / 'control').read_text()
     assert not list(tmp_path.glob('.ubuntu-bootstrap-*'))
+
+
+def test_complete_native_package_binds_original_inventory_to_recipe_and_verifies_without_effects(tmp_path, monkeypatch):
+    from scripts import package_consumer_composition as composer
+    from amplifier_web import consumer_online_setup as backend
+    from test_release_channels import linux_native_recipe
+    args, manifest = complete_inputs(tmp_path, monkeypatch)
+    desktop, _ = native_package(tmp_path, identity=True)
+    receipt = ubuntu.compose(**args, desktop=desktop, desktop_sha256=shared.digest(desktop))
+    receipt_path = tmp_path / 'producer.json'
+    receipt_path.write_text(json.dumps(receipt))
+    url = 'https://github.com/microsoft/amplifier-unified/releases/download/v1.2.3/Amplifier.deb'
+    selection = composer.native_installer(args['output'], receipt_path, url, manifest, args['host_manifest_sha256'])
+    assert selection['source'] == 'c' * 40 and selection['version'] == '0.1.0'
+    assert selection['manifestSha256'] == receipt['desktop']['manifestSha256']
+    assert selection['packageKind'] == 'ubuntu-complete-installer'
+    recipe = linux_native_recipe()
+    recipe['native'] = selection
+    backend._native_package(args['output'], recipe)  # Real dpkg read only; no installation.
+    recipe['native'] = {**selection, 'source': 'd' * 40}
+    with pytest.raises(ValueError, match='selected release'):
+        backend._native_package(args['output'], recipe)
+
+
+@pytest.mark.parametrize('changed', ['source-file', 'missing-entry', 'version'])
+def test_native_inventory_cannot_attest_different_package_bytes(tmp_path, monkeypatch, changed):
+    args = compose_inputs(tmp_path, monkeypatch)
+    def extra(root):
+        path = root / 'usr/lib/amplifier-desktop/identity.json'
+        value = json.loads(path.read_bytes())
+        if changed == 'source-file':
+            (root / 'usr/bin/amplifier-desktop').write_text('changed')
+        elif changed == 'missing-entry':
+            value['files'] = value['files'][1:]
+        else:
+            value['version'] = '99.0.0'
+        path.write_text(json.dumps(value))
+    desktop, _ = native_package(tmp_path, identity=True, extra=extra)
+    with pytest.raises(ValueError, match='inventory|entry'):
+        ubuntu.compose(**args, desktop=desktop, desktop_sha256=shared.digest(desktop))
 
 
 @pytest.mark.parametrize('failure', ['archive', 'manifest', 'target', 'python', 'missing-hash', 'old-bootstrap'])

@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from package_consumer_bootstrap import MODULES, TARGETS, bootstrap, branding, digest
 from package_consumer_host import python_support
 from amplifier_web.consumer_bundles import _regular, stage_archive
+from amplifier_web.consumer_composition import LINUX_NATIVE_IDENTITY, linux_native_identity
 
 ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 LAUNCHER = """#!/bin/sh
@@ -76,6 +77,22 @@ def _desktop(archive, expected, destination):
     if (metadata.get("Package") != "amplifier-desktop" or metadata.get("Architecture") != "all"
             or not metadata.get("Depends") or "\n" in metadata["Depends"]):
         raise ValueError("Choose the native Amplifier desktop package")
+    identity = None
+    identity_name = LINUX_NATIVE_IDENTITY.removeprefix("/")
+    if identity_name in entries:
+        identity = linux_native_identity(entries[identity_name][0])
+        if identity["version"] != metadata["Version"]:
+            raise ValueError("The native package version differs from its inventory")
+        inventory = {row["path"].removeprefix("/"): row for row in identity["files"]}
+        actual = set(entries) - {name for name in entries if name.startswith("DEBIAN/")} - {identity_name}
+        if set(inventory) != actual:
+            raise ValueError("The native package inventory does not cover its files")
+        import hashlib
+        for name, row in inventory.items():
+            raw, mode = entries[name]
+            if (len(raw) != row["size"] or mode != row["mode"]
+                    or hashlib.sha256(raw).hexdigest() != row["sha256"]):
+                raise ValueError("The native package differs from its inventory")
     allowed = ("usr/lib/amplifier-desktop/", "usr/share/doc/amplifier-desktop/",
                "usr/share/icons/hicolor/")
     for name, (raw, mode) in entries.items():
@@ -91,7 +108,9 @@ def _desktop(archive, expected, destination):
         target.chmod(mode)
     if digest(archive) != expected:
         raise ValueError("The selected native desktop package changed")
-    return {"sha256": expected, "version": metadata["Version"], "depends": metadata["Depends"]}
+    return {"sha256": expected, "version": metadata["Version"], "depends": metadata["Depends"],
+            **({"source": identity["source"], "entrypoint": identity["entrypoint"],
+                "manifestSha256": hashlib.sha256(entries[identity_name][0]).hexdigest()} if identity else {})}
 
 
 def compose(*, archive, archive_sha256, target, cache, output, desktop=None, desktop_sha256=None,
@@ -163,6 +182,8 @@ def compose(*, archive, archive_sha256, target, cache, output, desktop=None, des
         shutil.copyfile(ROOT / "LICENSE", documentation / "copyright")
         shutil.copyfile(branding("LICENSE"), documentation / "branding-LICENSE")
         native = _desktop(desktop, desktop_sha256, package) if desktop else None
+        if native and "source" in native:
+            native["target"] = target
         if native:
             desktop_entry.unlink()  # One visible app; its first run invokes the setup owner.
         installed_size = sum(path.stat().st_size for path in package.rglob("*") if path.is_file())

@@ -3,15 +3,466 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 import json
 import hashlib
 import os
 from pathlib import Path
 import sys
+import subprocess
 
 from . import release_channels
 from .consumer_bundles import _object
 from .update_diagnostics import exception_facts
+
+
+def linux_native_installed(target, *, contents=False):
+    """Read the package manager's root-owned native inventory, not a viewer claim."""
+    import stat
+    from . import consumer_composition as composition
+    path = Path(composition.LINUX_NATIVE_IDENTITY)
+
+    def read(candidate, *, size, mode=None, expected=None):
+        if candidate.resolve() != candidate:
+            raise ValueError("The native package contains a redirected path")
+        for parent in candidate.parents:
+            info = parent.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("The native package is not owned by the system")
+        with candidate.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                    or before.st_mode & 0o022 or before.st_size > size
+                    or mode is not None and stat.S_IMODE(before.st_mode) != mode):
+                raise ValueError("The native package file is invalid")
+            raw = stream.read(size + 1) if expected is None else hashlib.file_digest(stream, "sha256").hexdigest()
+            if expected is not None and (before.st_size != size or raw != expected):
+                raise ValueError("The installed native package differs from its inventory")
+            after = candidate.stat()
+            if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                raise ValueError("The native package changed while being read")
+            return raw
+
+    raw = read(path, size=composition.bundles.MAX_MANIFEST_BYTES, mode=0o644)
+    identity = composition.linux_native_identity(raw)
+    if contents:
+        _native_package_state(target)
+        for row in identity["files"]:
+            read(Path(row["path"]), size=row["size"], mode=row["mode"], expected=row["sha256"])
+    return {key: identity[key] for key in ("source", "version", "entrypoint")} | {
+        "target": target, "manifestSha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _native_package_state(target):
+    """A complete file inventory cannot stand in for dpkg's configured state."""
+    from .consumer_composition import LINUX_NATIVE_IDENTITY
+    try:
+        owner = subprocess.run(["/usr/bin/dpkg-query", "--search", LINUX_NATIVE_IDENTITY],
+                               check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        package = owner.removesuffix(": " + LINUX_NATIVE_IDENTITY)
+        if package not in {"amplifier-setup", "amplifier-desktop"} or owner != package + ": " + LINUX_NATIVE_IDENTITY:
+            raise ValueError("The native app has no installed package owner")
+        status = subprocess.run(["/usr/bin/dpkg-query", "--show", "--showformat=${db:Status-Status}\t${Architecture}", package],
+                                check=True, capture_output=True, text=True, timeout=10).stdout
+    except subprocess.SubprocessError:
+        raise ValueError("The native package state could not be confirmed") from None
+    architecture = {"linux-aarch64": "arm64", "linux-x86_64": "amd64"}[target]
+    if status != "installed\t" + ("all" if package == "amplifier-desktop" else architecture):
+        raise ValueError("The native package needs ordinary package-manager repair")
+
+
+@contextmanager
+def _native_install_lock(root):
+    """The ordinary install lock, retained by the package command if we exit."""
+    import fcntl
+    descriptor = os.open(Path(root) / ".consumer-install.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield descriptor
+    finally:
+        # Close, do not explicitly unlock: the waiting command may still own its
+        # inherited descriptor after an interrupted finisher.
+        os.close(descriptor)
+
+
+def _native_locked_run(command, descriptor):
+    # pkexec closes inherited descriptors. This fixed shell waits and retains
+    # ours, including while an OS consent question waits after our process exits.
+    process = subprocess.Popen(["/bin/sh", "-c", '"$@"; result=$?; exit "$result"',
+                                "amplifier-native-update", *command], pass_fds=(descriptor,),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return process.wait()  # No timeout and no kill of an admitted package change.
+
+
+def bind_linux_native(home):
+    """Only explicit native Setup associates this host with the shared app."""
+    from filelock import FileLock
+    from . import consumer_installation as installation
+    value = installation.record(home)
+    root = Path(value["root"])
+    with FileLock(root / ".consumer-install.lock", timeout=0, mode=0o600):
+        current = installation.record(home)
+        if current != value:
+            raise ValueError("The installation changed before native setup completed")
+        selected = linux_native_installed(value["target"], contents=True)
+        installation._write(root / installation.RECORD, {**value, "nativeDesktop": selected})
+
+
+def native_application(recipe, *, home):
+    from . import consumer_installation as installation
+    value = installation.record(home)
+    if "nativeDesktop" not in value:
+        return None  # A shared system package does not turn a headless host into an app.
+    installed = linux_native_installed(recipe["target"])
+    saved = value["nativeDesktop"]
+    if not isinstance(saved, dict):
+        raise ValueError("The native installation association is invalid")
+    floor = saved.get("releaseSelection") or {}
+    if recipe["sequence"] < floor.get("sequence", 0):
+        comparison = "ahead"
+    else:
+        if recipe["sequence"] == floor.get("sequence") and recipe["native"] != floor.get("native"):
+            raise ValueError("The native release sequence changed")
+        comparison = release_channels.compare_native(recipe, installed=installed)
+    return {"id": "native-application", "name": "Amplifier desktop app",
+            "latest": recipe["native"]["version"], "current": installed["version"],
+            **{key: installed[key] for key in ("source", "target", "manifestSha256")},
+            "status": "current" if comparison == "ahead" else comparison,
+            "releaseBehind": comparison == "ahead", "updateAvailable": comparison == "update",
+            "detail": "A desktop app update is available. The service can keep running."
+                if comparison == "update" else "The desktop app is up to date for this channel."}
+
+
+def _native_folder(home, operation):
+    import re
+    from . import consumer_installation as installation
+    if sys.platform != "linux" or not isinstance(operation, str) or not re.fullmatch("[a-f0-9]{32}", operation):
+        raise ValueError("Use the original Linux desktop update")
+    value = installation.record(home)
+    if "nativeDesktop" not in value:
+        raise ValueError("This installation has no native application")
+    folder = installation._root(Path(home) / "temp" / ("native-" + operation))
+    installation._directory_identity(Path(home))
+    for path in (folder.parent, folder):
+        if path.exists():
+            installation._directory_identity(path)
+    return value, folder
+
+
+def _native_result(operation, status, **extra):
+    messages = {"native-ready": "The desktop update is ready. Amplifier can reopen its windows.",
+                "installed": "The desktop update is installed. The service was kept running.",
+                "failed": "The desktop update could not be prepared. The installed app was kept.",
+                "unknown": "The package manager has not confirmed the desktop update. Open the Amplifier installer to check it; the original request was kept.",
+                "cancelled": "The desktop update was cancelled. The installed app was kept.",
+                "rejected": "The desktop update request was not confirmed. The installed app was kept.",
+                "current": "The installed desktop app is verified. Updates can continue."}
+    return {"schemaVersion": 1, "ok": status in {"native-ready", "installed", "current"}, "nativeOnly": True,
+            "status": status, "readyToExit": status == "native-ready", "operation": {"id": operation},
+            "message": messages[status], **extra}
+
+
+def _native_saved(home, operation):
+    from . import consumer_installation as installation, consumer_composition as composition
+    value, folder = _native_folder(home, operation)
+    request = installation._read(folder / "request.json")
+    if (set(request) != {"schemaVersion", "operation", "home", "delivery", "channel", "previous", "host"}
+            or request["schemaVersion"] != 1 or request["operation"] != operation
+            or request["home"] != str(Path(home))):
+        raise ValueError("The saved desktop update differs from its original request")
+    recipe = composition.validate_recipe(request["delivery"]["recipe"], target=value["target"])
+    if request["delivery"] != release_channels.delivery({"recipe": recipe}):
+        raise ValueError("The saved desktop update has a different delivery")
+    release_channels.channel(request["channel"])
+    raw = (folder / "request.json").read_bytes()
+    if json.loads(raw, object_pairs_hook=_object) != request:
+        raise ValueError("The original native update changed while being read")
+    digest = hashlib.sha256(raw).hexdigest()
+    return value, folder, request, digest
+
+
+def _native_host(home, recipe=None):
+    from . import consumer_installation as installation, consumer_updates, application_generations
+    value = installation.record(home)
+    runtime = consumer_updates.running_runtime(home)
+    if (runtime is None or recipe is not None and any(runtime.manifest[key] != recipe[selected] for key, selected in
+            (("version", "version"), ("source", "revision"), ("target", "target")))):
+        raise ValueError("The selected service must finish before its desktop update")
+    from .deployment_service import registration
+    service_path, service = registration(home)
+    pointer = application_generations.binding_bytes(home)
+    return {"installation": value["installation"], "servicePath": str(service_path),
+            "serviceSha256": hashlib.sha256(service).hexdigest(),
+            "pointerSha256": hashlib.sha256(pointer).hexdigest() if pointer is not None else None}
+
+
+def _native_package(path, recipe):
+    """Verify the complete package's native inventory without running package code."""
+    import subprocess
+    import tarfile
+    from . import consumer_composition as composition
+    before = Path(path).stat()
+    composition.verify_artifact(path, recipe["native"]["installer"])
+    metadata = subprocess.run(["/usr/bin/dpkg-deb", "--field", str(path), "Package", "Architecture"],
+                              check=True, capture_output=True, text=True, timeout=30).stdout
+    architecture = {"linux-aarch64": "arm64", "linux-x86_64": "amd64"}[recipe["target"]]
+    if metadata.splitlines() != ["Package: amplifier-setup", "Architecture: " + architecture]:
+        raise ValueError("The selected native package targets another installation")
+    found, raw = {}, None
+    process = subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", str(path)],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+            for item in archive:
+                name = "/" + item.name.removeprefix("./").rstrip("/")
+                if name == composition.LINUX_NATIVE_IDENTITY:
+                    if (raw is not None or not item.isfile() or item.size > composition.bundles.MAX_MANIFEST_BYTES
+                            or item.uid != 0 or item.gid != 0 or item.mode != 0o644):
+                        raise ValueError("The native inventory is invalid")
+                    raw = archive.extractfile(item).read()
+                elif item.isfile() and (name.startswith(("/usr/lib/amplifier-desktop/", "/usr/share/doc/amplifier-desktop/", "/usr/share/icons/hicolor/"))
+                        or name in {"/usr/bin/amplifier-desktop", "/etc/apparmor.d/amplifier-desktop",
+                                    "/usr/share/applications/io.github.bkrabach.Amplifier.desktop",
+                                    "/usr/share/polkit-1/actions/com.microsoft.amplifier.certificate-setup.policy"}):
+                    if name in found or item.uid != 0 or item.gid != 0:
+                        raise ValueError("The native package entry is invalid")
+                    found[name] = {"path": name, "size": item.size, "mode": item.mode,
+                                   "sha256": hashlib.file_digest(archive.extractfile(item), "sha256").hexdigest()}
+        if process.wait() != 0 or raw is None:
+            raise ValueError("The native package inventory was not read")
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    identity = composition.linux_native_identity(raw)
+    # Setup's branding icon may share the native owner's exact icon path.
+    if any(found.get(row["path"]) != row for row in identity["files"]):
+        raise ValueError("The native package differs from its declared inventory")
+    native = recipe["native"]
+    if (any(identity[key] != native[key] for key in ("version", "source"))
+            or hashlib.sha256(raw).hexdigest() != native["manifestSha256"]):
+        raise ValueError("The native package differs from the selected release")
+    after = Path(path).stat()
+    if any(getattr(before, key) != getattr(after, key) for key in
+           ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
+        raise ValueError("The native package changed during verification")
+
+
+class NativePreparationCancelled(asyncio.CancelledError):
+    """The package download settled without an admitted package-manager effect."""
+
+
+async def prepare_native_update(home, delivery, channel, operation):
+    import threading
+    from filelock import FileLock
+    from . import consumer_installation as installation, consumer_composition as composition
+    from .consumer_setup_operations import _settled_thread
+    value, folder = _native_folder(home, operation)
+    recipe = composition.validate_recipe(delivery["recipe"], target=value["target"])
+    if delivery != release_channels.delivery({"recipe": recipe}):
+        raise ValueError("The desktop update requires its exact selected release")
+    with FileLock(Path(value["root"]) / ".consumer-install.lock", timeout=0, mode=0o600):
+        if folder.exists():
+            return await observe_native_update(home, operation)
+        if native_application(recipe, home=home).get("status") != "update":
+            raise ValueError("No native update is available")
+        previous = linux_native_installed(value["target"], contents=True)
+        host = _native_host(home, recipe)
+        folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        installation._directory_identity(folder.parent)
+        folder.mkdir(mode=0o700)
+        request = {"schemaVersion": 1, "operation": operation, "home": str(Path(home)),
+                   "delivery": delivery, "channel": release_channels.channel(channel),
+                   "previous": previous, "host": host}
+        installation._write(folder / "request.json", request)
+        try:
+            cancelled = threading.Event()
+            await _settled_thread(release_channels.fetch, recipe["native"]["installer"], folder / "installer.deb",
+                                  cancelled=cancelled, on_cancel=cancelled.set)
+            await _settled_thread(_native_package, folder / "installer.deb", recipe)
+            if _native_host(home, recipe) != host or linux_native_installed(value["target"]) != previous:
+                raise ValueError("The installed selection changed during preparation")
+            installation._write(folder / "result.json", {"status": "native-ready"})
+        except asyncio.CancelledError:
+            installation._write(folder / "result.json", {"status": "cancelled"})
+            raise NativePreparationCancelled from None
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError):
+            installation._write(folder / "result.json", {"status": "failed"})
+        digest = hashlib.sha256((folder / "request.json").read_bytes()).hexdigest()
+        result = installation._read(folder / "result.json")
+        return _native_result(operation, result["status"], requestSha256=digest)
+
+
+def read_native_update_completion(home, operation):
+    from . import consumer_installation as installation
+    _value, folder, request, digest = _native_saved(home, operation)
+    try:
+        result = installation._read(folder / "result.json")
+    except FileNotFoundError:
+        return None
+    if result.get("status") not in {"installed", "failed", "cancelled", "rejected"}:
+        return None
+    return {"channel": request["channel"], "requestSha256": digest,
+            "receiptSha256": hashlib.sha256((folder / "result.json").read_bytes()).hexdigest()}
+
+
+def verify_native_update_completion(home, operation, *, current_check=False):
+    from . import consumer_installation as installation
+    value, folder, request, digest = _native_saved(home, operation)
+    try:
+        result = installation._read(folder / "result.json")
+    except FileNotFoundError:
+        result = {}  # Interrupted preparation is retained, never replayed.
+    status = result.get("status", "unknown")
+    if status == "installed":
+        current = linux_native_installed(value["target"], contents=True)
+        native = request["delivery"]["recipe"]["native"]
+        if (any(current[key] != native[key] for key in ("source", "version", "manifestSha256"))
+                or result.get("desktop") != current
+                or any(value["nativeDesktop"].get(key) != item for key, item in current.items())):
+            raise ValueError("The installed app differs from the completed update")
+    elif current_check and status not in {"native-ready", "failed", "cancelled", "rejected"}:
+        # An old unknown result is not a permanent dependency. An explicit Check
+        # may verify the current installation once the original package actor has
+        # released the same install lock. Keep its historical outcome unchanged.
+        return _native_current(home, operation, digest)
+    return _native_result(operation, status if status in {"installed", "failed", "cancelled", "rejected"} else "unknown",
+                          requestSha256=digest)
+
+
+def _native_current(home, operation, digest=None):
+    value, _folder = _native_folder(home, operation)
+    with _native_install_lock(value["root"]):
+        linux_native_installed(value["target"], contents=True)
+        _native_host(home)
+        return _native_result(operation, "current", **({"requestSha256": digest} if digest else {}))
+
+
+async def observe_native_update(home, operation):
+    from . import consumer_installation as installation, consumer_composition as composition
+    try:
+        value, folder, request, digest = _native_saved(home, operation)
+        try:
+            result = installation._read(folder / "result.json")
+        except FileNotFoundError:
+            result = {}
+        if result.get("status") != "native-ready":
+            return await asyncio.to_thread(verify_native_update_completion, home, operation, current_check=True)
+        recipe = request["delivery"]["recipe"]
+        await asyncio.to_thread(composition.verify_artifact, folder / "installer.deb", recipe["native"]["installer"])
+        if linux_native_installed(value["target"]) != request["previous"] or _native_host(home, recipe) != request["host"]:
+            raise ValueError("The installed selection changed before native completion")
+        return _native_result(operation, "native-ready", requestSha256=digest)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        # Preparation may have stopped before a request/result was saved, or a
+        # later repair may have superseded it. Its old files are not a dependency
+        # when the current installation and absence of an actor can be verified.
+        try:
+            return await asyncio.to_thread(_native_current, home, operation)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+            return _native_result(operation, "unknown")
+
+
+def _native_parent(pid, created):
+    """Wait on the actual native Python identity, without optional pidfd support."""
+    import re
+    if (type(pid) is not int or pid <= 0 or not isinstance(created, str)
+            or not re.fullmatch("[1-9][0-9]{0,19}", created)):
+        raise ValueError("The native parent identity is invalid")
+    proc = Path("/proc") / str(pid)
+    def identity():
+        value = proc.joinpath("stat").read_text().rsplit(")", 1)
+        if len(value) != 2 or len(value[1].split()) < 20:
+            raise ValueError("The native parent identity could not be read")
+        return value[1].split()
+    if (proc.stat().st_uid != os.getuid() or identity()[19] != created
+            or proc.joinpath("cmdline").read_bytes().split(b"\0")[1:3] != [b"-I", b"/usr/bin/amplifier-desktop"]
+            or not os.path.samefile(proc / "exe", "/usr/bin/python3") or identity()[19] != created):
+        raise ValueError("The native parent is not the installed app")
+    def wait():
+        import time
+        while True:
+            try:
+                current = identity()
+            except FileNotFoundError:
+                return
+            if current[19] != created or current[0] in {"Z", "X"}:
+                return
+            time.sleep(.05)
+    return wait
+
+
+def apply_native_update_after_exit(home, operation, parent_pid, parent_created, input_stream, output_stream):
+    """Save/exit once, use the ordinary OS package manager, then reopen the app."""
+    import subprocess
+    from . import consumer_installation as installation
+    committed = False
+
+    def emit(value):
+        output_stream.write((json.dumps(value, separators=(",", ":")) + "\n").encode())
+        output_stream.flush()
+
+    def terminal(status):
+        value = _native_result(operation, status)
+        frame = {key: value[key] for key in ("schemaVersion", "ok", "status", "message")}
+        try:
+            emit({**frame, "operation": operation})
+        except (OSError, ValueError):
+            pass
+        return frame
+
+    try:
+        value, folder, request, digest = _native_saved(home, operation)
+        with _native_install_lock(value["root"]) as descriptor:
+            if installation._read(folder / "result.json").get("status") != "native-ready":
+                return terminal("unknown")
+            _native_package(folder / "installer.deb", request["delivery"]["recipe"])
+            if _native_host(home, request["delivery"]["recipe"]) != request["host"]:
+                return terminal("unknown")
+            if linux_native_installed(value["target"], contents=True) != request["previous"]:
+                return terminal("rejected")
+            wait_for_parent = _native_parent(parent_pid, parent_created)
+            emit({"schemaVersion": 1, "status": "ready", "operation": operation, "requestSha256": digest})
+            line = input_stream.readline(1025)
+            if not line:
+                return terminal("cancelled")
+            if (not isinstance(line, bytes) or len(line) > 1024 or not line.endswith(b"\n")
+                    or json.loads(line, object_pairs_hook=_object) != {"schemaVersion": 1, "action": "commit",
+                        "operation": operation, "requestSha256": digest}):
+                return terminal("rejected")
+            committed = True
+            wait_for_parent()  # Exit of this exact process, not an age threshold.
+            if _native_saved(home, operation)[3] != digest:
+                return terminal("unknown")
+            recipe = request["delivery"]["recipe"]
+            from .consumer_composition import verify_artifact
+            verify_artifact(folder / "installer.deb", recipe["native"]["installer"])
+            if _native_host(home, recipe) != request["host"]:
+                return terminal("unknown")
+            installation._write(folder / "result.json", {"status": "installing"})
+            installed = _native_locked_run(["/usr/bin/pkexec", "/usr/bin/dpkg", "--force-confdef", "--force-confold",
+                "--install", str(folder / "installer.deb")], descriptor)
+            current = linux_native_installed(value["target"], contents=True)
+            if installed in {126, 127} and current == request["previous"]:
+                status = "cancelled"
+            elif installed == 0 and all(current[key] == recipe["native"][key]
+                    for key in ("source", "version", "manifestSha256")):
+                latest = installation.record(home)
+                if _native_host(home, recipe) != request["host"]:
+                    return terminal("unknown")
+                selection = {**current, "releaseSelection": {"sequence": recipe["sequence"], "native": recipe["native"]}}
+                installation._write(Path(value["root"]) / installation.RECORD, {**latest, "nativeDesktop": selection})
+                status = "installed"
+            else:
+                return terminal("unknown")
+            installation._write(folder / "result.json", {"status": status, "desktop": current})
+            subprocess.Popen(["/usr/bin/amplifier-desktop"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return terminal(status)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return terminal("unknown" if committed else "rejected")
 
 
 def _digest(value):

@@ -28,7 +28,7 @@ def file_receipt(path):
 
 
 def native_installer(path, receipt_path, url, manifest, manifest_sha256):
-    """Bind final complete Inno bytes, not an executable path from its receipt.
+    """Bind final complete installer bytes, not an executable path from its receipt.
 
     The original producer binds its native inventory and complete host. Native
     installation, signature and public-download qualification still belong to
@@ -38,13 +38,16 @@ def native_installer(path, receipt_path, url, manifest, manifest_sha256):
     if composition.bundles._regular(receipt_path).st_size > 128 * 1024:
         raise ValueError("The native installer producer receipt is too large")
     receipt = json.loads(receipt_path.read_bytes(), object_pairs_hook=composition.bundles._object)
+    platform = composition.native_platform(manifest["target"])
     if (not isinstance(receipt, dict) or type(receipt.get("schemaVersion")) is not int
-            or receipt["schemaVersion"] != 1 or receipt.get("kind") != "windows-inno-complete-installer"
+            or receipt["schemaVersion"] != 1 or platform is None or receipt.get("kind") != platform[1]
             or receipt.get("target") != manifest["target"]
-            or receipt.get("compiled") is not True or receipt.get("includesApplication") is not True
+            or receipt.get("includesApplication") is not True
+            or (receipt.get("compiled") is not True if manifest["target"].startswith("windows-")
+                else receipt.get("installsNativeClient") is not True)
             or not composition._sha(receipt.get("sha256"))
             or not composition._sha(receipt.get("bootstrapSha256"))):
-        raise ValueError("Use the final complete Windows installer producer receipt")
+        raise ValueError("Use the final complete installer producer receipt")
     composition._identity(receipt.get("version"), receipt.get("source"))
     host, desktop = receipt.get("host"), receipt.get("desktop")
     if (not isinstance(host, dict)
@@ -54,14 +57,15 @@ def native_installer(path, receipt_path, url, manifest, manifest_sha256):
         raise ValueError("The native installer contains a different selected host")
     if (not isinstance(desktop, dict)
             or set(desktop) != {"source", "version", "target", "manifestSha256", "entrypoint"}
-            or desktop["target"] != manifest["target"] or desktop["entrypoint"] != "Amplifier.exe"):
+                | ({"sha256", "depends"} if manifest["target"].startswith("linux-") else set())
+            or desktop["target"] != manifest["target"] or desktop["entrypoint"] != platform[2]):
         raise ValueError("The native installer has no matching desktop selection")
     composition.bundles._regular(path)
     artifact = composition.validate_artifact({"url": url,
         **{key: value for key, value in file_receipt(path).items() if key != "path"}})
     if artifact["sha256"] != receipt["sha256"]:
         raise ValueError("The final native installer bytes changed")
-    return {"product": "amplifier-client-windows", "version": desktop["version"],
+    return {"product": platform[0], "version": desktop["version"],
             "source": desktop["source"], "manifestSha256": desktop["manifestSha256"],
             "packageKind": receipt["kind"], "installer": artifact}
 
@@ -129,9 +133,9 @@ def main(argv=None):
         selected.add_argument("--" + name, required=True)
     selected.add_argument("--sequence", type=int, required=True)
     selected.add_argument("--native-installer", dest="native_installer_path", type=Path,
-                          help="Final complete Windows Inno installer, after compilation/signing")
+                          help="Final complete native installer from its platform producer")
     selected.add_argument("--native-installer-receipt", type=Path,
-                          help="Original complete Inno producer receipt; this is not installed qualification")
+                          help="Original complete installer producer receipt; this is not installed qualification")
     selected.add_argument("--native-installer-url",
                           help="Immutable official release URL for these exact final installer bytes")
     for command in (app, runtime, manifest, compose, selected):

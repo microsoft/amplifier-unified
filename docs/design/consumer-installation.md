@@ -85,6 +85,24 @@ confirmation, privacy consent, preparation, activation, stopped-state retention
 and native completion remain the same existing owners. dpkg installs only the
 shared native app and setup media, never a person's host, trust or data.
 
+Linux desktop updates use the same captured `nativeUpdate` request as Windows.
+Only successful native Setup associates a completed per-user installation with
+the root-owned desktop inventory; merely finding the shared app never adds it
+to a headless installation. The selected complete Ubuntu package is an immutable
+official release asset. The existing updater settles the selected service first,
+then prepares that package without stopping the service. The native app saves
+its windows and agrees to exit through `update --finish-native`; the installed
+POSIX setup owner waits for that exact process, asks the ordinary OS package
+manager for approval, verifies the installed inventory and reopens the app.
+The service, chats and data remain running and unchanged. Preparation, uncertain
+package-manager results and completion are observed through the same original
+operation; a status read never repeats installation or an approval prompt.
+The existing install lock stays held by the waiting package command if its
+finisher exits. An explicit Check can then verify the current configured package,
+native files and host after that lock is released. A healthy current installation
+ends the old attempt's blocking role without rewriting its unknown outcome or
+requiring a dismissal, another install, or a scan of unrelated processes.
+
 ### Product name and installed command
 
 New installations present **Amplifier**, and the public terminal entry is

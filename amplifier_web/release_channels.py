@@ -160,9 +160,11 @@ def compare_native(recipe, *, installed=None):
     native = recipe.get("native")
     if native is None or installed is None:
         return None
+    from .consumer_composition import native_platform
+    platform = native_platform(recipe["target"])
     if (not isinstance(installed, dict)
             or set(installed) != {"source", "version", "target", "manifestSha256", "entrypoint"}
-            or installed["target"] != recipe["target"] or installed["entrypoint"] != "Amplifier.exe"
+            or installed["target"] != recipe["target"] or platform is None or installed["entrypoint"] != platform[2]
             or native_version(installed["version"]) is None
             or not isinstance(installed["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", installed["source"])
             or not isinstance(installed["manifestSha256"], str)

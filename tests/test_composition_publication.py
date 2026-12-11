@@ -362,6 +362,15 @@ def complete_native(c, tmp_path):
     from test_composed_release_producer import native_inputs
     executable, receipt_path, receipt = native_inputs(c.dist, Path(c.receipt['manifest']['path']))
     receipt.update(source='a' * 40, bootstrapSha256=publisher.sha(common))
+    if c.recipe['target'].startswith('linux-'):
+        original = executable
+        executable = original.with_suffix('.deb')
+        original.rename(executable)
+        receipt.update(kind='ubuntu-complete-installer', installsNativeClient=True,
+                       installsApplication=False, changesUserData=False,
+                       python={'target': bootstrap.TARGETS[c.recipe['target']],
+                               'archive_sha256': bootstrap.python_asset(c.recipe['target'], root=c.root)['sha256']})
+        receipt['desktop'].update(entrypoint='/usr/bin/amplifier-desktop', sha256='f' * 64, depends='python3')
     receipt_path.write_text(json.dumps(receipt))
     host = {'version': c.recipe['version'], 'source': c.recipe['revision'], 'target': c.recipe['target']}
     c.recipe['native'] = packaging.native_installer(executable, receipt_path, asset(executable)['url'],
@@ -372,7 +381,7 @@ def complete_native(c, tmp_path):
     return executable, receipt_path, bootstrap_receipt
 
 
-@pytest.mark.parametrize('publication', ['windows-x86_64'], indirect=True)
+@pytest.mark.parametrize('publication', ['windows-x86_64', 'linux-aarch64'], indirect=True)
 def test_native_recipe_uploads_verified_final_installer_before_recipe(publication, tmp_path):
     c = publication
     executable, receipt, bootstrap_receipt = complete_native(c, tmp_path)
@@ -383,7 +392,7 @@ def test_native_recipe_uploads_verified_final_installer_before_recipe(publicatio
     assert publish(c)['uploaded'] == []  # Exact existing public installer is reusable.
 
 
-@pytest.mark.parametrize('publication', ['windows-x86_64'], indirect=True)
+@pytest.mark.parametrize('publication', ['windows-x86_64', 'linux-aarch64'], indirect=True)
 @pytest.mark.parametrize('damage', ['unpublished', 'different-public', 'changed-host', 'changed-native'])
 def test_native_recipe_cannot_publish_without_its_exact_installer(publication, tmp_path, damage):
     c = publication

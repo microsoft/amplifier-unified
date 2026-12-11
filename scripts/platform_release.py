@@ -214,10 +214,16 @@ def _installer_asset(root, dist, receipt, bootstrap, *, version, revision, owner
             or value.get('bootstrapSha256') != sha(bootstrap)):
         raise ValueError('Online installer differs from the selected bootstrap')
     target = value.get('target')
-    if kind == 'windows-inno-complete-installer':
+    if kind in {'windows-inno-complete-installer', 'ubuntu-complete-installer'}:
         from package_consumer_composition import native_installer
         if recipe is None or recipe.get('native') is None or recipe['target'] != target:
-            raise ValueError('Complete Windows publication needs its exact native release recipe')
+            raise ValueError('Complete native publication needs its exact native release recipe')
+        if kind == 'ubuntu-complete-installer' and (
+                target not in {'linux-x86_64', 'linux-aarch64'}
+                or value.get('installsApplication') is not False or value.get('changesUserData') is not False
+                or value.get('python', {}).get('archive_sha256') != python_asset(target, root=root)['sha256']
+                or value['python'].get('target') != TARGETS[target]):
+            raise ValueError('Ubuntu installer lacks its exact package-manager inputs')
         native = recipe['native']
         selected_tag, name = native['installer']['url'].rsplit('/', 2)[1:]
         if selected_tag != 'v' + version:

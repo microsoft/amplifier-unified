@@ -39,6 +39,51 @@ MAX_BYTES = 8 * 1024 ** 3
 RELEASE_URL = "https://github.com/microsoft/amplifier-unified/releases/download/"
 RECIPE_FIELDS = {"schemaVersion", "kind", "version", "revision", "target", "sequence",
                  "application", "runtime", "manifest"}
+NATIVE_PLATFORMS = {
+    "windows": ("amplifier-client-windows", "windows-inno-complete-installer", "Amplifier.exe"),
+    "linux": ("amplifier-client-linux", "ubuntu-complete-installer", "/usr/bin/amplifier-desktop"),
+}
+LINUX_NATIVE_IDENTITY = "/usr/lib/amplifier-desktop/identity.json"
+
+
+def native_platform(target):
+    """The package owner's fixed identity, not an executable supplied by a page."""
+    return NATIVE_PLATFORMS.get(str(target).split("-", 1)[0])
+
+
+def linux_native_identity(raw):
+    """Validate the native producer's inventory, shared by packaging and setup."""
+    if not isinstance(raw, bytes) or len(raw) > bundles.MAX_MANIFEST_BYTES:
+        raise ValueError("The native application inventory is too large")
+    value = json.loads(raw, object_pairs_hook=bundles._object)
+    if (not isinstance(value, dict)
+            or set(value) != {"schemaVersion", "product", "source", "version", "entrypoint", "files"}
+            or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+            or value["product"] != NATIVE_PLATFORMS["linux"][0]
+            or value["entrypoint"] != NATIVE_PLATFORMS["linux"][2]
+            or native_version(value["version"]) is None
+            or not isinstance(value["source"], str) or not re.fullmatch("[a-f0-9]{40}", value["source"])
+            or not isinstance(value["files"], list) or not 0 < len(value["files"]) <= bundles.MAX_FILES):
+        raise ValueError("The native application identity is invalid")
+    fixed = {"/usr/bin/amplifier-desktop", "/etc/apparmor.d/amplifier-desktop",
+             "/usr/share/applications/io.github.bkrabach.Amplifier.desktop",
+             "/usr/share/polkit-1/actions/com.microsoft.amplifier.certificate-setup.policy"}
+    prefixes = ("/usr/lib/amplifier-desktop/", "/usr/share/doc/amplifier-desktop/", "/usr/share/icons/hicolor/")
+    names = set()
+    for row in value["files"]:
+        if (not isinstance(row, dict) or set(row) != {"path", "sha256", "size", "mode"}
+                or not isinstance(row["path"], str) or row["path"] in names
+                or row["path"] == LINUX_NATIVE_IDENTITY or not row["path"].startswith("/")
+                or posixpath.normpath(row["path"]) != row["path"]
+                or any(ord(c) < 32 for c in row["path"])
+                or not (row["path"] in fixed or row["path"].startswith(prefixes))
+                or not _sha(row["sha256"]) or type(row["size"]) is not int or not 0 <= row["size"] <= MAX_BYTES
+                or type(row["mode"]) is not int or row["mode"] not in {0o644, 0o755}):
+            raise ValueError("The native application inventory is invalid")
+        names.add(row["path"])
+    if value["entrypoint"] not in names:
+        raise ValueError("The native application entry is missing")
+    return value
 
 
 def _json(value):
@@ -106,15 +151,17 @@ def validate_recipe(value, *, target=None):
         raise ValueError("Composition inputs must be distinct release assets")
     if "native" in result:
         native = result["native"]
-        if (result["target"] not in {"windows-x86_64", "windows-aarch64"}
+        platform = native_platform(result["target"])
+        if (platform is None
                 or not isinstance(native, dict)
                 or set(native) != {"product", "version", "source", "manifestSha256", "packageKind", "installer"}
-                or native["product"] != "amplifier-client-windows"
-                or native["packageKind"] != "windows-inno-complete-installer"
+                or native["product"] != platform[0]
+                or native["packageKind"] != platform[1]
                 or native_version(native["version"]) is None
                 or not isinstance(native["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", native["source"])
                 or not _sha(native["manifestSha256"])):
-            raise ValueError("Invalid native Windows release selection")
+            raise ValueError("Invalid native Windows release selection" if result["target"].startswith("windows-")
+                             else "Invalid native release selection")
         installer = validate_artifact(native["installer"])
         if installer["url"] in {result[key]["url"] for key in ("application", "runtime", "manifest")}:
             raise ValueError("The native installer must be a distinct release asset")

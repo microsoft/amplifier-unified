@@ -240,6 +240,8 @@ def finish(result, *, no_open=False, native_client=False, headless=False):
                                            else open_browser(result["network"]["origin"]))
         result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
     if native_client:
+        from .consumer_online_setup import bind_linux_native
+        bind_linux_native(Path(result['home']))
         result["nativeClient"] = True
         result["message"] = "Amplifier is installed. Open Amplifier from Applications."
         return result

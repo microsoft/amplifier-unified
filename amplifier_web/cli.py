@@ -883,7 +883,12 @@ def main():
     if args.command in {'update', 'channel'}:
         import json
         if args.command == 'update' and args.finish_native:
-            from .consumer_online_windows import apply_native_update_after_exit
+            if sys.platform == 'win32':
+                from .consumer_online_windows import apply_native_update_after_exit
+            elif sys.platform == 'linux':
+                from .consumer_online_setup import apply_native_update_after_exit
+            else:
+                raise SystemExit('This platform uses its native application updater.')
             result = apply_native_update_after_exit(data_dir, args.finish_native,
                 args.parent_pid, args.parent_created, sys.stdin.buffer, sys.stdout.buffer)
             if not result.get('ok'):

@@ -259,8 +259,17 @@ def native_application(recipe, *, home=None):
     reads the setup-owned inventory, not a viewer's version or the host receipt.
     Full file verification belongs to the later explicit replacement operation.
     """
-    if sys.platform != 'win32' or recipe.get('native') is None:
+    if sys.platform not in {'win32', 'linux'} or recipe.get('native') is None:
         return None
+    if sys.platform == 'linux':
+        from .consumer_online_setup import native_application as observe
+        from .host.config import app_home
+        try:
+            return observe(recipe, home=Path(home) if home is not None else app_home())
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+            return {'id': 'native-application', 'name': 'Amplifier desktop app',
+                    'latest': recipe['native']['version'], 'status': 'unverified', 'updateAvailable': False,
+                    'detail': 'The desktop app installed on this computer has not been verified.'}
     from . import release_channels, windows_consumer_desktop as desktop
     from .host.config import app_home
     from .windows_consumer_paths import from_home
@@ -306,10 +315,20 @@ def native_application(recipe, *, home=None):
 def native_update_pending(manager):
     """Only the current original request asks the existing loop for observation."""
     previous = manager.service.state['updates'].get('nativeUpdate')
-    return bool(sys.platform == 'win32' and not manager.closed and not manager.service.closed
+    return bool(sys.platform in {'win32', 'linux'} and not manager.closed and not manager.service.closed
         and isinstance(previous, dict) and isinstance(previous.get('operation'), str)
         and re.fullmatch('[a-f0-9]{32}', previous['operation'])
         and previous.get('status') in {'preparing', 'ready', 'native-ready', 'unknown'})
+
+
+def _native_setup_owner():
+    if sys.platform == 'win32':
+        from . import consumer_online_windows as owner
+    elif sys.platform == 'linux':
+        from . import consumer_online_setup as owner
+    else:
+        raise ValueError('This platform uses its native application updater.')
+    return owner
 
 
 async def observe_native_update(manager, *, completion_only=False):
@@ -333,7 +352,7 @@ async def observe_native_update(manager, *, completion_only=False):
 
 async def _observe_native_update(manager, *, completion_only):
     from .release_channel_settings import selected as selected_channel
-    from .consumer_online_windows import observe_native_update as observe
+    owner = _native_setup_owner()
     previous = dict(manager.service.state['updates']['nativeUpdate'])
     channel = selected_channel(manager.service)
     application = manager.service.state['updates'].get('application', {})
@@ -354,8 +373,7 @@ async def _observe_native_update(manager, *, completion_only):
 
     try:
         if completion_only:
-            from .consumer_online_windows import read_native_update_completion, verify_native_update_completion
-            candidate = await asyncio.to_thread(read_native_update_completion, manager.home, previous['operation'])
+            candidate = await asyncio.to_thread(owner.read_native_update_completion, manager.home, previous['operation'])
             if candidate is None or not current_request():
                 return False
             if candidate['channel'] != previous.get('channel'):
@@ -369,11 +387,11 @@ async def _observe_native_update(manager, *, completion_only):
             # One exact terminal receipt warrants one existing full verification.
             # A failed verification never turns into a full scan on every tick;
             # changed receipts or a new explicit Check have their own boundary.
-            result = await asyncio.to_thread(verify_native_update_completion, manager.home, previous['operation'])
+            result = await asyncio.to_thread(owner.verify_native_update_completion, manager.home, previous['operation'])
             if result.get('requestSha256') != candidate['requestSha256']:
                 raise ValueError('The native result differs from its original stage.')
         else:
-            result = await observe(manager.home, previous['operation'])
+            result = await owner.observe_native_update(manager.home, previous['operation'])
         current = {key: result[key] for key in
                    ('status', 'readyToExit', 'requestSha256', 'message') if key in result}
     except (OSError, ValueError, RuntimeError, KeyError, TypeError):
@@ -423,7 +441,7 @@ def native_update_request(manager, request_id):
     state = manager.service.state['updates']
     application = state.get('application') or {}
     native = application.get('native')
-    if sys.platform != 'win32' or not isinstance(native, dict):
+    if sys.platform not in {'win32', 'linux'} or not isinstance(native, dict):
         return None  # A service-only installation never acquires a desktop.
     if (state.get('nativeUpdate') or {}).get('status') in {
             'waiting-for-service', 'preparing', 'ready', 'native-ready', 'unknown'}:
@@ -448,7 +466,7 @@ async def stage_native_application(manager):
     This is preparation, not completion or permission to close an app. An absent
     native viewer leaves the same ready operation for its next explicit reopen.
     """
-    if (sys.platform != 'win32'
+    if (sys.platform not in {'win32', 'linux'}
             or (manager.service.state['updates'].get('nativeUpdate') or {}).get('status') != 'waiting-for-service'):
         return
     if manager.lock.locked() or manager.closed or manager.service.closed or manager.awaiting_restart():
@@ -456,7 +474,7 @@ async def stage_native_application(manager):
     async with manager.lock:
         state = manager.service.state['updates']
         prior = state.get('nativeUpdate') or {}
-        if sys.platform != 'win32' or prior.get('status') != 'waiting-for-service':
+        if sys.platform not in {'win32', 'linux'} or prior.get('status') != 'waiting-for-service':
             return
         from .release_channel_settings import selected as selected_channel
         delivery, channel = prior['delivery'], prior['channel']
@@ -481,7 +499,7 @@ async def stage_native_application(manager):
                 'message': 'The service launcher update needs attention before the desktop can finish.'})
             return
         if launcher.get('phase') in {'waiting', 'ready', 'restarting', 'finishing', 'repairing'} or launcher.get('requested'):
-            if launcher.get('phase') == 'ready':
+            if sys.platform == 'win32' and launcher.get('phase') == 'ready':
                 from .windows_launcher_follow import request_by_button
                 await request_by_button(manager)  # The same saved Update covers this prerequisite.
             return
@@ -498,16 +516,16 @@ async def stage_native_application(manager):
         if (selected_channel(manager.service) != channel or state.get('nativeUpdate') != prior
                 or manager.closed or manager.service.closed or manager.awaiting_restart()):
             return
-        from .consumer_online_windows import NativePreparationCancelled, prepare_native_update
+        owner = _native_setup_owner()
         result = {**prior, 'status': 'preparing',
                   'message': 'Preparing the desktop update. Amplifier and its service are still running.'}
         await manager.publish(nativeUpdate=result)
         manager.wakeup.set()  # Use the existing owner loop for this original's completion.
         try:
-            prepared = await prepare_native_update(manager.home, delivery, channel, prior['operation'])
+            prepared = await owner.prepare_native_update(manager.home, delivery, channel, prior['operation'])
             result = {**result, **{key: prepared[key] for key in
                       ('status', 'readyToExit', 'requestSha256', 'message') if key in prepared}}
-        except NativePreparationCancelled:
+        except owner.NativePreparationCancelled:
             await manager.publish(nativeUpdate={**result, 'status': 'cancelled', 'readyToExit': False,
                 'message': 'Desktop preparation was cancelled. The installed app was kept.'})
             raise
