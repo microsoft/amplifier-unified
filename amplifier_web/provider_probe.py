@@ -94,8 +94,13 @@ class ProbeFailure(ValueError):
 async def query(request):
     progress = {'stage': 'import'}
     from amplifier_web.probe_diagnostics import HostProbeFailure
+    from amplifier_web.runtime_preparation import preparation_scope
     try:
-        return await _query(request, progress)
+        # Discovery runs in the selected runtime too. Keep its source and
+        # dependency policy through provider construction, calls and cleanup.
+        with preparation_scope() as preparation:
+            return await _query(request, progress,
+                install_deps=not preparation.get('runtimePreparation', {}).get('immutable', False))
     except HostProbeFailure:
         raise
     except Exception as exc:
@@ -106,7 +111,7 @@ async def query(request):
         raise ProbeFailure(request.get('module'), progress['stage'], exc) from None
 
 
-async def _query(request, progress):
+async def _query(request, progress, *, install_deps=True):
     # Preparation below points AMPLIFIER_HOME at the registry for this process.
     # Read the provider's state-file paths first: a test message is a model
     # call, and its files belong in the shared home, as in a chat.
@@ -134,7 +139,7 @@ async def _query(request, progress):
         os.environ['AMPLIFIER_HOME']=request['registryHome']
         from amplifier_web.source_imports import prepare
         bundle=Bundle.from_dict({'bundle':{'name':'provider-setup'},'providers':[{'module':request['module'],'source':source}]})
-        await prepare(bundle,strict=True)
+        await prepare(bundle,strict=True,install_deps=install_deps)
     progress['stage'] = 'import'
     cls=provider_class(request['module'])
     # Metadata gets no credentials/config, except the saved endpoint when the

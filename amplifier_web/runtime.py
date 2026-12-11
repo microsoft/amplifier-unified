@@ -622,19 +622,24 @@ class RuntimeManager:
         if not bundle or not checksum:
             raise RuntimeStartupError('The packaged runtime selection is incomplete. Repair this installation before starting a chat.')
         selected = self._load_consumer_runtime(bundle, checksum)
-        from .consumer_runtime import channel_selected, channel_configuration
+        from .consumer_runtime import channel_selected
         channel = channel_selected(selected)
         if generation and not channel:
             return None
         if session is not None:
             from .consumer_runtime import ContentRuntimeUnavailable
-            from .host.config import read_config
-            config = read_config(session['workspace'], home=home,
-                                 session_id=session.get('runtimeSessionId') or session['id'])
             if session.get('bundleReplacement') is not None:
                 if channel:
                     raise ContentRuntimeUnavailable()
                 return None
+            if channel:
+                # Preparation validates the effective plan and admits executable
+                # sources, including per-account provider failures. Raw saved
+                # configuration is not a second executable selection.
+                return selected
+            from .host.config import read_config
+            config = read_config(session['workspace'], home=home,
+                                 session_id=session.get('runtimeSessionId') or session['id'])
             runtime_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
             from .session_files import validate_id
             validate_id(runtime_id)
@@ -642,32 +647,15 @@ class RuntimeManager:
             edited = None
             if edited_path.exists():
                 if edited_path.stat().st_size > 1024 * 1024:
-                    if channel:
-                        raise ContentRuntimeUnavailable()
                     return None
                 edited = json.loads(edited_path.read_text())
                 if not isinstance(edited, dict):
-                    if channel:
-                        raise ContentRuntimeUnavailable()
                     return None
-            if channel:
-                from .consumer_runtime import ContentRuntimeUnavailable
-                from .host.components import declarations
-                # Only actual executable declarations select another graph.
-                # Config-only module overrides inherit their composed source.
-                references = [row["source"] for plan in (config.settings.get("config", {}), edited or {})
-                              for row in declarations(plan) if row.get("source")]
-                for reference in references:
-                    if not selected.covers(reference, base_path=config.workspace):
-                        raise ContentRuntimeUnavailable()
-                    selected.admit(reference, base_path=config.workspace, purpose="package")
-                return selected
             # A normal AI connection can carry its authored provider source.
             # Use the bundled interpreter when each such source is explicitly
             # captured in this release; unknown sources need retained proof.
             from .consumer_runtime import configuration_references
-            select = channel_configuration if channel else configuration_references
-            references = select(selected, config,
+            references = configuration_references(selected, config,
                 [session.get('bundle') or config.active_bundle], edited=edited)
             if references is None:
                 return None

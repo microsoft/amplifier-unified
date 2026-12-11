@@ -77,6 +77,7 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
     walk assumes every nested agents value is a mapping. Flatten an activation-
     only copy, then retain the exact executable plan and original bundle.
     """
+    physical = {}
     if source_home is not None:
         # Canonicalize before Foundation records source-qualified provider
         # paths and before Core/modes capture the plan. Never relabel those
@@ -89,15 +90,21 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
         physical = {(after['module'], after.get('source')): before['source']
                     for before, after in zip(declarations(original), declarations(plan))
                     if before.get('source') != after.get('source')}
-        if physical:
-            resolve = kwargs.get('source_resolver')
-            def source_resolver(module, source):
-                selected = physical.get((module, source), source)
-                return resolve(module, selected) if resolve is not None else selected
-            kwargs['source_resolver'] = source_resolver
         for key in ('providers', 'tools', 'hooks', 'session', 'spawn', 'agents'):
             if key in plan:
                 setattr(bundle, key, plan[key])
+    from amplifier_foundation.sources.policy import admitted_source, source_resolution_restricted
+    if physical or source_resolution_restricted():
+        resolve = kwargs.get('source_resolver')
+        def source_resolver(module, source):
+            selected = physical.get((module, source), source)
+            selected = resolve(module, selected) if resolve is not None else selected
+            # Use Foundation's source-resolution failure boundary: provider
+            # failures retain account identity; other module failures abort.
+            # Activation still verifies package integrity before importing.
+            admitted_source(selected, base_path=getattr(bundle, 'base_path', None) or Path.cwd(), purpose='package')
+            return selected
+        kwargs['source_resolver'] = source_resolver
     projected = copy.copy(bundle)
     projected.agents = {}
     agent_names = {}

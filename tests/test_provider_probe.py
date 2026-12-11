@@ -2,6 +2,119 @@ import pytest
 from amplifier_web import provider_probe
 
 
+@pytest.mark.parametrize('source_field', ['source', 'fallbackSource'])
+@pytest.mark.parametrize('captured', [True, False])
+async def test_packaged_discovery_uses_only_captured_sources_without_installing(
+    tmp_path, monkeypatch, source_field, captured,
+):
+    """Catalog warming must not add an editable provider to the serving payload."""
+    import sys
+    import subprocess
+    from amplifier_web.consumer_bundles import manifest_digest
+    from amplifier_web.consumer_runtime import load_runtime
+    from test_consumer_runtime import bundle, reseal
+
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    module = 'provider-packaged-probe-fixture'
+    import_name = 'amplifier_module_provider_packaged_probe_fixture'
+    source = payload / runtime.sources[0]['root']
+    (source / (import_name + '.py')).write_text('''\
+class PackagedProvider:
+    def __init__(self, config=None): pass
+    def get_info(self): return {'name': 'Packaged fixture', 'config_fields': []}
+    def get_model_list_info(self): return {'version': 1, 'source': 'provider-api'}
+    async def list_models(self): return [{'id': 'packaged-model'}]
+''')
+    reseal(payload)
+    digest = manifest_digest(payload)
+    for key, value in load_runtime(payload, expected_sha256=digest).environment().items():
+        monkeypatch.setenv(key, value)
+    # Preparation has a per-helper bytecode rule; keep its process-local changes
+    # from escaping this in-process test, as actual probes exit after one query.
+    monkeypatch.setattr(sys, 'path', sys.path[:])
+    monkeypatch.setattr(sys, 'dont_write_bytecode', sys.dont_write_bytecode)
+    monkeypatch.setenv('PYTHONDONTWRITEBYTECODE', '1')
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'registry'))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Packaged provider discovery reached a source fetch or installer')
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+    monkeypatch.setattr(subprocess, 'check_output', forbidden)
+    for name, kind in (('file', 'File'), ('git', 'Git'), ('http', 'Http'), ('zip', 'Zip')):
+        handler = __import__('amplifier_foundation.sources.' + name, fromlist=['x'])
+        monkeypatch.setattr(getattr(handler, kind + 'SourceHandler'), 'resolve', forbidden)
+    request = {'module': module, 'action': 'providers.models',
+               source_field: uri if captured else 'git+https://example.invalid/unlisted@main',
+               'registryHome': str(tmp_path / 'registry')}
+    try:
+        if captured:
+            result = await provider_probe.query(request)
+            assert result['models'] == [{'id': 'packaged-model'}]
+            assert result['info']['name'] == 'Packaged fixture'
+        else:
+            with pytest.raises(provider_probe.ProbeFailure) as raised:
+                await provider_probe.query(request)
+            assert raised.value.diagnostic == {
+                'module': module, 'stage': 'preparation', 'category': 'SourceResolutionDenied'}
+        # This verifies every declared byte and rejects any new editable metadata
+        # or bytecode, rather than trusting the same manifest digest alone.
+        load_runtime(payload, expected_sha256=digest)
+        assert not (tmp_path / 'registry' / 'cache' / 'install-state.json').exists()
+    finally:
+        sys.modules.pop(import_name, None)
+
+
+@pytest.mark.parametrize('identity', ['missing-digest', 'mutable', 'invalid-policy'])
+async def test_probe_refuses_incomplete_runtime_identity_before_provider_import(monkeypatch, identity):
+    monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', '/unused-selected-payload')
+    monkeypatch.setenv('AMPLIFIER_RUNTIME_IMMUTABLE',
+                       '0' if identity == 'mutable' else 'invalid' if identity == 'invalid-policy' else '1')
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', raising=False)
+    monkeypatch.setattr(provider_probe, 'provider_class',
+                       lambda module: pytest.fail('An incomplete selection imported a provider'))
+    with pytest.raises(provider_probe.ProbeFailure) as raised:
+        await provider_probe.query({'module': 'fixture', 'action': 'providers.schema'})
+    assert raised.value.diagnostic == {'module': 'fixture', 'stage': 'import', 'category': 'ValueError'}
+
+
+@pytest.mark.parametrize('immutable', [False, True])
+async def test_probe_dependency_policy_covers_import_calls_and_cleanup(monkeypatch, immutable):
+    import asyncio
+    import sys
+    from amplifier_foundation.modules import DependencyInstallationDenied
+    from amplifier_foundation.modules.install_policy import assert_installation_allowed
+
+    monkeypatch.setenv('AMPLIFIER_RUNTIME_IMMUTABLE', '1' if immutable else '0')
+    observed = []
+    def observe(stage):
+        if immutable:
+            with pytest.raises(DependencyInstallationDenied):
+                assert_installation_allowed(sys.executable)
+        else:
+            assert_installation_allowed(sys.executable)
+        observed.append(stage)
+
+    class Provider:
+        def __init__(self, config=None): observe('construct')
+        def get_info(self): return {'config_fields': []}
+        def get_model_list_info(self): return {'version': 1, 'source': 'provider-api'}
+        async def list_models(self):
+            async def child(): observe('list')
+            await asyncio.create_task(child())
+            return []
+        async def close(self): observe('close')
+
+    def selected(module):
+        observe('import')
+        return Provider
+    monkeypatch.setattr(provider_probe, 'provider_class', selected)
+    result = await provider_probe.query({'module': 'fixture', 'action': 'providers.models'})
+    assert result['models'] == []
+    assert observed == ['import', 'import', 'construct', 'close', 'construct', 'list', 'close']
+    assert_installation_allowed(sys.executable)
+
+
 @pytest.mark.parametrize('surface', ['probe', 'mounted'])
 @pytest.mark.parametrize('kind', ['fixed', 'tiered'])
 async def test_model_subclass_pricing_survives_catalog_surfaces_and_restart(

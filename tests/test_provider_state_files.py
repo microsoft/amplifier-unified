@@ -298,8 +298,9 @@ def module_source(registry, prepared):
         def from_dict(value):
             return Source()
 
-        async def prepare(self, strict):
+        async def prepare(self, strict, install_deps=True):
             # The registry of this process, as a probe sets it for a module source.
+            assert install_deps is True
             assert os.environ['AMPLIFIER_HOME'] == str(registry)
             prepared.append(os.environ['AMPLIFIER_HOME'])
 
