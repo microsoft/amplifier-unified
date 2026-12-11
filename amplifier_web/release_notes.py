@@ -150,6 +150,9 @@ def bundled():
 def history(cached=(), latest=None):
     """Installed entries win over stale cached text; retain fetched future notes."""
     from . import __version__
+    # A private review identity is not a new public release-notes version.
+    if re.fullmatch(r'\d+\.\d+\.\d+\.dev0\+review\.[a-f0-9]{64}', __version__):
+        return retain(bundled())
     try:
         saved = parse(json.dumps({'schemaVersion': 1, 'releases': cached},
                                  ensure_ascii=False, separators=(',', ':'))) if cached else []

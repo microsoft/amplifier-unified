@@ -2533,6 +2533,43 @@ class AppService:
             from .update_report import collect
             result = await collect(self.update_manager)
             return {'accepted': True, 'revision': self.state['revision'], 'effects': [], 'result': result}
+        if (action == "runtime.control" and str(args.get("operation", "")).startswith("mcp.skills.")):
+            raise AppError("Use the conversation's Skills controls, not raw runtime controls.", 403)
+        if action in {"smartTools.skillsInspect", "smartTools.skillsSource", "smartTools.skillsDiscover", "smartTools.skillsGrant"}:
+            from .prompt_suggestions import BROWSER
+            browser = BROWSER.get()
+            if origin not in {"ui", "user"} or not browser or not browser["valid"]():
+                raise AppError("Use the signed-in browser's Skills controls.", 403)
+        if origin == "agent" and action in {"smartTools.eventsSubscribe", "smartTools.subscribe", "smartTools.readResource"}:
+            if not caller_session_id or args.get("sessionId", caller_session_id) != caller_session_id:
+                raise AppError("This observation must belong to the calling conversation.", 403)
+            args = {**args, "sessionId": caller_session_id}
+        if action in {'smartTools.resume', 'smartTools.taskGet', 'smartTools.taskResult',
+                      'smartTools.taskCancel', 'smartTools.taskUpdate', 'smartTools.taskRecover', 'smartTools.taskSubscribe'}:
+            if not self.smart_tools:
+                raise AppError('Smart Tools service is unavailable.')
+            operation = self.smart_tools.operation(args['operationId'])
+            target_session = (operation or {}).get('target', {}).get('sessionId')
+            if operation is None or (
+                    origin == 'agent' and (not caller_session_id or target_session != caller_session_id)):
+                raise AppError('This operation does not belong to the calling conversation.', 403)
+            if origin in {'ui', 'user'}:
+                scope = self.smart_tools.interactions.active.get(args['operationId'])
+                client_id = self.clients.current.get()
+                if (not client_id or target_session and self.state.get('selectedSessionId') != target_session
+                        or scope and scope.client not in (None, client_id)):
+                    raise AppError('Open this operation in its originating browser.', 403)
+            elif origin != 'agent':
+                raise AppError('This operation requires its original caller.', 403)
+        if action in {'smartTools.eventsCancel', 'smartTools.eventsReconnect'}:
+            subscription = next((row for row in self.smart_tools.state["subscriptions"]
+                                 if row["id"] == args["subscriptionId"]), None)
+            if subscription is None:
+                raise AppError("This observation is unavailable.", 404)
+            sid = subscription.get("sessionId")
+            if (origin == "agent" and (not caller_session_id or sid != caller_session_id)
+                    or origin in {"ui", "user"} and sid != self.state.get("selectedSessionId")):
+                raise AppError("This observation belongs to another conversation.", 403)
         if action == 'smartTools.readResult':
             if not self.smart_tools:
                 raise AppError('Smart Tools service is unavailable.')
@@ -4227,7 +4264,14 @@ class AppService:
                     self.smart_canvas.context(args)
                 else:
                     scoped_args = copy.deepcopy(args)
-                    if action in {'smartTools.call','smartTools.open'}:
+                    if action == "smartTools.readResource" and origin == "agent":
+                        from .collaboration import BINDING
+                        binding = BINDING.get() or {}
+                        captured = copy.deepcopy(binding.get("_mcpSkillAuthority"))
+                        if captured is not None:
+                            scoped_args["_skillGuard"] = self.smart_tools.skills_bridge.resource_guard(
+                                captured, binding.get("_runtimeOwnerId"), caller_session_id)
+                    if action in {'smartTools.call','smartTools.open','smartTools.eventsSubscribe','smartTools.subscribe'}:
                         scoped_args.setdefault('sessionId',self.state.get('selectedSessionId'))
                     if action == 'smartTools.appCall':
                         self.smart_canvas.admit_call(args)
@@ -6448,7 +6492,7 @@ class AppService:
         args = {key: value for key, value in args.items()
                 if key not in {'_generationId', '_runtimeSessionId', '_inputBindings', '_inputClients',
                                '_workOrigin', '_workDispatchGuarded', '_responseMode', '_childOrigin', '_runtimeOwnerId',
-                               '_handoffSnapshot'}
+                               '_handoffSnapshot', '_mcpSkillAuthority'}
                 and (operation == 'capacity.admit' or key not in {'_handoffDrain', '_nativeChild'})}
         from .workspace_work_effects import APP_EFFECT, app_request
         token = APP_EFFECT.set(app_request(operation, args, session_id))
@@ -6458,6 +6502,8 @@ class AppService:
             APP_EFFECT.reset(token)
 
     async def _client_app_bridge(self, operation, args, session_id, transport):
+        if operation == "mcp.skills":
+            return await self.smart_tools.skills_bridge.call(args, session_id, transport)
         if '_inputClients' not in transport:
             return await self._app_bridge(operation, args, session_id)
         # The worker stamps this from accepted inputs, replacing any tool args.
@@ -6726,7 +6772,8 @@ class AppService:
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Shares must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
-            if args['action'] in {'canvas.show','smartTools.call','smartTools.open','runtime.dependencies'}:
+            if args['action'] in {'canvas.show','smartTools.call','smartTools.open','smartTools.readResource',
+                                 'smartTools.eventsSubscribe','smartTools.subscribe','runtime.dependencies'}:
                 action_args.setdefault('sessionId',session_id)
             if args['action'] in {'session.export', 'session.exportDeliver', 'feedback.excerpt.review', 'feedback.excerpt.stage'}:
                 if action_args.get('id', session_id) != session_id:

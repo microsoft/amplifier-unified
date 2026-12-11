@@ -1390,7 +1390,12 @@ class RuntimeManager:
                     task.add_done_callback(row["bridge_tasks"].discard)
                     if data.get('operation') == 'capacity.admit' and data.get('args', {}).get('waitForCapacity'):
                         row.setdefault('capacity_bridges', {})[data['id']] = {'task': task, 'args': data['args']}
+                    elif data.get("operation") == "mcp.skills":
+                        row.setdefault("skill_bridges", {})[data["id"]] = task
                 elif data.get('op') in {'bridge.cancel', 'bridge.received'}:
+                    skill = row.get("skill_bridges", {}).pop(data.get("id"), None)
+                    if skill and data["op"] == "bridge.cancel" and self.workers.get(sid) is row:
+                        skill.cancel()
                     bridge = row.get('capacity_bridges', {}).pop(data.get('id'), None)
                     if bridge and data['op'] == 'bridge.cancel' and self.workers.get(sid) is row:
                         task = asyncio.create_task(self._cancel_capacity_bridge(sid, row, bridge))

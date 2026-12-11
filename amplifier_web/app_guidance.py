@@ -128,6 +128,9 @@ async def install_app_access(coordinator, bridge, *, execution_role):
     from .tool_approval_scope import install as install_tool_approval_scope
     approval_scope = install_tool_approval_scope(coordinator, inspect_tool)
     def guard_tools(incoming=None):
+        executor = coordinator.get_capability("mcp.skills_guard_executor")
+        if incoming and callable(executor):
+            incoming = (incoming[0], executor(incoming[1]))
         check = coordinator.get_capability('web.work_effect_check')
         if not callable(check):
             return incoming[1] if incoming else None
@@ -141,11 +144,14 @@ async def install_app_access(coordinator, bridge, *, execution_role):
             def __getattr__(self, name):
                 return getattr(self.original, name)
             def __setattr__(self, name, value):
-                if name in ('original', 'mounted_name', '_work_check', '_work_delivery_guard'):
+                if name in ('original', 'mounted_name', '_work_check', '_work_delivery_guard', 'execute'):
                     object.__setattr__(self, name, value)
                 else:
                     # Hooks configure the mounted tool. Keep their policy on
                     # the delegate that executes, not shadowed on this wrapper.
+                    # Executor adapters capture this wrapper's bound method;
+                    # forwarding that assignment back into the delegate would
+                    # create a wrapper -> delegate -> wrapper execution cycle.
                     setattr(self.original, name, value)
             async def execute(self, arguments):
                 from .performance_diagnostics import tool_scope
@@ -201,6 +207,9 @@ async def install_app_access(coordinator, bridge, *, execution_role):
                             'message': 'Current Work requirements or host execution scope are unavailable.'})
                     mark(timing, 'body.start')
                     try:
+                        skill_guard = coordinator.get_capability("web.mcp_skills.guard_tool")
+                        if skill_guard is not None:
+                            await skill_guard(self.mounted_name, arguments)
                         with approval_scope.execution(self.mounted_name, self, arguments):
                             result = await self.original.execute(arguments)
                         if timing and getattr(result, 'success', None) is False:
@@ -326,6 +335,9 @@ async def install_app_access(coordinator, bridge, *, execution_role):
             if error is not None:
                 return ToolResult(success=False, error=error)
             try:
+                skill_guard = coordinator.get_capability("web.mcp_skills.guard_tool")
+                if skill_guard is not None:
+                    await skill_guard(self.name, input)
                 if 'target' in input.get('args', {}) and input['operation'] != 'get_state':
                     return ToolResult(success=False, error={
                         'code': 'link_unsupported', 'message': 'Only status is supported on a linked Amplifier.'})

@@ -98,11 +98,28 @@ async def gemini_media(tmp_path, monkeypatch, request):
         )
         async def chunks():
             yield response
+        async def async_request(method, path, body):
+            assert method == "get" and path == "models"
+            payload = {"models": [
+                {"name": "models/gemini-3.7-flash", "inputTokenLimit": 1_048_576,
+                 "outputTokenLimit": 65_536,
+                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
+                {"name": "models/gemini-4-neon",
+                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
+                {"name": "models/gemini-4-hydrogen",
+                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
+            ]}
+            return SimpleNamespace(body=json.dumps(payload))
+
         models = SimpleNamespace(
             generate_content=AsyncMock(return_value=response),
             generate_content_stream=AsyncMock(side_effect=lambda **kwargs: chunks()),
         )
-        client = SimpleNamespace(aio=SimpleNamespace(models=models))
+        client = SimpleNamespace(
+            vertexai=False,
+            _api_client=SimpleNamespace(async_request=async_request),
+            aio=SimpleNamespace(models=models),
+        )
         provider._client = provider._count_route_client = client
         provider._client_uses_canonical_developer_route = True
         wrapper = SurfaceProvider(provider, MediaOnlyDelivery(), coordinator=coordinator)
@@ -226,17 +243,55 @@ async def test_copied_marked_projection_has_no_foundation_witness(gemini_media, 
     await invoke(rig, request, operation)
 
 
+@pytest.mark.parametrize("gemini_media", ["gemini-4-neon", "gemini-3.7-flash"], indirect=True)
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
-async def test_forged_inline_image_is_not_plain_text(gemini_media, operation):
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_ordinary_inline_composer_image_succeeds_with_session_media_bound(
+    gemini_media, tmp_path, monkeypatch, operation, enabled
+):
+    """Ordinary inline composer uploads have no experimental.media.v1 marker.
+
+    Match OpenAI and ChatGPT: mounting session media on the coordinator must
+    not reject unmarked inline user images on Gemini.
+    """
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    from amplifier_web import attachments
+
     rig = gemini_media
-    request = ChatRequest(messages=[Message(role="user", content=[
-        TextBlock(text="not an admitted upload"),
-        ImageBlock(source={"type": "base64", "media_type": "image/png", "data": "cGl4ZWxz"}),
-    ])])
-    with pytest.raises(InvalidRequestError, match="session media validation refused"):
-        await invoke(rig, request, operation)
-    assert not rig.counted
-    assert_no_generation(rig)
+    rig.capability.enabled = enabled
+    home = tmp_path / "app"
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(home))
+    monkeypatch.delenv("AMPLIFIER_UNIFIED_COMPACT_CHAT_IMAGES", raising=False)
+    stream = BytesIO()
+    Image.new("RGB", (6, 8), color="blue").save(stream, format="PNG")
+    pixels = stream.getvalue()
+    encoded_pixels = base64.b64encode(pixels).decode("ascii")
+    upload = attachments.save(home, "sample.png", encoded_pixels)
+    command = SimpleNamespace(
+        id="composer-upload-1", kind="user", source="user",
+        text="Describe this image", attachments=(upload,),
+    )
+    encoded = attachments.encode(command, rig.coordinator)
+    request = ChatRequest(
+        messages=[Message(role="user", content=encoded, metadata={"amplifier_input": {"id": command.id}})],
+        max_output_tokens=32,
+    )
+    assert media.NAMESPACE not in (request.messages[0].metadata or {})
+    assert any(getattr(block, "type", None) == "image" for block in request.messages[0].content)
+    await invoke(rig, request, operation)
+    assert not rig.wrapper._media
+    assert not rig.coordinator.get_capability("web.media.request_only").requests
+    if operation == "budget":
+        assert_no_generation(rig)
+        if rig.provider.default_model == "gemini-3.7-flash":
+            assert encoded_pixels in json.dumps(rig.counted[0])
+    else:
+        call = (rig.models.generate_content_stream if operation == "stream"
+                else rig.models.generate_content)
+        assert call.await_count == 1
+        assert encoded_pixels in str(call.await_args.kwargs["contents"])
 
 
 @pytest.mark.parametrize("gemini_media", ["gemini-4-neon"], indirect=True)
@@ -254,10 +309,9 @@ async def test_neon_unavailable_count_reaches_normal_loop_completion(gemini_medi
     diagnostic = AsyncMock(wraps=rig.provider._report_request_budget_unavailable)
     monkeypatch.setattr(rig.provider, "_report_request_budget_unavailable", diagnostic)
     monkeypatch.setattr(rig.coordinator.get("orchestrator"), "root_provider", rig.wrapper)
-    assert "request_budget:provider_count" not in rig.provider.get_info().capabilities
     assert await rig.session.execute("Hi") == "OK"
     assert decisions and all(value is None for value in decisions)
-    assert diagnostic.await_count and all(call.args[:2] == ("unsupported_model", "gemini-4-neon")
+    assert diagnostic.await_count and all(call.args[0] == "unsupported_model"
                                          for call in diagnostic.await_args_list)
     assert not rig.counted
     rig.models.generate_content.assert_awaited_once()

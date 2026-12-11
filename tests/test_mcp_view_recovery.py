@@ -201,9 +201,10 @@ async def test_catalog_refresh_commits_definitions_and_generation_together(app):
     received = asyncio.Event()
     class Connection:
         catalog_epoch = 1
-        async def request(self, method, **kwargs):
+        catalog_deadline = float('inf')
+        async def all_tools(self, **kwargs):
             received.set()
-            return {'tools': changed}
+            return changed
     connection = Connection()
     manager.connections['fixture'] = connection
     try:

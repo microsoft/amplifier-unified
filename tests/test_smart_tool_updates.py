@@ -30,12 +30,20 @@ async def managed(tmp_path):
     yield manager
     await manager.close()
 
-async def test_activation_preserves_settings_and_never_calls_tools(managed, tmp_path):
+async def test_activation_preserves_settings_and_never_calls_tools(managed, tmp_path, monkeypatch):
+    from amplifier_module_tool_mcp.connection import Connection as SharedConnection
+    listeners = []
+    listen = SharedConnection._listen
+    async def observed_listener(connection):
+        listeners.append(connection)
+        await listen(connection)
+    monkeypatch.setattr(SharedConnection, "_listen", observed_listener)
     await managed.connect('board')
     before = copy.deepcopy(managed._server('board'))
     old = managed.connections['board']
     count = len(managed.service.published)
     await managed.activate_update('old', 'new')
+    assert managed.connections['board'] in listeners
     current = managed._server('board')
     assert current['installationId'] == 'new'
     assert old.task.done()

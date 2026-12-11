@@ -222,7 +222,7 @@ async def test_authentication_http_scope_and_pending_use_real_sdk(tmp_path,monke
             'source':{'id':'fixture://one','revision':'record-1'},'observedAt':1800000000,'semanticKey':'record-1','summary':'One permitted exact record remains pending','evidence':[]}
     await remote.start()
     try:
-        await app.smart_tools.configure({'id':'remote','name':'Qualified HTTP fixture','transport':'streamable-http','url':remote.origin+'/mcp','auth':'oauth','installationId':'a'*24})
+        await app.smart_tools.configure({'id':'remote','name':'Qualified HTTP fixture','transport':'streamable-http','url':remote.origin+'/mcp','auth':'oauth','oauth':remote.preregister(),'installationId':'a'*24})
         await authorize(app.smart_tools,remote)
         await wait_for(lambda: app.smart_tools.oauth.status('remote')['phase']=='ready')
         descriptor.update(connectionId='remote',toolName='exact_observe')

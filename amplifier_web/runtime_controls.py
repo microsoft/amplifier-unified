@@ -562,6 +562,10 @@ class RuntimeControls:
                 expected_process_owner=(args.get("processId"), args.get("ownerId")),
                 provenance={"source": operation, "actor": args.get("actor", "ui"),
                             "operation_id": args.get("operationId")}, checkpoint=False)
+        if operation in {"mcp.skills.inspect", "mcp.skills.grant"}:
+            # Human consent cannot hold the control lock needed for revocation.
+            # The shared policy rechecks its own exact revision after consent.
+            return await self._perform(operation, args)
         async with self.lock:
             return await self._perform(operation, args)
 
@@ -646,6 +650,29 @@ class RuntimeControls:
             return result
         if operation == "configuration.inspect":
             return self.configuration()
+        if operation == "mcp.skills.inspect":
+            from .decision_accounts import logical_plan
+            policy = self.coordinator.get_capability("mcp.skills_policy")
+            # Private host RPC only. Source editing must not round-trip the
+            # redacted public configuration into settings and overwrite secrets.
+            plan = logical_plan(self.coordinator.config)
+            stored = override_path(self.session.session_id)
+            saved = json.loads(stored.read_text()) if stored.exists() else {}
+            for section in SECTIONS:
+                current = {identity(row) for row in plan.get(section, [])}
+                plan.setdefault(section, []).extend(
+                    row for row in saved.get(section, []) if row.get("enabled") is False and identity(row) not in current)
+            return {"plan": plan,
+                    "policy": policy.export_state() if policy else None}
+        if operation == "mcp.skills.grant":
+            policy = self.coordinator.get_capability("mcp.skills_policy")
+            if policy is None or type(args.get("allowed")) is not bool:
+                raise ValueError("This runtime has no enforced MCP skills policy.")
+            if args["allowed"]:
+                await policy.observe(args["server"], args["entry"], args["binding"])
+            await (policy.grant if args["allowed"] else policy.revoke)(
+                args["server"], args["uri"], args["binding"])
+            return {"policy": policy.export_state()}
         if operation == "history.snapshot":
             self.require_idle()
             await self.checkpoint()

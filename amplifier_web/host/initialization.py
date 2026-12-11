@@ -2,7 +2,7 @@
 
 
 def initialization_hooks(*, isolation, decision_accounts, routing, retain, ephemeral_servers=None, providers=(),
-                         media=None, hooks=()):
+                         media=None, hooks=(), mcp_skills=None):
     """Use the native declarations that this session will load."""
     from ..provider_state_files import uses_state_files
     from .hook_config import MODULE, reference_name, destinations_in
@@ -11,7 +11,7 @@ def initialization_hooks(*, isolation, decision_accounts, routing, retain, ephem
                       for _, destination in destinations_in(row.get("config")))
     state_files = uses_state_files(providers)
     if not (isolation or decision_accounts.records or ephemeral_servers is not None
-            or state_files or bound_hooks or media is not None):
+            or state_files or bound_hooks or media is not None or mcp_skills is not None):
         return {"before_initialize": routing} if routing else {}
 
     async def before_initialize(constructing):
@@ -25,6 +25,8 @@ def initialization_hooks(*, isolation, decision_accounts, routing, retain, ephem
             media(constructing)
         if ephemeral_servers is not None:
             constructing.coordinator.register_capability("mcp.ephemeral_servers", ephemeral_servers)
+        if mcp_skills is not None:
+            await mcp_skills(constructing)
         if isolation:
             await isolation.before_initialize(constructing)
         if decision_accounts.records:

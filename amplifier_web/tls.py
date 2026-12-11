@@ -33,7 +33,11 @@ def _names(config: dict, *, computer: bool = True) -> tuple[list[str], list[str]
         except ValueError:
             pass
     ips = ["127.0.0.1", "::1"]
-    for origin in config["public_origins"]:
+    origins = list(config["public_origins"])
+    sandbox = config.get("mcp_sandbox")
+    if sandbox and sandbox.get("tls"):
+        origins.append(sandbox["origin"])
+    for origin in origins:
         host = canonical_host(urlsplit(origin).hostname)
         try:
             ips.append(str(ipaddress.ip_address(host)))

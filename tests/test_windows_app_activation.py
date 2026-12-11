@@ -19,7 +19,7 @@ class _AfterPlatformGate(Exception):
 
 
 class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
-    def owner(self, platform):
+    def owner(self, platform, version="0.0.0"):
         source = Path(__file__).resolve().parents[1] / "amplifier_web/app_updates.py"
         # Include the real admission helpers as well as the activation body.
         # These historical receipts have no channel/composition selection; the
@@ -34,6 +34,19 @@ class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
         intent_namespace = {}
         exec(compile(ast.Module(body=[intent], type_ignores=[]), str(readiness), "exec"),
              intent_namespace)
+        review = source.with_name("review_mode.py")
+        review_nodes = [n for n in ast.parse(review.read_text()).body
+                        if isinstance(n, ast.FunctionDef) and n.name in {"active", "require_public_host"}
+                        or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DETAIL" for t in n.targets)]
+        review_namespace = {"Path": Path, "__file__": str(review)}
+        exec(compile(ast.Module(body=review_nodes, type_ignores=[]), str(review), "exec"),
+             review_namespace)
+        artifacts = source.with_name("app_release_artifacts.py")
+        stable = next(n for n in ast.parse(artifacts.read_text()).body
+                      if isinstance(n, ast.FunctionDef) and n.name == "stable_version")
+        artifact_namespace = {"re": re}
+        exec(compile(ast.Module(body=[stable], type_ignores=[]), str(artifacts), "exec"),
+             artifact_namespace)
         def imports(name, *args, **kwargs):
             if name == "update_readiness":
                 return SimpleNamespace(valid_update_intent=intent_namespace["valid_update_intent"])
@@ -48,6 +61,9 @@ class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
         namespace = {
             "__builtins__": {**vars(builtins), "__import__": imports},
             "sys": SimpleNamespace(platform=platform), "re": re, "copy": copy, "asyncio": asyncio,
+            "review_mode": SimpleNamespace(require_public_host=review_namespace["require_public_host"]),
+            "__version__": version,
+            "artifacts": SimpleNamespace(stable_version=artifact_namespace["stable_version"]),
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), namespace)
         return namespace["_activate"]
@@ -79,6 +95,14 @@ class NativeActivationAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pendingRestart", state)
         manager.diagnostics.record.assert_called_once_with(
             "restart-capability", "failed", errorType="RuntimeError")
+
+    async def test_review_package_refuses_before_platform_admission(self):
+        manager, state = self.manager()
+        before = copy.deepcopy(state)
+        with self.assertRaisesRegex(ValueError, "unpublished review package"):
+            await self.owner("win32", "0.0.0.dev0+review.synthetic")(manager)
+        self.assertEqual(state, before)
+        manager.diagnostics.begin.assert_not_called()
 
     async def test_windows_force_is_not_an_escape_and_keeps_the_candidate(self):
         manager, state = self.manager()

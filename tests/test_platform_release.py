@@ -398,9 +398,14 @@ def test_copied_publisher_preserves_historical_windows_without_new_handoff_impor
     import subprocess
     root=tmp_path/'historical';(root/'scripts').mkdir(parents=True)
     dist=root/'dist';dist.mkdir();(dist/'original.whl').write_bytes(b'fixture')
-    tools=tmp_path/'copied-tools';tools.mkdir()
+    tools=tmp_path/'copied-tools/scripts';tools.mkdir(parents=True)
     script=tools/'release.py'
     script.write_bytes((Path(__file__).parents[1]/'scripts/release.py').read_bytes())
+    (tools/'public_client_guard.py').write_bytes(
+        (Path(__file__).parents[1]/'scripts/public_client_guard.py').read_bytes())
+    policy=tools.parent/'amplifier_web/review_mode.py'
+    policy.parent.mkdir()
+    policy.write_bytes((Path(__file__).parents[1]/'amplifier_web/review_mode.py').read_bytes())
     # This source intentionally predates both the complete and independent owners.
     producer=root/'scripts/windows_consumer_release.py'
     producer.write_text("import json,sys\nfrom pathlib import Path\np=Path(sys.argv[sys.argv.index('--output')+1])\n"

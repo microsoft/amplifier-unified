@@ -412,6 +412,19 @@ def compose_bundles(base, overlay):
     return result
 
 
+def discovery_sources(*groups):
+    """Stable additive discovery, including typed MCP sources selected by users."""
+    result = []
+    seen = set()
+    for group in groups:
+        for source in group:
+            key = json.dumps(source, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            if key not in seen:
+                seen.add(key)
+                result.append(copy.deepcopy(source))
+    return result
+
+
 def imagegen_defaults(base, behavior):
     """Add image discovery without replacing an explicit root tool's policy.
 
@@ -430,7 +443,7 @@ def imagegen_defaults(base, behavior):
         for row in base.tools:
             if row['module'] == 'tool-skills':
                 config = row.setdefault('config', {})
-                config['skills'] = list(dict.fromkeys([*config.get('skills', []), *skill_paths]))
+                config['skills'] = discovery_sources(config.get('skills', []), skill_paths)
     behavior.tools = [row for row in behavior.tools
                       if row['module'] not in {'tool-image', 'tool-skills'} or row['module'] not in existing]
     return base, behavior
@@ -474,8 +487,8 @@ def capability_defaults(base, behavior, defaults):
             if path_key:
                 for item in previous:
                     config = item.setdefault('config', {})
-                    config[path_key] = list(dict.fromkeys([
-                        *config.get(path_key, []), *row.get('config', {}).get(path_key, [])]))
+                    config[path_key] = discovery_sources(
+                        config.get(path_key, []), row.get('config', {}).get(path_key, []))
         setattr(behavior, section, additions)
     # A default can introduce a specialist, not reconfigure a same-named one.
     behavior.agents = {name: agent for name, agent in behavior.agents.items()

@@ -37,6 +37,72 @@ def test_normal_chat_retains_live_facts_without_settings_history():
     assert result['runtimeControl']['chat']['configuration.providers'] == {'provider': 'ready'}
 
 
+@pytest.mark.parametrize("selected", ["chat", "other", None])
+def test_event_control_receipts_follow_only_the_selected_observation(selected):
+    state = heavy()
+    state["selectedSessionId"] = selected
+    smart = state["smartTools"]
+    smart["subscriptions"] = [
+        {"id": sid + "-stream", "sessionId": sid, "serverId": "s", "status": "active",
+         "revision": 4, "events": [], "arguments": {"private": "filters"},
+         "configuration": "private-configuration", "account": "private-account"}
+        for sid in ("chat", "other")]
+    smart["operations"] = [
+        {"id": sid + "-" + outcome, "action": action,
+         "target": {"subscriptionId": sid + "-stream", "expectedRevision": 3},
+         "status": "failed", "error": "The observation changed.",
+         **({"requestState": "not_sent", "failureReason": "observation_changed"}
+            if outcome == "rejected" else {}),
+         "arguments": {"private": "input"}, "result": {"private": "body"}}
+        for sid in ("chat", "other")
+        for outcome, action in (("rejected", "smartTools.eventsCancel"), ("unknown", "smartTools.eventsReconnect"))]
+    smart["operations"] += [
+        {"id": "unrelated", "action": "smartTools.call", "target": {"subscriptionId": "chat-stream"},
+         "status": "failed", "error": "private-unrelated"},
+        {"id": "missing", "action": "smartTools.eventsCancel",
+         "target": {"subscriptionId": "removed-stream", "sessionId": "chat"},
+         "status": "failed", "error": "private-missing"}]
+    original = deepcopy(state)
+    projected = project(dict(state))["smartTools"]
+    assert state == original
+    assert [row["id"] for row in projected["subscriptions"]] == ([selected + "-stream"] if selected else [])
+    assert [row["id"] for row in projected["operations"]] == (
+        [selected + "-rejected", selected + "-unknown"] if selected else [])
+    if selected:
+        rejected, unknown = projected["operations"]
+        assert rejected["requestState"] == "not_sent" and rejected["failureReason"] == "observation_changed"
+        assert "requestState" not in unknown and "failureReason" not in unknown
+        assert rejected["target"] == {"subscriptionId": selected + "-stream", "expectedRevision": 3}
+    assert "private" not in json.dumps(projected)
+    settings = project({**state, "view": {"panel": "settings", "settingsExpanded": ["smart-tools"]}})
+    assert settings["smartTools"] == original["smartTools"]
+
+
+async def test_published_event_control_refusal_reaches_only_its_browser_chat(live):
+    service, first, second = live
+    for client, sid in (("browser-a", first), ("browser-b", second)):
+        await command(service, client, "session.select", {"id": sid})
+        await command(service, client, "view.update", {"patch": {"panel": None}})
+    smart = service._state.setdefault("smartTools", {})
+    smart["subscriptions"] = [
+        {"id": "owned-stream", "serverId": "s", "sessionId": first, "status": "active",
+         "revision": 4, "events": [], "heartbeatAt": 1}]
+    smart["operations"] = [{
+        "id": "accepted-control", "action": "smartTools.eventsCancel",
+        "target": {"subscriptionId": "owned-stream", "expectedRevision": 3},
+        "status": "failed", "requestState": "not_sent", "failureReason": "observation_changed",
+        "error": "This observation changed. Read its current revision."}]
+    service._publish_changes(globals={"smartTools"})
+    assert snapshot(service, "browser-a")["smartTools"]["operations"] == smart["operations"]
+    assert snapshot(service, "browser-b")["smartTools"]["operations"] == []
+    smart["subscriptions"][0]["heartbeatAt"] = 2
+    service._publish_changes(globals={"smartTools"})
+    current = snapshot(service, "browser-a")["smartTools"]
+    assert current["subscriptions"][0]["heartbeatAt"] == 2
+    assert current["subscriptions"][0]["revision"] == 4
+    assert current["operations"] == smart["operations"]  # No new command or invented success.
+
+
 def test_off_chat_notification_candidates_are_content_free_before_demand_filter():
     state = heavy()
     state['attention']['items'] += [
