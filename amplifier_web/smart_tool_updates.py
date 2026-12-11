@@ -100,7 +100,7 @@ class ManagedUpdates:
         return target
 
     async def _prepare_update_connection(self, row):
-        from .mcp_connection import Connection
+        from .mcp_connection import Connection, initialization_info
         secrets = {}
         for name, variable in row.get('env', {}).items():
             if not os.environ.get(variable):
@@ -108,7 +108,7 @@ class ManagedUpdates:
             secrets[name] = os.environ[variable]
         connection = Connection(row, secrets)
         try:
-            info = await asyncio.wait_for(asyncio.shield(connection.ready), 30)
+            info = initialization_info(await asyncio.wait_for(asyncio.shield(connection.ready), 30))
             definitions, values = await self._discover_catalog(connection)
             row.update(values)
             row.update(self._redact(info), status='connected', connectionState='ready', error=None, updatedAt=time.time())

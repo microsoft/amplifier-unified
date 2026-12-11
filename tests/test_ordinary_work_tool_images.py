@@ -7,7 +7,7 @@ import pytest
 
 from amplifier_core import HookResult
 from amplifier_web.host import media
-from fixtures.ordinary_work_image_fixture import work_root, assert_work_loads
+from fixtures.ordinary_work_image_fixture import WORK_HOOKS, WORK_TOOLS, assert_work_loads, work_root
 from test_narrow_tool_images import picture
 from test_tool_image_consumer_join import ScriptedReadProvider
 
@@ -286,3 +286,18 @@ def test_web_working_directory_default_is_materialized_without_changing_explicit
     config = SimpleNamespace(settings={}, workspace=tmp_path, access_mode="ask")
     _apply_host_policy(bundle, config)
     assert bundle.tools[0]["config"]["working_dir"] == (str(tmp_path) if configured is None else configured)
+
+
+@pytest.mark.parametrize("provider", ["provider-openai", "provider-anthropic"])
+def test_work_loads_require_exact_current_participant_identities(provider):
+    rows = [{"module": module, "mounted": True} for module in
+            ("loop-live", "context-managed", provider, *WORK_TOOLS, *WORK_HOOKS)]
+    assert_work_loads({"loads": rows}, provider)
+    for invalid in (
+        rows[:-1],  # Missing even though every remaining participant mounted.
+        rows + [rows[0]],  # Duplicate.
+        rows[:-1] + [{"module": "hook-computer-use", "mounted": True}],  # Same count, wrong identity.
+        [{**row, "mounted": False} if index == 0 else row for index, row in enumerate(rows)],
+    ):
+        with pytest.raises(AssertionError):
+            assert_work_loads({"loads": invalid}, provider)

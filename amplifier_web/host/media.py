@@ -66,6 +66,9 @@ class HostRegistrationView:
 
     async def mount(self, kind, value, name=None):
         if kind == "tools":
+            executor = self.native.get_capability("mcp.skills_guard_executor")
+            if callable(executor):
+                value = executor(value)
             guard = self.native.get_capability("web.work_guard_tools")
             if callable(guard):
                 value = guard((name or getattr(value, "name", None), value))

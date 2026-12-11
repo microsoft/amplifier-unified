@@ -1225,7 +1225,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                           application_host="Amplifier", shared_handle=None,
                           shared_handle_getter=None, shared_snapshot=None,
                           write_guard=None, resolved_root=None, execution_workspace=None, owner_session_id=None,
-                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, suspended_execution=None, **kwargs):
+                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, suspended_execution=None, mcp_skills_bridge=None, **kwargs):
     from ..worker_diagnostics import StartupTimings
     startup_timing = startup_timing or StartupTimings()
     if refresh_dependencies and resume:
@@ -1411,11 +1411,16 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         from .media import bind_media, finish_initial_media_mounts, hook_configuration
         def media(constructing):
             bind_media(constructing, store)
+        skills_installer = None
+        if mcp_skills_bridge is not None:
+            from .mcp_skills import Installer
+            skills_installer = Installer(mcp_skills_bridge, store, approvals)
         initialization = initialization_hooks(isolation=isolation, decision_accounts=decision_accounts,
                                               routing=routing, retain=retain_session,
                                               ephemeral_servers=ephemeral_mcp_servers,
                                               providers=prepared.mount_plan.get('providers', []),
-                                              hooks=prepared.mount_plan.get('hooks', []), media=media)
+                                              hooks=prepared.mount_plan.get('hooks', []), media=media,
+                                              mcp_skills=skills_installer.install if skills_installer else None)
         with startup_timing.phase('manager.session.create'):
             session = await prepared.create_session(session_id=runtime.session_id,
                 session_cwd=execution_workspace, approval_system=approvals, is_resumed=messages is not None,

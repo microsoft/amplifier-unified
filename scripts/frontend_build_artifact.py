@@ -21,6 +21,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from historical_web_layout import environment_directories
+import public_client_guard
 
 STATIC = 'amplifier_web/static'
 MAX_FILES = 10_000
@@ -122,6 +123,7 @@ def create(root, destination, env, *, static_directory=None):
     # This captures bytes against the local clean source; it does not establish
     # that the external builder used those inputs (nor qualify its output).
     files = regular_tree(output)
+    public_client_guard.source(root, static=output)
     if static_directory is not None:
         verify_transferred_build(root, output)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +183,7 @@ def verify(root, directory):
                 for name, path in regular_tree(directory / 'static')}
     if observed != assets:
         raise ValueError('Build output differs from its manifest')
+    public_client_guard.source(root, static=directory / 'static')
     return manifest
 
 

@@ -88,6 +88,7 @@ async def test_enabling_settles_existing_capability_and_permission_but_not_quest
     source['approvals'] += [
         {'id': 'ordinary', 'status': 'pending', 'options': ['allow', 'deny']},
         {'id': 'question', 'status': 'pending', 'options': ['first', 'second']},
+        {'id': 'explicit-skill-consent', 'status': 'pending', 'options': ['allow', 'deny'], 'requiresHuman': True},
         {'id': 'expired', 'status': 'pending', 'options': ['allow', 'deny'], 'resolutionReason': 'host_restarted'}]
     source['status'] = 'working'
     await save(app)
@@ -97,8 +98,30 @@ async def test_enabling_settles_existing_capability_and_permission_but_not_quest
     assert {r[1] for r in replies} == {grant['id'], 'ordinary'}
     assert app.configuration_authority.record(grant['id'])['status'] == 'active'
     assert next(r for r in source['approvals'] if r['id'] == 'question')['status'] == 'pending'
+    assert next(r for r in source['approvals'] if r['id'] == 'explicit-skill-consent')['status'] == 'pending'
     assert source['fileAccessPending']
     assert not any(call[0] == 'start' for call in app.runtime.calls)
+
+
+async def test_full_cannot_answer_explicit_skill_consent_but_user_can(app):
+    source = app.state["sessions"][0]
+    await save(app)
+    source["approvals"].append({"id": "skill-consent", "status": "pending",
+        "options": ["allow", "deny"], "requiresHuman": True})
+    replies = []
+    async def respond(sid, identity, decision):
+        replies.append((sid, identity, decision))
+    app.runtime.approval = respond
+    await app.access_mode.settle(source["id"], wait=True)
+    assert not replies and source["approvals"][-1]["status"] == "pending"
+    with pytest.raises(AppError, match="user approval"):
+        await agent(app, source, "approval.respond", {"sessionId": source["id"],
+            "id": "skill-consent", "decision": "allow"}, "agent-skill-consent")
+    assert not replies
+    await app.dispatch("approval.respond", {"sessionId": source["id"],
+        "id": "skill-consent", "decision": "allow"}, origin="ui", command_id="user-skill-consent")
+    await until(lambda: len(replies) == 1)
+    assert replies == [(source["id"], "skill-consent", "allow")]
 
 
 async def test_settlement_join_observes_actual_ack_and_cancelled_join_is_independent(app, monkeypatch):

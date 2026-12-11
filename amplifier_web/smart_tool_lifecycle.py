@@ -11,9 +11,7 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-import jsonschema
-
-from .mcp_connection import AuthenticationRequired, Connection
+from .mcp_connection import AuthenticationRequired, Connection, initialization_info
 
 HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
 CONNECTION_UNAVAILABLE = "Connect this tool before using it. Previous requests are never replayed."
@@ -34,10 +32,14 @@ def endpoint(value):
 
 
 def summary(tool):
-    ui = tool.get("_meta", {}).get("ui", {})
-    annotations = tool.get("annotations", {})
+    from .smart_tools import _ui
+    ui = _ui(tool)
+    annotations = tool.get("annotations") or {}
     return {"name":tool["name"], "title":str(tool.get("title") or annotations.get("title") or "")[:200],
             "description":str(tool.get("description", ""))[:600],
+            **({"execution": {"taskSupport": tool["execution"]["taskSupport"]}}
+               if isinstance(tool.get("execution"), dict)
+               and tool["execution"].get("taskSupport") in {"required", "optional", "forbidden"} else {}),
             "annotations":{k:v for k,v in annotations.items() if k in {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} and isinstance(v, bool)},
             "_meta":{"ui":{**({"resourceUri":ui["resourceUri"]} if isinstance(ui.get("resourceUri"), str) and len(ui["resourceUri"].encode()) <= 4000 else {}),
                              "visibility":[v for v in ui.get("visibility", ["model", "app"]) if v in {"model", "app"}][:2]}}}
@@ -75,6 +77,13 @@ class Lifecycle:
             raise ValueError("OAuth requires a Streamable HTTP endpoint.")
         if auth == "oauth" and references["headers"]:
             raise ValueError("Use OAuth or environment header references, not both.")
+        previous = next((item for item in self.state["servers"] if item["id"] == identity), None)
+        from .mcp_oauth import client_configuration
+        oauth = client_configuration(args.get("oauth", (previous or {}).get("oauth", {})))
+        if oauth and auth != "oauth":
+            if "oauth" in args:
+                raise ValueError("OAuth client settings require OAuth authentication.")
+            oauth = {}
         row = {"id": identity, "name": str(args.get("name") or Path(command).name)[:120],
                "transport": transport, "command": command if transport == "stdio" else "",
                "args": argv if transport == "stdio" else [], "env": references["env"] if transport == "stdio" else {},
@@ -84,12 +93,13 @@ class Lifecycle:
                "tools": [], "loadedSchemas": {}, "catalogState": "stale", "uiCapable": False,
                "account": {"status": "unknown"}, "authorization": {"consent": "unknown", "requestedScopes": [], "grantedScopes": None},
                "updatedAt": time.time()}
+        if oauth:
+            row["oauth"] = oauth
         def save(state):
             state["servers"] = [item for item in state["servers"] if item["id"] != identity] + [row]
             return row
         if row["installationId"] and not any(p["id"] == row["installationId"] for p in self.state["installations"]):
             raise ValueError("The selected installation no longer exists.")
-        previous = next((item for item in self.state["servers"] if item["id"] == identity), None)
         if previous:
             for field in ("accountBinding", "accountRevision", "lastAccountDecision"):
                 if field in previous:
@@ -120,6 +130,7 @@ class Lifecycle:
             await self._change(lambda _: row.update(catalogState="stale", loadedSchemas={}, updatedAt=time.time()))
         else:
             self.schemas.pop(identity, None)
+            await self.interactions.disconnected(connection)
             from .mcp_account import AccountReviewRequired
             review = isinstance(event, AccountReviewRequired) or isinstance(connection.failure, AccountReviewRequired)
             if review and row.get('account', {}).get('status') == 'verified':
@@ -127,22 +138,10 @@ class Lifecycle:
             await self._change(lambda _: row.update(status="disconnected", connectionState="account-review" if review else "disconnected", catalogState="stale", loadedSchemas={}, error=str(connection.failure) if review else "The connection closed. Reconnect explicitly; previous work was not replayed."))
 
     async def _discover_catalog(self, connection):
-        from .smart_tools import MAX_TOOLS, _bounded, _ui
-        epoch, tools, cursor, seen = connection.catalog_epoch, [], None, set()
-        for _ in range(20):
-            page = await connection.request("list_tools", cursor=cursor, timeout=30)
-            tools.extend(page.get("tools", []))
-            if len(tools) > MAX_TOOLS:
-                raise ValueError("This server exposes too many tools for one connection.")
-            _bounded(tools, 1_000_000)
-            cursor = page.get("nextCursor")
-            if not cursor:
-                break
-            if cursor in seen:
-                raise ValueError("Tool discovery returned a repeated page cursor.")
-            seen.add(cursor)
-        else:
-            raise ValueError("Tool discovery did not finish after 20 pages.")
+        from .smart_tools import MAX_TOOLS, _ui
+        epoch = connection.catalog_epoch
+        tools = await connection.all_tools(max_pages=20, max_items=MAX_TOOLS,
+                                           max_bytes=1_000_000, refresh=True)
         if epoch != connection.catalog_epoch:
             raise ValueError("The tool catalog changed while it was loading. Refresh discovery again.")
         names = [tool.get("name") for tool in tools]
@@ -162,12 +161,18 @@ class Lifecycle:
             # view must never observe new definitions under its old generation.
             if values['catalogEpoch'] != connection.catalog_epoch or self.connections.get(identity) is not connection:
                 raise ValueError('The tool connection changed before discovery could be published.')
+            row = self._server(identity)
+            if self.schemas.get(identity) == definitions and row.get('catalogState') == 'current':
+                # Revalidation of identical definitions is not a new user
+                # decision and must not invalidate their already loaded forms.
+                values.update(catalogRevision=row['catalogRevision'],
+                              loadedSchemas=copy.deepcopy(row.get('loadedSchemas', {})))
             self.schemas[identity] = definitions
-            self._server(identity).update(values)
+            row.update(values)
         await self._change(publish)
 
     async def connect(self, identity, reconnect=False, *, auth=None, auth_timeout=30, expected_configuration=None):
-        from .smart_tools import _bounded, configuration_key
+        from .smart_tools import configuration_key
         async with self.connection_locks.setdefault(identity, asyncio.Lock()):
             row = self._server(identity)
             if expected_configuration is not None and configuration_key(row) != expected_configuration:
@@ -189,8 +194,9 @@ class Lifecycle:
             connection = Connection(row, secrets, self._connection_changed, auth, auth_timeout)
             self.connections[identity] = connection
             try:
-                info = self._redact(_bounded(await asyncio.wait_for(asyncio.shield(connection.ready), auth_timeout), 128_000))
+                info = self._redact(initialization_info(await asyncio.wait_for(asyncio.shield(connection.ready), auth_timeout)))
                 await self.accounts.bind(row, connection, info)
+                connection.account_checked.set()
                 await self._refresh(identity, connection)
                 await self._change(lambda _: row.update(status="connected", connectionState="ready", **info, error=None, lastVerifiedAt=time.time(), updatedAt=time.time()))
                 return copy.deepcopy(row)
@@ -200,12 +206,23 @@ class Lifecycle:
                 if connection.ready.done() and not connection.ready.cancelled():
                     connection.ready.exception()
                 from .mcp_account import AccountReviewRequired
+                from amplifier_module_tool_mcp.oauth import ClientConfigurationRequired
+                if connection.challenge and not isinstance(exc, (asyncio.CancelledError, AccountReviewRequired, ClientConfigurationRequired)):
+                    exc = AuthenticationRequired("Authorization is required. Review this connection's sign-in or credential settings.")
+                elif (not isinstance(exc, (asyncio.CancelledError, TimeoutError, AccountReviewRequired, ClientConfigurationRequired))
+                      and connection.ready.done() and not connection.ready.cancelled()
+                      and connection.ready.exception() is not None):
+                    # Raw SDK handshake/auth validation errors can contain values
+                    # that have never reached the private store's redactor.
+                    exc = ValueError("The MCP server could not start or complete its connection handshake.")
                 phase = "account-review" if isinstance(exc, AccountReviewRequired) else "disconnected" if isinstance(exc, asyncio.CancelledError) else "auth-required" if isinstance(exc, AuthenticationRequired) else "error"
                 message = "The request was interrupted. Work was not replayed." if isinstance(exc, asyncio.CancelledError) else "The MCP server did not become ready within 30 seconds." if isinstance(exc, TimeoutError) else self._redact(str(exc))[:1000]
                 await self._change(lambda _: row.update(status=phase, connectionState=phase, catalogState="stale", loadedSchemas={}, error=message,
                     **({"authorization": connection.challenge} if connection.challenge else {})))
                 if isinstance(exc, asyncio.CancelledError):
                     raise
+                if isinstance(exc, ClientConfigurationRequired):
+                    raise exc
                 raise ValueError(message or "The MCP connection failed.") from None
 
     async def disconnect(self, identity):
@@ -218,6 +235,7 @@ class Lifecycle:
         connection = self.connections.pop(identity, None)
         if connection:
             await connection.close()
+            await self.interactions.disconnected(connection)
         self.schemas.pop(identity, None)
         await self._change(lambda _: row.update(status="disconnected", connectionState="disconnected", catalogState="stale", loadedSchemas={}, updatedAt=time.time()))
 
@@ -277,7 +295,7 @@ class Lifecycle:
         await self._change(lambda _: self._server(identity).update(loadedSchemas={t["name"]:t for t in selected}, loadedSchemaRevision=revision))
         return {"id": identity, "catalogRevision": revision, "tools": selected}
 
-    async def call_tool(self, identity, name, arguments, origin="ui", timeout_seconds=60, allowed_tools=None, expected_configuration=None, expected_catalog=None, dispatch_guard=None, independent=False):
+    async def call_tool(self, identity, name, arguments, origin="ui", timeout_seconds=60, allowed_tools=None, expected_configuration=None, expected_catalog=None, dispatch_guard=None, independent=False, operation_id=None, task=False):
         from .smart_tools import _bounded, _visible, configuration_key
         connection = await self._connection(identity)
         if expected_configuration is not None and configuration_key(self._server(identity)) != expected_configuration:
@@ -288,10 +306,8 @@ class Lifecycle:
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object.")
         _bounded(arguments, 256_000)
-        try:
-            jsonschema.validate(arguments, tool.get("inputSchema", {"type": "object"}))
-        except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
-            raise ValueError(f"The tool arguments do not match its schema: {exc.message[:300]}") from None
+        # The shared connection validates the captured schema offline immediately
+        # before its one send; the host owns visibility and argument-size policy.
         from .computers import TOOLS, CALL, INTERRUPT
         reach = {CALL, INTERRUPT}.issubset({entry.get('name') for entry in self._catalog(identity)}) and name in TOOLS
         if timeout_seconds is None and not reach:
@@ -301,9 +317,25 @@ class Lifecycle:
         if independent and (not reach or name != INTERRUPT):
             raise ValueError("Only scoped Amplifier Reach interruption uses the independent control lane.")
         epoch = connection.catalog_epoch
+        admitted_catalog = self._server(identity)["catalogRevision"]
+        admitted_tool = copy.deepcopy(tool)
+        outer_guard = dispatch_guard
+        def dispatch_guard():
+            current = self._catalog(identity, admitted_catalog)
+            if (self.connections.get(identity) is not connection
+                    or next((t for t in current if t.get("name") == name), None) != admitted_tool):
+                raise ValueError("The admitted tool contract changed before dispatch.")
+            if outer_guard is not None:
+                outer_guard()
         try:
             if independent:
                 result = await connection.interrupt(name, arguments, timeout=timeout_seconds, expected_epoch=epoch)
+            elif operation_id is not None and not reach:
+                result = await self.interactions.invoke(operation_id, connection, name, arguments,
+                    timeout=timeout_seconds, dispatch_guard=dispatch_guard, task=task)
+                from .mcp_interactions import Continuing
+                if isinstance(result, Continuing):
+                    return result
             else:
                 result = await connection.request("call_tool", name, arguments, read_timeout_seconds=timeout_seconds,
                     timeout=timeout_seconds + 1 if timeout_seconds is not None else None,

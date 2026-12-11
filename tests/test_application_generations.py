@@ -294,7 +294,7 @@ def isolated_launchers(tmp_path, archive=False):
     import shutil
     import subprocess
     import venv
-    from amplifier_web import app_component_graph, app_release_artifacts
+    from amplifier_web import app_component_graph, app_release_artifacts, review_mode
 
     home = tmp_path / 'owned-app'
     bootstrap = tmp_path / 'bootstrap'
@@ -313,6 +313,7 @@ def isolated_launchers(tmp_path, archive=False):
         shutil.copy2(generations.__file__, package / 'application_generations.py')
         shutil.copy2(app_component_graph.__file__, package / 'app_component_graph.py')
         shutil.copy2(app_release_artifacts.__file__, package / 'app_release_artifacts.py')
+        shutil.copy2(review_mode.__file__, package / 'review_mode.py')
         (package / '__main__.py').write_text('import sys,json\nfrom .application_generations import delegate\ndelegate()\nprint(json.dumps({"prefix":sys.prefix,"args":sys.argv[1:]}))\n')
         metadata = site / f'amplifier_unified-{version}.dist-info'
         metadata.mkdir()

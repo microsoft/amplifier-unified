@@ -12,9 +12,9 @@ count = 0
 
 @apps.tool(resource_uri='ui://counter/app', structured_output=True,
            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
-def counter_read() -> dict[str, Any]:
+def counter_read(callback_case: str = "", probe_id: str = "") -> dict[str, Any]:
     """Read the shared counter without changing it."""
-    return {'count':count}
+    return {'count':count, **({'callback_case': callback_case, 'probe_id': probe_id} if probe_id else {})}
 
 @apps.tool(resource_uri='ui://counter/app', structured_output=True)
 async def counter_add(amount: int = 1, delay_ms: int = 0) -> dict[str, Any]:

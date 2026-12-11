@@ -63,11 +63,12 @@ jobs:
         env:
           SELECTED_RELEASE_REVISION: ${{ inputs.release_revision }}
         run: |
-          mkdir -p "$RUNNER_TEMP/release-tools"
-          cp scripts/release.py scripts/consumer_release_assets.py scripts/release_qualification.py scripts/frontend_release_proof.py scripts/historical_web_layout.py amplifier_web/worker_startup_probe.py "$RUNNER_TEMP/release-tools/"
-          cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01375.py "$RUNNER_TEMP/release-tools/"
-          cp scripts/integration_checks.py "$RUNNER_TEMP/release-tools/"
-          python "$RUNNER_TEMP/release-tools/release.py" plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag --output "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/release-tools/scripts" "$RUNNER_TEMP/release-tools/amplifier_web"
+          cp scripts/release.py scripts/public_client_guard.py scripts/consumer_release_assets.py scripts/release_qualification.py scripts/frontend_release_proof.py scripts/historical_web_layout.py amplifier_web/worker_startup_probe.py "$RUNNER_TEMP/release-tools/scripts/"
+          cp scripts/upgrade_probe_checks.py tests/fixtures/update_probe_01375.py "$RUNNER_TEMP/release-tools/scripts/"
+          cp scripts/integration_checks.py "$RUNNER_TEMP/release-tools/scripts/"
+          cp amplifier_web/review_mode.py "$RUNNER_TEMP/release-tools/amplifier_web/"
+          python "$RUNNER_TEMP/release-tools/scripts/release.py" plan --revision "$SELECTED_RELEASE_REVISION" --fetch-tag --output "$GITHUB_OUTPUT"
       - name: Pin the verified selected commit
         env:
           RELEASE_REVISION: ${{ steps.release.outputs.revision }}
@@ -104,7 +105,7 @@ jobs:
           if-no-files-found: error
       - name: Bind the selected app and resolved host graph
         id: candidate
-        run: python "$RUNNER_TEMP/release-tools/release_qualification.py" candidate --evidence "$RUNNER_TEMP/host-resolution" --output "$GITHUB_OUTPUT"
+        run: python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" candidate --evidence "$RUNNER_TEMP/host-resolution" --output "$GITHUB_OUTPUT"
       - name: Share qualification tools from this workflow revision
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -117,28 +118,28 @@ jobs:
         run: echo "RELEASE_CANDIDATE=$RELEASE_CANDIDATE" >> "$GITHUB_ENV"
       - name: Select immutable checkout web layout
         id: web-layout
-        run: python "$RUNNER_TEMP/release-tools/historical_web_layout.py" describe --output "$GITHUB_OUTPUT"
+        run: python "$RUNNER_TEMP/release-tools/scripts/historical_web_layout.py" describe --output "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: ${{ steps.web-layout.outputs.cache-files }}
       - name: Prepare selected client source for host checks
-        run: python "$RUNNER_TEMP/release-tools/historical_web_layout.py" prepare
+        run: python "$RUNNER_TEMP/release-tools/scripts/historical_web_layout.py" prepare
       - name: Find exact trusted PR frontend proof
         id: frontend-proof
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python "$RUNNER_TEMP/release-tools/frontend_release_proof.py" reuse --destination "$RUNNER_TEMP/frontend-proof-reuse.json" --output "$GITHUB_OUTPUT"
+        run: python "$RUNNER_TEMP/release-tools/scripts/frontend_release_proof.py" reuse --destination "$RUNNER_TEMP/frontend-proof-reuse.json" --output "$GITHUB_OUTPUT"
       - name: Validate frontend and committed assets
         if: steps.frontend-proof.outputs.reused != 'true'
         run: |
-          python "$RUNNER_TEMP/release-tools/historical_web_layout.py" validate
+          python "$RUNNER_TEMP/release-tools/scripts/historical_web_layout.py" validate
           git diff --exit-code -- amplifier_web/static
       - name: Record frontend qualification for this candidate
         run: |
           uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane frontend --destination "$RUNNER_TEMP/frontend.json"
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane frontend --destination "$RUNNER_TEMP/frontend.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: frontend-proof-reuse
@@ -160,19 +161,19 @@ jobs:
           ORIGINAL_NATIVE_INPUTS: ${{ steps.native-inputs.outputs.enabled }}
         run: |
           uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-candidate --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE"
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" verify-candidate --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE"
           if test "$ORIGINAL_NATIVE_INPUTS" != true; then
-            python "$RUNNER_TEMP/release-tools/release.py" stage-source --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION" --version "$RELEASE_VERSION"
+            python "$RUNNER_TEMP/release-tools/scripts/release.py" stage-source --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION" --version "$RELEASE_VERSION"
             uv build
           fi
-          python "$RUNNER_TEMP/release-tools/release.py" verify --version "$RELEASE_VERSION" --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION"
+          python "$RUNNER_TEMP/release-tools/scripts/release.py" verify --version "$RELEASE_VERSION" --repository "$RELEASE_REPOSITORY" --revision "$RELEASE_REVISION"
           uv venv "$RUNNER_TEMP/release-smoke"
           uv pip install --python "$RUNNER_TEMP/release-smoke/bin/python" --overrides "$RUNNER_TEMP/host-resolution/qualified-overrides.txt" dist/*.whl
           cd "$RUNNER_TEMP"
           env -u PYTHONPATH "$RUNNER_TEMP/release-smoke/bin/python" -I -c 'from amplifier_web.app_updates import PROBE; exec(PROBE)'
-          python "$RUNNER_TEMP/release-tools/upgrade_probe_checks.py" --python "$RUNNER_TEMP/release-smoke/bin/python" --version "$RELEASE_VERSION"
+          python "$RUNNER_TEMP/release-tools/scripts/upgrade_probe_checks.py" --python "$RUNNER_TEMP/release-smoke/bin/python" --version "$RELEASE_VERSION"
       - name: Bind verified distributions to the candidate
-        run: python "$RUNNER_TEMP/release-tools/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane package --destination "$RUNNER_TEMP/package.json"
+        run: python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane package --destination "$RUNNER_TEMP/package.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-distributions
@@ -209,7 +210,7 @@ jobs:
           python -m pip install maturin
           original_host=()
           if test "$ORIGINAL_NATIVE_INPUTS" = true; then original_host=(--evidence "$RUNNER_TEMP/host-resolution"); fi
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" runtime-project --runtime "$RUNNER_TEMP/surface-runtime" "${original_host[@]}"
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" runtime-project --runtime "$RUNNER_TEMP/surface-runtime" "${original_host[@]}"
           uv add --project "$RUNNER_TEMP/surface-runtime" --frozen --editable "$GITHUB_WORKSPACE/.ci/loop-live"
           # The source-level recipe probe needs the module's declared dependencies.
           uv add --project "$RUNNER_TEMP/surface-runtime" --frozen --editable "$GITHUB_WORKSPACE/.ci/recipes/modules/tool-recipes"
@@ -219,7 +220,7 @@ jobs:
           uv lock --project "$RUNNER_TEMP/surface-runtime" --refresh --upgrade
       - name: Identify exact sources, Python ABI, platform and build toolchain
         id: runtime-cache
-        run: python "$RUNNER_TEMP/release-tools/release_qualification.py" cache-key --runtime "$RUNNER_TEMP/surface-runtime" --output "$GITHUB_OUTPUT"
+        run: python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" cache-key --runtime "$RUNNER_TEMP/surface-runtime" --output "$GITHUB_OUTPUT"
       - name: Restore runtime builds from the same platform and toolchain
         id: cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -236,7 +237,7 @@ jobs:
           UV_CACHE_DIR: ${{ runner.temp }}/runtime-build-cache
         run: |
           uv sync --project "$RUNNER_TEMP/surface-runtime" --locked
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" runtime-snapshot --runtime "$RUNNER_TEMP/surface-runtime"
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" runtime-snapshot --runtime "$RUNNER_TEMP/surface-runtime"
           # The dedicated-key private checkout must not become a shared cache.
           uv cache clean amplifier-module-loop-live
           uv cache prune --ci
@@ -254,14 +255,14 @@ jobs:
           # Normal app staging can be deeper than the POSIX control socket limit.
           staging="$RUNNER_TEMP/application-staging/retained-runtime/qualified-application-generation/ordinary-conversations"
           for registration in retained native; do
-            "$RUNNER_TEMP/surface-runtime/.venv/bin/python" -I -B "$RUNNER_TEMP/release-tools/worker_startup_probe.py" \
+            "$RUNNER_TEMP/surface-runtime/.venv/bin/python" -I -B "$RUNNER_TEMP/release-tools/scripts/worker_startup_probe.py" \
               "$staging/startup-$registration" --installed-package "$app" --tool-registration "$registration"
           done
       - name: Verify surface, goal and peer runtime regressions in parallel
         env:
           WARM_RECIPES_PATH: ${{ github.workspace }}/.ci/recipes
         run: |
-          python "$RUNNER_TEMP/release-tools/integration_checks.py" --root "$GITHUB_WORKSPACE" release-runtime-check --python "$RUNNER_TEMP/surface-runtime/.venv/bin/python" --output "$RUNNER_TEMP/runtime-checks"
+          python "$RUNNER_TEMP/release-tools/scripts/integration_checks.py" --root "$GITHUB_WORKSPACE" release-runtime-check --python "$RUNNER_TEMP/surface-runtime/.venv/bin/python" --output "$RUNNER_TEMP/runtime-checks"
       - name: Retain native goal and peer JUnit and traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -274,7 +275,7 @@ jobs:
       - name: Record the unchanged runtime graph and selected candidate
         run: |
           uv run --no-sync python scripts/qualify_host_dependencies.py --verify --evidence "$RUNNER_TEMP/host-resolution"
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane runtime --runtime "$RUNNER_TEMP/surface-runtime" --destination "$RUNNER_TEMP/runtime.json"
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" receipt --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --lane runtime --runtime "$RUNNER_TEMP/surface-runtime" --destination "$RUNNER_TEMP/runtime.json"
           cp "$RUNNER_TEMP/surface-runtime/qualified-runtime.json" "$RUNNER_TEMP/qualified-runtime.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -405,7 +406,7 @@ jobs:
           test ! -L "$RUNNER_TEMP/host-resolution"
           mv "$RUNNER_TEMP/release-distributions" dist
           mv "$RUNNER_TEMP/host-source-resolution" "$RUNNER_TEMP/host-resolution"
-          python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-receipts --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification" --dist dist
+          python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" verify-receipts --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --receipts "$RUNNER_TEMP/qualification" --dist dist
       - name: Retrieve original native application handoff
         if: needs.prepare.outputs.native == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -433,7 +434,7 @@ jobs:
       # installing Linux-only packages on Windows. The actual plan is still checked.
       - name: Require this run's qualified Git commits in the Windows consumer plan
         if: hashFiles('scripts/windows_consumer_release.py') != '' && needs.prepare.outputs.windows_complete != 'true' && needs.prepare.outputs.independent != 'true'
-        run: python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"
+        run: python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" verify-consumer --evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" --plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"
       - name: Publish immutable files; advertise channel-aware releases separately
         env:
           GH_TOKEN: ${{ github.token }}
@@ -443,7 +444,7 @@ jobs:
         run: |
           operation=publish
           if test -f amplifier_web/consumer_composition.py; then operation=publish-assets; fi
-          python "$RUNNER_TEMP/release-tools/release.py" "$operation" --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"
+          python "$RUNNER_TEMP/release-tools/scripts/release.py" "$operation" --tag "$RELEASE_TAG" --revision "$RELEASE_REVISION" --repository "$RELEASE_REPOSITORY"
   platform:
     if: github.ref == 'refs/heads/main' && inputs.platform_only == true && inputs.prepare_only != true
     runs-on: ubuntu-latest

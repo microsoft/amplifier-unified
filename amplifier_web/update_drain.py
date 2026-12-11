@@ -39,7 +39,7 @@ def new_work(action, args):
         'feedback.get', 'feedback.reconcile', 'feedback.update', 'feedback.close', 'feedback.reopen',
         'feedback.attachments.review', 'feedback.attachments.add', 'feedback.attachments.reconcile'}
         or action == 'session.naming' and args.get('regenerate') or action == 'session.naming.backfill'
-        or action.startswith('smartTools.') and action not in {'smartTools.context', 'smartTools.result'})
+        or action.startswith('smartTools.') and action not in {'smartTools.context', 'smartTools.readResult'})
 
 
 def wait_admission(service, action, args, origin, caller=None, command_id=None):

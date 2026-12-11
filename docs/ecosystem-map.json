@@ -73,11 +73,6 @@
   "edges": [
     {
       "from": "self",
-      "relation": "contains",
-      "to": "host"
-    },
-    {
-      "from": "self",
       "relation": "integrates",
       "to": "web"
     },
@@ -100,6 +95,11 @@
       "from": "self",
       "relation": "uses",
       "to": "shell-sdk"
+    },
+    {
+      "from": "self",
+      "relation": "uses",
+      "to": "mcp-client"
     }
   ],
   "nodes": [
@@ -143,9 +143,16 @@
       "kind": "external",
       "label": "Shell extension SDK",
       "repository": "bkrabach/amplifier-shell-sdk"
+    },
+    {
+      "id": "mcp-client",
+      "kind": "external",
+      "label": "Shared MCP client module",
+      "repository": "microsoft/amplifier-module-tool-mcp"
     }
   ],
   "notes": [
+    "Candidate consolidation uses amplifier-module-tool-mcp for MCP transports, lifecycle, discovery and bounded schema validation. Unified retains configuration, account policy, private credential storage and MCP Apps presentation. This source relationship does not claim published or installed qualification; optional MCP-backed skills are not yet wired into Unified workers.",
     "Current app uses Core AmplifierSession through Foundation prepared bundles and configured tools. Amplifier Reach is a separate tool process; Unified does not import its model runtime.",
     "Do not depict amplifier-unified-host, amplifier-unified-client-web or AHP as already replacing current app architecture; the architecture packet explicitly keeps that adoption a secondary track.",
     "amplifier-client-web is the sole authoring owner; Unified prepares an exact public repository revision and ships its verified built assets. Source merge is not automatic app delivery.",

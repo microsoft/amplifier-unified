@@ -122,6 +122,23 @@ def project(result):
     if page not in {'smart-tools', 'tool-connections'}:
         result['smartTools'] = {'servers': [pick(row, ('id', 'name', 'status', 'capabilities'))
                                          for row in smart.get('servers', [])]}
+        selected = result.get("selectedSessionId")
+        subscriptions = [row for row in smart.get("subscriptions", [])
+                         if selected and row.get("sessionId") == selected]
+        observation_ids = {row["id"] for row in subscriptions}
+        result["smartTools"]["operations"] = [
+            pick(row, ("id", "action", "target", "origin", "status", "revision", "sessionId",
+                       "serverId", "pendingInput", "pendingInputs", "continuation", "task", "progress",
+                       "error", "requestState", "failureReason"))
+            for row in smart.get("operations", [])
+            if selected and (
+                row.get("target", {}).get("sessionId") == selected
+                and (row.get("continuation") or row.get("task"))
+                or row.get("action") in {"smartTools.eventsCancel", "smartTools.eventsReconnect"}
+                and row.get("target", {}).get("subscriptionId") in observation_ids)]
+        result["smartTools"]["subscriptions"] = [
+            {key: value for key, value in row.items() if key not in {"arguments", "configuration", "account"}}
+            for row in subscriptions]
     catalog_settings = page in {'ai-connections', 'overview', 'providers', 'routing', 'voice', 'defaults', 'desktop', 'chat-input', 'suggestion-advanced'}
     from .model_catalogs import project as project_models
     project_models(result, settings=catalog_settings, runtime=runtime)

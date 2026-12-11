@@ -11,7 +11,10 @@ Not shown: the setup file and its window, a clean ordinary account (the
 runner's account is elevated), the certificate question and the browser (the
 launcher runs with --no-open and a console Python, so that no message box can
 appear), a chat, a sign-out and sign-in. The AI account is a configured
-provider row without a key; no model request is sent.
+provider row without a key; no model request is sent. After the first healthy
+start, the owner turns automatic updates off through the ordinary authenticated
+settings action. This isolates repeated startup preparation from background
+component-update preparation; the launcher-follow case covers automatic updates.
 """
 from __future__ import annotations
 
@@ -298,6 +301,41 @@ def running(state):
 def process_identity(health):
     # Windows reuses process numbers. The creation time makes the identity.
     return health["pid"], health["created"]
+
+
+def disable_automatic_updates(home):
+    """Use the fixture owner's ordinary sign-in; never export its credentials."""
+    from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, TCPConnector
+    from amplifier_web import auth, browser_entry
+    from amplifier_web.deployment import load_server_config
+
+    async def send():
+        config = load_server_config(home)
+        _, pin = browser_entry._owner_probe_targets(home, config)
+        url = await browser_entry.owner_browser_url(home, config)
+        origin, separator, ticket = url.partition("/login#ticket=")
+        assert separator and ticket, "The owner's entry gave no ticket"
+        async with ClientSession(connector=TCPConnector(ssl=pin), trust_env=False,
+                                 cookie_jar=DummyCookieJar(), timeout=ClientTimeout(total=120)) as client:
+            async with client.get(origin + "/login") as page:
+                assert page.status == 200, page.status
+                token = page.cookies[auth.CSRF_COOKIE].value
+            headers = {"Origin": origin, "Cookie": f"{auth.CSRF_COOKIE}={token}"}
+            async with client.post(origin + browser_entry.REDEEM_PATH, headers=headers,
+                                   data={"csrf": token, "ticket": ticket}, allow_redirects=False) as entry:
+                assert entry.status == 303, entry.status
+                session = entry.cookies[auth.SESSION_COOKIE].value
+            patch = {"updates": {"autoCheck": False, "autoInstall": False}}
+            headers = {"Origin": origin, "Cookie": f"{auth.SESSION_COOKIE}={session}"}
+            async with client.post(origin + "/api/actions", headers=headers,
+                                   json={"action": "settings.update", "args": {"patch": patch},
+                                         "id": uuid.uuid4().hex}) as answer:
+                value = await answer.json()
+                assert answer.status == 200 and not value.get("error"), answer.status
+                assert value["state"]["settings"]["updates"]["autoCheck"] is False
+                assert value["state"]["settings"]["updates"]["autoInstall"] is False
+                return {"status": answer.status, "autoCheck": False, "autoInstall": False}
+    return asyncio.run(send())
 
 
 def preparation_facts(root):
@@ -614,6 +652,10 @@ def run():
             passed(2, task=state, serviceStatus=status, port=port, markerSha256=digest)
 
             begin(3)
+            # Without this explicit setting, the newly configured provider can
+            # admit an unrelated background update during the second start.
+            # Its release folder is not evidence that startup prepared again.
+            report["automaticUpdates"] = disable_automatic_updates(home)
             settings = {"config": {"providers": [{"module": "provider-openai", "config": {
                 "default_model": "gpt-4.1"}}]}}
             path = root / "shared/settings.yaml"
