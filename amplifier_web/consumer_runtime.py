@@ -1,4 +1,4 @@
-"""Resolve a selected consumer payload's sources without fetching or installing.
+"""Bind a selected consumer payload and its declared non-executable content.
 
 The existing installation lifecycle selects the payload and supplies its digest.
 Foundation owns propagation to root, child and lazy resolvers. This module owns
@@ -175,13 +175,32 @@ def _content_snapshot(root, destination, home, check_cancelled):
 
 
 class _ContentDiscovery:
-    """Read only the exact existing sources requested by native composition."""
+    """Acquire and capture only content requested by native bundle loading."""
 
-    def __init__(self, runtime, config, destination, check_cancelled):
+    def __init__(self, runtime, config, destination, check_cancelled, base_path):
+        from amplifier_foundation.sources.shared import SharedSourceStore
+        from .update_sources import store_environment
         self.runtime, self.config = runtime, config
         self.destination, self.check_cancelled = destination, check_cancelled
+        self.base_path = base_path
+        self.store = SharedSourceStore(store_environment(config.home)["AMPLIFIER_SOURCE_STORE"])
         self.rows, self.verified = [], {}
         self.denied = False
+
+    async def resolve(self, uri, *, purpose="source"):
+        """Foundation owns recursion; its existing store owns Git acquisition."""
+        try:
+            self.check_cancelled()
+            if (purpose == "source" and uri.startswith("git+")
+                    and not self.runtime.covers(uri, base_path=self.base_path)):
+                base, _ = source_identity(uri)
+                if not any(row["uri"] == base for row in self.rows):
+                    await self.store.resolve(base, self.config.registry_home / "cache")
+            self.check_cancelled()
+            return self.admit(uri, base_path=self.base_path, purpose=purpose)
+        except Exception:
+            self.denied = True
+            raise
 
     def capture(self, uri, root):
         target, digest = _content_snapshot(root, self.destination, self.config.home, self.check_cancelled)
@@ -212,10 +231,7 @@ class _ContentDiscovery:
                 base, suffix = source_identity(uri)
                 row = next((row for row in self.rows if row["uri"] == base), None)
                 if row is None:
-                    from amplifier_foundation.sources.shared import SharedSourceStore
-                    from .update_sources import store_environment
-                    store = SharedSourceStore(store_environment(self.config.home)["AMPLIFIER_SOURCE_STORE"])
-                    root = store.cached(base, self.config.registry_home / "cache")
+                    root = self.store.cached(base, self.config.registry_home / "cache")
                     if root is None:
                         raise ValueError("Extension content has not been acquired")
                     # cached() may return a legacy mutable checkout. Admit only
@@ -225,7 +241,7 @@ class _ContentDiscovery:
                     authored = urlsplit(base[4:]).path.rpartition("@")[2]
                     if re.fullmatch("[a-f0-9]{40}", authored) and metadata["commit"] != authored:
                         raise ValueError("Extension content changed an authored pin")
-                    if store.verify(url, metadata["commit"]) != root:
+                    if self.store.verify(url, metadata["commit"]) != root:
                         raise ValueError("Extension content is not a verified source object")
                     row = self.capture(base, root)
                 active = Path(row["root"]) / suffix if suffix else Path(row["root"])
@@ -291,38 +307,39 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
     normal worker preparation checks the final merged modules, including
     source-less configuration-only overrides, under package-purpose admission.
     """
-    from amplifier_foundation.sources.policy import source_resolution_policy
     from .host.session import session_registry, load_configured_bundle
     from .host.bundle_paths import configured_bundle_reference, local_bundle_path
     from .builtin_behaviors import DEFAULT_BEHAVIORS
     from .session_files import validate_id
     destination = config.home / "sessions" / validate_id(identity) / "runtime-content"
-    policy = _ContentDiscovery(runtime, config, destination, check_cancelled)
     registry = session_registry(config)
+    policy = _ContentDiscovery(runtime, config, destination, check_cancelled,
+                               registry._source_resolver.base_path)
+    # Bundle loading is asynchronous but Foundation's worker admission policy
+    # is synchronous. Use its async resolver boundary for this content-only
+    # load, before any prepare/activation; worker admission stays unchanged.
+    registry._source_resolver = policy
     registry.register(config.registrations)
     references = [profile, *(uri for uri in config.app_bundles if uri not in DEFAULT_BEHAVIORS)]
     try:
-        with source_resolution_policy(policy.admit):
-            for reference in references:
-                check_cancelled()
-                if (reference in runtime.profiles and not config.resolve_source(reference)
-                        and reference not in config.settings.get("bundle", {}).get("added", {})
-                        and local_bundle_path(config, reference) is None):
-                    continue
-                chosen = configured_bundle_reference(config, reference, registry.find)
-                if not runtime.covers(chosen, base_path=config.workspace):
-                    loaded, _ = await load_configured_bundle(registry, config, reference)
-                    if policy.denied:
-                        raise ContentRuntimeUnavailable()
-                    # Namespace/context readers access files directly, not the
-                    # source resolver. Their resource roots must stay captured.
-                    roots = [Path(row["root"]) for row in policy.rows]
-                    roots += [runtime.folder / row["root"] for row in runtime.sources]
-                    roots += list(runtime.local_roots)
-                    for path in loaded.source_base_paths.values():
-                        if not any(Path(path).resolve().is_relative_to(root) for root in roots):
-                            raise ValueError("Extension namespace escaped its content")
-                    _bind_bundle_content(loaded, policy.admit, roots)
+        for reference in references:
+            check_cancelled()
+            if (reference in runtime.profiles and not config.resolve_source(reference)
+                    and reference not in config.settings.get("bundle", {}).get("added", {})
+                    and local_bundle_path(config, reference) is None):
+                continue
+            chosen = configured_bundle_reference(config, reference, registry.find)
+            if not runtime.covers(chosen, base_path=config.workspace):
+                loaded, _ = await load_configured_bundle(registry, config, reference)
+                if policy.denied:
+                    raise ContentRuntimeUnavailable()
+                # Namespace/context readers access files directly, not the
+                # source resolver. Their resource roots must stay captured.
+                roots = [Path(row["root"]) for row in policy.rows]
+                roots += [runtime.folder / row["root"] for row in runtime.sources]
+                roots += list(runtime.local_roots)
+                _bind_bundle_content(loaded, policy.admit, roots,
+                                     [Path(row["origin"]) for row in policy.rows])
         if policy.denied:
             raise ContentRuntimeUnavailable()
         # Do not share a mutable declaration list with the cached base runtime.
@@ -333,7 +350,7 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
         raise ContentRuntimeUnavailable() from None
 
 
-def _bind_bundle_content(bundle, admit, roots):
+def _bind_bundle_content(bundle, admit, roots, origins=()):
     """Keep native namespace/context and configured skills on captured content.
 
     This changes the prepared view, not saved settings or source intent. Ordinary
@@ -374,10 +391,12 @@ def _bind_bundle_content(bundle, admit, roots):
                     path = Path(source).expanduser()
                     if not path.is_absolute():
                         path = (bundle.base_path or Path.cwd()) / path
-                    if not path.exists():
-                        # Optional local discovery directories may not exist.
+                    if not path.exists() or not any(path.is_relative_to(root) for root in (*roots, *origins)):
+                        # User/workspace discovery belongs to the skill loader,
+                        # not a bundle's captured content. Keep its authored path.
                         selected.append(source)
                         continue
+                    source = str(path)
                 path = admit(source, base_path=bundle.base_path or Path.cwd(), purpose="source").active_path
                 selected.append(str(path))
             config[key] = selected[0] if isinstance(value, str) else selected
@@ -393,7 +412,8 @@ def bind_bundle_content(bundle):
         roots += [runtime.folder / row["root"] for row in runtime.sources]
         roots += list(runtime.local_roots)
         try:
-            _bind_bundle_content(bundle, runtime.admit, roots)
+            _bind_bundle_content(bundle, runtime.admit, roots,
+                                 [Path(row["origin"]) for row in runtime.content])
         except Exception:
             raise ContentRuntimeUnavailable() from None
 
