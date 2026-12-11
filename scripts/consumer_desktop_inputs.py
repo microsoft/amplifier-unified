@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -51,6 +52,93 @@ def validate_host_run(run: dict, jobs: list[dict], *, source: str, target: str) 
             or any(job.get("status") != "completed" or job.get("conclusion") != "success"
                    for job in [*selected, *freezes])):
         raise ValueError("This exact host target and its source collection have not passed.")
+
+
+def validate_materialized_host_run(run: dict, jobs: dict, artifacts: dict, *,
+                                   source: str, target: str, run_id: str, attempt: str) -> dict:
+    """Select retained Mac build inputs, never a qualified or publishable host.
+
+    A separate signing run must still qualify its actual signed Work worker.
+    Keep an interrupted original's conclusions in that run's input provenance.
+    """
+    repository = "microsoft/amplifier-unified"
+    terminal = {"success", "failure", "cancelled"}
+    if (target not in {"darwin-aarch64", "darwin-x86_64"}
+            or not re.fullmatch(r"[a-f0-9]{40}", source)
+            or not re.fullmatch(r"[1-9][0-9]*", str(run_id))
+            or not re.fullmatch(r"[1-9][0-9]*", str(attempt))
+            or str(run.get("id")) != str(run_id)
+            or str(run.get("run_attempt")) != str(attempt)
+            or run.get("head_sha") != source
+            or run.get("repository", {}).get("full_name") != repository
+            or run.get("head_repository", {}).get("full_name") != repository
+            or run.get("path") != ".github/workflows/consumer-host-candidates.yml"
+            or run.get("status") != "completed" or run.get("conclusion") not in terminal):
+        raise ValueError("Select the exact terminal native materialization source and attempt.")
+
+    def listing(page, key):
+        rows = page.get(key)
+        if (not isinstance(rows, list) or type(page.get("total_count")) is not int
+                or page["total_count"] != len(rows) or any(not isinstance(row, dict) for row in rows)):
+            raise ValueError("Complete original job and artifact listings are required.")
+        return rows
+
+    rows = listing(jobs, "jobs")
+    selected = [job for job in rows if job.get("name", "").startswith(f"native ({target},")]
+    freezes = [job for job in rows if job.get("name") == "freeze"]
+    if len(selected) != 1 or len(freezes) != 1:
+        raise ValueError("Select one exact native target and source collection.")
+    native, freeze = selected[0], freezes[0]
+    for job in (native, freeze):
+        if (str(job.get("run_id")) != str(run_id) or str(job.get("run_attempt")) != str(attempt)
+                or job.get("head_sha") != source or type(job.get("id")) is not int or job["id"] <= 0
+                or job.get("status") != "completed" or job.get("conclusion") not in terminal):
+            raise ValueError("Native job evidence belongs to another source or attempt.")
+    if freeze["conclusion"] != "success":
+        raise ValueError("The original source collection has not passed.")
+    steps = native.get("steps")
+    if not isinstance(steps, list) or any(not isinstance(step, dict) for step in steps):
+        raise ValueError("Original materialization and upload steps are required.")
+    required = []
+    for name in ("Materialize native wheels and seal the complete payload",
+                 "Retain exact candidate assets and finite producer evidence"):
+        matches = [step for step in steps if step.get("name") == name]
+        if (len(matches) != 1 or matches[0].get("status") != "completed"
+                or matches[0].get("conclusion") != "success"
+                or type(matches[0].get("number")) is not int or matches[0]["number"] <= 0):
+            raise ValueError("The exact native materialization and artifact upload must have passed.")
+        required.append(matches[0]["number"])
+    if required[0] >= required[1]:
+        raise ValueError("The original artifact upload must follow materialization.")
+    assets = [asset for asset in listing(artifacts, "artifacts")
+              if asset.get("name") == "consumer-host-" + target]
+    if len(assets) != 1:
+        raise ValueError("Select one original materialized runtime artifact.")
+    asset = assets[0]
+    try:
+        started, created, ended, job_started, job_ended = (
+            datetime.fromisoformat(value.replace("Z", "+00:00")) for value in
+            (run["run_started_at"], asset["created_at"], run["updated_at"],
+             native["started_at"], native["completed_at"]))
+        within_attempt = (all(value.tzinfo is not None for value in
+                              (started, created, ended, job_started, job_ended))
+                          and started <= job_started <= created <= job_ended <= ended)
+    except (KeyError, AttributeError, TypeError, ValueError):
+        within_attempt = False
+    if (asset.get("expired") is not False or type(asset.get("id")) is not int or asset["id"] <= 0
+            or asset.get("workflow_run", {}).get("id") != int(run_id)
+            or asset.get("workflow_run", {}).get("head_sha") != source
+            or not re.fullmatch(r"sha256:[a-f0-9]{64}", str(asset.get("digest", "")))
+            or not within_attempt):
+        raise ValueError("The retained artifact does not belong to this original materialization attempt.")
+    return {"repository": repository, "revision": source, "run_id": str(run_id),
+            "run_attempt": str(attempt), "artifactId": asset["id"], "artifact": asset["name"],
+            "transportSha256": asset["digest"].removeprefix("sha256:"),
+            "materialization": {"scope": "materialized-runtime-only", "runConclusion": run["conclusion"],
+                "targetConclusion": native["conclusion"], "freezeJobId": freeze["id"],
+                "nativeJobId": native["id"],
+                "steps": [{key: step.get(key) for key in ("name", "number", "status", "conclusion")}
+                          for step in steps]}}
 
 
 def selected_host(folder: Path, *, target: str, source: str, signed_source: str = "",

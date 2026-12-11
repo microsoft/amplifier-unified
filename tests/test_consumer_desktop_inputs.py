@@ -1,4 +1,5 @@
 import importlib.util
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -61,6 +62,123 @@ def test_selected_native_target_requires_its_real_pass_not_other_architectures()
                                      source="a" * 40, target="windows-x86_64")
     with pytest.raises(ValueError):
         inputs.validate_host_run({**run, "conclusion": "cancelled"}, jobs, source="a" * 40, target="windows-x86_64")
+
+
+@pytest.fixture
+def materialized_original():
+    source, target = "a" * 40, "darwin-x86_64"
+    run = {"id": 123, "run_attempt": 1, "head_sha": source,
+           "repository": {"full_name": "microsoft/amplifier-unified"},
+           "head_repository": {"full_name": "microsoft/amplifier-unified"},
+           "path": ".github/workflows/consumer-host-candidates.yml",
+           "status": "completed", "conclusion": "cancelled",
+           "run_started_at": "2026-12-11T20:00:00Z", "updated_at": "2026-12-11T21:05:00Z"}
+    job = {"run_id": 123, "run_attempt": 1, "head_sha": source, "status": "completed"}
+    native = {**job, "id": 2, "name": f"native ({target}, macos-15-intel, x64)",
+              "conclusion": "cancelled", "started_at": "2026-12-11T20:05:00Z",
+              "completed_at": "2026-12-11T21:04:00Z", "steps": [
+                  {"name": "Materialize native wheels and seal the complete payload", "number": 19,
+                   "status": "completed", "conclusion": "success"},
+                  {"name": "Run actual Work first chat under macOS loopback-only policy", "number": 27,
+                   "status": "completed", "conclusion": "cancelled"},
+                  {"name": "Retain exact candidate assets and finite producer evidence", "number": 30,
+                   "status": "completed", "conclusion": "success"}]}
+    jobs = {"total_count": 2, "jobs": [
+        {**job, "id": 1, "name": "freeze", "conclusion": "success"}, native]}
+    artifacts = {"total_count": 1, "artifacts": [
+        {"id": 456, "name": "consumer-host-" + target, "expired": False,
+         "created_at": "2026-12-11T21:03:00Z", "digest": "sha256:" + "b" * 64,
+         "workflow_run": {"id": 123, "head_sha": source}}]}
+    return run, jobs, artifacts
+
+
+def materialized_select(original, *, attempt="1"):
+    return inputs.validate_materialized_host_run(*original, source="a" * 40,
+        target="darwin-x86_64", run_id="123", attempt=attempt)
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "success", "failure"])
+def test_materialized_inputs_preserve_original_outcomes_without_qualifying_a_host(materialized_original, conclusion):
+    original = materialized_original
+    original[1]["jobs"][1]["conclusion"] = conclusion
+    before = copy.deepcopy(original)
+    selected = materialized_select(original)
+    assert selected["artifactId"] == 456
+    assert selected["revision"] == "a" * 40
+    assert selected["transportSha256"] == "b" * 64
+    assert selected["materialization"] == {
+        "scope": "materialized-runtime-only", "runConclusion": "cancelled",
+        "targetConclusion": conclusion, "freezeJobId": 1, "nativeJobId": 2,
+        "steps": before[1]["jobs"][1]["steps"]}
+    assert original == before
+    with pytest.raises(ValueError, match="not completed normally"):
+        inputs.validate_host_run(original[0], original[1]["jobs"], source="a" * 40, target="darwin-x86_64")
+
+
+@pytest.mark.parametrize("owner,key,value", [
+    ("run", "id", 124), ("run", "run_attempt", 2), ("run", "head_sha", "c" * 40),
+    ("run", "path", ".github/workflows/release.yml"), ("run", "status", "in_progress"),
+    ("run", "conclusion", "skipped"),
+    ("run", "head_repository", {"full_name": "another/project"}),
+    ("native", "run_id", 124), ("native", "run_attempt", 2), ("native", "head_sha", "c" * 40),
+    ("native", "status", "in_progress"), ("native", "conclusion", "skipped"),
+    ("freeze", "run_attempt", 2), ("freeze", "conclusion", "failure"),
+    ("freeze", "name", "freeze-windows"),
+    ("asset", "id", 0), ("asset", "expired", True), ("asset", "digest", "unbound"),
+    ("asset", "workflow_run", {"id": 124, "head_sha": "a" * 40}),
+    ("asset", "workflow_run", {"id": 123, "head_sha": "c" * 40}),
+    ("asset", "created_at", "2026-12-11T20:01:00Z"),
+    ("asset", "created_at", "2026-12-11T21:04:30Z"),
+    ("asset", "created_at", "2026-12-11T21:03:00"),
+])
+def test_materialized_selection_refuses_other_or_unfinished_inputs(materialized_original, owner, key, value):
+    run, jobs, artifacts = materialized_original
+    row = {"run": run, "native": jobs["jobs"][1], "freeze": jobs["jobs"][0],
+           "asset": artifacts["artifacts"][0]}[owner]
+    row[key] = value
+    with pytest.raises(ValueError):
+        materialized_select(materialized_original)
+
+
+@pytest.mark.parametrize("index", [0, 2])
+@pytest.mark.parametrize("change", ["absent", "duplicate", "failure", "cancelled", "skipped", "in_progress"])
+def test_materialized_selection_requires_both_successful_original_steps(materialized_original, index, change):
+    steps = materialized_original[1]["jobs"][1]["steps"]
+    if change == "absent":
+        steps.pop(index)
+    elif change == "duplicate":
+        steps.append(dict(steps[index]))
+    elif change == "in_progress":
+        steps[index]["status"] = change
+    else:
+        steps[index]["conclusion"] = change
+    with pytest.raises(ValueError, match="materialization and artifact upload"):
+        materialized_select(materialized_original)
+
+
+@pytest.mark.parametrize("page,key,index", [(1, "jobs", 0), (1, "jobs", 1), (2, "artifacts", 0)])
+@pytest.mark.parametrize("change", ["missing", "duplicate", "incomplete"])
+def test_materialized_selection_requires_complete_unambiguous_lists(materialized_original, page, key, index, change):
+    listing = materialized_original[page]
+    if change == "missing":
+        listing[key].pop(index)
+    elif change == "duplicate":
+        listing[key].append(copy.deepcopy(listing[key][index]))
+    listing["total_count"] = len(listing[key]) + (change == "incomplete")
+    with pytest.raises(ValueError):
+        materialized_select(materialized_original)
+
+
+def test_materialized_selection_does_not_infer_a_qualified_first_chat(materialized_original):
+    materialized_original[1]["jobs"][1]["steps"].pop(1)
+    selected = materialized_select(materialized_original)
+    assert selected["materialization"]["scope"] == "materialized-runtime-only"
+    assert "qualification" not in selected
+    with pytest.raises(ValueError):
+        materialized_select(materialized_original, attempt="2")
+    materialized_original[1]["jobs"][1]["steps"][1]["number"] = 18
+    with pytest.raises(ValueError, match="upload must follow"):
+        materialized_select(materialized_original)
 
 
 def signed_fixture(folder):
