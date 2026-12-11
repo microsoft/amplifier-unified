@@ -226,6 +226,11 @@ def test_native_workflow_binds_engines_before_build_and_retains_finite_originals
     assert 'producer_python="$(python -c \'import sys; print(sys.executable)\')"' in command
     assert prerequisites in command.split('if [[ "$RUNNER_OS" != Windows ]]; then\n', 1)[1].split('\nfi', 1)[0]
     assert command.index(prerequisites) < command.index(preparation)
+    certificate_setup = 'uv pip install --python "$producer_python" \'certifi==2026.10.19\''
+    assert certificate_setup in command.split('if [[ "$RUNNER_OS" == macOS ]]; then\n', 1)[1].split('\nfi', 1)[0]
+    assert command.index(certificate_setup) < command.index(preparation)
+    assert 'Install Certificates.command' in command
+    assert command.index(certificate_setup) < command.index('PIP_NO_INDEX=1 sh -e "$certificate_command"') < command.index(preparation)
     assert command.count(preparation) == 1
     assert command.index(preparation) < command.index('python -B scripts/build_consumer_candidate.py ')
     assert '--application-source "$APPLICATION_SOURCE"' in command

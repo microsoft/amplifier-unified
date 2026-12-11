@@ -66,7 +66,7 @@ def native_target(target, minimum):
         raise ValueError('macOS deployment target does not apply to Linux')
 
 
-def acquire_sources(selection, cache, sources, target):
+def acquire_sources(selection, cache, sources, target, record=None):
     """Reuse exact official archives and the standard safe-data tar filter."""
     from package_consumer_host import python_support
     support = python_support()
@@ -79,13 +79,26 @@ def acquire_sources(selection, cache, sources, target):
                 or any(PurePosixPath(row[key]).name != row[key] or row[key] in ('', '.', '..')
                        or '\\' in row[key] for key in ('archive', 'directory'))):
             raise ValueError('Engine source needs a pinned official HTTPS archive, size and directory')
+    record = {} if record is None else record
+    if target.startswith('darwin-'):
+        import ssl
+        import certifi
+        record['acquisition'] = {'stage': 'trust'}
+        context = ssl.create_default_context()
+        paths = ssl.get_default_verify_paths()
+        record['tls'] = {'python': sys.executable, 'defaultCafile': paths.cafile,
+                         'defaultCapath': paths.capath, 'bundledCafile': certifi.where(),
+                         'certificates': context.cert_store_stats(),
+                         'checkHostname': context.check_hostname, 'verifyMode': int(context.verify_mode)}
     if sources.is_symlink() or (sources.exists() and not sources.is_dir()):
         raise ValueError('Use an ordinary extracted source directory')
     sources.mkdir(parents=True, exist_ok=True)
     excluded = {(v['source'], v['path']): v['target'] for v in selection['excludedSourceLinks']}
     for row in rows:
+        record['acquisition'] = {'stage': 'download', 'source': row['name'], 'url': row['url']}
         archive = support.download({'filename': row['archive'], 'url': row['url'],
                                     'sha256': row['sha256'], 'size': row['size']}, cache)
+        record['acquisition']['stage'] = 'extract'
         source = sources / row['directory']
         if source.is_symlink() or (source.exists() and not source.is_dir()):
             raise ValueError('Use an ordinary extracted source root')
@@ -136,7 +149,8 @@ def prepare_application(args):
                              for row in selection['sources'] if args.target.split('-')[0] in row['platforms']]
         record['status'] = 'acquiring'
         receipt.write_bytes(json_bytes(record))
-        acquire_sources(selection, args.cache, args.sources, args.target)
+        acquire_sources(selection, args.cache, args.sources, args.target, record)
+        record.pop('acquisition', None)
         record['status'] = 'prepared'
         return True
     except BaseException as error:
