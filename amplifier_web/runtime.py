@@ -636,7 +636,11 @@ class RuntimeManager:
         from .host.config import read_config
         from .consumer_runtime import qualify_content
         identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
-        config = read_config(session['workspace'], home=home, session_id=identity)
+        # This is fresh packaged discovery, not a reader of the retained
+        # component generation. Use the same writable base as its worker
+        # without changing the serving process's generation selection.
+        config = read_config(session['workspace'], home=home, session_id=identity,
+                             registry_home=Path(home) / 'foundation')
         return asyncio.run(qualify_content(runtime, config,
             session.get('bundle') or config.active_bundle, identity, check_cancelled=check_cancelled))
 
