@@ -23,6 +23,7 @@ OUT = Path('/artifacts')
 WORK = ROOT / '.runtime-isolation'
 RELEASE = 'https://github.com/microsoft/amplifier-unified/releases/download/'
 SOURCE_GROUPS = {
+    'harness-source': ['test_prepared_native_checks.py'],
     'changed-source': ['test_consumer_worker_selection.py', 'test_consumer_channel_runtime.py',
                        'test_consumer_update_inventory.py', 'test_consumer_runtime.py'],
     'preparation-source': ['test_runtime_preparation.py', 'test_consumer_updates.py',
