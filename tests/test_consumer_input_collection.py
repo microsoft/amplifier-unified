@@ -365,7 +365,8 @@ async def test_collection_observes_exact_authored_selector_and_restores_resolver
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('declares_module', [False, True])
-async def test_frozen_collection_keeps_required_bundle_root_package(tmp_path, monkeypatch, declares_module):
+@pytest.mark.parametrize('entry', ['root', 'behavior'])
+async def test_frozen_collection_keeps_required_bundle_root_package(tmp_path, monkeypatch, declares_module, entry):
     from amplifier_foundation import BundleRegistry
     from amplifier_foundation.modules.batch import DependencyBatch
     from amplifier_foundation.paths.resolution import ResolvedSource, parse_uri
@@ -395,9 +396,17 @@ async def test_frozen_collection_keeps_required_bundle_root_package(tmp_path, mo
     # activation, although its own package has no hard dependency on the root.
     (module / '__init__.py').write_text('from example_runner import run\n')
     authored = URI + '#subdirectory=modules/tool'
-    (root / 'bundle.md').write_text('---\nbundle:\n  name: example\n' + (
+    tools = (
         'tools:\n  - module: tool-example\n    source: ' + authored + '\n'
-        if declares_module else '') + '---\nBundled instructions.\n')
+        if declares_module else '')
+    (root / 'bundle.md').write_text(
+        '---\nbundle:\n  name: example\n' + tools + '---\nBundled instructions.\n')
+    entry_uri = URI
+    if entry == 'behavior':
+        behavior = root / 'behaviors/example.yaml'
+        behavior.parent.mkdir()
+        behavior.write_text('bundle:\n  name: example-behavior\n' + tools)
+        entry_uri += '#subdirectory=behaviors/example.yaml'
     resolved = []
 
     async def selected_checkout(self, parsed, cache_dir):
@@ -421,11 +430,14 @@ async def test_frozen_collection_keeps_required_bundle_root_package(tmp_path, mo
     records, batch = {}, DependencyBatch()
     overrides = validate_overrides([{'uri': URI, 'revision': SHA, 'reason': 'Frozen build input'}])
     with observe_sources(overrides, records, frozen=True):
-        loaded = await BundleRegistry(home=home, strict=True, persist=False, read_persisted=False).load(URI)
+        loaded = await BundleRegistry(home=home, strict=True, persist=False, read_persisted=False).load(entry_uri)
+        if entry == 'behavior':
+            assert loaded.name == 'example-behavior'
+            assert loaded.source_base_paths['example'] == root
         prepared = await loaded.prepare(strict=True, refresh_dependencies=True,
                                         dependency_batch=batch, cache_dir=cache)
     assert not batch.installed and batch.install_count == 0
-    assert records[URI] == {'uri': URI, 'revision': SHA, 'checkout': str(root)}
+    assert records[entry_uri] == {'uri': entry_uri, 'revision': SHA, 'checkout': str(root)}
     if declares_module:
         assert records[authored] == {'uri': authored, 'revision': SHA, 'checkout': str(root)}
         assert prepared.resolver.get_module_source('tool-example') == str(module)
