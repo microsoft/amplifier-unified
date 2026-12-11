@@ -1658,6 +1658,20 @@ def recomposition_inputs(tmp_path, monkeypatch):
     return case
 
 
+def assert_recomposition_contract_evidence(case, proof):
+    import hashlib
+    from amplifier_web import consumer_composition as composition
+    application = case.work / 'dist/amplifier-application-1.0.0.zip'
+    with zipfile.ZipFile(application) as package:
+        raw = package.read(composition.APPLICATION)
+    descriptor = json.loads(raw)
+    _, runtime = composition._read_runtime_manifest(case.runtime)
+    assert proof['application'] == {'name': application.name, 'sha256': shared.digest(application),
+        'size': application.stat().st_size, 'descriptorSha256': hashlib.sha256(raw).hexdigest(),
+        'contract': descriptor['contract']}
+    assert proof['runtimeContract'] == runtime['composition']['applicationContract']
+
+
 def test_retained_runtime_recomposition_binds_new_application_and_keeps_original_failure(tmp_path, monkeypatch):
     case = recomposition_inputs(tmp_path, monkeypatch)
     before = {path: path.read_bytes() for path in case.folder.rglob('*') if path.is_file()}
@@ -1671,6 +1685,7 @@ def test_retained_runtime_recomposition_binds_new_application_and_keeps_original
         'candidateSha256': case.original['candidateSha256'], 'originalConclusion': 'failure',
         **case.inputs['runtime']}
     assert proof['status'] == 'prepared' and proof['sequenceScope'] == 'private-local-only'
+    assert_recomposition_contract_evidence(case, proof)
     assert proof['runtimeRebuilt'] is proof['published'] is proof['nativeInstallQualified'] is False
     assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release', 'compose', 'seal']
     assert len(case.calls) == 6 and len(case.git_reads) == 6
@@ -1744,6 +1759,8 @@ def test_retained_runtime_recomposition_stops_before_payload_on_incompatible_inp
             case.checkout, case.source, case.work, case.evidence)
     proof = json.loads((case.evidence / 'recomposition.json').read_bytes())
     assert proof['status'] == 'failed' and proof['runtimeRebuilt'] is False
+    assert_recomposition_contract_evidence(case, proof)
+    assert (proof['application']['contract'] != proof['runtimeContract']) == (changed == 'application-contract')
     assert proof['runtimeOriginal']['originalConclusion'] == 'failure'
     assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release']
     assert not (case.work / 'host').exists() and not (case.work / 'archive').exists()
@@ -1917,6 +1934,11 @@ def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencie
                          Loader=yaml.BaseLoader)
     assert workflow['on']['workflow_dispatch']['inputs']['retained_host']['type'] == 'string'
     job = workflow['jobs']['online-bootstrap']
+    line_endings = [item for item in job['steps'] if item.get('run', '').strip() == 'git config --global core.autocrlf false']
+    assert len(line_endings) == 1 and line_endings[0]['if'] == "inputs.application_source != ''"
+    first_checkout = next(index for index, item in enumerate(job['steps'])
+                          if item.get('uses', '').startswith('actions/checkout@'))
+    assert job['steps'].index(line_endings[0]) < first_checkout
     assert "inputs.retained_host != ''" in job['if']
     bound = re.search(r"inputs\.retained_host != '' && (\d+)", job['timeout-minutes'])
     assert bound and int(bound.group(1)) > 15  # Existing compiler alone permits 900 seconds.
@@ -1942,6 +1964,48 @@ def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencie
     for name, other in workflow['jobs'].items():
         if name != 'online-bootstrap':
             assert "inputs.retained_host == ''" in other['if']
+
+
+def test_application_checkout_preserves_git_bytes_before_build_with_isolated_config(tmp_path):
+    import os
+    git = shutil.which('git')
+    assert git is not None, 'The source-checkout regression requires the existing Git executable.'
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
+    configuration = tmp_path / 'isolated.gitconfig'
+    environment.update(GIT_CONFIG_GLOBAL=str(configuration), GIT_CONFIG_NOSYSTEM='1',
+                       GIT_ATTR_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0')
+    def run(*arguments, cwd=tmp_path):
+        return subprocess.run([git, *map(str, arguments)], cwd=cwd, env=environment,
+            capture_output=True, timeout=20, check=True).stdout
+    attributes = tmp_path / 'isolated.attributes'; attributes.write_bytes(b'')
+    run('config', '--global', 'core.attributesfile', attributes)
+    source = tmp_path / 'source'
+    run('-c', 'init.templateDir=', 'init', '-q', '--initial-branch=main', source)
+    contents = {'amplifier_web/runtime_deps/pyproject.toml': b'[project]\ndependencies = ["worker==2.0.0"]\n',
+                'components/reach.source.json': b'{\n  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n}\n'}
+    for name, raw in contents.items():
+        path = source / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(raw)
+    run('config', '--global', 'core.autocrlf', 'false')
+    run('add', '--', *contents, cwd=source)
+    run('-c', 'user.name=Checkout fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Original synthetic source', cwd=source)
+    revision = run('rev-parse', 'HEAD', cwd=source)
+    run('config', '--global', 'core.autocrlf', 'true')
+    windows_ending = tmp_path / 'converted-checkout'
+    run('clone', '-q', '--no-hardlinks', source, windows_ending)
+    for name, raw in contents.items():
+        assert (windows_ending / name).read_bytes() == raw.replace(b'\n', b'\r\n')
+        assert run('show', 'HEAD:' + name, cwd=windows_ending) == raw
+    run('config', '--global', 'core.autocrlf', 'false')
+    exact = tmp_path / 'exact-checkout'
+    run('clone', '-q', '--no-hardlinks', source, exact)
+    for name, raw in contents.items():
+        assert (exact / name).read_bytes() == raw == run('show', 'HEAD:' + name, cwd=exact)
+    assert run('rev-parse', 'HEAD', cwd=exact) == revision == run('rev-parse', 'HEAD', cwd=windows_ending)
+    assert run('status', '--porcelain', cwd=exact) == b''
+    origin, value = run('config', '--global', '--show-origin', '--get', 'core.autocrlf').decode().strip().split('\t')
+    assert value == 'false' and origin.startswith('file:')
+    assert Path(origin.removeprefix('file:')).resolve() == configuration.resolve()
 
 
 @pytest.mark.parametrize('mode', ['source-probe', 'same-job', 'missing-native'])

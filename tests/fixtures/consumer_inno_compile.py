@@ -683,6 +683,16 @@ def recompose_retained_application(folder, original, application_checkout, appli
         command('verify', release + ['verify', '--repository', UNIFIED, '--revision', application_source,
                                      '--version', version, '--dist', distribution])
         application = distribution / f'amplifier-application-{version}.zip'
+        # Keep the actual finite contracts even if composition refuses their pairing.
+        from amplifier_web import consumer_composition
+        package, descriptor = consumer_composition._application_archive(application)
+        with package:
+            proof['application'] = {'name': application.name, 'sha256': digest(application),
+                                    'size': application.stat().st_size,
+                                    'descriptorSha256': hashlib.sha256(package.read(consumer_composition.APPLICATION)).hexdigest(),
+                                    'contract': descriptor['contract']}
+        _, runtime_manifest = consumer_composition._read_runtime_manifest(runtime_path)
+        proof['runtimeContract'] = runtime_manifest['composition']['applicationContract']
         composition = python + [checkout / 'scripts/package_consumer_composition.py']
         prefix = f'https://github.com/{UNIFIED}/releases/download/v{version}/'
         prepared = command('release', composition + ['release', '--application', application,
@@ -706,9 +716,7 @@ def recompose_retained_application(folder, original, application_checkout, appli
         application_checkout_identity(checkout, application_source, version)
         for path in (Path(sealed['manifest']), Path(prepared['recipe']['path']), distribution / 'SHA256SUMS'):
             shutil.copyfile(path, evidence / path.name)
-        proof.update(status='prepared', host=host, composition=prepared,
-                     application={'name': application.name, 'sha256': digest(application),
-                                  'size': application.stat().st_size})
+        proof.update(status='prepared', host=host, composition=prepared)
         return arguments, host, proof
     finally:
         if proof['status'] == 'preparing':
