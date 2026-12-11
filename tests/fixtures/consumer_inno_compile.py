@@ -473,8 +473,13 @@ def retained_host_run(chosen, github):
     required = []
     for name in HOST_STEPS:
         matches = [step for step in steps if step.get('name') == name]
-        expected = ({'failure'} if run['conclusion'] == 'failure' else {'success', 'skipped'}) \
-            if name == HOST_STEPS[4] else {'success'}
+        expected = {'success'}
+        if name == HOST_STEPS[4]:
+            expected = {'failure'} if run['conclusion'] == 'failure' else {'success', 'skipped'}
+        elif name == HOST_STEPS[2]:
+            # Native-only production may omit installed acceptance. The sealed
+            # host and Work worker remain required; no installed journey is claimed.
+            expected = {'success', 'skipped'}
         if (len(matches) != 1 or matches[0].get('status') != 'completed'
                 or matches[0].get('conclusion') not in expected or type(matches[0].get('number')) is not int):
             raise ValueError('The original sealed host, worker and composition step outcomes do not match.')
@@ -540,12 +545,18 @@ def retained_host_inputs(text, work, *, github=None):
 
 def verify_retained_host(folder, chosen):
     """Read the unchanged original candidate/graph at its acquired local path."""
-    from amplifier_web.consumer_bundles import _regular
+    from amplifier_web.consumer_bundles import _object, _regular
     from consumer_release_handoff import qualify_native
     candidate = folder / 'candidate.json'
     if _regular(candidate).st_size > 64 * 1024 or digest(candidate) != chosen['candidateSha256']:
         raise ValueError('The original host candidate receipt changed.')
-    host, graph = qualify_native(folder, source=chosen['source'], version=chosen['version'], target=chosen['target'])
+    # Actions source identifies the producer. Its hash-bound original candidate
+    # identifies the application, which a later producer may package unchanged.
+    original = json.loads(candidate.read_bytes(), object_pairs_hook=_object)
+    source = original.get('source') if isinstance(original, dict) else None
+    if not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source):
+        raise ValueError('The original host candidate has no exact application source.')
+    host, graph = qualify_native(folder, source=source, version=chosen['version'], target=chosen['target'])
     if host.get('sha256') != chosen['archiveSha256'] or host.get('manifestSha256') != chosen['manifestSha256']:
         raise ValueError('The original host archive or manifest selection changed.')
     # The candidate's path belongs to its original runner. Keep that receipt

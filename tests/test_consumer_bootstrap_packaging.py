@@ -1373,11 +1373,18 @@ def retained_host_download(monkeypatch, fixture, original):
 
 @pytest.mark.parametrize(('original_conclusion', 'composition'), [('failure', 'failure'),
                                                                ('success', 'success'), ('success', 'skipped')])
-def test_retained_host_reuses_proved_scope_without_reclassifying_original(tmp_path, monkeypatch, original_conclusion, composition):
+@pytest.mark.parametrize('scope', ['success', 'skipped'])
+@pytest.mark.parametrize('producer', ['a' * 40, 'b' * 40])
+def test_retained_host_reuses_proved_scope_without_reclassifying_original(tmp_path, monkeypatch, original_conclusion, composition, scope, producer):
     fixture = inno_fixture()
     original = retained_host_original(tmp_path)
     original.run['conclusion'] = original.jobs['jobs'][-1]['conclusion'] = original_conclusion
     original.steps[4]['conclusion'] = composition
+    original.steps[2]['conclusion'] = scope
+    original.chosen['source'] = original.run['head_sha'] = producer
+    original.metadata['workflow_run']['head_sha'] = producer
+    for job in original.jobs['jobs']:
+        job['head_sha'] = producer
     original_candidate = original.candidate_path.read_bytes()
     original_archive = original.archive.read_bytes()
     downloads = retained_host_download(monkeypatch, fixture, original)
@@ -1386,6 +1393,11 @@ def test_retained_host_reuses_proved_scope_without_reclassifying_original(tmp_pa
         json.dumps(original.chosen), work, github=original.github)
     assert proof['scope'] == 'sealed-host-only'
     assert proof['originalConclusion'] == original.run['conclusion'] == original_conclusion
+    assert proof['source'] == producer
+    assert host['source'] == 'a' * 40
+    assert proof['nativeInstallQualified'] is False
+    assert proof['originalNativeSteps'][2]['conclusion'] == scope
+    assert ('Record selected Windows acceptance scope' in proof['passedSteps']) == (scope == 'success')
     assert proof['candidateSha256'] == original.chosen['candidateSha256']
     assert proof['componentGraph'] == original.candidate['qualification']['runtime']['componentGraph']
     assert host == {key: original.candidate[key]
@@ -1405,7 +1417,8 @@ def test_retained_host_reuses_proved_scope_without_reclassifying_original(tmp_pa
     'run-active', 'run-job-disagree', 'run-cancelled', 'success-extra-failure',
     'job-id', 'job-attempt', 'job-source', 'job-target',
     'jobs-incomplete', 'prepare-failed', 'freeze-skipped', 'duplicate-step',
-    'materialize-skipped', 'worker-failed', 'compose-success', 'retention-failed',
+    'materialize-skipped', 'coverage-skipped', 'scope-failed', 'worker-failed', 'worker-skipped',
+    'compose-success', 'retention-failed', 'retention-skipped',
     'step-order', 'extra-step-failure', 'extra-job-failure', 'artifact-id',
     'artifact-name', 'artifact-source', 'artifact-run', 'artifact-expired',
     'artifact-digest', 'artifact-size',
@@ -1436,9 +1449,13 @@ def test_retained_host_refuses_unproven_original_before_download(tmp_path, monke
     elif changed == 'freeze-skipped': jobs['jobs'][1]['conclusion'] = 'skipped'
     elif changed == 'duplicate-step': steps.append(dict(steps[0]))
     elif changed == 'materialize-skipped': steps[0]['conclusion'] = 'skipped'
+    elif changed == 'coverage-skipped': steps[1]['conclusion'] = 'skipped'
+    elif changed == 'scope-failed': steps[2]['conclusion'] = 'failure'
     elif changed == 'worker-failed': steps[3]['conclusion'] = 'failure'
+    elif changed == 'worker-skipped': steps[3]['conclusion'] = 'skipped'
     elif changed == 'compose-success': steps[4]['conclusion'] = 'success'
     elif changed == 'retention-failed': steps[5]['conclusion'] = 'failure'
+    elif changed == 'retention-skipped': steps[5]['conclusion'] = 'skipped'
     elif changed == 'step-order': steps[0]['number'], steps[3]['number'] = steps[3]['number'], steps[0]['number']
     elif changed == 'extra-step-failure':
         steps.append({'name': 'Another operation', 'number': 7, 'status': 'completed', 'conclusion': 'failure'})
