@@ -75,8 +75,9 @@ permanent legacy channel is introduced. Old immutable assets stay unchanged.
 The release owner must account for the actual older installations before
 promotion; old readers are not promised an automatic v2 migration.
 
-The first replacement slice is an explicit local Windows native-only update.
-Reuse the UpdateManager intent and the setup owner's request, lock and result.
+The Windows desktop phase reuses the UpdateManager intent and the setup owner's
+request, lock and result. Ordinary Update covers the installation; desktop-only
+replacement remains an internal setup operation, not a separate consumer choice.
 Download and verify before app exit; preserve presentation through its existing
 owner. An app-only maintenance exit must not invoke ordinary Quit/Stop. Replace
 only native files and their completion record, then reopen the app and confirm
@@ -95,7 +96,11 @@ ordered `releaseSelection` has been accepted. Composed delivery keeps its existi
 host comparison and release-order checks.
 
 The installed native client requests this through the ordinary local command:
-`update --native --json` submits `updates.install` with `nativeOnly: true`.
+`update --json` submits `updates.install` for the service, components and installed
+desktop. The exact checked recipe and channel stay with its original request
+while the service restarts and its launcher settles. Independent component work
+does not block desktop preparation. Setup's private `nativeOnly` discriminator
+continues to limit that replacement to the desktop files.
 The native caller retains its existing command identity before submitting it
 once with `--request-id`; a lost command reply is observed by that identity,
 never automatically submitted again. Confirmed pre-extraction refusals and

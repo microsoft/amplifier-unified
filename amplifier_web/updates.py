@@ -900,9 +900,6 @@ class UpdateManager:
     async def command(self, action, args=None, command_id=None, safe_update_retry=None):
         if getattr(self, '_manual_handoff_commit_unknown', False):
             return  # Saved commit is unreadable; reload observes it, never replay.
-        if action == 'install' and (args or {}).get('nativeOnly') is True:
-            from .app_updates import stage_native_application
-            return await stage_native_application(self, command_id)
         if action == 'reconcileManualHandoff':
             from .manual_app_handoff import reconcile
             return await reconcile(self, args, command_id)
@@ -957,8 +954,6 @@ class UpdateManager:
                         return
                 await self.app()
             elif action == 'install':
-                from .windows_launcher_follow import request_by_button
-                if await request_by_button(self): return
                 # A click during a check must not disappear at install()'s
                 # busy guard. Join that check, then re-evaluate its inventory.
                 if self.check_task and not self.check_task.done():
@@ -982,8 +977,11 @@ class UpdateManager:
                     pending = self.service.state['updates'].get('pendingApp')
                     if pending:
                         pending.pop('cancelledWait', None)
+                    from .app_updates import native_update_request
+                    native = native_update_request(self, intent['id'])
                     await self.publish(applicationIntent=intent,
                         **({} if retry else {'retryCheck': None}),
+                        **({'nativeUpdate': native} if native is not None else {}),
                         **({'pendingApp': {**pending, 'updateIntent': intent}} if pending else {}))
                     if retry and not found():
                         failed = self.service.state['updates'].get('phase') in {'error', 'interrupted'}
@@ -991,8 +989,16 @@ class UpdateManager:
                             'result': 'check-failed' if failed else 'nothing-to-install'})
                         return
                     prior_attempt = self.diagnostics.state.get('batch', {}).get('attemptId')
+                from .windows_launcher_follow import request_by_button
+                if await request_by_button(self):
+                    # This same request covers the remaining sequence after the
+                    # existing launcher owner settles; no second click is needed.
+                    await self.publish(sequence={**self.service.state['updates'].get('sequence', {}), 'install': True})
+                    return
                 if not self.closed and not self.awaiting_restart():
                     await self.install_checked(found)
+                    from .app_updates import stage_native_application
+                    await stage_native_application(self)
                     if retry:
                         async with self.lock:
                             # Settings-race checks clear intent; a newer request
@@ -2128,6 +2134,8 @@ class UpdateManager:
             from .update_health import refresh as refresh_health
             await refresh_health(self)
             await self.publish()
+        from .app_updates import stage_native_application
+        await stage_native_application(self)
         from .update_drain import finish
         drain = state.get('drain') or {}
         if drain.get('phase') in {'draining', 'replacing', 'releasing'}:

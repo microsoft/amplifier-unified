@@ -373,6 +373,7 @@ async def test_native_install_keeps_original_operation_and_does_not_replace_host
     manager = UpdateManager(service)
     service.update_manager = manager
     delivery = {'recipe': native_recipe(sequence=4)}
+    manager.running_identity.update({key: delivery['recipe'][key] for key in ('version', 'revision')})
     service.state['updates'].update(application={'status': 'current',
         'native': {'status': 'update', 'updateAvailable': True}, 'consumerBundle': delivery},
         appAvailable=False, error='Independent component result', applicationIntent=None)
@@ -384,13 +385,15 @@ async def test_native_install_keeps_original_operation_and_does_not_replace_host
         'requestSha256': 'c' * 64, 'message': 'Ready', 'root': 'PRIVATE should never be projected'})
     monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare, raising=False)
     monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(app_updates, 'native_application', lambda *args, **kwargs: {'status': 'update'})
     forbidden = AsyncMock(side_effect=AssertionError('Native intent cannot replace or stop host work'))
-    monkeypatch.setattr(manager, 'install_checked', forbidden)
+    service_update = AsyncMock()
+    monkeypatch.setattr(manager, 'install_checked', service_update)
     monkeypatch.setattr(manager, 'app', forbidden)
     monkeypatch.setattr(app_updates, 'stage', forbidden)
     monkeypatch.setattr(app_updates, 'activate', forbidden)
     try:
-        await manager.command('install', {'nativeOnly': True}, 'b' * 32)
+        await manager.command('install', command_id='b' * 32)
         state = service.state['updates']
         if prior in {'native-ready', 'unknown'}:
             prepare.assert_not_awaited()
@@ -401,10 +404,12 @@ async def test_native_install_keeps_original_operation_and_does_not_replace_host
             assert state['nativeUpdate']['requestSha256'] == 'c' * 64
             assert state['nativeUpdate']['readyToExit']
         assert state['application'] == before['application']
-        assert state['applicationIntent'] is None and state['error'] == before['error']
+        assert state['applicationIntent'] == {'id': 'b' * 32, 'scope': 'whole'}
+        assert state['error'] == before['error']
         assert not state.get('pendingApp') and not work_paused(service.state)
         assert 'PRIVATE' not in json.dumps(state['nativeUpdate'])
         forbidden.assert_not_awaited()
+        service_update.assert_awaited_once()
         assert not service.runtime.sent and not service.runtime.started
     finally:
         await service.close()
@@ -421,12 +426,16 @@ async def test_cancelled_native_preparation_only_blocks_uncertain_extractor(tmp_
         'native': {'status': 'update', 'updateAvailable': True},
         'consumerBundle': {'recipe': native_recipe(sequence=4)}}, appAvailable=False)
     monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(app_updates, 'native_application', lambda *args, **kwargs: {'status': 'update'})
+    monkeypatch.setattr(manager, 'install_checked', AsyncMock())
+    manager.running_identity.update({key: service.state['updates']['application']['consumerBundle']['recipe'][key]
+                                     for key in ('version', 'revision')})
     error = consumer_online_windows.NativePreparationCancelled if before_extractor else asyncio.CancelledError
     prepare = AsyncMock(side_effect=error)
     monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare)
     try:
         with pytest.raises(asyncio.CancelledError):
-            await manager.command('install', {'nativeOnly': True}, 'b' * 32)
+            await manager.command('install', command_id='b' * 32)
         result = service.state['updates']['nativeUpdate']
         assert result['status'] == ('cancelled' if before_extractor else 'unknown')
         assert result['operation'] == 'b' * 32 and not result['readyToExit']
@@ -456,12 +465,14 @@ async def test_native_check_preserves_confirmed_refusal_without_a_stage(tmp_path
 
 
 @pytest.mark.parametrize('unavailable', ['headless', 'unchecked', 'host-update', 'host-restart'])
-async def test_native_install_requires_current_checked_installation(tmp_path, monkeypatch, unavailable):
+async def test_whole_install_waits_for_exact_host_and_never_adds_a_desktop(tmp_path, monkeypatch, unavailable):
     from amplifier_web import consumer_online_windows
+    from test_release_channels import native_recipe
     service = AppService(tmp_path, Runtime(), workspace=tmp_path)
     manager = UpdateManager(service)
     service.update_manager = manager
-    application = {'status': 'current', 'native': {'status': 'update', 'updateAvailable': True}}
+    application = {'status': 'current', 'native': {'status': 'update', 'updateAvailable': True},
+                   'consumerBundle': {'recipe': native_recipe(sequence=4)}}
     if unavailable == 'headless':
         application.pop('native')
     elif unavailable == 'unchecked':
@@ -469,15 +480,122 @@ async def test_native_install_requires_current_checked_installation(tmp_path, mo
     service.state['updates'].update(application=application, appAvailable=unavailable == 'host-update')
     monkeypatch.setattr(manager, 'awaiting_restart', lambda: unavailable == 'host-restart')
     monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(manager, 'install_checked', AsyncMock())
     prepare = AsyncMock(side_effect=AssertionError('No download or extraction'))
     monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare, raising=False)
     try:
-        await manager.command('install', {'nativeOnly': True}, 'b' * 32)
-        assert service.state['updates']['nativeUpdate']['status'] == 'unavailable'
-        assert not service.state['updates']['nativeUpdate']['readyToExit']
+        await manager.command('install', command_id='b' * 32)
+        request = service.state['updates'].get('nativeUpdate')
+        if unavailable in {'headless', 'host-restart'}:
+            assert request is None
+        else:
+            assert request['status'] == ('waiting-for-service' if unavailable == 'host-update' else 'unavailable')
+            assert not request['readyToExit']
         prepare.assert_not_awaited()
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize('change', ['channel', 'recipe', 'host', 'removed', 'current', 'closed'])
+async def test_saved_desktop_update_never_retargets_or_creates_an_absent_app(tmp_path, monkeypatch, change):
+    from amplifier_web import consumer_online_windows
+    from test_release_channels import native_recipe
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service); service.update_manager = manager
+    delivery = {'recipe': native_recipe()}
+    state = service.state['updates']
+    state.update(application={'consumerBundle': delivery, 'native': {'status': 'update'}})
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    manager.running_identity.update({key: delivery['recipe'][key] for key in ('version', 'revision')})
+    state['nativeUpdate'] = app_updates.native_update_request(manager, 'browser-request')
+    original = state['nativeUpdate']
+    if change == 'channel':
+        service.state['settings']['updates']['channel'] = 'preview'
+    elif change == 'recipe':
+        state['pendingApp'] = {'consumerBundle': {'recipe': native_recipe(sequence=9)}}
+    elif change == 'host':
+        manager.running_identity['revision'] = 'f' * 40
+    elif change == 'closed':
+        manager.closed = True
+    monkeypatch.setattr(app_updates, 'native_application',
+        lambda *args, **kwargs: None if change == 'removed' else {'status': 'current'})
+    prepare = AsyncMock(side_effect=AssertionError('No desktop extraction'))
+    monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare)
+    try:
+        await app_updates.stage_native_application(manager)
+        result = state['nativeUpdate']
+        assert result['requestId'] == original['requestId'] and result['operation'] == original['operation']
+        assert result['delivery'] == delivery and result['channel'] == 'recommended'
+        assert result['status'] == ('current' if change == 'current' else
+                                    'waiting-for-service' if change == 'closed' else 'unavailable')
+        prepare.assert_not_awaited()
+    finally:
+        manager.closed = False
+        await service.close()
+
+
+async def test_whole_update_keeps_intent_through_existing_launcher_settlement(tmp_path, monkeypatch):
+    from amplifier_web import consumer_online_windows, windows_launcher_follow as follow
+    from test_release_channels import native_recipe
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service); service.update_manager = manager
+    delivery = {'recipe': native_recipe()}
+    state = service.state['updates']
+    state.update(application={'status': 'current', 'consumerBundle': delivery, 'native': {'status': 'update'}},
+                 phase='checked', sequence={'stage': 'complete', 'install': False},
+                 launcherRefresh={'phase': 'ready', 'app': {'generation': 'e' * 32}})
+    manager._active_update_evidence = {'packages': {'fixture-component'}, 'startedAt': 1}
+    manager.running_identity.update({key: delivery['recipe'][key] for key in ('version', 'revision')})
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(follow, '_WINDOWS', True)
+    manager._launcher_follow = follow._Follow(phase='ready', button_generation='e' * 32)
+    monkeypatch.setattr(app_updates, 'native_application', lambda *args, **kwargs: {'status': 'update'})
+    prepare = AsyncMock(return_value={'status': 'native-ready', 'readyToExit': True,
+        'requestSha256': 'c' * 64, 'message': 'Ready'})
+    monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare)
+    try:
+        await manager.command('install', command_id='b' * 32)
+        assert state['applicationIntent'] == {'id': 'b' * 32, 'scope': 'whole'}
+        assert state['sequence']['install']
+        assert state['launcherRefresh']['requested'] == {'generation': 'e' * 32}
+        await app_updates.stage_native_application(manager)
+        prepare.assert_not_awaited()
+        state['launcherRefresh'] = {'phase': 'done'}
+        await app_updates.stage_native_application(manager)
+        await app_updates.stage_native_application(manager)
+        prepare.assert_awaited_once_with(manager.home, delivery, 'recommended', 'b' * 32)
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize('native_status,expected', [
+    ('waiting-for-service', 'working'), ('preparing', 'working'), ('native-ready', 'available'),
+    ('unknown', 'unverified'), ('installed', 'current'), ('failed', 'current')])
+def test_installation_status_preserves_component_failure_and_never_calls_ready_installed(native_status, expected):
+    import copy
+    from amplifier_web import update_health
+    failure = {'kind': 'ecosystem', 'status': 'failed', 'at': 200,
+               'reason': 'runtime-source-constraint', 'package': 'protected-provider'}
+    state = {'application': {'status': 'current'}, 'items': [], 'phase': 'error',
+        'nativeUpdate': {'requestId': 'original', 'operation': 'a' * 32,
+                         'status': native_status, 'readyToExit': native_status == 'native-ready'},
+        'diagnostics': {'lastFailure': failure, 'batch': {'retry': {'mode': 'changed-inputs'}}}}
+    manager = SimpleNamespace(service=SimpleNamespace(state={'updates': state}),
+        _active_update_evidence={'packages': ['protected-provider'], 'startedAt': 100})
+    before = copy.deepcopy(state['diagnostics'])
+    update_health.publish(manager)
+    assert state['currentStatus']['status'] == 'protected'
+    assert state['currentStatus']['actionRequired'] and state['currentStatus']['component'] == 'protected-provider'
+    assert state['diagnostics'] == before
+    # Later current health settles the component independently. Desktop ready
+    # still describes preparation, and old failed desktop outcomes stay history.
+    state.update(phase='checked', diagnostics={}, sequence={'stage': 'complete'}, available=0)
+    update_health.publish(manager)
+    assert state['currentStatus']['status'] == expected
+    assert state['nativeUpdate']['status'] == native_status
+    if native_status == 'native-ready':
+        assert state['currentStatus']['title'] == 'Reopen Amplifier to finish updating'
+        assert state['currentStatus']['action'] is None
 
 
 async def test_native_request_check_observes_original_without_replaying(tmp_path, monkeypatch):

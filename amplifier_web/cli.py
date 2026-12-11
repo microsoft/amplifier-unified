@@ -102,7 +102,6 @@ def _parse() -> argparse.Namespace:
     service.add_argument("--replace", action="store_true", help="Back up and replace an existing generated unit (install only)")
     update = subcommands.add_parser("update", help="Update this Amplifier installation")
     update.add_argument("--check", action="store_true", help="Check for updates without installing them")
-    update.add_argument("--native", action="store_true", help="Prepare this installation's desktop app update, keeping its service running")
     update.add_argument("--json", action="store_true", help="Print the request result as JSON")
     update.add_argument("--request-id", help=argparse.SUPPRESS)
     update.add_argument("--finish-native", help=argparse.SUPPRESS)
@@ -159,7 +158,7 @@ def _parse() -> argparse.Namespace:
         if args.request_id is not None and not re.fullmatch(r'[a-f0-9]{32}', args.request_id):
             parser.error('Use the original maintenance request identity.')
         if args.finish_native:
-            if (args.check or args.native or args.json or args.request_id is not None
+            if (args.check or args.json or args.request_id is not None
                     or not re.fullmatch(r'[a-f0-9]{32}', args.finish_native)
                     or args.parent_pid is None or not 0 < args.parent_pid <= 0xFFFFFFFF
                     or args.parent_created is None or not re.fullmatch(r'[1-9][0-9]{0,19}', args.parent_created)
@@ -226,8 +225,7 @@ async def _maintenance(args, data_dir):
     if args.command == 'channel':
         action, values = 'settings.update', {'patch': {'updates': {'channel': args.name}}}
     else:
-        action, values = ('updates.check' if args.check else 'updates.install'), (
-            {'nativeOnly': True} if getattr(args, 'native', False) and not args.check else {})
+        action, values = ('updates.check' if args.check else 'updates.install'), {}
     options = {'request_id': args.request_id} if getattr(args, 'request_id', None) else {}
     result = await maintenance_command(data_dir, action, values, **options)
     request = result.get('command')

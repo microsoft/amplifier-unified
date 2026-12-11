@@ -51,8 +51,12 @@ def maintenance_view(service):
                  for row in state.get('items', []) if row.get('id') != 'application')
     return copy.deepcopy({
         'channel': service.state.get('settings', {}).get('updates', {}).get('channel', 'recommended'),
-        'updates': {key: state[key] for key in ('phase', 'detail', 'currentStatus', 'lastCheck',
+        'updates': {**{key: state[key] for key in ('phase', 'detail', 'currentStatus', 'lastCheck',
             'applicationIntent', 'applicationResult', 'activation') if key in state},
+            'canInstall': bool((state.get('available') or state.get('pendingApp')
+                or (native or {}).get('updateAvailable') or (state.get('currentStatus') or {}).get('action') == 'install')
+                and state.get('phase') not in {'checking', 'staging', 'validating', 'activating'}
+                and not state.get('pendingRestart') and state.get('pendingReplacement') is None)},
         **({'nativeUpdate': {key: state['nativeUpdate'][key] for key in
             ('requestId', 'operation', 'status', 'readyToExit', 'requestSha256', 'channel', 'message')
             if key in state['nativeUpdate']}} if isinstance(state.get('nativeUpdate'), dict) else {}),
@@ -911,6 +915,23 @@ def publish(manager):
             and not any(state.get(key) is not None for key in ('pendingReplacement', 'pendingRestart'))
             and value['status'] in {'current', 'unchecked', 'unverified'}):
         value = dict(PROOF_UNREAD)
+    # One installation outcome; actual service failures and ongoing host work
+    # keep their priority. Desktop versions are details, not a second updater.
+    native = state.get('nativeUpdate') or {}
+    if (value['status'] in {'current', 'unchecked', 'available', 'unverified'} and not value.get('actionRequired')
+            and (state.get('launcherRefresh') or {}).get('phase') in {None, 'done'}):
+        phase = native.get('status')
+        if phase in {'waiting-for-service', 'preparing'}:
+            value = {**value, 'status': 'working', 'title': 'Updating Amplifier',
+                     'detail': native.get('message', 'Updating this installation.'), 'action': None}
+        elif phase in {'ready', 'native-ready'}:
+            value = {**value, 'status': 'available', 'title': 'Reopen Amplifier to finish updating',
+                     'detail': 'The desktop update is prepared. Open the Amplifier app to finish and restore its windows.',
+                     'action': None}
+        elif phase == 'unknown':
+            value = {**value, 'status': 'unverified', 'title': 'Desktop update needs checking',
+                     'detail': native.get('message', 'The original desktop update has not confirmed its result.'),
+                     'actionRequired': True, 'action': 'diagnostics'}
     state['currentStatus'] = value
 
 

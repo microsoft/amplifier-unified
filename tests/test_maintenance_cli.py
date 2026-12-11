@@ -117,8 +117,7 @@ async def test_channel_uses_settings_owner_and_no_host_fallback(monkeypatch, tmp
 
 @pytest.mark.parametrize('arguments,expected', [
     (['update'], ('update', False)), (['update', '--check'], ('update', True)),
-    (['update', '--native'], ('update', False)),
-    (['update', '--native', '--request-id', 'a' * 32], ('update', False)),
+    (['update', '--request-id', 'a' * 32], ('update', False)),
     (['channel'], ('channel', None)), (['channel', 'preview'], ('channel', 'preview')),
 ])
 def test_cli_maintenance_arguments(monkeypatch, arguments, expected):
@@ -139,9 +138,8 @@ async def test_native_cli_uses_existing_maintenance_owner_once(monkeypatch, tmp_
         return {'ok': True, 'command': {'id': 'original', 'accepted': None,
             'completed': False, 'status': 'unknown', 'message': 'Read the existing result.'}}
     monkeypatch.setattr(health, 'maintenance_command', submit)
-    result = await cli._maintenance(Namespace(command='update', native=True, check=check, request_id=request_id), tmp_path)
-    assert calls == [(tmp_path, 'updates.check' if check else 'updates.install',
-                      {} if check else {'nativeOnly': True})]
+    result = await cli._maintenance(Namespace(command='update', check=check, request_id=request_id), tmp_path)
+    assert calls == [(tmp_path, 'updates.check' if check else 'updates.install', {})]
     assert result['id'] == 'original' and result['status'] == 'unknown' and not result['ok']
 
 

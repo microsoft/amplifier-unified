@@ -413,42 +413,98 @@ async def _observe_native_update(manager, *, completion_only):
     return current.get('status') == 'installed'
 
 
-async def stage_native_application(manager, request_id):
-    """One explicit native-only intent, using the same checked release and setup owner.
+def native_update_request(manager, request_id):
+    """Capture the desktop part of the ordinary installation Update.
 
-    This current-result projection is not replacement authority. Setup's exact
-    stage/finish records own observation, continuation and the eventual install.
-    No host update, worker pause or automatic app exit is requested here.
+    Saved with the service intent in the existing update state. Later component
+    checks may replace that intent, but cannot retarget this captured recipe.
+    Setup's original stage/finish records still own replacement and completion.
     """
-    if manager.check_task and not manager.check_task.done():
-        await asyncio.shield(manager.check_task)
+    state = manager.service.state['updates']
+    application = state.get('application') or {}
+    native = application.get('native')
+    if sys.platform != 'win32' or not isinstance(native, dict):
+        return None  # A service-only installation never acquires a desktop.
+    if (state.get('nativeUpdate') or {}).get('status') in {
+            'waiting-for-service', 'preparing', 'ready', 'native-ready', 'unknown'}:
+        return None  # Preserve and observe the original, never resubmit it.
+    from .release_channel_settings import selected as selected_channel
+    delivery = application.get('consumerBundle')
+    result = {'requestId': request_id, 'readyToExit': False,
+              'channel': selected_channel(manager.service)}
+    if (native.get('status') not in {'current', 'update'} or not isinstance(delivery, dict)
+            or not isinstance(delivery.get('recipe'), dict)):
+        return {**result, 'status': 'unavailable',
+                'message': 'Check for updates to verify this installation’s desktop app.'}
+    operation = request_id if isinstance(request_id, str) and re.fullmatch('[a-f0-9]{32}', request_id) else uuid.uuid4().hex
+    return {**result, 'operation': operation, 'delivery': copy.deepcopy(delivery),
+            'status': 'waiting-for-service',
+            'message': 'Updating this installation. The desktop app follows its service update.'}
+
+
+async def stage_native_application(manager):
+    """Continue one saved Update once its exact host and launcher are settled.
+
+    This is preparation, not completion or permission to close an app. An absent
+    native viewer leaves the same ready operation for its next explicit reopen.
+    """
+    if (sys.platform != 'win32'
+            or (manager.service.state['updates'].get('nativeUpdate') or {}).get('status') != 'waiting-for-service'):
+        return
+    if manager.lock.locked() or manager.closed or manager.service.closed or manager.awaiting_restart():
+        return
     async with manager.lock:
         state = manager.service.state['updates']
         prior = state.get('nativeUpdate') or {}
-        if prior.get('status') in {'preparing', 'ready', 'native-ready', 'unknown'}:
-            return  # Reobserve this original, never resubmit an uncertain effect.
-        unavailable = {'requestId': request_id, 'status': 'unavailable', 'readyToExit': False,
-                       'message': 'Check this installation for a desktop update before continuing.'}
-        application = state.get('application') or {}
-        native = application.get('native') or {}
-        if (sys.platform != 'win32' or manager.closed or manager.awaiting_restart()
-                or state.get('pendingApp') or state.get('appAvailable')
-                or application.get('status') != 'current'
-                or native.get('status') != 'update' or native.get('updateAvailable') is not True):
-            await manager.publish(nativeUpdate=unavailable)
+        if sys.platform != 'win32' or prior.get('status') != 'waiting-for-service':
             return
         from .release_channel_settings import selected as selected_channel
+        delivery, channel = prior['delivery'], prior['channel']
+        recipe = delivery['recipe']
+        unavailable = {**prior, 'status': 'unavailable', 'readyToExit': False,
+                       'message': 'The selected installation changed. Check for updates before continuing.'}
+        if selected_channel(manager.service) != channel:
+            await manager.publish(nativeUpdate=unavailable)
+            return
+        application = state.get('application') or {}
+        if state.get('pendingApp') or state.get('appAvailable'):
+            selected = state.get('pendingApp') or application
+            if (selected.get('consumerBundle') or {}).get('recipe') != recipe:
+                await manager.publish(nativeUpdate=unavailable)
+            return
+        if any(manager.running_identity.get(key) != recipe.get(key) for key in ('version', 'revision')):
+            await manager.publish(nativeUpdate=unavailable)
+            return
+        launcher = state.get('launcherRefresh') or {}
+        if launcher.get('phase') in {'failed', 'failed-unchanged', 'needs-repair'}:
+            await manager.publish(nativeUpdate={**unavailable,
+                'message': 'The service launcher update needs attention before the desktop can finish.'})
+            return
+        if launcher.get('phase') in {'waiting', 'ready', 'restarting', 'finishing', 'repairing'} or launcher.get('requested'):
+            if launcher.get('phase') == 'ready':
+                from .windows_launcher_follow import request_by_button
+                await request_by_button(manager)  # The same saved Update covers this prerequisite.
+            return
+        # Recheck only the captured desktop at this operation boundary. A new
+        # channel/catalog lookup, or unrelated failed component work, is not a
+        # prerequisite. The preparation owner proves the exact host and files.
+        native = await asyncio.to_thread(native_application, recipe, home=manager.home)
+        if native is None or native.get('status') != 'update':
+            await manager.publish(nativeUpdate={**prior,
+                'status': 'current' if native and native.get('status') == 'current' else 'unavailable',
+                'message': 'The desktop app is up to date.' if native and native.get('status') == 'current'
+                    else 'The installed desktop app needs checking; no desktop was added or replaced.'})
+            return
+        if (selected_channel(manager.service) != channel or state.get('nativeUpdate') != prior
+                or manager.closed or manager.service.closed or manager.awaiting_restart()):
+            return
         from .consumer_online_windows import NativePreparationCancelled, prepare_native_update
-        channel = selected_channel(manager.service)
-        delivery = copy.deepcopy(application.get('consumerBundle'))
-        operation = request_id if isinstance(request_id, str) and re.fullmatch('[a-f0-9]{32}', request_id) else uuid.uuid4().hex
-        result = {'requestId': request_id, 'operation': operation, 'status': 'preparing',
-                  'readyToExit': False, 'channel': channel,
+        result = {**prior, 'status': 'preparing',
                   'message': 'Preparing the desktop update. Amplifier and its service are still running.'}
         await manager.publish(nativeUpdate=result)
         manager.wakeup.set()  # Use the existing owner loop for this original's completion.
         try:
-            prepared = await prepare_native_update(manager.home, delivery, channel, operation)
+            prepared = await prepare_native_update(manager.home, delivery, channel, prior['operation'])
             result = {**result, **{key: prepared[key] for key in
                       ('status', 'readyToExit', 'requestSha256', 'message') if key in prepared}}
         except NativePreparationCancelled:

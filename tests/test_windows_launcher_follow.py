@@ -1109,10 +1109,12 @@ async def test_real_install_command_routes_a_launcher_button_without_app_install
     m = rig.m
     m.awaiting_restart = lambda: UpdateManager.awaiting_restart(m)
     m.diagnostics = SimpleNamespace(state={})
+    m._failed_component_retry = lambda: UpdateManager._failed_component_retry(m)
     rig.m.service.state['settings']['updates']['autoCheck'] = False
     await follow.consider(m)
     await UpdateManager.command(m, 'install')
     assert saved(rig)['requested'] == {'generation': rig.target['generation']}
+    assert m.state['applicationIntent']['scope'] == 'whole' and m.state['sequence']['install']
     assert m.wakeup.is_set()
 
 

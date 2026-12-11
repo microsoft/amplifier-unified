@@ -54,6 +54,22 @@ check for new releases or prepare anything. The service and bundled web interfac
 have one application version. A native viewer's version is reported by that
 viewer, not inferred by the host.
 
+On a Windows installation with an installed desktop app, that same Update also
+captures the desktop target, channel and request. The existing update owner first
+settles the matching service and its launcher, then prepares the desktop through
+the normal Setup owner. Component checks cannot retarget that saved desktop
+request, and an unrelated component failure does not block it. A service-only
+installation never acquires a desktop app this way. An already-prepared idle
+service update applies from the same ordinary Update action.
+
+The native app observes the original request across the service restart and can
+reopen once when its exact desktop stage is ready. Ready is not installed. If the
+app is closed, or reopening is refused or cancelled, the prepared stage remains
+for explicit **Reopen to finish** on the next launch. Draft, editor and sign-in
+checks still run before native windows close. A lost initial command response is
+never automatically replayed. These steps use the existing update state and Setup
+stage/finish records; there is no second updater or command store.
+
 `channel` reads the current channel and `channel recommended|preview|experimental`
 saves it through the existing Settings action. The same current-operation rules
 apply as in Settings. An unavailable service leads to the ordinary Start or Repair
