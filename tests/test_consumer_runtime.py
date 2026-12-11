@@ -446,6 +446,115 @@ async def test_transitive_content_uses_base_modules_without_install_or_import_ov
     assert all(path.read_bytes() == value for path, value in original.items())
 
 
+@pytest.mark.parametrize("covered", [True, False])
+@pytest.mark.parametrize("field", ["skills", "skills_dirs", "skills_dir"])
+async def test_selected_behavior_acquires_skill_only_content_before_merged_worker_binding(
+        tmp_path, monkeypatch, covered, field):
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.modules import ModuleActivator
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.components import compose_bundles, declarations
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.host.session import session_registry, load_configured_bundle
+
+    # Real source-store acquisition from an empty cache, with Git's ordinary
+    # URL rewrite keeping the synthetic repository local to this test.
+    origin = tmp_path / "origins/skill-only"
+    (origin / "skills").mkdir(parents=True)
+    (origin / "skills/SKILL.md").write_text("Synthetic retained skill.\n")
+    subprocess.run(["git", "init", "-qb", "main", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(origin), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "content"], check=True)
+    revision = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+    skill_source = "git+https://example.invalid/skill-only@" + revision
+    skill = skill_source + "#subdirectory=skills"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url." + origin.parent.as_uri() + "/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
+    monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
+
+    payload, packaged_uri = bundle(tmp_path)
+    packaged_skills = payload / "runtime/sources" / ("b" * 24) / "skills"
+    packaged_skills.mkdir()
+    (packaged_skills / "SKILL.md").write_text("Packaged default skill.\n")
+    packaged_skill = packaged_uri + "#subdirectory=skills"
+    behavior = (payload / "runtime/sources" / ("b" * 24) if covered else tmp_path / "behavior")
+    behavior.mkdir(exist_ok=True)
+    value = skill if field == "skills_dir" else [skill]
+    (behavior / "bundle.md").write_text(
+        "---\nbundle: {name: behavior}\ntools:\n  - module: tool-skills\n"
+        "    config:\n      " + field + ": " + json.dumps(value) + "\n---\n")
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    (custom / "bundle.yaml").write_text(
+        "bundle: {name: custom}\ntools:\n  - module: tool-skills\n    config:\n"
+        "      skills_dirs: " + json.dumps([packaged_skill]) + "\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    reference = packaged_uri if covered else str(behavior)
+    unused = "git+https://example.invalid/unused@main"
+    config = HostConfig(home, tmp_path,
+        {"bundle": {"app": [reference, str(custom)], "added": {"unused": unused}}}, home / "foundation")
+    before = {p: p.read_bytes() for p in payload.rglob("*") if p.is_file()}
+    settings = json.dumps(config.settings, sort_keys=True)
+    acquired = []
+    resolve = SharedSourceStore.resolve
+    async def acquire(self, source, cache, **kwargs):
+        acquired.append(source)
+        return await resolve(self, source, cache, **kwargs)
+    monkeypatch.setattr(SharedSourceStore, "resolve", acquire)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Content discovery attempted executable preparation or repeated acquisition")
+    monkeypatch.setattr(Bundle, "prepare", forbidden)
+    monkeypatch.setattr(ModuleActivator, "activate", forbidden)
+    monkeypatch.setattr(ModuleActivator, "_install_dependencies", forbidden)
+    assert not (home / "source-store").exists()
+    selected = await owner.qualify_content(runtime, config, "work", "chat")
+    assert acquired == [skill_source]
+    captured = next(row for row in selected.content if row["uri"] == skill_source)
+    assert captured["owner"] == "chat"
+    assert settings == json.dumps(config.settings, sort_keys=True)
+    assert all(p.read_bytes() == body for p, body in before.items())
+
+    # The normal merged worker plan reads the captured skill after its authored
+    # source changes, with acquisition disabled and package activation refused.
+    monkeypatch.setattr(SharedSourceStore, "resolve", forbidden)
+    (origin / "skills/SKILL.md").write_text("Later authored change.\n")
+    with source_resolution_policy(selected.admit):
+        registry = session_registry(config)
+        registry.register(config.registrations)
+        base, _ = await load_configured_bundle(registry, config, reference)
+        overlay, _ = await load_configured_bundle(registry, config, str(custom))
+        loaded = compose_bundles(base, overlay)
+        declared = set()
+        for row in declarations(loaded.to_mount_plan()):
+            if row.get("module") == "tool-skills":
+                for key in ("skills", "skills_dirs", "skills_dir"):
+                    values = row.get("config", {}).get(key, [])
+                    declared.update([values] if isinstance(values, str) else values)
+        assert declared == {skill, packaged_skill}
+        for source in declared:
+            assert selected.admit(source, base_path=tmp_path, purpose="source").active_path.is_dir()
+        token = owner._selected_content_runtime.set(selected)
+        try:
+            owner.bind_bundle_content(loaded)
+        finally:
+            owner._selected_content_runtime.reset(token)
+        result = loaded.tools[0]["config"][field]
+        bound = Path(result if isinstance(result, str) else result[0])
+        assert bound == Path(captured["root"]) / "skills"
+        assert (bound / "SKILL.md").read_text() == "Synthetic retained skill.\n"
+        with pytest.raises(SourceResolutionDenied):
+            selected.admit(skill, base_path=tmp_path, purpose="package")
+    assert owner.content_bindings(list(selected.content), home=home, identity="chat")
+    assert acquired == [skill_source]
+
+
 @pytest.mark.parametrize("change", ["original", "snapshot", "link", "new-file"])
 async def test_content_snapshot_binds_reads_and_refuses_changed_captured_bytes(tmp_path, change):
     from amplifier_web.consumer_runtime import qualify_content, content_bindings

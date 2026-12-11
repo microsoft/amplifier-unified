@@ -302,13 +302,14 @@ def _admit_content(row, active, purpose, verified):
 async def qualify_content(runtime, config, profile, identity, *, check_cancelled=lambda: None):
     """Discover native transitive content, without preparation or module imports.
 
-    Only selected custom roots/app behaviors are inspected. An unused registered
-    alias does not select dependencies. This is NOT executable qualification:
+    Selected app behaviors may name skill content outside the packaged graph,
+    even when the behavior itself is packaged. An unused registered alias does
+    not select dependencies. This is NOT executable qualification:
     normal worker preparation checks the final merged modules, including
     source-less configuration-only overrides, under package-purpose admission.
     """
     from .host.session import session_registry, load_configured_bundle
-    from .host.bundle_paths import configured_bundle_reference, local_bundle_path
+    from .host.bundle_paths import local_bundle_path
     from .builtin_behaviors import DEFAULT_BEHAVIORS
     from .session_files import validate_id
     destination = config.home / "sessions" / validate_id(identity) / "runtime-content"
@@ -328,18 +329,23 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
                     and reference not in config.settings.get("bundle", {}).get("added", {})
                     and local_bundle_path(config, reference) is None):
                 continue
-            chosen = configured_bundle_reference(config, reference, registry.find)
-            if not runtime.covers(chosen, base_path=config.workspace):
-                loaded, _ = await load_configured_bundle(registry, config, reference)
-                if policy.denied:
-                    raise ContentRuntimeUnavailable()
-                # Namespace/context readers access files directly, not the
-                # source resolver. Their resource roots must stay captured.
-                roots = [Path(row["root"]) for row in policy.rows]
-                roots += [runtime.folder / row["root"] for row in runtime.sources]
-                roots += list(runtime.local_roots)
-                _bind_bundle_content(loaded, policy.admit, roots,
-                                     [Path(row["origin"]) for row in policy.rows])
+            loaded, _ = await load_configured_bundle(registry, config, reference)
+            if policy.denied:
+                raise ContentRuntimeUnavailable()
+            # Skills are read lazily, so bundle loading does not resolve them.
+            # Use the same asynchronous content acquisition as includes before
+            # the worker's synchronous admission; never rely on a warm cache.
+            for _, _, _, sources in _skill_content(loaded.to_mount_plan()):
+                for source in sources:
+                    if source.startswith("git+") and not runtime.covers(source, base_path=config.workspace):
+                        await policy.resolve(source)
+            # Namespace/context readers access files directly, not the
+            # source resolver. Their resource roots must stay captured.
+            roots = [Path(row["root"]) for row in policy.rows]
+            roots += [runtime.folder / row["root"] for row in runtime.sources]
+            roots += list(runtime.local_roots)
+            _bind_bundle_content(loaded, policy.admit, roots,
+                                 [Path(row["origin"]) for row in policy.rows])
         if policy.denied:
             raise ContentRuntimeUnavailable()
         # Do not share a mutable declaration list with the cached base runtime.
@@ -350,23 +356,9 @@ async def qualify_content(runtime, config, profile, identity, *, check_cancelled
         raise ContentRuntimeUnavailable() from None
 
 
-def _bind_bundle_content(bundle, admit, roots, origins=()):
-    """Keep native namespace/context and configured skills on captured content.
-
-    This changes the prepared view, not saved settings or source intent. Ordinary
-    workspace/user instructions and discovery defaults retain their own dynamic
-    owners. Do this before the host adds those instruction files.
-    """
+def _skill_content(plan):
+    """One configured skill-content shape for discovery and worker binding."""
     from .host.components import declarations
-    for path in bundle.source_base_paths.values():
-        if not any(Path(path).resolve().is_relative_to(root) for root in roots):
-            raise ValueError("Extension namespace escaped its content")
-    bundle.resolve_pending_context()
-    for name, path in list(bundle.context.items()):
-        if isinstance(path, Path):
-            if not any(path.resolve().is_relative_to(root) for root in roots):
-                raise ValueError("Extension context escaped its content")
-    plan = bundle.to_mount_plan()
     for row in declarations(plan):
         if row.get("module") != "tool-skills":
             continue
@@ -378,28 +370,48 @@ def _bind_bundle_content(bundle, admit, roots, origins=()):
             sources = [value] if isinstance(value, str) else value
             if not isinstance(sources, list) or any(not isinstance(item, str) for item in sources):
                 raise ValueError("Unsupported configured skill content")
-            selected = []
-            for source in sources:
-                if source.startswith("@"):
-                    namespace, separator, suffix = source[1:].partition(":")
-                    if not separator or namespace not in bundle.source_base_paths:
-                        # Explicit workspace/user discovery is not bundle content.
-                        selected.append(source)
-                        continue
-                    source = str(Path(bundle.source_base_paths[namespace]) / str(_path(suffix)))
-                elif not source.startswith(("git+", "https://")):
-                    path = Path(source).expanduser()
-                    if not path.is_absolute():
-                        path = (bundle.base_path or Path.cwd()) / path
-                    if not path.exists() or not any(path.is_relative_to(root) for root in (*roots, *origins)):
-                        # User/workspace discovery belongs to the skill loader,
-                        # not a bundle's captured content. Keep its authored path.
-                        selected.append(source)
-                        continue
-                    source = str(path)
-                path = admit(source, base_path=bundle.base_path or Path.cwd(), purpose="source").active_path
-                selected.append(str(path))
-            config[key] = selected[0] if isinstance(value, str) else selected
+            yield config, key, value, sources
+
+
+def _bind_bundle_content(bundle, admit, roots, origins=()):
+    """Keep native namespace/context and configured skills on captured content.
+
+    This changes the prepared view, not saved settings or source intent. Ordinary
+    workspace/user instructions and discovery defaults retain their own dynamic
+    owners. Do this before the host adds those instruction files.
+    """
+    for path in bundle.source_base_paths.values():
+        if not any(Path(path).resolve().is_relative_to(root) for root in roots):
+            raise ValueError("Extension namespace escaped its content")
+    bundle.resolve_pending_context()
+    for name, path in list(bundle.context.items()):
+        if isinstance(path, Path):
+            if not any(path.resolve().is_relative_to(root) for root in roots):
+                raise ValueError("Extension context escaped its content")
+    plan = bundle.to_mount_plan()
+    for config, key, value, sources in _skill_content(plan):
+        selected = []
+        for source in sources:
+            if source.startswith("@"):
+                namespace, separator, suffix = source[1:].partition(":")
+                if not separator or namespace not in bundle.source_base_paths:
+                    # Explicit workspace/user discovery is not bundle content.
+                    selected.append(source)
+                    continue
+                source = str(Path(bundle.source_base_paths[namespace]) / str(_path(suffix)))
+            elif not source.startswith(("git+", "https://")):
+                path = Path(source).expanduser()
+                if not path.is_absolute():
+                    path = (bundle.base_path or Path.cwd()) / path
+                if not path.exists() or not any(path.is_relative_to(root) for root in (*roots, *origins)):
+                    # User/workspace discovery belongs to the skill loader,
+                    # not a bundle's captured content. Keep its authored path.
+                    selected.append(source)
+                    continue
+                source = str(path)
+            path = admit(source, base_path=bundle.base_path or Path.cwd(), purpose="source").active_path
+            selected.append(str(path))
+        config[key] = selected[0] if isinstance(value, str) else selected
     for key in ("tools", "agents"):
         if key in plan:
             setattr(bundle, key, plan[key])
