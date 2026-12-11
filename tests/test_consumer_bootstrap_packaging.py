@@ -2021,16 +2021,17 @@ def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencie
     assert 'python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler' in step['run']
     assert 'GH_TOKEN' not in workflow.get('env', {}) and 'GH_TOKEN' not in job.get('env', {})
     graph_reader = [item for item in job['steps'] if "pip install 'packaging==" in item.get('run', '')]
-    assert len(graph_reader) == 1
+    assert len(graph_reader) == 2
     assert graph_reader[0]['if'] == "inputs.retained_host != '' && inputs.application_source == ''"
     assert "pip install 'packaging==25.0'" in graph_reader[0]['run']
-    application_builder = [item for item in job['steps'] if "pip install 'hatchling==" in item.get('run', '')]
-    assert len(application_builder) == 1 and application_builder[0]['if'] == "inputs.application_source != ''"
+    assert graph_reader[1]['if'] == "inputs.application_source != ''"
     locked = {item['name']: item['version']
               for item in tomllib.loads((shared.ROOT / 'uv.lock').read_text())['package']}
     # Packaging serializes direct URL requirements into the application contract.
-    pins = dict(re.findall(r"['\"]([a-z][a-z0-9-]*)==([0-9.]+)['\"]", application_builder[0]['run']))
-    assert pins == {name: locked[name] for name in ('hatchling', 'packaging')}
+    pins = dict(re.findall(r"['\"]([a-z][a-z0-9-]*)==([0-9.]+)['\"]", graph_reader[1]['run']))
+    assert pins == {'packaging': locked['packaging']}
+    assert not any('hatchling' in item.get('run', '') or 'setup-uv@' in item.get('uses', '')
+                   for item in job['steps'])
     assert step['env']['INNO_APPLICATION_SOURCE'] == '${{ inputs.application_source }}'
     assert "@('--application-source', $env:INNO_APPLICATION_SOURCE, '--application-checkout'," in step['run']
     assert any(item.get('with', {}).get('path') == '.ci/retained-runtime-application'

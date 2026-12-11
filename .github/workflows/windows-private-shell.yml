@@ -95,22 +95,18 @@ jobs:
           ref: ${{ inputs.application_source }}
           path: .ci/retained-runtime-application
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
-        if: inputs.application_source != ''
-        with:
-          enable-cache: false
       - name: Prepare only the locked graph reader for retained host composition
         if: inputs.retained_host != '' && inputs.application_source == ''
         shell: pwsh
         run: |
           python -m pip install 'packaging==25.0'
           if ($LASTEXITCODE -ne 0) { throw 'The retained host graph reader is unavailable.' }
-      - name: Prepare only the pinned application build backend
+      - name: Prepare only the pinned application contract reader
         if: inputs.application_source != ''
         shell: pwsh
         run: |
-          python -m pip install 'hatchling==1.32.4' 'packaging==26.3'
-          if ($LASTEXITCODE -ne 0) { throw 'The application build backend is unavailable.' }
+          python -m pip install 'packaging==26.3'
+          if ($LASTEXITCODE -ne 0) { throw 'The application contract reader is unavailable.' }
       - name: Compile Inno sources or observe the selected native source paths without running Setup
         shell: pwsh
         env:
