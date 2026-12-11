@@ -12,6 +12,8 @@ import xml.etree.ElementTree as ET
 
 BASELINE = "7e4ff59595d05f89bf7d909cf870c794b86bf344"
 FIXED = "2d237cbe75030ac972f3012994313e000cc09dad"
+STREAMING_BASELINE_TESTS = "fd33dfb92b69958ed29c1fbee35b8bf9b29c17b7"
+STREAMING_FIXED = "237ee4fd587ec338049e74389d04adee09fe99c3"
 ROOT = Path('/workspace')
 OUT = Path('/artifacts')
 UV = '/opt/unified-prepared/bootstrap/bin/uv'
@@ -114,16 +116,39 @@ def main():
         'https://github.com/microsoft/amplifier-module-provider-gemini', str(source)])
     run('provider-fixed-checkout', ['git', '-C', str(source), 'checkout', '--detach', FIXED])
     run('provider-baseline-checkout', ['git', '-C', str(source), 'worktree', 'add', '--detach', str(baseline), BASELINE])
-    outcome = {'baseline': BASELINE, 'fixed': FIXED, 'results': {}, 'passed': False}
+    loop_source = ROOT / '.streaming-source'
+    loop_baseline = ROOT / '.streaming-baseline'
+    run('loop-clone', ['git', 'clone', '--no-checkout',
+        'https://github.com/microsoft/amplifier-module-loop-streaming', str(loop_source)])
+    run('loop-fixed-checkout', ['git', '-C', str(loop_source), 'checkout', '--detach', STREAMING_FIXED])
+    run('loop-baseline-checkout', ['git', '-C', str(loop_source), 'worktree', 'add',
+        '--detach', str(loop_baseline), STREAMING_BASELINE_TESTS])
+    loop_targets = {}
+    for label, checkout, revision in (('baseline', loop_baseline, STREAMING_BASELINE_TESTS),
+                                      ('fixed', loop_source, STREAMING_FIXED)):
+        assert subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip() == revision
+        target = ROOT / ('.streaming-installed-' + label)
+        run('loop-' + label + '-install', [UV, 'pip', 'install', '--no-deps', '--target', str(target), str(checkout)])
+        loop_targets[label] = target
+    # Test-first parent has the diagnosed production bytes, not a second patch.
+    old_loop = subprocess.check_output(['git', '-C', str(loop_source), 'show',
+        '5022b3c8f1fe767309c7c165dc252ea5473a8938:amplifier_module_loop_streaming/__init__.py'])
+    assert old_loop == (loop_baseline / 'amplifier_module_loop_streaming/__init__.py').read_bytes()
+    for name in ('test_measured_compaction_runtime.py', 'test_request_refit.py', 'test_execution_suspension.py'):
+        assert (loop_baseline / 'tests' / name).read_bytes() == (loop_source / 'tests' / name).read_bytes()
+    outcome = {'baseline': BASELINE, 'fixed': FIXED, 'streaming': STREAMING_FIXED,
+               'streamingBaselineTests': STREAMING_BASELINE_TESTS, 'results': {}, 'passed': False}
     save('comparison.json', outcome)
     environments = {}
     for label, checkout, revision in (('baseline', baseline, BASELINE), ('fixed', source, FIXED)):
         assert subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip() == revision
         target = ROOT / ('.gemini-installed-' + label)
         run(label + '-install', [UV, 'pip', 'install', '--no-deps', '--target', str(target), str(checkout)])
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (target, supplemental, work_modules, ROOT))),
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (
+                       target, loop_targets['fixed'], supplemental, work_modules, ROOT))),
                    AMPLIFIER_TEST_GEMINI_WIRE='1', AMPLIFIER_TEST_NEON_WORK='1',
                    UNIFIED_WORK_MEDIA_SOURCES=str(OUT / 'work-sources.json'),
+                   UNIFIED_RUNTIME_PYTHON=sys.executable,
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
         environments[label] = env
         identity = '''import hashlib,importlib,importlib.metadata as m,json,sys
@@ -134,14 +159,30 @@ for name in ('amplifier_module_provider_gemini','amplifier_module_provider_gemin
 assert Path(out['amplifier_module_provider_gemini']['path']).is_relative_to(Path(sys.argv[1]))
 assert Path(out['amplifier_module_provider_gemini']['path']).read_bytes()==(Path(sys.argv[2])/'amplifier_module_provider_gemini/__init__.py').read_bytes()
 assert Path(out['amplifier_module_provider_gemini._capabilities']['path']).read_bytes()==(Path(sys.argv[2])/'amplifier_module_provider_gemini/_capabilities.py').read_bytes()
+assert Path(out['amplifier_module_loop_streaming']['path']).is_relative_to(Path(sys.argv[3]))
+assert Path(out['amplifier_module_loop_streaming']['path']).read_bytes()==(Path(sys.argv[4])/'amplifier_module_loop_streaming/__init__.py').read_bytes()
 print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.version,'source':json.loads(d.read_text('direct_url.json') or 'null')} for d in m.distributions()}},sort_keys=True,indent=2))'''
-        run(label + '-imports', [sys.executable, '-P', '-c', identity, str(target), str(checkout)], env=env)
+        run(label + '-imports', [sys.executable, '-P', '-c', identity, str(target), str(checkout),
+            str(loop_targets['fixed']), str(loop_source)], env=env)
 
     def pytest_run(name, targets, env, *, cwd=ROOT):
         evidence = OUT / (name + '-evidence')
         evidence.mkdir()
-        return run(name, [sys.executable, '-P', '-m', 'pytest', '-p', 'pytest_asyncio.plugin',
-            '-p', 'no:cacheprovider', '-o', 'asyncio_mode=auto', '-v', '--tb=short', '-ra',
+        # Import installed selected Streaming before exposing upstream test
+        # helpers. Both repositories have a tests namespace; never mix processes.
+        bootstrap = (
+            "import sys,hashlib;from pathlib import Path;"
+            "import amplifier_module_loop_streaming as s;"
+            "p=Path(s.__file__).resolve();"
+            "assert p.is_relative_to(Path(sys.argv.pop(1)));"
+            "print('Streaming under test:',p,hashlib.sha256(p.read_bytes()).hexdigest(),flush=True);"
+            "sys.path.insert(0,sys.argv.pop(1));"
+            "import pytest;raise SystemExit(pytest.main(sys.argv[1:]))")
+        loop_target = loop_targets['baseline'] if cwd == loop_baseline else loop_targets['fixed']
+        return run(name, [sys.executable, '-P', '-c', bootstrap, str(loop_target), str(cwd),
+            '-p', 'pytest_asyncio.plugin', '-p', 'no:cacheprovider',
+            '-o', 'asyncio_mode=' + ('auto' if cwd == ROOT else 'strict'),
+            '-v', '--tb=short', '-ra',
             '--basetemp=' + str(temporary / name),
             '--junitxml=' + str(OUT / (name + '.xml')), *targets],
             env={**env, 'NEON_TEST_EVIDENCE': str(evidence)}, cwd=cwd, check=False)
@@ -168,12 +209,45 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         'inputSha256': reuse_hash, 'helperOtherCases': 337, 'helperSubtests': 222,
         'helperBaseline': '4 causal failures (three old import-policy mismatches, invalid selection reached spawn), 2 passes',
         'meaning': 'Retained original results, not newly run or retroactively green'}
+    outcome['reusedIndependentSlices'] = {
+        'run': 48827436565,
+        'artifactTarSha256': 'e4ba46ec727084f02bb9561e5f51053ecfe7c8e7213142072939a9658447afe4',
+        'providerCases': 452, 'realFoundationCases': 12, 'helperSetupCases': 6,
+        'providerRevision': FIXED,
+        'meaning': 'Provider-only tests do not import Streaming. Provider/Core/Foundation/SDK '
+                   'inputs unchanged; new Streaming is qualified separately. Helper source '
+                   'selection/query tests also independent of orchestrator execution.',
+    }
+    assert FIXED == '2d237cbe75030ac972f3012994313e000cc09dad'
+    assert hashlib.sha256((ROOT / 'tests/test_provider_probe.py').read_bytes()).hexdigest() == (
+        'b1208aea491e00cb7466082097ca148eada5e8e3bc2fe099b1218135b2111392')
+    save('comparison.json', outcome)
+    loop_test_files = ['tests/test_measured_compaction_runtime.py', 'tests/test_request_refit.py',
+                       'tests/test_execution_suspension.py']
+    loop_regressions = ('strict_foreground or optional_foreground_preserves_unadvertised_none_fallback'
+                        ' or required_measurement_survives_pretransport_refit'
+                        ' or prepared_plaintext_preserves_required_measurement')
+    old_env = {**environments['fixed'], 'PYTHONPATH': os.pathsep.join(map(str, (
+        loop_targets['baseline'], ROOT / '.gemini-installed-fixed', supplemental, work_modules, ROOT)))}
+    run('old-loop-import', [sys.executable, '-P', '-c',
+        "import hashlib,amplifier_module_loop_streaming as m,sys;from pathlib import Path;"
+        "p=Path(m.__file__).resolve();assert p.is_relative_to(Path(sys.argv[1]));"
+        "assert p.read_bytes()==Path(sys.argv[2]).read_bytes();print(p,hashlib.sha256(p.read_bytes()).hexdigest())",
+        str(loop_targets['baseline']), str(loop_baseline / 'amplifier_module_loop_streaming/__init__.py')],
+        env=old_env)
+    code = pytest_run('baseline-loop', [*loop_test_files, '-k', loop_regressions],
+                      old_env, cwd=loop_baseline)
+    baseline_rows = cases('baseline-loop')
+    outcome['results']['baseline-loop'] = {
+        'exit': code, 'cases': len(baseline_rows),
+        'failures': [row.get('name') for row in baseline_rows if row.find('failure') is not None],
+        'meaning': 'Actual tests-first 5022 failures and passing controls, never assume all controls red'}
     save('comparison.json', outcome)
     code = pytest_run('baseline-strict',
         ['tests/test_neon_work_count.py::test_baseline_neon_refuses_strict_work_before_generation'],
         environments['baseline'])
     outcome['results']['baseline-strict'] = {'exit': code, 'cases': len(cases('baseline-strict')),
-        'meaning': 'Expected actual strict-loop refusal and no generation; not successful baseline chat'}
+        'meaning': 'Old provider 7e4ff paired with candidate strict Streaming: expected refusal, not reproduction of the entire original graph'}
     save('comparison.json', outcome)
     # Continue independent groups even when one reports a known assertion failure.
     groups = {
@@ -181,25 +255,32 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
                         'tests/test_neon_work_count.py::test_strict_work_keeps_unavailable_count_fail_closed'], ROOT),
         'fixed-work-fixture': (['tests/test_ordinary_work_tool_images.py',
                                 'tests/test_tool_image_consumer_join.py'], ROOT),
-        'fixed-helper': (['tests/test_provider_probe.py', '-k', 'setup_probe_'], ROOT),
+        'fixed-loop': ([*loop_test_files, 'tests/test_provider_budget_guard.py',
+                       'tests/test_measured_output_fitting.py', 'tests/test_suspension_review_paths.py'], loop_source),
+        'fixed-loop-risk': (['tests/test_provider_overflow_recovery.py',
+                            'tests/test_ordinary_settled_response.py', 'tests/test_pending_settled_foreground.py',
+                            'tests/test_root_media.py', 'tests/test_large_image_runtime.py',
+                            'tests/test_call_budget.py', 'tests/test_cancellation_sibling_preservation.py',
+                            'tests/test_error_propagation.py'], loop_source),
+        'fixed-loop-consumers': (['tests/test_settled_assignment_compaction.py',
+                                 'tests/test_runtime_controls.py', 'tests/test_execution_suspension.py',
+                                 'tests/test_native_media_registration.py', 'tests/test_media_model_scope.py'], ROOT),
         'fixed-regression': (['tests/test_gemini_session_media.py'], ROOT),
-        'fixed-provider': (['tests/test_native_count.py', 'tests/test_published_context_window.py',
-                           'tests/test_session_media.py', 'tests/test_tool_image_input.py',
-                           'tests/test_thinking_level.py', 'tests/test_discovered_count_limits.py',
-                           '-m', 'not live'], source),
     }
     for name, (targets, cwd) in groups.items():
         code = pytest_run(name, targets, environments['fixed'], cwd=cwd)
         outcome['results'][name] = {'exit': code, 'cases': len(cases(name))}
         save('comparison.json', outcome)
     passed('baseline-strict', outcome['results']['baseline-strict']['exit'], expected=2)
+    assert outcome['results']['baseline-loop']['exit'] == 1
+    assert outcome['results']['baseline-loop']['failures']
+    assert not any(row.find(tag) is not None for row in baseline_rows for tag in ('error', 'skipped'))
     passed('fixed-work', outcome['results']['fixed-work']['exit'], expected=13)
     passed('fixed-work-fixture', outcome['results']['fixed-work-fixture']['exit'])
-    passed('fixed-helper', outcome['results']['fixed-helper']['exit'], expected=6)
+    passed('fixed-loop', outcome['results']['fixed-loop']['exit'])
+    passed('fixed-loop-risk', outcome['results']['fixed-loop-risk']['exit'])
+    passed('fixed-loop-consumers', outcome['results']['fixed-loop-consumers']['exit'])
     passed('fixed-regression', outcome['results']['fixed-regression']['exit'], expected=26)
-    passed('fixed-provider', outcome['results']['fixed-provider']['exit'])
-    foundation = [r for r in cases('fixed-provider') if 'real_foundation_private_projection_protocol' in r.get('name', '')]
-    assert len(foundation) == 12 and all(not list(r) for r in foundation)
     outcome['passed'] = True
     save('comparison.json', outcome)
 
