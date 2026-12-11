@@ -2,6 +2,160 @@
   "schemaVersion": 1,
   "scenarios": [
     {
+      "id": "journey-first-start",
+      "command": [
+        "node",
+        "tests/web/journey-first-start-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-first-start"
+      }
+    },
+    {
+      "id": "journey-first-chat",
+      "command": [
+        "node",
+        "tests/web/journey-first-chat-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-first-chat"
+      }
+    },
+    {
+      "id": "journey-drafts",
+      "command": [
+        "node",
+        "tests/web/journey-drafts-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-drafts"
+      }
+    },
+    {
+      "id": "journey-answer-a-question",
+      "command": [
+        "node",
+        "tests/web/journey-answer-a-question-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-answer-a-question"
+      }
+    },
+    {
+      "id": "journey-watch-work",
+      "command": [
+        "node",
+        "tests/web/journey-watch-work-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-watch-work"
+      }
+    },
+    {
+      "id": "journey-files-and-images",
+      "command": [
+        "node",
+        "tests/web/journey-files-and-images-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-files-and-images"
+      }
+    },
+    {
+      "id": "journey-across-workspaces",
+      "command": [
+        "node",
+        "tests/web/journey-across-workspaces-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-across-workspaces"
+      }
+    },
+    {
+      "id": "journey-with-other-people",
+      "command": [
+        "node",
+        "tests/web/journey-with-other-people-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-with-other-people"
+      }
+    },
+    {
+      "id": "journey-connect-tools",
+      "command": [
+        "node",
+        "tests/web/journey-connect-tools-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-connect-tools"
+      }
+    },
+    {
+      "id": "journey-everyday-settings",
+      "command": [
+        "node",
+        "tests/web/journey-everyday-settings-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-everyday-settings"
+      }
+    },
+    {
+      "id": "journey-protect-your-data",
+      "command": [
+        "node",
+        "tests/web/journey-protect-your-data-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-protect-your-data"
+      }
+    },
+    {
+      "id": "journey-connection-lost",
+      "command": [
+        "node",
+        "tests/web/journey-connection-lost-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-connection-lost"
+      }
+    },
+    {
+      "id": "journey-update",
+      "command": [
+        "node",
+        "tests/web/journey-update-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-update"
+      }
+    },
+    {
+      "id": "journey-return-to-work",
+      "command": [
+        "node",
+        "tests/web/journey-return-to-work-browser.mjs"
+      ],
+      "env": {
+        "AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python",
+        "AMPLIFIER_TEST_ARTIFACTS": "{root}/output/browser-checks/journey-return-to-work"
+      }
+    },
+    {
       "id": "last-reported-plan",
       "command": ["node", "tests/web/last-reported-plan-browser.mjs"],
       "env": {"AMPLIFIER_TEST_PYTHON": "{root}/.venv/bin/python"}
@@ -1270,6 +1424,20 @@
     }
   ],
   "scenarioOrder": [
+    "journey-first-start",
+    "journey-first-chat",
+    "journey-drafts",
+    "journey-answer-a-question",
+    "journey-watch-work",
+    "journey-files-and-images",
+    "journey-across-workspaces",
+    "journey-with-other-people",
+    "journey-connect-tools",
+    "journey-everyday-settings",
+    "journey-protect-your-data",
+    "journey-connection-lost",
+    "journey-update",
+    "journey-return-to-work",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",

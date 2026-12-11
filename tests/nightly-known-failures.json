@@ -9,7 +9,11 @@
     }
   },
   "browser": {
-    "fails": {},
+    "fails": {
+      "journey-first-chat": "PR #2864, selected web client 18466d34d: all three local runs stop at step 8 of 9 because Enter sends the first message but does not return focus to the message box. Client focus repair is pending; step 9 separately exposes typing before a starter idea and remains unreached in this journey. Hosted confirmation is not claimed.",
+      "journey-drafts": "PR #2864, selected web client 18466d34d: all three local runs stop at step 10 of 11 because typing after selecting a chat inserts before its saved draft. Client draft PR #205 (904334e) corrects this path in five local runs but is not selected. Remove this debt when that repair is delivered and its affected path is qualified; hosted confirmation is not claimed.",
+      "journey-protect-your-data": "PR #2864, selected web client 18466d34d: all three local runs stop at step 12 of 12 because a conversation imported from Export JSON is empty. The export writes text while the history.importFile path reads content; the host import repair is pending. Hosted confirmation is not claimed."
+    },
     "unstable": {
       "cross-workspace-handoff": "In about 1 of 8 runs since 0.138.11, also on the hosted runner, the canvas.show action of phase failed-open-guard never answers (cross-workspace-handoff-browser.mjs:363). The scenario then fails by itself after 60 seconds and writes failure.json. Not seen in 30 runs at 0.138.10. Cause not found.",
       "execution-actions": "Failed and then passed in one hosted run of 2026-12-01: an expected object with `current: true` and a `recent-events` receipt did not match what the page reported (execution-actions-browser.mjs:30). Cause not examined.",
