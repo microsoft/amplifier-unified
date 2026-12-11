@@ -13,7 +13,15 @@ on:
         type: boolean
         default: false
       native_inputs:
-        description: Exact artifact selection JSON (target/bootstrap/client for packaging; target/client/desktop for path probe)
+        description: Exact native inputs (target/bootstrap/client online; target/client/webview2 complete; target/client/desktop probe)
+        type: string
+        default: ''
+      retained_host:
+        description: Exact original sealed-host scope JSON for compose-only recovery (no materialization)
+        type: string
+        default: ''
+      baseline_client:
+        description: Optional exact baseline client JSON sharing the retained host and verified WebView2
         type: string
         default: ''
   pull_request:
@@ -48,9 +56,9 @@ permissions:
   contents: read
 jobs:
   online-bootstrap:
-    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_path_probe || inputs.native_inputs != ''
+    if: github.event_name == 'pull_request' || inputs.online_bootstrap || inputs.native_path_probe || inputs.native_inputs != '' || inputs.retained_host != '' || inputs.baseline_client != ''
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: ${{ inputs.baseline_client != '' && 50 || inputs.retained_host != '' && 35 || 5 }}
     permissions:
       contents: read
       actions: read
@@ -65,15 +73,25 @@ jobs:
         with:
           python-version: '3.13'
           architecture: x64
+      - name: Prepare only the locked graph reader for retained host composition
+        if: inputs.retained_host != ''
+        shell: pwsh
+        run: |
+          python -m pip install 'packaging==25.0'
+          if ($LASTEXITCODE -ne 0) { throw 'The retained host graph reader is unavailable.' }
       - name: Compile Inno sources or observe the selected native source paths without running Setup
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_inputs != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           INNO_NATIVE_INPUTS: ${{ inputs.native_inputs }}
           INNO_NATIVE_PATH_PROBE: ${{ inputs.native_path_probe }}
+          INNO_RETAINED_HOST: ${{ inputs.retained_host }}
+          INNO_BASELINE_CLIENT: ${{ inputs.baseline_client }}
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:INNO_BASELINE_CLIENT -and -not $env:INNO_RETAINED_HOST) { throw 'The optional baseline must share one retained host.' }
           if ($env:INNO_NATIVE_PATH_PROBE -eq 'true') {
+            if ($env:INNO_RETAINED_HOST) { throw 'A source-path probe cannot compose a retained host.' }
             if (-not $env:INNO_NATIVE_INPUTS) { throw 'Choose the exact retained native client for the source-path probe.' }
             python -I -S -B tests/fixtures/consumer_inno_compile.py --native-path-probe --native-inputs "$env:INNO_NATIVE_INPUTS" --receipt "$env:RUNNER_TEMP/native-source-path-probe.json"
             if ($LASTEXITCODE -ne 0) { throw 'The source-path probe did not qualify its deliberate reproduction; inspect the finite receipt.' }
@@ -83,6 +101,14 @@ jobs:
           if (-not (Test-Path -LiteralPath $compiler)) { throw 'The hosted runner has no Inno Setup compiler.' }
           $native = @()
           if ($env:INNO_NATIVE_INPUTS) { $native = @('--native-inputs', $env:INNO_NATIVE_INPUTS) }
+          if ($env:INNO_RETAINED_HOST) {
+            if (-not $env:INNO_NATIVE_INPUTS) { throw 'Select the original native app and offline WebView2 for complete composition.' }
+            $baseline = @()
+            if ($env:INNO_BASELINE_CLIENT) { $baseline = @('--baseline-client', $env:INNO_BASELINE_CLIENT) }
+            python -I -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --retained-host "$env:INNO_RETAINED_HOST" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native @baseline
+            if ($LASTEXITCODE -ne 0) { throw 'Retained host composition failed; inspect its original scoped result.' }
+            exit 0
+          }
           python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --receipt "$env:RUNNER_TEMP/online-bootstrap.json" --output "$env:RUNNER_TEMP/online-bootstrap" @native
           if ($LASTEXITCODE -ne 0) { throw 'Online Setup source did not compile; inspect the original compiler output.' }
       - name: Retain the original installer, shared bootstrap and compilation result
@@ -106,7 +132,7 @@ jobs:
   # Consumer setup's one folder, removal and plain stop messages, compiled from
   # the actual sources. No setup window, download or installation.
   windows-setup-folder:
-    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' }}
     runs-on: windows-latest
     timeout-minutes: 10
     env:
@@ -136,7 +162,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
   windows-private-shell:
-    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' }}
+    if: ${{ !inputs.online_bootstrap && !inputs.native_path_probe && inputs.native_inputs == '' && inputs.retained_host == '' && inputs.baseline_client == '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     env:

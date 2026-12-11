@@ -5,15 +5,18 @@ do not qualify installation. Native composition reads selected original artifact
 Ordinary source checks retain the x64 shell and shared bootstrap. An explicit
 native selection composes one target from original bootstrap/client artifacts;
 it never rebuilds the client or claims installed acceptance.
-Complete composition uses the same job's sealed host, an original native client
-and a hash-selected Microsoft standalone WebView runtime; no installer executes.
+Complete composition uses a same-job sealed host or the proved host scope of a
+retained original, an original native client and a hash-selected
+Microsoft standalone WebView runtime; no installer executes.
 The explicit source-path probe reads the retained client only and never compiles
 or executes native code. Its result cannot identify a historical installer path.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -31,6 +34,62 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'scripts'))
 from package_consumer_bootstrap import bootstrap as verify_bootstrap, build, digest
 from package_consumer_inno import compose
+
+
+class WebviewSignatureError(ValueError):
+    def __init__(self, facts):
+        super().__init__('Standalone WebView2 signature verification failed; inspect its finite result.')
+        self.facts = facts
+
+
+def webview_signature(executable):
+    """Use inbox PowerShell's own modules and retain only closed failure facts."""
+    powershell = Path(os.environ['WINDIR']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    environment = {key: item for key, item in os.environ.items()
+                   if key.upper() not in {'GH_TOKEN', 'GITHUB_TOKEN', 'PSMODULEPATH'}}
+    environment['AMPLIFIER_WEBVIEW_INPUT'] = str(executable)
+    command = "$ErrorActionPreference = 'Stop'; try { " \
+        "$s = Get-AuthenticodeSignature -LiteralPath $env:AMPLIFIER_WEBVIEW_INPUT; " \
+        "@{signature=[string]$s.Status;publisher=[string]$s.SignerCertificate.Subject} | ConvertTo-Json -Compress " \
+        "} catch { @{errorId=[string]$_.FullyQualifiedErrorId;category=[string]$_.CategoryInfo.Category;" \
+        "exceptionType=$_.Exception.GetType().FullName;hresult=$_.Exception.HResult} | ConvertTo-Json -Compress; exit 1 }"
+    facts = {'stage': 'webview2-signature', 'timeoutSeconds': 60}
+    try:
+        checked = subprocess.run([str(powershell), '-NoProfile', '-NonInteractive', '-Command', command],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60, env=environment)
+    except subprocess.TimeoutExpired:
+        raise WebviewSignatureError({**facts, 'outcome': 'timeout'}) from None
+    except OSError as error:
+        raise WebviewSignatureError({**facts, 'outcome': 'command-unavailable',
+                                     'errno': error.errno, 'winerror': getattr(error, 'winerror', None)}) from None
+    facts.update(returnCode=checked.returncode, stdoutBytes=len(checked.stdout.encode('utf-8')),
+                 stderrBytes=len(checked.stderr.encode('utf-8')))
+    try:
+        if facts['stdoutBytes'] > 16384:
+            raise ValueError('Bounded signature output required.')
+        signature = json.loads(checked.stdout)
+        if not isinstance(signature, dict):
+            raise ValueError('Expected signature facts.')
+    except ValueError:
+        raise WebviewSignatureError({**facts, 'outcome': 'invalid-output'}) from None
+    if checked.returncode:
+        # No message, stack, path, subject or arbitrary stdout/stderr is retained.
+        for name in ('errorId', 'category', 'exceptionType'):
+            value = signature.get(name)
+            if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:,\-]{1,160}', value):
+                facts[name] = value
+        if type(signature.get('hresult')) is int and -(2 ** 31) <= signature['hresult'] < 2 ** 31:
+            facts['hresult'] = signature['hresult']
+        raise WebviewSignatureError({**facts, 'outcome': 'command-failed'})
+    status = signature.get('signature')
+    if isinstance(status, str) and status in {'Valid', 'UnknownError', 'NotSigned', 'HashMismatch', 'NotTrusted',
+                  'NotSupportedFileFormat', 'Incompatible'}:
+        facts['signature'] = status
+    microsoft = isinstance(signature.get('publisher'), str) and bool(
+        re.search(r'(^|,\s*)O=Microsoft Corporation(,|$)', signature['publisher']))
+    if set(signature) != {'signature', 'publisher'} or status != 'Valid' or not microsoft:
+        raise WebviewSignatureError({**facts, 'outcome': 'signature-refused', 'microsoftPublisher': microsoft})
+    return signature
 
 
 def webview_selection(value, target):
@@ -62,20 +121,7 @@ def offline_webview(value, work, target):
             output.write(block)
     if executable.stat().st_size != value['bytes'] or digest(executable) != value['sha256']:
         raise ValueError('The standalone WebView2 bytes differ from the selected original.')
-    environment = {key: item for key, item in os.environ.items() if key not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
-    environment['AMPLIFIER_WEBVIEW_INPUT'] = str(executable)
-    command = "$ErrorActionPreference = 'Stop'; $s = Get-AuthenticodeSignature -LiteralPath $env:AMPLIFIER_WEBVIEW_INPUT; " \
-        "@{signature=[string]$s.Status;publisher=[string]$s.SignerCertificate.Subject} | ConvertTo-Json -Compress"
-    checked = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
-        check=True, capture_output=True, text=True, timeout=60, env=environment)
-    if len(checked.stdout) > 16384:
-        raise ValueError('Standalone WebView2 signature output exceeded its bound.')
-    signature = json.loads(checked.stdout)
-    if (not isinstance(signature, dict) or set(signature) != {'signature', 'publisher'}
-            or signature.get('signature') != 'Valid'
-            or not isinstance(signature.get('publisher'), str)
-            or not re.search(r'(^|,\s*)O=Microsoft Corporation(,|$)', signature['publisher'])):
-        raise ValueError('The standalone WebView2 installer is not verified Microsoft software.')
+    signature = webview_signature(executable)
     receipt = {'schema_version': 1, 'product': 'microsoft-edge-webview2-standalone',
                'target': target, **signature, 'url': WEBVIEW_OFFLINE_URLS[target],
                'bytes': value['bytes'], 'sha256': value['sha256']}
@@ -84,7 +130,7 @@ def offline_webview(value, work, target):
     return executable, manifest, {**receipt, 'downloadUrl': value['downloadUrl']}
 
 
-def native_inputs(text, work, *, github=None, source_path_only=False, complete=False):
+def native_inputs(text, work, *, github=None, source_path_only=False, complete=False, verified_webview=None):
     """Acquire exact successful originals through the existing artifact reader."""
     from consumer_release_handoff import Github, SOURCE, extract_artifact, run_selection, validate_run
     from package_consumer_desktop import _client_metadata
@@ -94,6 +140,8 @@ def native_inputs(text, work, *, github=None, source_path_only=False, complete=F
     value = json.loads(text, object_pairs_hook=_object)
     if source_path_only and complete:
         raise ValueError('A source-path observation cannot compose an installer.')
+    if verified_webview is not None and not complete:
+        raise ValueError('Only complete composition can reuse its verified offline WebView2 input.')
     client_only = source_path_only or complete
     keys = ({'target', 'client', 'desktop'} if source_path_only else
             {'target', 'client', 'webview2'} if complete else {'target', 'bootstrap', 'client'})
@@ -182,7 +230,16 @@ def native_inputs(text, work, *, github=None, source_path_only=False, complete=F
                  'prerequisite': client / 'MicrosoftEdgeWebview2Setup.exe',
                  'prerequisite_manifest': client / 'webview2-manifest.json'}
     if complete:
-        prerequisite, prerequisite_manifest, origin = offline_webview(value['webview2'], work, value['target'])
+        if verified_webview is None:
+            prerequisite, prerequisite_manifest, origin = offline_webview(value['webview2'], work, value['target'])
+        else:
+            prerequisite, prerequisite_manifest, origin = verified_webview
+            if (origin.get('target') != value['target']
+                    or any(origin.get(key) != value['webview2'][key] for key in ('downloadUrl', 'sha256', 'bytes'))
+                    or digest(prerequisite) != origin['sha256']
+                    or json.loads(prerequisite_manifest.read_bytes()) !=
+                       {key: item for key, item in origin.items() if key != 'downloadUrl'}):
+                raise ValueError('The reused offline WebView2 input differs from its verified original.')
         arguments.update(prerequisite=prerequisite, prerequisite_manifest=prerequisite_manifest)
         origins['webview2'] = origin
     return value['target'], archive, receipt, arguments, origins
@@ -372,6 +429,162 @@ def run_source_path_probe(receipt, native, *, github=None):
     return result
 
 
+HOST_STEPS = (
+    'Materialize native wheels and seal the complete payload',
+    'Confirm Windows runtime coverage excludes unsupported platform tools',
+    'Record selected Windows acceptance scope',
+    'Check the sealed Windows Work worker without installing a service',
+    'Compose the complete Inno installer from the qualified local host',
+    'Retain exact candidate assets and finite producer evidence',
+)
+
+
+def retained_host_run(chosen, github):
+    """Admit proved host scope from success or a later composition-only failure."""
+    from consumer_release_handoff import UNIFIED
+    base = f'repos/{UNIFIED}/actions'
+    run = github.json(f'{base}/runs/{chosen["runId"]}')
+    if (str(run.get('id')) != chosen['runId'] or run.get('run_attempt') != chosen['attempt']
+            or run.get('head_sha') != chosen['source'] or run.get('event') != 'workflow_dispatch'
+            or run.get('repository', {}).get('full_name') != UNIFIED
+            or run.get('head_repository', {}).get('full_name') != UNIFIED
+            or run.get('path') != '.github/workflows/consumer-host-candidates.yml'
+            or run.get('status') != 'completed' or run.get('conclusion') not in {'success', 'failure'}):
+        raise ValueError('Select the exact completed original host producer and attempt.')
+    listing = github.json(f'{base}/runs/{chosen["runId"]}/attempts/{chosen["attempt"]}/jobs?per_page=100')
+    jobs = listing.get('jobs', [])
+    if (not jobs or len(jobs) > 100 or listing.get('total_count') != len(jobs)
+            or len({job.get('id') for job in jobs}) != len(jobs)
+            or any(str(job.get('run_id')) != chosen['runId'] or job.get('run_attempt') != chosen['attempt']
+                   or job.get('head_sha') != chosen['source'] or job.get('status') != 'completed'
+                   or job.get('conclusion') not in {'success', 'skipped', 'failure'} for job in jobs)):
+        raise ValueError('The original host attempt has incomplete or changed job evidence.')
+    selected = [job for job in jobs if job.get('id') == chosen['jobId']]
+    if (len(selected) != 1 or not selected[0].get('name', '').startswith(f'native ({chosen["target"]}, ')
+            or selected[0].get('conclusion') != run['conclusion']
+            or any(job['conclusion'] == 'failure' and job['id'] != chosen['jobId'] for job in jobs)):
+        raise ValueError('Only the selected native composition job may have failed.')
+    for name in ('prepare-candidate', 'freeze-windows'):
+        matches = [job for job in jobs if job.get('name') == name]
+        if len(matches) != 1 or matches[0]['conclusion'] != 'success':
+            raise ValueError('Original application preparation and frozen Windows inputs must have passed.')
+    steps = selected[0].get('steps', [])
+    required = []
+    for name in HOST_STEPS:
+        matches = [step for step in steps if step.get('name') == name]
+        expected = ({'failure'} if run['conclusion'] == 'failure' else {'success', 'skipped'}) \
+            if name == HOST_STEPS[4] else {'success'}
+        if (len(matches) != 1 or matches[0].get('status') != 'completed'
+                or matches[0].get('conclusion') not in expected or type(matches[0].get('number')) is not int):
+            raise ValueError('The original sealed host, worker and composition step outcomes do not match.')
+        required.append(matches[0])
+    numbers = [step['number'] for step in required]
+    if (numbers != sorted(set(numbers))
+            or any(step.get('conclusion') not in {'success', 'skipped'}
+                   and step.get('name') != HOST_STEPS[4] for step in steps)):
+        raise ValueError('The original has another failure or changed host/worker/composition ordering.')
+    return {'scope': 'sealed-host-only', 'repository': UNIFIED, 'runId': chosen['runId'],
+            'attempt': chosen['attempt'], 'source': chosen['source'], 'workflow': run['path'],
+            'jobId': chosen['jobId'], 'originalConclusion': run['conclusion'],
+            'originalJobs': [{key: job[key] for key in ('id', 'name', 'conclusion')} for job in jobs],
+            'passedSteps': [step['name'] for step in required if step['conclusion'] == 'success'],
+            'originalNativeSteps': [{key: step.get(key) for key in ('number', 'name', 'status', 'conclusion')}
+                                    for step in steps],
+            'nativeInstallQualified': False}
+
+
+def retained_host_inputs(text, work, *, github=None):
+    """Read one exact retained host without changing global successful-run rules."""
+    from amplifier_web.consumer_bundles import _object
+    from consumer_release_handoff import Github, MAX_ARTIFACT, extract_artifact, run_selection
+    if len(text.encode('utf-8')) > 16 * 1024:
+        raise ValueError('Choose bounded retained host input.')
+    chosen = json.loads(text, object_pairs_hook=_object)
+    keys = {'runId', 'attempt', 'source', 'target', 'version', 'jobId', 'artifactId', 'bytes',
+            'transportSha256', 'candidateSha256', 'archiveSha256', 'manifestSha256'}
+    if (not isinstance(chosen, dict) or set(chosen) != keys
+            or chosen['target'] not in {'windows-x86_64', 'windows-aarch64'}
+            or not isinstance(chosen['version'], str) or not re.fullmatch(r'\d+\.\d+\.\d+', chosen['version'])
+            or any(type(chosen[key]) is not int or chosen[key] < 1 for key in ('jobId', 'artifactId', 'bytes'))
+            or chosen['bytes'] > MAX_ARTIFACT
+            or any(not isinstance(chosen[key], str) or not re.fullmatch('[a-f0-9]{64}', chosen[key])
+                   for key in ('transportSha256', 'candidateSha256', 'archiveSha256', 'manifestSha256'))):
+        raise ValueError('Select the exact retained host, original artifact and immutable checksums.')
+    run_selection(chosen)
+    github = github or Github()
+    proof = retained_host_run(chosen, github)
+    base = f'repos/{proof["repository"]}/actions'
+    item = github.json(f'{base}/artifacts/{chosen["artifactId"]}')
+    if (item.get('id') != chosen['artifactId'] or item.get('expired') is not False
+            or item.get('name') != 'consumer-host-' + chosen['target']
+            or item.get('size_in_bytes') != chosen['bytes']
+            or item.get('digest') != 'sha256:' + chosen['transportSha256']
+            or str(item.get('workflow_run', {}).get('id')) != chosen['runId']
+            or item.get('workflow_run', {}).get('head_sha') != chosen['source']):
+        raise ValueError('The retained host artifact differs from its selected original.')
+    archive = work / 'host.transport.zip'
+    with archive.open('xb') as outgoing:
+        subprocess.run(['gh', 'api', f'{base}/artifacts/{chosen["artifactId"]}/zip'],
+                       stdout=outgoing, check=True, timeout=600)
+    if archive.stat().st_size != chosen['bytes'] or digest(archive) != chosen['transportSha256']:
+        raise ValueError('The original host transport bytes changed.')
+    folder = work / 'host'
+    extract_artifact(archive, folder)
+    arguments, identity, graph = verify_retained_host(folder, chosen)
+    proof.update(artifact=item['name'], artifactId=chosen['artifactId'], bytes=chosen['bytes'],
+                 transportSha256=chosen['transportSha256'], candidateSha256=chosen['candidateSha256'],
+                 host=identity, componentGraph=graph)
+    return arguments, identity, proof
+
+
+def verify_retained_host(folder, chosen):
+    """Read the unchanged original candidate/graph at its acquired local path."""
+    from amplifier_web.consumer_bundles import _regular
+    from consumer_release_handoff import qualify_native
+    candidate = folder / 'candidate.json'
+    if _regular(candidate).st_size > 64 * 1024 or digest(candidate) != chosen['candidateSha256']:
+        raise ValueError('The original host candidate receipt changed.')
+    host, graph = qualify_native(folder, source=chosen['source'], version=chosen['version'], target=chosen['target'])
+    if host.get('sha256') != chosen['archiveSha256'] or host.get('manifestSha256') != chosen['manifestSha256']:
+        raise ValueError('The original host archive or manifest selection changed.')
+    # The candidate's path belongs to its original runner. Keep that receipt
+    # unchanged and map only the separately bound local archive for composition.
+    payload = folder / 'archive' / f'amplifier-unified-{chosen["version"]}-{chosen["target"]}.zip'
+    _regular(payload)
+    if digest(payload) != chosen['archiveSha256']:
+        raise ValueError('The retained sealed host archive changed.')
+    identity = {key: host[key] for key in ('source', 'version', 'target', 'sha256', 'manifestSha256')}
+    return {'host_archive': payload, 'host_archive_sha256': host['sha256'],
+            'host_manifest_sha256': host['manifestSha256']}, identity, graph
+
+
+def verify_bootstrap_source(host, *, github=None):
+    """An old source stamp requires its actual original bootstrap input bytes."""
+    from consumer_release_handoff import Github, UNIFIED
+    from package_consumer_bootstrap import MODULES
+    github = github or Github()
+    paths = ['scripts/package_consumer_bootstrap.py', 'LICENSE', 'pyproject.toml',
+             *(f'amplifier_web/{name}.py' for name in MODULES)]
+    bindings = {}
+    for path in paths:
+        item = github.json(f'repos/{UNIFIED}/contents/{path}?ref={host["source"]}')
+        if (item.get('path') != path or item.get('encoding') != 'base64'
+                or type(item.get('size')) is not int or not 0 < item['size'] <= 1024 * 1024):
+            raise ValueError('Expected the bounded original bootstrap source input.')
+        raw = base64.b64decode(item['content'])
+        git_sha = hashlib.sha1(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+        if len(raw) != item['size'] or item.get('sha') != git_sha:
+            raise ValueError('The original bootstrap source blob changed.')
+        normalized = raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+        if path == 'pyproject.toml':
+            if tomllib.loads(normalized)['project']['version'] != host['version']:
+                raise ValueError('The retained host version differs from its original bootstrap source.')
+        elif normalized != (ROOT / path).read_text(encoding='utf-8'):
+            raise ValueError('Current bootstrap inputs differ from the original host source; do not restamp them.')
+        bindings[path] = {'gitBlob': git_sha, 'sha256': hashlib.sha256(raw).hexdigest()}
+    return bindings
+
+
 def complete_host_inputs(path):
     """Read this job's candidate; the composer verifies its full ZIP inventory."""
     from amplifier_web.consumer_bundles import _object, _regular
@@ -432,14 +645,18 @@ def retain_originals(output, archive, bootstrap, compiled, *, host=None):
     return retained
 
 
-def run(compiler, receipt, output, *, native=None, complete_host=None):
+def run(compiler, receipt, output, *, native=None, complete_host=None, retained_host=None, baseline_client=None):
     if (sys.platform != 'win32' or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'):
         raise ValueError('This source compilation check requires a disposable hosted Windows runner.')
     compiler, receipt, output = Path(compiler), Path(receipt), Path(output)
     if not compiler.is_file() or compiler.is_symlink() or receipt.exists() or output.exists():
         raise ValueError('Choose the installed compiler and a new result file.')
-    if complete_host is not None and not native:
+    if complete_host is not None and retained_host is not None:
+        raise ValueError('Choose either the same-job host or one retained original host.')
+    if baseline_client is not None and retained_host is None:
+        raise ValueError('An optional baseline client requires the same retained host composition.')
+    if (complete_host is not None or retained_host is not None) and not native:
         raise ValueError('Complete composition requires the selected original native app and offline WebView2.')
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
@@ -456,22 +673,34 @@ def run(compiler, receipt, output, *, native=None, complete_host=None):
             work = Path(temporary)
             arguments = {}
             host = None
+            artifact_tokens = {}
             targets = ('windows-x86_64', 'windows-aarch64')
-            if complete_host is not None:
-                host_arguments, host = complete_host_inputs(complete_host)
-                result['hostCandidate'] = {'sha256': digest(Path(complete_host)), 'host': host}
+            if complete_host is not None or retained_host is not None:
+                if retained_host is not None:
+                    host_arguments, host, original = retained_host_inputs(retained_host, work)
+                    result['retainedHost'] = original
+                    result['bootstrapInputs'] = verify_bootstrap_source(host)
+                    bootstrap_source, bootstrap_version = host['source'], host['version']
+                else:
+                    host_arguments, host = complete_host_inputs(complete_host)
+                    result['hostCandidate'] = {'sha256': digest(Path(complete_host)), 'host': host}
+                    bootstrap_source, bootstrap_version = source, version
                 target, _, _, arguments, origins = native_inputs(native, work, complete=True)
                 result['originalInputs'] = origins
                 if target != host['target']:
-                    raise ValueError('The local host and original native app must have the same target.')
+                    raise ValueError('The sealed host and original native app must have the same target.')
                 arguments.update(host_arguments)
                 targets = (target,)
                 archive = work / 'amplifier-unified-bootstrap.pyz'
-                bootstrap = build(archive, version=version, source=source)
+                bootstrap = build(archive, version=bootstrap_version, source=bootstrap_source)
+                result['bootstrapSource'] = bootstrap_source
+                result['version'] = bootstrap_version
                 # Cross-repository acquisition is over; do not pass its token to
                 # the compiler or any other child process.
-                os.environ.pop('GH_TOKEN', None)
-                os.environ.pop('GITHUB_TOKEN', None)
+                artifact_tokens = {key: value for key, value in os.environ.items()
+                                   if key.upper() in {'GH_TOKEN', 'GITHUB_TOKEN'}}
+                for key in artifact_tokens:
+                    os.environ.pop(key)
             elif native:
                 target, archive, bootstrap, arguments, origins = native_inputs(native, work)
                 targets = (target,)
@@ -492,9 +721,44 @@ def run(compiler, receipt, output, *, native=None, complete_host=None):
                     raise ValueError('The selected Inno compiler changed during the check.')
                 if native or target == 'windows-x86_64':
                     result['retained'] = retain_originals(output, archive, bootstrap, compiled, host=host)
+            if baseline_client is not None:
+                # Preserve the first target's original even if acquiring or
+                # composing the fixture-bearing baseline later fails.
+                from amplifier_web.consumer_bundles import _object
+                if len(baseline_client.encode('utf-8')) > 8 * 1024:
+                    raise ValueError('Choose one bounded baseline client original.')
+                baseline = json.loads(baseline_client, object_pairs_hook=_object)
+                if (not isinstance(baseline, dict)
+                        or set(baseline) != {'runId', 'attempt', 'source', 'artifactId', 'transportSha256'}):
+                    raise ValueError('Choose the exact baseline client original and transport checksum.')
+                offline = origins['webview2']
+                selected = {'target': host['target'], 'client': baseline,
+                            'webview2': {key: offline[key] for key in ('downloadUrl', 'sha256', 'bytes')}}
+                baseline_work = work / 'baseline-native'; baseline_work.mkdir()
+                os.environ.update(artifact_tokens)
+                try:
+                    _, _, _, baseline_arguments, baseline_origins = native_inputs(
+                        json.dumps(selected), baseline_work, complete=True,
+                        verified_webview=(arguments['prerequisite'], arguments['prerequisite_manifest'], offline))
+                finally:
+                    for key in artifact_tokens:
+                        os.environ.pop(key, None)
+                result['baselineInputs'] = baseline_origins
+                baseline_arguments.update(host_arguments)
+                baseline_compiled = compose(archive=archive, archive_sha256=bootstrap['sha256'],
+                    target=host['target'], output=work / 'baseline-complete', compiler=compiler, **baseline_arguments)
+                if digest(compiler) != result['compilerSha256']:
+                    raise ValueError('The selected Inno compiler changed during baseline composition.')
+                result['baselineCompiled'] = {'target': host['target'], 'sha256': baseline_compiled['sha256'],
+                    'size': Path(baseline_compiled['file']).stat().st_size, 'nativeInstallQualified': False}
+                result['baselineRetained'] = retain_originals(output / 'baseline', archive, bootstrap,
+                                                              baseline_compiled, host=host)
             if digest(compiler) != result['compilerSha256']:
                 raise ValueError('The selected Inno compiler changed during the check.')
         result['ok'] = True
+    except WebviewSignatureError as error:
+        result['failure'] = error.facts
+        raise
     finally:
         receipt.parent.mkdir(parents=True, exist_ok=True)
         with receipt.open('x', encoding='utf-8') as output:
@@ -511,13 +775,20 @@ if __name__ == '__main__':
     parser.add_argument('--native-path-probe', action='store_true', help='Read native source paths only; no compiler or installer')
     parser.add_argument('--native-inputs', dest='native', help='Exact target/bootstrap/client artifact selection JSON')
     parser.add_argument('--complete-host', type=Path, help='Same-job sealed candidate.json; native inputs select the client and offline WebView2')
+    parser.add_argument('--retained-host', help='Exact original sealed-host scope selection JSON; no host materialization')
+    parser.add_argument('--baseline-client', help='Optional exact baseline client original for the same retained host')
     args = parser.parse_args()
     if args.native_path_probe:
-        if not args.native or args.compiler or args.output or args.complete_host:
+        if not args.native or args.compiler or args.output or args.complete_host or args.retained_host or args.baseline_client:
             parser.error('Source-path mode requires only --native-inputs and --receipt.')
         raise SystemExit(0 if run_source_path_probe(args.receipt, args.native)['ok'] else 1)
     if not args.compiler or not args.output:
         parser.error('Compilation requires --compiler and --output.')
-    if args.complete_host and not args.native:
+    if args.complete_host and args.retained_host:
+        parser.error('Choose only one complete host input.')
+    if args.baseline_client and not args.retained_host:
+        parser.error('Baseline composition requires --retained-host.')
+    if (args.complete_host or args.retained_host) and not args.native:
         parser.error('Complete composition requires --native-inputs.')
-    run(args.compiler, args.receipt, args.output, native=args.native, complete_host=args.complete_host)
+    run(args.compiler, args.receipt, args.output, native=args.native,
+        complete_host=args.complete_host, retained_host=args.retained_host, baseline_client=args.baseline_client)
