@@ -379,31 +379,66 @@ def test_workflow_source_choices_only_feed_initial_freeze():
     workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
     events = workflow.get('on', workflow.get(True))
     for event in ('workflow_dispatch', 'workflow_call'):
-        option = events[event]['inputs']['source_overrides']
-        assert option['type'] == 'string' and not option.get('required', False)
-        assert option.get('default', '') == ''
+        for name in ('source_overrides', 'windows_source_overrides'):
+            option = events[event]['inputs'][name]
+            assert option['type'] == 'string' and not option.get('required', False)
+            assert option.get('default', '') == ''
     freeze = workflow['jobs']['freeze']
     step = next(row for row in freeze['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
-    assert step['env']['SOURCE_OVERRIDES_JSON'] == '${{ inputs.source_overrides }}'
-    assert '${{ inputs.source_overrides }}' not in step['run']
+    assert step['env']['SOURCE_OVERRIDES_JSON'] == (
+        "${{ matrix.configurationGroup == 'windows' && inputs.windows_source_overrides || inputs.source_overrides }}")
+    assert 'inputs.source_overrides' not in step['run']
+    assert 'inputs.windows_source_overrides' not in step['run']
     assert 'source_overrides=(--source-overrides "$RUNNER_TEMP/source-overrides.json")' in step['run']
     assert '"${source_overrides[@]}" --freeze-only' in step['run']
     upload = next(row for row in freeze['steps'] if row.get('uses', '').startswith('actions/upload-artifact@'))
     assert '${{ runner.temp }}/frozen-consumer/source-overrides.json' in upload['with']['path'].splitlines()
     native = workflow['jobs']['native']
     assert 'inputs.source_overrides' not in json.dumps(native)
+    assert 'inputs.windows_source_overrides' not in json.dumps(native)
     build = next(row['run'] for row in native['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
     assert '--source-overrides' not in build
     assert '--frozen-sources' in build and '--runtime-lock' in build
 
 
+@pytest.mark.parametrize(('group', 'shared', 'windows', 'expected'), [
+    ('default', 'shared', 'windows', 'shared'),
+    ('windows', 'shared', 'windows', 'windows'),
+    ('windows', 'shared', '', 'shared'),
+    ('windows', '', 'windows', 'windows'),
+    ('default', '', 'windows', ''),
+    ('windows', 'shared', '[]', '[]'),
+    ('default', 'shared', '[]', 'shared'),
+    ('windows', '', '', ''),
+])
+def test_workflow_routes_source_choices_per_configuration(group, shared, windows, expected):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    step = next(row for row in workflow['jobs']['freeze']['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
+    expression = (step['env']['SOURCE_OVERRIDES_JSON'][3:-2].strip()
+                  .replace('matrix.configurationGroup', 'group')
+                  .replace('inputs.windows_source_overrides', 'windows')
+                  .replace('inputs.source_overrides', 'shared')
+                  .replace('&&', ' and ').replace('||', ' or '))
+    assert eval(expression, {}, {'group': group, 'shared': shared, 'windows': windows}) == expected
+
+
+@pytest.mark.parametrize('group', ['default', 'windows'])
 @pytest.mark.parametrize('selection', ['absent', 'exact', 'malformed', 'not-list', 'not-commit'])
-def test_workflow_source_choices_remain_json_and_use_existing_validation(tmp_path, monkeypatch, selection):
+def test_workflow_source_choices_remain_json_and_use_existing_validation(tmp_path, monkeypatch, selection, group):
     import yaml
     workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
     step = next(row for row in workflow['jobs']['freeze']['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
     script = step['run'].split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
     checkout, source, _wheel, _raw = application_fixture(tmp_path)
+    if group == 'windows':
+        configuration = checkout / 'components/consumer-runtime.windows.configuration.json'
+        configuration.parent.mkdir(exist_ok=True)
+        configuration.write_text(json.dumps(declared_configuration()))
+        subprocess.run(['git', '-C', str(checkout), 'add', str(configuration)], check=True)
+        subprocess.run(['git', '-C', str(checkout), '-c', 'user.name=Test', '-c',
+                        'user.email=test@example.invalid', 'commit', '-qm', 'Windows configuration'], check=True)
+        source = subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip()
     marker = tmp_path / 'must-not-execute'
     selected = [{'uri': 'git+https://github.com/microsoft/example@main', 'revision': 'a' * 40,
                  'reason': 'Retain exact source\n$(touch "' + str(marker) + '")'}]
@@ -412,7 +447,7 @@ def test_workflow_source_choices_remain_json_and_use_existing_validation(tmp_pat
     supplied = {'absent': '', 'malformed': '[', 'not-list': '{}'}.get(selection, json.dumps(selected))
     result = subprocess.run([sys.executable, '-c', script], cwd=checkout, capture_output=True,
                             env=dict(os.environ, GITHUB_SHA=source, RUNNER_TEMP=str(tmp_path),
-                                     CONFIGURATION_GROUP='default', SOURCE_OVERRIDES_JSON=supplied))
+                                     CONFIGURATION_GROUP=group, SOURCE_OVERRIDES_JSON=supplied))
     assert result.returncode == 0, result.stderr.decode()
     assert not marker.exists()
     captured = tmp_path / 'source-overrides.json'
