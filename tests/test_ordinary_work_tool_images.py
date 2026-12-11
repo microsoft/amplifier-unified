@@ -7,7 +7,7 @@ import pytest
 
 from amplifier_core import HookResult
 from amplifier_web.host import media
-from fixtures.ordinary_work_image_fixture import work_root
+from fixtures.ordinary_work_image_fixture import work_root, assert_work_loads
 from test_narrow_tool_images import picture
 from test_tool_image_consumer_join import ScriptedReadProvider
 
@@ -266,7 +266,7 @@ async def test_real_prepared_root_configuration_phase_preserves_complete_idle_gr
         graph = coordinator.get_capability("web.media.construction").graph
         evidence = graph.participants_evidence()
         assert evidence["state"] == "open"
-        assert len(evidence["loads"]) == 23 and all(row["mounted"] for row in evidence["loads"])
+        assert_work_loads(evidence)
         assert all(row["completed"] for row in evidence["ready"])
         assert any(row["slot"] == ("tools", "delegate")
                    and row["participant"] == "unified-host" for row in evidence["adapters"])
