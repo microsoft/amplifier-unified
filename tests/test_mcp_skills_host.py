@@ -80,7 +80,8 @@ async def setup(manager, tmp_path):
                               installer=installer, ask=ask, install=install, owner=owner, store=store,
                               bridge=bridge, plan=plan, human_markers=human_markers)
     finally:
-        await manager.disconnect("peer")
+        if any(row["id"] == "peer" for row in manager.state["servers"]):
+            await manager.disconnect("peer")
         await runner.cleanup()
 
 
@@ -114,9 +115,26 @@ async def test_ordinary_root_without_sources_or_retained_policy_needs_no_bridge(
     await installer.install(SimpleNamespace(coordinator=coordinator))
     assert installer.policy is None
     assert coordinator.get_capability("mcp.skills_policy") is None
+    assert coordinator.get_capability("web.mcp_skills.installer") is installer
     assert inherits_context(installer, None, {}, resumed=False) is False
     bridge.assert_not_awaited()
     ask.assert_not_awaited()
+
+
+async def test_removed_selected_source_does_not_prevent_mount(setup):
+    await setup.manager.execute("smartTools.remove", {"id": "peer"})
+    coordinator, installer = await setup.install("removed-source")
+    assert installer.policy is not None
+    assert not coordinator.get_capability("mcp.skills_clients")["peer"].skills_supported
+    setup.ask.assert_not_awaited()
+
+
+async def test_child_can_select_source_when_parent_has_none(setup):
+    _, parent = await setup.install("plain-parent", selected=False)
+    assert parent.policy is None
+    coordinator, child = await setup.install("selected-child", parent=parent, inherit=True)
+    assert child.policy is not None and not child.policy.export_state()["active"]
+    assert coordinator.get_capability("mcp.skills_clients")["peer"].skills_supported
 
 
 async def test_catalog_metadata_cannot_survive_connection_replacement(setup):

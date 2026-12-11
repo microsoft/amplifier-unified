@@ -108,11 +108,11 @@ class SkillsBridge:
                     self.bindings.pop(key)
             for identity in servers:
                 connection = self.manager.connections.get(identity)
-                row = self.manager._server(identity)
                 if not connection or not connection.skills_supported:
                     result[identity] = {"supported": False}
                     continue
                 try:
+                    row = self.manager._server(identity)
                     source = connection.source_binding
                     durable = getattr(connection, "durable_source_binding", source)
                     if row.get("auth") == "oauth" and not connection.account_checked.is_set():

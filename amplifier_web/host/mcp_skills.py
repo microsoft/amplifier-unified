@@ -99,6 +99,7 @@ class Installer:
             # Ordinary roots without an MCP source or retained origin do not
             # acquire an IPC dependency on the optional Skills bridge. A saved
             # policy or inherited acting scope still installs enforcement.
+            coordinator.register_capability("web.mcp_skills.installer", self)
             return
         from amplifier_module_tool_skills.mcp_policy import SkillPolicy, ToolEffect, install_policy
         records = await self.bridge(coordinator, "mcp.skills", {"method": "bind", "servers": identities})
