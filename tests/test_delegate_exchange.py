@@ -121,6 +121,36 @@ def test_canonical_exchange_exact_and_lazy_after_worker_and_request_are_paged_ou
         read_text(session, exchange['delegateResponseDetail'])
 
 
+@pytest.mark.parametrize('instruction, response', [
+    ('Review the retry test', 'No findings.'),  # Both raw payloads fit the 512-character preview.
+    ('Exact request café\n' * 2000, 'Exact returned answer\n' * 4000),  # Control: neither does.
+])
+def test_raw_delegation_payloads_load_through_their_lazy_references_at_any_length(tmp_path, monkeypatch, instruction, response):
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
+    session = {'id': 'root', 'workspace': str(tmp_path / 'project'), 'messages': [], 'workers': []}
+    path = event_path(session, 'root')
+    tool_input, result = {'instruction': instruction}, {'success': True, 'output': {'response': response}}
+    append(path, 'tool:pre', {'session_id': 'root', 'tool_call_id': 'd', 'tool_name': 'delegate', 'tool_input': tool_input}, 10)
+    append(path, 'delegate:agent_spawned', {'session_id': 'root', 'tool_call_id': 'd', 'sub_session_id': 'child'}, 11)
+    append(path, 'tool:post', {'session_id': 'root', 'tool_call_id': 'd', 'tool_name': 'delegate', 'result': result}, 99)
+    before = path.read_bytes()
+    session['execution'] = EventLogView(None).read(session)
+    rows = {row['kind']: row for row in page(session, 'nodes')['items']}
+    assert set(rows) == {'tool', 'worker'}
+    # "Delegation details" loads both raw payloads from the worker's row and from its tool's row.
+    for row in rows.values():
+        exchange = row['exchange']
+        for field, expected in [('input', tool_input), ('output', result)]:
+            reference = exchange[field + 'Detail']
+            full = read_text(session, {**reference, 'complete': 'true'})
+            assert json.loads(full['value']) == expected
+            assert full['nextOffset'] is None and full['total'] == reference['length']
+            with pytest.raises(ValueError, match='changed'):
+                read_text(session, {**reference, 'digest': '0' * 64})
+    assert '_eventFields' not in json.dumps(rows)
+    assert path.read_bytes() == before
+
+
 def test_explicit_worker_owner_wins_and_ambiguous_session_does_not_guess():
     nodes = [
         {'id': 'd1', 'kind': 'tool', 'label': 'delegate', 'input': json.dumps({'instruction': 'First'})},
