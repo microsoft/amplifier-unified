@@ -211,9 +211,15 @@ and captured declarations must agree on their configuration digest.
 Including a provider or behavior in this build declaration does not enable it in
 an installation or change any saved choices. It establishes which exact sources
 the producer must collect and qualify. The current declaration covers public
-sources only; a retained extension outside that declaration still requires its
-own complete, authorized package before its configuration can select the new
-runtime. Source declarations and portable tests alone do not qualify that package.
+sources only. A custom extension's executable modules still need an authorized
+runtime package. Its declared bundle content can use Foundation's ordinary
+asynchronous source loading and transitive includes, including after Reset has
+removed the regenerable source store. The session-local content resolver acquires
+those sources through the existing store, then captures them before worker
+preparation; it never installs dependencies or replaces packaged executable
+sources. Continuations retain that captured content. Ordinary user/workspace
+skill discovery stays with the skill loader, outside bundle-content capture.
+Source declarations and portable tests alone do not qualify executable packages.
 
 Compose both into the existing complete payload layout, verify its full selected
 inventory, then use the ordinary preparation, activation and recovery owners.

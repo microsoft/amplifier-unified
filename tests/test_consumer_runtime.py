@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -480,8 +481,8 @@ async def test_content_owner_binding_and_unchanged_admission_hash_budget(tmp_pat
 
 
 @pytest.mark.parametrize("fault", ["missing-remote", "missing-remote-root", "namespace-escape", "executable"])
-async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closure(
-        tmp_path, no_source_preparation, fault):
+async def test_content_discovery_refuses_unavailable_content_and_executable_closure(
+        tmp_path, monkeypatch, no_source_preparation, fault):
     from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
     from amplifier_foundation import BundleRegistry
     from amplifier_foundation.modules.activator import ModuleActivationError
@@ -490,6 +491,11 @@ async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closur
     runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
     config, root = content_fixture(tmp_path, runtime, uri)
     if fault in {"missing-remote", "missing-remote-root"}:
+        from amplifier_foundation.sources.shared import SharedSourceStore
+        async def unavailable(self, source, cache):
+            assert source == "git+https://example.invalid/absent@main"
+            raise ValueError("Declared content is unavailable")
+        monkeypatch.setattr(SharedSourceStore, "resolve", unavailable)
         (root / ("part-3.yaml" if fault == "missing-remote" else "bundle.yaml")).write_text(
             "bundle: {name: absent}\nincludes:\n  - bundle: git+https://example.invalid/absent@main\n")
     elif fault == "namespace-escape":
@@ -540,8 +546,8 @@ async def test_late_swallowed_content_denial_cannot_qualify_partial_selection(tm
     runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
     config, root = content_fixture(tmp_path, runtime, uri)
     original = owner._bind_bundle_content
-    def late_reader(bundle, admit, roots):
-        original(bundle, admit, roots)
+    def late_reader(bundle, admit, roots, origins=()):
+        original(bundle, admit, roots, origins)
         try:
             admit("git+https://example.invalid/late-missing@main", base_path=root)
         except SourceResolutionDenied:
@@ -553,6 +559,7 @@ async def test_late_swallowed_content_denial_cannot_qualify_partial_selection(tm
 
 @pytest.mark.parametrize("selector", ["main", "pin", "wrong-pin", "missing-alias"])
 async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, monkeypatch, selector):
+    from amplifier_foundation.sources import shared
     from amplifier_foundation.sources.shared import SharedSourceStore
     from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
     from amplifier_web.host.config import HostConfig
@@ -576,6 +583,10 @@ async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, mo
     await store.bind(home / "foundation/cache", url, ref, revision, existing=origin)
     uri = "git+" + url + "@" + ("unbound-alias" if selector == "missing-alias" else ref)
     config = HostConfig(home, tmp_path, {"bundle": {"app": [uri]}}, home / "foundation")
+    async def unavailable(url, ref):
+        assert selector == "missing-alias" and ref == "unbound-alias"
+        raise ValueError("The authored reference is unavailable")
+    monkeypatch.setattr(shared, "remote_revision", unavailable)
     from amplifier_foundation.sources.git import GitSourceHandler
     monkeypatch.setattr(GitSourceHandler, "resolve",
                         lambda *args, **kwargs: pytest.fail("Content attempted acquisition"))
@@ -587,6 +598,113 @@ async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, mo
         assert [row["uri"] for row in selected.content] == [uri]
         assert selected.admit(uri, base_path=tmp_path).active_path.is_dir()
         assert not (home / "updates/active.json").exists()
+
+
+async def test_empty_content_store_loads_transitive_bundles_without_installing(tmp_path, monkeypatch):
+    """Reset may discard sources; native content loading recreates them once."""
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.modules import ModuleActivator
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.host.components import compose_bundles
+    from amplifier_web.host.session import session_registry, load_configured_bundle
+
+    payload, packaged_uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    origins = tmp_path / "origins"
+    uri = "git+https://example.invalid/content/root@main"
+    leaf_uri = "git+https://example.invalid/content/leaf@main"
+    for name, text in (
+        ("leaf", "bundle: {name: leaf}\nincludes:\n  - bundle: " + packaged_uri +
+         "\ncontext:\n  include: [leaf:guide.md]\n"),
+        ("root", "bundle: {name: root}\nincludes:\n  - bundle: " + leaf_uri +
+         "\ntools:\n  - module: tool-skills\n    config:\n      skills: ['@leaf:skills']\n"),
+    ):
+        source = origins / name
+        source.mkdir(parents=True)
+        (source / "bundle.yaml").write_text(text)
+        if name == "leaf":
+            (source / "guide.md").write_text("Retained transitive instructions.\n")
+            (source / "skills").mkdir()
+            (source / "skills/SKILL.md").write_text("Synthetic skill.\n")
+        subprocess.run(["git", "init", "-qb", "main", str(source)], check=True)
+        subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "commit", "-qm", "content"], check=True)
+    # Exercise the real Git/store/native recursion without a network dependency.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url." + origins.as_uri() + "/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/content/")
+    monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    app = tmp_path / "app"
+    app.mkdir()
+    workspace_skills = tmp_path / "workspace-skills"
+    workspace_skills.mkdir()
+    discovery = ["~/.amplifier/skills", "@workspace/skills", str(workspace_skills)]
+    (app / "bundle.yaml").write_text(
+        "bundle: {name: app}\ncontext:\n  include: [app:guide.md]\ntools:\n"
+        "  - module: tool-skills\n    config:\n"
+        "      skills_dirs: " + json.dumps(discovery) + "\n")
+    (app / "guide.md").write_text("Retained app instructions.\n")
+    user_skills = tmp_path / "user-skills"
+    user_skills.mkdir()
+    expanduser = Path.expanduser
+    monkeypatch.setattr(Path, "expanduser", lambda path: user_skills
+                        if str(path) == "~/.amplifier/skills" else expanduser(path))
+    config = HostConfig(home, tmp_path, {"bundle": {"added": {"custom": uri}, "app": [str(app)]}},
+                        home / "foundation")
+    before = {p: p.read_bytes() for p in payload.rglob("*") if p.is_file()}
+    settings = json.dumps(config.settings, sort_keys=True)
+    original_paths = sys.path[:]
+    acquired = []
+    resolve = SharedSourceStore.resolve
+    async def acquire(self, source, cache, **kwargs):
+        acquired.append(source)
+        return await resolve(self, source, cache, **kwargs)
+    monkeypatch.setattr(SharedSourceStore, "resolve", acquire)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Content loading attempted executable preparation or installation")
+    monkeypatch.setattr(Bundle, "prepare", forbidden)
+    monkeypatch.setattr(ModuleActivator, "activate", forbidden)
+    monkeypatch.setattr(ModuleActivator, "_install_dependencies", forbidden)
+    assert not (home / "source-store").exists()
+    selected = await owner.qualify_content(runtime, config, "custom", "chat")
+    assert acquired == [uri, leaf_uri]
+    assert len(selected.content) == 3
+    assert selected.sha256 == runtime.sha256 and selected.python == runtime.python
+    assert settings == json.dumps(config.settings, sort_keys=True)
+    assert sys.path == original_paths and all(p.read_bytes() == body for p, body in before.items())
+    assert "AMPLIFIER_SOURCE_STORE" not in os.environ
+
+    # The worker's merged root/app plan and continuation read captured content,
+    # independently of subsequent authored edits or acquisition availability.
+    monkeypatch.setattr(SharedSourceStore, "resolve", forbidden)
+    (origins / "leaf/guide.md").write_text("Later authored edit.\n")
+    (app / "guide.md").write_text("Later app edit.\n")
+    with source_resolution_policy(selected.admit):
+        registry = session_registry(config)
+        registry.register(config.registrations)
+        root, _ = await load_configured_bundle(registry, config, "custom")
+        overlay, _ = await load_configured_bundle(registry, config, str(app))
+        loaded = compose_bundles(root, overlay)
+        token = owner._selected_content_runtime.set(selected)
+        try:
+            owner.bind_bundle_content(loaded)
+        finally:
+            owner._selected_content_runtime.reset(token)
+        assert Path(loaded.context["leaf:guide.md"]).read_text() == "Retained transitive instructions.\n"
+        assert Path(loaded.context["app:guide.md"]).read_text() == "Retained app instructions.\n"
+        skill = Path(loaded.tools[0]["config"]["skills"][0])
+        assert skill.is_relative_to(home / "sessions/chat/runtime-content")
+        assert loaded.tools[0]["config"]["skills_dirs"] == discovery
+        with pytest.raises(SourceResolutionDenied):
+            selected.admit(leaf_uri, base_path=tmp_path, purpose="package")
+    assert owner.content_bindings(list(selected.content), home=home, identity="chat")
+    assert not (home / "updates/active.json").exists()
 
 
 async def test_persisted_content_configuration_forks_without_source_capture_custody(tmp_path, monkeypatch):
