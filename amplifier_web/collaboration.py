@@ -168,6 +168,9 @@ def definitions(schema, string):
                                  "sourceRevision": {**string(100), "description": "Legacy inspected working-folder snapshot digest, not a Git commit. Supply this or expectedCommit, never both."},
                                  "ref": string(500), "branch": string(500)}, ["kind"]),
         }, ["title", "text"])),
+        "coordination.recoverCreation": ("Explicitly finish an existing worker whose objective preparation is unknown, before any brief was submitted. Supply its original creation requestId and a new stable command ID; a direct user also names senderSessionId. This new instruction captures the current owner's task and Cancel boundary, including after an earlier cancellation, without renewing the old request. Reuses the verified root, checkout, configuration and exact objective; authorizes that saved initial brief once under the new request. Preserves the original unknown outcome. Later Cancel, changed current authority, uncertain input or an unverified worker refuse recovery; ordinary retries only read their receipts.", schema({
+            "requestId": string(200), "senderSessionId": string(200),
+        }, ["requestId"])),
         "coordination.read": ("Read a bounded window from one existing native conversation without selecting or warming it.", schema({
             **sid, "scope": {"enum": ["workspace", "all"]}, "messageId": string(200), "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
@@ -933,6 +936,8 @@ class Collaboration:
                 or task.get('status') == 'completed' and receipt.get('sourceTaskStatus') != 'completed'):
             return 'The requester or its assignment was stopped.'
         binding = {'taskId': receipt.get('sourceTaskId'), 'taskRevision': receipt.get('sourceTaskRevision')}
+        if receipt.get('recoveryOf'):
+            binding['taskContinuationEpoch'] = receipt.get('sourceTaskContinuationEpoch')
         if not task_matches(task, binding):
             return 'The requesting assignment changed.'
         if task.get('status') == 'blocked' and not self.blocked_creation(receipt, source, task):
@@ -1994,6 +1999,9 @@ class Collaboration:
                   else self.source(args, origin, caller, hydrate=False) if action == 'coordination.artifact.save'
                   else self.source(args, origin, caller, hydrate=not ordinary_send)
                   if action not in {"coordination.result", "coordination.read"} else None)
+        if action == 'coordination.recoverCreation':
+            from .worker_commissioning import recover
+            return await recover(self, source, args, origin, command_id)
         if action == 'coordination.acknowledge':
             from .outcome_acknowledgement import acknowledge
             return await acknowledge(self, source, args, origin, command_id)
@@ -2132,20 +2140,28 @@ class Collaboration:
             if args.get("grantId"):
                 self.error("Legacy grant-bearing writes are unsupported. Read the original receipt; do not replay it as new work.", 410)
             creation = CREATION.get()
+            creation_id = (creation[5] if len(creation) > 5 else creation[4]['requestId']) if creation else None
             admitted_creation = False
             if (creation and action == "coordination.send" and creation[0] == source["id"]
-                    and identity == creation[4]["requestId"] + ":brief"
-                    and args["sessionId"] == str(uuid.uuid5(uuid.NAMESPACE_URL,
-                        "collaborative-task:" + source["id"] + ":" + creation[4]["requestId"]))):
-                lineage = {name: creation[4][name] for name in
+                    and identity == creation_id + ":brief"
+                    and args['sessionId'] == self.receipt(creation_id)['sessionId']):
+                operation = self.receipt(creation_id)
+                if (operation['senderSessionId'] != source['id']
+                        or args['sessionId'] != str(uuid.uuid5(uuid.NAMESPACE_URL,
+                            'collaborative-task:' + source['id'] + ':' + operation.get('recoveryOf', creation_id)))):
+                    self.error('The initial brief no longer belongs to its commissioned root.', 409)
+                lineage = {name: operation[name] for name in
                            ("sourceGenerationId", "sourceInputIds", "sourceInterruptionRevision")}
                 if source.get("interruptionRevision", 0) != lineage["sourceInterruptionRevision"]:
                     self.error("Source was stopped before initial brief admission.", 409)
-                operation = self.receipt(creation[4]['requestId'])
                 if operation.get('creationVersion') == 1:
                     reason = self.creation_guard(operation)
                     if reason:
                         self.error(reason, 409)
+                    if operation.get('objective'):
+                        from .worker_commissioning import guard as commissioning_guard, confirm_objective
+                        commissioning_guard(self, creation_id)
+                        confirm_objective(self.service, operation)
                     admitted_creation = True
             else:
                 lineage = self.lineage(source, origin)
@@ -2236,7 +2252,7 @@ class Collaboration:
                 if sum(bool(args.get(key)) for key in ('resume', 'resumeHandoff', 'scheduleRepair')) > 1:
                     self.error('Choose exactly one scoped handoff or resume operation.', 400)
                 notify_return = args.get('returnNotification', False)
-                creation_owned = bool(creation and identity == creation[4]['requestId'] + ':brief')
+                creation_owned = bool(creation and identity == creation_id + ':brief')
                 if notify_return:
                     self.require_continuation()
                 if args.get('resume') and (origin != 'agent' or mode not in {'queue', 'auto'}):
@@ -2393,8 +2409,8 @@ class Collaboration:
                     receipt.setdefault('expiresAt', time.time()+HUMAN_RESUME_SECONDS)
                 if mode == "steer":
                     receipt.update(delivery="pending_steer", targetGenerationId=active["id"])
-                if creation and identity == creation[4]['requestId'] + ':brief':
-                    operation = self.receipt(creation[4]['requestId'])
+                if creation and identity == creation_id + ':brief':
+                    operation = self.receipt(creation_id)
                     if operation.get('creationVersion') == 1:
                         if operation.get('workReferences'):
                             self.service.work_invocation.seal(operation, receipt, source, target)
@@ -2579,6 +2595,10 @@ class Collaboration:
                     return
                 source = self.service._session(receipt['senderSessionId'])
                 args = {'title': receipt['title'], 'text': receipt['result']['brief'], 'references': receipt['result']['references']}
+            if receipt.get('recoveryOf'):
+                from .worker_commissioning import finish_recovery
+                await finish_recovery(self, identity, config)
+                return
             await self._finish_create(source, config, args, receipt['origin'], identity, receipt['sessionId'], receipt['result'])
         except asyncio.CancelledError:
             # Phases already precede effects; orderly shutdown need not destroy
@@ -2667,12 +2687,21 @@ class Collaboration:
         if receipt.get('objective'):
             from .worker_commissioning import prepare_objective
             await prepare_objective(self, identity)
+        return await self.send_initial(identity, config)
+
+    async def send_initial(self, identity, config):
+        receipt = self.receipt(identity)
+        source = self.service._session(receipt['senderSessionId'])
+        metadata = receipt['result']
         # The durable brief is ordinary attributed input, not copied history.
-        token = CREATION.set((source["id"], fingerprint(values), None, config, metadata))
+        token = CREATION.set((source['id'], None, None, config, metadata, identity))
         try:
-            await self.dispatch("coordination.send", {"sessionId": new_id, "senderSessionId": source["id"],
-                "text": args["text"], "references": args.get("references", []),
-                "mode": "queue"}, origin, identity + ":brief", source["id"])
+            await self.dispatch("coordination.send", {"sessionId": receipt['sessionId'], "senderSessionId": source["id"],
+                "text": metadata['brief'], "references": metadata.get('references', []),
+                # Objective mounting reports ready before any generation exists.
+                # Ordinary auto admission handles that native idle boundary;
+                # explicit queue would wait for an idle event with no turn to end.
+                "mode": "auto"}, receipt['origin'], identity + ":brief", source["id"])
         finally:
             CREATION.reset(token)
         return self.receipt(identity)

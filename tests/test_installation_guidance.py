@@ -58,11 +58,11 @@ class InstallationGuidanceTests(unittest.TestCase):
         downloads = dict(rows)
         expected = {
             "Windows 11, Intel or AMD": "AmplifierSetup-{version}-windows-x86_64.exe",
-            "Windows 11, ARM64": None,
-            "Mac, Apple silicon": "Amplifier-Installer.pkg",
-            "Mac, Intel": "Amplifier-Installer.pkg",
-            "Ubuntu, Intel or AMD": "amplifier-setup_{version}_amd64.deb",
-            "Ubuntu, ARM64": "amplifier-setup_{version}_arm64.deb",
+            "Windows 11, ARM64": "AmplifierSetup-{version}-windows-aarch64.exe",
+            "Mac, Apple silicon": "Amplifier-macOS-full-darwin-aarch64.dmg",
+            "Mac, Intel": "Amplifier-macOS-full-darwin-x86_64.dmg",
+            "Ubuntu, Intel or AMD": "amplifier_{version}_amd64.deb",
+            "Ubuntu, ARM64": "amplifier_{version}_arm64.deb",
         }
         self.assertEqual(len(rows), len(downloads))  # No duplicate or silently replaced platform.
         self.assertEqual(set(downloads), set(expected) | {"Ubuntu in WSL 2"})
@@ -82,11 +82,11 @@ class InstallationGuidanceTests(unittest.TestCase):
                 self.assertIsNotNone(match, links[0])
                 version, basename = match.groups()
                 self.assertEqual(basename, filename.format(version=version))
-        # WSL uses a Linux package in its distro, never the Windows installer.
+        # WSL uses the current headless entry inside its distro, never a desktop installer.
         wsl = downloads["Ubuntu in WSL 2"]
-        self.assertIn("Ubuntu package", wsl)
-        self.assertIn("matching", wsl)
-        self.assertNotRegex(wsl, r"https?://")
+        self.assertIn("shell/headless", wsl)
+        self.assertEqual(re.findall(r"\[[^\]]+\]\(([^)]+)\)", wsl), ["#wsl"])
+        self.assertNotRegex(wsl, r"https?://|\.exe|\.deb")
 
     def test_windows_details_are_linked_and_state_the_preview_limits(self):
         def source(path):

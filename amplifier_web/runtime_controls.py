@@ -253,6 +253,11 @@ class RuntimeControls:
         self.persist()
 
     async def _restore_saved(self, saved, *, selection_override=None):
+        from .task_continuity import command_fingerprint
+        # Only a never-commissioned mount needs this witness. Do not hash a
+        # growing task/history record on ordinary conversation restoration.
+        self.tasks.restored_controls_sha256 = (command_fingerprint('commissioning.controls', saved)
+            if not any(saved.get(key) for key in ('task', 'goal', 'taskReceipts', 'taskHistory')) else None)
         self.selection_revision = saved.get("selectionRevision")
         self.selection_binding = saved.get("selectionBinding")
         self._selection_unbound_override = saved.get("selectionBindingPending") is True
