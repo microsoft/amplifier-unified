@@ -16,7 +16,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = {'fresh-cleanup-native': ('test_environment_fresh_cleanup_native.py',
                                   ['test_native_unknown_cleanup_keeps_history_and_preserves_current_files']),
           'prepared-runtime-native': ('test_prepared_preset_native.py',
-              ['test_native_default_prepared_preset_runtime[' + p + ']' for p in ('python-project', 'browser-test')])}
+              ['test_native_default_prepared_preset_runtime[' + p + ']' for p in ('python-project', 'browser-test')]),
+          'gemini-media-native': ('test_gemini_media_dtu_native.py',
+                                  ['test_gemini_media_in_independent_prepared_guest']),
+          'runtime-isolation-native': ('test_runtime_isolation_dtu_native.py',
+                                       ['test_runtime_isolation_in_independent_prepared_guest'])}
+
+SOURCE_SUITES = {'gemini-media-native', 'runtime-isolation-native'}
 
 
 def run(args, *, cwd=ROOT, **kwargs):
@@ -55,6 +61,10 @@ def main():
     output = ROOT / 'output' / suite
     output.mkdir(parents=True, exist_ok=True)
     source = Path(os.environ.get('NATIVE_CANDIDATE_ROOT', str(ROOT))).resolve()
+    if suite == 'runtime-isolation-native':
+        # The source stamp requires a clean candidate. Harness logs belong to
+        # ROOT/output, never inside the separately checked-out product source.
+        assert os.environ.get('CANDIDATE_REF') and source != ROOT
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     assert root.parent == Path(os.environ['RUNNER_TEMP']).resolve() and not root.exists()
     root.mkdir(mode=0o700)
@@ -72,11 +82,40 @@ def main():
     core = ROOT / '.ci/dtu-core'
     assert git(core, 'rev-parse', 'HEAD') == fixed['DTU_COMMIT']
     run(['docker', 'version']); run(['docker', 'compose', 'version'])
+    if suite in SOURCE_SUITES:
+        daemon = subprocess.check_output(
+            ['docker', '--host', 'unix:///var/run/docker.sock', 'info', '--format', '{{.ID}}'],
+            text=True, timeout=30).strip()
+        assert daemon and daemon != 'ea270c64-da9b-4e45-b998-c097d9914fca', 'Do not use the unresolved local daemon'
+        record(output / 'independent-daemon.json', {'engineId': daemon,
+            'runnerName': os.environ.get('RUNNER_NAME'), 'runnerEnvironment': os.environ.get('RUNNER_ENVIRONMENT')})
+        assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+        run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=source)
     # The selected app's lock owns its dependencies. No development/provider extras.
     run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
     dist = output / 'dist'
+    if suite == 'runtime-isolation-native':
+        # Real candidate provenance through the normal source owner. This is
+        # neither a version change nor a claim that the candidate is published.
+        version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
+        run([sys.executable, 'scripts/release.py', 'stage-source', '--version', version,
+             '--repository', 'microsoft/amplifier-unified', '--revision', selected['candidate']], cwd=source)
     run(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=source)
     wheel, = dist.glob('*.whl')
+    if suite == 'runtime-isolation-native':
+        # Ordinary copied-source snapshots include explicit untracked inputs.
+        # Transfer the one built wheel, not a second build from a Git-less copy.
+        inputs = source / 'native-test-inputs'
+        assert not inputs.exists()
+        inputs.mkdir()
+        copied = inputs / wheel.name
+        shutil.copyfile(wheel, copied)
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
+        record(inputs / 'candidate.json', {'revision': selected['candidate'],
+            'tree': selected['candidateTree'], 'version': version,
+            'wheel': {'name': wheel.name, 'sha256': digest, 'size': wheel.stat().st_size},
+            'published': False})
     packages = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(source / '.venv/bin/python')], text=True)
     requirements = output / 'requirements.txt'
     requirements.write_text('\n'.join(p for p in packages.splitlines() if not p.startswith(('#', '-e ', 'amplifier-unified'))) + '\n')
@@ -110,10 +149,14 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
     with (output / 'installed-origins.json').open('w') as stream:
         run([str(python), '-I', '-c', code, str(wheel), str(source)], cwd=root, stdout=stream)
     harness = root / 'harness'; harness.mkdir()
-    for name in (filename, 'native_cleanup_fixture.py'):
+    helpers = ('test_prepared_preset_native.py',) if suite in SOURCE_SUITES else ()
+    if suite == 'runtime-isolation-native':
+        helpers += ('test_gemini_media_dtu_native.py',)
+    for name in (filename, 'native_cleanup_fixture.py', *helpers):
         shutil.copyfile(ROOT / 'tests' / name, harness / name)
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV', 'GH_TOKEN', 'GITHUB_TOKEN')}
     env.update(CLEANUP_NATIVE_ROOT=str(root), CLEANUP_NATIVE_OUTPUT=str(output),
+               NATIVE_SOURCE_ROOT=str(source),
                UNIFIED_DTU_PYTHON=str(core_environment / 'bin/python'),
                PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
     bootstrap = 'import sys;sys.path.insert(0,sys.argv.pop(1));import pytest;raise SystemExit(pytest.main(sys.argv[1:]))'

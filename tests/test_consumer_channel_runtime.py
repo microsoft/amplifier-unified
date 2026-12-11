@@ -118,7 +118,8 @@ async def test_exact_captured_custom_configuration_selects_prebuilt(channel, cho
 
 
 @pytest.mark.parametrize('choice', ['source-pin', 'missing-alias', 'profile', 'behavior', 'remote-behavior'])
-async def test_uncaptured_configuration_preserves_old_graph_without_false_current(channel, choice):
+async def test_uncaptured_choices_do_not_downgrade_the_packaged_graph(channel, choice):
+    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
     uri = channel.runtime.sources[0]['uri']
     if choice in {'source-pin', 'missing-alias'}:
         channel.config.settings['config']['providers'][0]['source'] = uri.rsplit('@', 1)[0] + '@' + (
@@ -132,15 +133,18 @@ async def test_uncaptured_configuration_preserves_old_graph_without_false_curren
         channel.config.settings['bundle'] = {'app': ['/custom/behavior.yaml']}
     settings = copy.deepcopy(channel.config.settings)
     manager = RuntimeManager()
-    assert manager._consumer_runtime(channel.old, home=channel.home,
-        session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}) is None
+    if choice in {'source-pin', 'missing-alias'}:
+        with pytest.raises(ContentRuntimeUnavailable):
+            manager._consumer_runtime(channel.old, home=channel.home,
+                session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'})
+    else:
+        assert manager._consumer_runtime(channel.old, home=channel.home,
+            session={'id': 'chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == channel.runtime.sha256
     rows = classify(channel, [{'kind': 'runtime dependency', 'id': 'worker', 'package': 'worker',
                               'eligible': True, 'status': 'not_checked', 'current': '1.0.0'}])
-    assert rows[0]['current'] == '1.0.0'  # Never substituted with the unrelated 2.0.0 bundle.
-    assert all(not row.get('channelManaged') and not row['eligible'] for row in rows)
-    assert rows[0]['status'] == 'unavailable'
-    # The source remains unavailable, not substituted with the channel's graph.
-    # No eligible replacement or failed check requires attention in this summary.
+    assert rows[0]['current'] == '2.0.0'  # Installed base, not every running worker.
+    assert rows[0]['channelManaged'] and not rows[0]['eligible']
+    assert rows[0]['status'] == 'current'
     assert update_sequence.summary(rows) == {
         'status': 'current', 'available': 0, 'missing': 0, 'protected': 0, 'issues': 0}
     assert channel.config.settings == settings
@@ -151,7 +155,7 @@ async def test_new_captured_configuration_clears_only_derived_unavailability(cha
     original = copy.deepcopy(channel.config.settings)
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     rows = classify(channel)
-    assert rows and all(row.get('prebuiltUnavailable') for row in rows)
+    assert rows and any(row.get('channelManaged') for row in rows)
     channel.config.settings = original
     rows = classify(channel, rows)
     assert all(row.get('channelManaged') and row['status'] == 'current' for row in rows)
@@ -159,8 +163,7 @@ async def test_new_captured_configuration_clears_only_derived_unavailability(cha
     assert update_sequence.summary(rows)['status'] == 'current'
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     rows = classify(channel, rows)
-    assert all(row.get('prebuiltUnavailable') and row['status'] == 'unavailable' for row in rows)
-    assert not any(row.get('channelManaged') for row in rows)
+    assert any(row.get('channelManaged') and row['status'] == 'current' for row in rows)
     unchanged(channel)
 
 
@@ -276,7 +279,7 @@ async def test_saved_captured_module_edit_recreates_from_prebuilt_without_prepar
 
 
 @pytest.mark.parametrize('retained', ['none', 'unqualified', 'qualified', 'qualified-profile', 'changed-configuration', 'changed-lock', 'changed-graph', 'missing-interpreter'])
-async def test_uncovered_worker_reuses_only_qualified_matching_generation(channel, worker, monkeypatch, retained):
+async def test_unused_module_alias_never_selects_a_retained_generation(channel, worker, monkeypatch, retained):
     from amplifier_web import runtime_profiles
     from amplifier_web.runtime_environment import project_path, _WINDOWS
     channel.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
@@ -326,19 +329,11 @@ async def test_uncovered_worker_reuses_only_qualified_matching_generation(channe
         elif retained == 'missing-interpreter':
             python.unlink()
     before = {path: path.read_bytes() for path in (channel.home / 'updates').rglob('*') if path.is_file()}
-    if retained in {'qualified', 'qualified-profile'}:
-        await worker.manager.start(worker.session, worker.emit)
-        row = worker.manager.workers['chat']
-        assert row['generation'] == channel.old and row['source_generation'] == selected_generation
-        assert not row.get('channel_runtime') and not worker.preparations
-        assert 'AMPLIFIER_CONSUMER_BUNDLE' not in worker.commands[0][1]
-        monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: '/owned/uv')
-        command = RuntimeManager._command(worker.manager, selected_generation, home=channel.home, packaged=None)
-        assert '--locked' in command and '--no-sync' in command
-    else:
-        with pytest.raises((RuntimeStartupError, ValueError)):
-            await worker.manager.start(worker.session, worker.emit)
-        assert not worker.commands and not worker.preparations
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers['chat']
+    assert row['generation'] is None and row['source_generation'] is None
+    assert row['channel_runtime'] == channel.runtime.sha256 and not worker.preparations
+    assert worker.commands[0][0][0] == str(channel.runtime.python)
     assert all(path.read_bytes() == value for path, value in before.items())
     if retained != 'qualified-profile':
         assert not (channel.home / 'updates/profiles').exists()
@@ -540,7 +535,7 @@ async def test_repeated_channel_inventory_verifies_payload_once_but_custom_edits
     channel.config.settings['sources'] = {'modules': {'work': channel.runtime.sources[0]['uri']}}
     assert all(row.get('channelManaged') for row in classify(channel))
     channel.config.settings['sources']['modules']['work'] = 'git+https://example.invalid/custom@main'
-    assert not any(row.get('channelManaged') for row in classify(channel))
+    assert any(row.get('channelManaged') for row in classify(channel))
     assert len(calls) == 1
     unchanged(channel)
 
@@ -596,4 +591,65 @@ async def test_same_application_new_runtime_selects_new_captured_source(channel,
     worker.home = channel.home
     assert worker._consumer_runtime(channel.old, home=channel.home,
         session={'id': 'new-chat', 'workspace': str(channel.home), 'bundle': 'work'}).sha256 == selected.sha256
+    unchanged(channel)
+
+
+@pytest.mark.parametrize("fault", ["replacement", "oversize", "not-object", "malformed", "executable"])
+async def test_fresh_channel_refusal_never_enters_retained_runtime(channel, worker, fault):
+    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
+    if fault == "replacement":
+        worker.session["bundleReplacement"] = {"bundle": "other"}
+    elif fault == "executable":
+        channel.config.settings["config"]["tools"] = [
+            {"module": "tool-uncovered", "source": "git+https://example.invalid/uncovered@main"}]
+    else:
+        path = channel.home / "sessions/chat/configuration.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(" " * (1024 * 1024 + 1) if fault == "oversize" else
+                        "[]" if fault == "not-object" else "{")
+    with pytest.raises((ContentRuntimeUnavailable, RuntimeStartupError, ValueError)):
+        await worker.manager.start(worker.session, worker.emit)
+    assert not worker.commands and not worker.preparations
+    unchanged(channel)
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+async def test_content_worker_and_own_paused_binding_keep_current_base(channel, worker, monkeypatch, tamper):
+    from pathlib import Path
+    root = channel.home / "synthetic-local"
+    root.mkdir()
+    (root / "bundle.yaml").write_text("bundle: {name: synthetic-local, version: 1.0.0}\n")
+    channel.config.settings["bundle"] = {"app": [str(root)]}
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers["chat"]
+    binding = row["execution_runtime"]
+    assert row["channel_runtime"] == channel.runtime.sha256
+    assert row["generation"] is None and row["source_generation"] is None
+    assert binding["content"][0]["owner"] == "chat"
+    assert json.loads(worker.commands[0][1]["AMPLIFIER_RUNTIME_CONTENT"]) == binding["content"]
+    await worker.manager.close()
+    # Same identity, original package/content; changed original text is not the
+    # snapshot a continuation promised. No new source discovery is permitted.
+    (root / "bundle.yaml").write_text("bundle: {name: later-local, version: 1.0.0}\n")
+    record = {"version": 1, "state": "paused", "epoch": "saved", "sessionId": "chat",
+              "revision": 1, "interruptionRevision": 0, "runtime": binding, "frame": {}, "children": [],
+              "envelope": {"session_id": "chat", "epoch": "saved", "turn": {"continuation": {}}}}
+    execution_suspension.save(channel.home, "chat", record, lambda: None)
+    if tamper:
+        (Path(binding["content"][0]["root"]) / "bundle.yaml").write_text("tampered")
+    manager = RuntimeManager()
+    manager.home = channel.home
+    manager.retention.wake = lambda: None
+    monkeypatch.setattr(manager, "_consumer_content",
+                        lambda *a, **k: pytest.fail("Paused content was reselected"))
+    try:
+        if tamper:
+            with pytest.raises((RuntimeStartupError, ValueError)):
+                await manager.start(worker.session, worker.emit)
+        else:
+            await manager.start(worker.session, worker.emit)
+            assert manager.workers["chat"]["execution_runtime"] == binding
+    finally:
+        await manager.close()
+    assert execution_suspension.path(channel.home, "chat").exists()
     unchanged(channel)

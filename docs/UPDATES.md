@@ -84,7 +84,24 @@ providers and enabled behaviors. An explicit source or pin can use that runtime
 only when the exact declaration and selected bytes are captured and verified.
 Changing model settings alone does not require another dependency environment.
 
-When no qualified prebuilt runtime covers the current configuration, keep its
+Custom **content** does not select an older executable environment. For a composed
+installation, new chats keep the current packaged interpreter and providers.
+Native composition may use selected local bundle content and exact, already
+acquired shared-store Git content in a private per-chat snapshot. Source identity,
+authored pins, namespace roots and content hashes remain bound to that snapshot;
+there is no first-chat download, package build or mutable import overlay. Unused
+registrations do not select a dependency graph. A source-less module
+configuration override keeps the normal composed module source.
+
+Content capture is not module qualification. Actual modules, including child and
+lazy activation, still require package-purpose admission from the selected
+runtime. An uncovered executable dependency refuses that chat explicitly; it
+does not silently run an older provider or prevent independent packaged-base
+status. Other chats and existing workers keep their own bindings. Missing content
+is not fetched by this path. A private executable extension still needs a
+separately qualified delivery; this content increment does not supply one.
+
+When no qualified prebuilt runtime covers a retained execution, keep its
 qualified working environment and report that a compatible component update is
 unavailable. Do not silently resolve or build packages online, replace the
 person's choices with defaults, or call their retained components current merely
