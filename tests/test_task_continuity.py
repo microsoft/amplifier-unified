@@ -24,6 +24,37 @@ def controls(sid='task'):
     return RuntimeControls(SimpleNamespace(session_id=sid, coordinator=coordinator), SimpleNamespace(generation=None, queued_inputs=0))
 
 
+@pytest.mark.parametrize('restoration', ['exact', 'changed', 'absent'])
+async def test_commissioning_condition_requires_exact_native_restoration_and_keeps_command_identity(tmp_path, monkeypatch, restoration):
+    from amplifier_web.task_continuity import command_fingerprint
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path))
+    control = controls()
+    control.coordinator.loop.max_iterations = 3
+    captured = {'budget': {'maxIterations': 6}}
+    control.state_path().parent.mkdir(parents=True)
+    if restoration != 'absent':
+        control.state_path().write_text(json.dumps({'budget': {'maxIterations': 7}} if restoration == 'changed' else captured))
+    await control.restore()
+    args = {'commandId': 'commission:objective', 'expectedRevision': 0, 'origin': 'agent',
+            'objective': 'Complete exactly this work', 'constraints': ['Preserve state']}
+    conditional = {**args, '_commissioningInitialControl': command_fingerprint('commissioning.controls', captured)}
+    try:
+        if restoration != 'exact':
+            before = control.state_path().read_bytes() if control.state_path().exists() else None
+            with pytest.raises(ValueError, match='exact initial'):
+                await control.perform('task.create', conditional)
+            assert (control.state_path().read_bytes() if control.state_path().exists() else None) == before
+            assert control.tasks.record() is None
+        else:
+            result = await control.perform('task.create', conditional)
+            assert control.tasks.receipts[args['commandId']]['fingerprint'] == command_fingerprint('task.create', args)
+            duplicate = await control.perform('task.create', args)
+            assert duplicate['duplicate'] and duplicate['task']['id'] == result['task']['id']
+            assert control.coordinator.loop.max_iterations == 6
+    finally:
+        await control.close()
+
+
 async def create(controller, **changes):
     return await controller.perform('task.create', {'commandId': 'create', 'expectedRevision': 0, 'objective': 'Ship the verified report', 'constraints': ['Preserve originals'], 'operationIds': ['unknown-operation'], 'artifactRefs': ['report.md'], **changes})
 

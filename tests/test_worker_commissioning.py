@@ -7,12 +7,13 @@ model request, native-process restart or model efficacy is claimed here.
 import asyncio
 import copy
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
 from amplifier_web.management import Management
-from amplifier_web.service import AppService
+from amplifier_web.service import AppService, AppError
 from test_collaborative_workspaces import app, Runtime, agent_action, generation, finish, settled, until
 from test_peer_creation_operation import commission, plan, initial_accepted
 from test_task_continuity import controls
@@ -41,6 +42,7 @@ class GoalRuntime(Runtime):
             control = controls(session['id'])
             await control.restore()
             self.controllers[session['id']] = control
+        await emit('runtime.status', {'sessionId': session['id'], 'status': 'ready'})
 
     async def control(self, sid, operation, args, *, guard=None):
         if guard:
@@ -330,3 +332,202 @@ async def test_changed_target_cannot_start_after_checkout_preparation(app, tmp_p
     assert not any(row[0] == request['sessionId'] for row in runtime.inputs)
     assert len(app.worktrees.git.records()) == 1
     assert app.worktrees.git.records()[0]['sessionId'] == request['sessionId']
+
+
+def recovery_boundary(runtime):
+    """Substitute native ownership only; Git and native task persistence are real."""
+    runtime.boundary_busy = False
+    @contextmanager
+    def stopped(session):
+        if runtime.boundary_busy:
+            raise ValueError('A native writer still owns this worker')
+        yield {'sessionId': session['id'], 'nativeSessionId': session['id'], 'workerAbsent': True}
+    runtime.stopped_boundary = stopped
+
+
+async def failed_objective(app, tmp_path, monkeypatch, *, committed=False):
+    import amplifier_web.worker_commissioning as commissioning
+    runtime = install_runtime(app, monkeypatch)
+    recovery_boundary(runtime)
+    source = app.state['sessions'][0]
+    source['task'] = {'id': 'manager-task', 'revision': 60, 'status': 'active', 'continuationEpoch': 3}
+    plan(app, source)
+    root = repository(tmp_path)
+    original = commissioning.task_continuity.dispatch
+    async def fail(*args, **kwargs):
+        if committed:
+            await original(*args, **kwargs)
+        target = app._session(args[2]['sessionId'])
+        target.update(status='error', failure={'category': 'runtime_startup', 'message': 'Synthetic startup loss'})
+        raise RuntimeError('Lost worker startup or objective acknowledgment')
+    monkeypatch.setattr(commissioning.task_continuity, 'dispatch', fail)
+    request = await commission(app, source, objective='Finish the same verified change',
+                              constraints=['Keep the original checkout'], execution=execution(app, root),
+                              returnNotification=False)
+    await settled(app, request['requestId'], 'unknown')
+    await until(lambda: request['requestId'] not in app.collaboration.creating)
+    monkeypatch.setattr(commissioning.task_continuity, 'dispatch', original)
+    return runtime, source, request, copy.deepcopy(app.collaboration.receipt(request['requestId']))
+
+
+async def recover_commission(app, source, request, identity='recover'):
+    return await agent_action(app, source, 'coordination.recoverCreation',
+                              {'requestId': request['requestId']}, identity)
+
+
+@pytest.mark.parametrize('committed', [False, True])
+async def test_explicit_commission_recovery_reuses_root_checkout_and_objective_once(app, tmp_path, monkeypatch, committed):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch, committed=committed)
+    target = app._session(request['sessionId'])
+    before = copy.deepcopy(app.coordination.task(target['id']))
+    roots = len(app.state['sessions'])
+    assignment = app.assignments.current(source)
+    assignment['members'][source['id']]['joinedAt'] = original['acceptedAt'] - 1
+    app.assignments.save(assignment)
+    source['task']['revision'] += 1  # Progress did not replace the manager's authority.
+    results = await asyncio.gather(recover_commission(app, source, request), recover_commission(app, source, request))
+    recovered = next(row for row in results if not row.get('duplicate'))
+    assert sum(bool(row.get('duplicate')) for row in results) == 1
+    await initial_accepted(app, recovered['initialInputId'])
+    assert recovered['recoveryOf'] == request['requestId']
+    assert recovered['acceptedAt'] > original['acceptedAt']
+    assert recovered['initialInputId'] != request['initialInputId']
+    saved = json.loads((app.data_dir / 'sessions' / target['id'] / 'control-state.json').read_text())
+    assert set(saved['taskReceipts']) == {request['requestId'] + ':objective'}
+    assert saved['task']['objective'] == original['objective']['objective']
+    assert saved['task']['constraints'] == original['objective']['constraints']
+    if committed:
+        assert saved['task']['id'] == before['id'] and saved['task']['revision'] == before['revision']
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert target['collaboration'] == original['result']
+    assert not app.db.execute('SELECT 1 FROM commands WHERE id=?', (request['initialInputId'],)).fetchone()
+    assert len(app.state['sessions']) == roots and len(app.worktrees.git.records()) == 1
+    assert [row[1] for row in runtime.inputs if row[0] == target['id']] == [recovered['initialInputId']]
+    assert (await recover_commission(app, source, request))['duplicate']
+    with pytest.raises(AppError, match='already has a recovery'):
+        await recover_commission(app, source, request, 'different-recovery')
+    assert len([row for row in runtime.inputs if row[0] == target['id']]) == 1
+
+
+@pytest.mark.parametrize('change', ['stop', 'task', 'epoch', 'paused', 'member', 'readmitted', 'controls',
+                                  'configuration', 'checkout', 'native-writer', 'unknown-brief'])
+async def test_commission_recovery_refuses_changed_or_unknown_authority(app, tmp_path, monkeypatch, change):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    target = app._session(request['sessionId'])
+    directory = app.data_dir / 'sessions' / target['id']
+    if change == 'stop':
+        target['interruptionRevision'] = 1
+    elif change == 'task':
+        source['task']['id'] = 'another-task'
+    elif change == 'epoch':
+        source['task']['continuationEpoch'] += 1
+    elif change == 'paused':
+        source['task']['status'] = 'paused'
+    elif change == 'member':
+        assignment = app.assignments.current(source)
+        assignment['members'][target['id']]['status'] = 'retired'
+        app.assignments.save(assignment)
+    elif change == 'readmitted':
+        assignment = app.assignments.current(source)
+        assignment['members'][source['id']]['joinedAt'] = original['acceptedAt'] + .01
+        app.assignments.save(assignment)
+    elif change == 'controls':
+        (directory / 'control-state.json').write_text(json.dumps({'budget': {'maxIterations': 99}}))
+    elif change == 'configuration':
+        (directory / 'configuration.json').write_text('{}')
+    elif change == 'checkout':
+        Path(target['workingDirectory'], 'a.txt').write_text('Keep this changed work')
+    elif change == 'native-writer':
+        runtime.boundary_busy = True
+    else:
+        app.collaboration.insert(request['initialInputId'], 'unknown-input', {
+            'commandAction': 'coordination.send', 'requestId': request['initialInputId'],
+            'target': {'sessionId': target['id']}, 'delivery': 'unknown'})
+    app.db.commit()
+    control_before = (directory / 'control-state.json').read_bytes()
+    with pytest.raises((AppError, ValueError, RuntimeError), match='changed|stopped|unsubmitted|unavailable|writer|member|retired|bound'):
+        await recover_commission(app, source, request)
+    assert not app.db.execute("SELECT 1 FROM commands WHERE id='recover'").fetchone()
+    assert not runtime.inputs
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert (directory / 'control-state.json').read_bytes() == control_before
+    assert len(app.worktrees.git.records()) == 1
+
+
+async def test_recovery_restart_after_objective_commit_never_replays_old_brief(app, tmp_path, monkeypatch):
+    import amplifier_web.worker_commissioning as commissioning
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    dispatch = commissioning.task_continuity.dispatch
+    async def wait_after_commit(*args, **kwargs):
+        result = await dispatch(*args, **kwargs)
+        entered.set()
+        await release.wait()
+        return result
+    monkeypatch.setattr(commissioning.task_continuity, 'dispatch', wait_after_commit)
+    recovered = await recover_commission(app, source, request)
+    await asyncio.wait_for(entered.wait(), 5)
+    task = copy.deepcopy(app.coordination.task(request['sessionId']))
+    assert not runtime.inputs
+    await app.close()
+    monkeypatch.setattr(commissioning.task_continuity, 'dispatch', dispatch)
+    runtime = GoalRuntime()
+    recovery_boundary(runtime)
+    reopened = runtime.app = AppService(app.data_dir, runtime, workspace=app.default_workspace)
+    reopened.management = Management(reopened)
+    failures = []
+    finish_recovery = commissioning.finish_recovery
+    async def traced(*args, **kwargs):
+        try:
+            return await finish_recovery(*args, **kwargs)
+        except Exception as error:
+            target = reopened._session(request['sessionId'])
+            failures.append([str(error), {key: target.get(key) for key in
+                ('status', 'interruptionRevision', 'collaborationGeneration', 'messages', 'configurationBusy', 'configurationPending', 'fileAccessPending')}])
+            raise
+    monkeypatch.setattr(commissioning, 'finish_recovery', traced)
+    try:
+        reopened.collaboration.start()
+        await until(lambda: reopened.collaboration.receipt(recovered['requestId'])['delivery'] in {'created', 'unknown', 'suppressed'})
+        assert reopened.collaboration.receipt(recovered['requestId'])['delivery'] == 'created', failures
+        await initial_accepted(reopened, recovered['initialInputId'])
+        current = reopened.coordination.task(request['sessionId'])
+        assert current['id'] == task['id'] and current['revision'] == task['revision']
+        assert reopened.collaboration.receipt(request['requestId']) == original
+        assert [row[1] for row in runtime.inputs] == [recovered['initialInputId']]
+        assert len(reopened.worktrees.git.records()) == 1
+    finally:
+        await reopened.close()
+
+
+async def test_recovery_native_mount_rejects_controls_changed_after_host_admission(app, tmp_path, monkeypatch):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    start = runtime.start
+    async def changed(session, emit, **kwargs):
+        if session['id'] == request['sessionId']:
+            path = app.data_dir / 'sessions' / session['id'] / 'control-state.json'
+            path.write_text(json.dumps({'capacity': {'revision': 8, 'enabled': False}}))
+        return await start(session, emit, **kwargs)
+    runtime.start = changed
+    recovered = await recover_commission(app, source, request)
+    await settled(app, recovered['requestId'], 'unknown')
+    assert not app.coordination.task(request['sessionId'])
+    assert not runtime.inputs
+    assert app.collaboration.receipt(request['requestId']) == original
+
+
+async def test_recovery_rechecks_stop_at_the_initial_input_transaction(app, tmp_path, monkeypatch):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    loaded = app.history.ensure_loaded
+    async def stop_before_send(sid, *args, **kwargs):
+        result = await loaded(sid, *args, **kwargs)
+        row = app.db.execute("SELECT receipt FROM commands WHERE id='recover'").fetchone()
+        if sid == request['sessionId'] and row and json.loads(row[0])['phase'] == 'objective_ready':
+            app._session(sid).update(status='stopped', interruptionRevision=1)
+        return result
+    monkeypatch.setattr(app.history, 'ensure_loaded', stop_before_send)
+    recovered = await recover_commission(app, source, request)
+    await settled(app, recovered['requestId'], 'unknown')
+    assert not app.db.execute('SELECT 1 FROM commands WHERE id=?', (recovered['initialInputId'],)).fetchone()
+    assert not runtime.inputs
+    assert app.collaboration.receipt(request['requestId']) == original

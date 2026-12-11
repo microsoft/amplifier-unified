@@ -325,6 +325,7 @@ class TaskController:
         self.coordinator = controls.coordinator
         self.receipts = {}
         self.history = []
+        self.restored_controls_sha256 = None
         self.coordinator.register_capability("live.continuation_guard", self.continuation_allowed)
         self.coordinator.register_capability("goal.turn_already_charged", self.turn_already_charged)
         if getattr(self.coordinator, "hooks", None):
@@ -525,6 +526,11 @@ class TaskController:
                 return self.canonical_snapshot()
             return _read(operation, args, task=self.record(), history=self.history,
                          receipts=self.receipts, sid=self.controls.session.session_id)
+        args = dict(args)
+        initial_controls = args.pop('_commissioningInitialControl', None)
+        if initial_controls is not None and (operation != 'task.create'
+                or not isinstance(initial_controls, str) or len(initial_controls) != 64):
+            raise ValueError('Initial commissioning controls apply only to task creation')
         identity = args.get("commandId")
         if not isinstance(identity, str) or not identity or len(identity) > 200:
             raise ValueError("Task mutations require a stable commandId")
@@ -543,6 +549,11 @@ class TaskController:
             except ValueError as exc:
                 raise ValueError("Wait for this member and its queued or delegated work to settle before recording completion") from exc
         previous = self.record()
+        if initial_controls is not None:
+            self.controls.require_idle()
+            if (initial_controls != self.restored_controls_sha256 or previous is not None
+                    or self.history or self.receipts or self.coordinator.session_state.get('goal') is not None):
+                raise ValueError('The native worker did not restore the exact initial commissioning controls')
         if args.get('expectedTaskId') is not None and (previous or {}).get('id') != args['expectedTaskId']:
             raise ValueError('The saved task was replaced; inspect its current identity before changing it')
         revision = previous["revision"] if previous else 0
