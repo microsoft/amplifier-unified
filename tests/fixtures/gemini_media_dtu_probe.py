@@ -11,7 +11,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 BASELINE = "8668bb821e9ae186e49aae74ed9db03d0836823b"
-FIXED = "7e4ff59595d05f89bf7d909cf870c794b86bf344"
+FIXED = "1035d09782961d0ec4769d79d981ea4c9a942b86"
 ROOT = Path('/workspace')
 OUT = Path('/artifacts')
 UV = '/opt/unified-prepared/bootstrap/bin/uv'
@@ -109,7 +109,7 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:d.version for d i
         code = pytest_run(name, targets, environments['fixed'], cwd=cwd)
         outcome['results'][name] = {'exit': code, 'cases': len(cases(name))}
         save('comparison.json', outcome)
-    passed('fixed-regression', outcome['results']['fixed-regression']['exit'], expected=26)
+    passed('fixed-regression', outcome['results']['fixed-regression']['exit'], expected=35)
     passed('fixed-consumers', outcome['results']['fixed-consumers']['exit'])
     passed('fixed-provider', outcome['results']['fixed-provider']['exit'])
     foundation = [r for r in cases('fixed-provider') if 'real_foundation_private_projection_protocol' in r.get('name', '')]
