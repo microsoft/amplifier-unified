@@ -30,8 +30,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 async def gemini_media(tmp_path, monkeypatch, request):
     import amplifier_module_provider_gemini as gemini
+    from google import genai
     from google.genai import types
-    sdk_client = gemini.genai.Client
+    sdk_client = genai.Client
 
     def no_network(*args, **kwargs):
         pytest.fail("Gemini session-media qualification cannot open a socket")
