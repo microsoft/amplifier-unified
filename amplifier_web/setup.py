@@ -571,8 +571,21 @@ class SetupManager:
             # unlike the setup command, this cannot run uv sync or prepare files.
             command = [str(executable), str(Path(__file__).with_name('provider_probe.py'))]
             snapshot['source'] = None
+        elif self.probe_command is not None:
+            command = self.probe_command
         else:
-            command=self.probe_command or RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('provider_probe.py'))]
+            from .consumer_updates import running_runtime
+            packaged = running_runtime(self.home)
+            if packaged is not None:
+                # This is a new connection check, not continuation of a worker
+                # bound to the retained component generation. Pair the serving
+                # payload's interpreter with its own source/dependency policy.
+                env.pop('AMPLIFIER_RUNTIME_CONTENT', None)
+                env.update(packaged.environment())
+                command = RuntimeManager()._command(None, home=self.home, packaged=packaged)
+            else:
+                command = RuntimeManager()._command(home=self.home, packaged=None)
+            command = command[:-1] + [str(Path(__file__).with_name('provider_probe.py'))]
         probe_workspace=Path(workspace)
         while not probe_workspace.is_dir() and probe_workspace.parent!=probe_workspace:
             probe_workspace=probe_workspace.parent
