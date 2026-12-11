@@ -4,12 +4,23 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.25</title>
-            <pubDate>Fri, 11 Dec 2026 19:19:46 +0000</pubDate>
-            <sparkle:version>26</sparkle:version>
-            <sparkle:shortVersionString>0.1.25</sparkle:shortVersionString>
+            <title>0.1.26</title>
+            <pubDate>Fri, 11 Dec 2026 22:16:47 +0000</pubDate>
+            <sparkle:version>27</sparkle:version>
+            <sparkle:shortVersionString>0.1.26</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.25
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.26
+
+Settings now uses one set of pages for the Mac app and connected workspace.
+Startup, Tempo, notifications, connections and updates sit within the same
+Settings navigation, replacing the separate native panel. Your existing choices
+stay in place.
+
+The same Settings pages are included in the app so this Mac's controls still
+work when its service is stopped. Passwords, connection approval and macOS
+permissions continue through their normal native dialogs.
+
+# Amplifier for Mac 0.1.25
 
 App update checks follow the update channel saved for this installation, without
 waiting for another download-catalog check. Updates that are ready to install can
@@ -376,10 +387,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.25/Amplifier-macOS-full-darwin-x86_64.zip" length="708203191" type="application/octet-stream" sparkle:edSignature="LT5BUFr8i4wDsHkSEuohpnjPWSe8ETLvmHcKvV9v8gupAXzCiA/9eukg6aiobGTyqBxkEklcVUSWTm+kGW5PAQ=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.26/Amplifier-macOS-full-darwin-x86_64.zip" length="712469156" type="application/octet-stream" sparkle:edSignature="5ReVbtGK2v0bl2VRLIiXRBGRNJqWkgyem5PwafEI4dwwSqV0r3fc0r+xc2aZ5vxcFB7Zx+tUoYEb9YtS29efDQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: fUWYxt+aTnHz9k1dSNvuqeywmKozRKXLMBBcLiawVW7T/SM52abmKWLbHZicwr0BNjhmpmkAq9ZdOcGVEYWHDQ==
-length: 19911
+edSignature: Vv3wpsym53pMUVratsePQDTOisKjIJAutWX4mFZ8rAQIixuU4R6C9ohTXopXgNG+ZGFVwa5pXsx/29y7KWsBAQ==
+length: 20397
 -->
