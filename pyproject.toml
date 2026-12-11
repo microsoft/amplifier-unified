@@ -26,9 +26,9 @@ dependencies = [
     "watchfiles>=1.1,<2",
     "mcp>=2.3,<3",
     # Candidate graph: upstream must be accepted/published before public install.
-    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9",
+    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@420372cac81ca5a6cc78db7017ba4675f9ecaa65",
     # Shared manifest and skill-scope policy also run in the host bridge.
-    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@342c6e43a97166e4f6b6879410eb44bd518a476e#subdirectory=modules/tool-skills",
+    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@8e744158dd1c0e1897d85a0aecd745f1f5728a96#subdirectory=modules/tool-skills",
     "httpx>=0.28,<1",
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.

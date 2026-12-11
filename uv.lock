@@ -442,7 +442,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-mcp"
 version = "0.3.1"
-source = { git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9#9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9" }
+source = { git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=420372cac81ca5a6cc78db7017ba4675f9ecaa65#420372cac81ca5a6cc78db7017ba4675f9ecaa65" }
 dependencies = [
     { name = "jsonschema" },
     { name = "mcp" },
@@ -462,7 +462,7 @@ source = { git = "https://github.com/microsoft/amplifier-module-tool-search?rev=
 [[package]]
 name = "amplifier-module-tool-skills"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=342c6e43a97166e4f6b6879410eb44bd518a476e#342c6e43a97166e4f6b6879410eb44bd518a476e" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=8e744158dd1c0e1897d85a0aecd745f1f5728a96#8e744158dd1c0e1897d85a0aecd745f1f5728a96" }
 dependencies = [
     { name = "pyyaml" },
 ]
@@ -588,8 +588,8 @@ requires-dist = [
     { name = "amplifier-module-provider-jev", marker = "extra == 'decisions-jev'", git = "https://github.com/microsoft/amplifier-module-provider-jev?rev=main" },
     { name = "amplifier-module-provider-local-decisions", marker = "extra == 'decisions-local'", git = "https://github.com/microsoft/amplifier-module-provider-local-decisions?rev=main" },
     { name = "amplifier-module-provider-openai", extras = ["decisions"], marker = "extra == 'decisions-openai'", git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
-    { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9" },
-    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=342c6e43a97166e4f6b6879410eb44bd518a476e" },
+    { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=420372cac81ca5a6cc78db7017ba4675f9ecaa65" },
+    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=8e744158dd1c0e1897d85a0aecd745f1f5728a96" },
     { name = "certifi", specifier = ">=2025.1.31" },
     { name = "cryptography", specifier = ">=44,<51" },
     { name = "filelock", specifier = ">=4.3.3,<5" },
