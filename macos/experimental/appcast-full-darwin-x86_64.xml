@@ -1,0 +1,385 @@
+<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Amplifier</title>
+        <item>
+            <title>0.1.25</title>
+            <pubDate>Fri, 11 Dec 2026 19:19:46 +0000</pubDate>
+            <sparkle:version>26</sparkle:version>
+            <sparkle:shortVersionString>0.1.25</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.25
+
+App update checks follow the update channel saved for this installation, without
+waiting for another download-catalog check. Updates that are ready to install can
+finish through the normal update window.
+
+Settings opens in your current Amplifier window, with this Mac's controls
+available even when its service is stopped. The complete Amplifier download
+brings the app, local service, web interface and included tools together. Install
+it once if you are using an earlier app-only release; your chats and settings stay
+in place.
+
+# Amplifier for Mac 0.1.24
+
+Settings now opens in your current Amplifier window. Chat, AI connections,
+Computers, Appearance, Updates, and Backup and repair share one place, with this
+Mac's controls alongside the connected service's settings. Local settings remain
+available when the service is stopped.
+
+Install the complete Amplifier download once to bring the Mac app, local service,
+web interface and included tools together. Your chats and settings stay in place.
+The complete app then uses its normal update channel; existing installations are
+offered the complete download instead of an app-only replacement. Computer access
+still uses your choices and the normal macOS permission prompts.
+
+Repair uses the setup included in the complete app, even when the old launcher
+cannot run. If the service's stop result cannot be confirmed, you can choose
+Quit Anyway without repeating the stop or being told it succeeded.
+
+# Amplifier for Mac 0.1.23
+
+Installing the paired package over an existing Amplifier installation now keeps
+its secure connection when macOS already trusts that hostname and certificate
+chain. Setup can finish without requesting a broader certificate trust rule.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Your chats, settings and update choices are kept. A stopped installation
+stays stopped until you choose Open.
+
+# Amplifier for Mac 0.1.22
+
+Repair now accepts an existing secure connection that macOS trusts for its
+specific hostname. It checks that same connection again when repair finishes,
+without widening certificate trust or asking for a new trust rule.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Repair preserves your chats, connection settings and update choices.
+A stopped installation stays stopped until you choose Open.
+
+# Amplifier for Mac 0.1.21
+
+After you confirm **Quit and Stop**, Amplifier shows **Shutting down…** with a
+progress indicator. The app content is dimmed and unavailable while shutdown is
+in progress. If stopping fails, the app becomes usable again and explains the
+failure.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. Unified 0.142.5 also prevents historical background-command outcomes
+from blocking an app update after their owners have settled. Their original
+outcomes remain in diagnostics; saved chats and queued input are preserved.
+
+# Amplifier for Mac 0.1.20
+
+Open Reset from the local computer’s settings to start fresh with settings,
+connections and local sign-ins. Review what will change before confirming;
+your chats, files and installed software stay.
+
+Removal now separates this account’s Amplifier host from the shared Mac apps.
+Removing the shared apps makes them unavailable to every account, while keeping
+host services, saved data and certificate trust. Clearing this account’s saved
+native connections and settings is a separate choice.
+
+After removing and reinstalling this account’s host, **Done** leaves it stopped.
+Choose **Open** to start it. Reopening an interrupted operation checks its
+original result without repeating it. If preparation fails before Start is
+sent, you can still choose Open again.
+You can also quit Amplifier normally after this account’s host removal is confirmed.
+Repair and host removal no longer refuse a correctly installed Mac helper.
+
+An interrupted setup window no longer saves the Computer Setup checkbox as
+permission. Access to this Mac’s browser and apps still requires your choice
+and normal macOS approval.
+
+Use the matching Amplifier Installer package to update the app and its helper
+together. These lifecycle features require Unified 0.142.4.
+
+# Amplifier for Mac 0.1.19
+
+Fresh setup offers **Use this Mac’s browser and apps**. Leave it checked to
+connect when you open Amplifier, or uncheck it to connect later in Computers.
+Access remains subject to normal macOS approval. Choosing Done leaves a stopped
+installation stopped.
+
+If the connection request has no confirmed result, opening Amplifier again
+checks the original request without submitting it again. Repair keeps your
+previous setup choice, and you can keep using Amplifier while access is checked.
+
+These setup choices require the matching signed Amplifier Installer package,
+which delivers the app and its installed helper together with Unified 0.141.45
+support. An app-only update does not replace that helper.
+
+# Amplifier for Mac 0.1.18
+
+Unsent Tempo drafts are kept when you close the composer or quit Amplifier.
+
+Setup shows the exact Install, Update or Repair plan before you confirm. Changing
+the update channel refreshes that plan in the same window. Cancel keeps the
+existing installation; making an existing folder private requires its own
+explicit confirmation.
+
+Choose **Repair This Mac…** from the File menu, or **Repair Amplifier…** for the
+selected local computer in Settings. Repair uses that installation's verified
+connection and keeps its chats, connection choices and update preferences. A
+stopped installation stays stopped unless you explicitly open Amplifier.
+
+This Repair entry requires the matching signed Amplifier Installer package,
+which delivers the app and its installed setup helper together with Unified
+0.141.44 support. An app-only update does not replace that helper. An older
+helper directs you to open the signed package in Apple Installer. Signed-package
+delivery and actual installed Repair qualification remain separate release gates.
+
+# Amplifier for Mac 0.1.17
+
+Canvas downloads that use temporary file links now open the normal Mac Save
+dialog.
+
+Workspace notices now appear below the window title bar, where they remain
+readable without covering your work.
+
+# Amplifier for Mac 0.1.16
+
+Installer now stays responsive after **Continue** and shows progress while
+preparing Amplifier and waiting for macOS approval. This fixes the long
+pressed-button and beachball pause after choosing an update channel.
+
+The workspace header aligns with the Mac window buttons and leaves more room
+for your work.
+
+# Amplifier for Mac 0.1.15
+
+The workspace and Mac window controls share one header that follows your
+Amplifier theme. Switch computers from the header or app menu; each computer
+keeps its signed-in session, drafts and zoom. The computer menu stays beneath
+its button at normal and enlarged zoom.
+
+Opening Amplifier shows your workspace even when macOS restores prior app state.
+This fixes cases where **Open Amplifier** after installation left the app running
+without a window.
+
+Selecting a computer in Settings now lets you manage it without changing where
+new windows open. Choose **Make Default** when you want to change that preference.
+Opening the workspace also shows progress while your local Amplifier starts.
+
+The integrated header appears when the connected workspace supports it;
+other pages retain the standard Mac titlebar. Requires macOS 26 or later.
+
+# Amplifier for Mac 0.1.13
+
+Open your Amplifier workspace in a native Mac window. Switch computers within
+a window or open additional windows; each computer keeps its own signed-in
+session. Tempo is optional and starts hidden for new users.
+
+The installer includes the app and uses macOS's normal close-app step before
+replacing a running copy. Computers with the same name remain individually
+selectable, with their addresses shown to distinguish them. Existing chats,
+connections and preferences are preserved. Requires macOS 26 or later.
+
+## Earlier installer fixes
+
+Repairing an older installation no longer reports a certificate error after
+Amplifier has started successfully. When its existing browser connection cannot
+be confirmed, Installer keeps it unchanged and points to the existing app or
+browser shortcut.
+
+# Amplifier for Mac 0.1.12
+
+Complete downloads include setup for Amplifier on this Mac. Setup recognizes
+supported script installations and offers **Update Amplifier**, keeping their
+chats, settings and computer identity in place. A stopped installation stays
+stopped until you choose **Start Amplifier**.
+
+Reopening Setup checks an interrupted attempt before offering another action.
+The same signed setup is available as a standalone disk image for people who
+use Amplifier in their browser.
+
+## Previous release: 0.1.11
+
+Tempo shows one bubble per chat on each connected service. The count includes
+every chat in the list after your visibility settings and dismissals are applied.
+A service that shares sidebar status can show, for example, a paused chat with
+an unread response. Dismissing that bubble hides the updates it represents
+across your devices. New activity can bring it back.
+
+## Previous release: 0.1.10
+
+Dismiss an update on one device and it disappears from your other connected
+clients too. New responses or changed work states can appear again. Dismissing
+only hides the update; it does not mark it read, answer a request or stop work.
+
+Tempo now uses the shared observation feeds for chat activity and attention.
+Existing saved connections are preserved. Each connected service must support
+versioned observation identity and shared dismissals (Unified 0.103.0 or later);
+unsupported services show an update requirement instead of using the old feed.
+
+Avatar appearance, sizing, visibility and grouping remain local preferences.
+Dismissal synchronization is scoped to the same account on each service; separate
+services do not share accounts or receipts.
+
+## Previous release: 0.1.9
+
+Change Tempo notification visibility directly from the avatar's right-click menu:
+**Always visible**, **On hover**, or **Hidden**. The checked choice stays in sync
+with Settings, and switching modes preserves the collapsed/expanded view and
+saved list height. The avatar continues to show activity in every mode.
+
+This changes only the notification bubbles around Tempo, not system notification
+permission, service connections, or read state. No server update is required.
+
+## Previous release: 0.1.8
+
+Choose when Tempo's notices appear in Settings → Tempo: **Visible**, **Hidden**,
+or **On hover**. The avatar keeps showing activity and attention in all three.
+
+- Hover reveals the saved collapsed or expanded view. Move onto its cards to
+  interact; leaving tucks it away with a short grace period for crossing the gap.
+- Dragging and resizing keep the list available. Hover-out/in retains its scroll
+  position, height and grouping. Collapsed/expanded choice now survives restart.
+- Explicit Show/Hide and Escape remain available. In hover mode they affect the
+  current visit without changing the saved mode.
+- Ongoing-work inclusion is independent of visibility. Visible mode also shows
+  available unread-only updates. The default remains Visible.
+
+No host update, browser permission or attention acknowledgement is introduced.
+Existing connections, saved replies, notification permissions and avatar settings
+are preserved. Core/native checks and actual synthetic Mac pointer acceptance
+cover the changed behavior, including unchanged foreground focus. Signed app/DMG
+and upgrade qualification precede publication; a full VoiceOver/display matrix
+remains separate coverage.
+
+## Previous release: 0.1.7
+
+Tempo's scrolling notice list softly fades clipped cards at the top and bottom
+instead of ending with a hard visual cut. Only edges with more content fade;
+complete first/last cards and lists that fit remain fully visible. The header
+stays crisp, and transparent gaps and faded edges continue to accept scrolling.
+
+This is native presentation polish. Service connections, ordering/grouping,
+attention, saved list height, avatar settings and replies are preserved. No
+server update is required. Native scroll/end/fit-all checks and synthetic glass
+window capture qualify the changed surface; signed app/DMG and upgrade checks
+precede publication. Manual VoiceOver and the full display matrix remain
+separate coverage.
+
+## Previous release: 0.1.6
+
+Tempo's expanded activity list stays directly above the avatar when resized or
+moved toward the top of a display. It reduces the scroll viewport instead of
+jumping below or covering the avatar, then restores the saved height when space
+returns. Fit-all and a manually chosen height cap remain intact.
+
+- Notices sort across services by default: requests for input and errors, unread
+  updates, then ongoing work.
+- Settings → Tempo adds **Group by service** to apply that order within each
+  service, and **Show service headings** for optional labels and separators.
+- Group headings do not count as updates or change chat/dismiss targets. Changing
+  grouping preserves the visible card and scroll offset.
+- The ongoing-work toggle now lives in Settings → Tempo alongside these options.
+
+Connections, credentials, avatar choices and saved replies are preserved. No
+server update is required. Core/native checks cover sorting, fractional display
+coordinates, resize/drag limits, recovery of saved height and grouped scrolling.
+Signed app/DMG and upgrade qualification precede publication; manual VoiceOver
+and the full physical display matrix remain separate coverage.
+
+## Previous release: 0.1.5
+
+Connect Amplifier for Mac to multiple Amplifier Unified services and see their
+chat activity together in Tempo.
+
+- Add and name services in Settings, choose a default, and pause, resume or forget
+  each connection independently. Each service requires its own browser approval.
+- Chat menus and activity cards identify their service. One unavailable service
+  does not interrupt the others.
+- Replies and saved drafts retain their original service and chat destination,
+  even when the default changes or a connection is unavailable.
+- Existing single-service connections and preferences migrate automatically;
+  credentials remain in Keychain.
+
+No server upgrade is required. Browser execution and PWA auto-hide are not added
+by this release. Core and native component checks cover connection isolation,
+request cancellation, destination capture and Settings interaction. Signed app,
+DMG and upgrade qualification precede publication; manual VoiceOver and physical
+Intel coverage remain separate.
+
+## Previous release: 0.1.4
+
+Tempo's activity cards show clearer action details and make better use of their space.
+
+- App controls show the available action, such as window focus, instead of only
+  the tool name. File operations and other tools use readable labels and selected
+  host-provided hints; raw commands, prompts and result bodies stay out of cards.
+- Response snippets remove Markdown formatting. Detail gets its own wider line,
+  independent of the title, status icon and dismiss control.
+- Overlapping tools retain useful activity with a compact additional-tool count.
+  A chat with an unread answer and ongoing work shows its current action alongside
+  the unread cue instead of presenting the older answer as current work.
+
+Existing connections, settings, avatars and saved replies are preserved. Older
+hosts without action hints keep readable fallback labels. No server upgrade is
+required. Core/native checks and universal compilation precede signed app/DMG
+and upgrade qualification; manual VoiceOver and physical Intel remain separate
+coverage. PWA auto-hide is not included.
+
+## Previous release: 0.1.3
+
+Tempo’s expanded notices keep your reading position as activity updates arrive.
+
+- Drag the top bar to resize the list. At full extent it follows the contents up
+  to the screen edge; drag shorter to remember a maximum height. It always
+  shrinks when fewer cards remain.
+- Dismiss cards directly. Working cards return when their activity changes;
+  dismissing a card does not mark the chat read or clear its host attention badge.
+- Sidebar-style status icons make activity easier to recognize. Model waits read
+  “Thinking…”; other work shows the available public action label and summary.
+- Transparent scrolling gaps, screen margins and nonactivating controls remain.
+
+The existing connection, preferences, avatars and saved messages are preserved.
+PWA auto-hide is not included in this update. Native component and universal
+build checks pass; signed app/DMG and upgrade qualification precede publication.
+Manual VoiceOver, physical Intel and the full multi-display matrix remain
+follow-up coverage, not claims made by this release.
+
+## Previous release: 0.1.2
+
+Tempo resumes its working animation after a completion or error reaction when
+other chats are still working. Unread updates and errors keep their indicators;
+they no longer leave the avatar static while the status pill shows activity.
+Reactions still play once per event, and Reduce Motion and hidden/offline
+animation suspension remain intact. Applies to all six shapes and both finishes.
+
+## Previous release: 0.1.1
+
+Tempo has a refreshed family of six crystal avatars: Relay, Accord, d20, Crest,
+Meter and a Clippy tribute. Each has Clear and Dark artwork, eight color choices,
+and lights and motion designed for working, idle, response ready, needs input,
+error, connecting and offline states.
+
+- Relay's circulating lights, Accord's column pulses, d20's rotating glow,
+  Crest's flexing light paths, Meter's varied EQ rhythm and Clippy's attentive
+  expressions give each shape its own character.
+- Completion and error reactions settle after playing once. Ordinary host
+  refreshes do not restart them, and reading a chat clears attention when the
+  host reports it as read.
+- Reduce Motion uses a stable pose; hidden and offline companions suspend
+  animation. Status colors continue to mean the same thing in every palette.
+- Existing Arc/Fold choices become d20; Chord becomes Accord. Other appearance
+  settings, connections and saved messages are preserved.
+
+Requires an existing compatible Amplifier Unified host and macOS 13 or later.
+The workspace opens in a browser or installed web app. This update does not add
+browser execution or native desktop control.
+
+Source and native component qualification are recorded in
+[the avatar release readiness record](docs/avatar-release-readiness.md).
+Signed-candidate installation and upgrade qualification must complete before
+this release is published. A development build is not the public installer.
+]]></description>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.25/Amplifier-macOS-full-darwin-x86_64.zip" length="708203191" type="application/octet-stream" sparkle:edSignature="LT5BUFr8i4wDsHkSEuohpnjPWSe8ETLvmHcKvV9v8gupAXzCiA/9eukg6aiobGTyqBxkEklcVUSWTm+kGW5PAQ=="></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: fUWYxt+aTnHz9k1dSNvuqeywmKozRKXLMBBcLiawVW7T/SM52abmKWLbHZicwr0BNjhmpmkAq9ZdOcGVEYWHDQ==
+length: 19911
+-->
