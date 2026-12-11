@@ -90,6 +90,9 @@ exact existing bytes and signing proof.
 2. Verify public downloads, then prepare every Experimental selection with
    `scripts/promote_release_channel.py`. Commit its output to the
    `release-channels` branch in one normal fast-forward; never force a raced pointer.
+   For a native-app recipe, this also downloads and verifies the exact native
+   installer. Experimental makes that real offer available for installed update
+   trials; it does not claim that those trials have passed.
 3. Run `post-release.yml` with `composed_version` and `composed_revision` to check
    all declared targets from one captured Experimental listing. Each native job
    checks its exact recipe; a failure leaves the other jobs running and the release
@@ -97,6 +100,10 @@ exact existing bytes and signing proof.
    Promote the complete set to Recommended only after the release owner's explicit
    recommendation. The single-recipe inputs remain useful for a focused diagnostic
    or runtime-only correction; that result does not complete an app release.
+   For native-app recipes, the release owner also assesses actual installed
+   replacement evidence before Preview or Recommended, reusing it when its
+   relevant inputs are unchanged. The package smoke checks the host, not native
+   consent, replacement or window restoration; it cannot supply that evidence.
 4. Qualify actual setup and repair separately. A package smoke or compiled shell
    does not prove certificate approval, service startup or preserved conversations.
 
