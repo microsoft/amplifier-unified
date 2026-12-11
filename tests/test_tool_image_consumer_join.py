@@ -76,8 +76,9 @@ class FiniteSourceHost(HostAdapter):
     This is a source integration fixture, not a substitute Worker harness.
     It invokes production app-access/Work wrappers and media registration gates.
     """
-    def __init__(self, native):
+    def __init__(self, native, *, selection=None):
         self.native = native
+        self.selection = selection
         self.sealed = False
 
     @contextmanager
@@ -92,7 +93,8 @@ class FiniteSourceHost(HostAdapter):
         from amplifier_web.host.session import SelectedProvider
         transform = self.native.get_capability("web.provider_transform")
         return self.native.get_capability("live.runtime"), {
-                      name: SelectedProvider(provider, {"model": provider.default_model}, transform)
+                      name: SelectedProvider(provider, dict(self.selection) if self.selection is not None
+                                             else {"model": provider.default_model}, transform)
                       for name, provider in providers.items()}, None
 
 

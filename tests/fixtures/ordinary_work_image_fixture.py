@@ -131,7 +131,7 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
 async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, deny_work=False,
                     prepared_host=False, configuration_only=False, worker_observers=False,
                     provider_setup=None, live=False, provider_module="provider-openai",
-                    model="gpt-6.1-sol"):
+                    model="gpt-6.1-sol", selection=None, budget_observer=None):
     bundle, plan, roots = await compose_work(tmp_path, monkeypatch, actual_provider=provider is None,
                                            provider_module=provider_module, model=model)
     # Discovery sees the same selected public resources, mirrored offline. No
@@ -191,8 +191,10 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
         assert cap is not None
         if provider is None:
             provider = coordinator.get("providers", provider_module.removeprefix("provider-"))
-            assert type(provider).__name__ == (
-                "OpenAIProvider" if provider_module == "provider-openai" else "AnthropicProvider")
+            assert type(provider).__name__ == {
+                "provider-openai": "OpenAIProvider", "provider-anthropic": "AnthropicProvider",
+                "provider-gemini": "GeminiProvider",
+            }[provider_module]
             provider_setup(provider)
         graph = coordinator.get_capability("web.media.construction").graph
         evidence = graph.participants_evidence()
@@ -257,6 +259,9 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
         await media.flush_adapters(coordinator)
         if post:
             media.registration_hooks(coordinator).register("tool:post", post, priority=900, name="ordinary-post")
+        if budget_observer:
+            media.registration_hooks(coordinator).register("orchestrator:provider_budget",
+                budget_observer, priority=900, name="ordinary-budget-observer")
         if worker_observers:
             class ObserverSourceHost(FiniteSourceHost):
                 """Finite test host; production Worker installers are not mocked.
@@ -272,10 +277,10 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
                     await install_app_access(coordinator, app_bridge, execution_role="root")
                     await media.flush_adapters(coordinator)
                     return result
-            host = ObserverSourceHost(coordinator)
+            host = ObserverSourceHost(coordinator, selection=selection)
             host.worker, host.emitted = worker, emitted
         else:
-            host = FiniteSourceHost(coordinator)
+            host = FiniteSourceHost(coordinator, selection=selection)
         coordinator.register_capability("live.host", host)
         assert type(coordinator.get_capability("tools.dispatch")).__name__ == "BoundDispatch"
         return session, store, checkpoint, checks, host
