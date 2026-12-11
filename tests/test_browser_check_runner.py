@@ -24,6 +24,68 @@ def current_plan():
     return runner.load_plan(ROOT, ROOT / 'tests/web/browser-checks.json')[0]
 
 
+USER_JOURNEYS = tuple('journey-' + name for name in (
+    'first-start first-chat drafts answer-a-question watch-work files-and-images '
+    'across-workspaces with-other-people connect-tools everyday-settings '
+    'protect-your-data connection-lost update return-to-work'
+).split())
+
+
+def user_journey_browser_additions(rows, readiness_scripts=()):
+    """Validate the current host journeys before excluding historical coverage."""
+    expected = [{'id': name, 'command': ['node', f'tests/web/{name}-browser.mjs'],
+                 'env': {'AMPLIFIER_TEST_PYTHON': '{root}/.venv/bin/python',
+                         'AMPLIFIER_TEST_ARTIFACTS': '{root}/output/browser-checks/' + name}}
+                for name in USER_JOURNEYS]
+    scripts = {Path(row['command'][1]).name for row in expected}
+    owners = [row for row in rows if row['id'] in USER_JOURNEYS
+              or any(Path(part).name in scripts for part in row['command'])]
+    assert owners == expected, 'user journeys: expected each exact host owner once, in order'
+    assert not any(Path(part).name in scripts for part in readiness_scripts), (
+        'user journeys: duplicate readiness owner')
+    return set(USER_JOURNEYS)
+
+
+def test_user_journeys_join_the_nightly_without_changing_existing_checks():
+    host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
+    plan = current_plan()
+    additions = user_journey_browser_additions(plan['scenarios'])
+    assert user_journey_browser_additions(host['scenarios']) == additions
+    assert host['scenarioOrder'][:len(USER_JOURNEYS)] == list(USER_JOURNEYS)
+    assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
+    previous = [row for row in plan['scenarios'] if row['id'] not in additions]
+    # All 220 accepted 432c24fc commands, environments and ordering stay exact.
+    assert len(previous) == 220
+    assert hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest() == (
+        '8b994ce52666e57c84536d218c2ac60b774872eab36aa22c8388fa0d2c77967a')
+    assert {path.stem.removesuffix('-browser') for path in (ROOT / 'tests/web').glob(
+        'journey-*-browser.mjs')} == additions
+    # The normal four-part owner gives each journey one result and preserves
+    # every existing scenario's part; there is no second journey workflow.
+    assigned = []
+    for part in range(1, 5):
+        current = runner.plan_part(plan, f'{part}/4')['scenarios']
+        assigned.extend(row['id'] for row in current if row['id'] in additions)
+        assert [row for row in current if row['id'] not in additions] == runner.plan_part(
+            {'schemaVersion': 1, 'scenarios': previous}, f'{part}/4')['scenarios']
+    assert sorted(assigned) == sorted(USER_JOURNEYS)
+    assert not additions & {row['id'] for row in coverage_plan()['scenarios']}
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'command', 'environment', 'readiness'])
+def test_user_journey_owners_are_validated_before_historical_exclusion(fault):
+    rows = current_plan()['scenarios']
+    owner = next(row for row in rows if row['id'] == USER_JOURNEYS[0])
+    readiness = ()
+    if fault == 'missing': rows.remove(owner)
+    elif fault == 'duplicate': rows.append({**owner, 'id': 'duplicate-journey'})
+    elif fault == 'command': owner['command'].append('--skip')
+    elif fault == 'environment': owner['env']['AMPLIFIER_TEST_ARTIFACTS'] += '-shared'
+    else: readiness = (owner['command'][1],)
+    with pytest.raises(AssertionError, match='user journeys'):
+        user_journey_browser_additions(rows, readiness)
+
+
 def accessible_ux_owners():
     """Exact additive owners; retirement is recorded in the client, not passed."""
     names = (
@@ -84,7 +146,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     additions = accessible_ux_browser_additions(plan['scenarios'])
     later = (sidebar_preferences_browser_addition(plan['scenarios'])
              | update_channels_browser_addition(plan['scenarios'])
-             | consumer_update_settings_browser_additions(plan['scenarios']))
+             | consumer_update_settings_browser_additions(plan['scenarios'])
+             | user_journey_browser_additions(plan['scenarios']))
     assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
@@ -181,13 +244,14 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
         assert host['scenarioOrder'][index - 1:index + 2] == [previous, name, following]
         assert host['scenarioOrder'].count(name) == 1
         assert (client_path.parent / Path(script).name).is_file()
-    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions]
+    journeys = user_journey_browser_additions(plan['scenarios'])
+    previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | journeys]
     # Accepted .41/d8e37b28 order: no existing owner is removed or moved.
     assert len(previous) == len(set(previous)) == 217
     assert hashlib.sha256(json.dumps(previous).encode()).hexdigest() == (
         'c438a5dff2a5bd3ea1e2c0a16b23a2f0d9e1c546621ae1da8df9ff8c8a01dcf8')
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
-    assert len(plan['scenarios']) == 217 + len(additions)
+    assert len(plan['scenarios']) == 217 + len(additions) + len(journeys)
     assert not additions & {row['id'] for row in coverage_plan()['scenarios']}
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
 
@@ -1630,6 +1694,7 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
                  | sidebar_preferences_browser_addition(plan['scenarios'])
                  | update_channels_browser_addition(plan['scenarios'])
                  | consumer_update_settings_browser_additions(plan['scenarios'])
+                 | user_journey_browser_additions(plan['scenarios'])
                  | accessible_ux_browser_additions(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
@@ -1734,6 +1799,7 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | sidebar_preferences_browser_addition(rows, readiness_scripts)
             | update_channels_browser_addition(rows, readiness_scripts)
             | consumer_update_settings_browser_additions(rows, readiness_scripts)
+            | user_journey_browser_additions(rows, readiness_scripts)
             | accessible_ux_browser_additions(rows, readiness_scripts))
 
 
