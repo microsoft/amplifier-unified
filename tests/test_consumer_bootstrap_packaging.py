@@ -1930,6 +1930,7 @@ def test_retained_host_run_composes_original_scope_and_keeps_new_producer_identi
 
 def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencies():
     import re
+    import tomllib
     workflow = yaml.load((shared.ROOT / '.github/workflows/windows-private-shell.yml').read_text(),
                          Loader=yaml.BaseLoader)
     assert workflow['on']['workflow_dispatch']['inputs']['retained_host']['type'] == 'string'
@@ -1951,11 +1952,15 @@ def test_retained_host_workflow_is_explicit_compose_only_with_scoped_dependencie
     assert 'GH_TOKEN' not in workflow.get('env', {}) and 'GH_TOKEN' not in job.get('env', {})
     graph_reader = [item for item in job['steps'] if "pip install 'packaging==" in item.get('run', '')]
     assert len(graph_reader) == 1
-    assert graph_reader[0]['if'] == "inputs.retained_host != ''"
-    assert re.search(r"pip install ['\"]packaging==[0-9.]+['\"]", graph_reader[0]['run'])
+    assert graph_reader[0]['if'] == "inputs.retained_host != '' && inputs.application_source == ''"
+    assert "pip install 'packaging==25.0'" in graph_reader[0]['run']
     application_builder = [item for item in job['steps'] if "pip install 'hatchling==" in item.get('run', '')]
     assert len(application_builder) == 1 and application_builder[0]['if'] == "inputs.application_source != ''"
-    assert "hatchling==1.32.4" in application_builder[0]['run']
+    locked = {item['name']: item['version']
+              for item in tomllib.loads((shared.ROOT / 'uv.lock').read_text())['package']}
+    # Packaging serializes direct URL requirements into the application contract.
+    pins = dict(re.findall(r"['\"]([a-z][a-z0-9-]*)==([0-9.]+)['\"]", application_builder[0]['run']))
+    assert pins == {name: locked[name] for name in ('hatchling', 'packaging')}
     assert step['env']['INNO_APPLICATION_SOURCE'] == '${{ inputs.application_source }}'
     assert "@('--application-source', $env:INNO_APPLICATION_SOURCE, '--application-checkout'," in step['run']
     assert any(item.get('with', {}).get('path') == '.ci/retained-runtime-application'
