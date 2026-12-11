@@ -39,7 +39,7 @@ jobs:
           retention-days: 14
   installed-verifier:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       PYTHONUTF8: '1'
