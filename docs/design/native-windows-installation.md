@@ -270,11 +270,11 @@ files and that workflow do not name one and the same revision of the tool.
 ### Stable launcher and update recovery
 
 On Windows, open a new terminal window after setup or the first host start
-after an update. `amplifier-unified --help`, `doctor`, `service` and `config`
+after an update. `amplifier --help`, `doctor`, `service` and `config`
 then use this installation's data folder.
 
-The app writes two small commands in `<data>\bin`: `amplifier-unified.cmd`
-for PowerShell and cmd.exe, and `amplifier-unified` for Git Bash. A small
+The app writes two small commands in `<data>\bin`: `amplifier.cmd`
+for PowerShell and cmd.exe, and `amplifier` for Git Bash. A small
 `_unified_cli.py` beside them uses the stable bootstrap's Python. It
 reads the active generation at each call, checks its bootstrap and qualified
 graph, then waits for that app's executable with this installation's
@@ -283,6 +283,11 @@ Each host start from the start-at-sign-in task writes the three files only
 when their content differs. Setup uses the same function. A hand-built
 installation gets it at its first task host start. A plain `serve` adds
 nothing. No Python or Git executable goes in that folder.
+The existing command record also owns the name change: exact earlier generated
+`amplifier-unified` command files are removed after their replacements are written.
+Changed visible commands and foreign files are preserved; this optional step
+refuses them without blocking the app. The existing record continues to own and
+refresh the generated hidden helper. It and installation identities keep their names.
 
 Reading the target at each call also covers a rollback to a release from
 before this feature: that old app cannot rewrite the command files. With no

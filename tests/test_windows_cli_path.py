@@ -1,6 +1,7 @@
 """Portable command content, lossless PATH edits, opt-out and failure controls."""
 from contextlib import contextmanager, nullcontext
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -64,7 +65,8 @@ def test_content_uses_own_folder_no_absolute_batch_literals(tmp_path):
     executable = home.parent / "tools/amplifier-unified/Scripts/python.exe"
     files = commands.scripts(home, executable)
     assert set(files) == commands.NAMES
-    cmd, bash = files["amplifier-unified.cmd"], files["amplifier-unified"]
+    assert set(files) == {"amplifier.cmd", "amplifier", "_unified_cli.py"}
+    cmd, bash = files["amplifier.cmd"], files["amplifier"]
     assert b'setlocal DisableDelayedExpansion\r\n' in cmd
     assert b'%%~fI' in cmd  # Canonical data path: the private reader refuses "..".
     assert b'"%AMPLIFIER_CLI_HOME%" %*\r\n@exit /b %errorlevel%\r\n' in cmd
@@ -113,7 +115,16 @@ def model(tmp_path, monkeypatch):
             raw = (path / name).read_bytes()
             assert len(raw) <= limit
             return raw
-        yield SimpleNamespace(read_private=read)
+        @contextmanager
+        def removal(name, expected_sha256):
+            raw = read(name, limit=8192)
+            if hashlib.sha256(raw).hexdigest() != expected_sha256:
+                raise ValueError("Changed private file")
+            def remove():
+                assert (path / name).read_bytes() == raw
+                (path / name).unlink()
+            yield remove
+        yield SimpleNamespace(read_private=read, removal_private=removal)
     monkeypatch.setattr(windows_files, "directory", directory)
     def write(path, raw, *, owned_root):
         assert owned_root == home
@@ -348,6 +359,93 @@ def test_unexpected_bin_file_never_puts_folder_on_path(model):
     assert (path / "python.exe").read_bytes() == b"not ours"
 
 
+def legacy_commands(model):
+    """The last shipped command files and their existing PATH record."""
+    commands.ensure(model.home)
+    folder = model.home / "bin"
+    for old, current in commands.LEGACY_NAMES.items():
+        (folder / current).rename(folder / old)
+    helper = commands.DISPATCH.replace(
+        "executable = prefix / 'Scripts/amplifier.exe'\n"
+        "if not executable.is_file():\n"
+        "    # A retained bootstrap or generation keeps its original installed command.\n"
+        "    executable = prefix / 'Scripts/amplifier-unified.exe'\n",
+        "executable = prefix / 'Scripts/amplifier-unified.exe'\n")
+    assert hashlib.sha256(helper.encode()).hexdigest() == "1afd7ed73f6f83e23ec0dc94e1c2f6f330a6e32d410c4575e1a800bb7a7bd23c"
+    (folder / "_unified_cli.py").write_bytes(helper.encode())
+    return folder
+
+
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_legacy_authored_names_are_retired_without_readding_an_opted_out_path(model, opt_out):
+    folder = legacy_commands(model)
+    if opt_out:
+        model.value = "C:\\person-removed-command-folder;"
+    before, writes, record = model.value, len(model.writes), model.record()
+    commands.ensure(model.home, setup=True)
+    assert {path.name for path in folder.iterdir()} == commands.NAMES
+    assert (folder / "_unified_cli.py").read_bytes() == commands.DISPATCH.encode()
+    assert model.record() == record
+    assert model.value == before and len(model.writes) == writes
+
+
+@pytest.mark.parametrize("name", ["amplifier-unified.cmd", "amplifier-unified", "foreign.exe"])
+def test_legacy_migration_preserves_changed_or_foreign_files(model, name):
+    folder = legacy_commands(model)
+    (folder / name).write_bytes(b"person's file")
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    record, path, writes = model.record(), model.value, len(model.writes)
+    commands.ensure(model.home, setup=True)
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before
+    assert model.record() == record and model.value == path and len(model.writes) == writes
+
+
+@pytest.mark.parametrize("name", ["amplifier.cmd", "amplifier"])
+def test_changed_current_command_is_preserved(model, name):
+    commands.ensure(model.home)
+    folder = model.home / "bin"
+    (folder / name).write_bytes(b"person's file")
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    commands.ensure(model.home, setup=True)
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before
+    assert len(model.writes) == 1
+
+
+def test_existing_record_continues_refreshing_its_generated_helper(model):
+    commands.ensure(model.home)
+    helper = model.home / "bin/_unified_cli.py"
+    helper.write_bytes(b"an earlier generated helper")
+    commands.ensure(model.home)
+    assert helper.read_bytes() == commands.DISPATCH.encode()
+    assert len(model.writes) == 1
+
+
+def test_changed_legacy_file_at_private_removal_prevents_migration(model, monkeypatch):
+    from amplifier_web import windows_files
+    folder = legacy_commands(model)
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    original = windows_files.directory
+
+    @contextmanager
+    def directory(path, **options):
+        with original(path, **options) as owned:
+            removal = owned.removal_private
+            @contextmanager
+            def changed(name, digest):
+                if name == "amplifier-unified":
+                    (path / name).write_bytes(b"changed after observation")
+                with removal(name, digest) as remove:
+                    yield remove
+            owned.removal_private = changed
+            yield owned
+
+    monkeypatch.setattr(windows_files, "directory", directory)
+    commands.ensure(model.home, setup=True)
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == {
+        **before, "amplifier-unified": b"changed after observation"}
+    assert len(model.writes) == 1
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 def test_other_platforms_change_nothing(model, monkeypatch, platform):
     monkeypatch.setattr(commands.sys, "platform", platform)
@@ -420,14 +518,20 @@ def test_native_fixture_environment_block_stops_at_nul():
 
 
 @pytest.mark.parametrize("selection", ["bootstrap", "new", "old", "foreign", "manual-upgrade"])
-def test_dispatch_selects_active_version_at_call_time_and_waits(model, monkeypatch, selection):
+@pytest.mark.parametrize("entry", ["amplifier.exe", "amplifier-unified.exe"])
+def test_dispatch_selects_active_version_at_call_time_and_waits(model, monkeypatch, selection, entry):
     from amplifier_web import application_generations, app_updates
     import subprocess
-    bootstrap = Path(commands.sys.prefix)
+    bootstrap = model.home / "bootstrap"
+    monkeypatch.setattr(commands.sys, "prefix", str(bootstrap))
     target = None if selection == "bootstrap" else {
         "prefix": model.home / ("selected-" + selection),
         "bootstrap": {"prefix": "foreign" if selection == "foreign" else str(bootstrap)},
         "version": "0.0.1" if selection == "manual-upgrade" else "999.0.0"}
+    selected = selection in {"new", "old"}
+    prefix = target["prefix"] if selected else bootstrap
+    (prefix / "Scripts").mkdir(parents=True)
+    (prefix / "Scripts" / entry).write_bytes(b"MZ selected entry")
     checked, called = [], []
     monkeypatch.setattr(application_generations, "active", lambda home: target)
     monkeypatch.setattr(application_generations, "bootstrap_identity", lambda prefix: {"prefix": str(bootstrap)})
@@ -437,10 +541,8 @@ def test_dispatch_selects_active_version_at_call_time_and_waits(model, monkeypat
     with pytest.raises(SystemExit) as ended:
         exec(commands.DISPATCH, {"__name__": "__main__"})
     assert ended.value.code == 17
-    selected = selection in {"new", "old"}
     assert checked == ([target] if selected else [])
-    prefix = target["prefix"] if selected else bootstrap
-    assert called == [[str(prefix / "Scripts/amplifier-unified.exe"), "--data-dir",
+    assert called == [[str(prefix / "Scripts" / entry), "--data-dir",
                        str(model.home), 'space "quotes"', "100% ! ^ &"]]
 
 
@@ -457,6 +559,21 @@ def test_dispatch_ignores_console_interrupts_before_waiting_and_keeps_child_stat
     with pytest.raises(SystemExit) as ended:
         exec(commands.DISPATCH, {"__name__": "__main__"})
     assert ended.value.code == 130
+
+
+def test_dispatch_missing_installed_entry_is_a_failure_without_retry(model, monkeypatch):
+    from amplifier_web import application_generations
+    import subprocess
+    monkeypatch.setattr(application_generations, "active", lambda home: None)
+    monkeypatch.setattr(commands.sys, "argv", ["helper", str(model.home), "--help"])
+    calls = []
+    def missing(argv):
+        calls.append(argv)
+        raise FileNotFoundError(argv[0])
+    monkeypatch.setattr(subprocess, "call", missing)
+    with pytest.raises(FileNotFoundError):
+        exec(commands.DISPATCH, {"__name__": "__main__"})
+    assert len(calls) == 1
 
 
 def test_design_names_both_registry_guards_without_claiming_all_edits_are_refused():

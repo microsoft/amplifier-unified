@@ -286,7 +286,7 @@ async def _start(root, value, open_browser, progress):
                                        prepare_background, owner_notice, review_browser_trust)
     from . import windows_uninstall
     launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
-                       else "tools/amplifier-unified/Scripts/amplifier-unified.exe")
+                       else "tools/amplifier-unified/Scripts/amplifier.exe")
     created = []
     env = None
 

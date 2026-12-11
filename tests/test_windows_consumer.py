@@ -254,10 +254,14 @@ def test_consumer_delivery_capture_composes_real_current_binding_checks(tmp_path
     assert manager.service.state == {"updates": {}}
 
 
-def test_no_browser_launch_composes_existing_background_owner_without_reinstall(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind,entry", [
+    ("windows-consumer-preview", "tools/amplifier-unified/Scripts/amplifier.exe"),
+    ("windows-consumer-packaged", "bin/amplifier-unified.exe"),
+])
+def test_no_browser_launch_composes_existing_background_owner_without_reinstall(tmp_path, monkeypatch, kind, entry):
     from amplifier_web import windows_installation
     calls = []
-    monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
+    monkeypatch.setattr(consumer, "installation", lambda root: (root, {"kind": kind}))
     monkeypatch.setattr(consumer, "environment", lambda *a: {})
     async def prepare(root, launcher, env, *, identity, progress):
         assert callable(identity) and callable(env)
@@ -269,7 +273,11 @@ def test_no_browser_launch_composes_existing_background_owner_without_reinstall(
     steps = []
     assert asyncio.run(consumer.launch(tmp_path, open_browser=False, progress=steps.append))["health"]["ok"]
     assert steps == ["ready"]
-    assert calls == [(tmp_path, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe")]
+    assert calls == [(tmp_path, tmp_path / entry)]
+    if kind == "windows-consumer-preview":
+        import tomllib
+        project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+        assert project["project"]["scripts"][Path(entry).stem] == "amplifier_web.cli:main"
 
 
 def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
@@ -295,7 +303,7 @@ def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
     monkeypatch.setattr(windows_installation, "prepare_background", prepare)
     monkeypatch.setattr(windows_installation, "change_address", change)
     monkeypatch.setattr(windows_installation, "owner_notice", notice)
-    return events, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    return events, tmp_path / "tools/amplifier-unified/Scripts/amplifier.exe"
 
 
 @pytest.mark.parametrize("kind,phrase", [("in-use", "another program is using"),
@@ -543,7 +551,7 @@ def test_first_start_reports_the_browser_on_the_open_commands_own_confirmation(t
     result, events = opening_launch(tmp_path, monkeypatch, CommandOutput(
         "Amplifier is not ready yet.\n" + browser_entry.OPENED))
     assert result["browser"] == {"opened": True} and result["health"]["ok"]
-    launcher = tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    launcher = tmp_path / "tools/amplifier-unified/Scripts/amplifier.exe"
     # Trust first, then the one command; no message.
     assert events == [("trust",), ("command", (launcher, "--data-dir", tmp_path / "app", "--workspace",
                                                tmp_path / "workspace", "open"),

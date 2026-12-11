@@ -832,9 +832,15 @@ def installed_target(data_dir):
     if bootstrap == payload_prefix(bootstrap.parent.parent):
         value = record(data_dir)
         return bootstrap, Path(value["launcher"])
-    launcher = bootstrap / "Scripts/amplifier-unified.exe"
+    launcher = bootstrap / "Scripts/amplifier.exe"
     with directory(launcher.parent, owned_root=bootstrap) as pinned:
-        if not pinned.read_private(launcher.name, limit=1024 * 1024).startswith(b"MZ"):
+        try:
+            entry = pinned.read_private(launcher.name, limit=1024 * 1024)
+        except FileNotFoundError:
+            # An older uv bootstrap retains its installed entry until reinstall.
+            launcher = launcher.with_name("amplifier-unified.exe")
+            entry = pinned.read_private(launcher.name, limit=1024 * 1024)
+        if not entry.startswith(b"MZ"):
             raise WindowsServiceError("The background installation's app entry is invalid.")
     return bootstrap, launcher
 

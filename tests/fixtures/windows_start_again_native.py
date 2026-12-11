@@ -159,7 +159,7 @@ def prepare():
 
 
 def cli(root, *args, timeout=120):
-    return execute([root / "tools/amplifier-unified/Scripts/amplifier-unified.exe",
+    return execute([root / "tools/amplifier-unified/Scripts/amplifier.exe",
                     "--data-dir", root / "app", "--workspace", root / "workspace", *args],
                    cwd=root, timeout=timeout)
 
@@ -413,28 +413,28 @@ def command_path_proof(root, *, phase="first setup"):
     cmd = system / "cmd.exe"
     windows_ps = system / "WindowsPowerShell/v1.0/powershell.exe"
     pwsh = Path("C:/Program Files/PowerShell/7/pwsh.exe")
-    expected = str(home / "bin/amplifier-unified.cmd")
+    expected = str(home / "bin/amplifier.cmd")
     print("CLI PATH: find the command in a new cmd.exe", flush=True)
-    found = execute([cmd, "/d", "/v:off", "/c", "where amplifier-unified"], env=env, cwd=root)
+    found = execute([cmd, "/d", "/v:off", "/c", "where amplifier"], env=env, cwd=root)
     assert found["exitCode"] == 0, found
     # `where` also lists the extensionless Git Bash script. cmd.exe selects
     # the .cmd through PATHEXT; the actual --help below proves that selection.
     assert ntpath.normcase(expected) in [ntpath.normcase(row)
                                         for row in found["stdout"].splitlines()], found
     print("CLI PATH: run --help in a new cmd.exe", flush=True)
-    help_cmd = execute([cmd, "/d", "/v:off", "/c", "amplifier-unified --help"], env=env, cwd=root)
+    help_cmd = execute([cmd, "/d", "/v:off", "/c", "amplifier --help"], env=env, cwd=root)
     assert help_cmd["exitCode"] == 0 and "usage:" in help_cmd["stdout"], help_cmd
     proof["cmdHelp"] = "PASS: new cmd.exe found the stable command; --help returned 0"
     for name, ps in (("PowerShell51", windows_ps), ("PowerShell7", pwsh)):
         print(f"CLI PATH: run --help in {name}", flush=True)
         result = execute([ps, "-NoProfile", "-NonInteractive", "-Command",
-            "$c=Get-Command amplifier-unified; Write-Output $c.Source; "
-            "amplifier-unified --help; exit $LASTEXITCODE"], env=env, cwd=root)
+            "$c=Get-Command amplifier; Write-Output $c.Source; "
+            "amplifier --help; exit $LASTEXITCODE"], env=env, cwd=root)
         assert result["exitCode"] == 0 and expected.lower() in result["stdout"].lower(), result
         assert "usage:" in result["stdout"], result
         proof[name] = f"PASS: new {name} found the stable command; --help returned 0"
         failed = execute([ps, "-NoProfile", "-NonInteractive", "-Command",
-            "amplifier-unified config get CLI_PATH_missing_setting; exit $LASTEXITCODE"], env=env, cwd=root)
+            "amplifier config get CLI_PATH_missing_setting; exit $LASTEXITCODE"], env=env, cwd=root)
         direct = cli(root, "config", "get", "CLI_PATH_missing_setting")
         assert direct["exitCode"] != 0 and failed["exitCode"] == direct["exitCode"], (direct, failed)
         proof[name + "Failure"] = f"PASS: {name} kept the failing command's nonzero $LASTEXITCODE"
@@ -442,9 +442,9 @@ def command_path_proof(root, *, phase="first setup"):
     # real executable to prove exact argument text and status, not just a launch.
     for argument in ('CLI space "quoted"', "CLI 100% ! ^ & text", ""):
         print("CLI PATH: compare arguments and failure status", flush=True)
-        direct = execute([root / "tools/amplifier-unified/Scripts/amplifier-unified.exe",
+        direct = execute([root / "tools/amplifier-unified/Scripts/amplifier.exe",
             "--data-dir", home, "config", "get", argument], env=env, cwd=root)
-        line = subprocess.list2cmdline(["amplifier-unified", "config", "get", argument])
+        line = subprocess.list2cmdline(["amplifier", "config", "get", argument])
         # /c consumes a raw CMD command, not a CRT-quoted single argument.
         # Quoting `line` again would turn its quotes into literal backslashes.
         via = execute(subprocess.list2cmdline([str(cmd), "/d", "/v:off", "/c"]) + " " + line,
@@ -454,11 +454,11 @@ def command_path_proof(root, *, phase="first setup"):
     proof["argumentsAndExit"] = "PASS: empty argument, spaces, quotes, %, !, ^ and &; failure output and exit code unchanged"
     # The saved, non-default data folder must be the one the bare command reads.
     expected_port = cli(root, "config", "get", "port")
-    actual_port = execute([cmd, "/d", "/c", "amplifier-unified config get port"], env=env, cwd=root)
+    actual_port = execute([cmd, "/d", "/c", "amplifier config get port"], env=env, cwd=root)
     assert actual_port["exitCode"] == 0 and actual_port["stdout"] == expected_port["stdout"]
     proof["dataFolder"] = "PASS: bare command read this installation's non-default data folder"
     bash = execute([root / "git/bin/bash.exe", "--noprofile", "--norc", "-c",
-        'export PATH="$(cygpath -u "$CLI_BIN"):$PATH"; amplifier-unified --help'],
+        'export PATH="$(cygpath -u "$CLI_BIN"):$PATH"; amplifier --help'],
         env={**env, "CLI_BIN": str(home / "bin")}, cwd=root)
     assert bash["exitCode"] == 0 and "usage:" in bash["stdout"], bash
     proof["GitBash"] = "PASS: Git Bash with the command folder prepended to PATH ran --help and returned 0"
@@ -472,7 +472,7 @@ def command_path_proof(root, *, phase="first setup"):
     assert str(root / "uv").casefold() not in doctor_env[path_name].casefold().split(";")
     proof["doctorPath"] = "PASS: doctor used machine Path plus user Path from the registry; no folder added"
     print(f"{phase}: {proof['doctorPath']}", flush=True)
-    diagnostic = execute([cmd, "/d", "/c", "amplifier-unified doctor"], env=doctor_env, cwd=root)
+    diagnostic = execute([cmd, "/d", "/c", "amplifier doctor"], env=doctor_env, cwd=root)
     rows = ("Setup helper is available", "Component download support is available", "Settings are valid",
             "Command folder is on your user PATH.", "No Amplifier password is set.",
             "Secure connection is configured")
@@ -484,14 +484,14 @@ def command_path_proof(root, *, phase="first setup"):
     report = root / "doctor-report.txt"
     # /c consumes a raw command, not a CRT-quoted argument (as above).
     redirect_line = subprocess.list2cmdline([str(cmd), "/d", "/v:off", "/c"])
-    redirected = execute(redirect_line + f' amplifier-unified doctor > "{report}"',
+    redirected = execute(redirect_line + f' amplifier doctor > "{report}"',
                          env=doctor_env, cwd=root)
     text = report.read_text(encoding="cp1252")
     assert redirected["exitCode"] == 0, redirected
     assert all(row in text for row in rows) and "[ok]" in text, text
     assert "Traceback" not in text + redirected["stdout"] + redirected["stderr"], redirected
     proof["doctorFile"] = "PASS: public doctor > file through cmd.exe returned 0; all six rows present; no Traceback"
-    structured = execute([cmd, "/d", "/c", "amplifier-unified doctor --json"], env=doctor_env, cwd=root)
+    structured = execute([cmd, "/d", "/c", "amplifier doctor --json"], env=doctor_env, cwd=root)
     assert structured["exitCode"] == 0 and structured["json"]["ok"] is True, structured
     assert len(structured["json"]["checks"]) == 6 and all(row["ok"] for row in structured["json"]["checks"])
     proof["doctorJson"] = "PASS: public doctor --json returned 0; valid JSON; all six checks passed"
