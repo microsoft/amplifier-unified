@@ -165,13 +165,14 @@ def main():
         'inputSha256': {p: sha(ROOT / p) for p in sorted(inputs)}})
     # The first current-union run executed these passing groups. Only the three
     # failing test files change; retain the original result rather than restamp it.
-    paths = [p for folder in ('amplifier_web', 'tests', 'scripts')
+    paths = [p for folder in ('amplifier_web', 'tests', 'scripts', 'components')
              for p in (ROOT / folder).rglob('*.py')
              if p.relative_to(ROOT).as_posix() not in REUSE_EXCLUDED]
     paths += list((ROOT / 'components').rglob('*.json'))
     paths += [ROOT / 'pyproject.toml', ROOT / 'uv.lock']
     reused = {p.relative_to(ROOT).as_posix(): sha(p) for p in paths}
     reused_digest = hashlib.sha256(json.dumps(reused, sort_keys=True).encode()).hexdigest()
+    save('reuse-inputs.json', {'count': len(reused), 'sha256': reused_digest, 'files': reused})
     assert len(reused) == 2336 and reused_digest == (
         '7ee0313306db325f87d7138e9b59ef591b187781a0ae104326ce4dd1e02b4dd9')
     helpers = {node.name: ast.dump(node, include_attributes=False)
