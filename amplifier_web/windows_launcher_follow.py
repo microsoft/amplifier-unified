@@ -637,12 +637,20 @@ def project(manager) -> None:
             detail += (f' Amplifier tries again after the next app update. To try now, select {_BUTTON}.'
                 if _automatic(manager) else f' To try again, select {_BUTTON}.')
         row = dict(base)
+        # A provider is needed to qualify component updates, not to refresh
+        # this already-qualified launcher. Keep that separate guidance visible
+        # without hiding the independent manual action. Real failures and work
+        # waits retain their existing precedence.
+        component_wait = (action == 'install' and base.get('status') == 'waiting'
+                          and base.get('action') == 'connect' and not base.get('actionRequired'))
         if phase == 'done':
             if base.get('status') == 'current':
                 row['detail'] = (base.get('detail', '') + ' ' + detail).strip()
-        elif follow.request or base.get('status') in {'current', 'unchecked'}:
+        elif follow.request or base.get('status') in {'current', 'unchecked'} or component_wait:
             row = {'status': status, 'title': title, 'detail': detail,
                 'actionRequired': phase == 'needs-repair', 'action': action, 'component': None}
+            if component_wait:
+                row['detail'] = (detail + ' ' + base.get('detail', '')).strip()
             if action == 'install':
                 follow.button_generation = (saved.get('app') or {}).get('generation')
         elif phase in {'waiting', 'ready', 'failed', 'failed-unchanged'}:

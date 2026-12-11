@@ -19,7 +19,6 @@ import time
 from urllib.parse import urlsplit
 import uuid
 
-import jsonschema
 import yaml
 
 CATALOG_REPOSITORY = "https://github.com/microsoft/amplifier-smart-tools-catalog.git"
@@ -36,13 +35,17 @@ def configuration_key(config):
     fields = ("id", "command", "args", "env", "cwd")
     if config.get("transport", "stdio") != "stdio":
         fields += ("transport", "url", "headers", "auth")
+        # Existing registrations keep their exact credential-file identity.
+        # Only an explicitly configured OAuth client adds a new binding.
+        if config.get("oauth"):
+            fields += ("oauth",)
     values = {key: config.get(key) for key in fields}
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
 def _json(value):
     if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+        return value.model_dump(mode="json", by_alias=True, exclude_unset=True)
     return value
 
 
@@ -54,7 +57,7 @@ def _bounded(value, limit=MAX_RESULT_BYTES):
 
 
 def _ui(tool):
-    meta = tool.get("_meta", {})
+    meta = tool.get("_meta") or {}
     ui = meta.get("ui", {})
     return ui if isinstance(ui, dict) else {}
 
@@ -173,6 +176,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         self.install_lock = asyncio.Lock()
         self.batch_lock = asyncio.Lock()
         self.closed = False
+        from .mcp_interactions import Interactions
+        self.interactions = Interactions(self)
+        from .mcp_tasks import Tasks
+        self.tasks = Tasks(self)
         service.db.execute("CREATE TABLE IF NOT EXISTS smart_tool_operations (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         service.db.execute("CREATE TABLE IF NOT EXISTS state_resources (id TEXT PRIMARY KEY, value TEXT NOT NULL)")
         from .storage_migration import index_operations
@@ -180,6 +187,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         state = service.state.setdefault("smartTools", {})
         for field in ("servers", "operations", "catalog", "installations"):
             state.setdefault(field, [])
+        from .mcp_events import Events
+        self.events = Events(self)
+        from .mcp_skills_bridge import SkillsBridge
+        self.skills_bridge = SkillsBridge(self)
         for server in state["servers"]:
             server.update(status="disconnected", connectionState="disconnected", tools=[], loadedSchemas={}, catalogState="stale", account={"status":"unconfirmed", "expected":copy.deepcopy(server["accountBinding"]), "revision":server.get("accountRevision", 0)} if server.get("accountBinding") else {"status":"unknown"}, login={"id":server["id"],"phase":"idle"})
         for operation in state["operations"]:
@@ -192,6 +203,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             operation = json.loads(value)
             if operation.get("status") in {"running", "queued"}:
                 operation.update(status="interrupted", error="The app restarted. Work was not replayed.", updatedAt=time.time())
+                if operation.get("continuation"):
+                    operation.update(continuation={"status": "interrupted"}, pendingInput=None, pendingInputs=[])
                 for item in operation.get("items",[]):
                     if item.get("status") in {"running","queued"}:item.update(status="interrupted",error="The app restarted. Work was not replayed.")
                 self.persist_operation(operation)
@@ -299,15 +312,6 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         operation = next((item for item in self.state["operations"] if item["id"] == identity), None)
         return copy.deepcopy(operation)
 
-    async def inspect_operation(self, identity):
-        operation = self.operation(identity)
-        if operation is None:
-            raise ValueError("This Smart Tool operation could not be found.")
-        def inspect(state):
-            state["inspectedOperation"] = self._overview(operation)
-            return {"operationId": identity, "statePath": "/smartTools/inspectedOperation"}
-        return await self._change(inspect)
-
     def read_operation(self, args):
         """Read a retained receipt without creating work or moving a shared cursor."""
         from .agent_state import _preview, read_state
@@ -383,6 +387,9 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             if source in os.environ and len(os.environ[source]) >= 4
         }
         secrets.update(self.oauth.secret_values())
+        secrets.update(os.environ[name] for server in self.state["servers"]
+                       if (name := server.get("oauth", {}).get("clientSecretEnv"))
+                       and os.environ.get(name))
         def clean(item):
             if isinstance(item, str):
                 for secret in secrets:
@@ -403,6 +410,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             "target": {key: args[key] for key in ("id", "name", "repository", "ref", "path", "sessionId", "uri", "names", "query") if key in args},
             "status": "running", "createdAt": time.time(), "updatedAt": time.time(),
         }
+        event_control = action in {"smartTools.eventsCancel", "smartTools.eventsReconnect"}
+        if event_control:
+            operation["target"].update(subscriptionId=args["subscriptionId"],
+                                       expectedRevision=args["expectedRevision"])
         if action in {"smartTools.call", "smartTools.resources", "smartTools.readResource"}:
             if action == "smartTools.call":
                 operation["arguments"] = self._redact(copy.deepcopy(args.get("arguments", {})))
@@ -420,26 +431,48 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             self.persist_operation(operation)
         await self._change(add, defer_publish=defer_publish)
         def finish(**values):
+            # Progress/continuation publication may have updated the same stored
+            # operation while the one wire request was awaiting its result.
+            current = self.operation(command_id)
+            if current is not None:
+                operation.update(current)
             operation.update(**values, updatedAt=time.time())
+            if values.get("status") == "interrupted":
+                # Apply to the current durable progress, AFTER the readback.
+                # Otherwise its queued copy replaces cancellation's item edits.
+                for item in operation.get("items", []):
+                    if item.get("status") in {"running", "queued"}:
+                        item.update(status="interrupted", error="The request was interrupted. Work was not replayed.")
             self.persist_operation(operation)
+            for index, row in enumerate(self.state["operations"]):
+                if row["id"] == command_id:
+                    self.state["operations"][index] = operation
+                    break
             owner=next((s for s in self.service.state.get('sessions',[]) if s['id']==args.get('sessionId')), {})
             if getattr(self.service,'diagnostics',None):
                 self.service.diagnostics.record('smartTools',{'event':'smart-tool:operation','data':{'operationId':command_id,'action':action,'origin':origin,'status':operation['status'],'serverId':args.get('id'),'durationMs':round((time.time()-operation['createdAt'])*1000)}},session_id=owner.get('runtimeSessionId') or owner.get('id'),workspace=owner.get('workspace'))
         try:
             from .smart_tool_lifecycle import bounded_result
-            result = self._redact(bounded_result(await (self.install_batch(args, operation) if action == "smartTools.installBatch" else self.execute(action, args, origin=origin))))
+            result = await (self.install_batch(args, operation) if action == "smartTools.installBatch" else self.execute(action, args, origin=origin))
+            from .mcp_interactions import Continuing
+            if isinstance(result, Continuing):
+                current = self.operation(result.operation_id)
+                status = (current.get("continuation") or {}).get("status") or current["status"]
+                return {"operationId": result.operation_id, "status": status}
+            result = self._redact(bounded_result(result))
             is_error = isinstance(result, dict) and result.get("isError") is True
             error = " ".join(item.get("text", "") for item in result.get("content", []) if item.get("type") == "text")[:1500] if is_error else None
             await self._change(lambda _: finish(status="failed" if is_error else "completed", result=result, error=error), defer_publish=defer_publish)
             return result
         except asyncio.CancelledError:
-            for item in operation.get("items",[]):
-                if item.get("status") in {"running","queued"}:item.update(status="interrupted",error="The request was interrupted. Work was not replayed.")
             await self._change(lambda _: finish(status="interrupted", error="The request was interrupted. Work was not replayed."), defer_publish=defer_publish)
             raise
         except Exception as exc:
             from .smart_tool_lifecycle import ConnectionUnavailable
-            if isinstance(exc, ConnectionUnavailable):
+            from .mcp_events import EventControlRejected
+            if event_control and isinstance(exc, EventControlRejected):
+                operation.update(failureReason=exc.code, requestState="not_sent")
+            elif not event_control and isinstance(exc, ConnectionUnavailable):
                 operation.update(failureReason='connection_unavailable', requestState='not_sent')
             error = self._redact(str(exc))[:1500]
             computers = getattr(self.service, 'computers', None)
@@ -500,6 +533,22 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         if self.closed:
             raise ValueError("Smart Tools are shutting down.")
         name = action.removeprefix("smartTools.")
+        if name == "resume":
+            return await self.interactions.resume(args)
+        if name in {"taskGet", "taskResult", "taskCancel", "taskUpdate", "taskRecover"}:
+            return await self.tasks.execute(name, args)
+        if name == "taskSubscribe":
+            return await self.tasks.subscribe(args)
+        if name in {"skillsInspect", "skillsSource", "skillsDiscover", "skillsGrant"}:
+            return await self.skills_bridge.ui(name, args, origin)
+        if name == "eventsDiscover":
+            return await self.events.discover(args)
+        if name in {"eventsSubscribe", "subscribe"}:
+            return await self.events.start({**args, **({"mode": "listen"} if name == "subscribe" else {})}, args["_commandId"])
+        if name == "eventsCancel":
+            return await self.events.cancel(args)
+        if name == "eventsReconnect":
+            return await self.events.reconnect(args, args["_commandId"])
         if name == "authStart":
             return await self.oauth.start(args["id"], args.get("redirectOrigin"))
         if name == "authStatus":
@@ -512,8 +561,6 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             return await self.accounts.accept(args, origin)
         if name == "configure":
             return await self.configure(args)
-        if name == "result":
-            return await self.inspect_operation(args["operationId"])
         if name == "remove":
             await self.oauth.forget(args["id"])
             async with self.connection_locks.setdefault(args["id"], asyncio.Lock()):
@@ -539,9 +586,11 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                     'sessionId': sid, 'deviceId': args['id'], 'name': args['name'],
                     'arguments': args.get('arguments', {})}, origin, sid, args.get('_commandId'))
                 return receipt['result']
-            return await self.call_tool(args["id"], args["name"], args.get("arguments", {}), origin=origin, timeout_seconds=args.get("timeoutSeconds", 60), allowed_tools=args.get("_allowedTools"), expected_configuration=args.get("_configuration"), expected_catalog=args.get("catalogRevision"))
+            return await self.call_tool(args["id"], args["name"], args.get("arguments", {}), origin=origin, timeout_seconds=args.get("timeoutSeconds", 60), allowed_tools=args.get("_allowedTools"), expected_configuration=args.get("_configuration"), expected_catalog=args.get("catalogRevision"), operation_id=args.get("_commandId"), task=args.get("task", False))
         if name in {"resources", "readResource"}:
-            return await self.resource_request(args["id"], "read" if name == "readResource" else args.get("kind", "list"), uri=args.get("uri"), cursor=args.get("cursor"), expected_configuration=args.get("_configuration"))
+            return await self.resource_request(args["id"], "read" if name == "readResource" else args.get("kind", "list"), uri=args.get("uri"), cursor=args.get("cursor"), expected_configuration=args.get("_configuration"),
+                operation_id=args.get("_commandId") if name == "readResource" else None,
+                dispatch_guard=args.get("_skillGuard"))
         if name == "catalog":
             return await self.catalog()
         if name == "inspect":
@@ -550,7 +599,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             return await self.install(args)
         raise ValueError("Unknown Smart Tool action.")
 
-    async def resource_request(self, identity, kind, *, uri=None, cursor=None, expected_configuration=None):
+    async def resource_request(self, identity, kind, *, uri=None, cursor=None, expected_configuration=None, operation_id=None, dispatch_guard=None):
         """Forward bounded MCP resource requests, never resolve URIs in the host.
 
         The configured server owns resource authorization. A view gets only its
@@ -569,7 +618,15 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             parsed = urlsplit(uri)
             if not parsed.scheme or parsed.username or parsed.password:
                 raise ValueError("Resource URIs must be absolute and contain no credentials.")
-            result = await connection.request("read_resource", uri, timeout=30)
+            if operation_id is not None:
+                result = await self.interactions.invoke(operation_id, connection, uri, None,
+                    method="read_resource", timeout=30, dispatch_guard=dispatch_guard)
+                from .mcp_interactions import Continuing
+                if isinstance(result, Continuing):
+                    return result
+            else:
+                result = await connection.request("read_resource", uri, timeout=30,
+                    **({"dispatch_guard": dispatch_guard} if dispatch_guard else {}))
         elif kind in {"list", "templates"}:
             if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 4000):
                 raise ValueError("The resource cursor is invalid.")
@@ -741,8 +798,12 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 shutil.rmtree(checkout, ignore_errors=True)
 
     async def close(self):
+        self.skills_bridge.close()
+        await self.events.close()
+        await self.tasks.close()
         await self.oauth.close()
         self.closed = True
         await asyncio.gather(*(connection.close() for connection in self.connections.values()), return_exceptions=True)
+        self.interactions.active.clear()
         self.connections.clear()
         self.schemas.clear()

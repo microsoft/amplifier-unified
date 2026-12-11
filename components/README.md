@@ -551,3 +551,80 @@ record connects that selection to the shipped artifact.
 Retire obsolete owned prepared copies and dependencies after review, retaining
 useful finite evidence and recoverable commits. Historical evidence keeps its
 original source and delivery identity.
+
+## Unpublished private review
+
+Use this path only for explicitly authorized, isolated pre-merge testing. It
+does not change `web-client.source.json` or qualify a public selection. The
+canonical client owner supplies the complete original built component and its
+separate original `build-inputs.lock.json` through an authorized input path.
+Alternatively, an authorized original client build and host assembly can run
+in the same isolated environment. Preserve the original Git revision/tree when
+generating the client's source record; a synthetic snapshot commit is not that
+identity. A refused artifact transfer never authorizes another way to read,
+copy or rebuild the refused artifact.
+
+Run the existing assembler from the clean, exact committed server source:
+
+```sh
+python scripts/web_client_build.py review-import \
+  --descriptor /owned/input/review.json \
+  --expected-descriptor-sha256 FULL_REVIEWED_DESCRIPTOR_SHA256 \
+  --component /owned/input/original-component \
+  --shared-lock /owned/input/original-build-inputs.lock.json \
+  --destination /owned/new-review-package --target wheel
+python scripts/web_client_build.py review-verify \
+  --destination /owned/new-review-package
+```
+
+The destination must be new and outside the source and component. Inputs are
+regular files without links. Directory input and wheel output are supported;
+archives, implicit extraction and sdists are not. The import executes no client
+JavaScript, npm, fetch or frontend compilation. Only the pinned server supplies
+the Python build backend. The command rejects dirty or different server source.
+
+The descriptor is strict schema `1`, kind `unified-unpublished-review`:
+
+| Field | Required value |
+| --- | --- |
+| `client` | Canonical repository URL, full source `revision`, `tree`, and production `inputsSha256` |
+| `componentSha256` | Hash of original `component.json` bytes |
+| `files` | Complete component-relative `{sha256, bytes}` inventory |
+| `build` | Original `{version, id}` from the component and `static/build.json` |
+| `toolchain` | Actual original `node` and `npm` versions |
+| `sharedLock` | `{sha256, bytes}` of the separate original shared-input lock |
+| `originalPairedServer` | Original component `pairedServer`, including its `unqualified` declaration |
+| `server` | Actual assembled server's full `revision` and `tree` |
+| `assembler` | `{sha256, bytes}` for every path in `scripts/web_client_review.py:ASSEMBLER` |
+| `allowedPackagingDelta` | Exact ordered `DELTA` list in that helper |
+
+No extra fields or component files are accepted. The component contains
+`component.json`, `LICENSE`, `index.mjs`, `package.json` and `static/`; the external
+lock is not added to that original directory. Every shared input must match
+the selected server. Keep the producer's original pairing, lock source and
+actual assembled server as three separate facts; their revisions can differ.
+The client tree, input digest and toolchain are supplied build-provenance facts,
+not independently reconstructed from bundled JavaScript.
+
+The importer preserves original component/support/lock bytes, replaces static
+output only in a new staging tree, and uses the nonrelease version
+`<base>.dev0+review.<descriptor-sha256>`. The wheel carries separate
+`review-source.json` and `review/` evidence plus the unchanged public selection.
+`review-verify` checks the packaged source/assets and every wheel RECORD hash.
+It checks the saved compressed size and SHA-256 before opening the ZIP. Both
+initial assembly and readback limit the wheel to 10,000 files, 128 MiB per member
+and 256 MiB expanded total; review/distribution metadata is limited to 4 MiB per
+file and review provenance to 16 MiB. The compressed wheel is limited to 256 MiB.
+Ordinary release, frontend transfer/proof and application-update paths reject
+review packages; a review host does not check, stage or activate public updates.
+These checks prevent accidental mixing, not an adversary replacing all code
+and provenance.
+
+Install only in a separate test environment. Test the actual installed host and
+served client, keeping source/component tests separate from packaged journeys.
+For the maintained connector and Smart Tools fixtures set `AMPLIFIER_TEST_PYTHON`
+to the installed interpreter and `AMPLIFIER_TEST_INSTALLED_PACKAGE` to its exact
+`amplifier_web` directory; the fixtures reject source-checkout imports in this
+mode. A synthetic provider is not a live-provider or human-first-chat result.
+No human review URL is ready until intended TLS, authentication, reachability
+and first-chat checks pass. Never replace an existing preview or live host.

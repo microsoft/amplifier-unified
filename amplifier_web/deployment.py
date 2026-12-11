@@ -26,6 +26,7 @@ DEFAULT_SERVER = {
     "sign_in_username": None,
     "sign_in_setup_dismissed": False,
     "tls": {"method": "none", "cert": "", "key": ""},
+    "mcp_sandbox": None,
     "runtime": DEFAULT_RETENTION,
     "debug": {"profiling": False},
 }
@@ -177,6 +178,8 @@ def validate_server(value: dict) -> dict:
     if enabled_tls and any(not origin.startswith("https://") for origin in config["public_origins"]):
         raise ValueError("HTTPS TLS configuration requires HTTPS public origins.")
     config["tls"] = tls
+    from .mcp_sandbox import validate as validate_sandbox
+    config["mcp_sandbox"] = validate_sandbox(config.get("mcp_sandbox"), config)
     return config
 
 

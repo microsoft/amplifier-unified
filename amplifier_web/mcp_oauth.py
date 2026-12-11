@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import os
+import re
 import secrets
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -17,6 +19,31 @@ from .deployment import validate_origin, write_private
 from .mcp_connection import AuthenticationRequired
 
 CALLBACK_PATH = "/oauth/mcp/callback"
+
+
+def client_configuration(value):
+    """Validate public client identity; secrets remain environment references."""
+    if not isinstance(value, dict) or set(value) - {
+        "clientMetadataUrl", "issuer", "clientId", "clientSecretEnv"
+    }:
+        raise ValueError("Use a client metadata URL or an issuer and registered client ID.")
+    if not value:
+        return {}
+    for key, field in value.items():
+        if not isinstance(field, str) or not field or len(field) > 2000 or any(ord(c) < 33 for c in field):
+            raise ValueError("OAuth client settings must be nonempty text without whitespace.")
+    if "clientMetadataUrl" in value:
+        parsed = urlsplit(value["clientMetadataUrl"])
+        if len(value) != 1 or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query or parsed.path in {"", "/"}:
+            raise ValueError("Use one credential-free HTTPS client metadata URL, without other client settings.")
+    else:
+        from .smart_tool_lifecycle import endpoint
+        if not value.get("issuer") or not value.get("clientId"):
+            raise ValueError("A registered OAuth client requires its exact issuer and client ID.")
+        endpoint(value["issuer"])
+        if "clientSecretEnv" in value and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value["clientSecretEnv"]):
+            raise ValueError("Client secret must name an existing host environment variable, not a secret value.")
+    return copy.deepcopy(value)
 
 
 class Storage:
@@ -48,11 +75,14 @@ class Storage:
 
     async def set_tokens(self, tokens):
         self.data.update(tokens=tokens.model_dump(mode="json"), expiresAt=time.time() + tokens.expires_in if tokens.expires_in is not None else None)
-        context = getattr(self, "context", None)
-        if context is not None:
-            self.data.update(oauthMetadata=context.oauth_metadata.model_dump(mode="json") if context.oauth_metadata else None,
-                             protectedResource=context.protected_resource_metadata.model_dump(mode="json") if context.protected_resource_metadata else None,
-                             authServerUrl=context.auth_server_url)
+        provider = getattr(self, "provider", None)
+        if provider is not None:
+            from amplifier_module_tool_mcp.oauth import snapshot_oauth_state
+            snapshot = snapshot_oauth_state(provider)
+            # Some SDK versions call storage before assigning their expiry.
+            # This absolute acquired-at value remains the persistence owner.
+            snapshot["expiresAt"] = self.data["expiresAt"]
+            self.data.update(snapshot)
         self.save()
         await self.owner.manager._change(lambda _: self.owner.manager._server(self.identity).update(
             authorization={"consent":"granted", "grantedScopes":tokens.scope.split()[:50] if tokens.scope else None,
@@ -90,7 +120,7 @@ class Authorization:
         return selected
 
     async def provider(self, identity, interactive=False, origin=None):
-        from mcp.client.auth import OAuthClientProvider
+        from amplifier_module_tool_mcp.oauth import ClientConfigurationRequired, create_oauth_provider
         from mcp.shared.auth import OAuthClientMetadata
         row = self.manager._server(identity)
         if row.get("transport") != "streamable-http" or row.get("auth") != "oauth":
@@ -103,6 +133,23 @@ class Authorization:
         if interactive and storage.data.get("redirectUri") != redirect_uri:
             storage.data.pop("client", None)
         storage.data["redirectUri"] = redirect_uri
+        configured = row.get("oauth", {})
+        if not configured and not storage.data.get("client"):
+            raise ClientConfigurationRequired(
+                "Edit this connection's sign-in setup: enter a client metadata URL or the issuer and registered client ID supplied by your service. New automatic client registration is no longer used.")
+        client_secret = None
+        if variable := configured.get("clientSecretEnv"):
+            client_secret = os.environ.get(variable)
+            if not client_secret:
+                raise ClientConfigurationRequired(f"Set the host environment variable {variable} before signing in.")
+        metadata = OAuthClientMetadata(client_name="Amplifier",
+            redirect_uris=[redirect_uri], token_endpoint_auth_method="client_secret_basic" if client_secret else "none",
+            application_type="web")
+        static_client = None
+        if configured.get("clientId"):
+            static_client = {**metadata.model_dump(mode="json"),
+                "issuer": configured["issuer"], "client_id": configured["clientId"],
+                **({"client_secret": client_secret} if client_secret else {})}
 
         async def redirect(url):
             if not interactive:
@@ -126,20 +173,11 @@ class Authorization:
         async def callback():
             return await self.sessions[identity]["callback"]
 
-        provider = OAuthClientProvider(row["url"], OAuthClientMetadata(client_name="Amplifier",
-            redirect_uris=[redirect_uri], token_endpoint_auth_method="none", application_type="web"),
-            storage, redirect_handler=redirect, callback_handler=callback)
-        # MCP 2.2 TokenStorage carries OAuthToken but no acquired-at timestamp or
-        # discovery state. Restore the SDK context so restart cannot extend token
-        # lifetime or send a refresh to a guessed server-origin token endpoint.
-        from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
-        provider.context.token_expiry_time = storage.data.get("expiresAt")
-        if storage.data.get("oauthMetadata"):
-            provider.context.oauth_metadata = OAuthMetadata.model_validate(storage.data["oauthMetadata"])
-        if storage.data.get("protectedResource"):
-            provider.context.protected_resource_metadata = ProtectedResourceMetadata.model_validate(storage.data["protectedResource"])
-        provider.context.auth_server_url = storage.data.get("authServerUrl")
-        storage.context = provider.context
+        provider = create_oauth_provider(row["url"], metadata, storage,
+            redirect_handler=redirect, callback_handler=callback,
+            client_metadata_url=configured.get("clientMetadataUrl"), static_client=static_client,
+            saved_state=storage.data)
+        storage.provider = provider
         return provider
 
     async def publish(self, identity, **fields):
@@ -157,6 +195,7 @@ class Authorization:
         self.sessions[identity] = session
 
         async def run():
+            from amplifier_module_tool_mcp.oauth import ClientConfigurationRequired
             try:
                 provider = await self.provider(identity, interactive=True, origin=origin)
                 await self.manager.connect(identity, reconnect=True, auth=provider, auth_timeout=600)
@@ -164,6 +203,8 @@ class Authorization:
             except asyncio.CancelledError:
                 await self.publish(identity, phase="cancelled", url=None)
                 raise
+            except ClientConfigurationRequired as exc:
+                await self.publish(identity, phase="error", url=None, error=str(exc))
             except Exception:
                 # SDK exceptions may contain authorization response bodies.
                 await self.publish(identity, phase="error", url=None,

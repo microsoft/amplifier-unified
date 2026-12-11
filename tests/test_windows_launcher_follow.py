@@ -995,7 +995,7 @@ def test_each_exact_text_and_setting_and_open_request_precedence(rig, phase, aut
 
 
 @pytest.mark.parametrize('phase', ['waiting', 'ready', 'failed', 'failed-unchanged'])
-@pytest.mark.parametrize('health', ['available', 'failed', 'action-required', 'working'])
+@pytest.mark.parametrize('health', ['available', 'failed', 'action-required', 'working', 'waiting'])
 def test_other_health_status_wins_and_only_receives_short_suffix(rig, phase, health):
     row = projection(rig, phase, health)
     expected = 'Health detail. The program that starts Amplifier still has version 1.0.0.'
@@ -1005,6 +1005,51 @@ def test_other_health_status_wins_and_only_receives_short_suffix(rig, phase, hea
     assert rig.m._launcher_follow.button_generation is None
     follow.project(rig.m)
     assert rig.m.state['currentStatus'] == row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['ready', 'failed', 'failed-unchanged'])
+async def test_component_connection_wait_does_not_hide_manual_launcher_action(rig, phase):
+    rig.m.service.state['settings']['updates']['autoInstall'] = False
+    projection(rig, phase)
+    base = {'status': 'waiting', 'title': 'Components update after you set up an AI connection',
+            'detail': 'Set up an AI connection in Settings to update components.',
+            'action': 'connect', 'actionRequired': False, 'component': None}
+    rig.m.state['currentStatus'] = base
+    calls = list(rig.calls)
+    follow.project(rig.m)
+    row = dict(rig.m.state['currentStatus'])
+    assert (row['status'], row['title'], row['action']) == (
+        follow._TEXT[phase][0], follow._TEXT[phase][1], 'install')
+    assert follow._BUTTON in row['detail'] and base['detail'] in row['detail']
+    assert rig.m._launcher_follow.button_generation == rig.target['generation']
+    follow.project(rig.m)
+    assert rig.m.state['currentStatus'] == row
+    assert rig.calls == calls and not rig.records.get('request')
+    assert not follow._automatic(rig.m)
+
+    # The offer is not an automatic update. Only the existing explicit button
+    # records a request; ordinary idle/admission guards still own execution.
+    assert await follow.request_by_button(rig.m)
+    assert saved(rig)['requested'] == {'generation': rig.target['generation']}
+    assert not await follow.request_by_button(rig.m)
+    assert not rig.records.get('request') and not follow._automatic(rig.m)
+
+    rig.m._launcher_follow.phase = None
+    rig.m.state['currentStatus'] = base
+    follow.project(rig.m)
+    assert rig.m.state['currentStatus'] == base
+    assert rig.m._launcher_follow.button_generation is None
+
+
+def test_connection_diagnostic_is_not_hidden_by_manual_launcher_offer(rig):
+    projection(rig, 'ready')
+    base = {**Manager.health('waiting'), 'action': 'connect', 'actionRequired': True}
+    rig.m.state['currentStatus'] = base
+    follow.project(rig.m)
+    assert rig.m.state['currentStatus']['title'] == base['title']
+    assert rig.m.state['currentStatus']['action'] == 'connect'
+    assert rig.m._launcher_follow.button_generation is None
 
 
 @pytest.mark.parametrize('health', ['current', 'unchecked', 'failed', 'available'])

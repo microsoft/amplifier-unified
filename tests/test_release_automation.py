@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -375,7 +376,8 @@ def test_prepare_verifies_selected_client_instead_of_matching_host_version(
         preparation, monkeypatch, valid_component):
     root, notes = preparation
     (root / 'components').mkdir()
-    (root / 'components/web-client.source.json').write_text('{"fixture":true}')
+    (root / 'components/web-client.source.json').write_text(json.dumps({
+        'kind': 'amplifier-web-client-source', 'delivery': {'type': 'repository'}}))
     (root / 'tests/web').mkdir(parents=True)
     (root / 'tests/web/package.json').write_text('{}')
     (root / 'scripts').mkdir()
@@ -461,6 +463,54 @@ def test_automatic_publication_only_watches_the_dedicated_version_owner():
     resolution = next(step for step in workflow['jobs']['prepare']['steps'] if step.get('id') == 'release')
     assert resolution['env']['SELECTED_RELEASE_REVISION'] == '${{ inputs.release_revision }}'
     assert 'plan --revision "$SELECTED_RELEASE_REVISION"' in resolution['run']
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='Detached publisher runs on Ubuntu')
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('review_marker', [False, True])
+def test_detached_workflow_plan_keeps_trusted_review_policy(repository, tmp_path_factory,
+                                                           explicit, review_marker):
+    """Exercise the real workflow copy and CLI outside the source checkout."""
+    source = Path(__file__).parents[1]
+    workflow = yaml.load((source/'.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
+    step = next(row for row in workflow['jobs']['prepare']['steps'] if row.get('id') == 'release')
+    staging = '\n'.join(line for line in step['run'].splitlines() if line.startswith(('mkdir ', 'cp ')))
+    command = next(line for line in step['run'].splitlines() if ' plan --revision ' in line)
+    external = tmp_path_factory.mktemp('detached-publisher')
+    runner, remote, output = external/'runner temp', external/'origin.git', external/'github-output'
+    if review_marker:
+        (repository/'amplifier_web/review-source.json').write_text('{}')
+    # Poisoned target-side helpers prove imports come from the staged workflow,
+    # including when a selected historical source lacks its own policy helper.
+    (repository/'public_client_guard.py').write_text("raise AssertionError('wrong guard owner')\n")
+    (repository/'amplifier_web/review_mode.py').write_text("raise AssertionError('wrong policy owner')\n")
+    git(repository, 'add', '.'); git(repository, 'commit', '-m', 'detached target')
+    revision = git(repository, 'rev-parse', 'HEAD')
+    git(repository, 'clone', '--bare', str(repository), str(remote))
+    git(repository, 'remote', 'add', 'origin', remote.as_uri())
+    environment = {**os.environ, 'RUNNER_TEMP': str(runner), 'GITHUB_OUTPUT': str(output),
+                   'SELECTED_RELEASE_REVISION': revision if explicit else '',
+                   'GIT_ALLOW_PROTOCOL': 'file', 'PYTHONDONTWRITEBYTECODE': '1',
+                   'PATH': str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH']}
+    environment.pop('PYTHONPATH', None)
+    subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', staging], cwd=source,
+                   env=environment, check=True, capture_output=True, timeout=15)
+    assert (runner/'release-tools/amplifier_web/review_mode.py').read_bytes() == (
+        source/'amplifier_web/review_mode.py').read_bytes()
+    assert not (runner/'release-tools/amplifier_web/__init__.py').exists()
+    result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', command], cwd=repository,
+                            env=environment, capture_output=True, text=True, timeout=15)
+    if review_marker:
+        assert result.returncode != 0
+        assert 'Unpublished review source cannot enter the public release workflow' in result.stderr
+        assert not output.exists() and not result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {'version': '1.2.3', 'tag': 'v1.2.3',
+                                             'revision': revision, 'existing_tag': False}
+        assert f'revision={revision}\n' in output.read_text()
+    assert git(repository, 'status', '--porcelain') == ''
+    assert not (repository/'amplifier_web/release-source.json').exists()
 
 
 @pytest.mark.parametrize('annotated',[False,True])

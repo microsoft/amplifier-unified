@@ -126,7 +126,7 @@ class Worker:
         future = asyncio.get_running_loop().create_future()
         options = options or ["allow", "deny"]
         self.approvals[identity] = (future, options)
-        from amplifier_web.host.approvals import REQUEST_CONTEXT, REQUEST_SCOPE
+        from amplifier_web.host.approvals import REQUEST_CONTEXT, REQUEST_SCOPE, REQUIRE_HUMAN
         from amplifier_web.tool_approval_scope import PreparedToolApproval
         if REQUEST_CONTEXT.get() is not None:
             self.approval_contexts[identity] = REQUEST_CONTEXT.get()
@@ -134,6 +134,7 @@ class Worker:
         if type(scope) is PreparedToolApproval and scope.claim():
             self.approval_scopes[identity] = scope
         publish({"type": "approval.requested", "id": identity, "prompt": prompt, "options": options,
+                 **({"requiresHuman": True} if REQUIRE_HUMAN.get() else {}),
                  **({'toolScope': scope.fact} if identity in self.approval_scopes else {})})
         try:
             decision = await future
@@ -146,6 +147,18 @@ class Worker:
             self.approvals.pop(identity, None)
             self.approval_contexts.pop(identity, None)
             self.approval_scopes.pop(identity, None)
+
+    async def skills_bridge(self, coordinator, operation, args):
+        """Use startup provenance for discovery, then the full execution bridge."""
+        existing = coordinator.get_capability("web.app_access.bridge")
+        if existing is not None and args.get("method") != "authority":
+            return await existing(operation, args)
+        # During before_initialize no model runs and app_access cannot yet use
+        # self.session. The owning runtime pipe still authenticates this read.
+        # Family revocation persistence must also reach a retiring child's
+        # revision mirror without pretending that child's execution is live.
+        # This path publishes no grant or resource, only a monotonic witness.
+        return await self.bridge(operation, {**args, "_runtimeSessionId": coordinator.session_id})
 
     async def bridge(self, operation, args):
         from amplifier_web.performance_diagnostics import PhaseTiming, active_tool, TIMING_ENABLED
@@ -276,6 +289,8 @@ class Worker:
             raise
         finally:
             self.bridge_timings.pop(identity, None)
+            if operation == "mcp.skills":
+                publish({"op": "bridge.cancel" if cancelled or future.cancelled() or not future.done() else "bridge.received", "id": identity})
             if operation == 'capacity.admit' and args.get('waitForCapacity'):
                 # A local future can disappear while this process stays alive.
                 # Fence the exact host-side wait, including a reply in transit.
@@ -463,7 +478,15 @@ class Worker:
             # Neither approval nor generation identity is model-supplied.
             args = {key: value for key, value in args.items()
                     if key not in {"_coordinationApproval", "_generationId", "_configurationWait", "_workOrigin",
-                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId"}}
+                                   "_workDispatchGuarded", "_responseMode", "_childOrigin", "_runtimeOwnerId", "_mcpSkillAuthority"}}
+            if operation == "dispatch" and args.get("action") == "smartTools.readResource":
+                policy = coordinator.get_capability("mcp.skills_policy")
+                if policy is not None:
+                    request = args.get("args", {})
+                    recheck = await policy.guard_resource(request.get("id"), request.get("uri"))
+                    recheck()
+                    args["_mcpSkillAuthority"] = {"native": coordinator.session_id,
+                                                 "revision": policy.authority_revision}
             if assigned is None:
                 runtime = getattr(self, "runtime", None)
                 generation = getattr(runtime, "generation", None) or {}
@@ -1149,6 +1172,7 @@ class Worker:
                     execution_workspace=config.get("workingDirectory"), install_overrides=install_overrides,
                     owner_session_id=config.get("ownerSessionId"),
                     ephemeral_mcp_servers=config.get("ephemeralMcpServers"),
+                    mcp_skills_bridge=self.skills_bridge,
                     suspended_execution=suspended['envelope'] if pending(suspended) else None,
                     startup_timing=startup_timing)
             if qualified_overrides is not None:

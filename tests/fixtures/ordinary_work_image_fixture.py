@@ -7,6 +7,7 @@ public provider mount with a supplied offline client setup. All Work tools,
 hooks and agent declarations survive composition; no other tool is called.
 """
 import copy
+from collections import Counter
 import hashlib
 import json
 import os
@@ -43,6 +44,13 @@ WORK_AGENTS = {
     "context-intelligence:graph-analyst",
     "context-intelligence:session-navigator", "context-intelligence:server-data-ops",
 }
+
+
+def assert_work_loads(evidence, provider_module="provider-openai"):
+    """Assert every current participant once, not a stale pre-retirement count."""
+    expected = Counter(("loop-live", "context-managed", provider_module, *WORK_TOOLS, *WORK_HOOKS))
+    assert Counter(row["module"] for row in evidence["loads"]) == expected
+    assert all(row["mounted"] for row in evidence["loads"])
 
 REPOSITORIES = {
     "amplifier-bundle-work": "work", "amplifier-foundation": "foundation",
@@ -196,7 +204,7 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
             provider_setup(provider)
         graph = coordinator.get_capability("web.media.construction").graph
         evidence = graph.participants_evidence()
-        assert len(evidence["loads"]) == 23 and all(row["mounted"] for row in evidence["loads"])
+        assert_work_loads(evidence, provider_module)
         assert evidence["ready"] and all(row["completed"] for row in evidence["ready"])
         assert type(coordinator.get("context")).__name__ == "BoundaryContextManager"
         assert "computer" not in coordinator.get("tools") and "desktop" not in coordinator.get("tools")

@@ -315,7 +315,7 @@ spec = importlib.util.spec_from_file_location('copied_publisher', tools / 'relea
 publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
 assert publisher.complete_host_assets(root, dist, publisher.version_at(root), 'a' * 40) == []
-''', str(runner / 'release-tools'), str(ROOT), str(dist)],
+''', str(runner / 'release-tools/scripts'), str(ROOT), str(dist)],
         cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
@@ -333,8 +333,8 @@ def test_release_handoff_relocates_originals_and_refuses_missing_or_occupied_inp
     workspace.mkdir()
     runner = tmp_path / 'runner temp'
     runner.mkdir()
-    tools = runner / 'release-tools'
-    tools.mkdir()
+    tools = runner / 'release-tools/scripts'
+    tools.mkdir(parents=True)
     # Observe whether the actual workflow reaches verification; its receipt and
     # byte validation have separate tests below. No candidate code is executed.
     (tools / 'release_qualification.py').write_text(
@@ -2412,7 +2412,8 @@ def test_permissions_history_selection_comes_from_actual_source(permissions_chec
     assert python['tests/test_approval_feedback.py::test_overlapping_approval_retries_share_delivery_and_settle_waiter'] == 5
     assert sum(value for name, value in python.items() if name.startswith('tests/test_conversation_stop_status.py::')) == 42
     assert python['tests/test_conversation_stop_status.py::test_identifiers_are_nonempty_bounded_strings'] == 18
-    assert sum(python.values()) == 73
+    assert python['tests/test_host_approvals.py::test_explicit_human_consent_marker_is_request_local'] == 1
+    assert sum(python.values()) == 74
     node = module.node_selection(ROOT)
     assert set(node) == set(module.NODE_TESTS)
     assert {name: len(names) for name, names in node.items()} == {
@@ -3249,7 +3250,7 @@ def test_release_job_checks_the_windows_plan_after_its_download_and_before_publi
         " && needs.prepare.outputs.independent != 'true'"
     )
     assert steps[download]['with']['path'] == 'dist'
-    assert step['run'] == ('python "$RUNNER_TEMP/release-tools/release_qualification.py" verify-consumer '
+    assert step['run'] == ('python "$RUNNER_TEMP/release-tools/scripts/release_qualification.py" verify-consumer '
                            '--evidence "$RUNNER_TEMP/host-resolution" --candidate "$RELEASE_CANDIDATE" '
                            '--plan dist/windows-consumer-plan.json --receipts "$RUNNER_TEMP/qualification"')
     # A failed check must stop the run: nothing lets the publication start after it.

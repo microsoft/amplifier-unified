@@ -17,6 +17,7 @@ from .host.config import write_private
 from .updates import process
 from . import app_component_graph as components
 from . import app_release_artifacts as artifacts
+from . import review_mode
 
 REPOSITORY='microsoft/amplifier-unified'
 SOURCE='https://github.com/'+REPOSITORY
@@ -212,6 +213,11 @@ def install_requirement(revision,extras,artifact=None):
 
 def application_state():
     from .release_notes import history
+    if review_mode.active(__version__):
+        return {'id':'application','label':'Amplifier Unified','kind':'app',
+                'current':__version__,'repository':SOURCE,'channel':'unpublished-review',
+                'canInstall':False,'status':'unsupported','detail':review_mode.DETAIL,
+                'releaseNotes':history()}
     try:
         editable=bool(json.loads(metadata.distribution('amplifier-unified').read_text('direct_url.json') or '{}').get('dir_info',{}).get('editable'))
     except (metadata.PackageNotFoundError,ValueError,TypeError):
@@ -543,6 +549,8 @@ async def stage_native_application(manager):
 
 async def check(*, channel=None):
     """Resolve a single public channel recipe, without GitHub API or Git."""
+    if review_mode.active(__version__):
+        return application_state()
     from . import release_channels
     from .consumer_updates import current_delivery
     chosen = release_channels.channel(channel or release_channels.DEFAULT)
@@ -631,6 +639,7 @@ async def _require_composed_bootstrap(release, home):
 
 
 async def stage(manager, *, feature=None, request_id=None):
+    review_mode.require_public_host(__version__)
     from .app_features import selection
     selected = selection(manager, feature, request_id) if feature else None
     revision = selected['hostApp']['revision'] if selected else manager.service.state['updates'].get('application',{}).get('revision')
@@ -649,6 +658,7 @@ async def stage(manager, *, feature=None, request_id=None):
 
 
 async def _stage(manager, *, selected=None, extras):
+    review_mode.require_public_host(__version__)
     release=({'status':'update','revision':selected['hostApp']['revision'],
               'latest':selected['hostApp']['version'],'featureSelection':selected}
              if selected else manager.service.state['updates'].get('application',{}))
@@ -657,6 +667,7 @@ async def _stage(manager, *, selected=None, extras):
             raise ValueError(COMPOSED_BOOTSTRAP_WAIT)
         raise ValueError('This development preview is managed by its owner. Update its checkout and restart it to install a new app version.')
     if release.get('status')!='update':raise ValueError('Check for an application release first')
+    artifacts.stable_version(release.get('latest'))
     _require_channel(manager, release)
     revision=release['revision']
     if not re.fullmatch('[0-9a-f]{40}',revision):raise ValueError('Invalid release revision')
@@ -734,6 +745,7 @@ async def _stage(manager, *, selected=None, extras):
                      detail='Same app and existing components preserved. Waiting for idle guarded activation.')
 
 async def _stage_consumer(manager, release, extras):
+    review_mode.require_public_host(__version__)
     from . import consumer_updates
     from .application_generations import directory
     selection = release.get('consumerBundle')
@@ -790,11 +802,13 @@ async def _publish_staged(manager, release):
 
 
 async def activate(manager, *, force=None):
+    review_mode.require_public_host(__version__)
     async with manager.service.runtime_lifecycle():
         await _activate_serialized(manager, force=force)
 
 
 async def _activate_serialized(manager, *, force=None):
+    review_mode.require_public_host(__version__)
     if force is not None:
         from .update_restart import require, RestartRejected
         require(manager, force)
@@ -945,8 +959,13 @@ async def installed_target():
     return uv,str(public_launcher),python,previous
 
 async def _activate(manager, *, force=None, holds=None):
+    review_mode.require_public_host(__version__)
     release=manager.service.state['updates'].get('pendingApp')
     if not release:return
+    try:
+        artifacts.stable_version(release.get('latest'))
+    except ValueError:
+        raise ValueError('App release must pass stable-version validation before activation') from None
     release = copy.deepcopy(release)
     _require_channel(manager, release)
     await _require_composed_bootstrap(release, manager.home)
@@ -1008,6 +1027,7 @@ async def _activate(manager, *, force=None, holds=None):
         raise ValueError('App release must pass isolated validation before activation') from None
     if not isinstance(validated,dict) or validated.get('revision')!=revision:
         raise ValueError('App release must pass isolated validation before activation')
+    artifacts.stable_version(validated.get('version'))
     from . import consumer_updates
     consumer = (consumer_updates.selected_runtime(folder, validated)
                 if 'consumerBundle' in validated else None)

@@ -75,9 +75,10 @@ The UI, `window.amplifier`, and agent `app_control` use the same actions:
   Receipt IDs remain valid after the recent-operation list rolls
   over, until configured result retention removes them. Agent action responses are
   compact receipts; read full app state separately when needed.
-- The legacy `smartTools.result {operationId}` action still exposes a receipt at
-  `/smartTools/inspectedOperation` for older clients. That shared slot and indices in
-  `/smartTools/operations` are not stable identities for parallel agent reads.
+- Migration: the superseded `smartTools.result` action has been removed. Use
+  `smartTools.readResult {operationId}` instead; it does not mutate a shared
+  inspection slot. Existing saved inspection/history data remains retained.
+  Indices in `/smartTools/operations` are not stable identities for parallel reads.
 - `smartTools.appCall` is scoped to the current canvas's server and granted tool names.
   Agent callers still obey model visibility; views obey app visibility.
 - `smartTools.context` records bounded view context. It is observation, not an instruction
@@ -246,7 +247,10 @@ against the selected immutable published revision, not automatically per release
 
 ## Supported protocol profile
 
-Uses the official Python MCP SDK and official MCP Apps `AppBridge`, not a new protocol.
+Uses the shared client in `amplifier-module-tool-mcp` over the official Python
+MCP SDK, and the official MCP Apps `AppBridge`, not a new protocol. The module
+owns transport lifetime, pagination, bounded offline schema validation and
+no-replay dispatch; Unified owns configuration, account checks and presentation.
 The client advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`.
 Tools advertise `_meta.ui.resourceUri`; the host reads the corresponding `ui://`
 resource. UI permission/CSP requests are read from the resource's metadata.
@@ -254,7 +258,10 @@ resource. UI permission/CSP requests are read from the resource's metadata.
 This initial host profile supports:
 
 - Local stdio and remote Streamable HTTP MCP servers with typed discovery, calls and UI resource reads.
-- SDK OAuth authorization-code flow with PKCE, resource/issuer validation and token refresh; see [connector lifecycle](CONNECTORS.md).
+- SDK OAuth authorization-code flow with PKCE, resource/issuer validation and
+  token refresh, using configured client metadata or issuer-bound registered
+  clients; existing saved credentials remain usable. New dynamic client
+  registration is disabled; see [connector lifecycle](CONNECTORS.md).
 - Legacy tool-list notifications and modern SDK `subscriptions/listen` invalidate cached definitions.
 - Self-contained MCP App HTML; scripts/styles are inline, images/media are embedded,
   and nested generated previews may use isolated blob frames.
@@ -270,15 +277,56 @@ This initial host profile supports:
 - User-clicked downloads from tool views. Other device permissions and network/asset
   domains are denied and the granted sandbox profile is advertised to the view.
 
-Legacy SSE transports, host sampling, elicitation, MCP Tasks,
-resource subscriptions, and external UI asset/network grants are not implemented.
-A server's native operation handle is not claimed to be an MCP Task. Model costs
+Modern forms/URL elicitation, MCP Tasks, resource subscriptions and Events are
+available only where the server advertises the corresponding capability.
+Legacy SSE transports, host sampling, webhook reception and external UI
+asset/network grants are not implemented.
+A server's unrelated native operation handle is not claimed to be an MCP Task. Model costs
 remain server-provided data; missing usage is unknown, not zero, and is not rolled
 into chat spending as if independently metered by Unified.
 
 The installer executes a package build only on an explicit install action. Connecting
 executes a configured local process or contacts the configured remote endpoint. The app scopes iframe access; it is not an OS sandbox
 for installed code. Tool metadata and rendered content remain untrusted data.
+
+## Configure the MCP App sandbox
+
+MCP App views require an explicitly configured separate origin. Upgrading does
+not invent a hostname, change DNS or grant certificate trust: existing views
+refuse to open until this setup is complete. Ordinary tool calls remain usable.
+The same-origin `/api/canvas/{identity}/document` route refuses MCP App documents.
+
+In the installation's `config/server.yaml`, add `mcp_sandbox` alongside the
+existing server settings, then use the normal service restart:
+
+```yaml
+mcp_sandbox:
+  origin: https://mcp-apps.example.test:8942
+  bind: [127.0.0.1]
+  port: 8942
+  tls: true
+```
+
+Replace the example hostname with a dedicated name you control and can resolve
+from every client device. It must not be a main app hostname on another port,
+`localhost`, `127.0.0.1` or `::1`. `tls: true` uses the app's configured certificate
+and key; that certificate must also cover the sandbox hostname and be trusted
+by each client. A non-loopback listener requires TLS. An HTTPS app always needs
+an HTTPS sandbox origin. For a TLS-terminating reverse proxy, a dedicated HTTPS
+origin may forward only to this loopback sandbox listener with `tls: false`;
+preserve its configured Host, do not forward app authentication, and do not
+expose the main app's API at that origin.
+
+For local HTTP-only development, a distinct name such as
+`http://mcp-apps.localhost:8942`, loopback binding and `tls: false` is allowed.
+It is not a remote-device deployment or a TLS bypass for an HTTPS app.
+
+Verify `/sandbox.html` and its proxy asset at the configured origin with normal
+TLS validation, then open an MCP App from the authenticated main app. The
+sandbox has no sign-in, app API, credential store or CORS routes. Its effective
+profile denies external network domains and device permissions; a server's
+requested CSP is not an approved grant. A missing DNS route, certificate or
+listener is a setup failure, not permission to restore same-origin rendering.
 
 ## Validation
 

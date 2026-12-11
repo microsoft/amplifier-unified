@@ -76,6 +76,8 @@ def command(*args, root=None):
 
 
 def identity(root):
+    from public_client_guard import source
+    source(root)
     # Check actual checkout bytes, not just an unchanged HEAD label. In
     # particular, git diff alone would miss new generated/untracked assets.
     command('git', 'diff', '--exit-code', 'HEAD', '--', root=root)
@@ -105,6 +107,8 @@ def identity(root):
 
 
 def create(root, env, test_scope):
+    from public_client_guard import source
+    source(root)
     if test_scope not in {'full', 'release-smoke'}:
         raise ValueError('Unknown frontend test scope')
     event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())

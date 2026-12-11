@@ -1,7 +1,9 @@
 # MCP connection and account lifecycle
 
 Smart Tools remains the registration, installation and operation-receipt authority.
-This extension uses the official Python MCP client, transports and OAuth provider.
+The module-owned shared client wraps the official Python MCP client, transports
+and OAuth provider. Unified supplies configuration, account policy and private
+storage rather than another transport or OAuth implementation.
 It adds no connector catalog, brand adapters, scheduler, tool execution bypass or
 automatic model-context injection. Provider configuration remains with the existing
 provider stack; it is not copied into tool connections.
@@ -20,12 +22,23 @@ operation receipts. A variable referenced by `Authorization` must contain the fu
 header value, including its scheme. Protocol-controlled headers and cookies cannot
 be overridden. No unrelated environment credentials are forwarded.
 
-Choose `auth: "oauth"` for a remote server supporting MCP OAuth discovery and client
-registration. Choose `auth: "environment"` for documented credential headers or a
-server requiring no authentication. The host does not implement its own OAuth
-exchange or guess brand-specific endpoints. Servers without supported discovery or
-registration need their documented header configuration; pre-registered client IDs,
-enterprise assertion grants and legacy SSE are not exposed by this profile.
+Choose `auth: "oauth"` for a remote server supporting MCP OAuth discovery.
+Configure `oauth.clientMetadataUrl` with the service's HTTPS client metadata
+document, or `oauth.issuer` and `oauth.clientId` for a pre-registered client.
+Confidential clients additionally use `oauth.clientSecretEnv`, the name of a host
+environment variable, never the secret value. The shared helper binds that client
+to the discovered issuer and uses `client_secret_basic` when a secret is supplied.
+Choose `auth: "environment"` for documented credential headers or an unauthenticated
+server. The host does not implement its own OAuth exchange or guess endpoints.
+
+**Migration:** new automatic dynamic client registration is disabled. Existing
+saved clients, tokens, absolute expiry and discovery metadata retain their exact
+configuration-bound storage and remain usable; no migration deletes or rewrites
+them. An unchanged save does not add an `oauth` field or change the credential path.
+Missing modern setup produces an actionable sign-in message. Omit `oauth` to
+preserve configured setup; `{}` clears it deliberately. Changing client setup,
+like changing an endpoint, invalidates that connection's previous local credentials.
+Enterprise assertion grants and legacy SSE remain outside this profile.
 
 ## Shared actions
 
@@ -94,11 +107,11 @@ Credentials are stored with the existing atomic private-file writer under
 the exact connection configuration and never published in app state. They are local
 private files, not OS-keychain encryption; normal private app backups include them.
 Endpoint, executable or authorization configuration changes and removal cancel pending login and discard previous local
-credentials; a display-name change preserves them. The SDK owns protocol discovery, registration, authorization, refresh,
-PKCE, issuer checks and resource validation. With tested MCP 2.2.0, the host also
-persists/restores SDK discovery context and absolute expiry: TokenStorage alone does
-not preserve those fields across a restart. This prevents extending a token's lifetime
-or guessing a different authorization server's refresh endpoint after restart.
+credentials; a display-name change preserves them. The SDK owns discovery,
+authorization, refresh, PKCE, issuer checks and resource validation. Shared-client
+helpers snapshot and restore SDK discovery context and absolute expiry through
+the host's existing private storage, without a second OAuth flow. This prevents
+extending a token's lifetime or guessing a different refresh endpoint after restart.
 
 The production CLI access logger omits URL queries and Referer values, including
 callback codes. Reverse proxies must apply their own equivalent log policy. Callback
@@ -115,18 +128,29 @@ replaces the preceding selection in browser state. Retained operation receipts u
 the existing bounded artifact/paging store. Model-visible discovery excludes app-only
 tools; existing call visibility and JSON Schema validation still apply.
 
-Every refresh gets a new catalog revision. Legacy notifications and modern SDK
+Changed or invalidated discovery gets a new catalog revision; an identical
+explicit refresh preserves the revision and already loaded schemas. Notifications and modern SDK
 subscriptions invalidate loaded schemas without fetching new ones. Reconnect and
 reconfiguration do likewise. Calls with a stale revision fail before dispatch; the
-transport checks the catalog epoch again after earlier queued work finishes. Updated
+transport checks the catalog epoch again after earlier queued work finishes.
+Server `ttlMs` and the shared client's bounded default lifetime limit cached
+definitions. Expiry revalidates discovery before the one tool send; changed
+definitions require explicit refresh, never automatic adoption or a tool retry.
+Zero-TTL discovery is revalidated for each call rather than making calls impossible. Updated
 MCP App views bind their catalog revision as well as their connection configuration.
 Without advertised changes, the host cannot know that a remote server silently changed
 its schema; explicit refresh/reconnect re-lists it. Old direct calls without a revision
 remain compatible but use the current canonical schema, never a stale catalog.
 
-The SDK request owner retains its serial queue and transport lifetime. Cancellation
-or timeout closes the client and records interruption/unconfirmed outcome. It is not
-proof that a remote mutation stopped or rolled back. Queued work is never replayed.
+The shared MCP owner distinguishes interactive invocations from its serial request
+queue. Ordinary Smart Tool commands use interactive invocations: cancelling one
+records interruption without closing the shared connection or cancelling unrelated
+work. A deadline records an unconfirmed outcome. Neither replays the invocation.
+For the serial `request()` path, cancellation or timeout after dispatch closes the
+transport; cancellation while still queued removes that request without closing
+the connection. Neither policy proves that a remote mutation stopped or rolled
+back. A ready connection describes transport availability, not the interrupted
+operation's outcome. Disconnect and reconnect do not replay prior work.
 
 ## Executable acceptance
 

@@ -63,6 +63,29 @@ async def test_context_wrapper_never_invents_connected_transport():
         await child.request_approval('Disconnected')
 
 
+async def test_explicit_human_consent_marker_is_request_local(monkeypatch):
+    from amplifier_web import runtime_worker
+    events = []
+    monkeypatch.setattr(runtime_worker, "publish", events.append)
+    worker = Worker()
+    approvals = Approvals(None, worker.ask)
+    first = asyncio.create_task(approvals.request_approval("MCP skill", require_human=True))
+    second = asyncio.create_task(approvals.request_approval("Ordinary tool"))
+    try:
+        await asyncio.sleep(0)
+        requests = [event for event in events if event.get("type") == "approval.requested"]
+        assert next(row for row in requests if row["prompt"] == "MCP skill")["requiresHuman"] is True
+        assert "requiresHuman" not in next(row for row in requests if row["prompt"] == "Ordinary tool")
+        for request in requests:
+            await worker.command({"op": "approval", "id": "answer-" + request["id"],
+                                  "approval_id": request["id"], "decision": "deny"})
+        assert await first == await second == "deny"
+    finally:
+        first.cancel()
+        second.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+
 async def test_typed_request_keeps_note_and_never_remembers():
     ask = AsyncMock(return_value=ApprovalDecision('deny', 'Use a temporary copy.'))
     request = SimpleNamespace(tool_name='computer', action='type', details={}, timeout=2)

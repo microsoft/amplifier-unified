@@ -815,6 +815,13 @@ class Children:
                 assignment, install_access = capture_access(child_assignment(native_record.get('assignment')))
             else:
                 assignment, install_access = capture_access()
+        skills_parent = parent.coordinator.get_capability("web.mcp_skills.installer")
+        from .mcp_skills import inherits_context
+        session_metadata = copy.deepcopy(session_metadata or {})
+        context_inherited = inherits_context(
+            skills_parent, parent_messages, session_metadata, resumed=resumed)
+        session_metadata["context_inherited"] = context_inherited
+        skills_installer = skills_parent.child(inherit=context_inherited) if skills_parent else None
         from amplifier_foundation import Bundle, ProviderPreference, apply_provider_preferences_with_resolution
         from amplifier_core import HookResult
         if identity in self.rows and self.rows[identity].get("_computerCleanup") is not None:
@@ -1012,7 +1019,8 @@ class Children:
             initialization = initialization_hooks(isolation=isolation, decision_accounts=decision_accounts,
                                                   routing=routing, retain=retain_child,
                                                   providers=child_prepared.mount_plan.get("providers", []),
-                                                  hooks=child_prepared.mount_plan.get("hooks", []))
+                                                  hooks=child_prepared.mount_plan.get("hooks", []),
+                                                  mcp_skills=skills_installer.install if skills_installer else None)
             from ..module_failures import ConfiguredModuleError, safe_failures
             load_failures = []
             remove_failure_hook = None

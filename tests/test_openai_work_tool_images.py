@@ -208,7 +208,7 @@ async def test_actual_openai_work_first_read_ack_deleted_source_warm_cold(tmp_pa
         assert all(not SDKRead.pixels(body) for _, body in cold.wire[start:])
         assert "Image unavailable" in json.dumps(cold.wire[start:])
         bridge = resumed.coordinator.get_capability("web.media.construction").bridge
-        resumed.config["agents"]["computer-use:computer-operator"]["provider_preferences"] = [
+        resumed.config["agents"]["context-intelligence:graph-analyst"]["provider_preferences"] = [
             {"provider": "openai", "model": "latest"}]
         assert not bridge.validate_receipt(bridge.graph_receipt)  # Whole-config F witness still fences it.
     finally:
@@ -460,7 +460,7 @@ async def test_work_media_graph_refuses_changed_agent_configuration(tmp_path, mo
         await session.execute("Seal the ordinary Work construction")
         bridge = session.coordinator.get_capability("web.media.construction").bridge
         assert bridge.validate_receipt(bridge.graph_receipt)
-        session.config["agents"]["computer-use:computer-operator"][field] = value
+        session.config["agents"]["context-intelligence:graph-analyst"][field] = value
         assert not bridge.validate_receipt(bridge.graph_receipt)
         # Invalid construction is terminal; restoring dictionaries must not be
         # used to resurrect the original receipt for later image sends.
