@@ -1886,9 +1886,10 @@ class Management:
                         self.service.state['updates'].update(phase='activating',
                             detail='Repairing runtime dependencies…')
                         self.service._publish_changes(globals={'updates'})
-                    from .updates import process
+                    from .updates import active_release, process
                     from .runtime import RuntimeManager
-                    command=RuntimeManager()._command()
+                    command=RuntimeManager()._command(
+                        active_release(self.service.data_dir).get('current'), home=self.service.data_dir)
                     project=RuntimeManager.project_path(command)
                     await process(command[0],'sync',*(('--locked',) if '--locked' in command else ()),
                                   '--project',project,'--python','3.13','--reinstall',timeout=900)
