@@ -1,6 +1,7 @@
 """Fixed runtime-isolation integration through the qualified hosted lifecycle."""
 import asyncio
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -13,33 +14,23 @@ import tarfile
 
 import pytest
 
-from test_gemini_media_dtu_native import run_in_independent_prepared_guest
-
 pytestmark = pytest.mark.skipif(os.environ.get('CHECK_SUITE') != 'runtime-isolation-native',
                                reason='Manual runtime-isolation-native owns this hosted guest')
 
 
 async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
-    retired = await run_in_independent_prepared_guest(monkeypatch, name='runtime-isolation',
-        probe='python tests/fixtures/runtime_isolation_dtu_probe.py', portable_handoff=True)
-    # No overlap: even a successful export cannot start native work until the
-    # original guest admission/remove/absence/dependency owners all settled.
-    assert retired['cleanupComplete'] and retired['absence']['observation']['absenceConfirmed']
-    assert not retired['finalOwner'].get('pendingRequest')
-    from native_cleanup_fixture import require_absent
-    require_absent(retired['dependencyAfter'])
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     output = Path(os.environ['CLEANUP_NATIVE_OUTPUT']).resolve()
     source = Path(os.environ['NATIVE_SOURCE_ROOT']).resolve()
-    inputs = root / 'portable-native-inputs'
-    comparison = import_portable(retired['portableArchive'], inputs)
+    comparison, retired, inputs = reused_portable(root, output, source)
     assert comparison['buildPassed'] is True
     assert comparison['native'] == 'unrun'
     preflight = json.loads((root / 'native-namespace-preflight.json').read_bytes())
     assert preflight['passed'] and preflight['uid'] == os.getuid()
     args = [sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
         '--hosted-inputs', str(inputs), '--hosted-root', str(root / 'native-final'),
-        '--retirement', str(output / 'runtime-isolation-guest.json'),
+        '--retirement', str(output / 'original/runtime-isolation-guest.json'),
+        '--harness-source-witness', str(output / 'reuse-delivery.json'),
         '--output', str(output / 'hosted-native-result.json')]
     try:
         with (output / 'hosted-native.log').open('x') as log:
@@ -62,12 +53,55 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
                     shutil.copyfile(path, evidence / path.name)
             export_native_receipts(native_root, evidence)
         for name in ('native-namespace-preflight.json', 'native-namespace-proof.json'):
-            shutil.copyfile(root / name, evidence / name)
+            if (root / name).is_file():
+                shutil.copyfile(root / name, evidence / name)
     native = json.loads((output / 'hosted-native-result.json').read_bytes())
     assert code == 0 and native['passed'], native
+    assert native['scope'] == 'startup-diagnostic' and native['fullQualification'] is False
     assert not list(evidence.rglob('*-custody.json')), 'UNKNOWN descendant custody prevents qualification'
+    exported = json.loads((evidence / 'receipt-export.json').read_bytes())
+    assert not any(name.endswith('-custody.json') for name in exported['files']), 'UNKNOWN descendant custody in receipt TAR'
     # A native pass does not erase source-test failure/skip evidence.
     assert comparison['passed'] and retired['passed'], comparison
+
+
+def reused_portable(root, output, source):
+    """Original retirement is a reuse witness, not a DTU on this allocation."""
+    contract = json.loads((source / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())
+    reuse = contract['nativeReuse']
+    original = Path(os.environ['RUNNER_TEMP']).resolve() / 'runtime-isolation-original'
+    raw = (output / 'original/runtime-isolation-guest.json').read_bytes()
+    assert {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)} == reuse['files']['runtime-isolation-guest.json']
+    retired = json.loads(raw)
+    assert retired['cleanupComplete'] and retired['absence']['observation']['absenceConfirmed']
+    assert retired['absence']['observation']['admissionSettled']
+    owner = retired['finalOwner']
+    assert not owner.get('pendingRequest') and owner['status'] == 'retired' and owner['environmentState'] == 'removed'
+    assert owner['preparationCleanup']['complete'] and owner['guestRemoval']['retention']['verified']
+    assert owner['guestRemovalBinding']['snapshot']['source_head'] == reuse['applicationRevision']
+    from native_cleanup_fixture import require_absent
+    require_absent(retired['dependencyAfter'])
+    artifact = retired['portableArchive']
+    assert {k: artifact[k] for k in ('sha256', 'size')} == reuse['files']['runtime-isolation-artifacts.tar']
+    archived, = [r for r in owner['guestRemoval']['archives'] if r['source'] == '/artifacts']
+    assert archived['verified'] and archived['sha256'] == artifact['sha256'] and archived['bytes'] == artifact['size']
+    inputs = root / 'portable-native-inputs'
+    comparison = import_portable({**artifact, 'path': str(original / 'runtime-isolation-artifacts.tar')}, inputs,
+                                 comparison_output=output / 'original/comparison.json')
+    handoff_raw = (inputs / 'handoff.json').read_bytes()
+    assert hashlib.sha256(handoff_raw).hexdigest() == reuse['handoffSha256']
+    handoff = json.loads(handoff_raw)
+    expected = {k: v for k, v in contract.items() if k != 'nativeReuse'}
+    assert handoff['authored'] == {**expected, 'candidate': reuse['applicationRevision']}
+    assert handoff['candidate'] == handoff['applications']['candidate']['revision'] == reuse['applicationRevision']
+    assert handoff['applications']['baseline']['revision'] == contract['baseline']
+    candidate = handoff['applications']['candidate']['wheel']
+    assert handoff['files'][candidate] == reuse['files']['dist/' + Path(candidate).name]
+    assert comparison['passed'] and comparison['buildPassed'] and retired['passed']
+    # Preserve all original member bytes and labels. The separate current
+    # witness is the only new harness binding; it is not app qualification.
+    shutil.copyfile(inputs / 'handoff.json', output / 'original/handoff.json')
+    return comparison, retired, inputs
 
 
 async def cancel_hosted(process, receipt):
@@ -95,7 +129,7 @@ async def cancel_hosted(process, receipt):
 
 
 def export_native_receipts(root, destination):
-    """Evidence-only copies at exact relative paths; never copy a home or venv."""
+    """Finite evidence TAR keeps dot-directory receipts through artifact upload."""
     allowed = (
         'runtime-installed.json', 'runtime.toml', 'runtime.lock', 'runtime-project.json',
         'profiles-qualified.json', 'validated.json', 'runtime-base.toml', 'runtime-sources.json',
@@ -132,6 +166,8 @@ def export_native_receipts(root, destination):
     rows, missing, total = {}, [], 0
     export = {'schema': 1, 'complete': False, 'files': rows, 'missing': missing,
               'meaning': 'original receipt bytes only; qualified homes/interpreters remain at final runner paths'}
+    archive_path = destination / 'receipts.tar'
+    archive = tarfile.open(archive_path, 'x')
     try:
         for path in dict.fromkeys(candidates):
             relative = path.relative_to(root).as_posix()
@@ -148,11 +184,9 @@ def export_native_receipts(root, destination):
             original = expected.get(str(path))
             if original is not None:
                 assert facts == original, 'Original OLD receipt changed before evidence export'
-            target = destination / 'receipts' / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            assert not target.exists()
-            target.write_bytes(raw)
-            assert hashlib.sha256(target.read_bytes()).hexdigest() == facts['sha256']
+            member = tarfile.TarInfo(relative)
+            member.size, member.mode = len(raw), 0o600
+            archive.addfile(member, io.BytesIO(raw))
             assert path.read_bytes() == raw, 'Source receipt changed while exporting'
             rows[relative] = {**facts, 'originalSnapshotMatched': original is not None}
         # Missing optional/early-failure records are named, never fabricated.
@@ -162,13 +196,24 @@ def export_native_receipts(root, destination):
             assert all(f'home/updates/releases/{generation}/{name}' in rows
                        for generation in generations for name in required)
             assert all('collector/' + name in rows for name in ('pyproject.toml', 'uv.lock', 'resolution.json'))
+        archive.close()
+        with tarfile.open(archive_path) as saved:
+            assert set(saved.getnames()) == set(rows)
+            for member in saved.getmembers():
+                raw = saved.extractfile(member).read()
+                assert rows[member.name]['size'] == len(raw)
+                assert rows[member.name]['sha256'] == hashlib.sha256(raw).hexdigest()
         export['complete'] = True
     finally:
+        archive.close()
+        with archive_path.open('rb') as stream:
+            export['archive'] = {'name': archive_path.name, 'size': archive_path.stat().st_size,
+                                 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
         export['bytes'] = total
         (destination / 'receipt-export.json').write_text(json.dumps(export, sort_keys=True, indent=2) + '\n')
 
 
-def import_portable(artifact, destination):
+def import_portable(artifact, destination, *, comparison_output=None):
     """Extract only an exact finite portable handoff, never a saved runtime home."""
     archive = Path(artifact['path'])
     with archive.open('rb') as stream:
@@ -178,7 +223,10 @@ def import_portable(artifact, destination):
         members = source.getmembers()
         comparisons = [m for m in members if m.isfile() and m.name.endswith('/comparison.json')]
         assert len(comparisons) == 1 and comparisons[0].size < 1024**2
-        comparison = json.load(source.extractfile(comparisons[0]))
+        comparison_raw = source.extractfile(comparisons[0]).read()
+        comparison = json.loads(comparison_raw)
+        if comparison_output is not None:
+            comparison_output.write_bytes(comparison_raw)
         manifests = [m for m in members if m.isfile() and m.name.endswith('/native-handoff/handoff.json')]
         assert len(manifests) == 1 and manifests[0].size < 16 * 1024**2
         manifest = manifests[0]

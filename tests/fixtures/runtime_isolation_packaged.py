@@ -59,6 +59,45 @@ def failure_chain(error):
     return result
 
 
+def observe_runtime(manager, home, report, processes, kind, data):
+    """Observe an existing owner's row before startup cleanup removes it."""
+    row = manager.workers.get(data.get("sessionId"))
+    if row is not None:
+        process = row["process"]
+        if process not in processes:
+            processes.append(process)
+        if kind == "runtime.ended":
+            report.setdefault("workerSettlements", []).append({
+                "sessionId": data["sessionId"], "runtimeOwnerId": data.get("runtimeOwnerId"),
+                "pid": process.pid, "returncode": process.returncode,
+                "reason": data.get("reason"), "backgroundCallIds": data.get("backgroundCallIds"),
+            })
+    name = data.get("diagnosticReceipt")
+    if kind == "runtime.error" and isinstance(name, str) and Path(name).name == name:
+        path = home / "logs/workers" / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 256000,
+                "Original startup diagnostic is unavailable or oversized")
+        raw = path.read_bytes()
+        report.setdefault("startupDiagnostics", []).append({
+            "name": name, "sessionId": data["sessionId"], "startupAttemptId": data.get("startupAttemptId"),
+            "sha256": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8"),
+        })
+
+
+def unchanged_snapshot(folder, before, report, label):
+    """Retain exact differences before failing a preservation assertion."""
+    after = snapshot(folder)
+    if after != before:
+        report.setdefault("inventoryDifferences", {})[label] = {
+            "root": str(folder),
+            "added": {key: after[key] for key in after.keys() - before.keys()},
+            "removed": {key: before[key] for key in before.keys() - after.keys()},
+            "changed": {key: {"before": before[key], "after": after[key]}
+                        for key in before.keys() & after.keys() if before[key] != after[key]},
+        }
+    require(after == before, label + " changed")
+
+
 def provenance_summary(observed, runtime):
     """Keep bounded mount identity/current-file evidence even on an assertion."""
     def relative(origin):
@@ -243,7 +282,7 @@ def run_async_owned(coroutine):
     return asyncio.run(run())
 
 
-def hosted_inputs(folder, root, retirement, report):
+def hosted_inputs(folder, root, retirement, report, harness_witness=None):
     """Stage only after guest teardown, then prepare at the FINAL native paths."""
     hosted_only()
     retired = json.loads(retirement.read_bytes())
@@ -271,7 +310,23 @@ def hosted_inputs(folder, root, retirement, report):
             require(hashlib.file_digest(stream, "sha256").hexdigest() == expected["sha256"]
                     and path.stat().st_size == expected["size"], "Portable input changed")
     source = Path(__file__).resolve().parents[2]
-    for name, expected in handoff["harness"].items():
+    harness = handoff["harness"]
+    purpose = "qualification"
+    if harness_witness is not None:
+        witness = json.loads(harness_witness.read_bytes())
+        require(witness["schema"] == 1 and witness["kind"] == "native-only-portable-reuse"
+                and witness["newDtuCreated"] is False and witness["originalNativePassed"] is False
+                and witness["applicationRevision"] == handoff["candidate"]
+                and witness["original"]["handoffSha256"] ==
+                    hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest()
+                and witness["sourceProof"]["wheelPayloadMembers"] > 1000,
+                "Current harness witness does not join the original app")
+        require(set(witness["harness"]) == set(harness), "Harness paths changed")
+        harness = witness["harness"]
+        purpose = witness["original"]["purpose"]
+        require(purpose == "startup-diagnostic", "Unqualified reuse scope")
+        report["harnessWitness"] = witness
+    for name, expected in harness.items():
         require(hashlib.sha256((source / name).read_bytes()).hexdigest() == expected, "Transferred harness differs")
     root.mkdir(mode=0o700)
     for name in ("home", "tmp", "shared", "user-home"):
@@ -333,7 +388,7 @@ Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
     descriptor = root / "native-inputs.json"
     write_result(descriptor, {"payloads": payloads, "authored": handoff["authored"],
         "collector": str(python), "collectorProject": str(collector), "portableInputs": str(folder),
-        "newGraph": handoff["newGraph"], "wheels": handoff["wheels"]})
+        "newGraph": handoff["newGraph"], "wheels": handoff["wheels"], "purpose": purpose})
     original = os.readlink("/proc/self/ns/net")
     command = namespace_command([str(python), "-B", "-I", str(Path(__file__).resolve()),
         "--controller", str(descriptor), "--host-namespace", original,
@@ -360,7 +415,8 @@ Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
     report["nativeResult"] = native
     require(native["passed"] and native["inferenceClosed"], "Native proof/cleanup incomplete")
     require(not list(root.rglob("*-custody.json")), "An abnormal child retains UNKNOWN custody")
-    report.update(passed=True, native="passed", workersExited=True)
+    report.update(passed=True, native="passed", workersExited=True, scope=purpose,
+                  fullQualification=purpose == "qualification")
 
 
 async def prepare_old(descriptor, report):
@@ -614,6 +670,7 @@ async def worker_case(descriptor, label, report, *, pause=False, remount=False):
     manager.app_bridge = app.app_bridge
     events, processes = [], []
     async def emit(kind, data):
+        observe_runtime(manager, home, report, processes, kind, data)
         events.append({"type": kind, **data})
         await app.on_runtime_event(kind, data)
     try:
@@ -633,7 +690,9 @@ async def worker_case(descriptor, label, report, *, pause=False, remount=False):
         # placement-only preserve_configuration flag requires a placement guard
         # and is not a substitute for pause authority.
         await manager.start(session, emit)
-        row = manager.workers[session["id"]]; processes.append(row["process"])
+        row = manager.workers[session["id"]]
+        if row["process"] not in processes:
+            processes.append(row["process"])
         observed = await manager.provenance(session["id"], [
             "amplifier_module_provider_openai", "amplifier_module_provider_gemini"])
         report["provenance"] = observed  # Save raw mounted/current-file evidence, including false byte attestation.
@@ -856,6 +915,7 @@ async def cold_skill_case(descriptor, host_namespace, report):
     manager.app_bridge = app.app_bridge
     events, processes = [], []
     async def emit(kind, data):
+        observe_runtime(manager, home, report, processes, kind, data)
         events.append({"type": kind, **data})
         await app.on_runtime_event(kind, data)
     try:
@@ -864,7 +924,9 @@ async def cold_skill_case(descriptor, host_namespace, report):
         session = app._session()
         require(not store.exists(), "A pre-start action warmed the cold skill store")
         await manager.start(session, emit)
-        row = manager.workers[session["id"]]; processes.append(row["process"])
+        row = manager.workers[session["id"]]
+        if row["process"] not in processes:
+            processes.append(row["process"])
         require(row["generation"] is None and row["source_generation"] is None
                 and row["channel_runtime"] == runtime.sha256, "Cold skill fell back to OLD")
         binding = row["execution_runtime"]
@@ -960,7 +1022,7 @@ async def cold_skill_case(descriptor, host_namespace, report):
             require((Path(old["shared"]) / "settings.yaml").read_bytes() == old_settings
                     and (shared / "settings.yaml").read_bytes() == settings_before, "Cold skill changed settings")
             for path, original in old["receipts"].items():
-                require(snapshot(Path(path)) == original, "Cold skill changed OLD receipts")
+                unchanged_snapshot(Path(path), original, report, "Cold skill OLD receipts")
             for path, original in old["projects"].items():
                 require(snapshot(Path(path)) == original, "Cold skill changed OLD project/provider bytes")
             report["payloadAndOldReceiptsUnchanged"] = True
@@ -1016,6 +1078,7 @@ async def negative_case(descriptor, case, report):
     manager.app_bridge = app.app_bridge
     events, processes = [], []
     async def emit(kind, data):
+        observe_runtime(manager, home, report, processes, kind, data)
         events.append({"type": kind, **data})
         await app.on_runtime_event(kind, data)
     try:
@@ -1059,10 +1122,32 @@ async def negative_case(descriptor, case, report):
                         "exception": "SourceResolutionDenied", "diagnostic": diagnostic.name,
                         "sha256": hashlib.sha256(raw.encode()).hexdigest()}
                 else:
-                    require("tool-unknown-completezip" in raw and "SourceResolutionDenied" in raw
-                            and ("Source is outside the selected extension content" in raw
-                                 or "Source is not included in the selected release" in raw),
+                    # Admission intentionally omits source/module strings from
+                    # its fixed error text. Join the authored injected identity
+                    # and startup attempt to the positive original failure
+                    # type, reason and admission frames instead.
+                    record = json.loads(raw.splitlines()[0])
+                    failure = json.loads(record["failure"])
+                    injected = settings["config"]["tools"][0]
+                    require(record["sessionId"] == session["id"]
+                            and failure["errorType"] == "SourceResolutionDenied"
+                            and failure["message"] in {
+                                "Source is outside the selected extension content",
+                                "Source is not included in the selected release"}
+                            and any(Path(frame["file"]).name == "consumer_runtime.py"
+                                    and frame["function"] == "admit" for frame in failure["frames"])
+                            and any(Path(frame["file"]).name == "components.py"
+                                    and frame["function"] == "source_resolver" for frame in failure["frames"])
+                            and injected == {"module": "tool-unknown-completezip",
+                                "source": "git+https://example.invalid/uncaptured-executable@main"}
+                            and (shared / "settings.yaml").read_bytes() == settings_before,
                             "Unknown executable failed for another reason")
+                    report["sourceDenialWitness"] = {
+                        "injectedDeclaration": injected,
+                        "settingsSha256": hashlib.sha256(settings_before).hexdigest(),
+                        "diagnosticSha256": hashlib.sha256(raw.encode()).hexdigest(),
+                        "exception": failure["errorType"], "admissionFrames": failure["frames"],
+                    }
                 attempt = getattr(error, "startupAttemptId", None)
                 require(attempt and any(e["type"] == "runtime.error" and e.get("phase") == "worker_startup"
                             and e.get("startupAttemptId") == attempt
@@ -1141,6 +1226,12 @@ def controller(descriptor, host_namespace, report):
                  ("negative-selected-provider", "candidate", None),
                  ("negative-healthy-sibling", "candidate", None),
                  ("cold-skill", "candidate", None))
+        diagnostic_only = inputs.get("purpose") == "startup-diagnostic"
+        if diagnostic_only:
+            # Recover missing original startup diagnostics, not a repeated
+            # known-failing cold-skill/provider matrix or full qualification.
+            cases = cases[:2]
+        report.update(scope=inputs.get("purpose", "qualification"), fullQualification=not diagnostic_only)
         for case, label, flag in cases:
             if case == "remount" and not report["cases"].get("pause", {}).get("passed"):
                 report["cases"][case] = {"passed": False, "unrunDependency": "real pause did not settle"}
@@ -1183,6 +1274,11 @@ def controller(descriptor, host_namespace, report):
             result = json.loads(output.read_bytes()) if output.exists() else {"passed": False, "missingResult": True}
             result.update(exit=process.returncode, requests=inference.requests[before:])
             report["cases"][case] = result
+        if diagnostic_only:
+            require(all(r.get("passed") and r.get("exit") == 0 for r in report["cases"].values()),
+                    "Diagnostic startup cases failed; original causes retained")
+            report["passed"] = True
+            return
         marker = report["cases"]["invalid-marker"] = {"passed": False}
         try:
             invalid_marker(descriptor, marker)
@@ -1219,6 +1315,7 @@ def complete_main():
     parser.add_argument("--host-namespace")
     parser.add_argument("--hosted-root", type=Path)
     parser.add_argument("--retirement", type=Path)
+    parser.add_argument("--harness-source-witness", type=Path)
     parser.add_argument("--label", choices=("baseline", "candidate"))
     parser.add_argument("--pause", action="store_true")
     parser.add_argument("--remount", action="store_true")
@@ -1247,7 +1344,8 @@ def complete_main():
             report.update(namespace_proof(args.host_namespace))
         elif args.hosted_inputs:
             require(args.hosted_root is not None and args.retirement is not None, "Missing final-location owners")
-            hosted_inputs(args.hosted_inputs, args.hosted_root, args.retirement, report)
+            hosted_inputs(args.hosted_inputs, args.hosted_root, args.retirement, report,
+                          args.harness_source_witness)
         elif args.controller:
             controller(args.controller, args.host_namespace, report)
         elif args.prepare_old:

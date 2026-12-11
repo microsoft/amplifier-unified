@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = {'fresh-cleanup-native': ('test_environment_fresh_cleanup_native.py',
@@ -55,31 +56,93 @@ def verify_cases(code, xml, suite):
     return len(cases)
 
 
-def application_inputs(source, output, revision, label):
-    """Build/stamp each real app once; never reconstruct an app from wheel files."""
-    version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
-    assert git(source, 'rev-parse', 'HEAD') == revision
-    assert not git(source, 'status', '--porcelain', '--untracked-files=no')
-    run([sys.executable, 'scripts/release.py', 'stage-source', '--version', version,
-         '--repository', 'microsoft/amplifier-unified', '--revision', revision], cwd=source)
-    run(['uv', 'build', '--wheel', '--out-dir', str(output)], cwd=source)
-    wheel, = output.glob('*.whl')
-    # The common app ZIP is an input of the collector even though this test's
-    # final host build deliberately does NOT request composition.
-    code = ('import sys;from pathlib import Path;'
-            'from amplifier_web.consumer_composition import package_application,verify_application;'
-            'w,z=map(Path,sys.argv[1:3]);v,r=sys.argv[3:];'
-            'package_application(w,z,version=v,revision=r);'
-            'verify_application(w,z,version=v,revision=r)')
-    common = output / f'amplifier-application-{version}.zip'
-    run([str(source / '.venv/bin/python'), '-B', '-I', '-c', code,
-         str(wheel), str(common), version, revision], cwd=output)
-    def artifact(path):
-        return {'name': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
-                'size': path.stat().st_size}
-    return {'label': label, 'revision': revision, 'tree': git(source, 'rev-parse', 'HEAD^{tree}'),
-            'version': version, 'wheel': artifact(wheel), 'application': artifact(common),
-            'published': False}
+def facts(path):
+    with path.open('rb') as stream:
+        return {'sha256': hashlib.file_digest(stream, 'sha256').hexdigest(), 'size': path.stat().st_size}
+
+
+def reuse_application(source, output):
+    """One terminal original, unchanged product, new harness; no rebuild or DTU."""
+    contract = source / 'tests/fixtures/runtime_isolation_inputs.json'
+    authored = json.loads(contract.read_bytes())
+    reuse = authored['nativeReuse']
+    assert reuse['run'] == 48864245270 and reuse['attempt'] == 1 and reuse['artifact'] == 16566370230
+    revision = reuse['applicationRevision']
+    assert revision == 'ba53b525d5c46beb004cf992d729313cff142dac'
+    original_source = ROOT / '.ci/native-reuse-source'
+    assert git(original_source, 'rev-parse', 'HEAD') == revision
+    assert git(source, 'rev-parse', 'HEAD') == git(ROOT, 'rev-parse', 'HEAD'), 'Reuse requires one current harness revision'
+    allowed = {'.github/workflows/python-checks.yml', 'scripts/fresh_cleanup_native_checks.py',
+               'tests/test_runtime_isolation_dtu_native.py', 'tests/test_prepared_native_checks.py',
+               'tests/fixtures/runtime_isolation_inputs.json', 'tests/fixtures/runtime_isolation_packaged.py'}
+    def tree(folder):
+        assert not git(folder, 'status', '--porcelain', '--untracked-files=no')
+        return {row.split('\t', 1)[1]: row.split('\t', 1)[0]
+                for row in git(folder, 'ls-tree', '-r', 'HEAD').splitlines()}
+    old, current = tree(original_source), tree(source)
+    tree(ROOT)
+    changed = {name for name in old.keys() | current.keys() if old.get(name) != current.get(name)}
+    assert changed <= allowed, 'Product/source inputs changed: ' + repr(sorted(changed - allowed))
+    original_authored = json.loads((original_source / contract.relative_to(source)).read_bytes())
+    assert {k: v for k, v in authored.items() if k != 'nativeReuse'} == original_authored
+    original = Path(os.environ['RUNNER_TEMP']).resolve() / 'runtime-isolation-original'
+    # download-artifact extracts the outer ZIP. Verify the consumed members,
+    # including the owner's TAR digest; do not claim a newly computed ZIP hash.
+    for name, expected in reuse['files'].items():
+        path = original / name
+        assert not Path(name).is_absolute() and '..' not in Path(name).parts
+        assert path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(original)
+        assert facts(path) == expected, 'Original artifact member differs: ' + name
+        if path.suffix in {'.json', '.txt'}:
+            target = output / 'original' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+    prior = json.loads((original / 'selection.json').read_bytes())
+    assert prior['candidate'] == prior['revision'] == revision and prior['runId'] == str(reuse['run'])
+    assert prior['candidateTree'] == git(original_source, 'rev-parse', 'HEAD^{tree}')
+    assert prior['runAttempt'] == str(reuse['attempt']) and prior['suite'] == 'runtime-isolation-native'
+    old_source = json.loads((original / 'source.json').read_bytes())
+    assert all(old_source[k] == v for k, v in prior.items())
+    assert all(old_source[k] == v for k, v in constants(source).items())
+    failed = json.loads((original / 'hosted-native-result.json').read_bytes())
+    assert failed['passed'] is False and failed['controllerExit'] == 1
+    assert failed['inputManifestSha256'] == reuse['handoffSha256']
+    wheel_name, = [name for name in reuse['files'] if name.endswith('.whl')]
+    wheel = original / wheel_name
+    declaration = tomllib.loads((source / 'pyproject.toml').read_text())
+    target = declaration['tool']['hatch']['build']['targets']['wheel']
+    mappings = target['force-include']
+    members = {}
+    with zipfile.ZipFile(wheel) as package:
+        stamp = json.loads(package.read('amplifier_web/release-source.json'))
+        assert stamp == {'schema': 1, 'repository': 'microsoft/amplifier-unified',
+                         'revision': revision, 'version': declaration['project']['version']}
+        for name in package.namelist():
+            if name.endswith('/') or '.dist-info/' in name or name == 'amplifier_web/release-source.json':
+                continue
+            origins = [source / old / name[len(new):].lstrip('/') if name != new else source / old
+                       for old, new in mappings.items() if name == new or name.startswith(new + '/')]
+            if not origins:
+                origins = [source / p / name[len(Path(p).name):].lstrip('/')
+                           for p in target['packages'] if name.startswith(Path(p).name + '/')]
+            origin, = origins
+            assert origin.is_file() and origin.read_bytes() == package.read(name), 'App wheel/source differs: ' + name
+            members[name] = hashlib.sha256(package.read(name)).hexdigest()
+    installed = json.loads((original / 'installed-origins.json').read_bytes())
+    assert installed['wheelSha256'] == reuse['files'][wheel_name]['sha256']
+    assert all(members['amplifier_web/' + name + '.py'] == row['sha256']
+               for name, row in installed['members'].items())
+    witness = {'schema': 1, 'kind': 'native-only-portable-reuse', 'original': reuse,
+        'applicationRevision': revision, 'harnessRevision': git(source, 'rev-parse', 'HEAD'),
+        'harness': {name: facts(source / name)['sha256'] for name in (
+            'tests/fixtures/runtime_isolation_packaged.py', 'tests/fixtures/consumer_first_chat.py',
+            'tests/fixtures/consumer_linux_network.py')},
+        'sourceProof': {'changed': sorted(changed), 'unchangedTrackedFiles': len(old.keys() - changed),
+                        'wheelPayloadMembers': len(members), 'version': stamp['version']},
+        'newDtuCreated': False, 'originalNativePassed': False, 'native': 'unrun',
+        'transferVerification': 'extracted member hashes and original owner TAR digest; not a new outer ZIP digest'}
+    record(output / 'reuse-delivery.json', witness)
+    return wheel, original / 'requirements.txt'
 
 
 def main():
@@ -89,8 +152,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     source = Path(os.environ.get('NATIVE_CANDIDATE_ROOT', str(ROOT))).resolve()
     if suite == 'runtime-isolation-native':
-        # The source stamp requires a clean candidate. Harness logs belong to
-        # ROOT/output, never inside the separately checked-out product source.
+        # Keep current harness source separate from generated logs. The reused
+        # application keeps its original stamp, not this checkout's revision.
         assert os.environ.get('CANDIDATE_REF') and source != ROOT
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     assert root.parent == Path(os.environ['RUNNER_TEMP']).resolve() and not root.exists()
@@ -102,14 +165,26 @@ def main():
                 'candidate': git(source, 'rev-parse', 'HEAD'), 'candidateTree': git(source, 'rev-parse', 'HEAD^{tree}'),
                 'runId': os.environ['GITHUB_RUN_ID'], 'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
                 'workflowSha': os.environ.get('GITHUB_WORKFLOW_SHA'), 'native': 'unrun'}
+    if suite == 'runtime-isolation-native':
+        selected.update(testedApplicationRevision='ba53b525d5c46beb004cf992d729313cff142dac',
+                        originalRun=48864245270, newDtuCreated=False)
     record(output / 'selection.json', selected)
     assert not os.environ.get('CANDIDATE_REF') or selected['candidate'] == os.environ['CANDIDATE_REF']
     fixed = constants(source)
     record(output / 'source.json', {**selected, **fixed, 'trust': 'reviewed first-party checkout test; NOT official release qualification'})
+    reuse = suite == 'runtime-isolation-native'
     core = ROOT / '.ci/dtu-core'
-    assert git(core, 'rev-parse', 'HEAD') == fixed['DTU_COMMIT']
-    run(['docker', 'version']); run(['docker', 'compose', 'version'])
-    if suite in SOURCE_SUITES:
+    if reuse:
+        assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+        wheel, requirements = reuse_application(source, output)
+        # Qualify the new hosted namespace; the original DTU's independent
+        # absence/admission/dependency receipts are checked before native work.
+        run([sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
+             '--namespace-preflight', '--output', str(root / 'native-namespace-preflight.json')], timeout=45)
+    else:
+        assert git(core, 'rev-parse', 'HEAD') == fixed['DTU_COMMIT']
+        run(['docker', 'version']); run(['docker', 'compose', 'version'])
+    if suite in SOURCE_SUITES and not reuse:
         daemon = subprocess.check_output(
             ['docker', '--host', 'unix:///var/run/docker.sock', 'info', '--format', '{{.ID}}'],
             text=True, timeout=30).strip()
@@ -117,59 +192,16 @@ def main():
         record(output / 'independent-daemon.json', {'engineId': daemon,
             'runnerName': os.environ.get('RUNNER_NAME'), 'runnerEnvironment': os.environ.get('RUNNER_ENVIRONMENT')})
         assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
-        if suite == 'runtime-isolation-native':
-            # Positively qualify the selected child-only hosted namespace before
-            # wheel builds, DTU setup or large public-runtime acquisition.
-            run([sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
-                 '--namespace-preflight', '--output', str(root / 'native-namespace-preflight.json')], timeout=45)
         run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=source)
-    # The selected app's lock owns its dependencies. No development/provider extras.
-    run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
-    dist = output / 'dist'
-    if suite == 'runtime-isolation-native':
-        # Require the reviewed input contract BEFORE either app build. No
-        # default moving closure, guessed tool wheel, or hidden old home.
-        contract = source / 'tests/fixtures/runtime_isolation_inputs.json'
-        authored = json.loads(contract.read_bytes())
-        assert authored['schema'] == 1 and authored['baseline'] == 'd8d8f638b4b6443d276f34a8b9563c4cdfb62937'
-        assert 'candidate' not in authored, 'Candidate HEAD is bound by this outer owner, never a self-referential fixture'
-        candidate = application_inputs(source, dist, selected['candidate'], 'candidate')
-        baseline_source = root / 'baseline-source'
-        # Separate owned checkout: never change candidate HEAD or working files.
-        run(['git', 'init', '--quiet', str(baseline_source)])
-        run(['git', 'fetch', '--depth=1', 'https://github.com/microsoft/amplifier-unified',
-             authored['baseline']], cwd=baseline_source)
-        run(['git', 'checkout', '--detach', 'FETCH_HEAD'], cwd=baseline_source)
-        assert git(baseline_source, 'rev-parse', 'HEAD') == authored['baseline']
-        run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=baseline_source)
-        run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=baseline_source, timeout=900)
-        baseline = application_inputs(baseline_source, output / 'baseline-dist', authored['baseline'], 'baseline')
-    else:
+    if not reuse:
+        # Other suites retain their ordinary selected-app preparation.
+        run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
+        dist = output / 'dist'
         run(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=source)
-    wheel, = dist.glob('*.whl')
-    if suite == 'runtime-isolation-native':
-        # Ordinary copied-source snapshots include explicit untracked inputs.
-        # Transfer the one built wheel, not a second build from a Git-less copy.
-        inputs = source / 'native-test-inputs'
-        assert not inputs.exists()
-        inputs.mkdir()
-        for label, document, origin in (('candidate', candidate, dist),
-                                        ('baseline', baseline, output / 'baseline-dist')):
-            destination = inputs / label
-            destination.mkdir()
-            for key in ('wheel', 'application'):
-                artifact = document[key]
-                copied = destination / artifact['name']
-                shutil.copyfile(origin / artifact['name'], copied)
-                digest = artifact['sha256']
-                assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
-            record(destination / 'application.json', document)
-        shutil.copyfile(contract, inputs / 'authored.json')
-        record(inputs / 'transfer.json', {'authoredSha256': hashlib.sha256(contract.read_bytes()).hexdigest(),
-            'candidate': candidate, 'baseline': baseline})
-    packages = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(source / '.venv/bin/python')], text=True)
-    requirements = output / 'requirements.txt'
-    requirements.write_text('\n'.join(p for p in packages.splitlines() if not p.startswith(('#', '-e ', 'amplifier-unified'))) + '\n')
+        wheel, = dist.glob('*.whl')
+        packages = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(source / '.venv/bin/python')], text=True)
+        requirements = output / 'requirements.txt'
+        requirements.write_text('\n'.join(p for p in packages.splitlines() if not p.startswith(('#', '-e ', 'amplifier-unified'))) + '\n')
     prefix = root / 'installed'
     run(['uv', 'venv', '--python', '3.13', str(prefix)])
     python = prefix / 'bin/python'
@@ -181,9 +213,10 @@ def main():
     run(['uv', 'pip', 'check', '--python', str(python)])
     identity = hashlib.sha256(fixed['DTU_COMMIT'].encode()).hexdigest()[:24]
     core_environment = root / 'app/smart-tools/installs' / identity / 'venv'
-    run(['uv', 'sync', '--locked', '--no-dev', '--no-default-groups', '--project', str(core)],
-        env={**os.environ, 'UV_PROJECT_ENVIRONMENT': str(core_environment)}, timeout=900)
-    run(['docker', 'pull', fixed['APPROVED_IMAGE']], timeout=300)
+    if not reuse:
+        run(['uv', 'sync', '--locked', '--no-dev', '--no-default-groups', '--project', str(core)],
+            env={**os.environ, 'UV_PROJECT_ENVIRONMENT': str(core_environment)}, timeout=900)
+        run(['docker', 'pull', fixed['APPROVED_IMAGE']], timeout=300)
     # One ordinary installed boundary: selected members, wheel and actual imports.
     code = '''import base64,csv,io,importlib,importlib.metadata as m,hashlib,json,sys,zipfile
 from pathlib import Path
@@ -200,17 +233,27 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
     with (output / 'installed-origins.json').open('w') as stream:
         run([str(python), '-I', '-c', code, str(wheel), str(source)], cwd=root, stdout=stream)
     harness = root / 'harness'; harness.mkdir()
-    helpers = ('test_prepared_preset_native.py',) if suite in SOURCE_SUITES else ()
-    if suite == 'runtime-isolation-native':
-        helpers += ('test_gemini_media_dtu_native.py',)
+    helpers = ('test_prepared_preset_native.py',) if suite in SOURCE_SUITES and not reuse else ()
     for name in (filename, 'native_cleanup_fixture.py', *helpers):
         shutil.copyfile(ROOT / 'tests' / name, harness / name)
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'VIRTUAL_ENV', 'GH_TOKEN', 'GITHUB_TOKEN')}
     env.update(CLEANUP_NATIVE_ROOT=str(root), CLEANUP_NATIVE_OUTPUT=str(output),
                NATIVE_SOURCE_ROOT=str(source),
-               UNIFIED_DTU_PYTHON=str(core_environment / 'bin/python'),
                PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
+    if not reuse:
+        env['UNIFIED_DTU_PYTHON'] = str(core_environment / 'bin/python')
     bootstrap = 'import sys;sys.path.insert(0,sys.argv.pop(1));import pytest;raise SystemExit(pytest.main(sys.argv[1:]))'
+    if reuse:
+        # Current harness cases on these prepared hosted dependencies only. No
+        # repeated 1,297-case source stamp or another build/guest campaign.
+        with (output / 'harness-source.log').open('x') as stream:
+            run([str(python), '-I', '-c', bootstrap, str(ROOT / 'tests'), '-p', 'pytest_asyncio.plugin',
+                 '-c', '/dev/null', '--rootdir=' + str(ROOT), '-p', 'no:cacheprovider',
+                 '-o', 'asyncio_mode=auto', '-v', '--tb=short', str(ROOT / 'tests/test_prepared_native_checks.py'),
+                 '--junitxml=' + str(output / 'harness-source.xml')], cwd=root, env=env,
+                stdout=stream, stderr=subprocess.STDOUT)
+        cases = ET.parse(output / 'harness-source.xml').findall('.//testcase')
+        assert cases and all(not any(c.find(t) is not None for t in ('failure', 'error', 'skipped')) for c in cases)
     with (output / 'pytest.log').open('w') as stream:
         result = subprocess.run([str(python), '-I', '-c', bootstrap, str(harness), '-p', 'pytest_asyncio.plugin',
             '-c', '/dev/null', '--rootdir=' + str(harness), '-p', 'no:cacheprovider',
@@ -218,7 +261,9 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
             '--junitxml=' + str(output / 'junit.xml')], cwd=harness, env=env, stdout=stream, stderr=subprocess.STDOUT,
             timeout=4200 if suite == 'runtime-isolation-native' else 2100)
     count = verify_cases(result.returncode, (output / 'junit.xml').read_bytes(), suite)
-    record(output / 'result.json', {**selected, 'native': 'passed', 'passed': True, 'cases': count, 'returncode': result.returncode})
+    record(output / 'result.json', {**selected, 'native': 'passed', 'passed': True, 'cases': count,
+        'returncode': result.returncode, **({'scope': 'startup-diagnostic', 'fullQualification': False}
+                                         if reuse else {})})
 
 
 if __name__ == '__main__':

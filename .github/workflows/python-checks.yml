@@ -1139,12 +1139,13 @@ jobs:
   prepared-runtime-native:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && (inputs.suite == 'prepared-runtime-native' || inputs.suite == 'gemini-media-native' || inputs.suite == 'runtime-isolation-native') }}
     runs-on: ubuntu-24.04
-    # Complete-ZIP qualification is sequential: <=30m DTU execute, verified
-    # teardown, <=30m hosted native proof, plus build/setup/export allowance.
+    # Runtime isolation reuses only the fixed original's built inputs after
+    # verified original retirement, then prepares fresh final native paths.
     # Other native suites retain their original budget.
     timeout-minutes: ${{ inputs.suite == 'runtime-isolation-native' && 90 || 50 }}
     permissions:
       contents: read
+      actions: read # Only this job reads the fixed original native artifact.
     env:
       CHECK_SUITE: ${{ inputs.suite }}
     steps:
@@ -1167,10 +1168,27 @@ jobs:
           ref: ${{ inputs.candidate_ref }}
           path: .ci/candidate
           persist-credentials: false
+      - name: Read the exact original application source, never a moving branch
+        if: inputs.suite == 'runtime-isolation-native'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ba53b525d5c46beb004cf992d729313cff142dac
+          path: .ci/native-reuse-source
+          persist-credentials: false
+      - name: Download the terminal original's portable inputs
+        if: inputs.suite == 'runtime-isolation-native'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          repository: microsoft/amplifier-unified
+          run-id: 48864245270
+          name: runtime-isolation-native-ba53b525d5c46beb004cf992d729313cff142dac-48864245270-1
+          path: ${{ runner.temp }}/runtime-isolation-original
+          github-token: ${{ github.token }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13.17'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.suite != 'runtime-isolation-native'
         with:
           node-version: '22.16.0'
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
@@ -1178,6 +1196,7 @@ jobs:
           version: '0.13.6'
           enable-cache: false
       - name: Read the selected product's ordinary backend pin
+        if: inputs.suite != 'runtime-isolation-native'
         id: backend
         env:
           CANDIDATE_REF: ${{ inputs.candidate_ref }}
@@ -1191,6 +1210,7 @@ jobs:
                   print('revision=' + ast.literal_eval(node.value))
           PY
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.suite != 'runtime-isolation-native'
         with:
           repository: microsoft/amplifier-smart-tool-digital-twin-universe
           ref: ${{ steps.backend.outputs.revision }}

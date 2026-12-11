@@ -1,6 +1,27 @@
 {
   "schema": 1,
   "baseline": "d8d8f638b4b6443d276f34a8b9563c4cdfb62937",
+  "nativeReuse": {
+    "purpose": "startup-diagnostic",
+    "run": 48864245270,
+    "attempt": 1,
+    "artifact": 16566370230,
+    "name": "runtime-isolation-native-ba53b525d5c46beb004cf992d729313cff142dac-48864245270-1",
+    "applicationRevision": "ba53b525d5c46beb004cf992d729313cff142dac",
+    "originalRunConclusion": "failure",
+    "originalZipSha256": "8156d5cabd30e52b5921288287fc638c560a87efddf225a58681c03189f8b559",
+    "handoffSha256": "05d7b29785894f4b062be1c4b35e30f30ceafdf745c5ec6efc7f41f8ac3ed41b",
+    "files": {
+      "selection.json": {"sha256": "ed23c73a8b37cce8d86613ef6b2bfa1ae7f6199541f240cd7789e9071d7915cc", "size": 496},
+      "source.json": {"sha256": "b8e7032152b8c5af46afad25608042746503e4fae220ac793b5716ed47f830df", "size": 862},
+      "installed-origins.json": {"sha256": "4efdf147e69abb2dfc38fbd3a845211b251c8e3454291edf5b68178c31f0f7c0", "size": 1526},
+      "requirements.txt": {"sha256": "105024ea438be11f6b598d70d65bfb3ded8df83f88e431c4f3352df29f76b1b0", "size": 1861},
+      "runtime-isolation-guest.json": {"sha256": "5038f168e15bd8a888d4703bb67368df92be56e3c560b5882715b74a3656b867", "size": 173811},
+      "runtime-isolation-artifacts.tar": {"sha256": "6d243963016308222dfbb2d9867a7e2187a72ea76265780af7c7bfedf17cb479", "size": 1147702784},
+      "dist/amplifier_unified-0.142.25-py3-none-any.whl": {"sha256": "18aea125cd2235d62998010f5a2204d26bd13d4f0ba8948f7b7a3323e1e1bc9d", "size": 11519952},
+      "hosted-native-result.json": {"sha256": "1784efa0ecd36cc7a39befab546b62644e906f181d314ee413e5ee30acb1eb73", "size": 818}
+    }
+  },
   "bootstrap": ["pip==26.3"],
   "packages": {
     "amplifier-core": "amplifier-core==2.0.2",

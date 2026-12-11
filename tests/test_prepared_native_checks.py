@@ -19,7 +19,7 @@ def test_prepared_suite_is_one_ordinary_manual_job():
     assert 'prepared-runtime-native' in events['workflow_dispatch']['inputs']['suite']['options']
     assert 'pull_request' not in events
     job = value['jobs']['prepared-runtime-native']
-    assert 'workflow_dispatch' in job['if'] and job['permissions'] == {'contents': 'read'}
+    assert 'workflow_dispatch' in job['if'] and job['permissions'] == {'contents': 'read', 'actions': 'read'}
     assert all('secrets.' not in str(s) for s in job['steps'])
     checkouts = [s for s in job['steps'] if s.get('uses', '').startswith('actions/checkout@')]
     assert all(s['with']['persist-credentials'] is False for s in checkouts)
@@ -57,12 +57,16 @@ def test_source_suite_uses_same_manual_hosted_runner_and_one_guest_case(suite, f
     assert suite not in [k for k in value['jobs'] if k != 'prepared-runtime-native']
 
 
-def test_isolation_candidate_is_stamped_once_and_copied_with_its_original_hash():
+def test_isolation_reuses_original_stamp_and_checks_current_product_bytes():
     import ast
     driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
     assert "assert os.environ.get('CANDIDATE_REF') and source != ROOT" in driver
-    assert driver.index("'stage-source'") < driver.index("run(['uv', 'build'")
-    assert "hashlib.sha256(copied.read_bytes()).hexdigest() == digest" in driver
+    assert "'stage-source'" not in driver and 'application_inputs(' not in driver
+    assert 'changed <= allowed' in driver and "tree(original_source), tree(source)" in driver
+    assert "origin.read_bytes() == package.read(name)" in driver
+    assert "'revision': revision, 'version': declaration['project']['version']" in driver
+    assert "installed['wheelSha256'] == reuse['files'][wheel_name]['sha256']" in driver
+    assert "if not reuse:" in driver and 'wheel, requirements = reuse_application(source, output)' in driver
     probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
     assert "selected['candidate'] == contract['source']['sourceHead']" in probe
     assert "archive.read(member) == (ROOT / member).read_bytes()" in probe
@@ -87,7 +91,7 @@ def test_complete_zip_authored_inputs_do_not_contain_self_referential_candidate(
     from collect_consumer_inputs import validate_overrides, source_parts
     path = ROOT / 'tests/fixtures/runtime_isolation_inputs.json'
     value = json.loads(path.read_bytes())
-    assert set(value) == {'schema', 'baseline', 'sources', 'packages', 'bootstrap', 'engines'}
+    assert set(value) == {'schema', 'baseline', 'sources', 'packages', 'bootstrap', 'engines', 'nativeReuse'}
     assert value['schema'] == 1
     assert value['baseline'] == 'd8d8f638b4b6443d276f34a8b9563c4cdfb62937'
     rows = validate_overrides(value['sources'])
@@ -148,8 +152,11 @@ def test_complete_zip_native_requires_real_qualification_and_namespace():
 
 def test_complete_zip_baseline_uses_exact_source_and_its_own_observed_graph():
     driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
-    assert "'fetch', '--depth=1', 'https://github.com/microsoft/amplifier-unified'" in driver
-    assert "git(baseline_source, 'rev-parse', 'HEAD') == authored['baseline']" in driver
+    assert "git(original_source, 'rev-parse', 'HEAD') == revision" in driver
+    native = (ROOT / 'tests/test_runtime_isolation_dtu_native.py').read_text()
+    assert "handoff['applications']['baseline']['revision'] == contract['baseline']" in native
+    # Original producer evidence remains the source of the baseline graph;
+    # this native repair does not rebuild or reclassify that original run.
     probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
     assert "capture_collector(baseline, python, 'baseline-collector-graph')" in probe
     assert "shutil.copyfile(collector_project_path / 'uv.lock', folder / 'runtime-seed.lock')" in probe
@@ -166,7 +173,8 @@ def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
     driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
     assert 'stage_candidate' not in probe and 'unshare' not in probe
     assert "'containsQualifiedHome': False" in probe and "def export_portable(" in probe
-    assert test.index("assert retired['cleanupComplete']") < test.index("--hosted-inputs")
+    assert test.index('comparison, retired, inputs = reused_portable(') < test.index("--hosted-inputs")
+    assert test.index("assert retired['cleanupComplete']") < test.index("comparison = import_portable(")
     assert "require_absent(retired['dependencyAfter'])" in test
     assert 'portable_handoff=False' in shared  # Existing Gemini behavior is default.
     assert 'if not portable_handoff:' in shared
@@ -174,7 +182,7 @@ def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
     assert '"setpriv", "--reuid", str(os.getuid())' in native
     assert '"--init-groups", "--no-new-privs"' in native
     assert '"--map-current-user"' not in native
-    assert driver.index("'--namespace-preflight'") < driver.index("candidate = application_inputs(")
+    assert driver.index("'--namespace-preflight'") < driver.index("prefix = root / 'installed'")
     assert 'Original DTU has not fully retired' in native
     assert 'def retention_budget(' in probe and "'limitBytes': 4 * 1024**3" in probe
     workflow = (ROOT / '.github/workflows/python-checks.yml').read_text()
@@ -275,6 +283,7 @@ def test_complete_zip_cancellation_and_receipt_export_keep_unsettled_ownership_r
 def test_complete_zip_exports_original_old_receipt_bytes_without_a_venv(tmp_path):
     from test_runtime_isolation_dtu_native import export_native_receipts
     import hashlib
+    import tarfile
     root, output = tmp_path / 'native', tmp_path / 'evidence'
     root.mkdir(); output.mkdir()
     collector = root / 'collector'; collector.mkdir()
@@ -285,8 +294,10 @@ def test_complete_zip_exports_original_old_receipt_bytes_without_a_venv(tmp_path
     receipt.mkdir(parents=True)
     expected = {}
     for name in ('runtime-installed.json', 'runtime.toml', 'runtime.lock',
-                 'runtime-project.json', 'profiles-qualified.json', 'validated.json'):
+                 'runtime-project.json', 'profiles-qualified.json', 'validated.json',
+                 'foundation/cache/.source-bindings/original.json'):
         raw = (name + '\n').encode()
+        (receipt / name).parent.mkdir(parents=True, exist_ok=True)
         (receipt / name).write_bytes(raw)
         expected[name] = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
     (root / 'old-ready.json').write_text(json.dumps({
@@ -295,11 +306,74 @@ def test_complete_zip_exports_original_old_receipt_bytes_without_a_venv(tmp_path
     export_native_receipts(root, output)
     exported = json.loads((output / 'receipt-export.json').read_bytes())
     assert exported['complete']
-    for name in expected:
-        relative = 'home/updates/releases/' + generation + '/' + name
-        assert (output / 'receipts' / relative).read_bytes() == (receipt / name).read_bytes()
-        assert exported['files'][relative]['originalSnapshotMatched']
-    assert not list(output.rglob('unlisted-secret.txt')) and not list(output.rglob('.venv'))
+    with tarfile.open(output / exported['archive']['name']) as archive:
+        assert set(archive.getnames()) == set(exported['files'])
+        for name in expected:
+            relative = 'home/updates/releases/' + generation + '/' + name
+            assert archive.extractfile(relative).read() == (receipt / name).read_bytes()
+            assert exported['files'][relative]['originalSnapshotMatched']
+        assert not any('unlisted-secret' in name or '.venv' in name for name in archive.getnames())
+    assert exported['archive']['sha256'] == hashlib.sha256((output / 'receipts.tar').read_bytes()).hexdigest()
+
+
+def test_complete_zip_reuse_download_is_fixed_and_token_does_not_cross_to_native():
+    import yaml
+    value = yaml.safe_load((ROOT / '.github/workflows/python-checks.yml').read_text())
+    job = value['jobs']['prepared-runtime-native']
+    downloads = [s for s in job['steps'] if s.get('uses', '').startswith('actions/download-artifact@')]
+    download, = downloads
+    reuse = json.loads((ROOT / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())['nativeReuse']
+    assert download['if'] == "inputs.suite == 'runtime-isolation-native'"
+    assert download['with'] == {
+        'repository': 'microsoft/amplifier-unified', 'run-id': reuse['run'], 'name': reuse['name'],
+        'path': '${{ runner.temp }}/runtime-isolation-original', 'github-token': '${{ github.token }}'}
+    assert reuse['run'] == 48864245270 and reuse['attempt'] == 1 and reuse['artifact'] == 16566370230
+    assert reuse['originalRunConclusion'] == 'failure'
+    assert reuse['applicationRevision'] == 'ba53b525d5c46beb004cf992d729313cff142dac'
+    assert reuse['originalZipSha256'] == '8156d5cabd30e52b5921288287fc638c560a87efddf225a58681c03189f8b559'
+    backend, = [s for s in job['steps'] if s.get('with', {}).get('repository') ==
+                'microsoft/amplifier-smart-tool-digital-twin-universe']
+    assert backend['if'] == "inputs.suite != 'runtime-isolation-native'"
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "'GH_TOKEN', 'GITHUB_TOKEN'" in driver
+    assert "str(ROOT / 'tests/test_prepared_native_checks.py')" in driver
+    assert driver.index("'harness-source.xml'") < driver.index("with (output / 'pytest.log')")
+    native = (ROOT / 'tests/test_runtime_isolation_dtu_native.py').read_text()
+    assert 'run_in_independent_prepared_guest(' not in native
+    assert "'--harness-source-witness'" in native
+    assert "retired['absence']['observation']['admissionSettled']" in native
+
+
+@pytest.mark.parametrize('fault', ['cleanup', 'admission', 'pending', 'dependencies', 'source', 'tar'])
+def test_complete_zip_reuse_refuses_missing_original_retirement_before_import(tmp_path, monkeypatch, fault):
+    import hashlib
+    import test_runtime_isolation_dtu_native as native
+    source, output = tmp_path / 'source', tmp_path / 'output'
+    (source / 'tests/fixtures').mkdir(parents=True)
+    (output / 'original').mkdir(parents=True)
+    retired = {'cleanupComplete': True, 'absence': {'observation': {
+        'absenceConfirmed': True, 'admissionSettled': True}},
+        'finalOwner': {'status': 'retired', 'environmentState': 'removed', 'preparationCleanup': {'complete': True},
+            'guestRemoval': {'retention': {'verified': True}},
+            'guestRemovalBinding': {'snapshot': {'source_head': 'a' * 40}}},
+        'dependencyAfter': {'complete': True, 'candidates': [], 'protectedIds': []},
+        'portableArchive': {'sha256': 'b' * 64, 'size': 1}}
+    if fault == 'cleanup': retired['cleanupComplete'] = False
+    if fault == 'admission': retired['absence']['observation']['admissionSettled'] = False
+    if fault == 'pending': retired['finalOwner']['pendingRequest'] = 'unknown'
+    if fault == 'dependencies': retired['dependencyAfter']['candidates'] = [{'id': 'unsettled'}]
+    if fault == 'source': retired['finalOwner']['guestRemovalBinding']['snapshot']['source_head'] = 'c' * 40
+    if fault == 'tar': retired['portableArchive']['sha256'] = 'c' * 64
+    raw = json.dumps(retired).encode()
+    (output / 'original/runtime-isolation-guest.json').write_bytes(raw)
+    (source / 'tests/fixtures/runtime_isolation_inputs.json').write_text(json.dumps({'nativeReuse': {
+        'applicationRevision': 'a' * 40, 'files': {
+            'runtime-isolation-guest.json': {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)},
+            'runtime-isolation-artifacts.tar': {'sha256': 'b' * 64, 'size': 1}}}}))
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    monkeypatch.setattr(native, 'import_portable', lambda *args: pytest.fail('Unsettled original reached input import'))
+    with pytest.raises(AssertionError):
+        native.reused_portable(tmp_path / 'final', output, source)
 
 
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):
@@ -400,6 +474,7 @@ def test_actual_driver_records_both_sources_before_backend(tmp_path, monkeypatch
                     'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], check=True)
     expected = driver.git(root, 'rev-parse', 'HEAD')
     monkeypatch.setattr(driver, 'ROOT', root)
+    monkeypatch.delenv('NATIVE_CANDIDATE_ROOT', raising=False)
     for name, value in {'CHECK_SUITE': 'prepared-runtime-native', 'CLEANUP_NATIVE_ROOT': str(tmp_path / 'work'),
                         'RUNNER_TEMP': str(tmp_path), 'GITHUB_ACTIONS': 'true', 'GITHUB_SHA': expected,
                         'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2', 'CANDIDATE_REF': expected}.items():
