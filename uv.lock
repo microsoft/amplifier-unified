@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-delegate"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=a5567ef726724a41009ec3c5bbd0738906224177#a5567ef726724a41009ec3c5bbd0738906224177" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=427a15ab4219c18ca59567268111cd97d7d23944#427a15ab4219c18ca59567268111cd97d7d23944" }
 dependencies = [
     { name = "amplifier-core" },
 ]
@@ -462,7 +462,7 @@ source = { git = "https://github.com/microsoft/amplifier-module-tool-search?rev=
 [[package]]
 name = "amplifier-module-tool-skills"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=6f695d2963a7e2617d9ada51af354423fc5c4fdc#6f695d2963a7e2617d9ada51af354423fc5c4fdc" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=342c6e43a97166e4f6b6879410eb44bd518a476e#342c6e43a97166e4f6b6879410eb44bd518a476e" }
 dependencies = [
     { name = "pyyaml" },
 ]
@@ -589,7 +589,7 @@ requires-dist = [
     { name = "amplifier-module-provider-local-decisions", marker = "extra == 'decisions-local'", git = "https://github.com/microsoft/amplifier-module-provider-local-decisions?rev=main" },
     { name = "amplifier-module-provider-openai", extras = ["decisions"], marker = "extra == 'decisions-openai'", git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
     { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9" },
-    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=6f695d2963a7e2617d9ada51af354423fc5c4fdc" },
+    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=342c6e43a97166e4f6b6879410eb44bd518a476e" },
     { name = "certifi", specifier = ">=2025.1.31" },
     { name = "cryptography", specifier = ">=44,<51" },
     { name = "filelock", specifier = ">=4.3.3,<5" },
@@ -628,7 +628,7 @@ dev = [
     { name = "amplifier-module-provider-openai", extras = ["native"], git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
     { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b" },
     { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=515599f0d0763a946aa96ed1d0110db723f5c386" },
-    { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=a5567ef726724a41009ec3c5bbd0738906224177" },
+    { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=427a15ab4219c18ca59567268111cd97d7d23944" },
     { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=f267548ccd1b38a236a46afb96252bb6dd474dcd" },
     { name = "amplifier-module-tool-filesystem", git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=29ab75b32a5a7c066bb366f43d2c0353a87e814b" },
     { name = "amplifier-module-tool-image", git = "https://github.com/microsoft/amplifier-bundle-imagegen?subdirectory=modules%2Ftool-image&rev=8acd3773102b77378c0d46da53a901f8297a38fc" },

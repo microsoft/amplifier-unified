@@ -28,7 +28,7 @@ dependencies = [
     # Candidate graph: upstream must be accepted/published before public install.
     "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@9bbbe7caff7f8befabd5f6cd7341c9a60a7711a9",
     # Shared manifest and skill-scope policy also run in the host bridge.
-    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@6f695d2963a7e2617d9ada51af354423fc5c4fdc#subdirectory=modules/tool-skills",
+    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@342c6e43a97166e4f6b6879410eb44bd518a476e#subdirectory=modules/tool-skills",
     "httpx>=0.28,<1",
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.
@@ -141,7 +141,7 @@ dev = [
     # Accepted native continuation owner; Core stays on its published wheel.
     "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@f4667005efb8a647c2e2de1dcc7e482f6af0d8fd",
     # Real finite/resumed/persistent custody checks use the selected Foundation tool.
-    "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@a5567ef726724a41009ec3c5bbd0738906224177#subdirectory=modules/tool-delegate",
+    "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@427a15ab4219c18ca59567268111cd97d7d23944#subdirectory=modules/tool-delegate",
     # Match context-managed's authored source; uv.lock records the exact test
     # revision without imposing a resolver-global runtime source override.
     "amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main",
