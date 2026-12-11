@@ -105,6 +105,29 @@ async def recover(owner, source, args, origin, identity):
                 or original.get('senderSessionId') != source['id'] or not original.get('objective')
                 or original.get('recoveryOf') or original['requestId'] in owner.creating):
             owner.error('Recover only your settled commissioning attempt before its initial brief.', 409)
+        if origin not in {'ui', 'user'} and args.get('senderSessionId') not in {None, source['id']}:
+            owner.error('A model cannot impersonate a different commissioning owner.', 403)
+        source_task = source.get('task') or app.coordination.task(source['id'])
+        if source_task.get('status') in {'paused', 'completed'}:
+            owner.error('The current requesting task is paused or completed.', 409)
+        # The old receipt selects retained objects, never renewed execution
+        # authority. Capture the deliberate current instruction before yielding;
+        # Cancel during checkout inspection must fence a user request too.
+        authority = {'sourceTaskId': source_task.get('id'),
+                     'sourceTaskRevision': source_task.get('revision'),
+                     'sourceTaskContinuationEpoch': continuation_epoch(source_task),
+                     'sourceTaskStatus': source_task.get('status'), 'origin': origin,
+                     **owner.lineage(source, origin)}
+        if origin not in {'ui', 'user'} and not authority['sourceInputIds']:
+            owner.error('Commissioning recovery requires current transport-bound input.', 409)
+        current = {**original, **authority, 'recoveryOf': original['requestId']}
+        current.pop('blockedCreationInput', None)
+        if source_task.get('status') == 'blocked':
+            owner.capture_blocked_creation(current, source, source_task)
+            if current.get('blockedCreationInput'):
+                authority['blockedCreationInput'] = copy.deepcopy(current['blockedCreationInput'])
+        if reason := owner.creation_guard(current):
+            owner.error(reason, 409)
     checkout = await asyncio.to_thread(inspect_checkout, app, original)
     async with app.lock, app.assignments.mutation(source, identity):
         if duplicate := owner.duplicate(identity, digest):
@@ -119,11 +142,9 @@ async def recover(owner, source, args, origin, identity):
                                (original['requestId'],)).fetchone()
         if prior:
             owner.error('This commission already has a recovery request. Inspect ' + prior[0] + '.', 409)
-        source_task = source.get('task') or app.coordination.task(source['id'])
-        if (source_task.get('id') != original.get('sourceTaskId')
-                or continuation_epoch(source_task) != original.get('sourceTaskContinuationEpoch')
-                or source.get('interruptionRevision', 0) != original['sourceInterruptionRevision']):
-            owner.error('The commissioning authority changed; no work was resumed.', 409)
+        if owner.lineage(source, origin) != {key: authority[key] for key in (
+                'sourceGenerationId', 'sourceInputIds', 'sourceInterruptionRevision')}:
+            owner.error('The current recovery instruction changed before admission.', 409)
         row = app.db.execute('SELECT configuration FROM collaboration_preparations WHERE request_id=?',
                              (original['requestId'],)).fetchone()
         config = json.loads(row[0]) if row else None
@@ -137,7 +158,7 @@ async def recover(owner, source, args, origin, identity):
                 or any(w.get('status') in {'queued', 'starting', 'running', 'working', 'stopping'} for w in target.get('workers', []))):
             owner.error('The root or its input ownership is not an unsubmitted commission.', 409)
         receipt = {key: copy.deepcopy(value) for key, value in original.items()
-                   if key not in {'errorType', 'terminalOutcome', 'subscription', 'acceptedAt', 'detail'}}
+                   if key not in {'errorType', 'terminalOutcome', 'subscription', 'acceptedAt', 'detail', 'blockedCreationInput'}}
         receipt.update(requestId=identity, acceptedAt=time.time(), recoveryOf=original['requestId'],
                        recoveryOriginal=original_binding(original), recoveryCheckout=checkout,
                        recoveryInitialControl=task_continuity.command_fingerprint('commissioning.controls', config['controls']),
@@ -146,9 +167,8 @@ async def recover(owner, source, args, origin, identity):
                            'configurationPendingRevision', 'recoveryControlRevision')},
                        recoveryFailure=fingerprint(target.get('failure')),
                        delivery='created_initial_pending', initialInputId=identity + ':brief',
-                       sourceTaskRevision=source_task.get('revision'), origin=origin,
                        detail='Explicit recovery of the retained commission; original outcome stays unknown.',
-                       **owner.lineage(source, origin))
+                       **authority)
         if reason := owner.creation_guard(receipt):
             owner.error(reason, 409)
         if (target.get('interruptionRevision', 0) or target.get('collaborationGeneration') or target.get('generations')

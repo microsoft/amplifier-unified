@@ -49,13 +49,19 @@ Resources record ownership separately from whether they still exist.
    operation is retained and never repeated merely to make the worker active.
    An explicit commissioning recovery can finish an existing root whose objective
    preparation is unknown and whose initial input was never submitted. It requires
-   the same current assignment authority, verified root/checkout and configuration,
+   the original owner and current assignment authority, verified root/checkout and configuration,
    settled native ownership, and either the exact captured initial controls or the
    original committed objective receipt. Missing task fields alone grant no
    authority. The recovery keeps the original unknown result and saves its own
-   request before effects. It reuses the objective command identity, then admits
-   the unchanged brief once under its new input identity. Stop, changed authority,
-   uncertain input and unverified ownership refuse recovery; restart never retries
+   request before effects. Earlier Cancel keeps the original request inactive;
+   a new deliberate recovery instruction captures the owner's current task,
+   input/generation and interruption boundary rather than reinstating the old
+   authority. Agent requests require the current transport-bound root; a direct
+   user request names that owner. The captured current boundary is rechecked
+   across preparation and admission, so a later Cancel or task change still fences
+   it. Recovery reuses the objective command identity, then admits the unchanged
+   brief once under its new input identity. A stopped target, uncertain input and
+   unverified ownership refuse recovery; restart never retries
    an unknown input. Ordinary manager progress does not revoke an unchanged task
    authority boundary.
 
