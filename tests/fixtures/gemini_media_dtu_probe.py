@@ -11,7 +11,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 BASELINE = "7e4ff59595d05f89bf7d909cf870c794b86bf344"
-FIXED = "95301c40ec4d0145b9a5caa27dcde4ece384ddde"
+FIXED = "2d237cbe75030ac972f3012994313e000cc09dad"
 ROOT = Path('/workspace')
 OUT = Path('/artifacts')
 UV = '/opt/unified-prepared/bootstrap/bin/uv'
@@ -146,7 +146,7 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
     # Original independent groups passed at these unchanged inputs. The only
     # helper-test change is within the six setup_probe_ cases rerun below.
     reuse_paths = list((ROOT / 'amplifier_web').rglob('*.py')) + [
-        ROOT / p for p in ('pyproject.toml', 'uv.lock', 'tests/test_gemini_session_media.py',
+        ROOT / p for p in ('pyproject.toml', 'uv.lock',
             'tests/test_setup.py', 'tests/test_provider_probe_entrypoint.py',
             'tests/test_runtime_preparation.py', 'tests/test_consumer_worker_selection.py',
             'tests/test_prompt_suggestions.py', 'tests/test_discovery_probe_lifecycle.py',
@@ -158,13 +158,11 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
             body = body[body.index(b"@pytest.mark.parametrize('source_field'"):]
         inputs[path.relative_to(ROOT).as_posix()] = hashlib.sha256(body).hexdigest()
     reuse_hash = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-    assert len(inputs) == 642 and reuse_hash == (
-        'cb01e1ea14375a2c339482637faf52eecafec60d2b464881f7a3e9a4ebd3ff61'), 'Reassess passing evidence'
-    assert FIXED == '95301c40ec4d0145b9a5caa27dcde4ece384ddde'
+    assert len(inputs) == 641 and reuse_hash == (
+        '4d86e77c481337e15760971c6a126fcfbf7a4af8e6366259deb1133eec4c4039'), 'Reassess passing evidence'
     outcome['reused'] = {'run': 48824617057,
         'artifactTarSha256': 'ab7dad3df402e43438007e4bb58dd7a39b60bcc3f3779f09739ef63daac61676',
-        'inputSha256': reuse_hash, 'providerCases': 431, 'realFoundationCases': 12,
-        'mediaCases': 26, 'helperOtherCases': 337, 'helperSubtests': 222,
+        'inputSha256': reuse_hash, 'helperOtherCases': 337, 'helperSubtests': 222,
         'helperBaseline': '4 causal failures (three old import-policy mismatches, invalid selection reached spawn), 2 passes',
         'meaning': 'Retained original results, not newly run or retroactively green'}
     save('comparison.json', outcome)
@@ -181,6 +179,11 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         'fixed-work-fixture': (['tests/test_ordinary_work_tool_images.py',
                                 'tests/test_tool_image_consumer_join.py'], ROOT),
         'fixed-helper': (['tests/test_provider_probe.py', '-k', 'setup_probe_'], ROOT),
+        'fixed-regression': (['tests/test_gemini_session_media.py'], ROOT),
+        'fixed-provider': (['tests/test_native_count.py', 'tests/test_published_context_window.py',
+                           'tests/test_session_media.py', 'tests/test_tool_image_input.py',
+                           'tests/test_thinking_level.py', 'tests/test_discovered_count_limits.py',
+                           '-m', 'not live'], source),
     }
     for name, (targets, cwd) in groups.items():
         code = pytest_run(name, targets, environments['fixed'], cwd=cwd)
@@ -190,6 +193,10 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
     passed('fixed-work', outcome['results']['fixed-work']['exit'], expected=13)
     passed('fixed-work-fixture', outcome['results']['fixed-work-fixture']['exit'])
     passed('fixed-helper', outcome['results']['fixed-helper']['exit'], expected=6)
+    passed('fixed-regression', outcome['results']['fixed-regression']['exit'], expected=26)
+    passed('fixed-provider', outcome['results']['fixed-provider']['exit'])
+    foundation = [r for r in cases('fixed-provider') if 'real_foundation_private_projection_protocol' in r.get('name', '')]
+    assert len(foundation) == 12 and all(not list(r) for r in foundation)
     outcome['passed'] = True
     save('comparison.json', outcome)
 

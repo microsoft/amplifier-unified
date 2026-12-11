@@ -37,6 +37,7 @@ class Wire:
         self.streaming, self.failure, self.provider = streaming, failure, None
         self.violations = []
         self.budget_events = []
+        self.catalog_requests = []
         def forbidden(*args, **kwargs):
             raise AssertionError("Offline Work check attempted a real network connection")
         for name in ("connect", "connect_ex"):
@@ -57,6 +58,10 @@ class Wire:
         monkeypatch.setattr(httpx, "AsyncClient", count_client)
 
     def receive(self, outgoing):
+        if outgoing.method == "GET":
+            assert outgoing.url.path == "/v1beta/models"
+            self.catalog_requests.append(str(outgoing.url))
+            return httpx.Response(200, json={"models": []})
         body = json.loads(outgoing.content)
         if outgoing.url.path.endswith(":countTokens"):
             self.counted.append({"url": str(outgoing.url), "body": body})
@@ -182,6 +187,7 @@ async def test_neon_counts_full_strict_work_before_sdk_send(tmp_path, monkeypatc
         assert result["type"] == "generation.finished", result
         assert result["text"] == "NEON-WORK-OK"
         assert host.sealed and not checks
+        assert not wire.catalog_requests, "Exact documented Neon must not borrow discovered limits"
         assert wire.counted and len(wire.sent) == len(wire.dispatched) == 1
         assert wire.violations == []
         cap = output or 65_536
@@ -216,3 +222,4 @@ async def test_strict_work_keeps_unavailable_count_fail_closed(tmp_path, monkeyp
         assert wire.budgets and all(row.get("decision") is None for row in wire.budgets)
         assert not wire.sent and not wire.dispatched
         assert bool(wire.counted) is (fault in {"invalid-count", "http-error"})
+        assert bool(wire.catalog_requests) is (fault == "unknown")

@@ -31,6 +31,7 @@ pytestmark = pytest.mark.skipif(
 async def gemini_media(tmp_path, monkeypatch, request):
     import amplifier_module_provider_gemini as gemini
     from google.genai import types
+    sdk_client = gemini.genai.Client
 
     def no_network(*args, **kwargs):
         pytest.fail("Gemini session-media qualification cannot open a socket")
@@ -85,11 +86,16 @@ async def gemini_media(tmp_path, monkeypatch, request):
 
         counted = []
         real_client = httpx.AsyncClient
+        def receive(outgoing):
+            if outgoing.method == "GET":
+                assert outgoing.url.path == "/v1beta/models"
+                return httpx.Response(200, json={"models": []})
+            counted.append(json.loads(outgoing.content))
+            return httpx.Response(200, json={"totalTokens": 12})
         def count_client(*, timeout):
-            def receive(outgoing):
-                counted.append(json.loads(outgoing.content))
-                return httpx.Response(200, json={"totalTokens": 12})
             return real_client(timeout=timeout, transport=httpx.MockTransport(receive))
+        discovery_client = sdk_client(api_key="offline-placeholder", http_options=types.HttpOptions(
+            async_client_args={"transport": httpx.MockTransport(receive)}))
         monkeypatch.setattr(httpx, "AsyncClient", count_client)
         response = types.GenerateContentResponse(
             candidates=[types.Candidate(content=types.Content(parts=[types.Part(text="OK")]))],
@@ -102,7 +108,8 @@ async def gemini_media(tmp_path, monkeypatch, request):
             generate_content=AsyncMock(return_value=response),
             generate_content_stream=AsyncMock(side_effect=lambda **kwargs: chunks()),
         )
-        client = SimpleNamespace(aio=SimpleNamespace(models=models))
+        client = SimpleNamespace(aio=SimpleNamespace(models=models), vertexai=False,
+                                 _api_client=discovery_client._api_client)
         provider._client = provider._count_route_client = client
         provider._client_uses_canonical_developer_route = True
         wrapper = SurfaceProvider(provider, MediaOnlyDelivery(), coordinator=coordinator)
@@ -112,6 +119,9 @@ async def gemini_media(tmp_path, monkeypatch, request):
         # The synthetic client has no real transport to close.
         provider._client = provider._count_route_client = None
         await session.cleanup()
+        if "discovery_client" in locals():
+            await discovery_client.aio.aclose()
+            discovery_client.close()
 
 
 async def invoke(rig, request, operation):
