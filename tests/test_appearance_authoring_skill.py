@@ -88,7 +88,7 @@ async def _loader_probe(root, workspace, *, deferred=False, omitted=False):
                 path = (directory / relative).resolve(strict=True)
                 # Read only the appearance section of the general settings
                 # companion; unrelated long lines have the reader's normal cap.
-                limit = 9 if relative == "settings.md" else 2000
+                limit = 13 if relative == "settings.md" else 2000
                 result = await reader.execute({"file_path": str(path), "limit": limit})
                 assert result.success, result.error
                 expected = path.read_text().splitlines()[:limit]
