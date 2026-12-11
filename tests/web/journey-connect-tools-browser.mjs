@@ -143,10 +143,10 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
   await button('Return to chat').click();
   await backInTheChat();
  });
- // This step comes late on purpose. Now and then the list of the new service's
- // models never comes: the control keeps saying "Loading model settings…", also
- // after a reload, until the person looks at the connection in Settings again.
- // The step fails there, as a person would be stuck there.
+ // This step comes late on purpose. Before #2873 the host could publish an
+ // older "loading" copy over the new service's finished list of models. The
+ // control then kept saying "Loading model settings…", also after a reload,
+ // and this step failed there, about one run in ten.
  await step('Choose the new service\'s model for this chat',async()=>{
   await modelControl.click();
   await chatModel.getByRole('combobox',{name:'Connection',exact:true}).selectOption('Anthropic API');
