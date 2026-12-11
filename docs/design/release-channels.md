@@ -84,6 +84,16 @@ its installed identity. Keep the host process, delivery receipt, saved channel,
 work and held input unchanged. Interrupted setup uses its existing saved finish
 operation; an unconfirmed result is never a new submission.
 
+An initial complete-media installation has its original qualified archive and
+manifest receipt, not a public composed recipe. Explicit native-only maintenance
+can use another complete installer's original producer receipt when its host
+version, source, target, archive and manifest are exactly the current installed
+selection. The same owner verifies the retained EXE and extracted native inventory
+before app exit; it neither rewrites the host receipt nor invents a recipe or
+sequence. This unsequenced path cannot replace a different native app after an
+ordered `releaseSelection` has been accepted. Composed delivery keeps its existing
+host comparison and release-order checks.
+
 The installed native client requests this through the ordinary local command:
 `update --native --json` submits `updates.install` with `nativeOnly: true`.
 The native caller retains its existing command identity before submitting it

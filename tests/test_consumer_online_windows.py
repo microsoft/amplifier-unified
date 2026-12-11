@@ -108,6 +108,7 @@ def native_update(tmp_path, monkeypatch, private):
     from amplifier_web import windows_removal
     from tests.test_windows_consumer_desktop import request as desktop_request, complete
     from tests.test_release_channels import recipe, artifact
+    initial_owner, record_owner, program_owner = online._initial, online.payload.record, online._native_program
     root = tmp_path / 'installed'; root.mkdir()
     (root / 'app/config/services').mkdir(parents=True)
     (root / 'temp').mkdir()
@@ -205,7 +206,7 @@ def native_update(tmp_path, monkeypatch, private):
              'operation': 'e' * 32, 'yes': True}
     return SimpleNamespace(root=root, value=value, original=complete_raw, protected=protected, current=current,
         old=previous, incoming=incoming, task=task, run=run, owner=owner, children=children,
-        held_folders=held_folders,
+        held_folders=held_folders, initial_owner=initial_owner, record_owner=record_owner, program_owner=program_owner,
         path=root / 'temp' / ('online-' + value['operation'] + '-finish.json'))
 
 
@@ -234,6 +235,147 @@ def native_stage(native_update, monkeypatch):
     t.extract = extract
     monkeypatch.setattr(online.subprocess, 'run', extract)
     return t
+
+
+@pytest.fixture
+async def complete_native_stage(native_stage, selected, monkeypatch):
+    from amplifier_web import consumer_online, consumer_updates, windows_read_files
+    from tests.test_windows_packaged_host import rows
+    from tests.test_windows_consumer_desktop import complete_receipt
+    t = native_stage
+    source, delivery, manifest = selected
+    args = SimpleNamespace(repair=False, adopt_existing=False, make_shared_private=False,
+                           no_open=True, no_start=True)
+    prepared = {'version': '2.0.0', 'source': 'b' * 40, 'target': delivery['target'],
+                'directory': str(source)}
+    request = consumer_online._install_request(args, t.root,
+        {'completeHost': delivery, 'channel': 'recommended'}, source, prepared)
+    # Use the complete reader and original receipt writer, not a synthesized
+    # composed baseline. Only native ACL/process execution is substituted here.
+    (t.root / online.payload.RECEIPT).unlink()
+    t.initial_owner(t.root, source, request['delivery'], manifest, request)
+    monkeypatch.setattr(windows_read_files, 'open_file', lambda path: open(path, 'rb'))
+    runtime = online.payload.runtime(t.root)
+    async def probe(*argv, **options):
+        code = argv[argv.index('-c') + 1]
+        if code == consumer_updates.components.GRAPH_PROBE:
+            return json.dumps(rows(runtime))
+        from amplifier_web.app_updates import PROBE
+        assert code == PROBE
+        flags = {name: True for name in ('ok', 'isolated', 'packageInEnvironment', 'frontendPresent',
+                                        'loginAvailable', 'workerImportsAvailable')}
+        return 'AMPLIFIER_UPDATE_PROBE=' + json.dumps({**flags, 'stage': 'complete', 'version': '2.0.0'})
+    checked = await consumer_updates.qualify_runtime(runtime, run=probe)
+    receipt = online.payload.read(t.root)
+    proof = {'schema': 2, 'receiptDigest': online.payload._digest(receipt),
+             'installation': generations.bootstrap_identity(t.root / 'host/python'),
+             'qualification': {**checked, 'consumerBundle': receipt['delivery'],
+                               'version': receipt['version'], 'revision': receipt['revision']}}
+    (t.root / online.payload.QUALIFICATION).write_text(json.dumps(proof))
+    monkeypatch.setattr(online.payload, 'record', t.record_owner)
+    monkeypatch.setattr(online, '_native_program', t.program_owner)
+    monkeypatch.setattr(online, 'sys', SimpleNamespace(prefix=str(t.root / 'host/python')))
+    monkeypatch.setattr(online, '__file__', str(t.root / 'host/python/Lib/site-packages/amplifier_web/consumer_online_windows.py'))
+    t.value['delivery'] = request['delivery']
+    t.value['nativeInstallerReceipt'] = complete_receipt(
+        {**t.value, 'desktopSelection': t.incoming['desktopSelection']}, Path(t.value['nativeInstaller']))
+    t.current = online.payload.record(t.root / 'app')
+    assert 'recipe' not in t.current['delivery'] and 'recipe' not in t.current['consumerBundle']
+    t.protected.update({path: path.read_bytes() for path in t.protected})
+    t.protected.update({path: path.read_bytes() for path in (t.root / 'host').rglob('*') if path.is_file()})
+    return t
+
+
+async def test_complete_initial_native_update_keeps_real_zip_receipt_and_running_host(complete_native_stage):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = complete_native_stage
+    ready = await online.stage_native(t.value)
+    assert ready['readyToExit'] is True and ready['desktop'] == t.incoming['desktopSelection']
+    raw = t.stage_request.read_bytes()
+    assert ready['requestSha256'] == hashlib.sha256(raw).hexdigest()
+    assert json.loads(raw)['request']['nativeInstallerReceipt'] == t.value['nativeInstallerReceipt']
+    assert (await online.observe_native_update(t.root / 'app', t.value['operation']))['readyToExit'] is True
+    result = await online.run(t.value)
+    assert result['installationComplete'] is True and result['hostUnchanged'] is True
+    assert result['desktop'] == t.incoming['desktopSelection'] and result['hostRun'] == t.run
+    assert 'releaseSelection' not in result
+    assert 'releaseSelection' not in desktop.installed_record(t.root)
+    assert online.read_native_update_completion(t.root / 'app', t.value['operation'])['recipe'] is None
+    assert online.verify_native_update_completion(t.root / 'app', t.value['operation'])['installationComplete'] is True
+    assert t.stage_request.read_bytes() == raw
+    assert {path: path.read_bytes() for path in t.protected} == t.protected
+    assert len(t.extract_calls) == len(t.children) == 1
+
+
+@pytest.mark.parametrize('changed', ['archive', 'manifest', 'version', 'source', 'target', 'qualification', 'app-bytes', 'runtime-bytes',
+    'native-source', 'native-manifest', 'installer', 'task', 'run', 'pointer', 'channel', 'handoff', 'floor'])
+async def test_complete_native_refuses_changed_identity_before_replacement(complete_native_stage, monkeypatch, changed):
+    from amplifier_web import release_channel_settings
+    t = complete_native_stage
+    receipt = t.value['nativeInstallerReceipt']
+    if changed == 'archive':
+        t.value['delivery']['sha256'] = receipt['host']['sha256'] = 'e' * 64
+    elif changed == 'manifest':
+        t.value['delivery']['manifestSha256'] = receipt['host']['manifestSha256'] = 'f' * 64
+    elif changed == 'version':
+        t.value['version'] = receipt['version'] = receipt['host']['version'] = '3.0.0'
+        t.value['delivery']['url'] = t.value['delivery']['url'].replace('2.0.0', '3.0.0')
+    elif changed == 'source':
+        t.value['revision'] = receipt['source'] = receipt['host']['source'] = 'f' * 40
+    elif changed == 'target': receipt['host']['target'] = 'windows-aarch64'
+    elif changed == 'qualification':
+        path = t.root / online.payload.QUALIFICATION
+        value = json.loads(path.read_bytes()); value['receiptDigest'] = 'f' * 64
+        path.write_text(json.dumps(value))
+    elif changed == 'app-bytes':
+        (t.root / 'host/python/Lib/site-packages/amplifier_web/release-source.json').write_bytes(b'changed app')
+    elif changed == 'runtime-bytes': (t.root / 'host/python/python.exe').write_bytes(b'changed runtime')
+    elif changed == 'native-source': receipt['desktop']['source'] = 'f' * 40
+    elif changed == 'native-manifest': receipt['desktop']['manifestSha256'] = 'f' * 64
+    elif changed == 'installer': Path(t.value['nativeInstaller']).write_bytes(b'changed installer')
+    elif changed == 'task': t.task['state'] = 3
+    elif changed == 'run': t.owner.run = lambda: None
+    elif changed == 'pointer':
+        monkeypatch.setattr(generations, 'active', lambda home: {'bootstrap': {'digest': 'foreign'}})
+    elif changed == 'channel': monkeypatch.setattr(release_channel_settings, 'read_saved', lambda home: 'preview')
+    elif changed == 'handoff': t.owner.handoff_in_flight = lambda: True
+    else:
+        path = t.root / online.uninstall.COMPLETE
+        value = json.loads(path.read_bytes())
+        value['desktop']['releaseSelection'] = {'sequence': 17, 'recipeSha256': 'f' * 64}
+        path.write_text(json.dumps(value))
+    before = {path: path.read_bytes() for path in t.protected}
+    complete = (t.root / online.uninstall.COMPLETE).read_bytes()
+    # A changed native source stamp can only be discovered after its original
+    # extraction; its failure is retained, never represented as ready.
+    if changed == 'native-source':
+        with pytest.raises(ValueError): await online.stage_native(t.value)
+        assert len(t.extract_calls) == 1
+        assert json.loads(t.stage_request.read_bytes())['phase'] == 'failed'
+    else:
+        with pytest.raises(ValueError): await online.stage_native(t.value)
+        assert not t.extract_calls and not t.stage_request.exists()
+    assert not t.children and not (t.root / online.uninstall.STARTED).exists()
+    assert (t.root / online.uninstall.COMPLETE).read_bytes() == complete
+    assert {path: path.read_bytes() for path in before} == before
+
+
+async def test_complete_native_failed_original_is_not_reextracted(complete_native_stage, monkeypatch):
+    t = complete_native_stage
+    calls = []
+    async def failed(installer, source):
+        calls.append((installer, source))
+        return 1
+    monkeypatch.setattr(online, '_native_extract', failed)
+    with pytest.raises(ValueError, match='extractor did not finish'):
+        await online.stage_native(t.value)
+    raw = t.stage_request.read_bytes()
+    assert json.loads(raw)['phase'] == 'failed'
+    result = await online.stage_native(t.value)
+    assert result['readyToExit'] is False and result['status'] == 'failed'
+    assert len(calls) == 1 and t.stage_request.read_bytes() == raw
+    assert not t.children and not (t.root / online.uninstall.STARTED).exists()
+    assert {path: path.read_bytes() for path in t.protected} == t.protected
 
 
 async def test_native_stage_verifies_before_exit_and_reuses_exact_ready_result(native_stage, monkeypatch):

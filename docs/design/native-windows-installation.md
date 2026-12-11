@@ -5955,6 +5955,16 @@ while complete media compares verified application versions and refuses a
 downgrade. Native compilation, installation, repair and cleanup keep their separate
 results and existing owners; fresh-install evidence does not prove Repair.
 
+Native-only replacement of an initial complete-media installation uses that same
+verified host identity. Its request retains the original complete-installer
+receipt alongside the exact local EXE and legacy delivery; the producer's saved
+build path is never an executable location. Host archive, manifest, source,
+version and target must match the current private installation qualification.
+The existing stage and finish owners verify the native inventory and preserve the
+running host, saved channel and original receipt. No composed provenance is
+manufactured. An existing native release-order floor refuses an unsequenced
+different-native replacement; ordinary full Repair remains a separate operation.
+
 The installed Windows owner copies the client into `bin/desktop` during its saved
 finish operation and binds its identity in `unified-setup-complete.json`. Existing
 `bin` ownership supplies uninstall and after-exit cleanup. Client preferences,

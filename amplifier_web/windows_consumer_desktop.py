@@ -341,22 +341,100 @@ def install(root, request, *, pending=None):
     verified(root, selected)
 
 
+def native_selection(request):
+    """Read one captured native selection without inventing host provenance."""
+    from .consumer_updates import validate_delivery
+    if (not isinstance(request, dict) or request.get('target') not in {'windows-x86_64', 'windows-aarch64'}
+            or not isinstance(request.get('version'), str) or not re.fullmatch(r'\d+\.\d+\.\d+', request['version'])
+            or not isinstance(request.get('revision'), str) or not re.fullmatch('[a-f0-9]{40}', request['revision'])):
+        raise ValueError('Choose the exact native installer and its selected host.')
+    delivery = validate_delivery(request.get('delivery'), version=request['version'], target=request['target'])
+    if delivery.get('kind') == 'composed':
+        recipe = delivery['recipe']
+        native = recipe.get('native')
+        if ('nativeInstallerReceipt' in request or native is None or recipe['revision'] != request['revision']):
+            raise ValueError('The native app update has no exact release selection.')
+        return {key: native[key] for key in ('source', 'version', 'manifestSha256')} | {
+            'target': recipe['target'], 'entrypoint': 'Amplifier.exe'}
+    receipt = request.get('nativeInstallerReceipt')
+    try:
+        raw = json.dumps(receipt, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError('The complete native installer receipt is invalid.') from None
+    fields = {'schemaVersion', 'kind', 'target', 'version', 'source', 'bootstrapSha256', 'compiled',
+              'signed', 'nativeInstallQualified', 'host', 'includesApplication', 'desktop', 'webview2', 'file', 'sha256'}
+    host = {'version': request['version'], 'source': request['revision'], 'target': request['target'],
+            **{key: delivery[key] for key in ('sha256', 'manifestSha256')}}
+    if (request.get('nativeOnly') is not True or len(raw) > 128 * 1024
+            or not isinstance(receipt, dict) or set(receipt) != fields
+            or type(receipt.get('schemaVersion')) is not int or receipt['schemaVersion'] != 1
+            or receipt.get('kind') != 'windows-inno-complete-installer'
+            or receipt.get('compiled') is not True or receipt.get('includesApplication') is not True
+            or type(receipt.get('signed')) is not bool or type(receipt.get('nativeInstallQualified')) is not bool
+            or any(receipt.get(key) != host[key] for key in ('version', 'source', 'target'))
+            or receipt.get('host') != host
+            or any(not isinstance(receipt.get(key), str) or not re.fullmatch('[a-f0-9]{64}', receipt[key])
+                   for key in ('sha256', 'bootstrapSha256'))
+            or not isinstance(receipt.get('file'), str) or not receipt['file']
+            or not isinstance(receipt.get('webview2'), dict)
+            or not isinstance(receipt.get('desktop'), dict) or set(receipt['desktop']) != SELECTION_FIELDS):
+        raise ValueError('The complete native installer differs from the selected host.')
+    selected = _identity(receipt['desktop'])
+    if selected['target'] != request['target']:
+        raise ValueError('The complete native installer targets another platform.')
+    incoming = request.get('windowsDesktop')
+    if not isinstance(incoming, dict) or incoming.get('sha256') != selected['manifestSha256']:
+        raise ValueError('The complete native installer differs from its selected app inventory.')
+    return selected
+
+
+def native_order(request, previous):
+    """Keep published ordering; complete media grants no new sequence."""
+    from . import release_channels
+    selected, earlier = native_selection(request), _identity(previous)
+    recipe = request['delivery'].get('recipe')
+    if recipe is not None:
+        release_selection(recipe, previous=previous)
+        return release_channels.compare_native(recipe, installed=earlier)
+    if earlier is None:
+        return None
+    if earlier['target'] != selected['target']:
+        raise ValueError('The installed native app targets another platform.')
+    if selected == earlier:
+        return 'current'
+    if 'releaseSelection' in previous:
+        raise ValueError('Use the ordered release selection to replace this native app.')
+    return 'ahead' if _version(selected['version']) < _version(earlier['version']) else 'update'
+
+
+def verify_native_installer(request):
+    """Verify the supplied local EXE; the compiler's recorded path is inert."""
+    from .consumer_composition import MAX_BYTES as MAX_INSTALLER_BYTES, verify_artifact
+    native_selection(request)
+    installer = request.get('nativeInstaller')
+    if not isinstance(installer, str) or not Path(installer).is_absolute():
+        raise ValueError('Choose the exact retained native installer.')
+    recipe = request['delivery'].get('recipe')
+    if recipe is not None:
+        return verify_artifact(installer, recipe['native']['installer'])
+    installer = Path(installer)
+    size = _regular(installer).st_size
+    if (not 0 < size <= MAX_INSTALLER_BYTES
+            or not _matches(installer, {'size': size, 'sha256': request['nativeInstallerReceipt']['sha256']})):
+        raise ValueError('The complete native installer differs from its compiler receipt.')
+    return installer
+
+
 def native_source(request):
     """Bind the final installer and its exact native inventory before effects."""
-    from .consumer_composition import validate_recipe, verify_artifact
-    recipe = validate_recipe(request['delivery']['recipe'], target=request['target'])
-    native = recipe.get('native')
+    expected = native_selection(request)
     incoming = request.get('windowsDesktop')
-    installer = request.get('nativeInstaller')
-    if (native is None or not isinstance(incoming, dict) or set(incoming) != {'directory', 'sha256'}
+    if (not isinstance(incoming, dict) or set(incoming) != {'directory', 'sha256'}
             or not isinstance(incoming['directory'], str) or not Path(incoming['directory']).is_absolute()
-            or not isinstance(incoming['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', incoming['sha256'])
-            or not isinstance(installer, str) or not Path(installer).is_absolute()):
+            or not isinstance(incoming['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', incoming['sha256'])):
         raise ValueError('Choose the exact native installer and its selected app files.')
-    verify_artifact(installer, native['installer'])
+    verify_native_installer(request)
     selected, _, _ = source_info(incoming['directory'], incoming['sha256'], request['target'])
-    expected = {key: native[key] for key in ('source', 'version', 'manifestSha256')} | {
-        'target': recipe['target'], 'entrypoint': 'Amplifier.exe'}
     if selected != expected:
         raise ValueError('The native app differs from the selected release.')
     return selected

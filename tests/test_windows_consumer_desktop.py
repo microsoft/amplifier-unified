@@ -40,6 +40,33 @@ def complete(root, value):
     (root / windows_uninstall.COMPLETE).write_text(json.dumps(online._complete(value)))
 
 
+def complete_receipt(value, installer):
+    """Original complete compiler shape; its build-machine path is not a source."""
+    return {'schemaVersion': 1, 'kind': 'windows-inno-complete-installer',
+            'target': value['target'], 'version': value['version'], 'source': value['revision'],
+            'compiled': True, 'includesApplication': True, 'signed': False, 'nativeInstallQualified': False,
+            'bootstrapSha256': 'd' * 64, 'file': r'D:\original-compiler\AmplifierSetup.exe',
+            'sha256': hashlib.sha256(Path(installer).read_bytes()).hexdigest(),
+            'host': {'version': value['version'], 'source': value['revision'], 'target': value['target'],
+                     **{key: value['delivery'][key] for key in ('sha256', 'manifestSha256')}},
+            'desktop': dict(value['desktopSelection']),
+            'webview2': {'schema_version': 1, 'product': 'microsoft-edge-webview2-standalone',
+                         'target': value['target'], 'signature': 'Valid', 'publisher': 'O=Microsoft Corporation',
+                         'bytes': 123, 'sha256': 'e' * 64, 'url': inno.WEBVIEW_OFFLINE_URLS[value['target']]}}
+
+
+def complete_native_request(tmp_path):
+    value = request(tmp_path)
+    installer = tmp_path / 'AmplifierSetup.exe'
+    installer.write_bytes(b'exact final complete native installer')
+    value.update(nativeOnly=True, nativeInstaller=str(installer), delivery={
+        'url': f'https://github.com/microsoft/amplifier-unified/releases/download/v{value["version"]}/'
+               f'amplifier-unified-{value["version"]}-{value["target"]}.zip',
+        'sha256': 'f' * 64, 'manifestSha256': 'c' * 64, 'target': value['target']})
+    value['nativeInstallerReceipt'] = complete_receipt(value, installer)
+    return value
+
+
 @pytest.mark.parametrize('desktop_field', [{}, {'desktop': None}])
 def test_completion_presence_keeps_headless_distinct_from_missing(tmp_path, private, desktop_field):
     root = tmp_path / 'install'; root.mkdir()
@@ -137,6 +164,7 @@ def add_asset(value, name, data):
                                   'relative-installer', 'relative-source', 'extra-field', 'invalid-hash'])
 def test_native_source_binds_final_installer_and_exact_app_inventory(tmp_path, change):
     from tests.test_release_channels import recipe, artifact
+    from amplifier_web import release_channels
     value = request(tmp_path)
     installer = tmp_path / 'AmplifierSetup.exe'
     installer.write_bytes(b'exact final native installer')
@@ -144,8 +172,10 @@ def test_native_source_binds_final_installer_and_exact_app_inventory(tmp_path, c
     native = {'product': 'amplifier-client-windows', 'packageKind': 'windows-inno-complete-installer',
               **{key: selected[key] for key in ('source', 'version', 'manifestSha256')},
               'installer': artifact('AmplifierSetup.exe', installer.read_bytes())}
-    value.update(nativeInstaller=str(installer), delivery={'recipe': {
-        **recipe(), 'target': value['target'], 'schemaVersion': 2, 'native': native}})
+    value.update(nativeInstaller=str(installer), delivery=release_channels.delivery({'recipe': {
+        **recipe(value['version']), 'revision': value['revision'], 'target': value['target'],
+        'schemaVersion': 2, 'native': native}}))
+    native = value['delivery']['recipe']['native']
     if change == 'installer': installer.write_bytes(b'different final native installer')
     elif change in {'source', 'manifest'}: native['source' if change == 'source' else 'manifestSha256'] = 'f' * (40 if change == 'source' else 64)
     elif change == 'version': native['version'] = '1.2.4'
@@ -158,6 +188,130 @@ def test_native_source_binds_final_installer_and_exact_app_inventory(tmp_path, c
         with pytest.raises(ValueError): desktop.native_source(value)
     else:
         assert desktop.native_source(value) == selected
+
+
+def test_complete_native_source_uses_original_receipt_and_never_its_recorded_path(tmp_path):
+    value = complete_native_request(tmp_path)
+    original = json.dumps(value, sort_keys=True)
+    assert desktop.native_selection(value) == value['desktopSelection']
+    assert desktop.verify_native_installer(value) == Path(value['nativeInstaller'])
+    assert desktop.native_source(value) == value['desktopSelection']
+    assert json.dumps(value, sort_keys=True) == original
+    assert 'recipe' not in value['delivery'] and 'releaseSelection' not in value['desktopSelection']
+
+
+def test_complete_native_selection_refuses_a_changed_declared_inventory_before_file_reads(tmp_path, monkeypatch):
+    value = complete_native_request(tmp_path)
+    value['windowsDesktop']['sha256'] = 'e' * 64
+    def no_file_reads(*args, **kwargs):
+        pytest.fail('A changed declared inventory must be refused before installer/source reads.')
+    monkeypatch.setattr(desktop, '_open_file', no_file_reads)
+    with pytest.raises(ValueError, match='selected app inventory'): desktop.native_selection(value)
+
+
+@pytest.mark.parametrize('change', ['host-sha256', 'host-manifestSha256', 'host-version', 'host-source',
+                                  'host-target', 'receipt-version', 'receipt-source', 'receipt-target',
+                                  'compiled', 'includesApplication', 'schemaVersion', 'kind', 'sha256',
+                                  'bootstrapSha256', 'desktop-target', 'desktop-source', 'desktop-version',
+                                  'desktop-manifestSha256', 'desktop-entrypoint', 'desktop-floor',
+                                  'missing-receipt', 'extra-field', 'oversize', 'not-native',
+                                  'installer-bytes', 'inventory-source', 'inventory-manifest'])
+def test_complete_native_source_refuses_changed_original_bindings(tmp_path, change):
+    value = complete_native_request(tmp_path)
+    receipt = value['nativeInstallerReceipt']
+    if change.startswith('host-'):
+        receipt['host'][change.removeprefix('host-')] = 'changed'
+    elif change.startswith('receipt-'):
+        receipt[change.removeprefix('receipt-')] = 'changed'
+    elif change in {'compiled', 'includesApplication', 'schemaVersion'}:
+        receipt[change] = 1 if change != 'schemaVersion' else True
+    elif change in {'kind', 'sha256', 'bootstrapSha256'}:
+        receipt[change] = 'changed'
+    elif change.startswith('desktop-'):
+        key = change.removeprefix('desktop-')
+        receipt['desktop'][key if key != 'floor' else 'releaseSelection'] = 'changed'
+    elif change == 'missing-receipt': value.pop('nativeInstallerReceipt')
+    elif change == 'extra-field': receipt['trusted'] = True
+    elif change == 'oversize': receipt['file'] = 'x' * (128 * 1024)
+    elif change == 'not-native': value.pop('nativeOnly')
+    elif change == 'installer-bytes': Path(value['nativeInstaller']).write_bytes(b'changed installer')
+    elif change == 'inventory-source': receipt['desktop']['source'] = 'f' * 40
+    else: receipt['desktop']['manifestSha256'] = 'f' * 64
+    before = {path: path.read_bytes() for path in tmp_path.rglob('*') if path.is_file()}
+    with pytest.raises(ValueError): desktop.native_source(value)
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'hardlink', 'empty'])
+def test_complete_native_installer_requires_one_bounded_regular_file(tmp_path, kind):
+    value = complete_native_request(tmp_path)
+    installer = Path(value['nativeInstaller'])
+    if kind == 'empty': installer.write_bytes(b'')
+    else:
+        linked = tmp_path / 'linked.exe'
+        linked.symlink_to(installer) if kind == 'symlink' else linked.hardlink_to(installer)
+        value['nativeInstaller'] = str(linked)
+    with pytest.raises(ValueError): desktop.verify_native_installer(value)
+
+
+@pytest.mark.parametrize('size,allowed', [(desktop.MAX_BYTES + 1, True), (8 * 1024 ** 3 + 1, False)])
+def test_complete_installer_keeps_artifact_bound_separate_from_native_inventory(tmp_path, monkeypatch, size, allowed):
+    from types import SimpleNamespace
+    value = complete_native_request(tmp_path)
+    monkeypatch.setattr(desktop, '_regular', lambda path: SimpleNamespace(st_size=size))
+    checked = []
+    def matches(path, row):
+        checked.append(row)
+        return row == {'size': size, 'sha256': value['nativeInstallerReceipt']['sha256']}
+    monkeypatch.setattr(desktop, '_matches', matches)
+    if allowed:
+        assert desktop.verify_native_installer(value) == Path(value['nativeInstaller'])
+        assert len(checked) == 1
+    else:
+        with pytest.raises(ValueError): desktop.verify_native_installer(value)
+        assert not checked
+
+
+@pytest.mark.parametrize('version,result', [('1.2.2', 'update'), ('1.2.3', 'current'), ('1.2.4', 'ahead'),
+                                           ('1.2.3-preview.1', 'update')])
+def test_complete_native_order_preserves_semantic_version_and_absence(tmp_path, version, result):
+    value = complete_native_request(tmp_path)
+    previous = {**value['desktopSelection'], 'version': version}
+    assert desktop.native_order(value, previous) == result
+    assert desktop.native_order(value, None) is None
+
+
+@pytest.mark.parametrize('change', [None, 'source', 'manifestSha256', 'version'])
+def test_complete_native_request_cannot_replace_an_ordered_desktop(tmp_path, change):
+    value = complete_native_request(tmp_path)
+    previous = {**value['desktopSelection'], 'releaseSelection': {'sequence': 7, 'recipeSha256': 'a' * 64}}
+    if change is not None:
+        previous[change] = {'source': 'b' * 40, 'manifestSha256': 'b' * 64, 'version': '1.2.2'}[change]
+        with pytest.raises(ValueError, match='ordered release selection'): desktop.native_order(value, previous)
+    else:
+        assert desktop.native_order(value, previous) == 'current'
+        assert desktop.completion(value['desktopSelection'], previous=previous) == previous
+
+
+def test_composed_native_request_rejects_complete_receipt_and_keeps_release_floor(tmp_path):
+    from amplifier_web import release_channels
+    from tests.test_release_channels import recipe, artifact
+    value = complete_native_request(tmp_path)
+    selected = value['desktopSelection']
+    incoming = {**recipe(value['version'], sequence=8), 'revision': value['revision'],
+                'target': value['target'], 'schemaVersion': 2, 'native': {
+                    'product': 'amplifier-client-windows', 'packageKind': 'windows-inno-complete-installer',
+                    **{key: selected[key] for key in ('source', 'version', 'manifestSha256')},
+                    'installer': artifact('AmplifierSetup.exe', Path(value['nativeInstaller']).read_bytes())}}
+    value['delivery'] = release_channels.delivery({'recipe': incoming})
+    with pytest.raises(ValueError, match='exact release selection'): desktop.native_selection(value)
+    value.pop('nativeInstallerReceipt')
+    assert desktop.native_source(value) == selected
+    assert desktop.native_order(value, selected) == 'current'
+    previous = {**selected, 'releaseSelection': {'sequence': 9, 'recipeSha256': 'a' * 64}}
+    with pytest.raises(ValueError, match='older or changed'): desktop.native_order(value, previous)
+    previous['releaseSelection']['sequence'] = 8
+    with pytest.raises(ValueError, match='older or changed'): desktop.native_order(value, previous)
 
 
 @pytest.mark.parametrize('state', ['partial-old', 'absent', 'foreign-file', 'foreign-directory',
