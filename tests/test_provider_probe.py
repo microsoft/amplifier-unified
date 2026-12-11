@@ -4,7 +4,7 @@ from amplifier_web import provider_probe
 
 @pytest.mark.parametrize('source_choice', ['included', 'different-pin', 'missing-wheel'])
 async def test_setup_probe_pairs_serving_runtime_and_policy_with_retained_generation(
-    tmp_path, monkeypatch, source_choice,
+    tmp_path, monkeypatch, caplog, source_choice,
 ):
     """Real selection/query/admission; transport and the old interpreter are modeled.
 
@@ -120,8 +120,17 @@ class FixtureProvider:
             with pytest.raises(ValueError) as raised:
                 await manager.probe('providers.testMessage',
                     {'id': 'fixture', 'model': 'fixture-model'}, str(tmp_path))
+            # An unmatched pin fails source resolution directly. A captured
+            # source without its selected wheel reaches strict activation,
+            # which wraps the package-policy refusal in ModuleActivationError.
+            category = ('ModuleActivationError' if source_choice == 'missing-wheel'
+                        else 'SourceResolutionDenied')
             assert raised.value.diagnostic == {
-                'module': module, 'stage': 'preparation', 'category': 'SourceResolutionDenied'}
+                'module': module, 'stage': 'preparation', 'category': category}
+            if source_choice == 'missing-wheel':
+                assert ('amplifier_foundation.modules.activator', 40,
+                        f'Failed to activate {module}: Source package has no selected wheel'
+                        ) in caplog.record_tuples
             assert import_name not in sys.modules
         assert len(launches) == len(finished) == 1
         command, environment = launches[0]
