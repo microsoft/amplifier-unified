@@ -168,8 +168,8 @@ def definitions(schema, string):
                                  "sourceRevision": {**string(100), "description": "Legacy inspected working-folder snapshot digest, not a Git commit. Supply this or expectedCommit, never both."},
                                  "ref": string(500), "branch": string(500)}, ["kind"]),
         }, ["title", "text"])),
-        "coordination.recoverCreation": ("Explicitly finish an existing worker whose objective preparation is unknown, before any brief was submitted. Supply its original creation requestId and a new stable command ID. Reuses the verified root, checkout, configuration and exact objective; authorizes that saved initial brief once under the new request. Preserves the original unknown outcome. Stop, changed authority, uncertain input or an unverified worker refuse recovery; ordinary retries only read their receipts.", schema({
-            "requestId": string(200),
+        "coordination.recoverCreation": ("Explicitly finish an existing worker whose objective preparation is unknown, before any brief was submitted. Supply its original creation requestId and a new stable command ID; a direct user also names senderSessionId. This new instruction captures the current owner's task and Cancel boundary, including after an earlier cancellation, without renewing the old request. Reuses the verified root, checkout, configuration and exact objective; authorizes that saved initial brief once under the new request. Preserves the original unknown outcome. Later Cancel, changed current authority, uncertain input or an unverified worker refuse recovery; ordinary retries only read their receipts.", schema({
+            "requestId": string(200), "senderSessionId": string(200),
         }, ["requestId"])),
         "coordination.read": ("Read a bounded window from one existing native conversation without selecting or warming it.", schema({
             **sid, "scope": {"enum": ["workspace", "all"]}, "messageId": string(200), "offset": {"type": "integer", "minimum": 0},

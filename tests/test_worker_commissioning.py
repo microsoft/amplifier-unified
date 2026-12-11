@@ -7,6 +7,7 @@ model request, native-process restart or model efficacy is claimed here.
 import asyncio
 import copy
 import json
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -409,7 +410,7 @@ async def test_explicit_commission_recovery_reuses_root_checkout_and_objective_o
     assert len([row for row in runtime.inputs if row[0] == target['id']]) == 1
 
 
-@pytest.mark.parametrize('change', ['stop', 'task', 'epoch', 'paused', 'member', 'readmitted', 'controls',
+@pytest.mark.parametrize('change', ['stop', 'paused', 'completed', 'member', 'readmitted', 'controls',
                                   'configuration', 'checkout', 'native-writer', 'unknown-brief'])
 async def test_commission_recovery_refuses_changed_or_unknown_authority(app, tmp_path, monkeypatch, change):
     runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
@@ -417,12 +418,8 @@ async def test_commission_recovery_refuses_changed_or_unknown_authority(app, tmp
     directory = app.data_dir / 'sessions' / target['id']
     if change == 'stop':
         target['interruptionRevision'] = 1
-    elif change == 'task':
-        source['task']['id'] = 'another-task'
-    elif change == 'epoch':
-        source['task']['continuationEpoch'] += 1
-    elif change == 'paused':
-        source['task']['status'] = 'paused'
+    elif change in {'paused', 'completed'}:
+        source['task']['status'] = change
     elif change == 'member':
         assignment = app.assignments.current(source)
         assignment['members'][target['id']]['status'] = 'retired'
@@ -445,13 +442,180 @@ async def test_commission_recovery_refuses_changed_or_unknown_authority(app, tmp
             'target': {'sessionId': target['id']}, 'delivery': 'unknown'})
     app.db.commit()
     control_before = (directory / 'control-state.json').read_bytes()
-    with pytest.raises((AppError, ValueError, RuntimeError), match='changed|stopped|unsubmitted|unavailable|writer|member|retired|bound'):
+    with pytest.raises((AppError, ValueError, RuntimeError), match='changed|stopped|paused|completed|unsubmitted|unavailable|writer|member|retired|bound'):
         await recover_commission(app, source, request)
     assert not app.db.execute("SELECT 1 FROM commands WHERE id='recover'").fetchone()
     assert not runtime.inputs
     assert app.collaboration.receipt(request['requestId']) == original
     assert (directory / 'control-state.json').read_bytes() == control_before
     assert len(app.worktrees.git.records()) == 1
+
+
+async def cancel_requester(app, source):
+    await app.dispatch('conversation.stop', {'sessionId': source['id']},
+                       origin='ui', command_id='cancel-requester')
+    await until(lambda: source['status'] == 'stopped')
+    assert source['interruptionRevision'] == 1
+    # This scripted transport's stop emits only status. Supply its native
+    # terminal observation too; never turn the old generation into new input.
+    old = source['collaborationGeneration']
+    await app.on_runtime_event('runtime.generation', {
+        'sessionId': source['id'], 'rootSessionId': source['id'],
+        'event': 'generation.detached', 'generation_id': old['id'], 'input_ids': old['inputIds']})
+    assert source['collaborationGeneration']['terminal']
+
+
+async def fresh_requester_input(app, runtime, source):
+    await app.dispatch('conversation.send', {
+        'sessionId': source['id'], 'text': 'Resume the task; deliberately recover the retained unsubmitted workers.',
+        'expectedInterruptionRevision': source['interruptionRevision']},
+        origin='ui', command_id='renewed-owner-input')
+    await until(lambda: any(row[:2] == (source['id'], 'renewed-owner-input') for row in runtime.inputs))
+    await generation(app, source, 'renewed-owner-generation', ['renewed-owner-input'],
+                     interruption_revision=source['interruptionRevision'])
+
+
+async def current_recovery(app, source, request, route):
+    if route == 'agent':
+        return await recover_commission(app, source, request)
+    return await app.dispatch('coordination.recoverCreation',
+        {'requestId': request['requestId'], 'senderSessionId': source['id']},
+        origin=route, command_id='recover', include_state=False)
+
+
+@pytest.mark.parametrize('route', ['agent', 'ui', 'user'])
+async def test_recovery_after_cancel_uses_new_explicit_current_authority(app, tmp_path, monkeypatch, route):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    target = app._session(request['sessionId'])
+    source_task = copy.deepcopy(source['task'])
+    roots = len(app.state['sessions'])
+    await cancel_requester(app, source)
+    assert source['task'] == source_task
+    assert app.collaboration.receipt(request['requestId']) == original
+    if route == 'agent':
+        await fresh_requester_input(app, runtime, source)
+    elif route == 'user':
+        # A deliberate current-user instruction binds the current task too;
+        # the old task's identity is retained evidence, not renewed authority.
+        source['task'] = {**source_task, 'id': 'renewed-owner-task', 'revision': 1, 'continuationEpoch': 1}
+        source_task = copy.deepcopy(source['task'])
+    recovered = await current_recovery(app, source, request, route)
+    await initial_accepted(app, recovered['initialInputId'])
+    assert recovered['sourceInterruptionRevision'] == source['interruptionRevision'] == 1
+    assert recovered['sourceTaskId'] == source_task['id']
+    assert recovered['sourceTaskContinuationEpoch'] == source_task['continuationEpoch']
+    assert recovered['sourceGenerationId'] == ('renewed-owner-generation' if route == 'agent' else None)
+    assert recovered['sourceInputIds'] == (['renewed-owner-input'] if route == 'agent' else [])
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert original['sourceInterruptionRevision'] == 0
+    assert target['collaboration'] == original['result']
+    assert not app.db.execute('SELECT 1 FROM commands WHERE id=?', (original['initialInputId'],)).fetchone()
+    assert [row[1] for row in runtime.inputs if row[0] == target['id']] == [recovered['initialInputId']]
+    saved = json.loads((app.data_dir / 'sessions' / target['id'] / 'control-state.json').read_text())
+    assert set(saved['taskReceipts']) == {original['requestId'] + ':objective'}
+    assert len(app.state['sessions']) == roots and len(app.worktrees.git.records()) == 1
+    assert (await current_recovery(app, source, request, route))['duplicate']
+
+
+@pytest.mark.parametrize('fresh', [False, True])
+async def test_recovery_rejects_cancelled_or_superseded_agent_binding(app, tmp_path, monkeypatch, fresh):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    old = copy.deepcopy(source['collaborationGeneration'])
+    await cancel_requester(app, source)
+    if fresh:
+        await fresh_requester_input(app, runtime, source)
+    with pytest.raises(AppError, match='current transport-bound'):
+        await app.app_bridge('dispatch', {
+            'action': 'coordination.recoverCreation', 'args': {'requestId': request['requestId']},
+            'id': 'stale-recovery', '_runtimeSessionId': source['id'], '_generationId': old['id'],
+            '_inputBindings': [{'inputId': identity, 'clientId': None} for identity in old['inputIds']]}, source['id'])
+    assert not app.db.execute("SELECT 1 FROM commands WHERE id='stale-recovery'").fetchone()
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert not any(row[0] == request['sessionId'] for row in runtime.inputs)
+
+
+@pytest.mark.parametrize('route', ['agent', 'ui', 'user'])
+async def test_recovery_cannot_name_another_original_owner(app, tmp_path, monkeypatch, route):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    other = next(row for row in app.state['sessions'] if row['id'] not in {source['id'], request['sessionId']})
+    if route == 'agent':
+        await generation(app, other, 'other-current-generation', ['other-input'])
+    with pytest.raises(AppError, match='your settled commissioning'):
+        await current_recovery(app, other, request, route)
+    assert not app.db.execute("SELECT 1 FROM commands WHERE id='recover'").fetchone()
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert not runtime.inputs
+
+
+async def test_recovery_rejects_agent_without_current_input_binding(app, tmp_path, monkeypatch):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    await cancel_requester(app, source)
+    await fresh_requester_input(app, runtime, source)
+    with pytest.raises(AppError, match='current transport-bound input'):
+        await agent_action(app, source, 'coordination.recoverCreation',
+                           {'requestId': request['requestId']}, 'unbound-recovery', inputs=[])
+    assert not app.db.execute("SELECT 1 FROM commands WHERE id='unbound-recovery'").fetchone()
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert not any(row[0] == request['sessionId'] for row in runtime.inputs)
+
+
+@pytest.mark.parametrize('route', ['agent', 'ui'])
+@pytest.mark.parametrize('change', ['stop', 'task', 'epoch'])
+async def test_recovery_rechecks_new_authority_after_admission(app, tmp_path, monkeypatch, route, change):
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    await cancel_requester(app, source)
+    if route == 'agent':
+        await fresh_requester_input(app, runtime, source)
+    finish_create = app.collaboration.finish_create
+    release = asyncio.Event()
+    async def wait_before_preparation(identity):
+        await release.wait()
+        return await finish_create(identity)
+    monkeypatch.setattr(app.collaboration, 'finish_create', wait_before_preparation)
+    recovered = await current_recovery(app, source, request, route)
+    if change == 'stop':
+        await app.dispatch('conversation.stop', {'sessionId': source['id']},
+                           origin='ui', command_id='cancel-recovery')
+        await until(lambda: source['status'] == 'stopped')
+        assert source['interruptionRevision'] == 2
+    elif change == 'task':
+        source['task']['id'] = 'replaced-after-admission'
+    else:
+        source['task']['continuationEpoch'] += 1
+    release.set()
+    await settled(app, recovered['requestId'], 'suppressed')
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert not app.db.execute('SELECT 1 FROM commands WHERE id=?', (recovered['initialInputId'],)).fetchone()
+    assert not any(row[0] == request['sessionId'] for row in runtime.inputs)
+
+
+async def test_user_recovery_does_not_recapture_cancel_during_checkout_inspection(app, tmp_path, monkeypatch):
+    import amplifier_web.worker_commissioning as commissioning
+    runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    await cancel_requester(app, source)
+    inspect = commissioning.inspect_checkout
+    entered, release = threading.Event(), threading.Event()
+    def inspect_after_wait(*args):
+        entered.set()
+        assert release.wait(5)
+        return inspect(*args)
+    monkeypatch.setattr(commissioning, 'inspect_checkout', inspect_after_wait)
+    pending = asyncio.create_task(current_recovery(app, source, request, 'ui'))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        await app.dispatch('conversation.stop', {'sessionId': source['id']},
+                           origin='ui', command_id='cancel-recovery-before-admission')
+        await until(lambda: source['status'] == 'stopped')
+        release.set()
+        with pytest.raises(AppError, match='current recovery instruction changed'):
+            await pending
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+    assert source['interruptionRevision'] == 2
+    assert not app.db.execute("SELECT 1 FROM commands WHERE id='recover'").fetchone()
+    assert app.collaboration.receipt(request['requestId']) == original
+    assert not runtime.inputs
 
 
 async def test_recovery_restart_after_objective_commit_never_replays_old_brief(app, tmp_path, monkeypatch):
@@ -516,18 +680,26 @@ async def test_recovery_native_mount_rejects_controls_changed_after_host_admissi
     assert app.collaboration.receipt(request['requestId']) == original
 
 
-async def test_recovery_rechecks_stop_at_the_initial_input_transaction(app, tmp_path, monkeypatch):
+@pytest.mark.parametrize('stop_owner', ['target', 'requester'])
+async def test_recovery_rechecks_stop_at_the_initial_input_transaction(app, tmp_path, monkeypatch, stop_owner):
     runtime, source, request, original = await failed_objective(app, tmp_path, monkeypatch)
+    if stop_owner == 'requester':
+        await cancel_requester(app, source)
+        await fresh_requester_input(app, runtime, source)
     loaded = app.history.ensure_loaded
     async def stop_before_send(sid, *args, **kwargs):
         result = await loaded(sid, *args, **kwargs)
         row = app.db.execute("SELECT receipt FROM commands WHERE id='recover'").fetchone()
         if sid == request['sessionId'] and row and json.loads(row[0])['phase'] == 'objective_ready':
-            app._session(sid).update(status='stopped', interruptionRevision=1)
+            if stop_owner == 'target':
+                app._session(sid).update(status='stopped', interruptionRevision=1)
+            else:
+                await app.dispatch('conversation.stop', {'sessionId': source['id']},
+                                   origin='ui', command_id='late-cancel-requester')
         return result
     monkeypatch.setattr(app.history, 'ensure_loaded', stop_before_send)
     recovered = await recover_commission(app, source, request)
-    await settled(app, recovered['requestId'], 'unknown')
+    await settled(app, recovered['requestId'], 'unknown' if stop_owner == 'target' else 'suppressed')
     assert not app.db.execute('SELECT 1 FROM commands WHERE id=?', (recovered['initialInputId'],)).fetchone()
-    assert not runtime.inputs
+    assert not any(row[0] == request['sessionId'] for row in runtime.inputs)
     assert app.collaboration.receipt(request['requestId']) == original
