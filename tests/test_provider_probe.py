@@ -2,6 +2,205 @@ import pytest
 from amplifier_web import provider_probe
 
 
+@pytest.mark.parametrize('source_choice', ['included', 'different-pin', 'missing-wheel'])
+async def test_setup_probe_pairs_serving_runtime_and_policy_with_retained_generation(
+    tmp_path, monkeypatch, source_choice,
+):
+    """Real selection/query/admission; transport and the old interpreter are modeled.
+
+    The old command selects a v1 Foundation while inheriting a v2 payload policy.
+    No provider SDK, network or actual inference is used by this fixture.
+    """
+    import json
+    import os
+    from pathlib import Path
+    import sys
+    from types import SimpleNamespace
+    from amplifier_foundation.sources import policy
+    from amplifier_web import consumer_updates, probe_diagnostics, probe_process
+    from amplifier_web.consumer_bundles import manifest_digest
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.setup import SetupManager
+    from test_consumer_runtime import bundle, reseal
+
+    payload, uri = bundle(tmp_path)
+    source = payload / ('runtime/sources/' + 'b' * 24)
+    module = 'provider-launch-fixture'
+    import_name = 'amplifier_module_provider_launch_fixture'
+    (source / (import_name + '.py')).write_text('''\
+from types import SimpleNamespace
+class FixtureProvider:
+    def __init__(self, config=None): pass
+    def get_info(self): return {'name': 'Launch fixture', 'config_fields': []}
+    async def complete(self, request):
+        assert request.model == 'fixture-model' and len(request.tools) == 1
+        return SimpleNamespace(model=request.model,
+            content=[SimpleNamespace(type='text', text='synthetic response')])
+''')
+    if source_choice == 'missing-wheel':
+        records = json.loads((payload / 'runtime/sources.json').read_text())
+        records['sources'][0]['packages'] = []
+        (payload / 'runtime/sources.json').write_text(json.dumps(records))
+    manifest = json.loads((payload / 'bundle.json').read_text())
+    manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                               'runtimeInputSha256': 'd' * 64}
+    (payload / 'bundle.json').write_text(json.dumps(manifest))
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    home = tmp_path / 'home'
+    pointer = home / 'updates/active.json'
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({'current': 'e' * 32}))
+    original_pointer = pointer.read_bytes()
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    # A connection helper has no chat content binding to inherit.
+    monkeypatch.setenv('AMPLIFIER_RUNTIME_CONTENT', '[{"unrelated":"chat"}]')
+    monkeypatch.setattr(sys, 'prefix', str(payload / 'python'))
+    monkeypatch.setattr(sys, 'path', sys.path[:])
+    monkeypatch.setattr(sys, 'dont_write_bytecode', sys.dont_write_bytecode)
+    monkeypatch.setenv('AMPLIFIER_HOME', str(home / 'foundation'))
+    # Installation qualification is a seam; the serving interpreter, complete
+    # payload verification, launch command and query source policy remain real.
+    monkeypatch.setattr(consumer_updates, 'runtime_qualification',
+                        lambda actual_home, folder: ({}, ('fixture-qualification',)))
+    monkeypatch.setattr(consumer_updates, 'runtime_delivery', lambda selected, record: {})
+    chosen = uri if source_choice != 'different-pin' else uri.rsplit('@', 1)[0] + '@' + 'f' * 40
+    config = HostConfig(home, tmp_path, {'config': {'providers': [
+        {'module': module, 'id': 'fixture', 'source': chosen, 'config': {}}]}}, home / 'foundation')
+    manager = SetupManager(home)
+    monkeypatch.setattr(manager, 'config', lambda workspace: config)
+    preparations = []
+    def old_project(actual_home, generation):
+        preparations.append((actual_home, generation))
+        return home / 'runtime/retained-v1'
+    monkeypatch.setattr('amplifier_web.runtime_environment.prepare_project', old_project)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: '/fixture/uv')
+    launches, finished = [], []
+    async def spawn(*command, **kwargs):
+        launches.append((command, kwargs['env']))
+        return SimpleNamespace(returncode=0, stderr=None, command=command, env=kwargs['env'])
+    async def stderr_tail(stream): return ''
+    async def communicate(process, data):
+        # Model exactly the selected interpreter's policy version, then use the
+        # actual query and error projection. Never turn baseline's error green.
+        with monkeypatch.context() as child:
+            child.setattr(os, 'environ', process.env.copy())
+            child.setattr(policy, 'SOURCE_RESOLUTION_POLICY_VERSION',
+                          2 if process.command[0] == str(runtime.python) else 1)
+            try:
+                result = await provider_probe.query(json.loads(data))
+            except provider_probe.ProbeFailure as exc:
+                result = {'error': str(exc), 'diagnostic': exc.diagnostic}
+        return json.dumps(result).encode()
+    async def stop(process, stderr_task):
+        await stderr_task
+        finished.append(process)
+    monkeypatch.setattr(probe_process, 'spawn', spawn)
+    monkeypatch.setattr(probe_process, 'stop', stop)
+    monkeypatch.setattr(probe_diagnostics, 'communicate', communicate)
+    monkeypatch.setattr(probe_diagnostics, 'stderr_tail', stderr_tail)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Connection probe tried to fetch sources or install dependencies')
+    for name, kind in (('file', 'File'), ('git', 'Git'), ('http', 'Http'), ('zip', 'Zip')):
+        handler = __import__('amplifier_foundation.sources.' + name, fromlist=['x'])
+        monkeypatch.setattr(getattr(handler, kind + 'SourceHandler'), 'resolve', forbidden)
+    monkeypatch.setattr('subprocess.run', forbidden)
+    monkeypatch.setattr('subprocess.check_output', forbidden)
+    try:
+        if source_choice == 'included':
+            result = await manager.probe('providers.testMessage',
+                {'id': 'fixture', 'model': 'fixture-model'}, str(tmp_path))
+            assert result['messageTest']['reachable']
+            assert result['messageTest']['response'] == 'synthetic response'
+        else:
+            with pytest.raises(ValueError) as raised:
+                await manager.probe('providers.testMessage',
+                    {'id': 'fixture', 'model': 'fixture-model'}, str(tmp_path))
+            assert raised.value.diagnostic == {
+                'module': module, 'stage': 'preparation', 'category': 'SourceResolutionDenied'}
+            assert import_name not in sys.modules
+        assert len(launches) == len(finished) == 1
+        command, environment = launches[0]
+        assert command == (str(runtime.python), '-B', str(Path(provider_probe.__file__)))
+        assert all(environment[key] == value for key, value in runtime.environment().items())
+        assert 'AMPLIFIER_RUNTIME_CONTENT' not in environment
+        assert preparations == []
+        assert pointer.read_bytes() == original_pointer
+        assert config.configured_connections[0]['source'] == chosen
+        load_runtime(payload, expected_sha256=runtime.sha256)
+        # Existing workers' generation selection is not globally changed.
+        assert RuntimeManager()._consumer_runtime('e' * 32, home=home) is None
+    finally:
+        sys.modules.pop(import_name, None)
+        consumer_updates._observed_runtime.cache_clear()
+        await manager.close()
+
+
+@pytest.mark.parametrize('selection', ['private', 'explicit-command', 'invalid-package'])
+async def test_setup_probe_keeps_private_override_and_invalid_selection_boundaries(
+    tmp_path, monkeypatch, selection,
+):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from amplifier_web import consumer_updates, probe_process
+    from amplifier_web.setup import SetupManager
+
+    home = tmp_path / 'home'
+    pointer = home / 'updates/active.json'
+    pointer.parent.mkdir(parents=True)
+    pointer.write_text(json.dumps({'current': 'e' * 32}))
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setenv('AMPLIFIER_RUNTIME_IMMUTABLE', '1')
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE', raising=False)
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', raising=False)
+    if selection != 'private':
+        monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(tmp_path / 'incomplete'))
+    manager = SetupManager(home)
+    monkeypatch.setattr(manager, 'config', lambda workspace: SimpleNamespace(
+        configured_connections=[], module_sources={}, registry_home=home / 'foundation'))
+    preparations = []
+    def project(actual_home, generation):
+        preparations.append((actual_home, generation))
+        return home / 'runtime/qualified'
+    monkeypatch.setattr('amplifier_web.runtime_environment.prepare_project', project)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: '/fixture/uv')
+    if selection == 'explicit-command':
+        manager.probe_command = ['explicit-fixture-helper']
+        def forbidden(*args):
+            pytest.fail('An explicit helper unexpectedly selected the serving runtime')
+        monkeypatch.setattr(consumer_updates, 'running_runtime', forbidden)
+    launches = []
+    async def spawn(*command, **kwargs):
+        launches.append((command, kwargs['env']))
+        raise RuntimeError('fixture reached spawn')
+    monkeypatch.setattr(probe_process, 'spawn', spawn)
+    try:
+        if selection == 'invalid-package':
+            with pytest.raises(ValueError, match='Incomplete consumer runtime selection'):
+                await manager.probe('providers.schema', {'module': 'provider-fixture'}, str(tmp_path))
+            assert not launches and not preparations
+        else:
+            with pytest.raises(RuntimeError, match='fixture reached spawn'):
+                await manager.probe('providers.schema', {'module': 'provider-fixture'}, str(tmp_path))
+            command, env = launches[0]
+            assert env['AMPLIFIER_RUNTIME_IMMUTABLE'] == '1'
+            assert env['AMPLIFIER_WEB_HOME'] == str(home)
+            if selection == 'explicit-command':
+                assert command == ('explicit-fixture-helper',) and not preparations
+            else:
+                assert command[0] == '/fixture/uv'
+                assert Path(command[-1]).name == 'provider_probe.py'
+                assert preparations == [(home, 'e' * 32)]
+                assert 'AMPLIFIER_CONSUMER_BUNDLE' not in env
+    finally:
+        await manager.close()
+
+
 @pytest.mark.parametrize('source_field', ['source', 'fallbackSource'])
 @pytest.mark.parametrize('captured', [True, False])
 async def test_packaged_discovery_uses_only_captured_sources_without_installing(
