@@ -178,12 +178,22 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
         media.bind_media(session, store)
     if prepared_host:
         from amplifier_foundation.bundle import PreparedBundle
+        from amplifier_web.host.mcp_skills import Installer
+        async def no_mcp_bridge(*args):
+            pytest.fail("Ordinary Work without an MCP source must not acquire an IPC dependency")
+        skills_installer = Installer(no_mcp_bridge, store, approvals=None)
         # Source exports/entry points are already selected above. The real
         # PreparedBundle lifecycle installs mentions, prompt factory and ready
         # metadata; no activator, installation or remote provider is required.
         prepared = PreparedBundle(plan, resolver=object(), bundle=bundle)
         async def before_initialize(session):
             initialize_media(session)
+            # Same media -> MCP installer ordering as the host. Work includes
+            # the named Skills tool behavior, not an unconditional MCP source.
+            await skills_installer.install(session)
+            assert skills_installer.policy is None
+            assert session.coordinator.get_capability("mcp.skills_policy") is None
+            assert session.coordinator.get_capability("web.mcp_skills.installer") is skills_installer
         session = await prepared.create_session(session_id="ordinary-work-media",
             session_cwd=tmp_path / "workspace", before_initialize=before_initialize)
     else:

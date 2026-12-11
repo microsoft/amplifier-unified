@@ -1,11 +1,13 @@
-"""Candidate-graph offline qualification in the ordinary prepared Python guest.
+"""Exact-source offline qualification in the ordinary prepared Python guest.
 
-The provider and Streaming pins below are candidates, not accepted-main selections.
 The maintained gemini-media-native outer owns guest stop/removal, independent
 absence and dependency retirement. No baseline replay, packaging or live Google.
+The default retains the full campaign; mcp-composition selects only its consumers
+and the changed host bridge/policy boundaries, not a provider/producer replay.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -27,7 +29,7 @@ UV = '/opt/unified-prepared/bootstrap/bin/uv'
 WORK_SOURCES = {
     'work': ('amplifier-bundle-work', 'd4315cd73d1ba246fa847de0505137bce5d53368'),
     'foundation': ('amplifier-foundation', '471378ae5c49fe67e2d7422456e656e9acd5f954'),
-    'skills': ('amplifier-bundle-skills', '5f05f98c60b5a1b3d17b7f6038014ab4df858c77'),
+    'skills': ('amplifier-bundle-skills', '509cabe8bd4aa6c54c54ca9d99e6b5ff79180632'),
     'imagegen': ('amplifier-bundle-imagegen', '8acd3773102b77378c0d46da53a901f8297a38fc'),
     'context_intelligence': ('amplifier-bundle-context-intelligence', 'acf30139e1869f83854e619ad3625bf31b22df5b'),
     'routing': ('amplifier-bundle-routing-matrix', '2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd'),
@@ -51,23 +53,95 @@ GROUPS = {
     'producer-inputs': ['tests/test_consumer_input_collection.py', 'tests/test_consumer_candidate_build.py'],
     'producer-publication': ['tests/test_consumer_desktop_inputs.py', 'tests/test_composition_publication.py'],
 }
+MCP_GROUPS = {
+    **{name: GROUPS[name] for name in ('fixed-work', 'fixed-media', 'shared-fixtures', 'shared-work-sdk')},
+    'mcp-host': [
+        'tests/test_mcp_skills_host.py::test_ordinary_root_without_sources_or_retained_policy_needs_no_bridge',
+        'tests/test_mcp_skills_host.py::test_late_work_wrapper_composes_without_executor_cycle_or_bypass',
+        'tests/test_mcp_skills_host.py::test_actual_delegate_formatted_context_installs_policy_before_child_effect',
+        'tests/test_mcp_skills_host.py::test_source_binding_rejects_cross_worker_forgery',
+        'tests/test_mcp_skills_host.py::test_child_can_select_source_when_parent_has_none',
+        'tests/test_mcp_skills_host.py::test_metadata_source_identity_needs_no_manifest_or_peer_rpc',
+    ],
+    'mcp-approval': ['tests/test_host_approvals.py::test_explicit_human_consent_marker_is_request_local'],
+    # Keep the adjacent capacity/unrelated-bridge controls, not just new cases.
+    'mcp-transport': ['tests/test_model_wait_transport.py'],
+}
 # Preimport the installed overlays before exposing the upstream tests namespace.
 # Record identity in EVERY test process, not just a preparer's selection receipt.
-BOOTSTRAP = '''import hashlib,importlib,importlib.metadata as m,json,sys
+BOOTSTRAP = '''import base64,hashlib,importlib,importlib.metadata as m,json,os,sys,tomllib
 from pathlib import Path
+from urllib.parse import parse_qs,urlsplit
 provider_target,provider_source,loop_target,loop_source,output,cwd = [Path(sys.argv.pop(1)) for _ in range(6)]
 expected = json.loads(sys.argv.pop(1))
 imports={}
-for name in ('amplifier_module_provider_gemini','google.genai','amplifier_foundation.session.media','amplifier_core','amplifier_module_context_managed','amplifier_module_context_simple','amplifier_module_loop_live','amplifier_module_loop_streaming','amplifier_web.surface_delivery'):
+prepared = {
+ 'amplifier_module_tool_skills':'amplifier-module-tool-skills',
+ 'amplifier_module_tool_skills.mcp_policy':'amplifier-module-tool-skills',
+ 'amplifier_module_tool_delegate':'amplifier-module-tool-delegate',
+ 'amplifier_module_tool_mcp.connection':'amplifier-module-tool-mcp',
+ 'mcp':'mcp',
+ 'amplifier_foundation.session.media':'amplifier-foundation',
+}
+for name in dict.fromkeys(('amplifier_module_provider_gemini','google.genai','amplifier_foundation.session.media','amplifier_core','amplifier_module_context_managed','amplifier_module_context_simple','amplifier_module_loop_live','amplifier_module_loop_streaming','amplifier_web.surface_delivery','mcp.types',*prepared)):
  p=Path(importlib.import_module(name).__file__).resolve()
  imports[name]={'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
-packages=[{'name':d.metadata['Name'],'version':d.version,'location':str(d.locate_file('')),'source':json.loads(d.read_text('direct_url.json') or 'null')} for d in m.distributions()]
-(output/'imports.json').write_text(json.dumps({'imports':imports,'packages':packages},indent=2,sort_keys=True)+'\\n')
+distributions=list(m.distributions())
+def package(d):
+ return {'name':d.metadata['Name'],'version':d.version,'location':str(d.locate_file('')),'source':json.loads(d.read_text('direct_url.json') or 'null')}
+packages=[package(d) for d in distributions]
+evidence={'imports':imports,'packages':packages,'preparedPackages':{}}
+(output/'imports.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\\n')
+# A duplicate dist-info entry is not proof of the package that supplied code.
+# Join each imported file to its owning RECORD and reject an overlay for these
+# already-prepared packages. mcp-types is also an explicit locked metadata check.
+lock_bytes=Path('/workspace/uv.lock').read_bytes()
+locked={row['name']:row for row in tomllib.loads(lock_bytes.decode())['package']}
+evidence['lockSha256']=hashlib.sha256(lock_bytes).hexdigest()
+for dist_name in sorted(set(prepared.values()) | {'mcp-types'}):
+ candidates=[d for d in distributions if d.metadata['Name'].lower().replace('_','-')==dist_name
+             and Path(d.locate_file('')).resolve().is_relative_to(Path(sys.prefix))]
+ assert len(candidates)==1, (dist_name,[package(d) for d in candidates])
+ d=candidates[0]
+ files={Path(d.locate_file(f)).resolve():f for f in d.files or ()}
+ row=locked[dist_name]
+ assert d.version==row['version'], (dist_name,d.version,row)
+ actual=package(d)
+ actual['lockSource']=row['source']
+ actual['modules']=[]
+ for name,observation in imports.items():
+  p=Path(observation['path'])
+  if prepared.get(name)==dist_name:
+   assert p.is_relative_to(Path(sys.prefix)) and p in files, (name,p,dist_name)
+  if p not in files:
+   continue
+  recorded=files[p].hash
+  assert recorded and recorded.mode=='sha256', (name,dist_name)
+  digest=base64.urlsafe_b64encode(hashlib.sha256(p.read_bytes()).digest()).decode().rstrip('=')
+  assert digest==recorded.value, (name,dist_name)
+  observation['distribution']=dist_name
+  actual['modules'].append(name)
+ if 'git' in row['source']:
+  source=urlsplit(row['source']['git'])
+  direct=actual['source'] or {}
+  assert direct.get('url')==source._replace(query='',fragment='').geturl(), (dist_name,direct,row)
+  assert direct.get('vcs_info',{}).get('commit_id')==source.fragment, (dist_name,direct,row)
+  assert direct.get('subdirectory','')==parse_qs(source.query).get('subdirectory',[''])[0], (dist_name,direct,row)
+ evidence['preparedPackages'][dist_name]=actual
+ (output/'imports.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\\n')
+assert imports['mcp.types'].get('distribution') in {'mcp','mcp-types'}, imports['mcp.types']
+skills=Path(json.loads(Path(os.environ['UNIFIED_WORK_MEDIA_SOURCES']).read_text())['skills']['export'])
+skills_package=Path(imports['amplifier_module_tool_skills']['path']).parent
+for name in ('amplifier_module_tool_skills','amplifier_module_tool_skills.mcp_policy'):
+ p=Path(imports[name]['path'])
+ assert p.read_bytes()==(skills/'modules/tool-skills/amplifier_module_tool_skills'/p.relative_to(skills_package)).read_bytes()
 for name,target,source in (('amplifier_module_provider_gemini',provider_target,provider_source),('amplifier_module_loop_streaming',loop_target,loop_source)):
  p=Path(imports[name]['path'])
  assert p.is_relative_to(target), (name,p,target)
  assert imports[name]['sha256']==expected[name], (name,imports[name])
  assert p.read_bytes()==(source/name/'__init__.py').read_bytes()
+evidence['verifiedBeforePytest']=True
+(output/'imports.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\\n')
 print('Actual imports:',json.dumps(imports,sort_keys=True),flush=True)
 sys.path.insert(0,str(cwd))
 import pytest
@@ -135,12 +209,17 @@ def result(name, code):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--scope', choices=('all', 'mcp-composition'), default='all')
+    scope = parser.parse_args().scope
+    selected = GROUPS if scope == 'all' else MCP_GROUPS
     assert sys.prefix == '/opt/unified-prepared/venv' and os.getuid() == 65534
     assert not any(os.environ.get(k) for k in (
         'GOOGLE_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
         'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN'))
     assert not (OUT / 'comparison.json').exists(), 'Inspect the original attempt; do not replay it'
     outcome = {'fixed': FIXED, 'streaming': STREAMING_FIXED, 'results': {}, 'passed': False,
+               'selectedScope': scope,
                'scope': 'Candidate-graph isolated source qualification; no installed-host or live Google claim'}
     save('comparison.json', outcome)
     # /tmp is a small tmpfs in this guest. Every temp/cache/home is on workspace
@@ -158,11 +237,18 @@ def main():
     save('storage.json', {'workspaceFreeBytes': info.f_bavail * info.f_frsize,
                           'workspaceFreeInodes': info.f_favail})
     assert info.f_bavail * info.f_frsize > 3 * 1024**3
-    inputs = {target.split('::')[0] for targets in GROUPS.values() for target in targets}
+    inputs = {target.split('::')[0] for targets in selected.values() for target in targets}
     inputs.update(('pyproject.toml', 'uv.lock', 'tests/conftest.py',
         'tests/fixtures/gemini_media_dtu_probe.py', 'tests/fixtures/ordinary_work_image_fixture.py',
         'scripts/collect_consumer_inputs.py', 'scripts/consumer_desktop_inputs.py',
         'scripts/platform_release.py', 'scripts/release.py'))
+    if scope == 'mcp-composition':
+        inputs.update(('tests/fixtures/mcp_followup_server.py', 'tests/test_smart_tools.py',
+            'tests/test_assignments.py', 'tests/test_collaborative_workspaces.py',
+            'tests/test_model_admission_wait.py', 'amplifier_web/runtime.py',
+            'amplifier_web/runtime_worker.py', 'amplifier_web/host/mcp_skills.py',
+            'amplifier_web/host/children.py', 'amplifier_web/host/initialization.py',
+            'amplifier_web/host/approvals.py', 'amplifier_web/app_guidance.py'))
     save('runtime.json', {'python': sys.executable, 'version': sys.version,
         'contract': json.loads(Path(os.environ['AMPLIFIER_TEST_CONTRACT']).read_text()),
         'modules': {d.metadata['Name']: d.version for d in metadata.distributions()},
@@ -218,10 +304,11 @@ def main():
         AMPLIFIER_TEST_GEMINI_WIRE='1', AMPLIFIER_TEST_NEON_WORK='1',
         UNIFIED_WORK_MEDIA_SOURCES=str(OUT / 'work-sources.json'),
         UNIFIED_RUNTIME_PYTHON=sys.executable, PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-    groups = {'fixed-provider': (PROVIDER_TESTS + ['-m', 'not live', '--import-mode=importlib'], source),
-              **{name: (targets, ROOT) for name, targets in GROUPS.items()}}
+    groups = {'fixed-provider': (PROVIDER_TESTS + ['-m', 'not live', '--import-mode=importlib'], source)} if scope == 'all' else {}
+    groups.update({name: (targets, ROOT) for name, targets in selected.items()})
     save('selectors.json', {name: {'cwd': str(cwd), 'args': targets} for name, (targets, cwd) in groups.items()})
-    save('provider-tests.json', {p: sha(source / p) for p in PROVIDER_TESTS + ['tests/conftest.py']})
+    if scope == 'all':
+        save('provider-tests.json', {p: sha(source / p) for p in PROVIDER_TESTS + ['tests/conftest.py']})
     for name, (targets, cwd) in groups.items():
         evidence = OUT / (name + '-evidence')
         evidence.mkdir()
