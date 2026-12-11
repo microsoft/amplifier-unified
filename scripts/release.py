@@ -731,6 +731,8 @@ def main():
     parser.add_argument("--fetch-tag", action="store_true", help="Fetch only the exact remote version tag before planning")
     parser.add_argument("--repository", help="Selected GitHub owner/repo (stage-source, verify, publish)")
     parser.add_argument("--recipe-receipt", type=Path, help="Original package_consumer_composition release result (publish-composition)")
+    parser.add_argument("--host-archive-receipt", type=Path,
+        help="Exact package_consumer_archive seal result for the selected composition; append its complete ZIP (publish-composition)")
     runtime_proof = parser.add_mutually_exclusive_group()
     runtime_proof.add_argument("--native-original", type=Path, help="Original qualified native artifact directory for a new runtime")
     runtime_proof.add_argument("--runtime-origin-recipe", type=Path,
@@ -782,6 +784,7 @@ def main():
         print(json.dumps(publish_composition(root, args.repository, args.tag, args.revision, args.dist,
             owner=sys.modules[__name__], recipe_receipt=args.recipe_receipt, native_original=args.native_original,
             runtime_origin_recipe=args.runtime_origin_recipe,
+            host_archive_receipt=args.host_archive_receipt,
             bootstrap_receipt=args.bootstrap_receipt, installer_receipts=args.installer_receipt)))
     elif args.command == 'advertise':
         print(json.dumps(advertise(root, args.repository, args.tag, args.revision, args.dist)))

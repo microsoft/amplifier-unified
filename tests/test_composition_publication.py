@@ -111,6 +111,94 @@ def publish(c, **kwargs):
                                          c.dist, owner=c.owner, **values)
 
 
+def sealed_composition(c, tmp_path):
+    host = tmp_path / 'composed-host'
+    composition.compose(c.app, c.runtime, Path(c.receipt['manifest']['path']), host, recipe=c.recipe)
+    value = seal(host, tmp_path / 'sealed-host',
+                 expected_sha256=c.recipe['manifest']['sha256'], target=c.recipe['target'])
+    archive = c.dist / Path(value['archive']).name
+    shutil.copyfile(value['archive'], archive)
+    receipt = tmp_path / 'host-archive-result.json'
+    receipt.write_text(json.dumps(value))
+    return receipt, value, archive
+
+
+@pytest.mark.parametrize('publication', ['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64'], indirect=True)
+def test_sealed_host_appends_exact_composition_without_rebuilding_public_runtime(publication, tmp_path):
+    c = publication
+    c.recipe['runtime']['url'] = c.recipe['runtime']['url'].replace('/v1.0.0/', '/v0.9.0/')
+    c.recipe_path.write_text(json.dumps(c.recipe))
+    c.receipt['recipe'] = packaging.file_receipt(c.recipe_path)
+    c.recipe_receipt.write_text(json.dumps(c.receipt))
+    c.public['v0.9.0'] = {c.runtime.name: c.runtime.read_bytes()}
+    originals = {tag: dict(files) for tag, files in c.public.items()}
+    receipt, value, archive = sealed_composition(c, tmp_path)
+    result = publish(c, native_original=None, host_archive_receipt=receipt)
+    assert result['uploaded'] == [archive.name, 'composed.manifest.json', c.recipe_path.name]
+    assert not result['channelPromoted'] and not result['installerQualified']
+    assert c.public['v1.0.0'][archive.name] == Path(value['archive']).read_bytes()
+    assert all(c.public[tag][name] == raw for tag, files in originals.items() for name, raw in files.items())
+    assert not c.qualification
+    c.uploads.clear()
+    assert publish(c, native_original=None, host_archive_receipt=receipt)['uploaded'] == []
+    assert not c.uploads
+
+
+@pytest.mark.parametrize('damage', ['version', 'source', 'revision', 'target', 'manifestSha256',
+                                  'archive-name', 'manifest-name', 'missing', 'digest',
+                                  'member', 'symlink', 'public-conflict'])
+def test_sealed_host_refuses_changed_binding_or_bytes_before_upload(publication, tmp_path, damage):
+    c = publication
+    receipt, value, archive = sealed_composition(c, tmp_path)
+    if damage in {'version', 'source', 'revision', 'target', 'manifestSha256'}:
+        value[damage] = 'different'
+    elif damage in {'archive-name', 'manifest-name'}:
+        value[damage.removesuffix('-name')] = 'unselected-file.zip'
+    elif damage == 'missing':
+        archive.unlink()
+    elif damage == 'digest':
+        archive.write_bytes(b'changed')
+    elif damage == 'member':
+        # Rehashing a corrupted ZIP must not substitute for full inventory proof.
+        with zipfile.ZipFile(archive) as package:
+            entries = [(info, package.read(info)) for info in package.infolist()]
+        with zipfile.ZipFile(archive, 'w') as package:
+            for info, raw in entries:
+                package.writestr(info, b'x' * len(raw) if info.filename == 'python/bin/python3.13' else raw)
+        value['sha256'] = publisher.sha(archive)
+    elif damage == 'symlink':
+        archive.unlink(); archive.symlink_to(value['archive'])
+    else:
+        c.public['v1.0.0'][archive.name] = b'occupied immutable name'
+    receipt.write_text(json.dumps(value))
+    with pytest.raises((ValueError, OSError)):
+        publish(c, host_archive_receipt=receipt)
+    assert not c.uploads
+
+
+def test_sealed_host_does_not_replace_required_runtime_provenance(publication, tmp_path):
+    c = publication
+    receipt, _, _ = sealed_composition(c, tmp_path)
+    with pytest.raises(ValueError, match='original qualified native producer'):
+        publish(c, native_original=None, host_archive_receipt=receipt)
+    with pytest.raises(ValueError, match='exact composition receipt'):
+        publish(c, recipe_receipt=None, host_archive_receipt=receipt)
+    assert not c.uploads
+
+
+def test_uncertain_sealed_host_upload_reuses_exact_original_on_reentry(publication, tmp_path):
+    c = publication
+    receipt, _, archive = sealed_composition(c, tmp_path)
+    c.fail[0] = archive.name
+    with pytest.raises(RuntimeError, match='Uncertain'):
+        publish(c, host_archive_receipt=receipt)
+    assert c.recipe_path.name not in c.public['v1.0.0']
+    c.fail[0] = None
+    publish(c, host_archive_receipt=receipt)
+    assert c.uploads.count(archive.name) == 1
+    assert c.uploads[-1] == c.recipe_path.name
+
+
 def test_append_confirms_payloads_before_recipe_and_retry_is_read_only(publication):
     c = publication
     originals = dict(c.public['v1.0.0'])
@@ -657,12 +745,14 @@ def test_cli_routes_only_the_explicit_composition_command(monkeypatch, tmp_path,
     monkeypatch.setattr(platform_release, 'publish_composition', lambda *a, **k: calls.append((a, k)) or {'published': True})
     monkeypatch.setattr(sys, 'argv', ['release.py', 'publish-composition', '--repository', 'microsoft/amplifier-unified',
         '--tag', 'v1.0.0', '--revision', 'a' * 40, '--recipe-receipt', 'recipe.json', '--native-original', 'native',
-        '--bootstrap-receipt', 'bootstrap.json', '--installer-receipt', 'deb.json', '--installer-receipt', 'pkg.json'])
+        '--bootstrap-receipt', 'bootstrap.json', '--installer-receipt', 'deb.json', '--installer-receipt', 'pkg.json',
+        '--host-archive-receipt', 'sealed-host.json'])
     release.main()
     args, kwargs = calls[0]
     assert args[:4] == (tmp_path, 'microsoft/amplifier-unified', 'v1.0.0', 'a' * 40)
     assert kwargs['recipe_receipt'] == Path('recipe.json') and kwargs['native_original'] == Path('native')
     assert kwargs['bootstrap_receipt'] == Path('bootstrap.json')
+    assert kwargs['host_archive_receipt'] == Path('sealed-host.json')
     assert kwargs['installer_receipts'] == [Path('deb.json'), Path('pkg.json')]
     assert json.loads(capsys.readouterr().out) == {'published': True}
 
