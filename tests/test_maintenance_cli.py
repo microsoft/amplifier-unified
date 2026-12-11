@@ -1,6 +1,8 @@
 """Installed maintenance uses the existing owner, without a second updater."""
 import asyncio
 import copy
+import json
+import sqlite3
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -95,7 +97,7 @@ async def test_maintenance_submits_once_only_after_matching_installed_health(tmp
 
 
 @pytest.mark.asyncio
-async def test_channel_uses_settings_owner_and_no_host_fallback(monkeypatch, tmp_path):
+async def test_channel_change_uses_existing_authenticated_settings_owner(monkeypatch, tmp_path):
     calls = []
     async def submit(home, action, values):
         calls.append((home, action, values))
@@ -106,19 +108,138 @@ async def test_channel_uses_settings_owner_and_no_host_fallback(monkeypatch, tmp
     assert calls == [(tmp_path, 'settings.update', {'patch': {'updates': {'channel': 'preview'}}})]
     assert result['channel'] == 'preview' and result['completed']
 
-    async def unavailable(home, **kwargs):
-        assert kwargs == {'maintenance': True}
+    async def unavailable(home, action, values):
         return {'ok': False, 'service': 'stopped'}
-    monkeypatch.setattr(health, 'status', unavailable)
-    result = await cli._maintenance(Namespace(command='channel', name=None), tmp_path)
+    monkeypatch.setattr(health, 'maintenance_command', unavailable)
+    result = await cli._maintenance(Namespace(command='channel', name='experimental'), tmp_path)
     assert not result['ok'] and result['status'] == 'unavailable'
     assert len(calls) == 1
+    assert not (tmp_path / 'app.sqlite3').exists()
+
+
+def _saved_channel_settings(home, settings):
+    from amplifier_web import state_records
+    with sqlite3.connect(home / 'app.sqlite3') as db:
+        state_records.initialize(db)
+        db.execute(state_records.UPSERT, ('global', 'settings', json.dumps({'present': True, 'value': settings})))
+        # Reading the preference must not hydrate unrelated conversation data.
+        db.execute(state_records.UPSERT, ('session', 'not-read', 'not-json'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('chosen', [None, 'recommended', 'preview', 'experimental'])
+async def test_channel_read_matches_saved_host_preference_without_service_or_catalog(monkeypatch, tmp_path, chosen):
+    from amplifier_web import release_channels, release_channel_settings
+    settings = {'updates': {'channel': chosen}} if chosen else {}
+    if chosen:
+        _saved_channel_settings(tmp_path, settings)
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    def unexpected(*args, **kwargs):
+        pytest.fail('Reading the saved channel needs no service, credential or catalog request')
+    monkeypatch.setattr(health, 'status', unexpected)
+    monkeypatch.setattr(health, 'maintenance_command', unexpected)
+    monkeypatch.setattr(release_channels, 'resolve', unexpected)
+    result = await cli._maintenance(Namespace(command='channel', name=None), tmp_path)
+    expected = release_channel_settings.selected(SimpleNamespace(state={'settings': settings}))
+    assert result == {'ok': True, 'status': 'observed', 'channel': expected, 'message': expected}
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', ['darwin-aarch64', 'darwin-x86_64'])
+async def test_channel_resolve_captures_exact_canonical_selection_once(monkeypatch, tmp_path, target):
+    from amplifier_web import release_channels
+    from test_release_channels import artifact, recipe
+    _saved_channel_settings(tmp_path, {'updates': {'channel': 'preview'}})
+    selected = {**recipe(), 'target': target}
+    raw = json.dumps(selected).encode()
+    item = artifact('recipe.json', raw)
+    listing = {'schemaVersion': 1, 'kind': 'amplifier-release-channels', 'channels': {
+        'recommended': {}, 'preview': {target: item}, 'experimental': {}}}
+    reads, resolutions = [], []
+    def read(url):
+        reads.append(url)
+        return json.dumps(listing).encode() if url == release_channels.CATALOG_URL else raw
+    canonical = release_channels.resolve
+    def resolve(channel):
+        resolutions.append(channel)
+        return canonical(channel, platform_target=target, read=read)
+    def unexpected(*args, **kwargs):
+        pytest.fail('Resolving a channel must not submit an update or start the service')
+    monkeypatch.setattr(release_channels, 'resolve', resolve)
+    monkeypatch.setattr(health, 'status', unexpected)
+    monkeypatch.setattr(health, 'maintenance_command', unexpected)
+    result = await cli._maintenance(Namespace(command='channel', name=None, resolve=True), tmp_path)
+    assert result['ok'] and result['status'] == 'resolved'
+    assert {key: result[key] for key in ('channel', 'artifact', 'recipe')} == {
+        'channel': 'preview', 'artifact': item, 'recipe': selected}
+    assert resolutions == ['preview']
+    assert reads == [release_channels.CATALOG_URL, item['url']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('value', ['not-json', '[]', '{"updates":[]}', '{"updates":{"channel":"latest"}}'])
+@pytest.mark.parametrize('resolve', [False, True])
+async def test_invalid_saved_channel_is_not_defaulted_or_resolved(monkeypatch, tmp_path, value, resolve):
+    from amplifier_web import release_channels, state_records
+    _saved_channel_settings(tmp_path, {})
+    with sqlite3.connect(tmp_path / 'app.sqlite3') as db:
+        raw = 'not-json' if value == 'not-json' else '{"present":true,"value":' + value + '}'
+        db.execute(state_records.UPSERT, ('global', 'settings', raw))
+    def unexpected(*args, **kwargs):
+        pytest.fail('Invalid saved choices never become Recommended or an update')
+    monkeypatch.setattr(release_channels, 'resolve', unexpected)
+    monkeypatch.setattr(health, 'status', unexpected)
+    monkeypatch.setattr(health, 'maintenance_command', unexpected)
+    result = await cli._maintenance(Namespace(command='channel', name=None, resolve=resolve), tmp_path)
+    assert not result['ok'] and result['status'] == 'unavailable'
+    assert 'channel' not in result and 'recipe' not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [PermissionError('private path'), sqlite3.DatabaseError('private data')])
+async def test_unreadable_saved_channel_is_unavailable(monkeypatch, tmp_path, failure):
+    from amplifier_web import release_channels, release_channel_settings
+    def unreadable(home):
+        raise failure
+    def unexpected(*args, **kwargs):
+        pytest.fail('An unreadable preference never selects a default channel')
+    monkeypatch.setattr(release_channel_settings, 'read_saved', unreadable)
+    monkeypatch.setattr(release_channels, 'resolve', unexpected)
+    result = await cli._maintenance(Namespace(command='channel', name=None, resolve=True), tmp_path)
+    assert not result['ok'] and result['status'] == 'unavailable'
+    assert 'channel' not in result and 'private' not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [OSError('private detail'), ValueError('private detail')])
+async def test_channel_resolution_failure_keeps_choice_without_fallback(monkeypatch, tmp_path, failure):
+    from amplifier_web import release_channels
+    _saved_channel_settings(tmp_path, {'updates': {'channel': 'experimental'}})
+    calls = []
+    def resolve(channel):
+        calls.append(channel)
+        raise failure
+    monkeypatch.setattr(release_channels, 'resolve', resolve)
+    result = await cli._maintenance(Namespace(command='channel', name=None, resolve=True), tmp_path)
+    assert calls == ['experimental']
+    assert result['channel'] == 'experimental' and result['status'] == 'unavailable' and not result['ok']
+    assert 'recipe' not in result and 'private detail' not in json.dumps(result)
+
+
+def test_channel_resolve_cannot_also_change_preference(monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, 'argv', ['amplifier', 'channel', 'preview', '--resolve', '--json'])
+    with pytest.raises(SystemExit) as error:
+        cli._parse()
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize('arguments,expected', [
     (['update'], ('update', False)), (['update', '--check'], ('update', True)),
     (['update', '--request-id', 'a' * 32], ('update', False)),
     (['channel'], ('channel', None)), (['channel', 'preview'], ('channel', 'preview')),
+    (['channel', '--resolve', '--json'], ('channel', None)),
 ])
 def test_cli_maintenance_arguments(monkeypatch, arguments, expected):
     import sys

@@ -111,6 +111,8 @@ def _parse() -> argparse.Namespace:
     from .release_channels import CHANNELS
     channel.add_argument("name", nargs="?", choices=CHANNELS)
     channel.add_argument("--json", action="store_true", help="Print the result as JSON")
+    channel.add_argument("--resolve", action="store_true",
+                         help="Read this channel's exact published release without installing it")
     runtime = subcommands.add_parser("runtime", help="Prepare or inspect the default installation runtime without a conversation")
     runtime.add_argument("runtime_command", choices=["prepare", "status"])
     runtime.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
@@ -153,6 +155,8 @@ def _parse() -> argparse.Namespace:
         parser.error("--next requires native entry")
     if args.command == "access" and args.scope != "app" and not args.session:
         parser.error("access --scope workspace/session requires --session ID")
+    if args.command == 'channel' and args.resolve and args.name is not None:
+        parser.error('Read the selected channel with --resolve; change it in a separate command.')
     if args.command == 'update':
         import re
         if args.request_id is not None and not re.fullmatch(r'[a-f0-9]{32}', args.request_id):
@@ -213,15 +217,24 @@ def _print_completion(shell: str) -> None:
 
 
 async def _maintenance(args, data_dir):
-    from .installation_health import maintenance_command, status
+    from .installation_health import maintenance_command
     if args.command == 'channel' and args.name is None:
-        result = await status(data_dir, maintenance=True)
-        observed = result.get('maintenance', {})
-        if result.get('ok') and 'channel' in observed:
-            return {'ok': True, 'status': 'observed', 'channel': observed['channel'],
-                    'message': observed['channel']}
-        return {**result, 'ok': False, 'status': 'unavailable',
-                'message': 'Start this Amplifier service to read its update channel.'}
+        import sqlite3
+        from . import release_channel_settings, release_channels
+        try:
+            chosen = release_channel_settings.read_saved(data_dir) or release_channels.DEFAULT
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+            return {'ok': False, 'status': 'unavailable',
+                    'message': 'The saved update channel could not be read. No update was checked or installed.'}
+        if not getattr(args, 'resolve', False):
+            return {'ok': True, 'status': 'observed', 'channel': chosen, 'message': chosen}
+        try:
+            selection = await asyncio.to_thread(release_channels.resolve, chosen)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            return {'ok': False, 'status': 'unavailable', 'channel': chosen,
+                    'message': 'This update channel could not be checked. No update was installed.'}
+        return {'ok': True, 'status': 'resolved', **selection,
+                'message': f"Amplifier {selection['recipe']['version']} is selected for {chosen}."}
     if args.command == 'channel':
         action, values = 'settings.update', {'patch': {'updates': {'channel': args.name}}}
     else:
