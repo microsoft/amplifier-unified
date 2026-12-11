@@ -122,20 +122,23 @@ Custom **content** does not select an older executable environment. For both a
 complete-ZIP installation and a composed installation, new chats use the verified
 selected packaged interpreter and providers, even with an older component
 generation still selected. The older pointer and its receipts remain unchanged.
-Native composition may use selected local bundle content and exact, already
-acquired shared-store Git content in a private per-chat snapshot. Source identity,
-authored pins, namespace roots and content hashes remain bound to that snapshot;
-there is no first-chat download, package build or mutable import overlay. Unused
-registrations do not select a dependency graph. A source-less module
-configuration override keeps the normal composed module source.
+Native composition may use selected local bundle content and acquire selected Git
+content through the ordinary shared source store, including transitive includes.
+It captures the resolved content in a private per-chat snapshot. Source identity,
+authored pins, namespace roots and content hashes remain bound to that snapshot.
+Content acquisition does not install executable dependencies, build packages or
+create a mutable import overlay. Unused registrations do not select a dependency
+graph. A source-less module configuration override keeps the normal composed
+module source.
 
 Content capture is not module qualification. Actual modules, including child and
 lazy activation, still require package-purpose admission from the selected
 runtime. An uncovered executable dependency refuses that chat explicitly; it
 does not silently run an older provider or prevent independent packaged-base
-status. Other chats and existing workers keep their own bindings. Missing content
-is not fetched by this path. A private executable extension still needs a
-separately qualified delivery; this content increment does not supply one.
+status. Other chats and existing workers keep their own bindings. Unavailable
+content refuses preparation; it does not authorize an older-runtime fallback.
+A private executable extension still needs a separately qualified delivery;
+this content increment does not supply one.
 
 **Compatibility change for complete-ZIP installations:** a fresh chat with an
 unsupported custom executable can now refuse preparation instead of falling back

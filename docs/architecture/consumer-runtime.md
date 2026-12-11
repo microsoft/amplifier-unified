@@ -37,9 +37,12 @@ Provider model settings alone do not require another dependency environment.
 A complete ZIP or composed channel release selects that verified environment for
 new workers even when an old component pointer remains. It neither changes that
 pointer nor switches an existing worker. Custom content does not select an older
-provider environment. Native composition captures selected local or exact
-already-acquired shared-store content into a private per-chat snapshot. Each
-binding records its original selector/location, owner and content digest. It is
+provider environment. Native composition captures selected local content or Git
+content resolved by the ordinary shared source store into a private per-chat
+snapshot. A missing selected Git source or transitive include may be acquired by
+that store; this is content acquisition, not executable dependency installation
+or package building. Each binding records its original selector/location, owner
+and content digest. It is
 not added to the payload's package sources or to Python import paths. Transitive
 includes and namespaces retain native composition; configuration-only module
 overrides retain their composed executable source. Discovery is not executable
