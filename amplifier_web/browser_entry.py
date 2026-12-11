@@ -805,7 +805,7 @@ async def _signed_form(request, field, *, extra=()):
 
 async def redeem(request):
     from aiohttp import web
-    from .auth import CSRF_COOKIE, SESSION_COOKIE, sign_in
+    from .auth import CSRF_COOKIE, SESSION_COOKIE, session_is_remote, sign_in, valid_session
     origin = local_origin(request)
     store = request.app["browser_entry"]
     if not origin or not is_windows() or store is None or request.content_type != "application/x-www-form-urlencoded":
@@ -831,9 +831,13 @@ async def redeem(request):
     except Exception:
         pass  # Setup is optional. An unreadable setting must not spend the ticket without a cookie.
     response = web.HTTPSeeOther(target, headers={"Cache-Control": "no-store"})
-    response.set_cookie(SESSION_COOKIE, session,
-                        max_age=request.app["server_config"]["session_ttl_seconds"],
-                        httponly=True, samesite="Strict", secure=True, path="/")
+    existing = request.cookies.get(SESSION_COOKIE)
+    # Windows of one browser share a cookie. Another local opening keeps that
+    # sign-in and its private views, without renewing its original lifetime.
+    if not (valid_session(request.app, existing) and not session_is_remote(existing)):
+        response.set_cookie(SESSION_COOKIE, session,
+                            max_age=request.app["server_config"]["session_ttl_seconds"],
+                            httponly=True, samesite="Strict", secure=True, path="/")
     response.del_cookie(CSRF_COOKIE, path="/")
     raise response
 

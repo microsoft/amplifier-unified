@@ -153,10 +153,13 @@ async def issue(app, **changes):
     return json.loads(response.body)["ticket"]
 
 
-async def redeem(app, ticket, *, csrf=None, headers=None, body=None, **kwargs):
+async def redeem(app, ticket, *, csrf=None, session=None, headers=None, body=None, **kwargs):
     csrf = csrf or auth.new_csrf(app["session_secret"])
+    cookie = f"{auth.CSRF_COOKIE}={csrf}"
+    if session is not None:
+        cookie += f"; {auth.SESSION_COOKIE}={session}"
     return await request(app, entry.REDEEM_PATH, headers={
-        "Content-Type": "application/x-www-form-urlencoded", "Cookie": f"{auth.CSRF_COOKIE}={csrf}",
+        "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie,
         **(headers or {})}, body=body or urlencode({"csrf": csrf, "ticket": ticket}), **kwargs)
 
 
@@ -172,6 +175,120 @@ async def test_grant_cookie_protects_actual_auth_middleware_and_replay(owner):
     assert (await request(owner, "/api/protected", method="GET", headers={
         "Cookie": f"{auth.SESSION_COOKIE}={cookie.value}"})).status == 200
     assert (await redeem(owner, ticket)).status == 403
+
+
+async def test_second_local_entry_keeps_cookie_scope_and_original_expiry(owner, monkeypatch):
+    clock = [1_900_000_000]
+    monkeypatch.setattr(auth.time, "time", lambda: clock[0])
+    first = await redeem(owner, await issue(owner))
+    cookie = first.cookies[auth.SESSION_COOKIE].value
+    headers = {"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}
+    before = await request(owner, "/api/protected", method="GET", headers=headers)
+    assert before.status == 200
+
+    clock[0] += 30
+    ticket = await issue(owner, next="/safe?window=two")
+    second = await redeem(owner, ticket, session=cookie)
+    assert second.status == 303 and second.headers["Location"] == "/safe?window=two"
+    assert auth.SESSION_COOKIE not in second.cookies, "A new window must not replace or renew a valid local session"
+    after = await request(owner, "/api/protected", method="GET", headers=headers)
+    assert after.status == 200
+    assert after.headers["X-Amplifier-History-Scope"] == before.headers["X-Amplifier-History-Scope"]
+    assert (await redeem(owner, ticket, session=cookie)).status == 403
+
+    clock[0] = 1_900_000_121
+    assert (await request(owner, "/api/protected", method="GET", headers=headers)).status == 401
+
+
+@pytest.mark.parametrize("kind", ["missing", "invalid", "expired", "remote", "revoked"])
+async def test_local_entry_mints_a_session_when_existing_cookie_cannot_be_reused(owner, monkeypatch, kind):
+    now = 1_900_000_000
+    monkeypatch.setattr(auth.time, "time", lambda: now)
+    existing = {
+        "missing": None,
+        "invalid": "invalid-cookie",
+        "expired": auth._signed(owner["session_secret"], {"kind": "session", "issued": now - 121, "nonce": "expired"}),
+        "remote": auth.new_session(owner["session_secret"], remote=True),
+        "revoked": auth._signed(owner["session_secret"], {"kind": "session", "issued": now - 10, "nonce": "revoked"}),
+    }[kind]
+    if kind == "revoked":
+        owner["sessions"].epoch = now - 5
+    response = await redeem(owner, await issue(owner), session=existing)
+    assert response.status == 303
+    cookie = response.cookies[auth.SESSION_COOKIE]
+    assert cookie.value != existing and auth.valid_session(owner, cookie.value)
+    assert not auth.session_is_remote(cookie.value)
+    assert cookie["max-age"] == "120" and cookie["secure"] and cookie["httponly"]
+    assert cookie["samesite"] == "Strict" and cookie["path"] == "/"
+
+
+@pytest.mark.parametrize("disposition", ["pending", "unreadable", "applied"])
+async def test_existing_local_session_does_not_bypass_sign_out_for_a_ticket(owner, monkeypatch, disposition):
+    clock = [1_900_000_000]
+    monkeypatch.setattr(auth.time, "time", lambda: clock[0])
+    first = await redeem(owner, await issue(owner))
+    cookie = first.cookies[auth.SESSION_COOKIE].value
+    ticket = await issue(owner)
+    clock[0] += 1
+    hint = auth._UNSEEN if disposition == "unreadable" else object()
+    monkeypatch.setattr(auth, "_epoch_hint", lambda home: hint)
+    monkeypatch.setattr(auth, "session_epoch", lambda home: clock[0])
+    if disposition == "applied":
+        assert auth.refresh_sessions(owner)
+        assert not auth.valid_session(owner, cookie)
+    else:
+        assert auth.valid_session(owner, cookie), "The watcher has not applied the saved sign-out"
+    response = await redeem(owner, ticket, session=cookie)
+    assert response.status == 403 and auth.SESSION_COOKIE not in response.cookies
+    assert (await redeem(owner, ticket, session=cookie)).status == 403
+
+
+async def test_second_local_ticket_preserves_first_private_view_and_draft(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from test_service import Runtime
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    monkeypatch.setattr(entry, "current_owner_sid", lambda: SID)
+    monkeypatch.setattr(entry, "read_owner_control_token",
+                        lambda home, sid: (home / "config/auth/control-token").read_text().strip())
+    app = await server.create_app(tmp_path, workspace=tmp_path, runtime=Runtime(), voice=False,
+                                 background_updates=False, background_work=False, preload_providers=False)
+    service = app["service"]
+    identity = service.update_manager.running_identity
+
+    async def ticket():
+        return await issue(app, instanceId=identity["instanceId"],
+                           version=identity["version"], revision=identity["revision"])
+
+    async def attach(client, cookie, **resume):
+        response = await request(app, "/api/clients/attach", body={"clientId": client, "includeState": False, **resume},
+                                 headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"})
+        assert response.status == 200
+        return json.loads(response.body)
+
+    try:
+        first = await redeem(app, await ticket())
+        cookie = first.cookies[auth.SESSION_COOKIE].value
+        first_view = await attach("first-view", cookie)
+        with service.clients.bind("first-view"):
+            service.clients.draft(None, "Unsent first-window draft")
+        service._save_changes()
+        original = deepcopy(service.clients.records["first-view"])
+
+        second = await redeem(app, await ticket(), session=cookie)
+        assert second.status == 303
+        current_cookie = second.cookies[auth.SESSION_COOKIE].value if auth.SESSION_COOKIE in second.cookies else cookie
+        second_view = await attach("second-view", current_cookie)
+        assert second_view["resumedClientId"] is None
+        assert service.clients.records["second-view"]["view"]["draft"] == ""
+        restored = await attach("first-reloaded", current_cookie, resumeClientId="first-view",
+                                resumeHistoryScope=first_view["historyScope"])
+        assert restored["resumedClientId"] == "first-view", "Opening another window must not retire the first window's sign-in"
+        assert restored["historyScope"] == second_view["historyScope"] == first_view["historyScope"]
+        assert service.clients.records["first-reloaded"]["view"]["draft"] == "Unsent first-window draft"
+        assert service.clients.records["first-view"] == original
+        assert not service.runtime.sent and not service.runtime.started
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"},
