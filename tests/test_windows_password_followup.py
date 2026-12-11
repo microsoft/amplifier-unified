@@ -63,8 +63,8 @@ def test_owner_page_password_session_has_a_true_way_back(host):
         page, _ = owner_page(host, session=cookie, at=at)
         assert page.status == 403 and '<form' not in page.text
         assert ('This browser signed in with the password or a key, so it cannot change the password. '
-                'On the PC that runs Amplifier, run this in a terminal: amplifier-unified open. '
-                'Then open this page again. Or run: amplifier-unified browsers password.') in page.text
+                'On the PC that runs Amplifier, run this in a terminal: amplifier open. '
+                'Then open this page again. Or run: amplifier browsers password.') in page.text
     # A browser without a valid session is not told that it used a password.
     page, _ = owner_page(host, session='invalid')
     assert 'This browser signed in with the password' not in page.text
@@ -156,7 +156,7 @@ def test_default_name_fallback_and_no_name_are_safe(host, monkeypatch, password_
         page = call(host, '/login', method='GET', at=at)
         assert page.status == 200 and '<input id="username"' not in page.text
         assert ('No Amplifier username is set. On the PC that runs Amplifier, open a new terminal window and run: '
-                'amplifier-unified browsers password --username NAME.') in page.text
+                'amplifier browsers password --username NAME.') in page.text
         assert not signed_in(with_key(host, PASSWORD, username='anything', at=at))
         assert host['browser_key'].failures == 0
     assert 'value="" maxlength="256" required' in owner_page(host)[0].text
@@ -181,7 +181,7 @@ def test_default_name_fallback_and_no_name_are_safe(host, monkeypatch, password_
 
 def test_local_launcher_words_with_and_without_start_menu(host, monkeypatch):
     page = call(host, '/login', method='GET').text
-    assert ('On the Windows PC that runs Amplifier, open a new terminal window and run: amplifier-unified open. '
+    assert ('On the Windows PC that runs Amplifier, open a new terminal window and run: amplifier open. '
             'This opens Amplifier without typing a password.') in page
     assert 'command-line install' not in page and "install's data folder" not in page
     monkeypatch.setattr(entry, '_start_menu_opens', lambda app: True)
@@ -195,7 +195,7 @@ def test_no_password_words_match_the_local_launcher_path(host):
         page = call(host, '/login', method='GET', at=at).text
         assert ('No Amplifier password is set. On the PC that runs Amplifier, open Amplifier and set a username '
                 'and password there. Or open a new terminal window there and run: '
-                'amplifier-unified browsers password.') in page
+                'amplifier browsers password.') in page
         assert 'type="password"' not in page
 
 
