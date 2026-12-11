@@ -1139,8 +1139,9 @@ jobs:
   prepared-runtime-native:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && (inputs.suite == 'prepared-runtime-native' || inputs.suite == 'gemini-media-native' || inputs.suite == 'runtime-isolation-native') }}
     runs-on: ubuntu-24.04
-    # Runtime isolation reuses only the fixed original's built inputs after
-    # verified original retirement, then prepares fresh final native paths.
+    # Runtime isolation builds one new app/complete ZIP from the fixed original's
+    # wheels/source selections after verified retirement. No second DTU or
+    # dependency/engine rebuild; native qualification uses fresh final paths.
     # Other native suites retain their original budget.
     timeout-minutes: ${{ inputs.suite == 'runtime-isolation-native' && 90 || 50 }}
     permissions:

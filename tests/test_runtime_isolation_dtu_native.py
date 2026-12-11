@@ -32,7 +32,11 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
     output = Path(os.environ['CLEANUP_NATIVE_OUTPUT']).resolve()
     source = Path(os.environ['NATIVE_SOURCE_ROOT']).resolve()
     native_root = native_location(root, os.environ['GITHUB_RUN_ID'])
-    comparison, retired, inputs = reused_portable(root, output, source)
+    rebuilding = 'nativeRebuild' in json.loads((source / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())
+    if rebuilding:
+        comparison, retired, inputs = rebuilt_portable(root, output, source)
+    else:
+        comparison, retired, inputs = reused_portable(root, output, source)
     assert comparison['buildPassed'] is True
     assert comparison['native'] == 'unrun'
     preflight = json.loads((root / 'native-namespace-preflight.json').read_bytes())
@@ -40,7 +44,7 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
     args = [sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
         '--hosted-inputs', str(inputs), '--hosted-root', str(native_root),
         '--retirement', str(output / 'original/runtime-isolation-guest.json'),
-        '--harness-source-witness', str(output / 'reuse-delivery.json'),
+        '--harness-source-witness', str(output / ('rebuild-delivery.json' if rebuilding else 'reuse-delivery.json')),
         '--output', str(output / 'hosted-native-result.json')]
     try:
         with (output / 'hosted-native.log').open('x') as log:
@@ -66,7 +70,8 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
                 shutil.copyfile(root / name, evidence / name)
     native = json.loads((output / 'hosted-native-result.json').read_bytes())
     assert code == 0 and native['passed'], native
-    assert native['scope'] == 'startup-diagnostic' and native['fullQualification'] is False
+    assert native['scope'] == ('qualification' if rebuilding else 'startup-diagnostic')
+    assert native['fullQualification'] is rebuilding
     assert not list(evidence.rglob('*-custody.json')), 'UNKNOWN descendant custody prevents qualification'
     exported = json.loads((evidence / 'receipt-export.json').read_bytes())
     assert not any(name.endswith('-custody.json') for name in exported['files']), 'UNKNOWN descendant custody in receipt TAR'
@@ -88,8 +93,11 @@ def reused_portable(root, output, source):
     assert not owner.get('pendingRequest') and owner['status'] == 'retired' and owner['environmentState'] == 'removed'
     assert owner['preparationCleanup']['complete'] and owner['guestRemoval']['retention']['verified']
     assert owner['guestRemovalBinding']['snapshot']['source_head'] == reuse['applicationRevision']
-    from native_cleanup_fixture import require_absent
-    require_absent(retired['dependencyAfter'])
+    # Read this retirement before installing any application package. Importing
+    # native_cleanup_fixture here would require a bootstrap app graph, needlessly
+    # rebuilding Git wheels before the original wheelhouse can be extracted.
+    dependencies = retired['dependencyAfter']
+    assert dependencies['complete'] is True and not dependencies['candidates'] and not dependencies['protectedIds']
     artifact = retired['portableArchive']
     assert {k: artifact[k] for k in ('sha256', 'size')} == reuse['files']['runtime-isolation-artifacts.tar']
     archived, = [r for r in owner['guestRemoval']['archives'] if r['source'] == '/artifacts']
@@ -100,7 +108,7 @@ def reused_portable(root, output, source):
     handoff_raw = (inputs / 'handoff.json').read_bytes()
     assert hashlib.sha256(handoff_raw).hexdigest() == reuse['handoffSha256']
     handoff = json.loads(handoff_raw)
-    expected = {k: v for k, v in contract.items() if k != 'nativeReuse'}
+    expected = {k: v for k, v in contract.items() if k not in {'nativeReuse', 'nativeRebuild'}}
     assert handoff['authored'] == {**expected, 'candidate': reuse['applicationRevision']}
     assert handoff['candidate'] == handoff['applications']['candidate']['revision'] == reuse['applicationRevision']
     assert handoff['applications']['baseline']['revision'] == contract['baseline']
@@ -111,6 +119,41 @@ def reused_portable(root, output, source):
     # witness is the only new harness binding; it is not app qualification.
     shutil.copyfile(inputs / 'handoff.json', output / 'original/handoff.json')
     return comparison, retired, inputs
+
+
+def rebuilt_portable(root, output, source):
+    """New producer binding is separate from the fixed original import."""
+    sys.path.insert(0, str(source / 'tests/fixtures'))
+    from runtime_isolation_rebuild import HARNESS, KIND, facts
+    result = json.loads((output / 'rebuild-result.json').read_bytes())
+    folder = output / 'new-candidate/portable'
+    assert Path(result['inputs']) == folder and result['native'] == 'unrun' and not result['published']
+    witness = json.loads((output / 'rebuild-delivery.json').read_bytes())
+    current = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+    assert witness['schema'] == 1 and witness['kind'] == KIND and witness['purpose'] == 'qualification'
+    assert witness['applicationRevision'] == witness['harnessRevision'] == current
+    assert witness['newDtuCreated'] is False and witness['originalNativePassed'] is False
+    assert witness['harness'] == {name: facts(source / name)['sha256'] for name in HARNESS}
+    original = root / 'portable-native-inputs'
+    assert facts(original / 'handoff.json')['sha256'] == witness['original']['handoffSha256']
+    assert facts(folder / 'handoff.json')['sha256'] == witness['handoffSha256']
+    handoff = json.loads((folder / 'handoff.json').read_bytes())
+    old = json.loads((original / 'handoff.json').read_bytes())
+    assert handoff['candidate'] == handoff['applications']['candidate']['revision'] == current
+    assert handoff['applications']['baseline'] == old['applications']['baseline']
+    assert handoff['newGraph'] == old['newGraph'] and handoff['wheels'] == old['wheels']
+    producer = witness['producer']
+    assert producer['path'] == 'evidence/new-candidate/producer.json'
+    assert facts(folder / producer['path']) == {k: producer[k] for k in ('sha256', 'size')}
+    for name, key in (('baseline-cache-results.json', 'baseline'), ('candidate-source-results.json', 'candidate'),
+                      ('transport-results.json', 'transport')):
+        path = folder / 'evidence/new-candidate' / name
+        assert facts(path) == witness['sourceChecks'][key]
+        assert json.loads(path.read_bytes())['accepted'] is True
+    comparison = json.loads((output / 'original/comparison.json').read_bytes())
+    retired_path = output / 'original/runtime-isolation-guest.json'
+    assert facts(retired_path) == witness['original']['files']['runtime-isolation-guest.json']
+    return comparison, json.loads(retired_path.read_bytes()), folder
 
 
 async def cancel_hosted(process, receipt):

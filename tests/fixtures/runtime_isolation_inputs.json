@@ -1,6 +1,14 @@
 {
   "schema": 1,
   "baseline": "d8d8f638b4b6443d276f34a8b9563c4cdfb62937",
+  "nativeRebuild": {
+    "kind": "new-application-existing-runtime-inputs",
+    "purpose": "qualification",
+    "reviewedRuntimeRevision": "3650a67a2a3627a1d5d089de8c0b5621ac107337",
+    "runtimeBeforeSha256": "1f30ec31665c986495fd10b6d9062613ec187ef6b60cc227b69d894e981df2d4",
+    "runtimeAfterSha256": "31353bcb826317c1f2c83b1c79d56860dd628acc2445cd7060288bc4fb2d2f4a",
+    "runtimeRootsSha256": "f13f2dbfbcff06fb819b8f6ee92b67b5e58538e359cbbcf718d1793eac371aa1"
+  },
   "nativeReuse": {
     "purpose": "startup-diagnostic",
     "run": 48864245270,

@@ -91,7 +91,8 @@ def test_complete_zip_authored_inputs_do_not_contain_self_referential_candidate(
     from collect_consumer_inputs import validate_overrides, source_parts
     path = ROOT / 'tests/fixtures/runtime_isolation_inputs.json'
     value = json.loads(path.read_bytes())
-    assert set(value) == {'schema', 'baseline', 'sources', 'packages', 'bootstrap', 'engines', 'nativeReuse'}
+    assert set(value) == {'schema', 'baseline', 'sources', 'packages', 'bootstrap', 'engines',
+                          'nativeReuse', 'nativeRebuild'}
     assert value['schema'] == 1
     assert value['baseline'] == 'd8d8f638b4b6443d276f34a8b9563c4cdfb62937'
     rows = validate_overrides(value['sources'])
@@ -175,7 +176,7 @@ def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
     assert "'containsQualifiedHome': False" in probe and "def export_portable(" in probe
     assert test.index('comparison, retired, inputs = reused_portable(') < test.index("--hosted-inputs")
     assert test.index("assert retired['cleanupComplete']") < test.index("comparison = import_portable(")
-    assert "require_absent(retired['dependencyAfter'])" in test
+    assert "dependencies['complete'] is True and not dependencies['candidates'] and not dependencies['protectedIds']" in test
     assert 'portable_handoff=False' in shared  # Existing Gemini behavior is default.
     assert 'if not portable_handoff:' in shared
     assert '"sudo", "-n", "unshare", "--net"' in native
@@ -237,20 +238,21 @@ def test_complete_zip_cold_skill_case_reads_through_actual_worker_not_direct_qua
     assert '"cold-skill", "candidate", None' in probe
 
 
-@pytest.mark.parametrize('fault', ['cause', 'source', 'module', 'instance', 'stage'])
-def test_complete_zip_selected_provider_refusal_needs_positive_original_cause(fault):
+@pytest.mark.parametrize('fault', ['terminal', 'frame', 'module', 'instance', 'stage'])
+def test_complete_zip_selected_provider_refusal_checks_its_actual_terminal_boundary(fault):
     import runpy
     helper = runpy.run_path(str(ROOT / 'tests/fixtures/runtime_isolation_packaged.py'))
-    source = helper['GEMINI_SOURCE'].rsplit('@', 1)[0] + '@' + helper['OLD_GEMINI']
-    diagnostic = f'provider-gemini {source}: SourceResolutionDenied: Source is not included in the selected release'
+    failure = {'errorType': 'ProviderUnavailable', 'message': 'provider-gemini (broken): unavailable',
+               'frames': [{'file': '/product/provider_isolation.py', 'function': 'require_selected'}]}
     failures = [{'module': 'provider-gemini', 'instance_id': 'broken',
                  'reason_code': 'provider_preparation_failed',
                  'diagnostic': {'stage': 'preparation', 'category': 'unknown'}}]
-    helper['selected_source_denial'](failures, diagnostic, source)
-    if fault == 'cause':
-        diagnostic = diagnostic.replace('SourceResolutionDenied', 'ImportError')
-    elif fault == 'source':
-        diagnostic = diagnostic.replace(source, 'another-source')
+    diagnostic = lambda: json.dumps({'failure': json.dumps(failure)})
+    helper['selected_provider_unavailable'](failures, diagnostic())
+    if fault == 'terminal':
+        failure['errorType'] = 'ValueError'
+    elif fault == 'frame':
+        failure['frames'][0]['function'] = 'unrelated'
     elif fault == 'module':
         failures[0]['module'] = 'provider-openai'
     elif fault == 'instance':
@@ -258,7 +260,10 @@ def test_complete_zip_selected_provider_refusal_needs_positive_original_cause(fa
     else:
         failures[0]['diagnostic']['stage'] = 'mount'
     with pytest.raises(AssertionError):
-        helper['selected_source_denial'](failures, diagnostic, source)
+        helper['selected_provider_unavailable'](failures, diagnostic())
+    text = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    assert 'runtime.admit(injected, base_path=workspace, purpose="package")' in text
+    assert 'not reconstruction of worker preparation cause' in text
 
 
 def test_complete_zip_cancellation_and_receipt_export_keep_unsettled_ownership_red():
@@ -353,6 +358,169 @@ def test_complete_zip_reuse_download_is_fixed_and_token_does_not_cross_to_native
     assert 'run_in_independent_prepared_guest(' not in native
     assert "'--harness-source-witness'" in native
     assert "retired['absence']['observation']['admissionSettled']" in native
+
+
+def rebuild_helper():
+    import runpy
+    return runpy.run_path(str(ROOT / 'tests/fixtures/runtime_isolation_rebuild.py'))
+
+
+def test_new_application_has_a_separate_producer_not_a_weakened_original_guard():
+    import ast
+    helper = rebuild_helper()
+    policy = json.loads((ROOT / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())['nativeRebuild']
+    assert policy == {
+        'kind': helper['KIND'], 'purpose': 'qualification',
+        'reviewedRuntimeRevision': helper['REVIEWED'],
+        'runtimeBeforeSha256': helper['BEFORE'], 'runtimeAfterSha256': helper['AFTER'],
+        'runtimeRootsSha256': helper['ROOTS'],
+    }
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    tree = ast.parse(driver)
+    original = ast.get_source_segment(driver, next(n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == 'reuse_application'))
+    assert 'changed <= allowed' in original and "'nativeRebuild'" not in original
+    assert "'amplifier_web/runtime.py'" not in original
+    assert 'if rebuild:' in driver and 'from runtime_isolation_rebuild import prepare' in driver
+    producer = (ROOT / 'tests/fixtures/runtime_isolation_rebuild.py').read_text()
+    assert 'from package_consumer_host import build' in producer
+    assert 'from package_consumer_archive import seal' in producer
+    assert 'composition_application=' not in producer and 'runtime_output=' not in producer
+    assert 'from materialize_consumer_inputs import acquire_checkout, binding_inputs' in producer
+    assert 'materialize(' not in producer and 'build_git_wheel(' not in producer
+    assert 'build_sandbox_engines' not in producer
+    assert 'stage_source(source, "microsoft/amplifier-unified"' in producer
+    assert '"hatchling==1.33.0\\n"' in producer
+    assert 'snapshots(manifest) == snapshots(original_manifest)' in producer
+    assert helper['HARNESS'] == (
+        'tests/fixtures/runtime_isolation_packaged.py', 'tests/fixtures/consumer_first_chat.py',
+        'tests/fixtures/consumer_linux_network.py', 'tests/fixtures/native_openai_transport.py')
+    assert helper['SOURCE_TESTS'] == (
+        'tests/test_consumer_runtime.py', 'tests/test_consumer_channel_runtime.py',
+        'tests/test_host_config.py', 'tests/test_prepared_native_checks.py',
+        'tests/test_native_openai_transport.py')
+
+
+def cache_matrix_xml(helper, *, failures):
+    suite = ET.Element('testsuites')
+    for kind in ('bundle', 'skill'):
+        for selection in ('pointer', 'worker-environment'):
+            for composed in ('False', 'True'):
+                name = helper['MATRIX'] + f'[{kind}-{selection}-{composed}]'
+                case = ET.SubElement(suite, 'testcase', name=name, classname='test_consumer_runtime')
+                if failures:
+                    node = ET.SubElement(case, 'failure', message='AssertionError')
+                    node.text = name + '\n> assert acquired == [(uri, home / "foundation/cache")]\nE AssertionError'
+    return suite
+
+
+@pytest.mark.parametrize('fault', ['none', 'pass', 'error', 'skip', 'missing', 'duplicate',
+                                  'wrong-assertion', 'wrong-frame', 'exit'])
+def test_new_candidate_baseline_records_actual_eight_cause_matched_assertions(fault):
+    helper = rebuild_helper()
+    suite = cache_matrix_xml(helper, failures=True)
+    case = suite.find('testcase')
+    if fault == 'pass':
+        case.remove(case.find('failure'))
+    elif fault in ('error', 'skip'):
+        case.remove(case.find('failure'))
+        ET.SubElement(case, 'error' if fault == 'error' else 'skipped')
+    elif fault == 'missing':
+        suite.remove(case)
+    elif fault == 'duplicate':
+        suite.append(ET.fromstring(ET.tostring(case)))
+    elif fault == 'wrong-assertion':
+        case.find('failure').text = helper['MATRIX'] + '\nAssertionError: unrelated failure'
+    elif fault == 'wrong-frame':
+        case.find('failure').text = 'another_test\nassert acquired == []\nAssertionError'
+    report = helper['pytest_outcomes'](ET.tostring(suite), 0 if fault == 'exit' else 1, baseline=True)
+    assert report['accepted'] is (fault == 'none')
+    assert len(report['cases']) == len(list(suite))
+    assert report['returncode'] == (0 if fault == 'exit' else 1)
+
+
+@pytest.mark.parametrize('fault', ['none', 'failure', 'error', 'skip', 'missing-matrix', 'exit'])
+def test_new_candidate_source_acceptance_does_not_hide_red_or_unrelated_skip(fault):
+    helper = rebuild_helper()
+    suite = cache_matrix_xml(helper, failures=False)
+    extra = ET.SubElement(suite, 'testcase', name='test_tls', classname='test_native_openai_transport')
+    if fault in ('failure', 'error', 'skip'):
+        ET.SubElement(extra, 'skipped' if fault == 'skip' else fault)
+    elif fault == 'missing-matrix':
+        suite.remove(suite.find('testcase'))
+    # These two are honest native-Windows skips, never Linux passes.
+    for name in helper['WINDOWS_SKIPS']:
+        case = ET.SubElement(suite, 'testcase', name=name, classname='test_host_config.NativeHomeBoundaryTests')
+        ET.SubElement(case, 'skipped', message='requires native Windows junctions, local NTFS and profile ACLs')
+    report = helper['pytest_outcomes'](ET.tostring(suite), 1 if fault == 'exit' else 0)
+    assert report['accepted'] is (fault == 'none')
+    assert len([r for r in report['cases'] if r['outcome'] == 'skipped']) == (3 if fault == 'skip' else 2)
+
+
+@pytest.mark.parametrize('fault', ['none', 'skip', 'failure', 'missing-sdk', 'missing-provider'])
+def test_new_candidate_transport_requires_real_sdk_and_provider_cases_without_skips(fault):
+    helper = rebuild_helper()
+    suite = ET.Element('testsuites')
+    for name in ('test_actual_sdk_3361_default_httpx2_serialization_and_parsing',
+                 'test_actual_provider_budget_and_complete_use_canonical_sdk_wire'):
+        ET.SubElement(suite, 'testcase', name=name, classname='test_native_openai_transport')
+    if fault in ('skip', 'failure'):
+        ET.SubElement(suite[0], 'skipped' if fault == 'skip' else 'failure')
+    elif fault == 'missing-sdk':
+        suite.remove(suite[0])
+    elif fault == 'missing-provider':
+        suite.remove(suite[1])
+    result = helper['pytest_outcomes'](ET.tostring(suite), 0, transport=True)
+    assert result['accepted'] is (fault == 'none')
+    code = (ROOT / 'tests/fixtures/runtime_isolation_rebuild.py').read_text()
+    assert 'command = native["namespace_command"](command, env)' in code
+    assert 'NATIVE_TRANSPORT_HOST_NAMESPACE=os.readlink("/proc/self/ns/net")' in code
+
+
+@pytest.mark.parametrize('changed', ['none', 'client', 'dependency-metadata', 'extra-member', 'wrong-runtime'])
+def test_new_wheel_only_changes_reviewed_runtime_stamp_and_record(tmp_path, monkeypatch, changed):
+    import hashlib
+    import zipfile
+    helper = rebuild_helper()
+    function = helper['wheel_delta']
+    before, after = b'original runtime\n', b'reviewed runtime\n'
+    monkeypatch.setitem(function.__globals__, 'BEFORE', hashlib.sha256(before).hexdigest())
+    monkeypatch.setitem(function.__globals__, 'AFTER', hashlib.sha256(after).hexdigest())
+    runtime = tmp_path / 'amplifier_web/runtime.py'
+    runtime.parent.mkdir()
+    runtime.write_bytes(after)
+    version, revision = '1.0.0', 'a' * 40
+    stamp = lambda rev: json.dumps({'schema': 1, 'repository': 'microsoft/amplifier-unified',
+                                    'revision': rev, 'version': version}).encode()
+    members = {
+        'amplifier_web/runtime.py': before,
+        'amplifier_web/release-source.json': stamp(helper['ORIGINAL']),
+        'amplifier_web/static/index.html': b'unchanged client',
+        'amplifier_unified-1.0.0.dist-info/METADATA': b'unchanged dependencies',
+        'amplifier_unified-1.0.0.dist-info/RECORD': b'old record',
+    }
+    current = {**members, 'amplifier_web/runtime.py': after,
+               'amplifier_web/release-source.json': stamp(revision),
+               'amplifier_unified-1.0.0.dist-info/RECORD': b'new record'}
+    if changed == 'client':
+        current['amplifier_web/static/index.html'] = b'different client'
+    elif changed == 'dependency-metadata':
+        current['amplifier_unified-1.0.0.dist-info/METADATA'] = b'different dependencies'
+    elif changed == 'extra-member':
+        current['unexpected.py'] = b'extra'
+    elif changed == 'wrong-runtime':
+        current['amplifier_web/runtime.py'] = b'unreviewed'
+    old, new = tmp_path / 'old.whl', tmp_path / 'new.whl'
+    for path, rows in ((old, members), (new, current)):
+        with zipfile.ZipFile(path, 'w') as archive:
+            for name, content in rows.items():
+                archive.writestr(name, content)
+    if changed == 'none':
+        result = function(old, new, tmp_path, {'version': version, 'applicationRevision': revision})
+        assert result['unchangedMembers'] == 2
+    else:
+        with pytest.raises(AssertionError):
+            function(old, new, tmp_path, {'version': version, 'applicationRevision': revision})
 
 
 @pytest.mark.parametrize('fault', ['cleanup', 'admission', 'pending', 'dependencies', 'source', 'tar'])

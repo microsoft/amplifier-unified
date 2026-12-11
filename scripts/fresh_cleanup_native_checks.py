@@ -152,8 +152,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     source = Path(os.environ.get('NATIVE_CANDIDATE_ROOT', str(ROOT))).resolve()
     if suite == 'runtime-isolation-native':
-        # Keep current harness source separate from generated logs. The reused
-        # application keeps its original stamp, not this checkout's revision.
+        # Keep the exact source checkout separate from generated logs. Original
+        # application reuse and a newly built application's stamp stay distinct.
         assert os.environ.get('CANDIDATE_REF') and source != ROOT
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     assert root.parent == Path(os.environ['RUNNER_TEMP']).resolve() and not root.exists()
@@ -165,8 +165,11 @@ def main():
                 'candidate': git(source, 'rev-parse', 'HEAD'), 'candidateTree': git(source, 'rev-parse', 'HEAD^{tree}'),
                 'runId': os.environ['GITHUB_RUN_ID'], 'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
                 'workflowSha': os.environ.get('GITHUB_WORKFLOW_SHA'), 'native': 'unrun'}
+    rebuild = suite == 'runtime-isolation-native' and 'nativeRebuild' in json.loads(
+        (source / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())
     if suite == 'runtime-isolation-native':
-        selected.update(testedApplicationRevision='ba53b525d5c46beb004cf992d729313cff142dac',
+        selected.update(testedApplicationRevision=selected['candidate'] if rebuild else
+                        'ba53b525d5c46beb004cf992d729313cff142dac',
                         originalRun=48864245270, newDtuCreated=False)
     record(output / 'selection.json', selected)
     assert not os.environ.get('CANDIDATE_REF') or selected['candidate'] == os.environ['CANDIDATE_REF']
@@ -176,7 +179,13 @@ def main():
     core = ROOT / '.ci/dtu-core'
     if reuse:
         assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
-        wheel, requirements = reuse_application(source, output)
+        if rebuild:
+            assert selected['candidate'] == selected['revision'], 'Use one exact producer/harness revision'
+            sys.path.insert(0, str(source / 'tests/fixtures'))
+            from runtime_isolation_rebuild import prepare
+            wheel, requirements = prepare(source, ROOT / '.ci/native-reuse-source', output)
+        else:
+            wheel, requirements = reuse_application(source, output)
         # Qualify the new hosted namespace; the original DTU's independent
         # absence/admission/dependency receipts are checked before native work.
         run([sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
@@ -205,12 +214,32 @@ def main():
     prefix = root / 'installed'
     run(['uv', 'venv', '--python', '3.13', str(prefix)])
     python = prefix / 'bin/python'
-    run(['uv', 'pip', 'install', '--python', str(python), '--no-deps', '-r', str(requirements)], timeout=900)
-    run(['uv', 'pip', 'install', '--python', str(python), '--no-deps', str(wheel)])
+    if not rebuild:
+        run(['uv', 'pip', 'install', '--python', str(python), '--no-deps', '-r', str(requirements)], timeout=900)
+        run(['uv', 'pip', 'install', '--python', str(python), '--no-deps', str(wheel)])
     packages = tomllib.loads((ROOT / 'uv.lock').read_text())['package']
-    tools = [name + '==' + next(p['version'] for p in packages if p['name'] == name) for name in ('pytest', 'pytest-asyncio')]
+    # Rebuild source tests use the original complete 128-wheel graph plus these
+    # locked pytest tools, not a no-dev environment missing Foundation.
+    tool_names = (('pytest', 'pytest-asyncio', 'pytest-aiohttp', 'iniconfig', 'pluggy', 'pygments', 'packaging')
+                  if rebuild else ('pytest', 'pytest-asyncio'))
+    tools = [name + '==' + next(p['version'] for p in packages if p['name'] == name) for name in tool_names]
     run(['uv', 'pip', 'install', '--python', str(python), '--only-binary', ':all:', *tools])
     run(['uv', 'pip', 'check', '--python', str(python)])
+    if rebuild:
+        # The helper retains ordinary failures, real baseline assertion frames
+        # and current source checks separately from the original build evidence.
+        try:
+            with (output / 'rebuild.log').open('x') as stream:
+                run([str(python), '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_rebuild.py'),
+                     '--source', str(source), '--root', str(root), '--output', str(output)],
+                    cwd=root, stdout=stream, stderr=subprocess.STDOUT, timeout=3000)
+        except subprocess.TimeoutExpired:
+            record(output / 'rebuild-custody.json', {'state': 'UNKNOWN', 'descendantsSettled': False,
+                   'reason': 'Producer timed out; retain this exact allocation/results and inspect before replay'})
+            raise
+        rebuilt = json.loads((output / 'rebuild-result.json').read_bytes())
+        assert rebuilt['native'] == 'unrun' and rebuilt['published'] is False
+        wheel = Path(rebuilt['wheel'])
     identity = hashlib.sha256(fixed['DTU_COMMIT'].encode()).hexdigest()[:24]
     core_environment = root / 'app/smart-tools/installs' / identity / 'venv'
     if not reuse:
@@ -220,18 +249,20 @@ def main():
     # One ordinary installed boundary: selected members, wheel and actual imports.
     code = '''import base64,csv,io,importlib,importlib.metadata as m,hashlib,json,sys,zipfile
 from pathlib import Path
-wheel,source=map(Path,sys.argv[1:]);d=m.distribution('amplifier-unified');out={}
+wheel,source=map(Path,sys.argv[1:3]);d=m.distribution('amplifier-unified');out={}
+names=('task_environments','test_environment_worker','environment_cleanup_execution','environment_cleanup_launcher','environment_retention')
+if sys.argv[3]=='True': names=('runtime',*names)
 assert json.loads(d.read_text('direct_url.json'))['url']==wheel.as_uri()
 with zipfile.ZipFile(wheel) as z:
  records=dict((r[0],r[1:]) for r in csv.reader(io.StringIO(z.read(next(n for n in z.namelist() if n.endswith('.dist-info/RECORD'))).decode())))
- for n in ('task_environments','test_environment_worker','environment_cleanup_execution','environment_cleanup_launcher','environment_retention'):
+ for n in names:
   p=Path(importlib.import_module('amplifier_web.'+n).__file__).resolve();member='amplifier_web/'+n+'.py'
   assert p.is_relative_to(Path(sys.prefix)) and p.read_bytes()==z.read(member)==(source/member).read_bytes()
   assert records[member]==['sha256='+base64.urlsafe_b64encode(hashlib.sha256(p.read_bytes()).digest()).decode().rstrip('='),str(len(p.read_bytes()))]
   out[n]={'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
 print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_bytes()).hexdigest(),'members':out},indent=2))'''
     with (output / 'installed-origins.json').open('w') as stream:
-        run([str(python), '-I', '-c', code, str(wheel), str(source)], cwd=root, stdout=stream)
+        run([str(python), '-I', '-c', code, str(wheel), str(source), str(rebuild)], cwd=root, stdout=stream)
     harness = root / 'harness'; harness.mkdir()
     helpers = ('test_prepared_preset_native.py',) if suite in SOURCE_SUITES and not reuse else ()
     for name in (filename, 'native_cleanup_fixture.py', *helpers):
@@ -243,7 +274,7 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
     if not reuse:
         env['UNIFIED_DTU_PYTHON'] = str(core_environment / 'bin/python')
     bootstrap = 'import sys;sys.path.insert(0,sys.argv.pop(1));import pytest;raise SystemExit(pytest.main(sys.argv[1:]))'
-    if reuse:
+    if reuse and not rebuild:
         # Current harness cases on these prepared hosted dependencies only. No
         # repeated 1,297-case source stamp or another build/guest campaign.
         with (output / 'harness-source.log').open('x') as stream:
@@ -262,7 +293,8 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
             timeout=4200 if suite == 'runtime-isolation-native' else 2100)
     count = verify_cases(result.returncode, (output / 'junit.xml').read_bytes(), suite)
     record(output / 'result.json', {**selected, 'native': 'passed', 'passed': True, 'cases': count,
-        'returncode': result.returncode, **({'scope': 'startup-diagnostic', 'fullQualification': False}
+        'returncode': result.returncode, **({'scope': 'qualification' if rebuild else 'startup-diagnostic',
+                                           'fullQualification': rebuild}
                                          if reuse else {})})
 
 

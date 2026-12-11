@@ -185,6 +185,9 @@ def write_result(path, result):
 def test_environment(home, shared):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AMPLIFIER_", "UV_", "PIP_")) and k not in ("PYTHONPATH", "VIRTUAL_ENV")}
+    # Keep the isolated controller's scoped proxy/CA keys for real workers.
+    # The online hosted preparation has no such keys: its earlier allowlist
+    # drops them, and only the namespace controller installs the fixture env.
     env.update(AMPLIFIER_WEB_HOME=str(home), AMPLIFIER_HOME=str(shared),
                AMPLIFIER_SOURCE_STORE=str(home / "source-store"),
                PYTHONDONTWRITEBYTECODE="1", UV_PYTHON_DOWNLOADS="never",
@@ -282,6 +285,70 @@ def run_async_owned(coroutine):
     return asyncio.run(run())
 
 
+def rebuilt_handoff(folder, handoff, witness):
+    """Join the new app producer to unchanged original runtime inputs."""
+    def read_member(name, expected=None):
+        require(name in handoff["files"], "Producer evidence is not inventoried")
+        path = folder / name
+        raw = path.read_bytes()
+        observed = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+        require(observed == handoff["files"][name] and (expected is None or observed == expected),
+                "Producer evidence hash differs")
+        return json.loads(raw)
+    require(witness["purpose"] == "qualification" and witness["published"] is False
+            and witness["applicationRevision"] == witness["harnessRevision"] == handoff["candidate"]
+            and witness["handoffSha256"] == hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest(),
+            "New application identity differs")
+    original = read_member("evidence/original-handoff.json")
+    require(witness["originalHandoffSha256"] == witness["original"]["handoffSha256"]
+            == handoff["files"]["evidence/original-handoff.json"]["sha256"]
+            and original["candidate"] == witness["originalApplicationRevision"]
+            == "ba53b525d5c46beb004cf992d729313cff142dac",
+            "Original application evidence differs")
+    require(original["applications"]["baseline"] == handoff["applications"]["baseline"]
+            and original["newGraph"] == handoff["newGraph"]
+            and original["wheels"] == handoff["wheels"]
+            and original["seedLock"] == handoff["seedLock"],
+            "Baseline or dependency graph changed")
+    for wheel in original["wheels"].values():
+        require(original["files"][wheel["path"]] == handoff["files"][wheel["path"]],
+                "Non-application wheel bytes changed")
+    binding = witness["producer"]
+    producer = read_member(binding["path"], {k: binding[k] for k in ("sha256", "size")})
+    require(producer["kind"] == witness["kind"] and producer["published"] is False
+            and producer["newDtuCreated"] is False and producer["nonAppWheelsRebuilt"] == 0
+            and producer["enginesRebuilt"] is False and producer["newCollectionPerformed"] is False
+            and producer["source"] == witness["sourceProof"]
+            and producer["wheelDelta"] == witness["wheelDelta"],
+            "New producer scope or source differs")
+    proof = witness["sourceProof"]
+    require(proof["productDelta"] == ["amplifier_web/runtime.py"]
+            and proof["reviewedRuntimeRevision"] == "3650a67a2a3627a1d5d089de8c0b5621ac107337"
+            and proof["runtimeAfterSha256"] ==
+                "31353bcb826317c1f2c83b1c79d56860dd628acc2445cd7060288bc4fb2d2f4a",
+            "New application does not contain the reviewed repair")
+    app = handoff["applications"]["candidate"]
+    require(producer["sealed"]["sha256"] == app["archiveSha256"]
+            and producer["sealed"]["manifestSha256"] == app["manifestSha256"]
+            and witness["wheelDelta"]["newWheel"] == handoff["files"][app["wheel"]],
+            "New sealed application differs")
+    for lane, stem, key in (("baseline", "baseline-cache", "baselineCache"),
+                            ("candidate", "candidate-source", "candidateSource"),
+                            ("transport", "transport", "transport")):
+        expected = witness["sourceChecks"][lane]
+        require(expected == producer[key], "Source check producer binding differs")
+        result = read_member(f"evidence/new-candidate/{stem}-results.json", expected)
+        require(result["accepted"] is True and result["cases"], "Affected check did not qualify")
+        require(result["xml"] == handoff["files"][f"evidence/new-candidate/{stem}.xml"]
+                and result["imports"] == handoff["files"][f"evidence/new-candidate/{stem}-imports.json"],
+                "Actual check result/import bytes differ")
+    require(set(witness["harness"]) == set(handoff["harness"]) == {
+        "tests/fixtures/runtime_isolation_packaged.py", "tests/fixtures/consumer_first_chat.py",
+        "tests/fixtures/consumer_linux_network.py", "tests/fixtures/native_openai_transport.py"},
+        "Unexpected new harness inputs")
+    return witness["harness"]
+
+
 def hosted_inputs(folder, root, retirement, report, harness_witness=None):
     """Stage only after guest teardown, then prepare at the FINAL native paths."""
     hosted_only()
@@ -314,17 +381,21 @@ def hosted_inputs(folder, root, retirement, report, harness_witness=None):
     purpose = "qualification"
     if harness_witness is not None:
         witness = json.loads(harness_witness.read_bytes())
-        require(witness["schema"] == 1 and witness["kind"] == "native-only-portable-reuse"
-                and witness["newDtuCreated"] is False and witness["originalNativePassed"] is False
-                and witness["applicationRevision"] == handoff["candidate"]
-                and witness["original"]["handoffSha256"] ==
-                    hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest()
-                and witness["sourceProof"]["wheelPayloadMembers"] > 1000,
-                "Current harness witness does not join the original app")
-        require(set(witness["harness"]) == set(harness), "Harness paths changed")
-        harness = witness["harness"]
-        purpose = witness["original"]["purpose"]
-        require(purpose == "startup-diagnostic", "Unqualified reuse scope")
+        require(witness["schema"] == 1 and witness["newDtuCreated"] is False
+                and witness["originalNativePassed"] is False, "Malformed harness witness")
+        if witness["kind"] == "new-application-existing-runtime-inputs":
+            harness = rebuilt_handoff(folder, handoff, witness)
+        else:
+            require(witness["kind"] == "native-only-portable-reuse"
+                    and witness["applicationRevision"] == handoff["candidate"]
+                    and witness["original"]["handoffSha256"] ==
+                        hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest()
+                    and witness["sourceProof"]["wheelPayloadMembers"] > 1000,
+                    "Current harness witness does not join the original app")
+            require(set(witness["harness"]) == set(harness), "Harness paths changed")
+            harness = witness["harness"]
+            purpose = witness["original"]["purpose"]
+            require(purpose == "startup-diagnostic", "Unqualified reuse scope")
         report["harnessWitness"] = witness
     for name, expected in harness.items():
         require(hashlib.sha256((source / name).read_bytes()).hexdigest() == expected, "Transferred harness differs")
@@ -446,6 +517,10 @@ async def prepare_old(descriptor, report):
     helper["write_synthetic_settings"](shared, port)
     import yaml
     settings = yaml.safe_load((shared / "settings.yaml").read_text())
+    # Keep native-count eligibility and the settings/configuration key stable
+    # before OLD qualification. Online dependency acquisition must NOT inherit
+    # the controller's proxy; only isolated qualification/worker children do.
+    settings["config"]["providers"][0]["config"]["base_url"] = "https://api.openai.com/v1"
     settings["config"]["providers"][0]["config"]["priority"] = 1
     settings["config"]["providers"].append({"module": "provider-gemini", "source": GEMINI_SOURCE,
         "config": {"api_key": "synthetic-unused-gemini-key", "default_model": "gemini-2.5-flash", "priority": 100}})
@@ -1047,16 +1122,19 @@ async def cold_skill_case(descriptor, host_namespace, report):
             os.environ.update(saved_environment)
 
 
-def selected_source_denial(failures, diagnostic, source):
-    """Positive original evidence, not an allowlist of unrelated failure types."""
+def selected_provider_unavailable(failures, diagnostic):
+    """Observe terminal selected-provider refusal, not its sanitized inner cause."""
     require(any(row.get("module") == "provider-gemini" and row.get("instance_id") == "broken"
                 and row.get("reason_code") == "provider_preparation_failed"
                 and row.get("diagnostic", {}).get("stage") == "preparation"
                 for row in failures), "Selected provider failed for another reason")
-    require("SourceResolutionDenied" in diagnostic and source in diagnostic and "provider-gemini" in diagnostic
-            and ("Source is outside the selected extension content" in diagnostic
-                 or "Source is not included in the selected release" in diagnostic),
-            "Selected provider refusal is unproven: original diagnostic lacks exact source denial")
+    value = json.loads(diagnostic.splitlines()[0])
+    failure = json.loads(value["failure"])
+    require(failure["errorType"] == "ProviderUnavailable"
+            and "provider-gemini (broken)" in failure["message"]
+            and any(Path(frame["file"]).name == "provider_isolation.py"
+                    and frame["function"] == "require_selected" for frame in failure["frames"]),
+            "Selected provider failed for another reason")
 
 
 async def negative_case(descriptor, case, report):
@@ -1088,6 +1166,24 @@ async def negative_case(descriptor, case, report):
         settings["config"]["providers"][1]["instance_id"] = "broken"
     write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=shared)
     settings_before = (shared / "settings.yaml").read_bytes()
+    if case != "unknown-executable":
+        from amplifier_foundation.sources.policy import SourceResolutionDenied
+        injected = settings["config"]["providers"][1]["source"]
+        try:
+            runtime.admit(injected, base_path=workspace, purpose="package")
+        except SourceResolutionDenied as error:
+            require(str(error) in {"Source is outside the selected extension content",
+                                  "Source is not included in the selected release"},
+                    "Independent package admission refused for another reason")
+            report["independentAdmission"] = {
+                "source": injected, "module": "provider-gemini", "instance": "broken",
+                "purpose": "package", "exception": type(error).__name__, "reason": str(error),
+                "manifestSha256": runtime.sha256,
+                "settingsSha256": hashlib.sha256(settings_before).hexdigest(),
+                "scope": "direct admission observation; not reconstruction of worker preparation cause",
+            }
+        else:
+            raise AssertionError("Uncaptured OLD provider source was admitted")
     os.environ["AMPLIFIER_HOME"] = str(shared)
     manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
     app = AppService(home, manager, workspace=workspace); app.management = Management(app)
@@ -1133,10 +1229,14 @@ async def negative_case(descriptor, case, report):
                 failures = getattr(error, "failures", [])
                 if case == "selected-provider":
                     injected = settings["config"]["providers"][1]["source"]
-                    selected_source_denial(failures, raw, injected)
-                    report["sourceDenialWitness"] = {"source": injected, "module": "provider-gemini",
-                        "exception": "SourceResolutionDenied", "diagnostic": diagnostic.name,
-                        "sha256": hashlib.sha256(raw.encode()).hexdigest()}
+                    selected_provider_unavailable(failures, raw)
+                    report["selectedProviderRefusal"] = {
+                        "source": injected, "module": "provider-gemini", "instance": "broken",
+                        "exception": "ProviderUnavailable", "diagnostic": diagnostic.name,
+                        "sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                        "settingsSha256": hashlib.sha256(settings_before).hexdigest(),
+                        "underlyingSourceCauseFromWorker": "not covered by sanitized terminal diagnostic",
+                    }
                 else:
                     # Admission intentionally omits source/module strings from
                     # its fixed error text. Join the authored injected identity
@@ -1219,13 +1319,17 @@ def invalid_marker(descriptor, report):
 
 def controller(descriptor, host_namespace, report):
     report["isolation"] = namespace_proof(host_namespace)
-    helper = runpy.run_path(str(Path(__file__).with_name("consumer_first_chat.py")))
-    inference = helper["InferenceFixture"]().start()
     root = descriptor.parent
     inputs = json.loads(descriptor.read_bytes())
-    report.update(passed=False, cases={}, inference="synthetic OpenAI loopback, NOT Gemini/Google")
+    transport = runpy.run_path(str(Path(__file__).with_name("native_openai_transport.py")))
+    inference = transport["NativeOpenAITransport"](root).start()
+    scoped = inference.environment()
+    previous = {key: os.environ.get(key) for key in scoped}
+    report.update(passed=False, cases={}, inference="synthetic OpenAI CONNECT/TLS loopback, NOT Gemini/Google",
+                  inferenceBaseUrl=transport["BASE_URL"], systemTrustInstalled=False)
     try:
-        write_result(root / "inference-port.json", {"port": inference.server.server_port})
+        os.environ.update(scoped)
+        write_result(root / "inference-port.json", {"port": inference.serverport})
         deadline = time.monotonic() + 900
         while not (root / "old-frozen.json").exists():
             require(time.monotonic() < deadline, "OLD online preparation did not complete")
@@ -1235,6 +1339,7 @@ def controller(descriptor, host_namespace, report):
         run_logged(root, "finish-old", [sys.executable, "-B", "-I", str(Path(__file__).resolve()),
             "--finish-old", str(descriptor), "--host-namespace", host_namespace,
             "--output", str(root / "old-finish-result.json")], env=environment, timeout=900)
+        report["qualificationRequests"] = list(inference.requests)
         old = json.loads((root / "old-ready.json").read_bytes())
         cases = (("baseline", "baseline", None), ("candidate", "candidate", None),
                  ("pause", "baseline", "--pause"), ("remount", "candidate", "--remount"),
@@ -1290,6 +1395,16 @@ def controller(descriptor, host_namespace, report):
             result = json.loads(output.read_bytes()) if output.exists() else {"passed": False, "missingResult": True}
             result.update(exit=process.returncode, requests=inference.requests[before:])
             report["cases"][case] = result
+        # Client completion can precede the responder's final record update.
+        # Join its handlers before asserting recorded transport completion.
+        inference.close()
+        report["inferenceClosed"] = True
+        for case, result in report["cases"].items():
+            if case in {"candidate", "pause"} and result.get("passed") and result.get("exit") == 0:
+                try:
+                    result["wire"] = transport["assert_count_send_wire"](result["requests"])
+                except AssertionError as error:
+                    result.update(passed=False, wireFailure=str(error))
         if diagnostic_only:
             require(all(r.get("passed") and r.get("exit") == 0 for r in report["cases"].values()),
                     "Diagnostic startup cases failed; original causes retained")
@@ -1302,17 +1417,24 @@ def controller(descriptor, host_namespace, report):
             marker["errorType"] = type(error).__name__
         require(marker.get("passed") and all(r.get("passed") and r.get("exit") == 0
                 for k, r in report["cases"].items() if k != "invalid-marker"), "Native cases failed")
-        requests = report["cases"]["candidate"]["requests"]
-        require(sum(r["path"].endswith("/responses") for r in requests) == 1
-                and any(r["path"].endswith("/responses/input_tokens") for r in requests), "Missing real count/response")
         require(not any(r["method"] == "POST" for name in ("baseline", "remount", "cold-skill")
                         for r in report["cases"][name]["requests"]), "No-input case made a count/generation request")
         require(not any(r["method"] == "POST" for name, _, _ in cases if name.startswith("negative-")
                         for r in report["cases"][name]["requests"]), "Negative case made a count/generation request")
         report["passed"] = True
     finally:
-        inference.close()
-        report["inferenceClosed"] = True
+        try:
+            inference.close()
+            report["inferenceClosed"] = True
+        finally:
+            report["inferenceRequests"] = inference.requests
+            report["inferenceConnections"] = inference.connections
+            report["inferenceTransportErrors"] = inference.server.errors
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def complete_main():
