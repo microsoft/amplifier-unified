@@ -22,6 +22,66 @@ def test_scoped_overview_keeps_other_chat_content_out_and_pages_are_lossless():
     with pytest.raises(ValueError):read_state(state,{'path':'/not-here'})
 
 
+async def test_mounted_overview_budget_preserves_private_state_and_section_references(tmp_path):
+    """Budget actual tool readback, not source lines or a copied guidance string."""
+    app = AppService(tmp_path / 'app', workspace=tmp_path)
+    try:
+        await app.dispatch('session.create', {'title': 'Calling conversation'})
+        sid = app._session()['id']
+        app.clients.attach('caller')
+        with app.clients.bind('caller'):
+            await app.dispatch('view.update', {'patch': {'draft': 'PRIVATE_UNSENT_DRAFT'}})
+        await app.dispatch('session.create', {'title': 'Other conversation'})
+        app._session()['messages'] = [{'role': 'user', 'text': 'OTHER_CHAT_PRIVATE_CONTENT'}]
+
+        tool = await _configuration_tool(app, sid)
+        result = await _tool_read(tool, {})
+        access = result['_stateAccess']
+        # Dynamic references grow with the app's sections; budget only orientation.
+        guidance = {key: value for key, value in access.items()
+                    if key not in {'revision', 'directoryRevision', 'sections'}}
+        serialized = json.dumps(result, ensure_ascii=False).encode('utf-8')
+        guidance_bytes = len(json.dumps(guidance, ensure_ascii=False).encode('utf-8'))
+        print(json.dumps({'overviewBytes': len(serialized), 'guidanceBytes': guidance_bytes,
+                          'stateAccessBytes': len(json.dumps(access).encode('utf-8'))}))
+        assert guidance_bytes <= 1200
+        assert 'list_actions' in access['note'] and 'unified-app' in access['note']
+        assert 'user-requested' in access['drafts'] and 'clientId' in access['drafts']
+        assert '/view/draft' in access['drafts'] and '/view/messageEdit' in access['drafts']
+        assert b'PRIVATE_UNSENT_DRAFT' not in serialized
+        assert b'OTHER_CHAT_PRIVATE_CONTENT' not in serialized
+        assert result['session']['id'] == result['selectedSessionId'] == sid
+        assert access['revision'] == result['revision']
+        assert access['directoryRevision'] == result['directoryRevision']
+        current = {'revision': result['revision'],
+                   'directoryRevision': result['directoryRevision']}
+        base = result['session']['$statePath']
+        assert (await _tool_read(tool, {'path': base + '/id', **current}))['value'] == sid
+
+        # Every top-level public section remains discoverable, even when omitted
+        # from the overview. Follow the real root pages rather than copying keys.
+        pages = await _configuration_pages(tool, '', limit=50)
+        sections = [(row['key'], row['path']) for page in pages for row in page['items']]
+        assert [(row['name'], row['path']) for row in access['sections']] == sections
+        session_pages = await _configuration_pages(tool, '/sessions')
+        assert sum(len(page['items']) for page in session_pages) == 2
+        assert all(page['revision'] == current['revision'] and
+                   page['directoryRevision'] == current['directoryRevision']
+                   for page in [*pages, *session_pages])
+        assert 'PRIVATE_UNSENT_DRAFT' not in json.dumps([pages, session_pages])
+
+        # Retained references must still reject stale or incomplete versions.
+        for versions in ({**current, 'revision': current['revision'] - 1},
+                         {'revision': current['revision']},
+                         {**current, 'directoryRevision': 'stale-directory'}):
+            refused = await tool.execute({'operation': 'get_state', 'args': {
+                'path': base + '/id', **versions}})
+            assert not refused.success
+        assert app.clients.records['caller']['drafts'][sid] == 'PRIVATE_UNSENT_DRAFT'
+    finally:
+        await app.close()
+
+
 async def test_configuration_deduplication_and_on_demand_provenance_survive_restart(tmp_path):
     app=AppService(tmp_path,workspace=tmp_path)
     await app.dispatch('session.create',{})
@@ -49,14 +109,15 @@ async def test_configuration_deduplication_and_on_demand_provenance_survive_rest
     await app.close()
 
 
-def test_native_history_overview_explains_lazy_messages_and_agent_controls():
+def test_native_history_overview_preserves_lazy_messages_and_read_only_reason():
     state={'revision':1,'selectedSessionId':'native','sharedHistory':{'loading':False,'projectCount':1,'sessionCount':1},
            'sessions':[{'id':'native','historyLoaded':False,'messages':[],'workspaceId':'project','historyReadOnlyReason':'Saved worker'}]}
     result=read_state(state,{})
     assert result['conversations'][0]['messageCount'] is None
     assert result['session']['historyReadOnlyReason']=='Saved worker'
     assert result['sharedHistory']['sessionCount']==1
-    assert 'session.history' in result['_stateAccess']['history']
+    assert {'name': 'sessions', 'path': '/sessions'} in result['_stateAccess']['sections']
+    assert result['_stateAccess']['revision'] == 1
 
 
 def test_conversation_overview_hides_subagents_but_exposes_parent_drilldown():

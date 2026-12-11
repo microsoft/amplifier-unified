@@ -3472,6 +3472,11 @@ class AppService:
                             apply(self, session, creation[3])
                             session["collaboration"] = copy.deepcopy(creation[4])
                             session['workingDirectory'] = creation[4]['workingDirectory']
+                            # Commissioning shares the captured workspace, not a
+                            # fresh managed allocation. Classify it before the
+                            # initial request freezes participant descriptors.
+                            if is_managed(creation[3]):
+                                session['location'] = {'kind': 'managed'}
                         self.worktrees.require_available_path(session.get('workingDirectory') or session['workspace'])
                         from .new_chat import initial_model
                         initial = (None if session.get('externalAgent') else

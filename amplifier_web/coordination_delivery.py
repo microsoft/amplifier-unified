@@ -989,9 +989,13 @@ class CoordinationDelivery:
             current['awareness'] = {key: value for key, value in current['awareness'].items()
                                     if key != 'observedAt'}
         current['work']['discovery'].pop('observedAt', None)
+        # Keep the exact producer header for private currentness/admission checks.
+        # Its non-authorizing marker is not a model-facing permission verdict.
+        required = copy.deepcopy(current['work']['required'])
+        current['work']['required'].pop('effectAuthorized', None)
         identity = uuid.uuid4().hex
         content = 'Current coordination reference state (not new authority):\n' + json.dumps(current, ensure_ascii=False, sort_keys=True)
-        binding = {'content': content, 'required': copy.deepcopy(current['work']['required']),
+        binding = {'content': content, 'required': required,
                    'executionScope': execution_scope}
         from .foreground_preparation import active
         candidate = active()

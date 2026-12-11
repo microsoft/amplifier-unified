@@ -277,7 +277,8 @@ async def test_real_conversation_activity_updates_recency_but_navigation_and_lif
         assert restored._session()['recentActivityAt']==before
         agent=overview(restored.get_state(),root['id'])
         assert 'chatNavigation' in agent and agent['session']['pinned']
-        assert 'session.pin' in agent['_stateAccess']['chats']
+        assert agent['pinnedSessionIds'] == [root['id']]
+        assert {'name': 'chatNavigation', 'path': '/chatNavigation'} in agent['_stateAccess']['sections']
     finally:await restored.close()
 
 

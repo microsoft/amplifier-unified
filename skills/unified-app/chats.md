@@ -84,3 +84,28 @@ navigation; it is not global browser selection. For an uncertain return retain
 the command ID and identical payload; inspect its receipt instead of sending
 another command. User-visible rendering requires separate maintained browser
 evidence or an explicitly authorized observation, not a claimed GUI workaround.
+
+## Adjust a requested library view
+
+`/chatNavigation` and `/workspaceExplorer` describe the legacy default views;
+independent shell modules have their own `shell.query` / `shell.view.update`
+state. Discover `view.update` for the defaults. Its chat patch accepts
+`navChatScope:"workspace"|"all"`, `navSort:"activity"|"created"|"name"` and
+`navFilter` (case-insensitive text or fnmatch over titles, descriptions, IDs and
+workspace paths/names). Page with `navChatPage:{...chatNavigation.scope,index}`,
+using the current scope and a zero-based index. The workspace browsing fields
+and their one-based page numbering are described by the `view.update` schema.
+Browsing or filtering does not open a different chat.
+
+`/subagentNavigation` pages direct children, not independent user conversations.
+For its visible history panel, use `view.update` with
+`patch:{panel:"subagent-history",subagentHistory:{sessionId,filter,index}}`;
+the index is zero-based. Full `/sessions` and `/workspaces` remain available by
+JSON Pointer paging beyond the visible pages. Unloaded transcripts have an
+unknown message count; retain `historyReadOnlyReason` before considering
+continuation, and discover `session.history` to read earlier saved messages.
+
+For requested organization, discover `session.pin` / `session.pinOrder` rather
+than rewriting lists. `session.rename` turns automatic naming off;
+`session.naming` can change that preference or regenerate once without a chat
+turn. Inspect `naming.status` for completion.
