@@ -168,7 +168,10 @@ def address(value: str | os.PathLike) -> Path:
     return Path(raw)
 
 
-def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool) -> None:
+def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool,
+               anchored_root: bool = False) -> None:
+    if anchored_root and private:
+        raise ValueError("A private directory cannot use traversal-root rights")
     if kind not in {0, 1} or flags & ~0x1F or mask & ~_KNOWN_MASK:
         raise PermissionError("unsupported Windows private-file ACE or access mask")
     if kind == 1:  # deny cannot broaden rights
@@ -181,7 +184,13 @@ def _check_ace(kind: int, flags: int, mask: int, sid: str, *, private: bool) -> 
         return
     # Above owned_root, FILE_ADD_SUBDIRECTORY (4) alone is safe; FILE_ADD_FILE
     # (2) and FILE_WRITE_ATTRIBUTES (0x100) can permit reparse conversion.
-    if (mask != 0 if private else bool(mask & (_MUTATION & ~4))):
+    mutation = _MUTATION & ~4
+    if anchored_root:
+        # A volume root cannot be renamed. An existing protected first child
+        # keeps it nonempty, so it cannot be deleted or made a reparse point.
+        # DELETE_CHILD, WRITE_DAC/OWNER and generic grants remain forbidden.
+        mutation &= ~(0x10000 | 2 | 0x10 | 0x100)
+    if (mask != 0 if private else bool(mask & mutation)):
         raise PermissionError("Windows private-file DACL grants foreign access")
 
 
@@ -245,7 +254,7 @@ class _API:
         finally:
             self.LocalFree(descriptor)
 
-    def validate_acl(self, handle, *, private):
+    def validate_acl(self, handle, *, private, anchored_root=False):
         owner, dacl, descriptor = PVOID(), PVOID(), PVOID()
         error = self.GetSecurityInfo(handle, 1, 5, C.byref(owner), None,
                                      C.byref(dacl), None, C.byref(descriptor))
@@ -275,7 +284,8 @@ class _API:
                     raise PermissionError("unsupported Windows private-file ACE layout")
                 principal = self.sid_text(sid)
                 _check_ace(ace.kind, ace.flags, ace.mask,
-                           "owner" if principal == self.sid else principal, private=private)
+                           "owner" if principal == self.sid else principal,
+                           private=private, anchored_root=anchored_root)
                 entries.append((ace.kind, ace.flags, ace.mask, principal))
             # An in-memory preview may need to refuse even a safe ACL change.
             # Do not serialize a native pointer or treat mode bits as an ACL.
@@ -438,6 +448,7 @@ class PinnedDirectory:
     def __init__(self, path, *, owned_root, create, allow_missing=False):
         self.path, self._api, self._pins = address(path), _API(), []
         self._missing = None
+        self._anchored_root = False
         root = address(owned_root)
         if not self.path.is_relative_to(root):
             raise ValueError("Windows private directory is outside owned_root")
@@ -451,6 +462,10 @@ class PinnedDirectory:
                 try:
                     handle = self._api.open(part, directory=True)
                 except FileNotFoundError:
+                    if self._anchored_root:
+                        # The root exception never creates its own evidence.
+                        # Recheck the existing first child before any creation.
+                        self._acl(self._pins[0])
                     if allow_missing and not create and private:
                         self._missing = part
                         break
@@ -479,18 +494,44 @@ class PinnedDirectory:
                     volume = info.volume
                 if info.volume != volume:
                     raise PermissionError("Windows private path crosses volumes")
-                self._api.validate_acl(handle, private=private)
+                try:
+                    self._api.validate_acl(handle, private=private)
+                except PermissionError:
+                    if len(self._pins) != 1 or private:
+                        raise
+                    # Read-only provisional admission. No directory can be
+                    # created, and no pin returned, until _pins[1] proves the
+                    # root nonempty and protected from foreign removal.
+                    self._api.validate_acl(handle, private=False, anchored_root=True)
+                    self._anchored_root = True
+            if self._anchored_root:
+                self._acl(self._pins[0])
         except BaseException:
             self._close()
             raise
 
+    def _acl(self, pin):
+        path, handle, identity, private = pin
+        anchored = getattr(self, "_anchored_root", False) and pin is self._pins[0]
+        if anchored:
+            if len(self._pins) < 2:
+                raise PermissionError("Windows traversal root requires an existing protected child")
+            child, child_handle, child_identity, child_private = self._pins[1]
+            if (child.parent != path or child_identity[0] != identity[0]
+                    or _identity(self._api.info(child_handle, child, directory=True)) != child_identity):
+                raise PermissionError("Windows traversal root child identity changed")
+            self._api.validate_acl(child_handle, private=child_private)
+            return self._api.validate_acl(handle, private=private, anchored_root=True)
+        return self._api.validate_acl(handle, private=private)
+
     def _check(self):
         if not self._pins:
             raise RuntimeError("Windows private directory pins are closed")
-        for path, handle, identity, private in self._pins:
+        for pin in self._pins:
+            path, handle, identity, private = pin
             if _identity(self._api.info(handle, path, directory=True)) != identity:
                 raise PermissionError("Windows private directory identity changed")
-            self._api.validate_acl(handle, private=private)
+            self._acl(pin)
         if getattr(self, "_missing", None) is not None:
             try:
                 handle = self._api.open(self._missing, directory=True)
@@ -504,11 +545,12 @@ class PinnedDirectory:
         """Opaque stable parent identities and ACLs, including exact absence."""
         self._check()
         result = []
-        for path, handle, identity, private in self._pins:
+        for pin in self._pins:
+            path, handle, identity, private = pin
             info = self._api.info(handle, path, directory=True)
             if _identity(info) != identity:
                 raise PermissionError("Windows private directory identity changed")
-            result.append((str(path), identity, self._api.validate_acl(handle, private=private)))
+            result.append((str(path), identity, self._acl(pin)))
         missing = getattr(self, "_missing", None)
         if missing is not None:
             result.append((str(missing), None, None))
@@ -931,13 +973,15 @@ class PinnedDirectory:
 
 
 @contextmanager
-def directory(path: str | os.PathLike, *, owned_root: str | os.PathLike, create: bool = False):
+def directory(path: str | os.PathLike, *, owned_root: str | os.PathLike, create: bool = False,
+              allow_missing: bool = False):
     """Pin every ancestor, validate before each child, optionally create privately.
 
-    Missing paths raise FileNotFoundError; unsafe existing objects are never
-    repaired. Only directories at/below the explicit owned_root may be created.
+    Missing paths raise FileNotFoundError unless allow_missing retains their
+    absence for observation. Unsafe existing objects are never repaired. Only
+    directories at/below the explicit owned_root may be created.
     """
-    pinned = PinnedDirectory(path, owned_root=owned_root, create=create)
+    pinned = PinnedDirectory(path, owned_root=owned_root, create=create, allow_missing=allow_missing)
     try:
         yield pinned
     finally:

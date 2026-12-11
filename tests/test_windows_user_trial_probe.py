@@ -675,9 +675,11 @@ def test_actual_private_constructor_refusal_offsets_are_safe_with_inert_api(monk
             return True
         def ok(self, value):
             assert value
-        def validate_acl(self, handle, *, private):
+        def validate_acl(self, handle, *, private, anchored_root=False):
             if fault == "foreign_ace":
-                native._check_ace(0, 0, 0x100, "PRIVATE-SID", private=private)
+                # DACL mutation remains unsafe even for an anchored drive root.
+                native._check_ace(0, 0, 0x40000, "PRIVATE-SID", private=private,
+                                  anchored_root=anchored_root)
         def close(self, handle):
             closed.append(handle)
     monkeypatch.setattr(native, "_API", API)

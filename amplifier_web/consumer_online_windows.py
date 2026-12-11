@@ -307,13 +307,18 @@ def _not_older(found, delivery, version):
         raise ValueError('This installation is newer than the selected channel. Its files were kept.')
 
 
-def _directory_witness(path):
+def _directory_witness(path, *, owned_root):
     # Reuse the canonical opened, ACL-checked directory pins, not a later
     # path-only stat. No handle or filesystem identity leaves the backend.
     from .windows_files import directory
-    with directory(path, owned_root=path) as pinned:
+    # An absent installation's existing parent is traversal, not private app
+    # storage. Keep that distinction at confirmation and after root creation.
+    with directory(owned_root, owned_root=owned_root, allow_missing=True) as pinned:
         pinned._check()
-        return list(pinned._pins[-1][2])
+        for part, _, identity, _ in pinned._pins:
+            if part == path:
+                return list(identity)
+        raise ValueError('The installation parent changed while setup was preparing.')
 
 
 def _confirmation_authority(found):
@@ -324,7 +329,7 @@ def _confirmation_authority(found):
         ancestor = ancestor.parent
     authority = {'channel': found.get('channel', 'recommended'),
                  'root': {'present': os.path.lexists(root), 'path': str(ancestor),
-                          'identity': _directory_witness(ancestor)}, 'files': {name: None for name in
+                          'identity': _directory_witness(ancestor, owned_root=root)}, 'files': {name: None for name in
                      (payload.RECEIPT, payload.QUALIFICATION, uninstall.COMPLETE, uninstall.STARTED, 'new.json')}}
     if os.path.lexists(root):
         names = list(authority['files'])
@@ -352,7 +357,7 @@ def _bound_discovery(destination, *, reserved=None):
     if reserved is not None:
         # Only the initially absent, now exclusively pinned empty folder was
         # reserved by this call. Everything else remains the original witness.
-        if _directory_witness(Path(reserved['path'])) != reserved['identity']:
+        if _directory_witness(Path(reserved['path']), owned_root=Path(found['root'])) != reserved['identity']:
             raise ValueError('The installation parent changed while setup was preparing.')
         authority['root'] = reserved
     if found.get('kind') != 'script':

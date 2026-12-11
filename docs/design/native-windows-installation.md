@@ -5438,6 +5438,30 @@ that. Every folder of the path is checked for itself, so an entry that a
 folder of the path inherited is checked there. Do not silently rewrite an
 existing custom root's ACLs.
 
+A volume root is different from a replaceable traversal folder. When its
+ordinary access check refuses only file creation, write-EA, write-attributes
+or DELETE grants, the pin owner can accept those grants only after opening
+and validating an existing first child. That child has the ordinary ownership,
+ACL, reparse, path and volume checks, and is checked again before each later
+root ACL use and before creating anything. It cannot be created to satisfy
+this condition. The root therefore stays nonempty through the foreign-access
+boundary: Windows forbids renaming a volume root, and its reparse and deletion
+operations refuse a nonempty directory. DELETE_CHILD, WRITE_DAC, WRITE_OWNER
+and generic mutation grants remain refused. Naming the drive itself as the
+private root still uses the private rule, without this exception. This does
+not change any Windows ACL or rely on recognizing a particular guest image.
+The Windows rules are documented in
+[FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information),
+[FSCTL_SET_REPARSE_POINT](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4aeefef8-92c3-4abc-af7a-a610caf8a165)
+and [FileDispositionInformation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/386d9ec5-e0f6-4853-b175-c05be01419e0).
+
+Setup's absent-root confirmation uses those same pins with the actual
+installation root and an observed missing child. The existing parent remains
+a traversal folder; it need not be TokenUser-owned private application storage.
+Its original identity is checked again after the private child is created.
+New application storage still receives explicit TokenUser ownership and its
+protected DACL at creation, regardless of the process's default TokenOwner.
+
 What a pin of this boundary holds (`amplifier_web/windows_files.py`), measured
 on hosted Windows runners (Windows Server 2025), not on Windows 11. A pin is
 an open handle on every folder of a path, from the drive's root down to the

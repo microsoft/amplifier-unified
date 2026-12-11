@@ -2010,7 +2010,8 @@ def test_failure_diagnostic_requires_request_operation_and_phase_match(prepared_
 def plan_identity(private, monkeypatch):
     # Portable model of the opened identity. The native case below exercises
     # the real NTFS/ACL pins, rather than treating these stat tuples as proof.
-    def identity(path):
+    def identity(path, *, owned_root):
+        assert Path(owned_root).is_relative_to(path)
         info = Path(path).stat()
         return [info.st_dev, info.st_ino]
     monkeypatch.setattr(online, '_directory_witness', identity)
@@ -2060,6 +2061,21 @@ async def test_windows_fresh_confirmation_refuses_new_target_identity(tmp_path, 
         await online.run({**value, 'action': 'install', 'selection': plan['selection'],
                           'confirmation': plan['confirmation']})
     assert not (root / online.uninstall.STARTED).exists()
+
+
+async def test_windows_fresh_confirmation_refuses_replaced_existing_parent(
+        tmp_path, monkeypatch, selected, plan_identity):
+    parent = tmp_path / 'parent'; parent.mkdir()
+    root = parent / 'install'
+    value = {**request(root, selected), 'action': 'plan', 'confirmPlan': True}
+    plan = await online.run(value)
+    parent.rename(tmp_path / 'original-parent')
+    parent.mkdir()
+    monkeypatch.setattr(online, '_verified', lambda _: pytest.fail('replaced parent reached preparation'))
+    with pytest.raises(ValueError, match='installation or setup choice changed'):
+        await online.run({**value, 'action': 'install', 'selection': plan['selection'],
+                          'confirmation': plan['confirmation']})
+    assert not root.exists()
 
 
 @pytest.mark.parametrize('change', ['pointer', 'receipt', 'channel', 'task'])
@@ -2142,12 +2158,12 @@ def test_confirmation_directory_identity_is_stable_then_changes_with_replacement
     try:
         with windows_files.directory(root, owned_root=root, create=True):
             pass
-        original = online._directory_witness(root)
-        assert online._directory_witness(root) == original
+        original = online._directory_witness(root, owned_root=root)
+        assert online._directory_witness(root, owned_root=root) == original
         root.rename(moved)
         with windows_files.directory(root, owned_root=root, create=True):
             pass
-        assert online._directory_witness(root) != original
+        assert online._directory_witness(root, owned_root=root) != original
     finally:
         for path in (root, moved):
             if path.exists():
