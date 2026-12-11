@@ -615,8 +615,37 @@ def application_checkout_identity(checkout, source, version=None):
     return checkout.resolve()
 
 
+def published_application(version, source, destination, *, github=None):
+    """Reuse the published common bytes; rebuilding changes wheel provenance."""
+    from amplifier_web.release_channels import fetch
+    from consumer_release_handoff import Github, MAX_ARTIFACT, UNIFIED
+    github = github or Github()
+    tag = 'v' + version
+    release = github.json(f'repos/{UNIFIED}/releases/tags/{tag}')
+    commit = github.json(f'repos/{UNIFIED}/commits/{tag}')
+    name = f'amplifier-application-{version}.zip'
+    url = f'https://github.com/{UNIFIED}/releases/download/{tag}/{name}'
+    assets = release.get('assets')
+    if (release.get('tag_name') != tag or release.get('draft') is not False
+            or release.get('prerelease') is not False or commit.get('sha') != source
+            or type(release.get('id')) is not int or not isinstance(assets, list) or len(assets) > 100):
+        raise ValueError('The published application tag differs from the selected source.')
+    selected = [item for item in assets if item.get('name') == name]
+    if len(selected) != 1:
+        raise ValueError('Select the exact published common application archive.')
+    item = selected[0]
+    if (type(item.get('id')) is not int or item.get('browser_download_url') != url
+            or type(item.get('size')) is not int or not 0 < item['size'] <= MAX_ARTIFACT
+            or not isinstance(item.get('digest'), str)
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', item['digest'])):
+        raise ValueError('The published common application asset has no exact byte binding.')
+    artifact = {'url': url, 'size': item['size'], 'sha256': item['digest'][7:]}
+    fetch(artifact, destination)
+    return {'releaseId': release['id'], 'assetId': item['id'], 'tag': tag, 'source': source, **artifact}
+
+
 def recompose_retained_application(folder, original, application_checkout, application_source, work, evidence):
-    """Compose a new small application with the exact original runtime, offline."""
+    """Compose the published application with the unchanged original runtime."""
     from amplifier_web.consumer_bundles import _object, _regular
     from consumer_release_handoff import MAX_ARTIFACT, UNIFIED
     folder, work, evidence = Path(folder), Path(work), Path(evidence)
@@ -656,7 +685,8 @@ def recompose_retained_application(folder, original, application_checkout, appli
              'runtimeOriginal': {'source': old['source'], 'version': old['version'], 'runId': original['runId'],
                                  'attempt': original['attempt'], 'candidateSha256': original['candidateSha256'],
                                  'originalConclusion': original['originalConclusion'], **runtime},
-             'runtimeRebuilt': False, 'published': False, 'sequenceScope': 'private-local-only',
+             'runtimeRebuilt': False, 'applicationRebuilt': False,
+             'published': False, 'sequenceScope': 'private-local-only',
              'nativeInstallQualified': False, 'commands': []}
     environment = {key: value for key, value in os.environ.items()
                    if key.upper() not in {'GH_TOKEN', 'GITHUB_TOKEN'}}
@@ -684,23 +714,17 @@ def recompose_retained_application(folder, original, application_checkout, appli
     try:
         # Isolated Python ignores PYTHONUTF8; repository text is UTF-8 on Windows too.
         python = [sys.executable, '-I', '-X', 'utf8', '-B']
-        release = python + [checkout / 'scripts/release.py']
         target = old['target']
         distribution = work / 'dist'
-        command('stage-source', release + ['stage-source', '--repository', UNIFIED,
-                                          '--revision', application_source, '--version', version])
-        uv = shutil.which('uv')
-        if not uv:
-            raise ValueError('The existing application build tool is unavailable.')
-        command('build', [uv, 'build', '--offline', '--no-build-isolation', '--no-python-downloads',
-                          '--python', sys.executable, '--out-dir', distribution])
-        command('verify', release + ['verify', '--repository', UNIFIED, '--revision', application_source,
-                                     '--version', version, '--dist', distribution])
+        distribution.mkdir()
         application = distribution / f'amplifier-application-{version}.zip'
+        proof['applicationOriginal'] = published_application(version, application_source, application)
         # Keep the actual finite contracts even if composition refuses their pairing.
         from amplifier_web import consumer_composition
         package, descriptor = consumer_composition._application_archive(application)
         with package:
+            if descriptor['version'] != version or descriptor['revision'] != application_source:
+                raise ValueError('The published application descriptor differs from its selected source.')
             proof['application'] = {'name': application.name, 'sha256': digest(application),
                                     'size': application.stat().st_size,
                                     'descriptorSha256': hashlib.sha256(package.read(consumer_composition.APPLICATION)).hexdigest(),
@@ -729,7 +753,7 @@ def recompose_retained_application(folder, original, application_checkout, appli
                 or host['manifestSha256'] != prepared['manifest']['sha256']):
             raise ValueError('The corrected sealed host differs from its selected application.')
         application_checkout_identity(checkout, application_source, version)
-        for path in (Path(sealed['manifest']), Path(prepared['recipe']['path']), distribution / 'SHA256SUMS'):
+        for path in (Path(sealed['manifest']), Path(prepared['recipe']['path'])):
             shutil.copyfile(path, evidence / path.name)
         proof.update(status='prepared', host=host, composition=prepared)
         return arguments, host, proof

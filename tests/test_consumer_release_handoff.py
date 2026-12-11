@@ -90,6 +90,20 @@ class Github:
                 'artifact': name, 'artifactId': 123, 'transportSha256': 'f' * 64}
 
 
+def test_github_json_reads_utf8_independently_of_windows_text_encoding(monkeypatch):
+    endpoint = f'repos/{handoff.UNIFIED}/commits/v{VERSION}'
+    value = {'sha': SOURCE, 'commit': {'message': 'Keep the person\u2019s \u201cAmplifier\u201d settings'}}
+    raw = json.dumps(value, ensure_ascii=False).encode('utf-8')
+
+    def output(args, **options):
+        assert args == ['gh', 'api', endpoint]
+        # gh emits UTF-8 JSON; Windows text-mode pipes otherwise use the locale.
+        return raw.decode('cp1252') if options.get('text') else raw
+
+    monkeypatch.setattr(handoff.subprocess, 'check_output', output)
+    assert handoff.Github().json(endpoint) == value
+
+
 @pytest.mark.parametrize('change', ['repository', 'fork', 'workflow', 'source', 'run', 'attempt', 'status', 'failure'])
 def test_run_identity_requires_successful_original_allowlisted_workflow(change):
     value = run(); chosen = selected()['application']
