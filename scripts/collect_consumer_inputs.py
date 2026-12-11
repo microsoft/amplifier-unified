@@ -232,11 +232,13 @@ def validate_overrides(document):
 
 @contextmanager
 def observe_sources(overrides, records, *, frozen=False):
-    """Instrument the actual resolver in this one-purpose build subprocess."""
+    """Keep resolution and root-package discovery on one frozen selection."""
+    from amplifier_foundation.modules import activator
     from amplifier_foundation.sources.resolver import SimpleSourceResolver
     original = SimpleSourceResolver.resolve
+    original_declares = activator.bundle_root_declares_module
 
-    async def resolve(self, uri, **kwargs):
+    def selected_source(uri):
         selected = uri
         if uri.startswith('git+https://'):
             base, repository, _ref, _sub = source_parts(uri)
@@ -246,6 +248,18 @@ def observe_sources(overrides, records, *, frozen=False):
                 selected = 'git+' + repository + '@' + overrides[base]['revision']
                 if '#' in uri:
                     selected += '#' + uri.split('#', 1)[1]
+        return selected
+
+    def declares_module(bundle_path, module_sources, **kwargs):
+        # Foundation's unrestricted root check uses the source's cache identity.
+        # The authored moving ref is not the checkout used by this collector;
+        # apply the same selection here, without fetching or adding other roots.
+        return original_declares(bundle_path, (
+            selected_source(source) if isinstance(source, str) else source
+            for source in module_sources), **kwargs)
+
+    async def resolve(self, uri, **kwargs):
+        selected = selected_source(uri)
         result = await original(self, selected, **kwargs)
         if uri.startswith('git+https://'):
             root = Path(result.source_root).resolve()
@@ -265,10 +279,12 @@ def observe_sources(overrides, records, *, frozen=False):
         return result
 
     SimpleSourceResolver.resolve = resolve
+    activator.bundle_root_declares_module = declares_module
     try:
         yield
     finally:
         SimpleSourceResolver.resolve = original
+        activator.bundle_root_declares_module = original_declares
 
 
 @contextmanager

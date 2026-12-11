@@ -337,7 +337,9 @@ async def test_frozen_collection_refuses_new_moving_source_before_resolution(mon
 
 @pytest.mark.asyncio
 async def test_collection_observes_exact_authored_selector_and_restores_resolver(tmp_path, monkeypatch):
+    from amplifier_foundation.modules import activator
     resolver = pytest.importorskip('amplifier_foundation.sources.resolver')
+    original_declares = activator.bundle_root_declares_module
     (tmp_path / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': SHA, 'git_url': URL}))
     calls = []
     async def ordinary(self, uri):
@@ -353,10 +355,84 @@ async def test_collection_observes_exact_authored_selector_and_restores_resolver
     assert list(records) == [authored + '#subdirectory=behaviors']
     assert records[authored + '#subdirectory=behaviors']['revision'] == SHA
     assert resolver.SimpleSourceResolver.resolve is ordinary
+    assert activator.bundle_root_declares_module is original_declares
     (tmp_path / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': 'b' * 40, 'git_url': URL}))
     with observe_sources(override, {}), pytest.raises(ValueError, match='explicitly selected commit'):
         await resolver.SimpleSourceResolver.resolve(None, authored)
     assert resolver.SimpleSourceResolver.resolve is ordinary
+    assert activator.bundle_root_declares_module is original_declares
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('declares_module', [False, True])
+async def test_frozen_collection_keeps_required_bundle_root_package(tmp_path, monkeypatch, declares_module):
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.modules.batch import DependencyBatch
+    from amplifier_foundation.paths.resolution import ResolvedSource, parse_uri
+    from amplifier_foundation.sources.git import GitSourceHandler
+
+    # Match collection's isolated environment: only the exact selected checkout
+    # exists, with no moving-ref cache or shared-source binding to mask a mismatch.
+    monkeypatch.delenv('AMPLIFIER_SOURCE_STORE', raising=False)
+    monkeypatch.setattr(sys, 'path', list(sys.path))
+    home = tmp_path / 'registry'
+    cache = home / 'cache'
+    selected = 'git+' + URL + '@' + SHA
+    root = GitSourceHandler()._get_cache_path(parse_uri(selected), cache)
+    root.mkdir(parents=True)
+    assert root != GitSourceHandler()._get_cache_path(parse_uri(URI), cache)
+    (root / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': SHA, 'git_url': URL}))
+    (root / 'pyproject.toml').write_text(
+        '[project]\nname="example-runner"\nversion="1.0"\ndependencies=[]\n')
+    helper = root / 'src/example_runner'
+    helper.mkdir(parents=True)
+    (helper / '__init__.py').write_text('def run():\n    return "root helper"\n')
+    module = root / 'modules/tool'
+    module.mkdir(parents=True)
+    (module / 'pyproject.toml').write_text(
+        '[project]\nname="example-tool"\nversion="1.0"\ndependencies=[]\n')
+    # Like Recipes, this module needs a helper supplied by bundle-root
+    # activation, although its own package has no hard dependency on the root.
+    (module / '__init__.py').write_text('from example_runner import run\n')
+    authored = URI + '#subdirectory=modules/tool'
+    (root / 'bundle.md').write_text('---\nbundle:\n  name: example\n' + (
+        'tools:\n  - module: tool-example\n    source: ' + authored + '\n'
+        if declares_module else '') + '---\nBundled instructions.\n')
+    resolved = []
+
+    async def selected_checkout(self, parsed, cache_dir):
+        # Only acquisition is replaced; the real resolver, frozen observer,
+        # root-package predicate, activation and dependency batch all execute.
+        assert parsed.ref == SHA
+        assert self._build_git_url(parsed) == URL
+        assert Path(cache_dir) == cache
+        active = root / parsed.subpath if parsed.subpath else root
+        assert active.exists()
+        resolved.append(active)
+        return ResolvedSource(active_path=active, source_root=root)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Collect-only regression attempted network or installation')
+
+    monkeypatch.setattr(GitSourceHandler, 'resolve', selected_checkout)
+    monkeypatch.setattr(subprocess, 'run', forbidden)
+    monkeypatch.setattr(subprocess, 'check_output', forbidden)
+    monkeypatch.setattr(DependencyBatch, 'install', forbidden)
+    records, batch = {}, DependencyBatch()
+    overrides = validate_overrides([{'uri': URI, 'revision': SHA, 'reason': 'Frozen build input'}])
+    with observe_sources(overrides, records, frozen=True):
+        loaded = await BundleRegistry(home=home, strict=True, persist=False, read_persisted=False).load(URI)
+        prepared = await loaded.prepare(strict=True, refresh_dependencies=True,
+                                        dependency_batch=batch, cache_dir=cache)
+    assert not batch.installed and batch.install_count == 0
+    assert records[URI] == {'uri': URI, 'revision': SHA, 'checkout': str(root)}
+    if declares_module:
+        assert records[authored] == {'uri': authored, 'revision': SHA, 'checkout': str(root)}
+        assert prepared.resolver.get_module_source('tool-example') == str(module)
+        assert module in resolved
+        assert batch.names == {'example-runner': root, 'example-tool': module}
+    else:
+        assert batch.names == {}  # A content-only application's root stays out.
 
 
 @pytest.mark.asyncio
