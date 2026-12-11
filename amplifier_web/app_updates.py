@@ -303,26 +303,114 @@ def native_application(recipe, *, home=None):
         return observed
 
 
-async def observe_native_update(manager):
-    """Refresh the current native request from setup's records, only at a check."""
+def native_update_pending(manager):
+    """Only the current original request asks the existing loop for observation."""
     previous = manager.service.state['updates'].get('nativeUpdate')
-    if sys.platform != 'win32' or not isinstance(previous, dict) or not previous.get('operation'):
-        return
-    if previous.get('status') in {'failed', 'unavailable', 'cancelled', 'rejected', 'installed'}:
-        # A confirmed pre-replacement refusal may have no stage record. Its
-        # absence must not turn a finished attempt into a new unresolved fence.
-        # Later installed-file changes belong to native_application, not to
-        # reclassifying this completed operation's historical result.
-        return
+    return bool(sys.platform == 'win32' and not manager.closed and not manager.service.closed
+        and isinstance(previous, dict) and isinstance(previous.get('operation'), str)
+        and re.fullmatch('[a-f0-9]{32}', previous['operation'])
+        and previous.get('status') in {'preparing', 'ready', 'native-ready', 'unknown'})
+
+
+async def observe_native_update(manager, *, completion_only=False):
+    """Settle the current original; a completed historical request does no IO.
+
+    Explicit checks may verify ready staging. The ordinary owner loop reads only
+    bounded original receipts until there is a terminal record worth verifying.
+    Neither path continues an extractor, replaces files or retries an operation.
+    """
+    if not native_update_pending(manager):
+        return False
+    if completion_only:
+        # Native preparation/check already owns this lock and publishes its own
+        # result. Do not queue background reads behind it or inspect half a stage.
+        if manager.lock.locked():
+            return False
+        async with manager.lock:
+            return await _observe_native_update(manager, completion_only=True)
+    return await _observe_native_update(manager, completion_only=False)
+
+
+async def _observe_native_update(manager, *, completion_only):
+    from .release_channel_settings import selected as selected_channel
     from .consumer_online_windows import observe_native_update as observe
+    previous = dict(manager.service.state['updates']['nativeUpdate'])
+    channel = selected_channel(manager.service)
+    application = manager.service.state['updates'].get('application', {})
+    checked_channel = application.get('channel')
+    recipe = copy.deepcopy((application.get('consumerBundle') or {}).get('recipe'))
+    native = None
+    witness = None
+
+    def current_request():
+        state = manager.service.state['updates']
+        return (not manager.closed and not manager.service.closed
+            and state.get('nativeUpdate') == previous)
+
+    def current_selection():
+        application = manager.service.state['updates'].get('application', {})
+        return (selected_channel(manager.service) == channel and application.get('channel') == checked_channel
+            and (application.get('consumerBundle') or {}).get('recipe') == recipe)
+
     try:
-        result = await observe(manager.home, previous['operation'])
+        if completion_only:
+            from .consumer_online_windows import read_native_update_completion, verify_native_update_completion
+            candidate = await asyncio.to_thread(read_native_update_completion, manager.home, previous['operation'])
+            if candidate is None or not current_request():
+                return False
+            if candidate['channel'] != previous.get('channel'):
+                raise ValueError('The original native channel changed.')
+            if previous.get('requestSha256') not in {None, candidate['requestSha256']}:
+                raise ValueError('The original native stage changed.')
+            witness = (previous.get('requestId'), previous['operation'], candidate['channel'],
+                       candidate['requestSha256'], candidate['receiptSha256'])
+            if getattr(manager, '_native_completion_observed', None) == witness:
+                return False
+            # One exact terminal receipt warrants one existing full verification.
+            # A failed verification never turns into a full scan on every tick;
+            # changed receipts or a new explicit Check have their own boundary.
+            result = await asyncio.to_thread(verify_native_update_completion, manager.home, previous['operation'])
+            if result.get('requestSha256') != candidate['requestSha256']:
+                raise ValueError('The native result differs from its original stage.')
+        else:
+            result = await observe(manager.home, previous['operation'])
         current = {key: result[key] for key in
                    ('status', 'readyToExit', 'requestSha256', 'message') if key in result}
-    except (OSError, ValueError, RuntimeError, KeyError):
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
         current = {'status': 'unknown', 'readyToExit': False,
                    'message': 'The desktop update has not confirmed its result. Its original request was kept.'}
-    await manager.publish(nativeUpdate={**previous, **current})
+    if (completion_only and current.get('status') == 'installed' and recipe is not None
+            and checked_channel == channel and current_request() and current_selection()):
+        # This is a current selected-channel comparison, not the original
+        # operation's outcome. Losing it cannot undo verified completion.
+        try:
+            native = await asyncio.to_thread(native_application, recipe, home=manager.home)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+            native = None
+    # Settings and replacement can change while disk work or publication waits.
+    # Guard and publish together under the existing state owner, not before await.
+    async with manager.service.lock:
+        if not current_request():
+            return False
+        if current.get('status') != 'installed' and not current_selection():
+            return False
+        if witness is not None:
+            manager._native_completion_observed = witness
+        if not current_selection():
+            native = None  # Installed is a fact; a newer channel comparison is separate.
+        state = manager.service.state['updates']
+        update = {**previous, **current}
+        application = state.get('application', {})
+        if update == previous and (native is None or native == application.get('native')):
+            return False
+        state['nativeUpdate'] = update
+        if native is not None:
+            application = {**application, 'native': native}
+            state['application'] = application
+            state['items'] = [application if row.get('id') == 'application' else row for row in state.get('items', [])]
+        manager._derive_state()
+        manager.service._publish_changes(globals={'updates', 'settings'})
+    return current.get('status') == 'installed'
 
 
 async def stage_native_application(manager, request_id):
@@ -358,6 +446,7 @@ async def stage_native_application(manager, request_id):
                   'readyToExit': False, 'channel': channel,
                   'message': 'Preparing the desktop update. Amplifier and its service are still running.'}
         await manager.publish(nativeUpdate=result)
+        manager.wakeup.set()  # Use the existing owner loop for this original's completion.
         try:
             prepared = await prepare_native_update(manager.home, delivery, channel, operation)
             result = {**result, **{key: prepared[key] for key in

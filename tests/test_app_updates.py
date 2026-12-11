@@ -504,6 +504,183 @@ async def test_native_request_check_observes_original_without_replaying(tmp_path
         await service.close()
 
 
+@pytest.fixture
+async def native_completion_owner(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from amplifier_web import consumer_online_windows
+    from test_release_channels import native_recipe
+    service = AppService(tmp_path, Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service)
+    service.update_manager = manager
+    recipe = native_recipe(sequence=4)
+    application = {'id': 'application', 'status': 'current', 'channel': 'recommended',
+        'native': {'status': 'update', 'updateAvailable': True},
+        'consumerBundle': {'recipe': recipe}}
+    original = {'operation': 'a' * 32, 'requestId': 'b' * 32, 'status': 'native-ready',
+                'readyToExit': True, 'requestSha256': 'c' * 64, 'channel': 'recommended', 'message': 'Ready'}
+    service.state['updates'].update(application=application, items=[application], nativeUpdate=original)
+    candidate = {'status': 'complete', 'requestSha256': 'c' * 64, 'receiptSha256': 'd' * 64,
+                 'channel': 'recommended', 'recipe': recipe}
+    read = Mock(return_value=candidate)
+    verify = Mock(return_value={'status': 'installed', 'readyToExit': False,
+        'requestSha256': 'c' * 64, 'message': 'Installed', 'private': 'not projected'})
+    part = Mock(return_value={'id': 'native-application', 'status': 'current', 'updateAvailable': False,
+                              'current': '0.2.0', 'latest': '0.2.0', 'detail': 'Current'})
+    monkeypatch.setattr(consumer_online_windows, 'read_native_update_completion', read)
+    monkeypatch.setattr(consumer_online_windows, 'verify_native_update_completion', verify)
+    monkeypatch.setattr(app_updates, 'native_application', part)
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    forbidden = AsyncMock(side_effect=AssertionError('Completion observation must not run a check or installation'))
+    monkeypatch.setattr(manager, 'check', forbidden)
+    monkeypatch.setattr(manager, 'app', forbidden)
+    monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', forbidden)
+    # An unrelated host-maintenance hold must not hide this original completed
+    # native operation. It still prevents every ordinary update effect below it.
+    monkeypatch.setattr(manager, 'awaiting_restart', lambda: True)
+    try:
+        yield SimpleNamespace(service=service, manager=manager, original=original, recipe=recipe,
+            candidate=candidate, read=read, verify=verify, part=part, forbidden=forbidden)
+    finally:
+        await service.close()
+
+
+async def test_native_completion_tick_waits_for_original_then_settles_once(native_completion_owner):
+    owner = native_completion_owner
+    run = owner.service.instance_id
+    owner.read.return_value = None
+    for _ in range(3):
+        await owner.manager.tick()
+    assert owner.read.call_count == 3
+    owner.verify.assert_not_called()
+    owner.part.assert_not_called()
+    assert owner.service.state['updates']['nativeUpdate'] == owner.original
+    owner.read.return_value = owner.candidate
+    await owner.manager.tick()
+    state = owner.service.state['updates']
+    assert state['nativeUpdate'] == {**owner.original, 'status': 'installed', 'readyToExit': False, 'message': 'Installed'}
+    assert state['application']['native'] == owner.part.return_value
+    assert state['items'][0]['native'] == owner.part.return_value
+    owner.verify.assert_called_once_with(owner.manager.home, 'a' * 32)
+    owner.part.assert_called_once_with(owner.recipe, home=owner.manager.home)
+    for _ in range(4):
+        await owner.manager.tick()
+    assert owner.read.call_count == 4 and owner.verify.call_count == owner.part.call_count == 1
+    assert owner.service.instance_id == run and not owner.service.runtime.sent and not owner.service.runtime.started
+    assert not work_paused(owner.service.state) and not state.get('pendingApp')
+    owner.forbidden.assert_not_awaited()
+
+
+async def test_native_completion_unknown_keeps_original_without_repeated_scan(native_completion_owner):
+    owner = native_completion_owner
+    owner.verify.return_value = {'status': 'unknown', 'readyToExit': False,
+        'requestSha256': 'c' * 64, 'message': 'Unconfirmed'}
+    for _ in range(4):
+        await owner.manager.tick()
+    assert owner.read.call_count == 4 and owner.verify.call_count == 1
+    owner.part.assert_not_called()
+    current = owner.service.state['updates']['nativeUpdate']
+    assert current['status'] == 'unknown' and current['operation'] == owner.original['operation']
+    assert current['requestId'] == owner.original['requestId'] and not current['readyToExit']
+    owner.read.return_value = {**owner.candidate, 'receiptSha256': 'e' * 64}
+    owner.verify.return_value = {'status': 'installed', 'readyToExit': False,
+        'requestSha256': 'c' * 64, 'message': 'Installed'}
+    await owner.manager.tick()
+    assert owner.verify.call_count == 2 and owner.part.call_count == 1
+    assert owner.service.state['updates']['nativeUpdate']['status'] == 'installed'
+    owner.forbidden.assert_not_awaited()
+
+
+@pytest.mark.parametrize('changed', ['channel', 'stage'])
+async def test_native_completion_refuses_an_unbound_original(native_completion_owner, changed):
+    owner = native_completion_owner
+    owner.read.return_value = {**owner.candidate, **({'channel': 'preview'} if changed == 'channel'
+                                                    else {'requestSha256': 'f' * 64})}
+    await owner.manager.tick()
+    owner.verify.assert_not_called()
+    owner.part.assert_not_called()
+    assert owner.service.state['updates']['nativeUpdate']['status'] == 'unknown'
+    assert owner.service.state['updates']['nativeUpdate']['operation'] == owner.original['operation']
+    owner.forbidden.assert_not_awaited()
+
+
+@pytest.mark.parametrize('checked', [False, True])
+async def test_native_completion_preserves_installed_fact_after_channel_change(native_completion_owner, checked):
+    owner = native_completion_owner
+    owner.service.state['settings']['updates']['channel'] = 'preview'
+    if checked:
+        owner.service.state['updates']['application']['channel'] = 'preview'
+    await owner.manager.tick()
+    assert owner.service.state['updates']['nativeUpdate']['status'] == 'installed'
+    assert owner.part.call_count == int(checked)
+    for _ in range(3):
+        await owner.manager.tick()
+    assert owner.read.call_count == owner.verify.call_count == 1
+    owner.forbidden.assert_not_awaited()
+
+
+@pytest.mark.parametrize('changed', ['request', 'selection'])
+async def test_native_completion_rechecks_after_verification_and_before_publication(native_completion_owner, changed):
+    import copy
+    import threading
+    owner = native_completion_owner
+    entered, release = threading.Event(), threading.Event()
+    result = owner.verify.return_value
+    def verify(*args):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError('Synthetic verifier was not released')
+        return result
+    owner.verify.side_effect = verify
+    observing = asyncio.create_task(owner.manager.tick())
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        async with owner.service.lock:
+            if changed == 'request':
+                owner.service.state['updates']['nativeUpdate'] = {**owner.original, 'requestId': 'e' * 32}
+            else:
+                owner.service.state['settings']['updates']['channel'] = 'preview'
+                application = owner.service.state['updates']['application']
+                application['consumerBundle'] = {'recipe': {**owner.recipe, 'sequence': 5}}
+                application['channel'] = 'preview'
+            release.set()
+            await asyncio.sleep(0)
+        await observing
+        current = owner.service.state['updates']['nativeUpdate']
+        owner.part.assert_not_called()
+        if changed == 'request':
+            assert current['requestId'] == 'e' * 32 and current['status'] == 'native-ready'
+            assert getattr(owner.manager, '_native_completion_observed', None) is None
+            # A discarded publication did not poison the exact original witness.
+            owner.service.state['updates']['nativeUpdate'] = copy.deepcopy(owner.original)
+            await owner.manager.tick()
+            assert owner.verify.call_count == 2
+        else:
+            assert current['status'] == 'installed' and current['channel'] == 'recommended'
+            assert owner.service.state['updates']['application']['native']['status'] == 'update'
+        owner.forbidden.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(observing, return_exceptions=True)
+
+
+async def test_native_completion_does_not_reclassify_install_if_comparison_fails(native_completion_owner):
+    owner = native_completion_owner
+    owner.part.side_effect = ValueError('Synthetic selected comparison unavailable')
+    await owner.manager.tick()
+    assert owner.service.state['updates']['nativeUpdate']['status'] == 'installed'
+    await owner.manager.tick()
+    assert owner.read.call_count == owner.verify.call_count == owner.part.call_count == 1
+
+
+async def test_native_completion_leaves_active_preparation_to_its_owner(native_completion_owner):
+    owner = native_completion_owner
+    async with owner.manager.lock:
+        await owner.manager.tick()
+    owner.read.assert_not_called()
+    owner.verify.assert_not_called()
+    assert owner.service.state['updates']['nativeUpdate'] == owner.original
+
+
 @pytest.mark.parametrize('error,reason', [
     (RuntimeError('SECRET endpoint credential'), 'unavailable'),
     (TimeoutError('SECRET proxy'), 'timeout'),

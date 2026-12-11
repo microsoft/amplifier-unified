@@ -124,6 +124,31 @@ async def test_update_loop_still_records_errors_other_than_shutdown_refusal(app,
 def git(path,*args):
     return subprocess.check_output(['git',*args],cwd=path,text=True,stderr=subprocess.DEVNULL).strip()
 
+
+async def test_native_completion_uses_existing_loop_only_until_settled(app, monkeypatch):
+    from types import SimpleNamespace
+    from amplifier_web import app_updates, windows_launcher_follow
+    manager = app.update_manager
+    app.state['updates']['nativeUpdate'] = {'operation': 'a' * 32, 'requestId': 'b' * 32,
+        'status': 'native-ready', 'readyToExit': True}
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    waits = []
+    async def wait(delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            app.state['updates']['nativeUpdate'].update(status='installed', readyToExit=False)
+        if len(waits) == 3:
+            manager.closed = True
+    async def tick():
+        pass
+    async def follow(owner):
+        assert owner is manager
+    monkeypatch.setattr(manager, 'wait_for_work', wait)
+    monkeypatch.setattr(manager, 'tick', tick)
+    monkeypatch.setattr(windows_launcher_follow, 'consider', follow)
+    await manager.loop()
+    assert waits == [3, 3, 60]
+
 @pytest.fixture
 async def app(tmp_path,monkeypatch,repo):
     from amplifier_web import app_updates,updates,update_sequence

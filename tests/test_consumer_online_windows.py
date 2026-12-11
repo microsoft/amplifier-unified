@@ -2149,6 +2149,202 @@ async def test_native_observation_never_replays_extraction_finish_or_launch(nati
     assert {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()} == before
 
 
+def cheap_native_completion_reads(t, monkeypatch):
+    """The polling owner may read bounded receipts, never the mutable installation."""
+    from amplifier_web import application_retention, installation_health, release_channels
+    from amplifier_web import windows_consumer_desktop as desktop
+    reads = []
+    original = online.paths.raw
+    allowed = {online._native_stage_name(t.value),
+               'temp/online-' + t.value['operation'] + '-finish.json', online.uninstall.STARTED,
+               online.paths.RECEIPT, online.paths.IDENTITY, online.paths.BINDING}
+    def raw(root, name):
+        name = Path(name).as_posix()
+        assert name in allowed, 'Completion polling read a non-discriminator file: ' + name
+        reads.append(name)
+        return original(root, name)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Completion polling must not scan, verify, contact or change the installation')
+    monkeypatch.setattr(online.paths, 'raw', raw)
+    for owner, names in (
+        (online, ('_native_observe', '_native_snapshot', '_native_program', 'native_stage_source',
+                  '_native_extract', '_native_run', '_native_finish', '_write')),
+        (desktop, ('verified', 'native_source', 'inventory', 'installed_record', 'launch', 'install', 'remove_previous')),
+        (online.payload, ('record',)), (online.upgrade, ('_set',)),
+        (service, ('_read', 'command')), (consumer, ('launch',)),
+        (application_retention, ('process_references',)), (installation_health, ('status',)),
+        (release_channels, ('fetch', 'resolve')), (Path, ('rglob', 'iterdir')),
+    ):
+        for name in names:
+            monkeypatch.setattr(owner, name, forbidden)
+    return reads
+
+
+@pytest.mark.parametrize('case,expected,read_count', [
+    ('no-record', None, 2), ('extracting', None, 2), ('ready', None, 3),
+    ('remove', None, 3), ('copy', None, 3), ('complete-started', None, 4),
+    ('complete', 'complete', 4), ('failed', 'failed', 3),
+])
+async def test_native_completion_discriminator_reads_only_bounded_original_receipts(
+        native_preparation, monkeypatch, case, expected, read_count):
+    t = native_preparation
+    if case == 'failed':
+        with monkeypatch.context() as change:
+            change.setattr(online.subprocess, 'run', lambda *args, **kw: SimpleNamespace(returncode=7))
+            assert (await prepare_native(t))['status'] == 'failed'
+    elif case != 'no-record':
+        await prepare_native(t)
+        if case == 'extracting':
+            record = json.loads(t.stage_request.read_bytes())
+            record.update(phase='extracting', exitCode=None, desktopSelection=None)
+            t.stage_request.write_text(json.dumps(record))
+        elif case in {'remove', 'copy', 'complete-started', 'complete'}:
+            assert (await online.run(t.value))['status'] == 'installed'
+            saved = json.loads(t.path.read_bytes())
+            if case in {'remove', 'copy'}:
+                saved['nativePhase'] = case
+                t.path.write_text(json.dumps(saved))
+            elif case == 'complete-started':
+                online._write(t.root, online.uninstall.STARTED, online._native_started(t.root, saved))
+    before = {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()}
+    effects = (list(t.children), len(t.downloads), len(t.extract_calls))
+    with monkeypatch.context() as guard:
+        reads = cheap_native_completion_reads(t, guard)
+        result = online.read_native_update_completion(t.root / 'app', t.value['operation'])
+        assert reads[0] == online.paths.RECEIPT  # The canonical home/root binding stays checked.
+        assert len(reads) == read_count
+    if expected is None:
+        assert result is None
+    else:
+        assert result == {
+            'status': expected, 'requestSha256': hashlib.sha256(t.stage_request.read_bytes()).hexdigest(),
+            'receiptSha256': result['receiptSha256'], 'channel': t.value['channel'],
+            'recipe': t.value['delivery']['recipe']}
+        assert len(result['receiptSha256']) == 64
+        assert all(character in '0123456789abcdef' for character in result['receiptSha256'])
+        assert 'installationComplete' not in result and 'readyToExit' not in result
+    assert {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()} == before
+    assert (t.children, len(t.downloads), len(t.extract_calls)) == effects
+    assert {p: p.read_bytes() for p in t.protected} == t.protected
+
+
+@pytest.mark.parametrize('change', [
+    'stage-request', 'stage-destination', 'stage-shape', 'stage-json', 'finish-input', 'finish-state',
+    'finish-selection', 'finish-phase', 'finish-json', 'finish-missing', 'started-shape', 'failed-with-finish',
+])
+async def test_native_completion_discriminator_refuses_malformed_or_mismatched_originals(
+        native_preparation, monkeypatch, change):
+    t = native_preparation
+    await prepare_native(t)
+    assert (await online.run(t.value))['status'] == 'installed'
+    stage, finish = json.loads(t.stage_request.read_bytes()), json.loads(t.path.read_bytes())
+    if change == 'stage-request': stage['request']['operation'] = 'd' * 32
+    elif change == 'stage-destination': stage['request']['destination'] = str(t.root.parent / 'other')
+    elif change == 'stage-shape': stage['sourceIdentity'] = [1]
+    elif change == 'finish-input': finish['channel'] = 'preview'
+    elif change == 'finish-state': finish['nativeState'] = {**finish['nativeState'], 'run': {'pid': 900}}
+    elif change == 'finish-selection': finish['desktopSelection'] = {**finish['desktopSelection'], 'source': 'f' * 40}
+    elif change == 'finish-phase': finish['nativePhase'] = 'unknown'
+    elif change == 'finish-missing': finish.pop('nativeState')
+    elif change == 'started-shape':
+        online._write(t.root, online.uninstall.STARTED, {'schema': 1, 'kind': 'foreign', 'root': str(t.root)})
+    elif change == 'failed-with-finish': stage.update(phase='failed', exitCode=7, desktopSelection=None)
+    t.stage_request.write_bytes(b'{' if change == 'stage-json' else online._json(stage))
+    t.path.write_bytes(b'{' if change == 'finish-json' else online._json(finish))
+    before = {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()}
+    with monkeypatch.context() as guard:
+        cheap_native_completion_reads(t, guard)
+        with pytest.raises((ValueError, KeyError, TypeError)):
+            online.read_native_update_completion(t.root / 'app', t.value['operation'])
+    assert {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()} == before
+
+
+async def test_native_completion_discriminator_hashes_exact_stage_and_finish_bytes(native_preparation, monkeypatch):
+    t = native_preparation
+    await prepare_native(t)
+    assert (await online.run(t.value))['status'] == 'installed'
+    def read():
+        with monkeypatch.context() as guard:
+            cheap_native_completion_reads(t, guard)
+            return online.read_native_update_completion(t.root / 'app', t.value['operation'])
+    first = read()
+    assert read() == first
+    t.path.write_bytes(t.path.read_bytes() + b'\n')
+    finish_changed = read()
+    assert finish_changed['receiptSha256'] != first['receiptSha256']
+    assert finish_changed['requestSha256'] == first['requestSha256']
+    t.stage_request.write_bytes(t.stage_request.read_bytes() + b' ')
+    stage_changed = read()
+    assert stage_changed['requestSha256'] != finish_changed['requestSha256']
+    assert stage_changed['receiptSha256'] != finish_changed['receiptSha256']
+    assert (stage_changed['status'], stage_changed['channel'], stage_changed['recipe']) == (
+        first['status'], first['channel'], first['recipe'])
+
+
+@pytest.mark.parametrize('extra_files', [0, 200])
+async def test_native_completion_discriminator_work_is_independent_of_payload_and_source_size(
+        native_preparation, monkeypatch, extra_files):
+    from amplifier_web import windows_consumer_desktop as desktop
+    t = native_preparation
+    await prepare_native(t)
+    assert (await online.run(t.value))['status'] == 'installed'
+    for index in range(extra_files):
+        (t.source / ('unrelated-' + str(index))).write_bytes(b'x' * 4096)
+    (t.root / desktop.FOLDER / 'Amplifier.exe').write_bytes(b'changed installed bytes')
+    with monkeypatch.context() as guard:
+        reads = cheap_native_completion_reads(t, guard)
+        candidate = online.read_native_update_completion(t.root / 'app', t.value['operation'])
+        assert candidate['status'] == 'complete' and len(reads) == 4
+    # Candidate discovery is deliberately not installed proof. The original
+    # complete-inventory owner still refuses those changed installed bytes.
+    assert online.verify_native_update_completion(t.root / 'app', t.value['operation'])['status'] == 'unknown'
+
+
+@pytest.mark.parametrize('case,expected', [
+    ('missing', 'unknown'), ('extracting', 'unknown'), ('ready', 'unknown'), ('failed', 'failed'),
+    ('copy', 'unknown'), ('complete-started', 'unknown'), ('complete', 'installed'),
+    ('changed-completion', 'unknown'), ('changed-inventory', 'unknown'), ('changed-finish', 'unknown'),
+])
+async def test_native_completion_verification_reuses_installed_proof_without_pending_health(
+        native_preparation, monkeypatch, case, expected):
+    from amplifier_web import windows_consumer_desktop as desktop, installation_health
+    t = native_preparation
+    await prepare_native(t)
+    if case in {'copy', 'complete-started', 'complete', 'changed-completion', 'changed-inventory', 'changed-finish'}:
+        assert (await online.run(t.value))['status'] == 'installed'
+    if case == 'missing': t.stage_request.unlink()
+    elif case in {'extracting', 'failed'}:
+        stage = json.loads(t.stage_request.read_bytes())
+        stage.update(phase=case, exitCode=7 if case == 'failed' else None, desktopSelection=None)
+        t.stage_request.write_bytes(online._json(stage))
+    elif case in {'copy', 'changed-finish'}:
+        finish = json.loads(t.path.read_bytes())
+        if case == 'copy': finish['nativePhase'] = 'copy'
+        else: finish['nativeState'] = {}
+        t.path.write_bytes(online._json(finish))
+    elif case == 'complete-started':
+        online._write(t.root, online.uninstall.STARTED, online._native_started(t.root, t.value))
+    elif case == 'changed-completion': (t.root / online.uninstall.COMPLETE).write_bytes(t.original)
+    elif case == 'changed-inventory': (t.root / desktop.FOLDER / 'Amplifier.exe').write_bytes(b'changed')
+    def forbidden(*args, **kwargs):
+        pytest.fail('Terminal verification must not inspect pending health or continue native effects')
+    for owner, names in (
+        (online, ('_native_observe', '_native_program', '_native_extract', '_native_run', '_native_finish')),
+        (installation_health, ('status',)), (service, ('command',)),
+        (desktop, ('native_source', 'launch', 'install', 'remove_previous')),
+    ):
+        for name in names: monkeypatch.setattr(owner, name, forbidden)
+    before = {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()}
+    result = online.verify_native_update_completion(t.root / 'app', t.value['operation'])
+    assert result['status'] == expected and result['readyToExit'] is False
+    if expected in {'installed', 'failed'}:
+        assert result['requestSha256'] == hashlib.sha256(t.stage_request.read_bytes()).hexdigest()
+    if expected == 'installed':
+        assert result['installationComplete'] is True
+        assert await online.observe_native_update(t.root / 'app', t.value['operation']) == result
+    assert {p: p.read_bytes() for p in t.root.rglob('*') if p.is_file()} == before
+
+
 @pytest.mark.parametrize('case', ['success', 'eof', 'wrong-commit', 'extra-key', 'bool-schema', 'duplicate-key',
                                  'oversized', 'wrong-pid', 'wrong-birth', 'wrong-image', 'exited', 'wait-failure',
                                  'stage-changed', 'broken-terminal', 'broken-ready', 'launch-failure'])

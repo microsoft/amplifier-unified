@@ -812,6 +812,94 @@ async def prepare_native_update(home, delivery, channel, operation):
                                      requestSha256=hashlib.sha256(raw).hexdigest())
 
 
+def _native_completion_request(request, record, finish):
+    saved = json.loads(finish)
+    _native_request(saved, saved=True)
+    if ({key: saved[key] for key in _NATIVE_INPUTS} != request
+            or saved['nativeState'] != record['nativeState']
+            or saved['desktopSelection'] != record['desktopSelection']):
+        raise ValueError('The original native finish has no confirmed completion.')
+    return saved
+
+
+def read_native_update_completion(home, operation):
+    """A bounded terminal-candidate read, not proof of an installed native app.
+
+    The update owner uses these exact receipt bytes to decide when one full
+    observation is needed. Pending extraction/replacement does not inspect the
+    host, retained source or installed inventory, and never continues an effect.
+    """
+    root = _native_operation_root(home, operation)
+    try:
+        request, record, raw = _saved_native_stage(root, operation)
+    except FileNotFoundError:
+        return None
+    if record['phase'] == 'extracting':
+        return None
+    finish = _raw(root, 'temp/online-' + operation + '-finish.json')
+    if record['phase'] == 'failed':
+        if finish is not None:
+            raise ValueError('The original native finish has no confirmed completion.')
+        status = 'failed'
+    else:
+        if finish is None:
+            return None
+        saved = _native_completion_request(request, record, finish)
+        if saved['nativePhase'] != 'complete':
+            return None
+        if _started(root) is not None:
+            return None
+        status = 'complete'
+    # Length and presence framing distinguish every pair of exact private
+    # receipt bodies, including an absent finish. No parsed/re-encoded body is
+    # substituted for the bytes that the original owner actually wrote.
+    fingerprint = hashlib.sha256(b'amplifier-native-update-completion-v1\0')
+    fingerprint.update(len(raw).to_bytes(8, 'big'))
+    fingerprint.update(raw)
+    fingerprint.update(b'\0' if finish is None else b'\1')
+    if finish is not None:
+        fingerprint.update(len(finish).to_bytes(8, 'big'))
+        fingerprint.update(finish)
+    return {'status': status, 'requestSha256': hashlib.sha256(raw).hexdigest(),
+            'receiptSha256': fingerprint.hexdigest(), 'channel': request['channel'],
+            'recipe': request['delivery']['recipe']}
+
+
+def _verify_native_completion(root, request, record, raw, finish):
+    from . import windows_consumer_desktop as desktop
+    saved = _native_completion_request(request, record, finish)
+    if saved['nativePhase'] != 'complete' or _started(root) is not None:
+        raise ValueError('The original native finish has no confirmed completion.')
+    previous = json.loads(saved['nativeOriginalComplete'])
+    completed = {**previous, 'desktop': desktop.completion(saved['desktopSelection'],
+        recipe=request['delivery']['recipe'], previous=previous['desktop'])}
+    if paths.raw(root, uninstall.COMPLETE) != _json(completed):
+        raise ValueError('The installed completion differs from the original native update.')
+    desktop.verified(root, saved['desktopSelection'])
+    return _native_update_result(request['operation'], 'installed', installationComplete=True,
+                                 requestSha256=hashlib.sha256(raw).hexdigest())
+
+
+def verify_native_update_completion(home, operation):
+    """Verify one terminal candidate synchronously, never inspect pending health.
+
+    The update owner runs this inventory work off its event loop after a new
+    completion witness. The ordinary observer shares the same installed proof.
+    """
+    root = _native_operation_root(home, operation)
+    try:
+        request, record, raw = _saved_native_stage(root, operation)
+        if record['phase'] != 'ready':
+            return _native_update_result(operation, 'failed' if record['phase'] == 'failed' else 'unknown',
+                                         requestSha256=hashlib.sha256(raw).hexdigest())
+        finish = _raw(root, 'temp/online-' + operation + '-finish.json')
+        if finish is not None:
+            return _verify_native_completion(root, request, record, raw, finish)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        pass
+    return _native_update_result(operation, 'unknown')
+
+
 async def observe_native_update(home, operation):
     """Read the original staging/finish result; never continue or relaunch it."""
     from . import windows_consumer_desktop as desktop, release_channels
@@ -823,19 +911,7 @@ async def observe_native_update(home, operation):
             return _native_update_result(operation, 'failed' if record['phase'] == 'failed' else 'unknown', **digest)
         finish = _raw(root, 'temp/online-' + operation + '-finish.json')
         if finish is not None:
-            saved = json.loads(finish)
-            _native_request(saved, saved=True)
-            if ({key: saved[key] for key in _NATIVE_INPUTS} != request
-                    or saved['nativeState'] != record['nativeState'] or saved['nativePhase'] != 'complete'
-                    or saved['desktopSelection'] != record['desktopSelection'] or _started(root) is not None):
-                raise ValueError('The original native finish has no confirmed completion.')
-            previous = json.loads(saved['nativeOriginalComplete'])
-            completed = {**previous, 'desktop': desktop.completion(saved['desktopSelection'],
-                recipe=request['delivery']['recipe'], previous=previous['desktop'])}
-            if paths.raw(root, uninstall.COMPLETE) != _json(completed):
-                raise ValueError('The installed completion differs from the original native update.')
-            desktop.verified(root, saved['desktopSelection'])
-            return _native_update_result(operation, 'installed', installationComplete=True, **digest)
+            return _verify_native_completion(root, request, record, raw, finish)
         # Only pending replacement depends on the same running host. A normal
         # later service restart cannot undo a confirmed installed app receipt.
         state, current, active = await _native_observe(root, request)

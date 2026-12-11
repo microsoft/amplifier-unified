@@ -1131,8 +1131,14 @@ class UpdateManager:
                     if checked_channel != selected_channel(self.service):
                         raise ValueError('The update channel changed. Check for updates again.')
                     previous=self.service.state['updates'].get('application',{})
-                    from .app_updates import observe_native_update
-                    await observe_native_update(self)
+                    from .app_updates import observe_native_update, native_application
+                    if await observe_native_update(self):
+                        # Completion can arrive after this check read native
+                        # metadata. Refresh only that part of this same recipe;
+                        # never resolve another release or keep the stale offer.
+                        recipe = (application.get('consumerBundle') or {}).get('recipe')
+                        if recipe is not None:
+                            application['native'] = await asyncio.to_thread(native_application, recipe, home=self.home)
                     if application.get('status')=='check_failed':
                         from .release_notes import history
                         from .app_updates import version_tuple
@@ -2095,6 +2101,8 @@ class UpdateManager:
         return None
 
     async def tick(self):
+        from .app_updates import observe_native_update
+        await observe_native_update(self, completion_only=True)
         if getattr(self, '_manual_handoff_commit_unknown', False):return
         settings=self.service.state['settings'].get('updates',{})
         state=self.service.state['updates']
@@ -2301,7 +2309,8 @@ class UpdateManager:
             # A pending external notification can make wait_for_work return
             # immediately; give HTTP and other owners a turn even in that case.
             await asyncio.sleep(0)
-            await self.wait_for_work(60)
+            from .app_updates import native_update_pending
+            await self.wait_for_work(3 if native_update_pending(self) else 60)
 
     async def retire_storage(self):
         # Storage maintenance is outside the activation request. Worker leases
