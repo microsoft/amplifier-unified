@@ -276,6 +276,26 @@ def application_fixture(tmp_path):
     return checkout, source, SimpleNamespace(path=wheel, version='1.0.0', sha256=candidate.digest(wheel)), raw
 
 
+@pytest.fixture
+def producer_checkout(tmp_path, monkeypatch):
+    """Real unit-fixture identity, independent of the runner's source snapshot."""
+    root = tmp_path / 'producer'
+    # The pipeline is mocked by each caller. Retain its actual command input and
+    # a distinct producer declaration so accidental application fallback is visible.
+    for relative in ('scripts/collect_consumer_inputs.py',
+                     'amplifier_web/runtime_deps/pyproject.toml'):
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((candidate.ROOT / relative).read_bytes())
+    subprocess.run(['git', 'init', '-q', str(root)], check=True)
+    subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(root), '-c', 'user.name=Test', '-c',
+                    'user.email=test@example.invalid', 'commit', '-qm', 'Unit producer inputs'], check=True)
+    source = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    monkeypatch.setattr(candidate, 'ROOT', root)
+    return root, source
+
+
 @pytest.mark.parametrize('change', ['none', 'source', 'dirty', 'wheel'])
 def test_application_declaration_binds_real_checkout_and_original_wheel(tmp_path, change):
     checkout, source, wheel, raw = application_fixture(tmp_path)
@@ -290,7 +310,9 @@ def test_application_declaration_binds_real_checkout_and_original_wheel(tmp_path
         with pytest.raises(ValueError): candidate.application_manifest(wheel, source, checkout)
 
 
-def test_separate_application_never_inherits_producer_runtime_or_source_overrides(tmp_path, monkeypatch):
+def test_separate_application_never_inherits_producer_runtime_or_source_overrides(
+        tmp_path, monkeypatch, producer_checkout):
+    producer, producer_source = producer_checkout
     checkout, source, wheel, raw = application_fixture(tmp_path)
     host = tmp_path/'host';host.mkdir();host_receipt(host)
     output = tmp_path/'output';commands=[]
@@ -305,9 +327,10 @@ def test_separate_application_never_inherits_producer_runtime_or_source_override
     manifest = tomllib.loads((output/'collector-project/pyproject.toml').read_text())
     assert manifest['project']['dependencies'] == ['selected-library==2', 'amplifier-unified @ '+wheel.path.as_uri()]
     assert '--source-overrides' not in commands[-1]
+    assert commands[-1][3] == str(producer / 'scripts/collect_consumer_inputs.py')
     receipt = json.loads((output/'producer-inputs.json').read_text())
     assert receipt['applicationSource'] == source
-    assert receipt['producerSource'] != source
+    assert receipt['producerSource'] == producer_source != source
     assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
 
 
@@ -324,7 +347,9 @@ def test_initial_source_choices_cannot_replace_native_frozen_proof(tmp_path, mon
     assert not (tmp_path / 'new').exists()
 
 
-def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(tmp_path, monkeypatch):
+def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(
+        tmp_path, monkeypatch, producer_checkout):
+    producer, producer_source = producer_checkout
     checkout, source, wheel, raw = application_fixture(tmp_path)
     host = tmp_path / 'host'; host.mkdir(); host_receipt(host)
     output = tmp_path / 'output'; commands = []
@@ -340,6 +365,7 @@ def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(tm
             (output / 'collector-project/uv.lock').write_text('version=1\n')
             path.write_text('[]')  # Later input changes cannot alter admitted choices.
         if 'collect' in command:
+            assert command[3] == str(producer / 'scripts/collect_consumer_inputs.py')
             supplied = Path(command[command.index('--source-overrides') + 1])
             assert supplied == output / 'source-overrides.json'
             assert supplied.read_bytes() == admitted
@@ -358,9 +384,9 @@ def test_initial_source_choices_are_captured_and_new_observed_freeze_is_bound(tm
     assert receipt['collectedFrozenSourcesSha256'] == candidate.digest(frozen)
     assert json.loads(frozen.read_text())[0]['revision'] == 'a' * 40
     assert receipt['applicationSource'] == source
-    assert receipt['producerSource'] != source
+    assert receipt['producerSource'] == producer_source != source
     candidate.verify_frozen_inputs(frozen, output / 'runtime-seed.lock', wheel=wheel, source=source,
-                                  worker_manifest=raw.decode(), producer=receipt['producerSource'],
+                                  worker_manifest=raw.decode(), producer=producer_source,
                                   host_graph_sha256=receipt['hostGraphSha256'])
 
 
@@ -474,8 +500,10 @@ def declared_configuration():
             'behaviors': ['git+https://github.com/example/behavior@' + 'f' * 40]}
 
 
-def test_collection_captures_declared_features_before_invoking_collector(tmp_path, monkeypatch):
-    checkout, source, wheel, _ = application_fixture(tmp_path)
+def test_collection_captures_declared_features_before_invoking_collector(
+        tmp_path, monkeypatch, producer_checkout):
+    producer, producer_source = producer_checkout
+    checkout, source, wheel, raw = application_fixture(tmp_path)
     host = tmp_path / 'host'; host.mkdir(); host_receipt(host)
     path = tmp_path / 'configuration.json'
     path.write_text(json.dumps(declared_configuration()))
@@ -494,9 +522,13 @@ def test_collection_captures_declared_features_before_invoking_collector(tmp_pat
                                  output=output, application_checkout=checkout, configuration=path)
     snapshot = output / 'runtime-configuration.json'
     assert snapshot.read_bytes() == original
+    assert commands[-1][3] == str(producer / 'scripts/collect_consumer_inputs.py')
     assert commands[-1][commands[-1].index('--configuration') + 1] == str(snapshot)
     assert '--profile' not in commands[-1]
     receipt = json.loads((output / 'producer-inputs.json').read_bytes())
+    assert receipt['applicationSource'] == source
+    assert receipt['producerSource'] == producer_source != source
+    assert receipt['workerDeclarationSha256'] == hashlib.sha256(raw).hexdigest()
     assert receipt['configurationSha256'] == hashlib.sha256(original).hexdigest()
 
 

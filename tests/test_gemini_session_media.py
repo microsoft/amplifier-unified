@@ -289,7 +289,13 @@ async def test_ordinary_inline_composer_image_succeeds_with_session_media_bound(
     if operation == "budget":
         assert_no_generation(rig)
         assert len(rig.counted) == 1
-        assert encoded_pixels in json.dumps(rig.counted[0])
+        parts = rig.counted[0]["generateContentRequest"]["contents"][0]["parts"]
+        images = [part["inlineData"] for part in parts if "inlineData" in part]
+        assert len(images) == 1
+        assert images[0]["mimeType"] == "image/png"
+        # The SDK count wire uses URL-safe Base64; compare the admitted bytes,
+        # not the spelling of their equivalent standard Base64 representation.
+        assert base64.b64decode(images[0]["data"], altchars=b"-_", validate=True) == pixels
     else:
         call = (rig.models.generate_content_stream if operation == "stream"
                 else rig.models.generate_content)

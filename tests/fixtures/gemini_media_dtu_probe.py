@@ -5,6 +5,7 @@ absence and dependency retirement. No baseline replay, packaging or live Google.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.metadata as metadata
 import json
@@ -37,18 +38,13 @@ PROVIDER_TESTS = [
     'tests/test_native_count.py', 'tests/test_discovered_count_limits.py',
 ]
 GROUPS = {
-    'fixed-work': ['tests/test_neon_work_count.py'],
     'fixed-media': ['tests/test_gemini_session_media.py'],
-    'shared-fixtures': [
-        'tests/test_tool_image_consumer_join.py', 'tests/test_ordinary_work_tool_images.py',
-        'tests/test_compact_composer_openai.py::test_ordinary_and_compact_uploads_reach_the_same_openai_wire',
-        'tests/test_new_chat_image_storage.py::test_ordinary_inline_provider_sees_only_the_same_admitted_composer_upload',
-        'tests/test_question_attachments.py::test_question_answer_actual_loop_creates_native_provenance_and_pixels',
-    ],
-    # Direct Work fixture consumers, offline SDKs only; no native OpenAI campaign.
-    'shared-work-sdk': ['tests/test_openai_work_tool_images.py', 'tests/test_legacy_composer_images.py'],
-    'producer-inputs': ['tests/test_consumer_input_collection.py', 'tests/test_consumer_candidate_build.py'],
-    'producer-publication': ['tests/test_consumer_desktop_inputs.py', 'tests/test_composition_publication.py'],
+    'shared-work-sdk': ['tests/test_openai_work_tool_images.py'],
+    'producer-inputs': ['tests/test_consumer_candidate_build.py'],
+}
+REUSE_EXCLUDED = {
+    'tests/fixtures/gemini_media_dtu_probe.py', 'tests/test_gemini_session_media.py',
+    'tests/test_openai_work_tool_images.py', 'tests/test_consumer_candidate_build.py',
 }
 # Preimport the installed overlays before exposing the upstream tests namespace.
 # Record identity in EVERY test process, not just a preparer's selection receipt.
@@ -167,6 +163,35 @@ def main():
         'contract': json.loads(Path(os.environ['AMPLIFIER_TEST_CONTRACT']).read_text()),
         'modules': {d.metadata['Name']: d.version for d in metadata.distributions()},
         'inputSha256': {p: sha(ROOT / p) for p in sorted(inputs)}})
+    # The first current-union run executed these passing groups. Only the three
+    # failing test files change; retain the original result rather than restamp it.
+    paths = [p for folder in ('amplifier_web', 'tests', 'scripts')
+             for p in (ROOT / folder).rglob('*.py')
+             if p.relative_to(ROOT).as_posix() not in REUSE_EXCLUDED]
+    paths += list((ROOT / 'components').rglob('*.json'))
+    paths += [ROOT / 'pyproject.toml', ROOT / 'uv.lock']
+    reused = {p.relative_to(ROOT).as_posix(): sha(p) for p in paths}
+    reused_digest = hashlib.sha256(json.dumps(reused, sort_keys=True).encode()).hexdigest()
+    assert len(reused) == 2336 and reused_digest == (
+        '7ee0313306db325f87d7138e9b59ef591b187781a0ae104326ce4dd1e02b4dd9')
+    helpers = {node.name: ast.dump(node, include_attributes=False)
+               for node in ast.parse((ROOT / 'tests/test_openai_work_tool_images.py').read_text()).body
+               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+               and not node.name.startswith('test_')}
+    helper_digest = hashlib.sha256(json.dumps(helpers, sort_keys=True).encode()).hexdigest()
+    assert helper_digest == '7c4228bd7956623473e5b8ea6cc8316f6f8e053e28f08d6fbde4a5d2c5aa2f02'
+    outcome['reused'] = {
+        'run': 48888611067, 'attempt': 1, 'originalConclusion': 'failure',
+        'artifactSha256': '98a95e9d5994e0f6e623495743a21c5698f2bb6fae8efead17511eb3adadf8cf',
+        'inputsSha256': reused_digest, 'inputs': len(reused),
+        'sharedSdkHelpersAstSha256': helper_digest,
+        'passedCases': {'provider': 406, 'strictWork': 13, 'sharedFixtures': 34,
+                        'legacyComposer': 23, 'inputCollection': 55,
+                        'producerPublication': 281},
+        'meaning': '812 original passes, not rerun; original 14 failures retained. '
+                   'Changed test files run in full. Imported helper definitions must remain unchanged.',
+    }
+    save('comparison.json', outcome)
     constraints = OUT / 'prepared-constraints.txt'
     constraints.write_text(''.join(f'{d.metadata["Name"]}=={d.version}\n' for d in metadata.distributions()))
     supplemental = ROOT / '.gemini-test-dependencies'
@@ -218,8 +243,7 @@ def main():
         AMPLIFIER_TEST_GEMINI_WIRE='1', AMPLIFIER_TEST_NEON_WORK='1',
         UNIFIED_WORK_MEDIA_SOURCES=str(OUT / 'work-sources.json'),
         UNIFIED_RUNTIME_PYTHON=sys.executable, PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-    groups = {'fixed-provider': (PROVIDER_TESTS + ['-m', 'not live', '--import-mode=importlib'], source),
-              **{name: (targets, ROOT) for name, targets in GROUPS.items()}}
+    groups = {name: (targets, ROOT) for name, targets in GROUPS.items()}
     save('selectors.json', {name: {'cwd': str(cwd), 'args': targets} for name, (targets, cwd) in groups.items()})
     save('provider-tests.json', {p: sha(source / p) for p in PROVIDER_TESTS + ['tests/conftest.py']})
     for name, (targets, cwd) in groups.items():
