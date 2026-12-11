@@ -181,9 +181,8 @@ def app_selection(home, *, config=None, original_home=None):
 def inventory_selection(home):
     """One transient inventory fence, without changing saved selection hashes.
 
-    The default profile now also decides whether the sealed baseline applies;
-    the source witness alone deliberately does not encode that picker choice.
-    Read both from the same configuration observation.
+    Custom source rows still depend on the selected profile even though the
+    packaged base does not. Read both from the same configuration observation.
     """
     from .host.config import read_config
     config = read_config(home, home=home, global_only=True)
@@ -217,20 +216,18 @@ def _packaged_observation(home, packages, sources):
     or activation authority and does not supersede a retained update failure.
     """
     from .consumer_updates import running_runtime
-    from .consumer_runtime import channel_selected, configuration_references
-    from .host.config import read_config
+    from .consumer_runtime import channel_selected
     from .runtime_environment import package_name
     from .updates import source_key
 
     runtime = running_runtime(home)
     if runtime is None:
         return None
-    config = read_config(home, home=home, global_only=True)
-    # A picker's other built-in options are not selected dependencies. Custom
-    # chats keep their exact retained qualification; this is the app configuration.
-    composed = channel_selected(runtime)
-    covered = configuration_references(runtime, config, [config.active_bundle]) is not None
-    channel = composed and covered
+    # Installed base inventory is independent of extension admission. In
+    # particular, one custom source must not relabel unrelated packaged wheels.
+    # This says nothing about the versions an existing worker has loaded.
+    channel = channel_selected(runtime)
+    covered = True
     wheels = {package_name(row['name']): row for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
     if not packages <= wheels.keys():
         if channel:
@@ -247,7 +244,7 @@ def _packaged_observation(home, packages, sources):
     observed = {key: next(iter(revisions)) for key, revisions in captured.items() if len(revisions) == 1}
     if channel and len(observed) != len(captured):
         raise ValueError('The selected release runtime has ambiguous source identities.')
-    if not composed and any(source_key(row['url'], row['ref']) not in observed for row in sources):
+    if not channel and any(source_key(row['url'], row['ref']) not in observed for row in sources):
         covered = False
     return {'sources': observed, 'declarations': list(declarations.values()), 'wheels': wheels,
             'channel': channel, 'covered': covered, 'sha256': runtime.sha256,
@@ -255,11 +252,18 @@ def _packaged_observation(home, packages, sources):
 
 
 def _channel_rows(rows, observed):
-    """Project the exact captured graph only when configuration selects it."""
+    """Project captured base identities, preserving independent source choices."""
     from .updates import source_key
     for row in rows:
-        if (row.get('kind') == 'smart tool'
-                or row.get('status') in {'local_changes', 'check_failed', 'local'}):
+        if row.get('kind') == 'smart tool':
+            continue
+        # Reclassification must earn this derived claim again. A source edit
+        # or new failure cannot retain the previous observation's channel flag.
+        row.pop('channelManaged', None)
+        row.pop('channelManifestSha256', None)
+        if row.get('provenance') == 'verified channel runtime':
+            row.pop('provenance')
+        if row.get('status') in {'local_changes', 'check_failed', 'pinned', 'local'}:
             continue
         try:
             key = source_key(row['url'], row['ref']) if row.get('url') and row.get('ref') else None
@@ -273,7 +277,7 @@ def _channel_rows(rows, observed):
             current = observed['wheels'][row['package']]['version']
         else:
             continue
-        # This view names the verified default runtime, not an old cache or
+        # This view names the verified packaged base, not an old cache or
         # retained generation. Their files and qualification records are inert
         # here and remain untouched for existing/custom workers.
         for name in ('path', 'missing', 'policyOrigin', 'cacheManaged', 'sharedSource',
@@ -281,6 +285,7 @@ def _channel_rows(rows, observed):
             row.pop(name, None)
         row.update(current=current, latest=current, status='current', eligible=False,
                    channelManaged=True, provenance='verified channel runtime',
+                   detail='Installed with this application. Existing conversations may use other recorded versions.',
                    channelManifestSha256=observed['sha256'])
     return rows
 
@@ -292,6 +297,8 @@ def hold_prebuilt_updates(rows, *, captured=False):
     local edits and pins retain their outcome; nothing here resolves old work.
     """
     from .consumer_runtime import PREBUILT_UNAVAILABLE
+    detail = ('No packaged update covers this component. Its configured source is unchanged; '
+              'packaged components update separately.') if captured else PREBUILT_UNAVAILABLE
     for row in rows:
         if row.get('kind') == 'smart tool' or captured and row.get('channelManaged'):
             continue
@@ -299,10 +306,10 @@ def hold_prebuilt_updates(rows, *, captured=False):
         row.pop('channelManifestSha256', None)
         row.update(eligible=False, prebuiltUnavailable=True)
         if row.get('status') not in {'check_failed', 'local_changes', 'pinned', 'local'}:
-            row.update(status='unavailable', detail=PREBUILT_UNAVAILABLE)
+            row.update(status='unavailable', detail=detail)
             row.pop('latest', None)
         else:
-            row['prebuiltDetail'] = PREBUILT_UNAVAILABLE
+            row['prebuiltDetail'] = detail
     return rows
 
 
@@ -321,8 +328,10 @@ def classify(home, rows, *, selection=None):
     channel = observation if observation is not None and observation['channel'] else None
     if channel:
         # An older generation's qualified closure is retained evidence, not
-        # the selected channel's new default graph.
-        sources = channel['declarations']
+        # the selected channel's new default graph. Keep configured extensions
+        # visible as independent rows rather than dropping them with that graph.
+        sources = list({source_key(row['url'], row['ref']): row
+                        for row in [*channel['declarations'], *sources]}.values())
     required = {source_key(row['url'], row['ref']) for row in sources}
     packaged = observation['sources'] if observation is not None and observation['covered'] and (generation is None or channel) else None
     # With a worker environment and no component generation, a conversation
@@ -340,7 +349,7 @@ def classify(home, rows, *, selection=None):
             key = source_key(row['url'], row['ref']) if row.get('url') and row.get('ref') else None
         except ValueError:
             key = None  # Local runtime fixtures/overrides have no remote cache identity.
-        if key and row.get('kind') == 'bundle / module':
+        if key and row.get('kind') in {'bundle / module', 'included source'}:
             seen.add(key)  # A package alone cannot supply a declaring source.
         included = (row.get('kind') == 'runtime environment' or row.get('package') in packages or key in required)
         row['updateTier'] = 'included' if included else 'other'

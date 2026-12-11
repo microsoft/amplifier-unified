@@ -349,3 +349,366 @@ def test_packaged_worker_requires_purpose_aware_foundation_policy(tmp_path, monk
     with pytest.raises(RuntimeError, match="compatible Foundation source policy"):
         with source_scope():
             pytest.fail("Incompatible packaged worker started")
+
+
+def content_fixture(tmp_path, runtime, uri):
+    """Five private-style YAML documents, with six external includes.
+
+    Four includes select base content and two select separate local content
+    roots. Names and text are synthetic; no private source is a test input.
+    """
+    from amplifier_web.host.config import HostConfig
+    root = tmp_path / "extension"
+    root.mkdir()
+    (root / "context").mkdir()
+    (root / "context/guide.md").write_text("Synthetic support instructions.\n")
+    (root / "skills").mkdir()
+    (root / "skills/SKILL.md").write_text("---\nname: fixture\ndescription: fixture\n---\nSynthetic skill.\n")
+    external = []
+    for index in range(2):
+        other = tmp_path / f"external-{index}"
+        other.mkdir()
+        (other / "bundle.yaml").write_text(f"bundle:\n  name: external-{index}\n  version: 1.0.0\n")
+        external.append(str(other))
+    (root / "bundle.yaml").write_text(
+        "bundle:\n  name: extension\n  version: 1.0.0\nincludes:\n" +
+        "".join(f"  - bundle: extension:part-{index}.yaml\n" for index in range(4)))
+    for index in range(4):
+        includes = [uri, *([external[index]] if index < 2 else [])]
+        body = (f"bundle:\n  name: part-{index}\n  version: 1.0.0\nincludes:\n" +
+                "".join(f"  - bundle: {value}\n" for value in includes))
+        if index < 2:
+            body += f"tools:\n  - module: tool-example\n    config:\n      option{index}: true\n"
+        if index == 3:
+            body += "context:\n  include:\n    - extension:context/guide.md\n"
+        (root / f"part-{index}.yaml").write_text(body)
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    config = HostConfig(home, tmp_path, {"bundle": {"app": [str(root)]}}, home / "foundation")
+    return config, root
+
+
+async def test_transitive_content_uses_base_modules_without_install_or_import_overlay(
+        tmp_path, monkeypatch, no_source_preparation):
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    from amplifier_web.consumer_runtime import qualify_content
+    payload, uri = bundle(tmp_path)
+    base = payload / ("runtime/sources/" + "b" * 24)
+    (base / "bundle.md").write_text(
+        '---\nbundle:\n  name: packaged-example\n  version: 1.0.0\ntools:\n'
+        f'  - module: tool-example\n    source: {uri}\n---\n')
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    original = {path: path.read_bytes() for path in payload.rglob("*") if path.is_file()}
+    settings = json.dumps(config.settings, sort_keys=True)
+    path_before = sys.path[:]
+    selected = await qualify_content(runtime, config, "work", "chat")
+    assert len(selected.content) == 3 and not runtime.content
+    assert selected.python == runtime.python and selected.sha256 == runtime.sha256
+    assert sys.path == path_before
+    try:
+        with source_resolution_policy(selected.admit):
+            registry = BundleRegistry(home=tmp_path / "worker-registry", strict=True,
+                                      persist=False, read_persisted=False)
+            loaded = await registry.load(str(root))
+            tools = loaded.to_mount_plan()["tools"]
+            assert tools[0]["source"] == uri
+            assert tools[0]["config"] == {"option0": True, "option1": True}
+            prepared = await loaded.prepare(install_deps=False, strict=True,
+                                            cache_dir=tmp_path / "absent")
+            assert prepared.resolver.resolve("tool-example", uri).resolve() == base
+            # A child/lazy attempt cannot borrow the content admission as code.
+            async def child():
+                from amplifier_foundation.modules import ModuleActivator
+                with pytest.raises(SourceResolutionDenied):
+                    await ModuleActivator(cache_dir=tmp_path / "absent", install_deps=False,
+                        strict=True).activate("tool-example", str(root))
+            await asyncio.create_task(child())
+    finally:
+        sys.path[:] = path_before
+    assert settings == json.dumps(config.settings, sort_keys=True)
+    assert all(path.read_bytes() == value for path, value in original.items())
+
+
+@pytest.mark.parametrize("change", ["original", "snapshot", "link", "new-file"])
+async def test_content_snapshot_binds_reads_and_refuses_changed_captured_bytes(tmp_path, change):
+    from amplifier_web.consumer_runtime import qualify_content, content_bindings
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await qualify_content(runtime, config, "work", "chat")
+    captured = Path(selected.content[0]["root"])
+    expected = (captured / "context/guide.md").read_bytes()
+    if change == "original":
+        (root / "context/guide.md").write_text("Later local edit")
+        assert selected.admit(str(root / "context/guide.md"), base_path=tmp_path).active_path.read_bytes() == expected
+        assert content_bindings(list(selected.content), home=config.home, identity="chat")
+    else:
+        selected.admit(str(root), base_path=tmp_path)
+        if change == "snapshot":
+            (captured / "context/guide.md").write_text("Changed snapshot")
+        elif change == "link":
+            (captured / "escape").symlink_to(root, target_is_directory=True)
+        else:
+            (captured / "new-file").write_text("unexpected")
+        with pytest.raises(SourceResolutionDenied):
+            selected.admit(str(root), base_path=tmp_path)
+        with pytest.raises(ValueError):
+            content_bindings(list(selected.content), home=config.home, identity="chat")
+
+
+async def test_content_owner_binding_and_unchanged_admission_hash_budget(tmp_path, monkeypatch):
+    from amplifier_web import consumer_runtime as owner
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await owner.qualify_content(runtime, config, "work", "chat")
+    with pytest.raises(ValueError, match="another session"):
+        owner.content_bindings(list(selected.content), home=config.home, identity="other")
+    original, reads = owner.content_digest, []
+    def observe(path, **kwargs):
+        if not kwargs.get("witness"):
+            reads.append(path)
+        return original(path, **kwargs)
+    monkeypatch.setattr(owner, "content_digest", observe)
+    for _ in range(10):
+        selected.admit(str(root / "context/guide.md"), base_path=tmp_path)
+    assert len(reads) == 1  # Metadata witnesses remain checked on every admission.
+
+
+@pytest.mark.parametrize("fault", ["missing-remote", "missing-remote-root", "namespace-escape", "executable"])
+async def test_content_discovery_limits_do_not_fetch_or_accept_executable_closure(
+        tmp_path, no_source_preparation, fault):
+    from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.modules.activator import ModuleActivationError
+    from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    if fault in {"missing-remote", "missing-remote-root"}:
+        (root / ("part-3.yaml" if fault == "missing-remote" else "bundle.yaml")).write_text(
+            "bundle: {name: absent}\nincludes:\n  - bundle: git+https://example.invalid/absent@main\n")
+    elif fault == "namespace-escape":
+        (root / "bundle.yaml").write_text("bundle: {name: escaped, namespace_root: '..'}\n")
+    else:
+        (root / "bundle.yaml").write_text(
+            "bundle: {name: executable}\ntools:\n  - module: tool-example\n    source: ./module\n")
+        (root / "module").mkdir()
+        (root / "module/tool.py").write_text("raise AssertionError('must never import')\n")
+    if fault != "executable":
+        with pytest.raises(ContentRuntimeUnavailable):
+            await qualify_content(runtime, config, "work", "chat")
+    else:
+        selected = await qualify_content(runtime, config, "work", "chat")
+        with source_resolution_policy(selected.admit):
+            loaded = await BundleRegistry(home=tmp_path / "registry", strict=True,
+                                          persist=False, read_persisted=False).load(str(root))
+            with pytest.raises(ModuleActivationError) as failure:
+                await loaded.prepare(install_deps=False, strict=True, cache_dir=tmp_path / "absent")
+            assert isinstance(failure.value.__cause__, SourceResolutionDenied)
+
+
+async def test_valid_include_cycle_does_not_count_as_content_admission_denial(
+        tmp_path, no_source_preparation):
+    from amplifier_web.consumer_runtime import qualify_content
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    (root / "part-3.yaml").write_text(
+        "bundle: {name: circular-part}\nincludes:\n"
+        "  - bundle: extension:bundle.yaml\n"
+        f"  - bundle: {uri}\n")
+    selected = await qualify_content(runtime, config, "work", "chat")
+    assert len(selected.content) == 3
+    with source_resolution_policy(selected.admit):
+        loaded = await BundleRegistry(home=tmp_path / "cycle-registry", strict=True,
+                                      persist=False, read_persisted=False).load(str(root))
+        assert "packaged-example" in loaded.source_base_paths
+        assert {"external-0", "external-1"} <= set(loaded.source_base_paths)
+
+
+async def test_late_swallowed_content_denial_cannot_qualify_partial_selection(tmp_path, monkeypatch):
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    original = owner._bind_bundle_content
+    def late_reader(bundle, admit, roots):
+        original(bundle, admit, roots)
+        try:
+            admit("git+https://example.invalid/late-missing@main", base_path=root)
+        except SourceResolutionDenied:
+            pass  # A content reader's suppression cannot bless a partial result.
+    monkeypatch.setattr(owner, "_bind_bundle_content", late_reader)
+    with pytest.raises(owner.ContentRuntimeUnavailable):
+        await owner.qualify_content(runtime, config, "work", "chat")
+
+
+@pytest.mark.parametrize("selector", ["main", "pin", "wrong-pin", "missing-alias"])
+async def test_existing_shared_git_content_keeps_its_exact_selector(tmp_path, monkeypatch, selector):
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    from amplifier_web.consumer_runtime import qualify_content, ContentRuntimeUnavailable
+    from amplifier_web.host.config import HostConfig
+    payload, _ = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    origin = tmp_path / "authored"
+    origin.mkdir()
+    (origin / "bundle.yaml").write_text("bundle: {name: synthetic-private, version: 1.0.0}\n")
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "add", "bundle.yaml"], check=True)
+    subprocess.run(["git", "-C", str(origin), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "content"], check=True)
+    revision = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+    home = tmp_path / "home"
+    home.mkdir()
+    store_path = home / "source-store"
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(store_path))
+    store = SharedSourceStore(store_path)
+    url = "https://example.invalid/private-content"
+    ref = revision if selector == "pin" else "a" * 40 if selector == "wrong-pin" else "main"
+    await store.bind(home / "foundation/cache", url, ref, revision, existing=origin)
+    uri = "git+" + url + "@" + ("unbound-alias" if selector == "missing-alias" else ref)
+    config = HostConfig(home, tmp_path, {"bundle": {"app": [uri]}}, home / "foundation")
+    from amplifier_foundation.sources.git import GitSourceHandler
+    monkeypatch.setattr(GitSourceHandler, "resolve",
+                        lambda *args, **kwargs: pytest.fail("Content attempted acquisition"))
+    if selector in {"wrong-pin", "missing-alias"}:
+        with pytest.raises(ContentRuntimeUnavailable):
+            await qualify_content(runtime, config, "work", "chat")
+    else:
+        selected = await qualify_content(runtime, config, "work", "chat")
+        assert [row["uri"] for row in selected.content] == [uri]
+        assert selected.admit(uri, base_path=tmp_path).active_path.is_dir()
+        assert not (home / "updates/active.json").exists()
+
+
+async def test_persisted_content_configuration_forks_without_source_capture_custody(tmp_path, monkeypatch):
+    import shutil
+    from amplifier_foundation import BundleRegistry
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.session_store import fork_session
+    from test_session_fork import source, transcript
+    from test_task_continuity import controls
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, root = content_fixture(tmp_path, runtime, uri)
+    selected = await owner.qualify_content(runtime, config, "work", "source-session")
+    captured = Path(selected.content[0]["root"])
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(config.home))
+    control = controls("source-session")
+    physical = {"tools": [{"module": "tool-skills", "config": {
+        "skills": [str(captured / "skills")], "unrelated": str(captured / "skills")}}]}
+    control.coordinator.config.update(physical)
+    token = owner._selected_content_runtime.set(selected)
+    try:
+        control.persist()
+    finally:
+        owner._selected_content_runtime.reset(token)
+        await control.close()
+    effective = json.loads((config.home / "sessions/source-session/effective-configuration.json").read_text())
+    assert effective["tools"][0]["config"]["skills"] == [str(root / "skills")]
+    assert effective["tools"][0]["config"]["unrelated"] == str(captured / "skills")
+    store = SessionStore.for_app(config.home, config.workspace)
+    store.save("source-session", transcript(), {"bundle_name": "work"}, preserve_system=True)
+    fork_session(config.home, {**source(), "workspace": str(config.workspace)}, "fork-session")
+    fork_plan = json.loads((config.home / "sessions/fork-session/configuration.json").read_text())
+    assert fork_plan["tools"][0]["config"]["skills"] == [str(root / "skills")]
+    # Source-owned capture removal cannot break the fork's authored skill input.
+    shutil.rmtree(config.home / "sessions/source-session/runtime-content")
+    target = await owner.qualify_content(runtime, config, "work", "fork-session")
+    with source_resolution_policy(target.admit):
+        loaded = await BundleRegistry(home=tmp_path / "fork-registry", strict=True,
+                                      persist=False, read_persisted=False).load(str(root))
+        loaded.tools = fork_plan["tools"]
+        token = owner._selected_content_runtime.set(target)
+        try:
+            owner.bind_bundle_content(loaded)
+        finally:
+            owner._selected_content_runtime.reset(token)
+        path = Path(loaded.tools[0]["config"]["skills"][0])
+        assert path.is_relative_to(config.home / "sessions/fork-session/runtime-content")
+        assert (path / "SKILL.md").read_text().endswith("Synthetic skill.\n")
+
+
+@pytest.mark.parametrize("fault", [
+    None, "unmounted", "unloaded", "placeholder", "wrapper-only", "outside",
+    "other-source", "wheel-copy", "wrong-hash", "wrong-size", "wrong-wheel",
+    "missing-file", "missing-source", "unobserved",
+])
+def test_native_provider_witness_requires_mounted_selected_implementation(tmp_path, fault):
+    """The native oracle must not equate a loaded import or payload path with a mount."""
+    import runpy
+    from types import SimpleNamespace
+    fixture = runpy.run_path(str(Path(__file__).parent / "fixtures/runtime_isolation_packaged.py"))
+    verify = fixture["verify_provider_provenance"]
+    relative = "runtime/sources/provider/amplifier_module_provider_openai/__init__.py"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"# synthetic provider\n")
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    package = {"path": ".", "name": "amplifier-module-provider-openai",
+               "version": "1.0.0", "wheel_sha256": "c" * 64}
+    source = {"uri": fixture["PROVIDER_SOURCE"], "revision": "b" * 40,
+              "root": "runtime/sources/provider", "packages": [package]}
+    runtime = SimpleNamespace(folder=tmp_path, sources=[source], manifest={
+        "files": [{"path": relative, "size": path.stat().st_size, "sha256": sha}],
+        "build_inputs": {"wheels": [{"name": package["name"], "version": "1.0.0", "sha256": "c" * 64}]}})
+    module = {"module": "amplifier_module_provider_openai", "loaded": True, "origin": str(path),
+              "fileStatus": "observed", "currentFileSha256": sha, "bytes": path.stat().st_size,
+              "importedBytesVerified": False}
+    mounts = [
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 0,
+         "module": "amplifier_web.provider_environment", "class": "ProviderWrapper"},
+        {"section": "providers", "name": "fixture-account", "wrapperDepth": 1,
+         "module": module["module"], "class": "OpenAIProvider"}]
+    observed = {"status": "observed", "identityStable": True, "mounted": True,
+                "python": str(tmp_path / "python/bin/python"),
+                "mounts": mounts, "modules": [module]}
+    if fault == "unmounted":
+        observed["mounted"] = False
+    elif fault == "unloaded":
+        module["loaded"] = False
+    elif fault == "placeholder":
+        mounts[-1]["class"] = "UnavailableProvider"
+    elif fault == "wrapper-only":
+        mounts.pop()  # A loaded but unmounted real provider cannot qualify.
+    elif fault in {"outside", "other-source", "wheel-copy"}:
+        module["origin"] = str({
+            "outside": tmp_path.parent / "elsewhere/__init__.py",
+            "other-source": tmp_path / "runtime/sources/unselected/amplifier_module_provider_openai/__init__.py",
+            "wheel-copy": tmp_path / "python/lib/python3.13/site-packages/amplifier_module_provider_openai/__init__.py",
+        }[fault])
+    elif fault == "wrong-hash":
+        module["currentFileSha256"] = "d" * 64
+    elif fault == "wrong-size":
+        module["bytes"] += 1
+    elif fault == "wrong-wheel":
+        runtime.manifest["build_inputs"]["wheels"][0]["sha256"] = "d" * 64
+    elif fault == "missing-file":
+        runtime.manifest["files"] = []
+    elif fault == "missing-source":
+        runtime.sources = []
+    elif fault == "unobserved":
+        module["fileStatus"] = "unknown"
+    summary = fixture["provenance_summary"](observed, runtime)
+    assert summary["modules"][0]["loaded"] == module["loaded"]
+    assert str(tmp_path) not in json.dumps(summary)
+    if fault:
+        with pytest.raises(AssertionError):
+            verify(observed, runtime)
+    else:
+        result = verify(observed, runtime)
+        assert result["providerOrigin"] == relative
+        assert result["providerFileSha256"] == sha
+        assert result["providerSourceRevision"] == source["revision"]
+        assert result["providerWheelSha256"] == package["wheel_sha256"]
+        assert result["importedBytesVerified"] is False

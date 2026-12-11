@@ -1286,13 +1286,17 @@ class UpdateManager:
                 await refresh_health(self)
                 from .consumer_runtime import PREBUILT_UNAVAILABLE
                 prebuilt_unavailable = any(row.get('prebuiltUnavailable') for row in checked)
+                prebuilt_detail = (
+                    'No packaged update covers some custom components. '
+                    'Packaged components are installed with the application and update separately.'
+                    if any(row.get('channelManaged') for row in checked) else PREBUILT_UNAVAILABLE)
                 await self.publish(phase='error' if blocked and failed_check else 'checked' if blocked else 'available' if available else 'checked',
                     sequence=sequence, items=public+[application], application=application,
                     appAvailable=state.get('appAvailable', False) if manual else False,
                     includedCanProceed=bool(available and not blocked),
                     available=available + int(manual and state.get('appAvailable', False)), lastCheck=time.time(),
                     error='An included component could not be checked. Review its details before continuing.' if blocked and failed_check else None,
-                    detail=PREBUILT_UNAVAILABLE if prebuilt_unavailable else
+                    detail=prebuilt_detail if prebuilt_unavailable else
                         'Included components will be installed before checking the remaining sources.' if sequence['stage']=='included' and available else 'Component check complete.')
             except Exception:
                 await self.publish(phase='error', error='Update check failed. Your installed sources are unchanged.')

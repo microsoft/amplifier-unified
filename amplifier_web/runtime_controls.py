@@ -358,6 +358,8 @@ class RuntimeControls:
         if self.coordinator.get_capability("web.provider_credentials_bound"):
             from .provider_environment import credential_bindings
             plan = credential_bindings(plan)
+        from .consumer_runtime import portable_content_plan
+        plan = portable_content_plan(plan)
         write_private(self.state_path().with_name("effective-configuration.json"),json.dumps(plan,default=str))
 
     def require_idle(self):

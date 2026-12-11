@@ -23,7 +23,7 @@ require that unrelated CLI's wheel. Actual modules and bundle roots containing
 declared modules still require their selected wheels before activation, including
 cached and prepared paths with dependency installation disabled. Both purposes
 verify the same source identity, containment and immutable file inventory; neither
-admits an unshipped source or falls back to fetching or building it. The private
+admits an unshipped executable source or falls back to fetching or building it. The private
 interpreter and source policy prepare included profiles without fetching sources,
 building packages or installing dependencies. Incomplete or changed payloads fail
 closed; they do not trigger a replacement download during worker preparation.
@@ -31,35 +31,50 @@ Manifest coverage alone does not establish that a profile has passed a real chat
 
 The [managed-device direction](../UPDATES.md#independent-application-and-component-updates)
 extends this boundary to explicitly declared supported configurations. Custom
-profiles, source choices and module-source edits are eligible only when the
+executable source choices and module-source edits are eligible only when the
 verified payload captures their exact declarations and complete dependencies.
 Provider model settings alone do not require another dependency environment.
 A composed channel release selects that verified environment for eligible new
 workers even when an old component pointer remains. It neither changes that
-pointer nor switches an existing worker. An uncovered configuration may reuse
-only its existing matching qualified environment; it cannot silently enter the
-ordinary online preparation path. Missing compatible component delivery is an
+pointer nor switches an existing worker. Custom content does not select an older
+provider environment. Native composition captures selected local or exact
+already-acquired shared-store content into a private per-chat snapshot. Each
+binding records its original selector/location, owner and content digest. It is
+not added to the payload's package sources or to Python import paths. Transitive
+includes and namespaces retain native composition; configuration-only module
+overrides retain their composed executable source. Discovery is not executable
+qualification: normal worker preparation and lazy/child package admission still
+require exact base coverage. Uncovered executables refuse that chat, never fall
+through to the older graph or online preparation. Missing compatible delivery is an
 explicit unavailable outcome in source details, not proof that the retained graph
 is current. With no offered replacement or failed operation, that delivery limit
 does not require a configuration change or an attention badge. Current status
 still verifies the installed graph and preserves actual failures and unfinished
 effects independently.
-That qualified private reuse keeps its original interpreter, lock and installed
+Retained executions keep their original interpreter, lock and installed
 graph and runs with dependency installation disabled and without packaged-source
 flags. The packaged policy-version requirement applies only to a selected complete
 payload; it does not require rebuilding an otherwise qualified private environment.
 A paused execution always remounts its recorded generation and receipts;
 missing or changed receipts refuse resumption rather than selecting another graph.
+Packaged continuations additionally bind their own session's captured content.
+Captures remain with that session's durable data; this path does not prune them
+or borrow another chat's capture. A fresh worker recaptures explicit source
+edits; a saved continuation uses its original snapshot. Repeated admissions still
+scan bounded metadata witnesses, but rehash content only when those witnesses
+change. Namespace/context and configured skill paths use the captured view;
+ordinary user/workspace instruction files keep their existing dynamic owner.
 Optional features come from the selected payload's declaration.
 
 Before the first independent component generation, update inventory recognizes
 the verified serving payload as the included profiles' existing environment.
-It uses the same profile/configuration eligibility as chat admission and the
+Its base inventory is independent of extension readiness and uses the
 installation-bound, cached payload reader; a manifest's presence or the legacy
 setup health record alone is insufficient. Historical complete payloads keep their
 recorded source identities without local component preparation. For composed
 channel releases, covered components report
-the captured package/source versions and do not independently query registries or
+the captured installed package/source versions, not the versions loaded by every
+existing worker, and do not independently query registries or
 moving branches. Uncovered packaged choices retain their authored sources, pins
 and local changes without online component preparation. Smart Tools retain their
 separate update rules. Nonpackaged installations retain the ordinary resolver.

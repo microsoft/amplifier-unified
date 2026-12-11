@@ -35,6 +35,45 @@ def test_prepared_suite_is_one_ordinary_manual_job():
     assert driver.index('count = verify_cases(') < driver.index("'native': 'passed'")
 
 
+@pytest.mark.parametrize('suite, filename, case', [
+    ('gemini-media-native', 'test_gemini_media_dtu_native.py', 'test_gemini_media_in_independent_prepared_guest'),
+    ('runtime-isolation-native', 'test_runtime_isolation_dtu_native.py', 'test_runtime_isolation_in_independent_prepared_guest'),
+])
+def test_source_suite_uses_same_manual_hosted_runner_and_one_guest_case(suite, filename, case):
+    import yaml
+    from fresh_cleanup_native_checks import SUITES
+    value = yaml.safe_load((ROOT / '.github/workflows/python-checks.yml').read_text())
+    events = value.get('on', value.get(True))
+    assert suite in events['workflow_dispatch']['inputs']['suite']['options']
+    job = value['jobs']['prepared-runtime-native']
+    assert "inputs.suite == '" + suite + "'" in job['if']
+    assert job['runs-on'] == 'ubuntu-24.04'
+    assert job['env']['CHECK_SUITE'] == '${{ inputs.suite }}'
+    assert "inputs.suite != '" + suite + "'" in value['jobs']['python']['if']
+    assert SUITES[suite] == (filename, [case])
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "RUNNER_ENVIRONMENT') == 'github-hosted'" in driver
+    assert driver.index("daemon != 'ea270c64") < driver.index("run(['docker', 'pull'")
+    assert suite not in [k for k in value['jobs'] if k != 'prepared-runtime-native']
+
+
+def test_isolation_candidate_is_stamped_once_and_copied_with_its_original_hash():
+    import ast
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "assert os.environ.get('CANDIDATE_REF') and source != ROOT" in driver
+    assert driver.index("'stage-source'") < driver.index("run(['uv', 'build'")
+    assert "hashlib.sha256(copied.read_bytes()).hexdigest() == digest" in driver
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
+    assert "selected['revision'] == contract['source']['sourceHead']" in probe
+    assert "archive.read(member) == (ROOT / member).read_bytes()" in probe
+    assert "runtime_input = public_manifest['composition']['runtimeInputSha256']" in probe
+    assert "expected_runtime_inputs=runtime_input" in probe
+    assert "consumer_updates.stage_candidate" in probe and "run=run" not in probe
+    assert "monkeypatch" not in probe
+    assert not any(isinstance(node, ast.Attribute) and node.attr == 'prefix'
+                   and isinstance(node.ctx, ast.Store) for node in ast.walk(ast.parse(probe)))
+
+
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):
     from native_cleanup_fixture import CheckoutGate
     from amplifier_web import environment_cleanup_execution as execution
