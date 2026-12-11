@@ -2412,7 +2412,8 @@ def test_permissions_history_selection_comes_from_actual_source(permissions_chec
     assert python['tests/test_approval_feedback.py::test_overlapping_approval_retries_share_delivery_and_settle_waiter'] == 5
     assert sum(value for name, value in python.items() if name.startswith('tests/test_conversation_stop_status.py::')) == 42
     assert python['tests/test_conversation_stop_status.py::test_identifiers_are_nonempty_bounded_strings'] == 18
-    assert sum(python.values()) == 73
+    assert python['tests/test_host_approvals.py::test_explicit_human_consent_marker_is_request_local'] == 1
+    assert sum(python.values()) == 74
     node = module.node_selection(ROOT)
     assert set(node) == set(module.NODE_TESTS)
     assert {name: len(names) for name, names in node.items()} == {

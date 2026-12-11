@@ -41,6 +41,15 @@ class Connection(SharedConnection):
             # Typed media has its existing independent 32 MB host allowance.
             max_result_bytes=34_000_000)
 
+    @property
+    def durable_source_binding(self):
+        principal = getattr(self, "_verified_account_identity", None)
+        if principal is None or self.config.get("auth") != "oauth" or not self.account_guard:
+            return super().durable_source_binding
+        from amplifier_module_tool_mcp.approval_binding import digest
+        from .smart_tools import configuration_key
+        return digest(["verified-account-v1", configuration_key(self.config), principal, self.protocol_version])
+
     async def _listen(self):
         # SDK readiness precedes the host's account check. Keep the shared
         # listener out of that check's way; its identity read uses the same

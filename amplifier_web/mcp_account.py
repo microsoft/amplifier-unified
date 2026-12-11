@@ -69,6 +69,9 @@ class Accounts:
         connection.account_resource_uri = uri
 
         async def verify(client=None):
+            # Clear before the awaited attestation. An earlier good principal
+            # cannot stand in for a failed or changed current authorization.
+            connection._verified_account_identity = None
             try:
                 if client is None:
                     result = await connection.request('read_resource', uri, timeout=15)
@@ -90,6 +93,7 @@ class Accounts:
                 raise AccountReviewRequired('The connected account changed. Review and explicitly accept it before reconnecting.')
             if not expected:
                 await self.manager._change(lambda _: row.update(accountBinding=copy.deepcopy(current)))
+            connection._verified_account_identity = identity(current)
             if connection.observation_active and expected and row.get('account', {}).get('status') == 'verified':
                 # The exact principal was just re-attested. A quiet check does
                 # not need a timestamp-only publication of the whole app state.

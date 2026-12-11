@@ -64,6 +64,30 @@ async def test_form_private_validation_then_one_exact_submission(manager):
         await manager.interactions.respond("one", "browser", {**data, "content": {"name": "different"}})
 
 
+@pytest.mark.parametrize("sent", [False, True])
+async def test_original_invocation_error_reports_only_observed_handoff(manager, sent):
+    from contextvars import ContextVar
+    from amplifier_module_tool_mcp.schema import SchemaValidationError
+    active = await scope(manager)
+    manager.service.clients.current = ContextVar("test-browser", default="browser")
+    async def invoke(*args, dispatch_status, **kwargs):
+        dispatch_status.started = sent
+        raise SchemaValidationError("PRIVATE-INPUT-or-URL-must-not-leak")
+    active.connection.invoke = invoke
+    with pytest.raises(AppError) as error:
+        await manager.interactions.invoke("one", active.connection, "echo", {}, timeout=5)
+    assert "PRIVATE" not in str(error.value)
+    if sent:
+        assert "unconfirmed" in str(error.value)
+        assert manager.operation("one").get("requestState") != "not_sent"
+    else:
+        assert "schema validation" in str(error.value)
+        assert error.value.code == "mcp_request_not_sent"
+        assert error.value.receipt == {"operationId": "one", "requestState": "not_sent"}
+        assert manager.operation("one")["requestState"] == "not_sent"
+    assert not manager.interactions.active
+
+
 async def test_form_validation_does_not_echo_private_values_or_consume_input(manager):
     active = await scope(manager)
     data = payload(active, content={"wrong": "NEVER ECHO"})
@@ -168,15 +192,23 @@ async def test_changed_module_source_refuses_private_url_and_response(manager):
     assert not active.responses
 
 
-async def test_timeout_category_is_preserved_without_private_exception_text(manager):
+@pytest.mark.parametrize("sent", [False, True])
+async def test_timeout_category_is_preserved_without_private_exception_text(manager, sent):
     active = await scope(manager)
-    active.connection.invoke = AsyncMock(side_effect=TimeoutError("PRIVATE-VALUE https://example.test/?secret=ABC"))
+    async def timeout(*args, dispatch_status, **kwargs):
+        dispatch_status.started = sent
+        raise TimeoutError("PRIVATE-VALUE https://example.test/?secret=ABC")
+    active.connection.invoke = AsyncMock(side_effect=timeout)
     # This fixture has no current-browser ContextVar; the operation already
     # owns the interaction. Ordinary invocation may bind without a browser.
     manager.service.clients = None
     with pytest.raises(AppError, match="timed out") as error:
         await manager.interactions.invoke("one", active.connection, "echo", {}, timeout=.01)
     assert "PRIVATE-VALUE" not in str(error.value) and "secret=ABC" not in str(error.value)
-    assert "outcome is unconfirmed" in str(error.value) and "not replayed" in str(error.value)
+    if sent:
+        assert "outcome is unconfirmed" in str(error.value) and "not replayed" in str(error.value)
+    else:
+        assert "not sent" in str(error.value)
+        assert error.value.receipt["requestState"] == "not_sent"
     active.connection.invoke.assert_awaited_once()
     assert "one" not in manager.interactions.active

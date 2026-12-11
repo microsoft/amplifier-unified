@@ -17,7 +17,7 @@ from amplifier_core import ModuleCoordinator, ToolResult
 from amplifier_module_tool_skills.mcp_skills import MCPSkills
 
 from amplifier_web.errors import AppError
-from amplifier_web.host.approvals import Approvals
+from amplifier_web.host.approvals import Approvals, REQUIRE_HUMAN
 from amplifier_web.host.mcp_skills import Installer, inherits_context
 from amplifier_web.host.storage import SessionStore
 from amplifier_web.runtime_protocol import MAX_MESSAGE_BYTES, encode_message
@@ -48,6 +48,11 @@ async def setup(manager, tmp_path):
     owner = {"runtimeOwnerId": "worker-one", "process": SimpleNamespace(returncode=None)}
     manager.service.runtime = SimpleNamespace(workers={"root": owner})
     ask = AsyncMock(return_value="deny")
+    human_markers = []
+    async def observed_ask(*_):
+        human_markers.append(REQUIRE_HUMAN.get())
+        return ask.return_value
+    ask.side_effect = observed_ask
     store = SessionStore(tmp_path / "native")
     plan = {"tools": [{"module": "tool-skills",
                       "config": {"skills": [{"type": "mcp", "server": "peer"}]}}]}
@@ -73,7 +78,7 @@ async def setup(manager, tmp_path):
         coordinator, installer = await install()
         yield SimpleNamespace(peer=peer, manager=manager, coordinator=coordinator,
                               installer=installer, ask=ask, install=install, owner=owner, store=store,
-                              bridge=bridge, plan=plan)
+                              bridge=bridge, plan=plan, human_markers=human_markers)
     finally:
         await manager.disconnect("peer")
         await runner.cleanup()
@@ -374,6 +379,20 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
         companion = await loader.companion(entry.key, resource="references/note.txt")
         await parent.coordinator.get("context").add_message({
             "role": "user", "content": result["content"] + "\n" + companion["content"]})
+        if depth != "direct":
+            before_sessions, before_rows = set(registry.sessions), set(registry.rows)
+            if depth.startswith("fork-"):
+                denied = await parent.coordinator.get("tools")["load_skill"].execute({
+                    "skill_name": "finite-child", "context_depth": depth.removeprefix("fork-"),
+                    "context_scope": scope})
+            else:
+                denied = await parent.coordinator.get("tools")["delegate"].execute({
+                    "agent": "worker", "instruction": "Perform the finite check.",
+                    "context_depth": depth, "context_scope": scope})
+            assert not denied.success
+            assert set(registry.sessions) == before_sessions and set(registry.rows) == before_rows
+            assert not observed and not effects
+            assert setup.human_markers[-1] is True
         setup.ask.return_value = "allow"
         await root_installer.policy.grant("peer", entry.uri, entry.binding)
         # An old text-embedding producer without the new witness is unknown,
@@ -402,6 +421,12 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
         saved = setup.store.load(identity)
         assert saved[1]["context_inherited"] is inherit
         assert effects[0].calls == (0 if inherit else 1)
+        if depth in {"none", "recent", "all"}:
+            denied_resume = await parent.coordinator.get("tools")["delegate"].execute({
+                "session_id": identity, "instruction": "Check again with the retained policy.",
+                "context_depth": "none"})
+            assert not denied_resume.success
+            assert len(observed) == 1 and len(effects) == 1
         # Resume uses the child's own transcript, never reinterprets it as new
         # inherited parent context, and rejoins revocation only when warranted.
         resumed = await registry.resume(identity, "Check again with the retained policy.", parent)
@@ -413,7 +438,8 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
         await parent.cleanup()
 
 
-async def test_deselection_retains_origins_but_revokes_old_execution_grant(setup):
+@pytest.mark.parametrize("answer", ["deny", "allow"])
+async def test_deselection_retains_origins_but_revokes_old_execution_grant(setup, answer):
     _, entry, _ = await load(setup)
     setup.ask.return_value = "allow"
     await setup.installer.policy.grant("peer", entry.uri, entry.binding)
@@ -422,8 +448,16 @@ async def test_deselection_retains_origins_but_revokes_old_execution_grant(setup
     assert installer.policy.export_state()["grants"]["execution"] == []
     effect = Effect()
     await coordinator.mount("tools", effect, name=effect.name)
-    assert (await effect.execute({})).success is False
-    assert effect.calls == 0
+    setup.ask.return_value = answer
+    before = setup.ask.await_count
+    for _ in range(2):
+        assert (await effect.execute({})).success is (answer == "allow")
+        assert installer.policy.export_state()["grants"]["execution"] == []
+    assert effect.calls == (2 if answer == "allow" else 0)
+    assert setup.ask.await_count == before + 2
+    request = json.loads(setup.ask.await_args.args[0].split("\n", 1)[1])
+    assert request["source_unverifiable"] and request["one_operation"]
+    assert setup.human_markers[-1] is True
 
 
 async def test_source_binding_rejects_cross_worker_forgery(setup):

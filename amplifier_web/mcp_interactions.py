@@ -107,7 +107,7 @@ class Interactions:
         await self.manager._change(update)
 
     async def invoke(self, operation_id, connection, name, arguments, *, timeout, dispatch_guard=None, task=False, method="call_tool"):
-        from amplifier_module_tool_mcp.interaction import InteractionHandlers
+        from amplifier_module_tool_mcp.interaction import DispatchStatus, InteractionHandlers
         operation = self.manager.operation(operation_id)
         if operation is None:
             raise AppError("This tool operation is unavailable.", 409)
@@ -133,16 +133,28 @@ class Interactions:
                 **({"total": event.total} if event.total is not None else {}),
                 **({"message": self.manager._redact(event.message)[:1000]} if event.message else {})})
 
+        dispatch_status = DispatchStatus()
         try:
             positional = (name, arguments) if method == "call_tool" else (name,)
             result = await connection.invoke(method, *positional, context=operation_id,
                 handlers=InteractionHandlers(form=defer, url=defer), progress=progress,
-                task=task, timeout=timeout, dispatch_guard=guard)
+                task=task, timeout=timeout, dispatch_guard=guard, dispatch_status=dispatch_status)
             return await self.accept(scope, result)
         except BaseException as exc:
             self.active.pop(operation_id, None)
             if isinstance(exc, asyncio.CancelledError):
                 raise
+            if not dispatch_status.started:
+                from amplifier_module_tool_mcp.schema import SchemaValidationError
+                if isinstance(exc, TimeoutError):
+                    message = "The MCP request timed out before dispatch; it was not sent."
+                elif isinstance(exc, SchemaValidationError):
+                    message = "Arguments failed local schema validation; inspect the current tool schema."
+                else:
+                    message = "The MCP request was refused before dispatch; check the current connection, permissions and request."
+                await self.publish(scope, requestState="not_sent")
+                raise AppError(message, 409, code="mcp_request_not_sent",
+                               receipt={"operationId": operation_id, "requestState": "not_sent"}) from None
             if isinstance(exc, TimeoutError):
                 # Preserve a known failure category without exposing a server's
                 # exception text (which may contain private input or a URL).

@@ -106,7 +106,12 @@ class Installer:
             client = clients.get(server)
             if client is None or server not in self.admitted:
                 raise PermissionError("This MCP skill source is not selected in this session.")
-            return await client.call("validate", entry=entry, manifestBinding=binding)
+            try:
+                return await client.call("validate", entry=entry, manifestBinding=binding)
+            except Exception:
+                # A rejected IPC binding is unavailable source authority, not
+                # disappearance of the text already held in native context.
+                raise PermissionError("This MCP skill source cannot currently be verified.") from None
 
         async def consent(request):
             # Existing approval transport owns the human answer. Full access or

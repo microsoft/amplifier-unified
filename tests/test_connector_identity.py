@@ -153,11 +153,16 @@ async def test_verified_account_reconnect_refresh_and_restart(manager, remote):
     assert row['account']['status'] == 'verified'
     assert row['account']['subject'] == 'fixture-user'
     assert row['account']['provenance']['kind'] == 'authenticated-connector-resource'
+    original = manager.connections['remote']
+    live_binding = original.source_binding
+    durable_binding = original.durable_source_binding
     await manager.call_tool('remote', 'read_record', {'key':'first'})
     store = next((manager.root / 'credentials').glob('*.json'))
     saved = json.loads(store.read_text()); saved['expiresAt'] = 1; store.write_text(json.dumps(saved))
     await manager.connect('remote', reconnect=True)
     assert remote.provider.refreshes == 1 and row['account']['subject'] == 'fixture-user'
+    assert manager.connections['remote'].source_binding != live_binding
+    assert manager.connections['remote'].durable_source_binding == durable_binding
     old = copy.deepcopy(manager.service.state)
     await manager.close()
     restarted = SmartToolsManager(Service(manager.service.data_dir, old))
@@ -166,6 +171,7 @@ async def test_verified_account_reconnect_refresh_and_restart(manager, remote):
         assert not restarted.connections and remote.calls == 1
         await restarted.connect('remote')
         assert restarted._server('remote')['account']['subject'] == 'fixture-user'
+        assert restarted.connections['remote'].durable_source_binding == durable_binding
         assert remote.calls == 1 and remote.provider.exchanges == 1
         await restarted.execute('smartTools.authForget', {'id':'remote'})
         assert restarted._server('remote')['account']['status'] == 'unconfirmed'

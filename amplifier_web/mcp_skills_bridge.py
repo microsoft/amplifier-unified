@@ -57,7 +57,8 @@ class SkillsBridge:
 
     @staticmethod
     def source_binding(bound):
-        return hashlib.sha256(json.dumps([bound["server"], bound["configuration"], bound["account"], bound["source"]],
+        return hashlib.sha256(json.dumps([bound["server"], bound["configuration"], bound["account"],
+                                         bound.get("durableSource", bound["source"])],
                                          sort_keys=True).encode()).hexdigest()
 
     def remember(self, token, parsed):
@@ -105,7 +106,8 @@ class SkillsBridge:
                 self.bindings[token] = {"session": session_id, "native": native, "owner": owner,
                     "server": identity, "configuration": configuration_key(row), "account": account(row),
                     "connection": connection, "connectionSession": connection.session,
-                    "generation": secrets.token_urlsafe(24), "source": connection.source_binding}
+                    "generation": secrets.token_urlsafe(24), "source": connection.source_binding,
+                    "durableSource": getattr(connection, "durable_source_binding", connection.source_binding)}
                 result[identity] = {"supported": True, "binding": token,
                     "origin": row.get("url") or "stdio:" + identity}
             return result
