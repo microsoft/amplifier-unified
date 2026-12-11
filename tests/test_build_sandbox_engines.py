@@ -159,6 +159,7 @@ def application_preparation(tmp_path, monkeypatch, *, target='linux-aarch64', se
     selection, cache, sources, source, archive = source_fixture(tmp_path)
     selection.update(schemaVersion=1, kind='amplifier-included-sandbox-engines',
                      targets=['linux-aarch64', 'linux-x86_64', 'darwin-aarch64', 'darwin-x86_64'])
+    selection['sources'][0]['platforms'] = [target.split('-')[0]]
     original = engines.json_bytes(selection)
     selected_path = tmp_path / 'selection.json'
     selected_path.write_bytes(original)
@@ -250,6 +251,50 @@ def test_original_cached_archives_use_existing_verifier_then_safe_extraction(tmp
     assert changed.read_text() == 'changed'  # Retained source is never silently overwritten.
     with pytest.raises(ValueError, match='content differs'):
         engines.verify_sources(selection, args.cache, args.sources, args.target)
+
+
+@pytest.mark.parametrize('refused', [False, True])
+def test_mac_source_download_retains_default_trust_and_exact_failure_context(tmp_path, monkeypatch, refused):
+    import ssl
+    import certifi
+    import package_consumer_host
+    monkeypatch.setenv('SSL_CERT_FILE', certifi.where())
+    args, selection, bound = application_preparation(tmp_path, monkeypatch, target='darwin-aarch64')
+    args.macos_deployment_target = '15.0'
+    archive = args.cache / selection['sources'][0]['archive']
+    original = archive.read_bytes()
+    archive.unlink()
+    support = package_consumer_host.python_support()
+    monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
+    calls = []
+
+    def fetch(request, *, timeout):
+        assert timeout == 120
+        calls.append(request.full_url)
+        if refused:
+            raise ssl.SSLCertVerificationError('test issuer is unavailable')
+        return io.BytesIO(original)
+
+    monkeypatch.setattr(support.urllib.request, 'urlopen', fetch)
+    if refused:
+        with pytest.raises(ssl.SSLCertVerificationError, match='test issuer'):
+            engines.prepare_application(args)
+        assert not archive.exists() and list(args.cache.iterdir()) == []
+    else:
+        assert engines.prepare_application(args)
+        assert archive.read_bytes() == original
+        assert engines.verify_sources(selection, args.cache, args.sources, args.target)
+    row = selection['sources'][0]
+    assert bound == ['a' * 40] and calls == [row['url']]
+    result = json.loads(args.preparation_receipt.read_bytes())
+    assert result['tls']['checkHostname'] and result['tls']['verifyMode'] == ssl.CERT_REQUIRED
+    assert result['tls']['certificates']['x509_ca'] > 0 and result['tls']['bundledCafile']
+    if refused:
+        assert result['status'] == 'failed'
+        assert result['acquisition'] == {'stage': 'download', 'source': row['name'], 'url': row['url']}
+        assert result['failure']['type'] == 'SSLCertVerificationError'
+    else:
+        assert result['status'] == 'prepared' and 'acquisition' not in result
 
 
 @pytest.mark.parametrize('case', ['parent', 'absolute', 'escaping-link', 'wrong-omission', 'exact-omission'])

@@ -459,6 +459,13 @@ jobs:
         run: |
           producer_python="$(python -c 'import sys; print(sys.executable)')"
           uv pip install --python "$producer_python" 'packaging==25.0'
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Initialize this CPython's normal CA file using its own installer.
+            # Pin certifi first; the installer must not fetch or upgrade it again.
+            uv pip install --python "$producer_python" 'certifi==2026.10.19'
+            certificate_command="$("$producer_python" -c 'import sys; print(f"/Applications/Python {sys.version_info.major}.{sys.version_info.minor}/Install Certificates.command")')"
+            PIP_NO_INDEX=1 sh -e "$certificate_command"
+          fi
           if [[ "$RUNNER_OS" != Windows ]]; then
             # QEMU's offline tooling needs these in its parent interpreter.
             # Reuse the versions from the qualified Linux engine producer.
