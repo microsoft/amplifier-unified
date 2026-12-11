@@ -141,6 +141,38 @@ async def test_catalog_metadata_cannot_survive_connection_replacement(setup):
         await old_client.skills_source()
 
 
+async def test_ui_discovery_and_native_manifest_lookup_share_durable_identity(setup, monkeypatch):
+    from contextvars import ContextVar
+    connection = setup.manager.connections["peer"]
+    # Isolate the bridge mapping from account attestation (separately exercised
+    # through the real OAuth fixture). Actual shared Skills list wire is retained.
+    monkeypatch.setattr(type(connection), "durable_source_binding", property(lambda _: "verified-account-A"))
+    setup.manager.service.clients = SimpleNamespace(current=ContextVar("ui-client", default="browser"))
+    setup.manager.service.state["selectedSessionId"] = "root"
+    setup.manager.service.runtime.control = AsyncMock(return_value={"plan": setup.plan, "policy": {}})
+    observed = await setup.manager.skills_bridge.ui("skillsDiscover", {"sessionId": "root", "id": "peer"}, "ui")
+    assert len(observed["entries"]) == 1
+    coordinator, _ = await setup.install("new-mounted")
+    client = coordinator.get_capability("mcp.skills_clients")["peer"]
+    entry = observed["entries"][0]
+    identity = await client.skills_source()
+    assert await client.call("validate", entry=entry["_manifest"], manifestBinding=entry["manifestBinding"]) == identity["binding"]
+
+
+async def test_unavailable_attestation_marks_only_source_unsupported(setup, monkeypatch):
+    connection = setup.manager.connections["peer"]
+    def unavailable(_):
+        raise ValueError("synthetic unavailable attestation")
+    monkeypatch.setattr(type(connection), "durable_source_binding", property(unavailable))
+    coordinator, installer = await setup.install("unavailable-source")
+    assert installer.policy is not None
+    client = coordinator.get_capability("mcp.skills_clients")["peer"]
+    assert not client.skills_supported
+    with pytest.raises(ValueError, match="Connect this configured server"):
+        await client.skills_list()
+    setup.ask.assert_not_awaited()
+
+
 async def load(setup):
     loader = MCPSkills(["peer"], setup.coordinator.get_capability)
     await loader.discover()

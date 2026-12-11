@@ -112,12 +112,25 @@ class SkillsBridge:
                 if not connection or not connection.skills_supported:
                     result[identity] = {"supported": False}
                     continue
+                try:
+                    source = connection.source_binding
+                    durable = getattr(connection, "durable_source_binding", source)
+                    if row.get("auth") == "oauth" and not connection.account_checked.is_set():
+                        raise ValueError("Initial account check is not settled")
+                    if row.get("accountBinding") and row.get("account", {}).get("status") != "verified":
+                        raise ValueError("Current account needs review")
+                except Exception:
+                    # One unavailable source cannot prevent an ordinary worker
+                    # mounting. Reads and saved-origin enforcement still fail
+                    # closed until the source is explicitly ready again.
+                    result[identity] = {"supported": False}
+                    continue
                 token = secrets.token_urlsafe(24)
                 self.bindings[token] = {"session": session_id, "native": native, "owner": owner,
                     "server": identity, "configuration": configuration_key(row), "account": account(row),
                     "connection": connection, "connectionSession": connection.session,
-                    "generation": secrets.token_urlsafe(24), "source": connection.source_binding,
-                    "durableSource": getattr(connection, "durable_source_binding", connection.source_binding)}
+                    "generation": secrets.token_urlsafe(24), "source": source,
+                    "durableSource": durable}
                 result[identity] = {"supported": True, "binding": token,
                     "origin": row.get("url") or "stdio:" + identity}
             return result
@@ -267,7 +280,8 @@ class SkillsBridge:
             bound = {"server": identity, "connection": connection,
                      "connectionSession": connection.session,
                      "configuration": configuration_key(server), "account": account(server),
-                     "source": connection.source_binding}
+                     "source": connection.source_binding,
+                     "durableSource": getattr(connection, "durable_source_binding", connection.source_binding)}
             result = await connection.skills_list(cursor=args.get("cursor"), dispatch_guard=lambda: self.guard(bound))
             self.guard(bound)
             from amplifier_module_tool_skills.mcp_skills import parse_entry
