@@ -676,6 +676,7 @@ def test_native_path_probe_refuses_nonhosted_execution_before_subprocess(tmp_pat
 @pytest.mark.parametrize('arguments', [
     ['--native-inputs', '{}', '--compiler', 'must-not-run.exe'],
     ['--native-inputs', '{}', '--output', 'must-not-be-created'],
+    ['--native-inputs', '{}', '--complete-host', 'must-not-be-read.json'],
     [],
 ])
 def test_native_path_probe_cli_cannot_mix_observation_with_composition(tmp_path, arguments):
@@ -754,6 +755,231 @@ def test_native_inno_workflow_limits_cross_repository_token_to_explicit_manual_c
     assert 'GH_TOKEN' not in job.get('env', {}) and 'GH_TOKEN' not in workflow.get('env', {})
     assert steps[0]['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.native_inputs }}'
     assert '${{ inputs.native_inputs }}' not in steps[0]['run']
+
+
+def complete_native_originals(tmp_path, target='windows-x86_64'):
+    selection, _, client, github = native_originals(tmp_path, target)
+    selection.pop('bootstrap')
+    selection['client']['transportSha256'] = 'f' * 64
+    github.metadata[12]['digest'] = 'sha256:' + 'f' * 64
+    runtime = client / 'MicrosoftEdgeWebview2Setup.exe'
+    architecture = 'X64' if target == 'windows-x86_64' else 'ARM64'
+    selection['webview2'] = {
+        'downloadUrl': 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/'
+                       f'c9f98371-ad68-4ab8-b2d1-35c992a924bd/MicrosoftEdgeWebView2RuntimeInstaller{architecture}.exe',
+        'sha256': shared.digest(runtime), 'bytes': runtime.stat().st_size}
+    return selection, runtime.read_bytes(), github
+
+
+def offline_webview_boundaries(monkeypatch, fixture, selected, raw, *, signature='Valid',
+                               publisher='CN=Microsoft Corporation, O=Microsoft Corporation, C=US', redirect=False):
+    from io import BytesIO
+    calls = []
+    def download(url, *, timeout):
+        assert url == selected['downloadUrl'] and timeout == 60
+        calls.append('download')
+        response = BytesIO(raw)
+        response.geturl = lambda: url + '?changed' if redirect else url
+        return response
+    def verify(command, **kwargs):
+        assert command[:4] == ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command']
+        assert 'Get-AuthenticodeSignature -LiteralPath $env:AMPLIFIER_WEBVIEW_INPUT' in command[4]
+        assert kwargs['check'] and kwargs['timeout'] == 60
+        assert not {'GH_TOKEN', 'GITHUB_TOKEN'} & kwargs['env'].keys()
+        assert Path(kwargs['env']['AMPLIFIER_WEBVIEW_INPUT']).read_bytes() == raw
+        calls.append('signature')
+        return SimpleNamespace(stdout=json.dumps({'signature': signature, 'publisher': publisher}))
+    monkeypatch.setattr(fixture, 'urlopen', download)
+    monkeypatch.setattr(fixture.subprocess, 'run', verify)
+    return calls
+
+
+@pytest.mark.parametrize('target', ['windows-x86_64', 'windows-aarch64'])
+def test_complete_native_acquisition_uses_one_original_and_verified_standalone_runtime(tmp_path, monkeypatch, target):
+    fixture = inno_fixture()
+    selection, raw, github = complete_native_originals(tmp_path, target)
+    monkeypatch.setenv('GH_TOKEN', 'private-original-read-token')
+    calls = offline_webview_boundaries(monkeypatch, fixture, selection['webview2'], raw)
+    actual, archive, bootstrap, arguments, origins = fixture.native_inputs(
+        json.dumps(selection), tmp_path / 'acquired', github=github, complete=True)
+    assert (actual, archive, bootstrap) == (target, None, None)
+    assert len(github.downloads) == 1
+    assert github.downloads[0][0] == 'bkrabach/amplifier-client-windows'
+    assert calls == ['download', 'signature']
+    assert origins['client']['transportSha256'] == selection['client']['transportSha256']
+    runtime = json.loads(arguments['prerequisite_manifest'].read_bytes())
+    assert runtime['product'] == 'microsoft-edge-webview2-standalone'
+    assert runtime['target'] == target and runtime['url'] == inno.WEBVIEW_OFFLINE_URLS[target]
+    assert runtime['sha256'] == selection['webview2']['sha256']
+    assert origins['webview2'] == {**runtime, 'downloadUrl': selection['webview2']['downloadUrl']}
+    assert arguments['prerequisite'].read_bytes() == raw
+
+
+@pytest.mark.parametrize('changed', ['missing-transport', 'metadata-transport', 'download-transport',
+                                    'webview-url', 'webview-target', 'webview-size'])
+def test_complete_native_acquisition_refuses_unbound_inputs(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, _, github = complete_native_originals(tmp_path)
+    if changed == 'missing-transport': selection['client'].pop('transportSha256')
+    elif changed == 'metadata-transport': github.metadata[12]['digest'] = 'sha256:' + 'e' * 64
+    elif changed == 'download-transport':
+        selection['client']['transportSha256'] = 'e' * 64
+        github.metadata[12]['digest'] = 'sha256:' + 'e' * 64
+    elif changed == 'webview-url': selection['webview2']['downloadUrl'] = 'https://example.com/untrusted.exe'
+    elif changed == 'webview-target':
+        selection['webview2']['downloadUrl'] = selection['webview2']['downloadUrl'].replace('X64', 'ARM64')
+    else: selection['webview2']['bytes'] = True
+    monkeypatch.setattr(fixture, 'offline_webview', lambda *a: pytest.fail('No prerequisite after original refusal'))
+    with pytest.raises(ValueError):
+        fixture.native_inputs(json.dumps(selection), tmp_path / 'acquired', github=github, complete=True)
+    assert len(github.downloads) == (1 if changed == 'download-transport' else 0)
+
+
+@pytest.mark.parametrize('changed', ['hash', 'short', 'oversize', 'redirect', 'signature', 'publisher'])
+def test_complete_webview_refuses_bytes_or_signer_before_composition(tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    selection, raw, _ = complete_native_originals(tmp_path)
+    if changed == 'hash': selection['webview2']['sha256'] = '0' * 64
+    elif changed == 'short': raw = raw[:-1]
+    elif changed == 'oversize': raw += b'changed'
+    work = tmp_path / 'offline'; work.mkdir()
+    calls = offline_webview_boundaries(monkeypatch, fixture, selection['webview2'], raw,
+        signature='UnknownError' if changed == 'signature' else 'Valid',
+        publisher='O=Other Corporation' if changed == 'publisher' else 'O=Microsoft Corporation',
+        redirect=changed == 'redirect')
+    with pytest.raises(ValueError):
+        fixture.offline_webview(selection['webview2'], work, selection['target'])
+    assert calls == (['download', 'signature'] if changed in {'signature', 'publisher'} else ['download'])
+    assert not (work / 'webview2-standalone.json').exists()
+
+
+@pytest.mark.parametrize('changed', [None, 'host-bytes', 'host-manifest', 'host-target'])
+def test_complete_inno_job_composes_same_job_host_and_retains_bound_original(complete_windows, tmp_path, monkeypatch, changed):
+    fixture = inno_fixture()
+    args = complete_windows
+    selected, raw, github = complete_native_originals(tmp_path / 'originals')
+    calls = offline_webview_boundaries(monkeypatch, fixture, selected['webview2'], raw)
+    acquire = fixture.native_inputs
+    monkeypatch.setattr(fixture, 'native_inputs', lambda text, work, **kw: acquire(text, work, github=github, **kw))
+    monkeypatch.setattr(fixture, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    monkeypatch.setenv('RUNNER_ENVIRONMENT', 'github-hosted')
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    monkeypatch.setenv('GH_TOKEN', 'original-reader-token')
+    monkeypatch.setattr(fixture.subprocess, 'check_output', lambda *a, **k: 'c' * 40)
+    compiler = tmp_path / 'iscc.exe'; compiler.write_bytes(b'MZ compiler')
+    candidate = {'archive': str(args['host_archive']), 'sha256': args['host_archive_sha256'],
+                 'manifestSha256': args['host_manifest_sha256'], 'version': '2.0.0',
+                 'source': 'd' * 40, 'target': args['target']}
+    if changed == 'host-bytes': args['host_archive'].write_bytes(b'changed original')
+    elif changed == 'host-manifest': candidate['manifestSha256'] = '0' * 64
+    elif changed == 'host-target': candidate['target'] = 'windows-aarch64'
+    host_receipt = tmp_path / 'candidate.json'; host_receipt.write_text(json.dumps(candidate))
+    original_bytes = args['host_archive'].read_bytes()
+    def compile(**kwargs):
+        # The whole archive and native inventory pass the real composer. Only
+        # native compiler execution is substituted on this portable host.
+        result = inno.compose(**{**kwargs, 'compiler': None})
+        assert 'GH_TOKEN' not in fixture.os.environ
+        assert kwargs['host_archive'] == args['host_archive']
+        calls.append('compiler')
+        exe = Path(kwargs['output']) / f"AmplifierSetup-{result['version']}-{result['target']}.exe"
+        exe.write_bytes(b'MZ original complete installer')
+        return {**result, 'compiled': True, 'file': str(exe), 'sha256': shared.digest(exe)}
+    monkeypatch.setattr(fixture, 'compose', compile)
+    receipt, output = tmp_path / 'complete-result.json', tmp_path / 'retained-complete'
+    if changed:
+        with pytest.raises(ValueError):
+            fixture.run(compiler, receipt, output, native=json.dumps(selected), complete_host=host_receipt)
+        assert 'compiler' not in calls and not output.exists()
+        assert json.loads(receipt.read_bytes())['ok'] is False
+    else:
+        result = fixture.run(compiler, receipt, output, native=json.dumps(selected), complete_host=host_receipt)
+        assert result['ok'] and calls == ['download', 'signature', 'compiler']
+        assert len(github.downloads) == 1 and len(result['compiled']) == 1
+        compiled = json.loads((output / 'windows-x86_64-receipt.json').read_bytes())
+        expected_host = {key: value for key, value in candidate.items() if key != 'archive'}
+        assert compiled['kind'] == 'windows-inno-complete-installer' and compiled['host'] == expected_host
+        assert compiled['includesApplication'] is True and compiled['nativeInstallQualified'] is False
+        assert compiled['source'] == result['source'] == 'c' * 40
+        assert compiled['desktop']['source'] == selected['client']['source']
+        assert compiled['webview2']['product'] == 'microsoft-edge-webview2-standalone'
+        assert result['hostCandidate'] == {'sha256': shared.digest(host_receipt), 'host': expected_host}
+        bootstrap = json.loads((output / 'bootstrap-receipt.json').read_bytes())
+        assert shared.digest(output / 'amplifier-unified-bootstrap.pyz') == bootstrap['sha256']
+        assert bootstrap['source'] == compiled['source'] and bootstrap['version'] == compiled['version']
+        assert result['setupExecuted'] is result['nativeInstallQualified'] is False
+        assert not list(tmp_path.glob('amplifier-inno-*'))
+    assert args['host_archive'].read_bytes() == original_bytes
+
+
+def test_complete_inno_workflow_is_explicit_after_sealed_proof_and_retains_originals():
+    workflow = yaml.load((shared.ROOT / '.github/workflows/consumer-host-candidates.yml').read_text(), Loader=yaml.BaseLoader)
+    for event in ('workflow_dispatch', 'workflow_call'):
+        assert workflow['on'][event]['inputs']['windows_native_inputs']['type'] == 'string'
+    job = workflow['jobs']['native']
+    steps = job['steps']
+    complete = next(step for step in steps if step.get('name') == 'Compose the complete Inno installer from the qualified local host')
+    sealed = next(step for step in steps if step.get('name') == 'Check the sealed Windows Work worker without installing a service')
+    compiler = next(step for step in steps if step.get('name') == 'Check the complete installer compiler before preparing its host')
+    build = next(step for step in steps if step.get('name') == 'Materialize native wheels and seal the complete payload')
+    assert steps.index(compiler) < steps.index(build) < steps.index(sealed) < steps.index(complete)
+    assert complete['if'] == "startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''"
+    assert complete['timeout-minutes'] == '25'
+    assert complete['env']['INNO_NATIVE_INPUTS'] == '${{ inputs.windows_native_inputs }}'
+    assert complete['env']['GH_TOKEN'] == '${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}'
+    assert 'GH_TOKEN' not in job.get('env', {})
+    assert '--complete-host (Join-Path $root \'candidate.json\')' in complete['run']
+    assert '${{ inputs.windows_native_inputs }}' not in complete['run']
+    assert 'consumer_inno_compile.py' in complete['run'] and 'pip' not in complete['run']
+    retained = next(step for step in steps if step.get('name') == 'Retain exact candidate assets and finite producer evidence')
+    assert retained['if'] == 'always()'
+    assert '${{ runner.temp }}/native-consumer/complete-installer\n' in retained['with']['path']
+    assert '${{ runner.temp }}/native-consumer/complete-installer-result.json\n' in retained['with']['path']
+
+
+@pytest.mark.parametrize('target,native_target,accepted', [
+    ('windows-x86_64', 'windows-x86_64', True), ('windows-aarch64', 'windows-aarch64', True),
+    ('all', 'windows-x86_64', False), ('linux-x86_64', 'windows-x86_64', False),
+    ('windows-x86_64', 'windows-aarch64', False),
+])
+def test_complete_inno_workflow_refuses_ambiguous_selection_before_jobs(tmp_path, target, native_target, accepted):
+    import os
+    workflow = yaml.load((shared.ROOT / '.github/workflows/consumer-host-candidates.yml').read_text(), Loader=yaml.BaseLoader)
+    command = workflow['jobs']['select-targets']['steps'][0]['run']
+    script = command.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+    output = tmp_path / 'selected'
+    result = subprocess.run([sys.executable, '-I', '-S', '-c', script], capture_output=True,
+        env={**os.environ, 'SELECTED_TARGET': target, 'GITHUB_OUTPUT': str(output),
+             'WINDOWS_NATIVE_INPUTS': json.dumps({'target': native_target})})
+    assert (result.returncode == 0) is accepted
+    assert output.exists() is accepted
+    if accepted:
+        matrix = json.loads(output.read_text().splitlines()[0].split('=', 1)[1])
+        assert [row['target'] for row in matrix['include']] == [target]
+
+
+@pytest.mark.parametrize('changed', ['host', 'kind', 'application', 'native-target', 'online-runtime'])
+def test_complete_retention_rejects_receipt_that_loses_input_binding(complete_windows, monkeypatch, changed):
+    fixture = inno_fixture()
+    args = complete_windows
+    compiled = inno.compose(**args)
+    executable = args['output'] / 'AmplifierSetup-2.0.0-windows-x86_64.exe'
+    executable.write_bytes(b'MZ compiled original')
+    compiled.update(compiled=True, file=str(executable), sha256=shared.digest(executable))
+    host = dict(compiled['host'])
+    if changed == 'host': compiled['host']['source'] = 'e' * 40
+    elif changed == 'kind': compiled['kind'] = 'windows-inno-online-bootstrap'
+    elif changed == 'application': compiled['includesApplication'] = False
+    elif changed == 'native-target': compiled['desktop']['target'] = 'windows-aarch64'
+    else: compiled['webview2']['product'] = 'microsoft-edge-webview2-bootstrapper'
+    bootstrap = {**shared.bootstrap(args['archive'], args['archive_sha256']), 'sha256': args['archive_sha256']}
+    archive = args['output'].parent / 'amplifier-unified-bootstrap.pyz'
+    shutil.copyfile(args['archive'], archive)
+    output = args['output'].parent / 'must-not-retain'
+    with pytest.raises(ValueError):
+        fixture.retain_originals(output, archive, bootstrap, compiled, host=host)
+    assert not output.exists()
 
 
 def test_native_path_workflow_keeps_manual_probe_out_of_build_install_and_secret_lanes():

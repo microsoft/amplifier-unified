@@ -49,6 +49,10 @@ on:
         description: Optional original windows-local-dependencies artifact for hash-matched wheel reuse
         type: string
         required: false
+      windows_native_inputs:
+        description: Optional exact native client original and offline WebView2 selection JSON for a complete Inno installer
+        type: string
+        required: false
   workflow_call:
     inputs:
       source:
@@ -84,6 +88,12 @@ on:
       windows_wheel_cache_run_id:
         type: string
         default: ''
+      windows_native_inputs:
+        type: string
+        default: ''
+    secrets:
+      CONSUMER_ARTIFACTS_READ_TOKEN:
+        required: false
 
 # This reuses the ordinary release's wheel and host dependency selection. It
 # produces candidates only: native consumer acceptance and signed publication
@@ -106,6 +116,7 @@ jobs:
       - id: select
         env:
           SELECTED_TARGET: ${{ inputs.target || 'all' }}
+          WINDOWS_NATIVE_INPUTS: ${{ inputs.windows_native_inputs }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -118,6 +129,10 @@ jobs:
               {'target': 'windows-aarch64', 'runner': 'windows-11-arm', 'architecture': 'arm64'},
           ]
           selected = os.environ['SELECTED_TARGET']
+          native = os.environ.get('WINDOWS_NATIVE_INPUTS', '')
+          if native and (selected not in {'windows-x86_64', 'windows-aarch64'}
+                         or json.loads(native).get('target') != selected):
+              raise SystemExit('Complete Inno composition requires one matching explicit Windows target')
           rows = [row for row in rows if selected == 'all' or row['target'] == selected]
           if not rows:
               raise SystemExit('Select a supported native target')
@@ -317,6 +332,12 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: false
+      - name: Check the complete installer compiler before preparing its host
+        if: startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The hosted runner has no Inno Setup compiler.' }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-distributions
@@ -521,6 +542,19 @@ jobs:
           }
           & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --archive $candidate.archive --archive-sha256 $candidate.sha256 --output (Join-Path $root 'first-chat') @configuration
           if ($LASTEXITCODE -ne 0) { throw 'Sealed Windows worker or owned firewall cleanup failed; inspect original evidence.' }
+      - name: Compose the complete Inno installer from the qualified local host
+        if: startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          INNO_NATIVE_INPUTS: ${{ inputs.windows_native_inputs }}
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --complete-host (Join-Path $root 'candidate.json') --native-inputs "$env:INNO_NATIVE_INPUTS" --receipt (Join-Path $root 'complete-installer-result.json') --output (Join-Path $root 'complete-installer')
+          if ($LASTEXITCODE -ne 0) { throw 'Complete Inno composition failed; preserve its original inputs and receipt.' }
       - name: Exercise native Windows installation and owned scheduled host
         if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance
         shell: pwsh
@@ -621,6 +655,8 @@ jobs:
             ${{ runner.temp }}/native-consumer/archive
             ${{ runner.temp }}/native-consumer/composition
             ${{ runner.temp }}/native-consumer/windows-setup
+            ${{ runner.temp }}/native-consumer/complete-installer
+            ${{ runner.temp }}/native-consumer/complete-installer-result.json
             ${{ runner.temp }}/native-consumer/producer-scripts
             ${{ runner.temp }}/native-consumer/producer-scripts.json
             ${{ runner.temp }}/native-consumer/defender-readiness.json
