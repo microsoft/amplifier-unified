@@ -349,7 +349,7 @@ class Github:
         return {'repository': UNIFIED, 'source': chosen['source'], 'files': files}
 
     def json(self, endpoint):
-        return json.loads(subprocess.check_output(['gh', 'api', endpoint], text=True))
+        return json.loads(subprocess.check_output(['gh', 'api', endpoint]))
 
     def artifact(self, repository, chosen, *, workflows, name, destination):
         base = f'repos/{repository}/actions'
