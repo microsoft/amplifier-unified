@@ -57,6 +57,48 @@ def unchanged(channel):
     assert all(path.read_bytes() == content for path, content in channel.before.items())
 
 
+@pytest.mark.parametrize('action', ['providers.models', 'providers.testMessage', 'providers.schema'])
+async def test_provider_probe_uses_current_package_with_old_generation_retained(channel, monkeypatch, action):
+    from amplifier_web.setup import SetupManager
+
+    manager = SetupManager(channel.home)
+    monkeypatch.setattr(manager, 'config', lambda workspace: channel.config)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv',
+        lambda: pytest.fail('A fresh provider probe selected the retained component environment'))
+
+    class SelectedProbe(Exception):
+        pass
+
+    async def spawn(*command, **kwargs):
+        assert command[:2] == (str(channel.runtime.python), '-B')
+        assert command[2].endswith('provider_probe.py')
+        assert kwargs['env']['AMPLIFIER_CONSUMER_BUNDLE'] == str(channel.runtime.folder)
+        assert kwargs['env']['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] == channel.runtime.sha256
+        raise SelectedProbe
+
+    monkeypatch.setattr('amplifier_web.probe_process.spawn', spawn)
+    with pytest.raises(SelectedProbe):
+        await manager.probe(action, {'id': 'openai', 'module': 'provider-openai'}, str(channel.home))
+    unchanged(channel)
+
+
+async def test_explicit_generation_command_keeps_its_qualified_runtime(channel, monkeypatch):
+    from amplifier_web import runtime_environment
+
+    project = channel.home / 'qualified-old-generation'
+    prepared = []
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: 'fixture-uv')
+    def prepare(home, generation):
+        prepared.append((home, generation))
+        return project
+    monkeypatch.setattr(runtime_environment, 'prepare_project', prepare)
+    command = RuntimeManager()._command(channel.old, home=channel.home)
+    assert command[0] == 'fixture-uv'
+    assert RuntimeManager.project_path(command) == str(project)
+    assert prepared == [(channel.home, channel.old)]
+    unchanged(channel)
+
+
 def classify(channel, rows=None):
     return update_sequence.classify(channel.home, rows or [], selection={
         'sources': [channel.source.copy()], 'witness': 'f' * 64})

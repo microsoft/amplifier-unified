@@ -242,14 +242,22 @@ async def discover(destination):
                     return _preparation_retry(root, saved)[0]
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            return await observe({"id": saved.get("id"), "root": str(root)})
+            current = await _current_after_unknown(root, saved)
+            return current if current is not None else await observe({"id": saved.get("id"), "root": str(root)})
     found = discovery.discover(root)
     if found.get("kind") == "consumer":
         current_root = installation._root(found["root"])
         if os.path.lexists(current_root / RECORD):
             saved = read(current_root / RECORD)
             if not _finished(saved):
-                return await observe({"id": saved.get("id"), "root": str(current_root)})
+                current = await _current_after_unknown(current_root, saved)
+                return current if current is not None else await observe({"id": saved.get("id"), "root": str(current_root)})
+    return await _current_discovery(found)
+
+
+async def _current_discovery(found):
+    """Add the existing authenticated health result to ordinary discovery."""
+    if found.get("kind") == "consumer":
         found["canRepair"] = True
         if found.get("removed") is True:
             return found  # No removed program may be executed as health proof.
@@ -272,6 +280,30 @@ async def discover(destination):
     return found
 
 
+async def _current_after_unknown(root, saved):
+    """An idle healthy installation can outlive an unknown historical result."""
+    if (saved.get("kind") != "consumer" or saved.get("phase") != "unknown"
+            or "operationType" in saved):
+        return None
+    from . import consumer_adoption as adoption, consumer_setup_discovery as discovery
+    try:
+        if _handle({"id": saved.get("id"), "root": str(root)})[1] != saved:
+            return None
+        found = await _current_discovery(discovery.discover(root))
+        if (found.get("kind") != "consumer" or found.get("status") != "ready"
+                or found.get("root") != saved["root"] or found.get("home") != saved["home"]):
+            return None
+        home = Path(found["home"])
+        adoption._snapshot_existing(home, locations=installation.paths(root, installation.record(home)),
+                                    allow_idle_workers=True)
+        discovery.resolve(found["selection"], root)
+        if read(root / RECORD) == saved:
+            return found
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
+        pass
+    return None
+
+
 def online_confirmation(found):
     """Stable settings/journal witness beside discovery's installation identity."""
     from .release_channel_settings import read_saved
@@ -284,7 +316,8 @@ def online_confirmation(found):
         channel = retained(root)["removal"].get("releaseChannel") or DEFAULT
     else:
         channel = read_saved(Path(home)) or DEFAULT if home else DEFAULT
-    if saved and not _finished(saved) and saved.get("releaseChannel"):
+    if (saved and not _finished(saved) and saved.get("releaseChannel")
+            and (saved.get("phase") != "unknown" or found.get("operation"))):
         channel = saved["releaseChannel"]
     return {"channel": channel, "operation": _fingerprint(saved) if saved is not None else None}
 
@@ -388,7 +421,7 @@ async def prepare(value):
                                if k not in {"action", "selection", "makeSharedPrivate", "releaseChannel", "onlineConfirmation"}})
     root = installation._root(payload["destination"])
     fingerprint = _fingerprint(value)
-    retry = None
+    retry = current = None
     if os.path.lexists(root / RECORD):
         previous = read(root / RECORD)
         if previous.get("kind") == "script" and previous.get("phase") == "failed":
@@ -396,8 +429,10 @@ async def prepare(value):
         elif previous.get("requestSha256") == fingerprint and not _finished(previous):
             return await observe({"id": previous.get("id"), "root": str(root)})
         elif not _finished(previous):
-            raise ValueError("Another setup operation is saved here. Check its progress first.")
-    found = retry[0] if retry else discovery.discover(root)
+            current = await _current_after_unknown(root, previous)
+            if current is None:
+                raise ValueError("Another setup operation is saved here. Check its progress first.")
+    found = current if current is not None else retry[0] if retry else discovery.discover(root)
     if found.get("kind") not in {"fresh", "script", "consumer"}:
         raise ValueError(found.get("message") or "Use this installation's normal updater.")
     if found.get("selection") != value["selection"]:
@@ -412,7 +447,9 @@ async def prepare(value):
             _require_online(value.get("onlineConfirmation"), found)
             prior = read(root / RECORD) if os.path.lexists(root / RECORD) else None
             if prior and not _finished(prior):
-                raise ValueError("An earlier setup operation needs observation or recovery first.")
+                current = await _current_after_unknown(root, prior)
+                if current is None or current["selection"] != value["selection"]:
+                    raise ValueError("An earlier setup operation needs observation or recovery first.")
             # The original operation remains finite rollback evidence, never
             # another live operation or an instruction to replay old effects.
             saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),

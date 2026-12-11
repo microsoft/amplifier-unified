@@ -1,5 +1,6 @@
 """Exact-account failure outcomes; synthetic effects only, native Core separately."""
 import copy
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -81,11 +82,12 @@ async def test_child_can_repair_same_identity_without_inheriting_stale_failure()
 
 
 @pytest.mark.asyncio
-async def test_unavailable_marker_preserves_default_priority_and_refuses_every_effect():
+async def test_unavailable_marker_retains_identity_and_refuses_every_effect():
     row = spec("account", priority=1, api_key="do-not-copy")
     failure = ProviderIsolation().record(row, "provider_mount_failed")
     marker = UnavailableProvider(row, failure)
-    assert marker.priority == 1 and marker.default_model == "fixture-v1"
+    assert marker.priority == float("inf") and marker.default_model == "fixture-v1"
+    assert row["config"]["priority"] == 1
     assert "do-not-copy" not in str(vars(marker))
     assert marker.get_info().id == "fixture"
     for action in (marker.list_models(), marker.complete(None)):
@@ -113,31 +115,44 @@ def test_selected_and_removed_identity_do_not_substitute_healthy_connection():
     require_available(coordinator, "healthy")
 
 
-@pytest.mark.parametrize("priority", [None, "${MISSING_PRIORITY}", "invalid", {}, float("nan")])
-def test_unknown_failed_priority_cannot_silently_choose_a_healthy_default(priority, monkeypatch):
+@pytest.mark.parametrize("priority", [None, -100, 1, "${MISSING_PRIORITY}", "invalid", {}, float("nan")])
+def test_unused_failure_does_not_override_available_default(priority, monkeypatch):
     monkeypatch.delenv("MISSING_PRIORITY", raising=False)
     row = spec("broken", **({} if priority is None else {"priority": priority}))
     marker = UnavailableProvider(row, ProviderIsolation().record(row, "provider_configuration_failed"))
     healthy = SimpleNamespace(priority=1)
-    providers = {"healthy": healthy, "broken": marker}
+    second = SimpleNamespace(priority=1)
+    providers = {"broken": marker, "healthy": healthy, "second": second}
     loop = SimpleNamespace(root_provider=None)
     loop._select_provider = lambda rows: loop.root_provider or min(rows.values(), key=lambda item: item.priority)
     coordinator = SimpleNamespace(get=lambda key: {"providers": providers, "orchestrator": loop}[key])
+    require_selected(coordinator)
+    assert loop._select_provider(providers) is healthy
+    assert loop.root_provider is None  # Automatic selection stays live.
+    del providers["healthy"]
+    assert loop._select_provider(providers) is second
+    require_selected(coordinator)
+    providers["higher"] = SimpleNamespace(priority=0)
+    assert loop._select_provider(providers) is providers["higher"]
+    loop.root_provider = marker
     with pytest.raises(ProviderUnavailable):
         require_selected(coordinator)
-    loop.root_provider = healthy
-    require_selected(coordinator)
 
 
-def test_failed_explicit_priority_is_expanded_without_loading_credentials(monkeypatch):
-    monkeypatch.setenv("ACCOUNT_PRIORITY", "23")
-    row = spec("broken", priority="${ACCOUNT_PRIORITY}", api_key="${MISSING_KEY}")
-    marker = UnavailableProvider(row, ProviderIsolation().record(row, "provider_configuration_failed"))
-    assert marker.priority == 23 and row["config"]["priority"] == "${ACCOUNT_PRIORITY}"
+def test_no_available_default_retains_original_instance_failure():
+    row = spec("broken")
+    marker = UnavailableProvider(row, ProviderIsolation().record(row, "provider_preparation_failed"))
+    providers = {"broken": marker}
+    loop = SimpleNamespace(_select_provider=lambda rows: min(rows.values(), key=lambda item: item.priority))
+    coordinator = SimpleNamespace(get=lambda key: {"providers": providers, "orchestrator": loop}[key])
+    with pytest.raises(ProviderUnavailable) as error:
+        require_selected(coordinator)
+    assert error.value.failures[0]["instance_id"] == "broken"
+    assert error.value.failures[0]["reason_code"] == "provider_preparation_failed"
 
 
 @pytest.mark.parametrize("budget", [None, 123])
-async def test_controls_reject_failed_select_and_default_reset_without_mutating_saved_choice(tmp_path, monkeypatch, budget):
+async def test_controls_refuse_failed_choice_and_reset_to_available_default(tmp_path, monkeypatch, budget):
     from amplifier_core.models import ProviderInfo
     from amplifier_web.runtime_controls import RuntimeControls
     monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(tmp_path))
@@ -156,11 +171,20 @@ async def test_controls_reject_failed_select_and_default_reset_without_mutating_
         await controls.perform("provider.select", {"instance": "healthy", "model": "m"})
         selected = loop.root_provider
         saved = controls.state_path().read_bytes()
-        for action, args in (("provider.select", {"instance": "broken", "model": "m"}), ("provider.reset", {})):
-            with pytest.raises(ProviderUnavailable):
-                await controls.perform(action, args)
-            assert loop.root_provider is selected and controls.selection["instance"] == "healthy"
-            assert controls.state_path().read_bytes() == saved
+        with pytest.raises(ProviderUnavailable):
+            await controls.perform("provider.select", {"instance": "broken", "model": "m"})
+        assert loop.root_provider is selected and controls.selection["instance"] == "healthy"
+        assert controls.state_path().read_bytes() == saved
+        await controls.perform("provider.reset", {})
+        assert controls.selection is None
+        assert json.loads(controls.state_path().read_text())["selection"] is None
+        current = loop._select_provider(providers)
+        assert getattr(current, "original", current) is healthy
+        assert controls.max_output_tokens == budget
+        if budget is None:
+            assert loop.root_provider is None
+        else:
+            assert current.selection == {"max_output_tokens": budget}
         public = await controls.perform("configuration.providers")
         assert next(row for row in public["providers"] if row["id"] == "broken")["available"] is False
         assert "do-not-publish" not in str(public)

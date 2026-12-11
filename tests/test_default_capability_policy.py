@@ -648,7 +648,7 @@ async def test_unavailable_explicit_pin_stays_strict_with_automatic_routing(fall
     from amplifier_web.host.model_selection import prepare_default_routing, ProviderSelectionError
     h = fallback_lifecycle
     await prepare_default_routing(h.parent, automatic=True)
-    async def unresolved(plan, preferences, coordinator):
+    async def unresolved(plan, preferences, coordinator, *, diagnostics=None):
         return plan
     monkeypatch.setattr('amplifier_foundation.apply_provider_preferences_with_resolution', unresolved)
     with pytest.raises(ProviderSelectionError, match='No requested child provider/model'):

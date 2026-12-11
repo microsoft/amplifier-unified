@@ -91,6 +91,130 @@ async def prepare(current, delivery, **extra):
         "version": VERSION, "target": TARGET, "selection": found["selection"], **extra})
 
 
+@pytest.fixture
+async def unknown_started_repair(current, delivery, monkeypatch):
+    root, home, state, before, calls = current
+    prepared = await prepare(current, delivery, startup=True, releaseChannel="experimental")
+    normal_start = entry._start
+
+    async def lost_start(launcher):
+        await normal_start(launcher)
+        raise TimeoutError("The start response was lost")
+
+    monkeypatch.setattr(entry, "_start", lost_start)
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "unknown" and state["starts"] == 1
+    monkeypatch.setattr(entry, "_start", normal_start)
+    original = (root / operations.RECORD).read_bytes()
+    observed = await operations.observe(prepared["operation"])
+    assert observed["status"] == "ready" and "selection" not in observed
+    assert (root / operations.RECORD).read_bytes() == original
+    with sqlite3.connect(home / "app.sqlite3") as db:
+        db.execute("update state_records set value=? where kind='global' and id='settings'",
+                   (json.dumps({"present": True, "value": {"updates": {"autoInstall": False,
+                        "channel": "preview", "channelSetupOperation": prepared["operation"]["id"]}}}),))
+    before[home / "app.sqlite3"] = (home / "app.sqlite3").read_bytes()
+    return current, prepared["operation"], original
+
+
+async def test_current_ready_installation_allows_new_repair_without_rewriting_unknown(
+        unknown_started_repair, delivery):
+    from amplifier_web.consumer_online import _repair_target, _check_repair_target
+
+    current, old_operation, original = unknown_started_repair
+    root, home, state, before, _ = current
+    found = await operations.discover(root)
+    with _repair_target(home) as target:
+        _check_repair_target(target, found)
+    assert found["status"] == "ready" and found["canRepair"] and found["operation"] is None
+    assert found["selection"] == discovery.discover(root)["selection"]
+    assert (root / operations.RECORD).read_bytes() == original
+    assert state["starts"] == 1 and state["stops"] == 0
+    assert operations.online_confirmation(found)["channel"] == "preview"
+
+    # A new confirmed request carries the historical record as its original-plan
+    # witness. It is not a retry of the lost start or a fabricated completion.
+    prepared = await prepare(current, delivery,
+        releaseChannel="preview", onlineConfirmation=operations.online_confirmation(found))
+    assert prepared["status"] == "prepared" and prepared["operation"] != old_operation
+    prior = installation.repair_folder(root, prepared["operation"]["id"]) / "previous-operation.json"
+    assert prior.read_bytes() == original
+    assert json.loads(prior.read_bytes())["phase"] == "unknown"
+    assert state["starts"] == 1 and state["stops"] == 0
+    result = await operations.activate(prepared["operation"])
+    assert result["status"] == "ready" and state["starts"] == 2 and state["stops"] == 1
+    assert prior.read_bytes() == original
+    assert all(path.read_bytes() == raw for path, raw in before.items())
+
+
+@pytest.mark.parametrize("refusal", ["stopped", "unhealthy", "unregistered", "active-update", "changed-operation"])
+async def test_unknown_repair_still_blocks_without_current_ready_proof(
+        unknown_started_repair, delivery, monkeypatch, refusal):
+    current, operation, original = unknown_started_repair
+    root, home, state, _, calls = current
+    if refusal == "stopped":
+        state["value"] = "stopped"
+    elif refusal == "unhealthy":
+        async def unhealthy(*args, **kwargs):
+            return {"ok": False}
+        monkeypatch.setattr(installation_health, "status", unhealthy)
+    elif refusal == "unregistered":
+        monkeypatch.setattr(services, "managed", lambda _: False)
+    elif refusal == "active-update":
+        with sqlite3.connect(home / "app.sqlite3") as db:
+            db.execute("update state_records set value=? where kind='global' and id='updates'",
+                       (json.dumps({"phase": "staging"}),))
+    else:
+        normal_health = installation_health.status
+        async def changed(*args, **kwargs):
+            saved = operations.read(root / operations.RECORD)
+            operations._save(root, {**saved, "message": saved.get("message", "") + " changed"})
+            return await normal_health(*args, **kwargs)
+        monkeypatch.setattr(installation_health, "status", changed)
+    found = await operations.discover(root)
+    assert "selection" not in found and found["operation"] == operation
+    expected = (root / operations.RECORD).read_bytes()
+    before_calls = list(calls)
+    with pytest.raises(ValueError, match="setup operation"):
+        await operations.prepare({"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+            "destination": str(root), "delivery": delivery[1], "revision": SOURCE,
+            "version": VERSION, "target": TARGET, "selection": discovery.discover(root)["selection"],
+            "releaseChannel": "experimental"})
+    if refusal == "changed-operation":
+        saved = operations.read(root / operations.RECORD)
+        assert saved.pop("message") == json.loads(expected)["message"] + " changed"
+        assert saved == {key: value for key, value in json.loads(original).items() if key != "message"}
+    else:
+        assert (root / operations.RECORD).read_bytes() == expected == original
+    assert calls == before_calls and state["starts"] == 1 and state["stops"] == 0
+
+
+async def test_current_ready_unknown_repair_is_rechecked_under_setup_lock(
+        unknown_started_repair, delivery, monkeypatch):
+    from contextlib import contextmanager
+
+    current, _, original = unknown_started_repair
+    root, home, state, _, calls = current
+    found = await operations.discover(root)
+    original_lock = operations.FileLock
+
+    @contextmanager
+    def changed(*args, **kwargs):
+        with original_lock(*args, **kwargs) as lock:
+            state["value"] = "stopped"
+            yield lock
+
+    monkeypatch.setattr(operations, "FileLock", changed)
+    before_calls = list(calls)
+    with pytest.raises(ValueError, match="changed|setup operation"):
+        await operations.prepare({"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+            "destination": str(root), "delivery": delivery[1], "revision": SOURCE,
+            "version": VERSION, "target": TARGET, "selection": found["selection"],
+            "onlineConfirmation": operations.online_confirmation(found)})
+    assert (root / operations.RECORD).read_bytes() == original
+    assert calls == before_calls and state["starts"] == 1 and state["stops"] == 0
+
+
 def paused_chat(current, *, between_turns=False):
     from amplifier_web import execution_suspension as execution
     root, home, _, before, _ = current

@@ -329,6 +329,12 @@ roots, changed launchers and unavailable service managers remain visible refusal
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
 
+A historical consumer setup result may remain unknown after its current host is
+healthy. Authenticated current discovery and the existing idle/maintenance guards
+can then authorize a separately confirmed Repair. Preparation rechecks this proof
+under its normal lock and retains the untouched unknown record in the existing
+previous-operation file; it neither replays nor declares the old action successful.
+
 New POSIX packages write the private `bin/amplifier` launcher. Existing records
 may retain their exact `bin/amplifier-unified` launcher; normal updates, repair
 and unfinished setup preserve that name and the service registration. A completed

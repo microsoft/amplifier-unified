@@ -877,7 +877,8 @@ async def test_authorized_binding_does_not_relax_required_secret_schema(
     child = credential_bindings(authorized)
     with pytest.raises(ConfiguredModuleError) as failure:
         await host.prepare_manager(h.config.workspace, runtime=h.runtime,
-                                   runtime_plan=child, qualification_readonly=True)
+                                   runtime_plan=child, qualification_readonly=True,
+                                   selection={"instance": "fable", "model": "exact-root"})
     assert [(row["instance_id"], row["reason_code"]) for row in failure.value.failures] == [
         ("fable", "provider_configuration_failed")]
     if isolated:

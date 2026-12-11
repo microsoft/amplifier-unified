@@ -900,10 +900,15 @@ class Children:
         if default_fallback:
             preferences_source = "default_fallback"
         from ..provider_recording import apply_provider_recording, install_request_redaction
+        parent_isolation = parent.coordinator.get_capability("web.provider_isolation")
+        preference_resolution = []
         if preferences:
             apply_provider_recording(plan, enabled=False)
-            selected_plan = await apply_provider_preferences_with_resolution(plan, preferences, parent.coordinator)
-            if routing_policy and selected_plan is plan:
+            selected_plan = await apply_provider_preferences_with_resolution(
+                plan, preferences, parent.coordinator, diagnostics=preference_resolution)
+            if (routing_policy and selected_plan is plan or parent_isolation is not None
+                    and (not preference_resolution or not preference_resolution[-1].resolved_model
+                         or not preference_resolution[-1].provider)):
                 raise ProviderSelectionError("No requested child provider/model is available; no default was substituted.")
             plan = selected_plan
         apply_provider_recording(plan)
@@ -922,7 +927,6 @@ class Children:
         if components is not None:
             components.apply(effective)
         child_prepared = replace(prepared, mount_plan=plan, bundle=effective)
-        parent_isolation = parent.coordinator.get_capability("web.provider_isolation")
         isolation = None
         if parent_isolation is not None:
             from ..provider_isolation import ProviderIsolation
@@ -1060,6 +1064,29 @@ class Children:
                 if not hasattr(child_loop, "root_provider"):
                     raise ValueError("The child orchestrator cannot apply the inherited model selection")
                 child_loop.root_provider = SelectedProvider(providers[provider_identity], selection)
+            elif isolation and preferences:
+                # Resolution used the parent's mounted accounts. This child's
+                # configuration/mount can fail independently; never substitute
+                # another default for the already resolved explicit choice.
+                from ..provider_isolation import require_available
+                require_available(coordinator, preference_resolution[-1].provider)
+            elif isolation and overlay.get("providers"):
+                from ..provider_isolation import identity as provider_identity, require_available
+                declared = {provider_identity(spec) for spec in overlay["providers"]}
+                providers = {name: provider for name, provider in coordinator.get("providers").items()
+                             if name in declared}
+                if not providers:
+                    raise ProviderSelectionError("The agent's declared provider is unavailable.")
+                child_loop = coordinator.get("orchestrator")
+                selector = getattr(child_loop, "_select_provider", None)
+                if callable(selector):
+                    selected = selector(providers)
+                    selected_name = next(name for name, provider in providers.items() if provider is selected)
+                    require_available(coordinator, selected_name)
+                    # This is an explicit agent declaration, not an automatic
+                    # root default: inherited accounts cannot replace it.
+                    if hasattr(child_loop, "root_provider"):
+                        child_loop.root_provider = selected
             if isolation:
                 from ..provider_isolation import require_selected
                 require_selected(coordinator)
