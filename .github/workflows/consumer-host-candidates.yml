@@ -25,6 +25,10 @@ on:
         description: Optional JSON list of exact authored component revisions for the initial freeze
         type: string
         required: false
+      windows_source_overrides:
+        description: Optional Windows-specific JSON list for the initial freeze; blank uses source_overrides
+        type: string
+        required: false
       macos_engine_deployment_target:
         description: Explicit supported deployment floor, required only when the selected Mac app includes native engines
         type: string
@@ -72,6 +76,9 @@ on:
         type: string
         default: all
       source_overrides:
+        type: string
+        default: ''
+      windows_source_overrides:
         type: string
         default: ''
       macos_engine_deployment_target:
@@ -260,7 +267,7 @@ jobs:
         env:
           CONFIGURATION_GROUP: ${{ matrix.configurationGroup }}
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
-          SOURCE_OVERRIDES_JSON: ${{ inputs.source_overrides }}
+          SOURCE_OVERRIDES_JSON: ${{ matrix.configurationGroup == 'windows' && inputs.windows_source_overrides || inputs.source_overrides }}
         run: |
           uv pip install --system 'packaging==25.0'
           configuration=()
