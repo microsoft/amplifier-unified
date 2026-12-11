@@ -90,7 +90,12 @@ async def gemini_media(tmp_path, monkeypatch, request):
         def receive(outgoing):
             if outgoing.method == "GET":
                 assert outgoing.url.path == "/v1beta/models"
-                return httpx.Response(200, json={"models": []})
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/" + known, "inputTokenLimit": 1_048_576,
+                     "outputTokenLimit": 65_536,
+                     "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+                    for known in ("gemini-3.7-flash", "gemini-4-neon")
+                ]})
             counted.append(json.loads(outgoing.content))
             return httpx.Response(200, json={"totalTokens": 12})
         def count_client(*, timeout):
@@ -131,8 +136,8 @@ async def invoke(rig, request, operation):
         if rig.provider.default_model in {"gemini-3.7-flash", "gemini-4-neon"}:
             assert result["estimated_input_tokens"] == 12
         else:
-            # Accepted provider catalog has no native-count limits for these
-            # models. No media refusal is progress, not an invented token count.
+            # The explicit synthetic unknown is absent from this HTTP catalogue.
+            # No media refusal is progress, not an invented token count.
             assert result is None
     else:
         # Gemini exposes streaming through complete(), not a separate stream().
@@ -147,7 +152,7 @@ def assert_no_generation(rig):
     rig.models.generate_content_stream.assert_not_called()
 
 
-@pytest.mark.parametrize("gemini_media", ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.7-flash"], indirect=True)
+@pytest.mark.parametrize("gemini_media", ["gemini-4-neon", "gemini-99-absent-fixture", "gemini-3.7-flash"], indirect=True)
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
 async def test_plain_text_skips_projection_without_media_refusal(gemini_media, operation):
     rig = gemini_media
@@ -166,7 +171,7 @@ async def test_plain_text_skips_projection_without_media_refusal(gemini_media, o
     assert not rig.wrapper._media
     assert not rig.coordinator.get_capability("web.media.request_only").requests
     if operation == "budget":
-        assert len(rig.counted) == (0 if rig.provider.default_model == "gemini-4-hydrogen" else 1)
+        assert len(rig.counted) == (0 if rig.provider.default_model == "gemini-99-absent-fixture" else 1)
         assert_no_generation(rig)
     else:
         assert not rig.counted
@@ -250,7 +255,7 @@ async def test_forged_inline_image_is_not_plain_text(gemini_media, operation):
     assert_no_generation(rig)
 
 
-@pytest.mark.parametrize("gemini_media", ["gemini-4-hydrogen"], indirect=True)
+@pytest.mark.parametrize("gemini_media", ["gemini-99-absent-fixture"], indirect=True)
 async def test_unknown_count_reaches_optional_loop_completion(gemini_media, monkeypatch):
     """Do not fabricate provider-count support to force the measured branch."""
     rig = gemini_media
@@ -265,10 +270,12 @@ async def test_unknown_count_reaches_optional_loop_completion(gemini_media, monk
     diagnostic = AsyncMock(wraps=rig.provider._report_request_budget_unavailable)
     monkeypatch.setattr(rig.provider, "_report_request_budget_unavailable", diagnostic)
     monkeypatch.setattr(rig.coordinator.get("orchestrator"), "root_provider", rig.wrapper)
-    assert "request_budget:provider_count" not in rig.provider.get_info().capabilities
+    # Cold discovery advertises an asynchronous counting seam, not a fabricated
+    # limit. Once the HTTP catalogue omits this model it must settle unavailable.
     assert await rig.session.execute("Hi") == "OK"
+    assert "request_budget:provider_count" not in rig.provider.get_info().capabilities
     assert decisions and all(value is None for value in decisions)
-    assert diagnostic.await_count and all(call.args[:2] == ("unsupported_model", "gemini-4-hydrogen")
+    assert diagnostic.await_count and all(call.args == ("unsupported_model",)
                                          for call in diagnostic.await_args_list)
     assert not rig.counted
     rig.models.generate_content.assert_awaited_once()
@@ -276,7 +283,7 @@ async def test_unknown_count_reaches_optional_loop_completion(gemini_media, monk
     assert rig.capability.enabled and not rig.wrapper._media
 
 
-@pytest.mark.parametrize("gemini_media", [("gemini-4-hydrogen", "context-managed")], indirect=True)
+@pytest.mark.parametrize("gemini_media", [("gemini-99-absent-fixture", "context-managed")], indirect=True)
 async def test_optional_context_final_count_keeps_local_fit(gemini_media):
     """Real Context final-count capability; not loop-driven measured selection."""
     rig = gemini_media

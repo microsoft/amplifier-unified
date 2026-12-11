@@ -10,10 +10,9 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-BASELINE = "7e4ff59595d05f89bf7d909cf870c794b86bf344"
-FIXED = "2d237cbe75030ac972f3012994313e000cc09dad"
-STREAMING_BASELINE_TESTS = "fd33dfb92b69958ed29c1fbee35b8bf9b29c17b7"
-STREAMING_FIXED = "237ee4fd587ec338049e74389d04adee09fe99c3"
+BASELINE = "28d6934b7924e20052b8011bdfc115505d8dc2a8"
+FIXED = "8aa7e5abd87d075f45b47e9a87f1c5de123765eb"
+STREAMING_FIXED = "0dcf2d172c09e549e8d3cae4e71801f3ff0cd3e4"
 ROOT = Path('/workspace')
 OUT = Path('/artifacts')
 UV = '/opt/unified-prepared/bootstrap/bin/uv'
@@ -117,27 +116,29 @@ def main():
     run('provider-fixed-checkout', ['git', '-C', str(source), 'checkout', '--detach', FIXED])
     run('provider-baseline-checkout', ['git', '-C', str(source), 'worktree', 'add', '--detach', str(baseline), BASELINE])
     loop_source = ROOT / '.streaming-source'
-    loop_baseline = ROOT / '.streaming-baseline'
     run('loop-clone', ['git', 'clone', '--no-checkout',
         'https://github.com/microsoft/amplifier-module-loop-streaming', str(loop_source)])
     run('loop-fixed-checkout', ['git', '-C', str(loop_source), 'checkout', '--detach', STREAMING_FIXED])
-    run('loop-baseline-checkout', ['git', '-C', str(loop_source), 'worktree', 'add',
-        '--detach', str(loop_baseline), STREAMING_BASELINE_TESTS])
     loop_targets = {}
-    for label, checkout, revision in (('baseline', loop_baseline, STREAMING_BASELINE_TESTS),
-                                      ('fixed', loop_source, STREAMING_FIXED)):
+    for label, checkout, revision in (('fixed', loop_source, STREAMING_FIXED),):
         assert subprocess.check_output(['git', '-C', str(checkout), 'rev-parse', 'HEAD'], text=True).strip() == revision
         target = ROOT / ('.streaming-installed-' + label)
         run('loop-' + label + '-install', [UV, 'pip', 'install', '--no-deps', '--target', str(target), str(checkout)])
         loop_targets[label] = target
-    # Test-first parent has the diagnosed production bytes, not a second patch.
-    old_loop = subprocess.check_output(['git', '-C', str(loop_source), 'show',
-        '5022b3c8f1fe767309c7c165dc252ea5473a8938:amplifier_module_loop_streaming/__init__.py'])
-    assert old_loop == (loop_baseline / 'amplifier_module_loop_streaming/__init__.py').read_bytes()
-    for name in ('test_measured_compaction_runtime.py', 'test_request_refit.py', 'test_execution_suspension.py'):
-        assert (loop_baseline / 'tests' / name).read_bytes() == (loop_source / 'tests' / name).read_bytes()
+    # Parent's two CI fixture repairs do not change the already qualified loop.
+    loop_changes = subprocess.check_output(['git', '-C', str(loop_source), 'diff',
+        '--name-only', '237ee4fd587ec338049e74389d04adee09fe99c3', STREAMING_FIXED], text=True).splitlines()
+    assert set(loop_changes) == {'tests/test_context_provider_identity.py',
+                                 'tests/test_waiting_context_maintenance.py'}, loop_changes
+    assert hashlib.sha256((loop_source / 'amplifier_module_loop_streaming/__init__.py').read_bytes()).hexdigest() == (
+        '18342c3f3ee0979abfef9ad56508e48048f09457da63015b5c5ef00e4786574f')
+    baseline_production = subprocess.check_output(['git', '-C', str(source), 'show',
+        'a487bc71dd6da888cc46a51cc2d9994a86fabcf0:amplifier_module_provider_gemini/__init__.py'])
+    assert baseline_production == (baseline / 'amplifier_module_provider_gemini/__init__.py').read_bytes()
+    assert (source / 'tests/test_discovered_count_limits.py').read_bytes() == (
+        baseline / 'tests/test_discovered_count_limits.py').read_bytes()
     outcome = {'baseline': BASELINE, 'fixed': FIXED, 'streaming': STREAMING_FIXED,
-               'streamingBaselineTests': STREAMING_BASELINE_TESTS, 'results': {}, 'passed': False}
+               'results': {}, 'passed': False}
     save('comparison.json', outcome)
     environments = {}
     for label, checkout, revision in (('baseline', baseline, BASELINE), ('fixed', source, FIXED)):
@@ -154,11 +155,10 @@ def main():
         identity = '''import hashlib,importlib,importlib.metadata as m,json,sys
 from pathlib import Path
 out={}
-for name in ('amplifier_module_provider_gemini','amplifier_module_provider_gemini._capabilities','amplifier_foundation.session.media','amplifier_core','amplifier_module_context_managed','amplifier_module_loop_live','amplifier_module_loop_streaming','amplifier_web.surface_delivery'):
+for name in ('amplifier_module_provider_gemini','amplifier_foundation.session.media','amplifier_core','amplifier_module_context_managed','amplifier_module_loop_live','amplifier_module_loop_streaming','amplifier_web.surface_delivery'):
  p=Path(importlib.import_module(name).__file__).resolve();out[name]={'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
 assert Path(out['amplifier_module_provider_gemini']['path']).is_relative_to(Path(sys.argv[1]))
 assert Path(out['amplifier_module_provider_gemini']['path']).read_bytes()==(Path(sys.argv[2])/'amplifier_module_provider_gemini/__init__.py').read_bytes()
-assert Path(out['amplifier_module_provider_gemini._capabilities']['path']).read_bytes()==(Path(sys.argv[2])/'amplifier_module_provider_gemini/_capabilities.py').read_bytes()
 assert Path(out['amplifier_module_loop_streaming']['path']).is_relative_to(Path(sys.argv[3]))
 assert Path(out['amplifier_module_loop_streaming']['path']).read_bytes()==(Path(sys.argv[4])/'amplifier_module_loop_streaming/__init__.py').read_bytes()
 print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.version,'source':json.loads(d.read_text('direct_url.json') or 'null')} for d in m.distributions()}},sort_keys=True,indent=2))'''
@@ -170,16 +170,20 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         evidence.mkdir()
         # Import installed selected Streaming before exposing upstream test
         # helpers. Both repositories have a tests namespace; never mix processes.
+        provider_target = ROOT / ('.gemini-installed-baseline' if env is environments['baseline']
+                                  else '.gemini-installed-fixed')
         bootstrap = (
             "import sys,hashlib;from pathlib import Path;"
+            "import amplifier_module_provider_gemini as g;"
+            "q=Path(g.__file__).resolve();assert q.is_relative_to(Path(sys.argv.pop(1)));"
+            "print('Gemini under test:',q,hashlib.sha256(q.read_bytes()).hexdigest(),flush=True);"
             "import amplifier_module_loop_streaming as s;"
             "p=Path(s.__file__).resolve();"
             "assert p.is_relative_to(Path(sys.argv.pop(1)));"
             "print('Streaming under test:',p,hashlib.sha256(p.read_bytes()).hexdigest(),flush=True);"
             "sys.path.insert(0,sys.argv.pop(1));"
             "import pytest;raise SystemExit(pytest.main(sys.argv[1:]))")
-        loop_target = loop_targets['baseline'] if cwd == loop_baseline else loop_targets['fixed']
-        return run(name, [sys.executable, '-P', '-c', bootstrap, str(loop_target), str(cwd),
+        return run(name, [sys.executable, '-P', '-c', bootstrap, str(provider_target), str(loop_targets['fixed']), str(cwd),
             '-p', 'pytest_asyncio.plugin', '-p', 'no:cacheprovider',
             '-o', 'asyncio_mode=' + ('auto' if cwd == ROOT else 'strict'),
             '-v', '--tb=short', '-ra',
@@ -209,23 +213,19 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         'inputSha256': reuse_hash, 'helperOtherCases': 337, 'helperSubtests': 222,
         'helperBaseline': '4 causal failures (three old import-policy mismatches, invalid selection reached spawn), 2 passes',
         'meaning': 'Retained original results, not newly run or retroactively green'}
-    outcome['reusedIndependentSlices'] = {
+    outcome['reusedHelperSlice'] = {
         'run': 48827436565,
         'artifactTarSha256': 'e4ba46ec727084f02bb9561e5f51053ecfe7c8e7213142072939a9658447afe4',
-        'providerCases': 452, 'realFoundationCases': 12, 'helperSetupCases': 6,
-        'providerRevision': FIXED,
-        'meaning': 'Provider-only tests do not import Streaming. Provider/Core/Foundation/SDK '
-                   'inputs unchanged; new Streaming is qualified separately. Helper source '
-                   'selection/query tests also independent of orchestrator execution.',
+        'helperSetupCases': 6,
+        'meaning': 'Helper query/admission uses its synthetic launch provider, not Gemini. '
+                   'Exact helper source/tests/Core/Foundation inputs remain unchanged.',
     }
-    assert FIXED == '2d237cbe75030ac972f3012994313e000cc09dad'
     assert hashlib.sha256((ROOT / 'tests/test_provider_probe.py').read_bytes()).hexdigest() == (
         'b1208aea491e00cb7466082097ca148eada5e8e3bc2fe099b1218135b2111392')
     save('comparison.json', outcome)
-    # Only the Work test observer and scripted provider fixture changed. Reuse
-    # the already executed loop/risk/control/media slices, retaining their exact
-    # source/dependency witnesses and baseline failures rather than rerunning.
-    excluded = {'tests/test_neon_work_count.py', 'tests/test_tool_image_consumer_join.py',
+    # Provider changed; provider/media/strict Work must run afresh. The loop-only
+    # and non-Gemini control slices retain their exact production/tests/deps.
+    excluded = {'tests/test_neon_work_count.py', 'tests/test_gemini_session_media.py',
                 'tests/fixtures/gemini_media_dtu_probe.py'}
     paths = [p for folder in ('amplifier_web', 'tests') for p in (ROOT / folder).rglob('*.py')
              if p.relative_to(ROOT).as_posix() not in excluded]
@@ -233,40 +233,59 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
     retained = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     retained_hash = hashlib.sha256(json.dumps(retained, sort_keys=True).encode()).hexdigest()
     assert len(retained) == 2158 and retained_hash == (
-        'd1967515143adb3773e04b977179f3597f3e51b0ade209df02c9ee71c1319a4b'), 'Reassess prior loop evidence'
-    assert STREAMING_FIXED == '237ee4fd587ec338049e74389d04adee09fe99c3'
+        '524346c7886f13d18e85a312aba3f1d408a3f50bf9d56800f0f3bae47de86386'), 'Reassess prior loop evidence'
     outcome['reusedLoopSlices'] = {
         'run': 48839164195,
         'artifactTarSha256': 'ff9aebee5a13f0c63b4b2166294b39a202c1091ad2d884c03e1ed2f041b53f08',
         'inputSha256': retained_hash, 'loopCases': 220, 'riskCases': 222,
-        'unifiedConsumerCases': 276, 'mediaCases': 26,
+        'unifiedConsumerCases': 276,
         'baseline': {'cases': 80, 'failures': 52, 'passed': 28, 'error': 0, 'skipped': 0},
         'meaning': 'Original passing slices and causal reds retained, not newly executed',
     }
     save('comparison.json', outcome)
-    code = pytest_run('baseline-strict',
-        ['tests/test_neon_work_count.py::test_baseline_neon_refuses_strict_work_before_generation'],
-        environments['baseline'])
-    outcome['results']['baseline-strict'] = {'exit': code, 'cases': len(cases('baseline-strict')),
-        'meaning': 'Old provider 7e4ff paired with candidate strict Streaming: expected refusal, not reproduction of the entire original graph'}
+    code = pytest_run('baseline-provider',
+        ['tests/test_discovered_count_limits.py', '-k', 'neon'],
+        environments['baseline'], cwd=baseline)
+    baseline_rows = cases('baseline-provider')
+    outcome['results']['baseline-provider'] = {
+        'exit': code, 'cases': len(baseline_rows),
+        'failures': [row.get('name') for row in baseline_rows if row.find('failure') is not None],
+        'meaning': 'Actual tests-first shared-window failure and passing controls on accepted77 production; not all controls must fail'}
     save('comparison.json', outcome)
     # Continue independent groups even when one reports a known assertion failure.
     groups = {
+        'fixed-provider': (['-m', 'not live', '--import-mode=importlib',
+                           'tests/test_discovered_count_limits.py', 'tests/test_native_count.py',
+                           'tests/test_model_discovery.py', 'tests/test_model_listing.py',
+                           'tests/test_list_models_retry.py', 'tests/test_published_context_window.py',
+                           'tests/test_config_hygiene.py', 'tests/test_extra_request_params.py',
+                           'tests/test_session_media.py', 'tests/test_tool_image_input.py',
+                           'tests/test_thinking_level.py', 'tests/test_reasoning_effort.py',
+                           'tests/test_streaming.py', 'tests/test_network_errors.py',
+                           'tests/test_network_aiohttp_round3.py',
+                           'tests/test_streaming_status_errors.py'], source),
         'fixed-work': (['tests/test_neon_work_count.py::test_neon_counts_full_strict_work_before_sdk_send',
                         'tests/test_neon_work_count.py::test_strict_work_keeps_unavailable_count_fail_closed'], ROOT),
-        'fixed-work-fixture': (['tests/test_ordinary_work_tool_images.py',
-                                'tests/test_tool_image_consumer_join.py',
-                                'tests/test_new_chat_image_storage.py::test_ordinary_inline_provider_sees_only_the_same_admitted_composer_upload',
-                                'tests/test_compact_composer_openai.py::test_ordinary_and_compact_uploads_reach_the_same_openai_wire',
-                                'tests/test_question_attachments.py::test_question_answer_actual_loop_creates_native_provenance_and_pixels'], ROOT),
+        'fixed-media': (['tests/test_gemini_session_media.py'], ROOT),
+        'fixed-loop-ci': (['tests/test_context_provider_identity.py',
+                           'tests/test_waiting_context_maintenance.py'], loop_source),
     }
     for name, (targets, cwd) in groups.items():
         code = pytest_run(name, targets, environments['fixed'], cwd=cwd)
         outcome['results'][name] = {'exit': code, 'cases': len(cases(name))}
         save('comparison.json', outcome)
-    passed('baseline-strict', outcome['results']['baseline-strict']['exit'], expected=2)
+    assert len(baseline_rows) == 17
+    assert outcome['results']['baseline-provider']['exit'] == 1
+    assert outcome['results']['baseline-provider']['failures']
+    assert not any(row.find(tag) is not None for row in baseline_rows for tag in ('error', 'skipped'))
     passed('fixed-work', outcome['results']['fixed-work']['exit'], expected=13)
-    passed('fixed-work-fixture', outcome['results']['fixed-work-fixture']['exit'])
+    passed('fixed-media', outcome['results']['fixed-media']['exit'], expected=26)
+    passed('fixed-loop-ci', outcome['results']['fixed-loop-ci']['exit'], expected=20)
+    passed('fixed-provider', outcome['results']['fixed-provider']['exit'])
+    new_cases = [row for row in cases('fixed-provider') if
+                 row.get('classname', '').endswith('test_discovered_count_limits')
+                 and 'neon' in row.get('name', '')]
+    assert len(new_cases) == 17, len(new_cases)
     outcome['passed'] = True
     save('comparison.json', outcome)
 

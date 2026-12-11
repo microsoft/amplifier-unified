@@ -81,7 +81,14 @@ class Wire:
                             for frame in traceback.extract_stack(limit=30)
                             if "routing" in frame.filename or "provider_gemini" in frame.filename],
             })
-            return httpx.Response(200, json={"models": []})
+            # Public SDK catalogue response, not an injected provider cache.
+            # These are synthetic declared limits, never vendor observations.
+            return httpx.Response(200, json={"models": [
+                {"name": "models/" + model, "inputTokenLimit": WINDOW,
+                 "outputTokenLimit": 65_536,
+                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+                for model in (NEON, "gemini-3.8-flash")
+            ]})
         body = json.loads(outgoing.content)
         if outgoing.url.path.endswith(":countTokens"):
             self.counted.append({"url": str(outgoing.url), "body": body})
@@ -262,8 +269,10 @@ async def test_neon_counts_full_strict_work_before_sdk_send(tmp_path, monkeypatc
         assert result["type"] == "generation.finished", result
         assert result["text"] == "NEON-WORK-OK"
         assert host.sealed and not checks
-        assert not any(row["duringBudget"] for row in wire.catalog_requests), (
-            "Exact documented Neon counting must not fetch discovered limits")
+        # Routing may prime this same API snapshot before the budget call.
+        # Cold counting may discover it itself. Neither path may bypass the API
+        # or fetch a second catalogue for dispatch.
+        assert len(wire.catalog_requests) == 1, wire.catalog_requests
         assert wire.counted and len(wire.sent) == len(wire.dispatched) == 1
         assert wire.violations == []
         assert wire.surface_commits and all(wire.surface_commits)
@@ -299,5 +308,4 @@ async def test_strict_work_keeps_unavailable_count_fail_closed(tmp_path, monkeyp
         assert wire.budgets and all(row.get("decision") is None for row in wire.budgets)
         assert not wire.sent and not wire.dispatched
         assert bool(wire.counted) is (fault in {"invalid-count", "http-error"})
-        if fault != "unknown":
-            assert not any(row["duringBudget"] for row in wire.catalog_requests)
+        assert len(wire.catalog_requests) == 1, wire.catalog_requests
