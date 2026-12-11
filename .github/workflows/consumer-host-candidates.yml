@@ -21,6 +21,10 @@ on:
         type: choice
         default: all
         options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
+      source_overrides:
+        description: Optional JSON list of exact authored component revisions for the initial freeze
+        type: string
+        required: false
       macos_engine_deployment_target:
         description: Explicit supported deployment floor, required only when the selected Mac app includes native engines
         type: string
@@ -67,6 +71,9 @@ on:
       target:
         type: string
         default: all
+      source_overrides:
+        type: string
+        default: ''
       macos_engine_deployment_target:
         type: string
         required: false
@@ -253,6 +260,7 @@ jobs:
         env:
           CONFIGURATION_GROUP: ${{ matrix.configurationGroup }}
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          SOURCE_OVERRIDES_JSON: ${{ inputs.source_overrides }}
         run: |
           uv pip install --system 'packaging==25.0'
           configuration=()
@@ -273,13 +281,20 @@ jobs:
               Path(os.environ['RUNNER_TEMP'], 'runtime-configuration.json').write_bytes(raw)
           elif group == 'windows':
               raise SystemExit('Windows runtime configuration must be committed in the producer source')
+          overrides = os.environ.get('SOURCE_OVERRIDES_JSON', '')
+          if overrides:
+              Path(os.environ['RUNNER_TEMP'], 'source-overrides.json').write_text(overrides, encoding='utf-8')
           PY
           if [[ -f "$RUNNER_TEMP/runtime-configuration.json" ]]; then
             configuration=(--configuration "$RUNNER_TEMP/runtime-configuration.json")
           fi
+          source_overrides=()
+          if [[ -n "$SOURCE_OVERRIDES_JSON" ]]; then
+            source_overrides=(--source-overrides "$RUNNER_TEMP/source-overrides.json")
+          fi
           application=()
           if [[ -n "$APPLICATION_RUN" ]]; then test -f application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" "${source_overrides[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
           if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -289,6 +304,7 @@ jobs:
             ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
             ${{ runner.temp }}/frozen-consumer/producer-inputs.json
             ${{ runner.temp }}/frozen-consumer/runtime-configuration.json
+            ${{ runner.temp }}/frozen-consumer/source-overrides.json
             ${{ runner.temp }}/frozen-consumer/application-run.json
             ${{ runner.temp }}/frozen-consumer/collection/collection.json
           if-no-files-found: error

@@ -369,6 +369,64 @@ def test_initial_source_choices_preserve_immutable_selector_refusal(tmp_path):
     assert not (tmp_path / 'new').exists()
 
 
+def test_workflow_source_choices_only_feed_initial_freeze():
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    events = workflow.get('on', workflow.get(True))
+    for event in ('workflow_dispatch', 'workflow_call'):
+        option = events[event]['inputs']['source_overrides']
+        assert option['type'] == 'string' and not option.get('required', False)
+        assert option.get('default', '') == ''
+    freeze = workflow['jobs']['freeze']
+    step = next(row for row in freeze['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
+    assert step['env']['SOURCE_OVERRIDES_JSON'] == '${{ inputs.source_overrides }}'
+    assert '${{ inputs.source_overrides }}' not in step['run']
+    assert 'source_overrides=(--source-overrides "$RUNNER_TEMP/source-overrides.json")' in step['run']
+    assert '"${source_overrides[@]}" --freeze-only' in step['run']
+    upload = next(row for row in freeze['steps'] if row.get('uses', '').startswith('actions/upload-artifact@'))
+    assert '${{ runner.temp }}/frozen-consumer/source-overrides.json' in upload['with']['path'].splitlines()
+    native = workflow['jobs']['native']
+    assert 'inputs.source_overrides' not in json.dumps(native)
+    build = next(row['run'] for row in native['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
+    assert '--source-overrides' not in build
+    assert '--frozen-sources' in build and '--runtime-lock' in build
+
+
+@pytest.mark.parametrize('selection', ['absent', 'exact', 'malformed', 'not-list', 'not-commit'])
+def test_workflow_source_choices_remain_json_and_use_existing_validation(tmp_path, monkeypatch, selection):
+    import yaml
+    workflow = yaml.safe_load((Path(__file__).parents[1] / '.github/workflows/consumer-host-candidates.yml').read_text())
+    step = next(row for row in workflow['jobs']['freeze']['steps'] if 'scripts/build_consumer_candidate.py' in row.get('run', ''))
+    script = step['run'].split("python - <<'PY'\n", 1)[1].split('\nPY', 1)[0]
+    checkout, source, _wheel, _raw = application_fixture(tmp_path)
+    marker = tmp_path / 'must-not-execute'
+    selected = [{'uri': 'git+https://github.com/microsoft/example@main', 'revision': 'a' * 40,
+                 'reason': 'Retain exact source\n$(touch "' + str(marker) + '")'}]
+    if selection == 'not-commit':
+        selected[0]['revision'] = 'main'
+    supplied = {'absent': '', 'malformed': '[', 'not-list': '{}'}.get(selection, json.dumps(selected))
+    result = subprocess.run([sys.executable, '-c', script], cwd=checkout, capture_output=True,
+                            env=dict(os.environ, GITHUB_SHA=source, RUNNER_TEMP=str(tmp_path),
+                                     CONFIGURATION_GROUP='default', SOURCE_OVERRIDES_JSON=supplied))
+    assert result.returncode == 0, result.stderr.decode()
+    assert not marker.exists()
+    captured = tmp_path / 'source-overrides.json'
+    if selection == 'absent':
+        assert not captured.exists()
+        return
+    assert captured.read_text() == supplied
+    if selection == 'exact':
+        assert json.loads(candidate.source_override_bytes(captured)) == selected
+        return
+    def unexpected(*args, **kwargs):
+        pytest.fail('Invalid workflow source choices reached application/build preparation')
+    monkeypatch.setattr(candidate, 'application_wheel', unexpected)
+    with pytest.raises(ValueError):
+        candidate.prepare_collection(distributions=tmp_path, host_resolution=tmp_path, source=source,
+                                     output=tmp_path / 'new', source_overrides=captured)
+    assert not (tmp_path / 'new').exists()
+
+
 def declared_configuration():
     return {'schema_version': 1, 'profiles': ['work'],
             'providers': [{'module': 'provider-example',
