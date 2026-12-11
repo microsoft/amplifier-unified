@@ -1,5 +1,6 @@
 """The complete native graph is independently bound to locked build inputs."""
 import json
+import copy
 from pathlib import Path
 import sys
 
@@ -76,6 +77,98 @@ def verify(selected):
 def test_work_only_component_is_checked_against_independent_locked_source(selected):
     graph = verify(selected)
     assert graph[1]['name'] == 'work-only-tool' and graph[1]['revision'] == 'b' * 40
+
+
+def reused_fixture(folder):
+    from amplifier_web.consumer_composition import runtime_input_digest
+    original = {'source': 'a' * 40, 'version': '1.2.3', 'target': 'darwin-aarch64',
+        'python': 'python/bin/python3.13', 'features': [], 'runtime_roots': [],
+        'build_inputs': {'wheels': [{'name': 'amplifier-unified', 'version': '1.2.3', 'sha256': 'd' * 64}],
+                         'signing': {'kind': 'macos-codesign', 'adHoc': True, 'identity': '-'}},
+        'files': [{'path': path, 'sha256': '1' * 64, 'size': 10, 'mode': mode} for path, mode in
+                  [('python/bin/python3.13', 0o755), ('runtime/source.py', 0o644),
+                   ('python/lib/python3.13/site-packages/work.dist-info/RECORD', 0o644)]]}
+    inputs, old_probe = input_fixture(folder, original, work=True)
+    runtime = copy.deepcopy(original)
+    runtime['build_inputs']['wheels'] = runtime['build_inputs']['wheels'][1:]
+    contract = {'requiresPython': '>=3.13', 'requiresDist': [], 'providesExtra': [], 'workerSha256': '5' * 64}
+    runtime['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-runtime', 'applicationContract': contract,
+                              'applicationVersion': None, 'inputSha256': runtime_input_digest(runtime, contract)}
+    archive = {'name': 'amplifier-runtime-1.2.3-darwin-aarch64.zip', 'sha256': '6' * 64, 'size': 123,
+               'inputSha256': runtime['composition']['inputSha256']}
+    write(inputs / 'original-manifest.json', original)
+    candidate = {key: original[key] for key in ('source', 'version', 'target')}
+    candidate.update(manifestSha256=native.sha256(inputs / 'original-manifest.json'),
+                     qualification=old_probe, composition={'runtime': archive})
+    write(inputs / 'original-candidate.json', candidate)
+    write(inputs / 'original-runtime.json', runtime)
+    reuse = {name + 'Sha256': native.sha256(inputs / ('original-' + name + '.json'))
+             for name in ('manifest', 'candidate', 'runtime')}
+    reuse['archive'] = archive
+    final = copy.deepcopy(original)
+    final.update(version='1.2.4', source='f' * 40)
+    final['build_inputs']['wheels'][0].update(version='1.2.4', sha256='8' * 64)
+    application = {'schemaVersion': 1, 'kind': 'amplifier-application', 'version': final['version'],
+        'revision': final['source'], 'contract': contract,
+        'wheel': {'filename': 'amplifier_unified-1.2.4-py3-none-any.whl', 'sha256': '8' * 64,
+                  'size': 100, 'origin': 'file:///original/app.whl'},
+        'files': [{'path': 'amplifier_web/cli.py', 'sha256': '4' * 64, 'size': 10, 'mode': 0o644}]}
+    write(inputs / 'application.json', application)
+    reuse['applicationSha256'] = native.sha256(inputs / 'application.json')
+    final['files'].append({**application['files'][0], 'path': 'python/lib/python3.13/site-packages/amplifier_web/cli.py'})
+    final['files'][0].update(sha256='2' * 64, size=12)
+    final['files'][2].update(sha256='3' * 64, size=14)
+    final['build_inputs']['signing'] = {'kind': 'macos-codesign', 'adHoc': False,
+        'identity': 'Developer ID Application: Test',
+        'files': [{'path': final['python'], 'beforeSha256': '1' * 64, 'sha256': '2' * 64}],
+        'updatedWheelRecords': ['work.dist-info/RECORD']}
+    record = copy.deepcopy(old_probe)
+    record['runtimeReuse'] = reuse
+    record['runtime']['probe']['version'] = final['version']
+    record['runtime']['componentGraph'][0].update(version=final['version'], revision=final['source'])
+    record['runtime']['componentDigest'] = digest(record['runtime']['componentGraph'])
+    return final, inputs, record
+
+
+def test_retained_runtime_changes_app_and_signatures_without_rewriting_materialization(tmp_path):
+    selected = reused_fixture(tmp_path)
+    before = {path.name: path.read_bytes() for path in selected[1].iterdir()}
+    graph = verify(selected)
+    assert graph[0]['revision'] == 'f' * 40 and graph[1]['revision'] == 'b' * 40
+    assert native.load(selected[1] / 'materialization.json')['app']['revision'] == 'a' * 40
+    assert before == {path.name: path.read_bytes() for path in selected[1].iterdir()}
+
+
+@pytest.mark.parametrize('change', ['manifest', 'candidate', 'runtime', 'dependency', 'original-signature',
+    'final-signature', 'unrelated-file', 'missing-file', 'extra-file', 'application-file', 'file-mode',
+    'extra-signature', 'arbitrary-record', 'ad-hoc'])
+def test_retained_runtime_rejects_substitution_or_unexplained_transformation(tmp_path, change):
+    manifest, inputs, record = selected = reused_fixture(tmp_path)
+    if change in {'manifest', 'candidate', 'runtime'}:
+        (inputs / ('original-' + change + '.json')).write_text('{}')
+    elif change == 'dependency':
+        manifest['build_inputs']['wheels'][1]['sha256'] = '0' * 64
+    elif change in {'original-signature', 'final-signature'}:
+        manifest['build_inputs']['signing']['files'][0][
+            'beforeSha256' if change == 'original-signature' else 'sha256'] = '0' * 64
+    elif change == 'unrelated-file':
+        manifest['files'][1]['sha256'] = '0' * 64
+    elif change == 'missing-file':
+        manifest['files'].pop(1)
+    elif change == 'extra-file':
+        manifest['files'].append({**manifest['files'][1], 'path': 'runtime/unselected.py'})
+    elif change == 'application-file':
+        manifest['files'][-1]['sha256'] = '0' * 64
+    elif change == 'file-mode':
+        manifest['files'][0]['mode'] = 0o644
+    elif change == 'extra-signature':
+        manifest['build_inputs']['signing']['files'].append({'path': 'not-retained'})
+    elif change == 'arbitrary-record':
+        manifest['build_inputs']['signing']['updatedWheelRecords'].append('../../runtime/source.py')
+    else:
+        manifest['build_inputs']['signing']['adHoc'] = True
+    with pytest.raises(ValueError):
+        verify(selected)
 
 
 @pytest.mark.parametrize('change', ['missing-row', 'extra-row', 'commit', 'version', 'hash', 'subdirectory',

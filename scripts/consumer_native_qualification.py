@@ -20,10 +20,10 @@ FLAGS = ('ok', 'isolated', 'packageInEnvironment', 'frontendPresent',
          'loginAvailable', 'workerImportsAvailable')
 
 
-def load(path):
+def load(path, *, limit=4 * 1024 * 1024):
     from amplifier_web.consumer_bundles import _object
     path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError('Expected bounded original native qualification inputs')
     return json.loads(path.read_bytes(), object_pairs_hook=_object)
 
@@ -109,12 +109,94 @@ def verify(record, *, manifest, manifest_sha256, inputs):
             or probe.get('version') != manifest['version'] or probe.get('stage') != 'complete'
             or qualified.get('extras') != manifest.get('features', [])
             or qualified.get('componentDigest') != digest(graph)
-            or graph != locked_graph(manifest, inputs)):
+            or graph != (reused_graph(manifest, inputs, record['runtimeReuse'])
+                         if 'runtimeReuse' in record else locked_graph(manifest, inputs))):
         raise ValueError('Actual installed native graph or probe differs from the complete locked inputs')
     return graph
 
 
-def qualify(host, *, inputs):
+def reused_graph(manifest, inputs, reuse):
+    """Keep original materialization immutable when only app/signatures change."""
+    from amplifier_web.consumer_composition import composed_manifest, runtime_descriptor
+    from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES
+    inputs = Path(inputs)
+    originals = {}
+    for name in ('manifest', 'candidate', 'runtime'):
+        path = inputs / ('original-' + name + '.json')
+        if reuse.get(name + 'Sha256') != sha256(path):
+            raise ValueError('Retained runtime qualification input changed')
+        originals[name] = load(path, limit=MAX_MANIFEST_BYTES if name != 'candidate' else 4 * 1024 * 1024)
+    original, candidate = originals['manifest'], originals['candidate']
+    runtime = runtime_descriptor(originals['runtime'])
+    application_path = inputs / 'application.json'
+    if reuse.get('applicationSha256') != sha256(application_path):
+        raise ValueError('Composed application descriptor changed')
+    application = load(application_path, limit=MAX_MANIFEST_BYTES)
+    expected = composed_manifest(application, runtime)
+    if any(expected[key] != manifest[key] for key in ('source', 'version', 'target')):
+        raise ValueError('Composed application differs from the final native identity')
+    if ('runtimeReuse' in candidate.get('qualification', {})
+            or candidate.get('manifestSha256') != reuse['manifestSha256']
+            or any(candidate.get(key) != original.get(key) for key in ('source', 'version', 'target'))
+            or any(runtime.get(key) != original.get(key) for key in ('source', 'version', 'target'))
+            or candidate.get('composition', {}).get('runtime') != reuse.get('archive')
+            or runtime['composition']['inputSha256'] != reuse['archive'].get('inputSha256')
+            or runtime['composition']['applicationVersion'] not in {None, manifest['version']}):
+        raise ValueError('Retained runtime differs from its original qualified candidate')
+    graph = verify(candidate['qualification'], manifest=original,
+                   manifest_sha256=reuse['manifestSha256'], inputs=inputs)
+    original_inputs = dict(original['build_inputs'])
+    original_inputs['wheels'] = [row for row in original_inputs['wheels'] if row['name'] != 'amplifier-unified']
+    original_files = {row['path']: row for row in original.get('files', [])}
+    if (runtime['build_inputs'] != original_inputs
+            or any(row != original_files.get(row['path']) for row in runtime['files'])
+            or any(runtime.get(key) != original.get(key)
+                   for key in ('python', 'features', 'runtime_roots', 'runtime'))):
+        raise ValueError('Reusable runtime no longer matches the original materialized payload')
+    # Application identity is deliberately new. No dependency or build receipt
+    # is rewritten to pretend it was materialized with that application.
+    for key in ('target', 'python', 'features', 'runtime_roots', 'runtime'):
+        if manifest.get(key) != runtime.get(key):
+            raise ValueError('Composition changed the retained runtime selection')
+    before = {key: value for key, value in runtime['build_inputs'].items() if key != 'signing'}
+    after = {key: value for key, value in manifest['build_inputs'].items() if key != 'signing'}
+    app = [row for row in after['wheels'] if row['name'] == 'amplifier-unified']
+    after['wheels'] = [row for row in after['wheels'] if row['name'] != 'amplifier-unified']
+    if (before != after or len(app) != 1 or app[0]['version'] != manifest['version']
+            or app[0]['sha256'] != application['wheel']['sha256']
+            or any(row['name'] == 'amplifier-unified' for row in before['wheels'])):
+        raise ValueError('Composition changed the retained dependency graph')
+    signing = manifest['build_inputs'].get('signing', {})
+    if (signing.get('kind') != 'macos-codesign' or signing.get('adHoc') is not False
+            or not str(signing.get('identity', '')).startswith('Developer ID Application:')):
+        raise ValueError('Retained runtime requires the normal Developer ID transformation')
+    old = {row['path']: row for row in runtime['files']}
+    new = {row['path']: row for row in manifest['files']}
+    wanted = {row['path']: row for row in expected['files']}
+    if new.keys() != wanted.keys() or any(new[path] != wanted[path] for path in new.keys() - old.keys()):
+        raise ValueError('Signing added files or changed the original composed application')
+    signed = {row['path']: row for row in signing.get('files', [])}
+    records = {'python/lib/python3.13/site-packages/' + name
+               for name in signing.get('updatedWheelRecords', [])}
+    if (not signed or len(signed) != len(signing['files']) or not signed.keys() <= old.keys()
+            or not records <= old.keys() or any(not name.endswith('.dist-info/RECORD') for name in records)):
+        raise ValueError('Signing transformation does not name retained runtime files')
+    for path, previous in old.items():
+        current = new.get(path)
+        if current is None or current['mode'] != previous['mode']:
+            raise ValueError('Signing removed or changed a retained runtime file mode')
+        if path in signed:
+            change = signed[path]
+            if (change.get('beforeSha256') != previous['sha256']
+                    or change.get('sha256') != current['sha256']):
+                raise ValueError('Signing transformation lost its original file binding')
+        elif path not in records and current != previous:
+            raise ValueError('Signing changed an unrelated retained runtime file')
+    return [{**row, 'version': manifest['version'], 'revision': manifest['source']}
+            if row['name'] == 'amplifier-unified' else row for row in graph]
+
+
+def qualify(host, *, inputs, runtime_reuse=None):
     from amplifier_web.consumer_bundles import validate_bundle
     from materialize_consumer_inputs import build_environment
     host, inputs = Path(host).resolve(), Path(inputs).resolve()
@@ -145,6 +227,8 @@ print(json.dumps(asyncio.run(qualify_runtime(runtime))))
     record = {'schema_version': 1, 'manifestSha256': manifest_sha256,
               'materializationSha256': sha256(inputs / 'materialization.json'),
               'runtime': json.loads(result.stdout)}
+    if runtime_reuse is not None:
+        record['runtimeReuse'] = runtime_reuse
     verify(record, manifest=manifest, manifest_sha256=manifest_sha256, inputs=inputs)
     validate_bundle(host, expected_sha256=manifest_sha256)
     return record
