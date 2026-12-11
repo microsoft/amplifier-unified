@@ -1616,7 +1616,8 @@ def recomposition_inputs(tmp_path, monkeypatch, *, version='1.0.0'):
     case = SimpleNamespace(fixture=fixture, folder=original_root, original=original, inputs=inputs,
         candidate=candidate, candidate_path=candidate_path, inputs_path=inputs_path, runtime=runtime,
         checkout=checkout, repository=checkout, source=source, version=version, head=source, dirty='', work=tmp_path / 'recomposed',
-        evidence=tmp_path / 'evidence', bind=bind, calls=[], environments=[], git_reads=[], requires=('worker==2.0.0',))
+        evidence=tmp_path / 'evidence', bind=bind, calls=[], environments=[], git_reads=[],
+        public_reads=[], requires=('worker==2.0.0',))
     def git(command, *, cwd, text):
         assert Path(cwd) == checkout and text is True
         case.git_reads.append(command)
@@ -1627,7 +1628,27 @@ def recomposition_inputs(tmp_path, monkeypatch, *, version='1.0.0'):
         assert command == ['git', 'status', '--porcelain']
         return case.dirty
     monkeypatch.setattr(fixture.subprocess, 'check_output', git)
-    monkeypatch.setattr(fixture.shutil, 'which', lambda name: '/existing/uv' if name == 'uv' else None)
+    from amplifier_web import release_channels
+    import consumer_release_handoff
+    import io
+    def public_json(endpoint):
+        case.public_reads.append(endpoint)
+        if endpoint.endswith('/commits/v' + case.version):
+            return {'sha': source}
+        assert endpoint.endswith('/releases/tags/v' + case.version)
+        distribution = tmp_path / 'published'; distribution.mkdir()
+        packed, _ = application(distribution, version=case.version, revision=source, requires=case.requires)
+        case.published_bytes = packed.read_bytes()
+        name = f'amplifier-application-{case.version}.zip'
+        case.public_asset = {'id': 31, 'name': name, 'size': len(case.published_bytes),
+            'digest': 'sha256:' + shared.digest(packed),
+            'browser_download_url': f'https://github.com/microsoft/amplifier-unified/releases/download/v{case.version}/{name}'}
+        return {'id': 21, 'tag_name': 'v' + case.version, 'draft': False, 'prerelease': False,
+                'assets': [case.public_asset]}
+    monkeypatch.setattr(consumer_release_handoff.Github, 'json', lambda self, endpoint: public_json(endpoint))
+    fetch = release_channels.fetch
+    monkeypatch.setattr(release_channels, 'fetch',
+        lambda artifact, destination: fetch(artifact, destination, open_url=lambda _: io.BytesIO(case.published_bytes)))
     monkeypatch.setenv('GH_TOKEN', 'private-artifact-token')
     monkeypatch.setenv('GITHUB_TOKEN', 'private-workflow-token')
     def execute(command, **kwargs):
@@ -1640,35 +1661,21 @@ def recomposition_inputs(tmp_path, monkeypatch, *, version='1.0.0'):
         case.environments.append(dict(kwargs['env']))
         def option(name):
             return command[command.index('--' + name) + 1]
-        if command[0] == '/existing/uv':
-            assert command[1:5] == ['build', '--offline', '--no-build-isolation', '--no-python-downloads']
-            assert option('python') == sys.executable
-            distribution = Path(option('out-dir')); distribution.mkdir()
-            packed, _ = application(distribution, version=case.version, revision=source, requires=case.requires)
-            packed.rename(distribution / f'amplifier-application-{case.version}.zip')
-            (distribution / 'SHA256SUMS').write_text('Synthetic build receipt.\n')
-            value = {'built': True}
+        assert command[:5] == [sys.executable, '-I', '-X', 'utf8', '-B']
+        script = Path(command[5]); assert script.parent == checkout / 'scripts'
+        if script.name == 'package_consumer_composition.py' and command[6] == 'release':
+            value = release(Path(option('application')), Path(option('runtime')), Path(option('output')),
+                application_url=option('application-url'), runtime_url=option('runtime-url'),
+                manifest_url=option('manifest-url'), runtime_input_sha256=option('runtime-input-sha256'),
+                sequence=int(option('sequence')))
+        elif script.name == 'package_consumer_composition.py' and command[6] == 'compose':
+            value = composition.compose(Path(option('application')), Path(option('runtime')),
+                Path(option('manifest')), Path(option('output')),
+                recipe=json.loads(Path(option('recipe')).read_bytes()))
         else:
-            assert command[:5] == [sys.executable, '-I', '-X', 'utf8', '-B']
-            script = Path(command[5]); assert script.parent == checkout / 'scripts'
-            if script.name == 'release.py':
-                assert command[6] in {'stage-source', 'verify'}
-                assert option('revision') == source and option('version') == case.version
-                assert option('repository') == 'microsoft/amplifier-unified'
-                value = {'checked': True}
-            elif script.name == 'package_consumer_composition.py' and command[6] == 'release':
-                value = release(Path(option('application')), Path(option('runtime')), Path(option('output')),
-                    application_url=option('application-url'), runtime_url=option('runtime-url'),
-                    manifest_url=option('manifest-url'), runtime_input_sha256=option('runtime-input-sha256'),
-                    sequence=int(option('sequence')))
-            elif script.name == 'package_consumer_composition.py' and command[6] == 'compose':
-                value = composition.compose(Path(option('application')), Path(option('runtime')),
-                    Path(option('manifest')), Path(option('output')),
-                    recipe=json.loads(Path(option('recipe')).read_bytes()))
-            else:
-                assert script.name == 'package_consumer_archive.py'
-                value = seal(Path(option('host')), Path(option('output')),
-                    expected_sha256=option('manifest-sha256'), target=option('target'))
+            assert script.name == 'package_consumer_archive.py'
+            value = seal(Path(option('host')), Path(option('output')),
+                expected_sha256=option('manifest-sha256'), target=option('target'))
         kwargs['stdout'].write('Finite command progress.\n' + json.dumps(value) + '\n')
         return SimpleNamespace(returncode=0)
     monkeypatch.setattr(fixture.subprocess, 'run', execute)
@@ -1704,9 +1711,13 @@ def test_retained_runtime_recomposition_binds_new_application_and_keeps_original
         **case.inputs['runtime']}
     assert proof['status'] == 'prepared' and proof['sequenceScope'] == 'private-local-only'
     assert_recomposition_contract_evidence(case, proof)
-    assert proof['runtimeRebuilt'] is proof['published'] is proof['nativeInstallQualified'] is False
-    assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release', 'compose', 'seal']
-    assert len(case.calls) == 6 and len(case.git_reads) == 6
+    assert proof['runtimeRebuilt'] is proof['applicationRebuilt'] is proof['published'] is proof['nativeInstallQualified'] is False
+    assert [row['name'] for row in proof['commands']] == ['release', 'compose', 'seal']
+    assert len(case.calls) == 3 and len(case.git_reads) == 6
+    assert (case.work / f'dist/amplifier-application-{version}.zip').read_bytes() == case.published_bytes
+    assert proof['applicationOriginal'] == {'releaseId': 21, 'assetId': 31, 'tag': 'v' + version,
+        'source': case.source, 'url': case.public_asset['browser_download_url'],
+        'size': case.public_asset['size'], 'sha256': case.public_asset['digest'][7:]}
     assert json.loads((case.evidence / 'recomposition.json').read_bytes()) == proof
     for row in proof['commands']:
         assert row['exitCode'] == 0 and row['elapsedSeconds'] >= 0
@@ -1740,10 +1751,47 @@ def test_retained_runtime_recomposition_isolated_python_reads_utf8_notes(tmp_pat
     assert result.stderr == '' and notes.read_bytes() == raw
 
 
+@pytest.mark.parametrize('changed', ['tag', 'source', 'draft', 'missing', 'duplicate', 'url',
+                                    'digest', 'size', 'descriptor-source', 'descriptor-version'])
+def test_retained_runtime_recomposition_refuses_changed_published_application(tmp_path, monkeypatch, changed):
+    import consumer_release_handoff
+    from tests.test_consumer_composition import application
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    original_json = consumer_release_handoff.Github.json
+    def changed_json(self, endpoint):
+        value = original_json(self, endpoint)
+        if '/commits/' in endpoint:
+            if changed == 'source': value['sha'] = '8' * 40
+            return value
+        asset = value['assets'][0]
+        if changed == 'tag': value['tag_name'] = 'v1.0.1'
+        elif changed == 'draft': value['draft'] = True
+        elif changed == 'missing': value['assets'] = []
+        elif changed == 'duplicate': value['assets'].append(dict(asset))
+        elif changed == 'url': asset['browser_download_url'] += '.other'
+        elif changed == 'digest': asset['digest'] = 'sha256:' + '0' * 64
+        elif changed == 'size': asset['size'] += 1
+        elif changed.startswith('descriptor-'):
+            other = tmp_path / 'other'; other.mkdir()
+            packed, _ = application(other,
+                version='1.0.1' if changed == 'descriptor-version' else case.version,
+                revision='8' * 40 if changed == 'descriptor-source' else case.source)
+            case.published_bytes = packed.read_bytes()
+            asset.update(digest='sha256:' + shared.digest(packed), size=len(case.published_bytes))
+        return value
+    monkeypatch.setattr(consumer_release_handoff.Github, 'json', changed_json)
+    with pytest.raises(ValueError):
+        case.fixture.recompose_retained_application(case.folder, case.original,
+            case.checkout, case.source, case.work, case.evidence)
+    proof = json.loads((case.evidence / 'recomposition.json').read_bytes())
+    assert proof['status'] == 'failed' and proof['applicationRebuilt'] is False
+    assert case.calls == [] and not (case.work / 'host').exists()
+
+
 @pytest.mark.parametrize('changed', ['source-shape', 'source-head', 'nested-checkout', 'dirty', 'version',
     'candidate-digest', 'candidate-source', 'candidate-version', 'candidate-target',
     'inputs-mismatch', 'original-manifest', 'runtime-name', 'runtime-size', 'runtime-hash', 'runtime-input-shape'])
-def test_retained_runtime_recomposition_refuses_unbound_source_or_original_before_build(tmp_path, monkeypatch, changed):
+def test_retained_runtime_recomposition_refuses_unbound_source_or_original_before_download(tmp_path, monkeypatch, changed):
     case = recomposition_inputs(tmp_path, monkeypatch)
     if changed == 'source-shape': case.source = 'HEAD'
     elif changed == 'source-head': case.head = '8' * 40
@@ -1764,7 +1812,7 @@ def test_retained_runtime_recomposition_refuses_unbound_source_or_original_befor
     with pytest.raises(ValueError):
         case.fixture.recompose_retained_application(case.folder, case.original,
             case.checkout, case.source, case.work, case.evidence)
-    assert case.calls == [] and not case.work.exists() and not case.evidence.exists()
+    assert case.calls == case.public_reads == [] and not case.work.exists() and not case.evidence.exists()
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -1784,7 +1832,7 @@ def test_retained_runtime_recomposition_stops_before_payload_on_incompatible_inp
     assert_recomposition_contract_evidence(case, proof)
     assert (proof['application']['contract'] != proof['runtimeContract']) == (changed == 'application-contract')
     assert proof['runtimeOriginal']['originalConclusion'] == 'failure'
-    assert [row['name'] for row in proof['commands']] == ['stage-source', 'build', 'verify', 'release']
+    assert [row['name'] for row in proof['commands']] == ['release']
     assert not (case.work / 'host').exists() and not (case.work / 'archive').exists()
     assert {path: path.read_bytes() for path in before} == before
 
