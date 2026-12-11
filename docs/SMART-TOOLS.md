@@ -294,7 +294,7 @@ for installed code. Tool metadata and rendered content remain untrusted data.
 MCP App views require an explicitly configured separate origin. Upgrading does
 not invent a hostname, change DNS or grant certificate trust: existing views
 refuse to open until this setup is complete. Ordinary tool calls remain usable.
-The old same-origin `/api/smart-tools/app/` document route is disabled.
+The same-origin `/api/canvas/{identity}/document` route refuses MCP App documents.
 
 In the installation's `config/server.yaml`, add `mcp_sandbox` alongside the
 existing server settings, then use the normal service restart:
