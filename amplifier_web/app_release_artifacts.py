@@ -15,6 +15,7 @@ import re
 import stat
 from urllib.parse import urljoin, urlsplit
 import zipfile
+from . import review_mode
 
 REPOSITORY = 'microsoft/amplifier-unified'
 SOURCE = 'https://github.com/' + REPOSITORY
@@ -107,6 +108,7 @@ def _verify_archive(path, value, version, revision):
             if hashlib.file_digest(stream, 'sha256').hexdigest() != value['sha256']:
                 raise ValueError('Application release checksum verification failed')
         with zipfile.ZipFile(path) as archive:
+            review_mode.reject_archive(archive.namelist(), archive.read)
             if archive.namelist().count(STAMP) != 1 or archive.getinfo(STAMP).file_size > STAMP_LIMIT:
                 raise ValueError('Application release source record is missing or invalid')
             stamp = validate_stamp(json.loads(archive.read(STAMP)), version, revision)
@@ -180,6 +182,8 @@ def pinned_members(path, checksum, version, revision, names, *, limit=262144):
             observed = Observed(stream)
             with zipfile.ZipFile(observed) as archive:
                 all_names = archive.namelist()
+                # Already digest-qualified delivery: preserve bounded member reads.
+                review_mode.reject_markers(all_names)
                 selected = {}
                 for name in (*names, STAMP):
                     if all_names.count(name) != 1 or archive.getinfo(name).file_size > (STAMP_LIMIT if name == STAMP else limit):

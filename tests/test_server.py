@@ -2,6 +2,8 @@ import json
 import asyncio
 from pathlib import Path
 import re
+import copy
+import pytest
 
 from amplifier_web.server import create_app
 from test_service import Runtime
@@ -52,6 +54,113 @@ async def test_local_maintenance_observation_uses_existing_settings_and_health_a
     assert second['maintenance']['parts'][0]['version'] == second['version']
     assert 'sessions' not in second['maintenance']
     assert 'diagnostics' not in second['maintenance']['updates']
+
+
+@pytest.mark.parametrize("oauth", [
+    {},
+    {"clientMetadataUrl": "https://client.example/setup.json"},
+    {"issuer": "https://issuer.example", "clientId": "registered"},
+    {"issuer": "https://issuer.example", "clientId": "registered",
+     "clientSecretEnv": "MCP_CLIENT_SECRET"},
+], ids=["empty", "cimd", "registered", "registered-secret-reference"])
+async def test_oauth_public_configure_accepts_identity_preserves_and_clears(
+        authenticated_client, tmp_path, monkeypatch, oauth):
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=runtime, voice=False, background_updates=False)
+    service = app['service']
+    client = await authenticated_client(app)
+    connection_attempts = []
+
+    async def forbidden_connect(*args, **kwargs):
+        connection_attempts.append(True)
+        raise AssertionError("Saving OAuth settings must not connect")
+
+    monkeypatch.setattr(service.smart_tools, 'connect', forbidden_connect)
+    base = {'id': 'oauth-public', 'name': 'Public OAuth', 'transport': 'streamable-http',
+            'url': 'https://resource.example/mcp', 'auth': 'oauth'}
+
+    async def configure(values, command):
+        response = await client.post('/api/actions',
+            json={'action': 'smartTools.configure', 'id': command, 'args': values})
+        payload = await response.json()
+        assert response.status == 200, payload
+        assert payload['accepted'] is True
+        operation = await service.wait_smart_tool(payload['operationId'])
+        assert operation['status'] == 'completed', operation
+        return service.smart_tools._server(base['id'])
+
+    row = await configure({**base, 'oauth': oauth}, 'oauth-save')
+    assert row.get('oauth', {}) == oauth
+    assert row['connectionState'] == 'disconnected'
+    from amplifier_web.smart_tools import configuration_key
+    from amplifier_web.mcp_oauth import Storage
+    key = configuration_key(row)
+    storage = Storage(service.smart_tools.oauth, base['id'])
+    storage.data['fixturePreservationMarker'] = 'synthetic saved state'
+    storage.save()
+    saved = storage.path.read_bytes()
+    renamed = await configure({**base, 'name': 'Renamed'}, 'oauth-preserve')
+    assert renamed.get('oauth', {}) == oauth
+    assert configuration_key(renamed) == key
+    assert storage.path.read_bytes() == saved
+    cleared = await configure({**base, 'oauth': {}}, 'oauth-clear')
+    assert 'oauth' not in cleared
+    if oauth:
+        assert not storage.path.exists()  # Existing changed-identity rule, not remote revocation.
+    else:
+        assert storage.path.read_bytes() == saved
+    assert connection_attempts == []
+    assert not service.smart_tools.connections and not service.smart_tools.oauth.sessions
+    assert runtime.started == runtime.sent == []
+
+
+@pytest.mark.parametrize("oauth, rejection", [
+    ({"clientMetadataUrl": "https://client.example/setup.json", "clientId": "mixed"}, "semantic"),
+    ({"issuer": "https://issuer.example"}, "semantic"),
+    ({"clientId": "missing-issuer"}, "semantic"),
+    ({"clientMetadataUrl": "http://client.example/setup.json"}, "semantic"),
+    ({"issuer": "https://issuer.example", "clientId": "registered", "clientSecretEnv": "not a variable"}, "semantic"),
+    ({"clientMetadataUrl": 123}, "schema"),
+    ({"issuer": "https://issuer.example", "clientId": "x" * 2001}, "schema"),
+    ({"issuer": "https://issuer.example", "clientId": "registered", "clientSecretEnv": "X" * 201}, "schema"),
+    ({"issuer": "https://issuer.example", "clientId": "registered", "clientSecret": "forbidden"}, "schema"),
+    ([], "schema"),
+])
+async def test_oauth_public_configure_rejects_invalid_identity_without_mutation(
+        authenticated_client, tmp_path, oauth, rejection):
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=runtime, voice=False, background_updates=False)
+    service = app['service']
+    client = await authenticated_client(app)
+    base = {'id': 'oauth-public', 'name': 'Original', 'transport': 'streamable-http',
+            'url': 'https://resource.example/mcp', 'auth': 'oauth'}
+    seeded = await (await client.post('/api/actions',
+        json={'action': 'smartTools.configure', 'id': 'oauth-original', 'args': base})).json()
+    assert seeded['accepted'] is True
+    assert (await service.wait_smart_tool(seeded['operationId']))['status'] == 'completed'
+    original = copy.deepcopy(service.smart_tools._server(base['id']))
+    from amplifier_web.mcp_oauth import Storage
+    storage = Storage(service.smart_tools.oauth, base['id'])
+    storage.data['fixturePreservationMarker'] = 'synthetic saved state'
+    storage.save()
+    saved = storage.path.read_bytes()
+    response = await client.post('/api/actions', json={'action': 'smartTools.configure',
+        'id': 'oauth-invalid', 'args': {**base, 'name': 'Must not persist', 'oauth': oauth}})
+    payload = await response.json()
+    if rejection == 'schema':
+        assert response.status == 400 and payload['accepted'] is False, payload
+        assert service.smart_tools.operation('oauth-invalid') is None
+    else:
+        # Valid JSON shape still has to pass the unchanged semantic validator.
+        assert response.status == 200 and payload['accepted'] is True, payload
+        operation = await service.wait_smart_tool(payload['operationId'])
+        assert operation['status'] == 'failed' and operation['error'], operation
+    assert service.smart_tools._server(base['id']) == original
+    assert storage.path.read_bytes() == saved
+    assert not service.smart_tools.connections and not service.smart_tools.oauth.sessions
+    assert runtime.started == runtime.sent == []
 
 
 async def test_frontend_has_real_stylesheet_asset(authenticated_client, tmp_path):

@@ -276,7 +276,7 @@ def test_create_refuses_fork_or_manual_even_if_checkout_would_match(monkeypatch,
 
 def test_fingerprint_covers_all_tracked_inputs_and_detects_dirty_or_extra_assets(tmp_path, monkeypatch):
     paths = [*module.QUALIFIERS, 'components/web-client/src/app.js', 'components/web-client/tests/app.test.mjs',
-             'tests/web/package.json', 'tests/web/package-lock.json', 'components/web-client.source.json',
+             'frontend/package.json', 'frontend/package-lock.json',
              'scripts/web_client_build.py', 'components/web-client/vite.config.js',
              'pyproject.toml', 'amplifier_web/__init__.py', 'amplifier_web/static/app.js',
              'scripts/build.py', 'assets/logo.svg']

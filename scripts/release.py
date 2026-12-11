@@ -20,6 +20,7 @@ import zipfile
 VERSION = re.compile(r"\d+\.\d+\.\d+\Z")
 RELEASE_SOURCE = "amplifier_web/release-source.json"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import public_client_guard
 
 
 def run(*args, cwd=None):
@@ -39,6 +40,12 @@ def package_version(project, module):
 
 
 def version_at(root, ref=None):
+    if ref:
+        names = run("git", "ls-tree", "-r", "--name-only", ref, cwd=root).splitlines()
+        public_client_guard.source(root, names=names, read=lambda name: subprocess.check_output(
+            ["git", "show", f"{ref}:{name}"], cwd=root))
+    else:
+        public_client_guard.source(root)
     def read(path):
         return run("git", "show", f"{ref}:{path}", cwd=root) if ref else (root / path).read_text()
     return package_version(read("pyproject.toml"), read("amplifier_web/__init__.py"))
@@ -61,6 +68,7 @@ def replace_version(text, field, old, new):
 
 def prepare(root, version, notes_file, build=False):
     """Prepare local candidate files; no dependency installation or publication."""
+    public_client_guard.source(root, validate_assets=not build)
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise ValueError('Choose a stable release version')
     names = ['pyproject.toml', 'amplifier_web/__init__.py', 'uv.lock', 'amplifier_web/release-notes.json']
@@ -257,6 +265,7 @@ def verify_frontend(root, names, read, label):
 
 def source_record_bytes(root, repository, revision, version):
     """Source facts, never publication proof; old candidates remain unstamped."""
+    public_client_guard.source(root)
     current = run('git', 'rev-parse', 'HEAD', cwd=root)
     selected = revision or current
     if not isinstance(selected, str) or not re.fullmatch(r'[0-9a-f]{40}', selected):
@@ -331,6 +340,7 @@ def verify_dist(root, dist, expected, repository=None, revision=None):
         names = archive.namelist()
         reject_ci_checkouts(names)
         verify_source_record(names, archive.read, source_record, 'Wheel')
+        public_client_guard.policy.reject_archive(names, archive.read)
         metadata = [name for name in names if name.endswith(".dist-info/METADATA")]
         info = Parser().parsestr(archive.read(metadata[0]).decode()) if len(metadata) == 1 else {}
         if info.get("Name") != "amplifier-unified" or info.get("Version") != expected:
@@ -351,6 +361,9 @@ def verify_dist(root, dist, expected, repository=None, revision=None):
         prefix = names[0].split("/", 1)[0] + "/"
         verify_source_record([entry.name.removeprefix(prefix) for entry in archive.getmembers() if entry.isfile()],
                              lambda name: archive.extractfile(prefix + name).read(), source_record, 'Source archive')
+        public_client_guard.policy.reject_archive(
+            [entry.name.removeprefix(prefix) for entry in archive.getmembers() if entry.isfile()],
+            lambda name: archive.extractfile(prefix + name).read())
         project = archive.extractfile(prefix + "pyproject.toml").read().decode()
         module = archive.extractfile(prefix + "amplifier_web/__init__.py").read().decode()
         if package_version(project, module) != expected:

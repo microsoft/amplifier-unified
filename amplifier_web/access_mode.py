@@ -404,7 +404,8 @@ class AccessMode:
             external_before = []
             authority = self.service.configuration_authority
             for approval in session.get('approvals', []):
-                if approval.get('status') != 'pending' or approval.get('resolutionReason'):
+                if (approval.get('status') != 'pending' or approval.get('resolutionReason')
+                        or approval.get('requiresHuman') is True):
                     continue
                 identity = approval['id']
                 if approval.get('source') == 'external':

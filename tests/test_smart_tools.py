@@ -192,17 +192,139 @@ async def test_configuration_change_waits_for_connect_and_old_canvas_cannot_use_
     assert not (tmp_path / "different-board").exists()
 
 
-async def test_timeout_has_terminal_receipt_and_never_replays_work(manager, tmp_path):
-    await register(manager, tmp_path)
+class EntryTimeout:
+    """Control one real asyncio deadline, not the SDK, transport or outcome.
+
+    Delaying this one deadline until witnessed server entry isolates post-send
+    timeout handling. This test makes no 50 ms performance claim. The test's
+    separate watchdog bounds missing-entry/setup failures.
+    """
+    owner = None
+    timer = None
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def timeout(self, seconds):
+        if asyncio.current_task() is not self.owner:
+            return asyncio.timeout(seconds)
+        assert seconds == .05 and self.timer is None
+        self.timer = asyncio.timeout(None)
+        return self.timer
+
+
+async def gated_slow(manager, tmp_path):
+    board, gate = tmp_path / "board-value", tmp_path / "release-slow"
+    entries = board.with_name(board.name + ".slow-entries")
+    await register(manager, tmp_path, args=[str(FIXTURE), str(board), "--slow-gate", str(gate)])
     await manager.connect("board")
-    await manager.command("smartTools.call", {"id": "board", "name": "slow", "timeoutSeconds": 0.05}, "slow")
-    assert manager.state["operations"][-1]["status"] == "failed"
-    assert "timed out" in manager.state["operations"][-1]["error"].lower()
-    await manager.disconnect("board")
-    before = (tmp_path / "board-value").stat().st_mtime_ns
-    await manager.connect("board")
-    assert (tmp_path / "board-value").stat().st_mtime_ns == before
-    assert (tmp_path / "board-value").read_text() == "started"
+    return board, gate, entries
+
+
+async def slow_entered(board, entries, task):
+    async with asyncio.timeout(5):
+        while not (entries.is_file() and entries.read_text() == "entered\n"):
+            if task.done():
+                pytest.fail(f"Slow request ended before its entry witness: {task!r}")
+            await asyncio.sleep(.01)
+    assert board.read_text() == "started"
+
+
+async def test_timeout_has_terminal_receipt_and_never_replays_work(manager, tmp_path, monkeypatch):
+    from amplifier_module_tool_mcp import interaction
+    board, _, entries = await gated_slow(manager, tmp_path)
+    clock = EntryTimeout()
+    # Patch this module's namespace only, not the process-wide asyncio module.
+    monkeypatch.setattr(interaction, "asyncio", clock)
+    args = {"id": "board", "name": "slow", "timeoutSeconds": .05}
+    task = asyncio.create_task(manager.command("smartTools.call", args, "slow"))
+    clock.owner = task
+    try:
+        await slow_entered(board, entries, task)
+        assert clock.timer is not None and not clock.timer.expired()
+        before = board.stat().st_mtime_ns
+        clock.timer.reschedule(asyncio.get_running_loop().time())
+        await asyncio.wait_for(task, 5)
+        assert clock.timer.expired()
+        receipt = manager.operation("slow")
+        assert receipt["status"] == "failed"
+        assert "timed out" in receipt["error"].lower()
+        assert "unconfirmed" in receipt["error"] and "not replayed" in receipt["error"]
+        await manager.disconnect("board")
+        assert board.stat().st_mtime_ns == before and board.read_text() == "started"
+        await manager.connect("board")
+        with pytest.raises(ValueError, match="receipt"):
+            await manager.command("smartTools.call", args, "slow")
+        # A fresh read-only round trip proves the replacement connection is
+        # usable, without resending the uncertain operation.
+        await manager.call_tool("board", "view_only", {}, origin="app")
+        assert manager.operation("slow") == receipt
+        assert board.stat().st_mtime_ns == before and board.read_text() == "started"
+        assert entries.read_text() == "entered\n"
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.disconnect("board")
+
+
+async def test_queued_timeout_before_send_never_executes_after_lane_drains(manager, tmp_path, monkeypatch):
+    board, gate, entries = await gated_slow(manager, tmp_path)
+    connection = manager.connections["board"]
+    # This checks the shared owner's actual queued request path, separate from
+    # interactive invoke's post-send deadline above. No queue/SDK stand-in.
+    queued, calls = [], []
+    original_put, original_before = connection.queue.put_nowait, connection.before_request
+    def put(request):
+        queued.append(request)
+        return original_put(request)
+    async def before_request(client, method, args, kwargs):
+        calls.append((method, args[0] if args else None))
+        if original_before:
+            await original_before(client, method, args, kwargs)
+    def assert_tool_calls(expected):
+        # The shared owner revalidates catalogs for host request hooks or an
+        # expired/zero-TTL entry. Classify list_tools explicitly, not as an effect
+        # or an arbitrary ignored call; every tool invocation must match.
+        assert all(method == "call_tool" or (method, name) == ("list_tools", None)
+                   for method, name in calls), calls
+        assert [name for method, name in calls if method == "call_tool"] == expected
+    monkeypatch.setattr(connection.queue, "put_nowait", put)
+    monkeypatch.setattr(connection, "before_request", before_request)
+    first = asyncio.create_task(connection.request("call_tool", "slow", {}, timeout=10))
+    try:
+        await slow_entered(board, entries, first)
+        assert len(queued) == 1 and queued[0].started
+        with pytest.raises(ValueError, match="timed out"):
+            await connection.request("call_tool", "board_set", {"value": "must-not-run"}, timeout=0)
+        refused = queued[-1]
+        assert len(queued) == 2 and not refused.started and refused.future.cancelled()
+        assert refused.args == ("board_set", {"value": "must-not-run"})
+        assert connection.is_connected and board.read_text() == "started"
+        assert_tool_calls(["slow"])
+        gate.write_text("release")
+        result = await asyncio.wait_for(first, 5)
+        assert result["content"][0]["text"] == "finished"
+        # A later request through the SAME queue proves it passed the expired
+        # item; an empty queue alone would not prove absence of a dispatched call.
+        await connection.request("call_tool", "view_only", {}, timeout=5)
+        assert len(queued) == 3
+        assert queued[0].args == ("slow", {}) and queued[0].started
+        assert queued[2].args == ("view_only", {}) and queued[2].started
+        assert not refused.started and refused.future.cancelled()
+        assert_tool_calls(["slow", "view_only"])
+        assert board.read_text() == "finished" and entries.read_text() == "entered\n"
+        before = board.stat().st_mtime_ns
+        await manager.disconnect("board")
+        await manager.connect("board")
+        await manager.call_tool("board", "view_only", {}, origin="app")
+        assert board.stat().st_mtime_ns == before and board.read_text() == "finished"
+        assert entries.read_text() == "entered\n"
+    finally:
+        if not first.done():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        await manager.disconnect("board")
 
 
 async def test_command_duplicate_is_not_replayed(manager, tmp_path):
@@ -230,11 +352,14 @@ async def test_large_results_and_old_receipts_remain_readable_without_bloating_s
     manager.persist_operation(record)
     manager.state["operations"].clear()
     assert manager.operation("large")["result"] == payload
-    result = await manager.execute("smartTools.result", {"operationId": "large"})
-    assert result["statePath"] == "/smartTools/inspectedOperation"
-    reference = manager.state["inspectedOperation"]["result"]["$resource"]
+    result = manager.read_operation({"operationId": "large"})
+    assert result["operationId"] == "large"
+    assert "inspectedOperation" not in manager.state
+    reference = record["result"]["$resource"]
     stored = manager.service.db.execute("SELECT value FROM state_resources WHERE id=?", (reference,)).fetchone()[0]
     assert json.loads(stored) == payload
+    with pytest.raises(ValueError, match="Unknown Smart Tool action"):
+        await manager.execute("smartTools.result", {"operationId": "large"})
 
 
 async def test_agent_cannot_use_canvas_broker_to_bypass_model_visibility(tmp_path):
@@ -382,6 +507,11 @@ async def test_batch_interruption_retains_progress_and_never_replays(manager,mon
 
 async def test_waiting_batch_retains_source_and_extras_before_install_lane(manager,monkeypatch):
     manager.state['catalog']=[{'id':'tool','name':'Tool','repository':'https://example.com/tool','ref':'pinned'}]
+    calls = []
+    async def install(args):
+        calls.append(args)
+        raise AssertionError("A cancelled queued installation must never run")
+    monkeypatch.setattr(manager, 'install', install)
     await manager.batch_lock.acquire()
     task=asyncio.create_task(manager.command('smartTools.installBatch',{'ids':['tool'],'extrasById':{'tool':['mcp']}},'waiting'))
     for _ in range(100):
@@ -393,3 +523,14 @@ async def test_waiting_batch_retains_source_and_extras_before_install_lane(manag
     with pytest.raises(asyncio.CancelledError):await task
     manager.batch_lock.release()
     assert manager.operation('waiting')['items'][0]['status']=='interrupted'
+    assert calls == []
+    restarted = SmartToolsManager(manager.service)
+    try:
+        saved = restarted.operation('waiting')
+        assert saved['status'] == saved['items'][0]['status'] == 'interrupted'
+        assert saved['items'][0]['source'] == receipt['items'][0]['source']
+        with pytest.raises(ValueError, match="receipt"):
+            await restarted.command('smartTools.installBatch', {'ids': ['tool']}, 'waiting')
+        assert calls == []
+    finally:
+        await restarted.close()

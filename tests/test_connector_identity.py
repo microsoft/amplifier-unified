@@ -1,6 +1,9 @@
 """Real local OAuth/MCP identity binding; no external account or token claims."""
+import asyncio
+from contextlib import asynccontextmanager
 import copy
 import json
+from types import SimpleNamespace
 import pytest
 
 from test_smart_tools import manager, Service
@@ -11,10 +14,130 @@ from amplifier_web.smart_tools import SmartToolsManager
 
 
 @pytest.fixture
-async def remote():
-    fixture = await Fixture(identity=True).start()
+async def remote(request):
+    fixture = await Fixture(identity=getattr(request, "param", True)).start()
     yield fixture
     await fixture.close()
+
+
+@pytest.fixture
+async def listener_order(manager, monkeypatch):
+    """Hold the host check while the actual shared listener task is scheduled."""
+    from mcp import Client
+    from amplifier_web.mcp_connection import Connection
+
+    state = SimpleNamespace(binding=asyncio.Event(), release=asyncio.Event(),
+        scheduled=asyncio.Event(), listening=asyncio.Event(), checked=False,
+        calls=[], connection=None, task=None)
+    bind, listen, sdk_listen = manager.accounts.bind, Connection._listen, Client.listen
+
+    async def held_bind(row, connection, info):
+        state.connection = connection
+        state.binding.set()
+        await state.release.wait()
+        await bind(row, connection, info)
+        state.checked = True
+
+    async def scheduled_listener(connection):
+        state.task = asyncio.current_task()
+        state.scheduled.set()
+        await listen(connection)
+
+    @asynccontextmanager
+    async def observed_listen(client, *args, **kwargs):
+        state.calls.append(state.checked)
+        async with sdk_listen(client, *args, **kwargs) as events:
+            state.listening.set()
+            yield events
+
+    monkeypatch.setattr(manager.accounts, "bind", held_bind)
+    monkeypatch.setattr(Connection, "_listen", scheduled_listener)
+    monkeypatch.setattr(Client, "listen", observed_listen)
+    try:
+        yield state
+    finally:
+        # Release the test barrier and settle the real connection even when an
+        # assertion fails. No synthetic task replaces the shared lifetime.
+        state.release.set()
+        if state.connection is not None:
+            await manager.disconnect("remote")
+
+
+async def pending_account_check(manager, remote, order):
+    await configure_remote(manager, remote, auth="oauth")
+    await authorize(manager, remote)
+    await asyncio.wait_for(asyncio.gather(order.binding.wait(), order.scheduled.wait()), 5)
+    assert not order.checked
+    assert order.calls == [], "Subscription listening preceded the host account decision"
+    assert not order.connection.failure
+    assert remote.calls == 0
+
+
+@pytest.mark.parametrize("remote,expected_account", [(True, "verified"), (False, "unknown")],
+    indirect=["remote"], ids=["verified", "optional-identity-unavailable"])
+async def test_initial_listener_waits_for_account_check_and_still_observes_catalog(manager, remote, listener_order, expected_account):
+    await pending_account_check(manager, remote, listener_order)
+    listener_order.release.set()
+    await wait_for(lambda: manager.oauth.status("remote")["phase"] in {"ready", "error"})
+    assert manager.oauth.status("remote")["phase"] == "ready"
+    await asyncio.wait_for(listener_order.listening.wait(), 5)
+    assert listener_order.calls == [True]
+    row = manager._server("remote")
+    assert row["account"]["status"] == expected_account
+    # Delaying the listener must not silently disable catalog invalidation.
+    await manager.call_tool("remote", "change_tools", {})
+    await wait_for(lambda: row["catalogState"] == "stale")
+    assert remote.calls == 0
+
+
+@pytest.mark.parametrize("outcome", ["invalid-identity", "cancel"])
+async def test_failed_initial_account_check_never_starts_listener(manager, remote, listener_order, outcome):
+    remote.identity_override = {"schemaVersion": 1, "issuer": "https://wrong.example", "subject": "other"}
+    await pending_account_check(manager, remote, listener_order)
+    if outcome == "cancel":
+        await manager.execute("smartTools.authCancel", {"id": "remote"})
+        assert manager.oauth.status("remote")["phase"] == "cancelled"
+    else:
+        listener_order.release.set()
+        await wait_for(lambda: manager.oauth.status("remote")["phase"] == "error")
+        assert manager._server("remote")["connectionState"] == "account-review"
+    assert listener_order.calls == []
+    assert not listener_order.checked
+    assert listener_order.connection.task.done()
+    assert listener_order.task.done()
+    assert listener_order.task.cancelled()
+    assert not manager.connections and remote.calls == 0
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_reconnect_rechecks_account_before_starting_new_listener(manager, remote, listener_order, changed):
+    order = listener_order
+    order.release.set()
+    await connected(manager, remote)
+    await asyncio.wait_for(order.listening.wait(), 5)
+    old_connection, old_listener = order.connection, order.task
+    await manager.execute("smartTools.authForget", {"id": "remote"})
+    assert old_connection.task.done() and old_listener.done()
+    order.checked = False
+    order.calls.clear()
+    for event in (order.binding, order.release, order.scheduled, order.listening):
+        event.clear()
+    if changed:
+        remote.provider.principal = "principal-two"
+    await pending_account_check(manager, remote, order)
+    assert order.connection is not old_connection
+    order.release.set()
+    await wait_for(lambda: manager.oauth.status("remote")["phase"] in {"ready", "error"})
+    if changed:
+        assert manager._server("remote")["connectionState"] == "account-review"
+        assert manager._server("remote")["account"]["candidate"]["subject"] == "principal-two"
+        assert order.calls == [] and order.task.done() and order.connection.task.done()
+    else:
+        assert manager.oauth.status("remote")["phase"] == "ready"
+        await asyncio.wait_for(order.listening.wait(), 5)
+        assert order.calls == [True]
+    assert manager._server("remote")["accountBinding"]["subject"] == "fixture-user"
+    assert remote.calls == 0
 
 
 async def connected(manager, remote):
@@ -105,7 +228,8 @@ def test_assertion_is_bounded_and_issuer_bound(changes):
         parse_result(good, ACCOUNT_URI, 'https://issuer.example/')
 
 
-async def test_sdk_refresh_cannot_dispatch_with_an_unattested_authorization():
+@pytest.mark.parametrize("method", ["tools/call", "subscriptions/listen", "skills/list", "events/stream"])
+async def test_sdk_refresh_cannot_dispatch_with_an_unattested_authorization(method):
     import httpx2
     from amplifier_web.mcp_connection import Connection
     from unittest.mock import AsyncMock
@@ -114,7 +238,7 @@ async def test_sdk_refresh_cannot_dispatch_with_an_unattested_authorization():
     connection.account_resource_uri = ACCOUNT_URI
     connection.account_authorization = 'Bearer synthetic-one'
     connection._message = AsyncMock()
-    def request(token, method='tools/call', params=None):
+    def request(token, method=method, params=None):
         return httpx2.Request('POST', connection.config['url'], headers={'Authorization':token},
                               json={'method':method, 'params':params or {'name':'read_record'}})
     await connection._request(request('Bearer synthetic-one'))

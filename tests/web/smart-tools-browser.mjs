@@ -16,17 +16,48 @@ const temp=await mkdtemp(join(tmpdir(),'unified-mcp-browser-'));
 const source=`import {App} from '@modelcontextprotocol/ext-apps';
 const app=new App({name:'Independent counter',version:'1.0.0'},{});
 let hostUpdates=0,resumeReads=false,lastVisible;
+const documentId=String(Math.random()),events=[];
+let callbackCase='',probeId='',teardownCase='normal';
+const record=(kind,detail={})=>{
+ const row={kind,documentId,probeId,...detail};events.push(row);
+ return window.recordMcpCallback?.(row);
+};
+window.fixtureCallbackEvents=events;
+window.fixtureTeardownMode=value=>teardownCase=value;
+window.addEventListener('message',event=>{
+ if(event.data?.method==='ui/resource-teardown')void record('teardown-request',{requestId:event.data.id});
+});
 window.enableFixtureResumeReads=value=>resumeReads=value;
 window.fixtureRead=()=>app.callServerTool({name:'counter_read',arguments:{}});
+window.fixtureEmptyCursorPages=()=>Promise.all([
+ app.listServerResources({cursor:''}),
+ // App 2.0 has no template-list helper. Its public request API validates this
+ // standard method and uses the same connected App/PostMessage transport.
+ app.request({method:'resources/templates/list',params:{cursor:''}})
+]);
 const showHostContext=()=>{
  const context=app.getHostContext()||{},visible=context['com.microsoft.amplifier/visibility']!==false;
  document.body.dataset.theme=context.theme||'';document.body.dataset.displayMode=context.displayMode||'';document.body.dataset.hostUpdates=String(hostUpdates);document.body.dataset.visible=String(visible);
  if(resumeReads&&visible&&lastVisible===false)window.fixtureRead().then(()=>document.body.dataset.resumeReads=String(Number(document.body.dataset.resumeReads||0)+1)).catch(error=>document.body.dataset.resumeError=error.message);
  lastVisible=visible;
 };
-app.onhostcontextchanged=()=>{hostUpdates++;showHostContext();};
+app.onhostcontextchanged=()=>{hostUpdates++;showHostContext();if(probeId)void record('host-context');};
 const draw=async result=>{const value=result.structuredContent;document.querySelector('#count').textContent=String(value.count);await app.updateModelContext({structuredContent:value});};
-app.ontoolresult=draw;
+app.ontoolresult=result=>{
+ const value=result.structuredContent;
+ callbackCase=value.callback_case||'';probeId=value.probe_id||'';
+ if(probeId)void record('tool-result',{value});
+ if(callbackCase==='result-throw')throw Error('FIXTURE_RESULT_THROW');
+ if(callbackCase==='result-reject')return Promise.reject(Error('FIXTURE_RESULT_REJECT'));
+ return draw(result);
+};
+app.onteardown=()=>{
+ void record('teardown',{mode:teardownCase});
+ if(teardownCase==='throw')throw Error('FIXTURE_TEARDOWN_THROW');
+ if(teardownCase==='reject')return Promise.reject(Error('FIXTURE_TEARDOWN_REJECT'));
+ if(teardownCase==='timeout')return new Promise(()=>{});
+ return {};
+};
 document.querySelector('#add').onclick=async()=>draw(await app.callServerTool({name:'counter_add',arguments:{amount:1}}));
 document.querySelector('#media').onclick=async()=>{
  try{const result=await app.readServerResource({uri:'counter://media/preview'});document.querySelector('#resource').textContent=result.contents[0].text}
@@ -36,6 +67,7 @@ await app.connect();
 showHostContext();
 await app.listServerResources();
 await draw(await app.callServerTool({name:'counter_read',arguments:{}}));
+document.body.dataset.startupReady='true';
 document.querySelector('#isolation').textContent=(()=>{try{return parent.document.title}catch{return 'Parent isolated'}})();
 fetch('/api/state').then(()=>document.body.dataset.network='FAILED').catch(()=>document.body.dataset.network='blocked');
 `;
@@ -46,10 +78,16 @@ await writeFile(join(temp,'app.html'),html);
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/canvas_mcp_ui_server.py',import.meta.url)),join(temp,'app.html')],{stdio:'inherit'});
 const stopFixture=ownFixture(fixture,{label:'Smart Tools fixture'});
 let browser,page,failure;
+const callbackEvents=[];
 try{
  for(let i=0;i<150;i++){try{if((await fetch('http://127.0.0.1:8967/api/health')).ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
  browser=await chromium.launch({headless:true});
  const context=await browser.newContext({viewport:{width:1450,height:950},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
+ await context.exposeBinding('recordMcpCallback',({frame},event)=>{
+  // An observation-only binding survives frame replacement. It neither invokes
+  // callbacks nor catches SDK errors or acknowledges protocol messages.
+  callbackEvents.push({...event,frameUrl:frame.url()});
+ });
  page=await context.newPage();const errors=[];page.on('pageerror',e=>{errors.push(e.message);console.log('PAGE ERROR',e.message)});page.on('console',msg=>{if(msg.type()==='error')console.log('CONSOLE',msg.text().slice(0,700))});
  await page.addInitScript(()=>{
   let dark=true;
@@ -95,6 +133,21 @@ try{
  const stableFrame=await page.locator('.a-canvas-html').boundingBox();
  await frame.getByRole('button',{name:'Read media'}).click();
  await frame.locator('#resource').filter({hasText:'Retained preview'}).waitFor();
+ // Observe the actual App -> installed host resource route. Separately, the
+ // HTTP connector journey verifies that an empty nextCursor selects page two.
+ const cursorRequests=[];
+ const observeCursor=request=>{
+  const url=new URL(request.url());
+  if(/^\/api\/canvas\/[^/]+\/resources$/.test(url.pathname))
+   cursorRequests.push({kind:url.searchParams.get('kind'),hasCursor:url.searchParams.has('cursor'),cursor:url.searchParams.get('cursor')});
+ };
+ page.on('request',observeCursor);
+ const [resources,templates]=await frame.locator('body').evaluate(()=>window.fixtureEmptyCursorPages());
+ page.off('request',observeCursor);
+ assert.ok(resources.resources.length>0);assert.ok(templates.resourceTemplates.length>0);
+ assert.deepEqual(cursorRequests.sort((a,b)=>a.kind.localeCompare(b.kind)),[
+  {kind:'list',hasCursor:true,cursor:''},{kind:'templates',hasCursor:true,cursor:''}
+ ]);
  let toolInFlight=false,polledCalls=0,markToolStarted,releaseTool;
  const toolStarted=new Promise(resolve=>markToolStarted=resolve),toolGate=new Promise(resolve=>releaseTool=resolve);
  const toolCallURL=url=>/^\/api\/canvas\/[^/]+\/tools\/call$/.test(url.pathname);
@@ -265,6 +318,53 @@ try{
   assert.equal(count,'5','Details open/close retains the shared counter');
  }finally{await reopenedBody.dispose()}
  assert.equal((await operations()).filter(o=>o.target?.name==='counter_add').length,2,'Closing Details does not replay tool work');
+ // Drive launch results through retained operations, not the App's startup read.
+ const openProbe=async(callbackCase,probeId)=>{
+  const called=await action('smartTools.call',{id:'counter',name:'counter_read',arguments:{callback_case:callbackCase,probe_id:probeId}});
+  await expect.poll(async()=>(await operation(called.operationId))?.status).toBe('completed');
+  const expected=(await operation(called.operationId)).result.structuredContent;
+  await action('smartTools.open',{id:'counter',tool:'counter_read',operationId:called.operationId});
+  await expect.poll(()=>callbackEvents.filter(row=>row.kind==='tool-result'&&row.probeId===probeId).length).toBe(1);
+  const received=callbackEvents.find(row=>row.kind==='tool-result'&&row.probeId===probeId);
+  await frame.locator('body[data-startup-ready="true"]').waitFor();
+  assert.deepEqual(received.value,expected);
+  assert.equal(received.value.count,5);
+  return received;
+ };
+ for(const callbackCase of ['normal','result-throw','result-reject']){
+  const received=await openProbe(callbackCase,'probe-'+callbackCase);
+  const callsBefore=(await operations()).filter(row=>row.target?.name==='counter_read').length;
+  const fresh=await frame.locator('body').evaluate(()=>window.fixtureRead());
+  assert.equal(fresh.structuredContent.count,5,'A failed result callback must not disable the App bridge');
+  assert.equal((await operations()).filter(row=>row.target?.name==='counter_read').length,callsBefore+1);
+  const contextsBefore=callbackEvents.filter(row=>row.kind==='host-context'&&row.documentId===received.documentId).length;
+  const nextTheme=await frame.locator('body').getAttribute('data-theme')==='dark'?'light':'dark';
+  await action('view.update',{patch:{scheme:nextTheme}});
+  await expect.poll(()=>callbackEvents.filter(row=>row.kind==='host-context'&&row.documentId===received.documentId).length).toBeGreaterThan(contextsBefore);
+  assert.equal(callbackEvents.filter(row=>row.kind==='tool-result'&&row.probeId===received.probeId).length,1,'Independent callbacks must not replay the launch result');
+ }
+ await openProbe('normal','probe-after-result-failures');
+ for(const mode of ['normal','throw','reject','timeout']){
+  const oldDocument=await frame.locator('body').evaluate((_body,mode)=>{
+   window.fixtureTeardownMode(mode);
+   return window.fixtureCallbackEvents.find(row=>row.kind==='tool-result').documentId;
+  },mode);
+  const canvasId=(await page.evaluate(()=>window.amplifier.getState())).canvas.id;
+  await action('canvas.view',{id:canvasId,patch:{reload:Date.now()}});
+  await expect.poll(()=>callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown').length).toBe(1);
+  assert.equal(callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown-request').length,1);
+  assert.equal(callbackEvents.find(row=>row.documentId===oldDocument&&row.kind==='teardown').mode,mode);
+  await expect.poll(async()=>frame.locator('body').evaluate((_body,old)=>{
+   const current=window.fixtureCallbackEvents?.find(row=>row.kind==='tool-result')?.documentId;
+   return !!current&&current!==old&&document.body.dataset.startupReady==='true';
+  },oldDocument).catch(()=>false)).toBe(true);
+  await frame.locator('#count').filter({hasText:/^5$/}).waitFor();
+  const healthy=await frame.locator('body').evaluate(()=>window.fixtureRead());
+  assert.equal(healthy.structuredContent.count,5);
+  await expect(page.locator('.a-mcp-status')).toHaveAttribute('data-phase','ready');
+  assert.equal(callbackEvents.filter(row=>row.documentId===oldDocument&&row.kind==='teardown').length,1,'One teardown request per old bridge');
+ }
+ await writeFile(join(evidence,'mcp-app-callbacks.json'),JSON.stringify({scope:'Host/frame callback isolation, not same-event SDK listener fan-out',events:callbackEvents},null,2));
  // A saved view cannot silently acquire a replacement server configuration.
  await action('smartTools.configure',{id:'counter',name:'Changed counter',command:'invalid-command',args:[]});
  await expect.poll(async()=>(await observations()).servers.find(s=>s.id==='counter')?.command).toBe('invalid-command');
@@ -272,11 +372,12 @@ try{
  await page.getByText('This server configuration changed. The saved document is retained; review the connection in Settings and open a new tool view.',{exact:true}).waitFor();
  await frame.getByRole('button',{name:'Read media'}).click();
  await frame.locator('#resource').filter({hasText:'configuration changed'}).waitFor();
- assert.deepEqual(errors.filter(e=>!e.includes('configuration changed')),[]);
- console.log('MCP Apps browser passed: official SDK handshake, shared tool actions and view state, sandbox isolation, nested-message rejection, durable reopen without mutation replay, stale-config denial.');
+ const expectedCallbackErrors=new Set(['FIXTURE_RESULT_THROW','FIXTURE_RESULT_REJECT','FIXTURE_TEARDOWN_THROW','FIXTURE_TEARDOWN_REJECT']);
+ assert.deepEqual(errors.filter(e=>!e.includes('configuration changed')&&!expectedCallbackErrors.has(e)),[]);
 }catch(error){failure=await recordCanvasInputFailure(page,error,{outputDir:evidence,label:'smart-tools'});throw failure}
 finally{
  const cleanup=[];
  for(const close of [()=>browser?.close(),async()=>{const receipt=await stopFixture();await writeFile(join(evidence,'cleanup.json'),JSON.stringify(receipt,null,2));},()=>rm(temp,{recursive:true,force:true})])try{await close()}catch(error){cleanup.push(error)}
  if(cleanup.length)throw new AggregateError([...(failure?[failure]:[]),...cleanup],'Smart Tools cleanup failure',{cause:failure||cleanup[0]});
 }
+console.log('MCP Apps browser passed after cleanup: official SDK handshake, retained result callbacks, teardown success/throw/reject/timeout isolation, independent host/frame recovery, shared actions, sandbox and stale-config denial.');

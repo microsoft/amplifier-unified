@@ -310,9 +310,31 @@ def build_development(root=ROOT, *, npm='npm'):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['prepare', 'build', 'verify', 'dev', 'build-development'])
+    parser.add_argument('command', choices=['prepare', 'build', 'verify', 'dev', 'build-development',
+                                           'review-import', 'review-verify'])
+    parser.add_argument('--descriptor', type=Path)
+    parser.add_argument('--expected-descriptor-sha256')
+    parser.add_argument('--component', type=Path)
+    parser.add_argument('--shared-lock', type=Path)
+    parser.add_argument('--destination', type=Path)
+    parser.add_argument('--target', default='wheel')
     args = parser.parse_args(argv)
     try:
+        if args.command.startswith('review-'):
+            import web_client_review
+            if args.command == 'review-import':
+                if not all((args.descriptor, args.expected_descriptor_sha256, args.component,
+                            args.shared_lock, args.destination)):
+                    parser.error('review-import requires descriptor, expected descriptor SHA-256, component, shared lock and destination')
+                result = web_client_review.assemble(ROOT, args.descriptor, args.expected_descriptor_sha256,
+                                                   args.component, args.destination,
+                                                   shared_lock_path=args.shared_lock, target=args.target)
+            else:
+                if not args.destination:
+                    parser.error('review-verify requires destination')
+                result = web_client_review.verify(args.destination)
+            print(json.dumps(result))
+            return
         operation = {'dev': develop, 'build-development': build_development}.get(args.command)
         result = (operation or globals()[args.command])()
     except (OSError, ValueError, subprocess.SubprocessError) as error:

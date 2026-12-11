@@ -25,7 +25,9 @@ def source(tmp_path):
     (root / 'components/web-client').mkdir(parents=True)
     (root / module.STATIC).mkdir(parents=True)
     (root / 'components/web-client/input.js').write_text('source')
-    for name in ('tests/web/package.json', 'components/web-client.source.json', 'scripts/web_client_build.py'):
+    # Mechanical recovery fixture predates independent client provenance.
+    # Current public selection and review rejection have separate real receipts.
+    for name in ('frontend/package.json', 'scripts/web_client_build.py'):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('{}')
@@ -94,7 +96,7 @@ def test_transferred_capture_rejects_linked_root_and_dirty_source(source, tmp_pa
                                     'environment', 'client-environment', 'host-environment'])
 def test_changed_build_inputs_cannot_reuse_old_output(source, tmp_path, change):
     output, _ = capture(source, tmp_path)
-    path = '.build/web-client/.env.local' if change == 'client-environment' else ('tests/web/.env.local' if change == 'host-environment' else (
+    path = 'frontend/.client/.env.local' if change == 'client-environment' else ('frontend/.env.local' if change == 'host-environment' else (
         'package.json' if change == 'version' else '.env.local' if change == 'environment' else (
         'components/web-client/new.js' if change == 'new-source' else 'components/web-client/input.js'))
     )

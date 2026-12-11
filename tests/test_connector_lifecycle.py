@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from pathlib import Path
 import stat
@@ -9,7 +10,7 @@ import httpx
 from multidict import MultiDict
 import pytest
 
-from test_smart_tools import manager, register
+from test_smart_tools import manager, register, gated_slow, slow_entered
 
 sys.path.insert(0, str(Path(__file__).parent / "fixtures"))
 from mcp_oauth_server import Fixture
@@ -32,6 +33,8 @@ async def wait_for(check):
 
 
 async def configure_remote(manager, remote, **values):
+    if values.get("auth") == "oauth" and "oauth" not in values:
+        values["oauth"] = remote.preregister()
     return await manager.configure({"id":"remote", "name":"Fixture account", "transport":"streamable-http", "url":remote.origin+"/mcp", **values})
 
 
@@ -64,7 +67,7 @@ async def test_oauth_real_protocol_private_store_refresh_and_forget(manager, rem
     with pytest.raises(ValueError, match="Sign in explicitly"):
         await manager.connect("remote")
     assert manager._server("remote")["connectionState"] == "auth-required"
-    assert not remote.provider.clients  # no registration or browser flow on read/connect
+    assert remote.provider.registrations == 0  # no automatic registration or browser flow
     query = await authorize(manager, remote)
     await wait_for(lambda: manager.oauth.status("remote")["phase"] == "ready")
     server = manager._server("remote")
@@ -86,6 +89,7 @@ async def test_oauth_real_protocol_private_store_refresh_and_forget(manager, rem
     store.write_text(json.dumps(stored))
     await manager.connect("remote", reconnect=True)
     assert remote.provider.exchanges == 1 and remote.provider.refreshes == 1
+    assert remote.provider.registrations == 0
     assert remote.calls == 1
     await manager.disconnect("remote")
     assert store.exists()  # disconnect is not account revocation
@@ -194,22 +198,97 @@ async def test_queued_call_is_rejected_when_catalog_changes_before_dispatch(mana
     await wait_for(lambda: not connection.queue.empty())
     await connection._catalog_changed()
     await slow
-    with pytest.raises(ValueError, match="catalog changed before execution"):
+    with pytest.raises(ValueError, match="catalog changed before dispatch"):
         await queued
     assert (tmp_path / "board-value").read_text() == "finished"
 
 
-async def test_cancel_real_running_tool_records_interruption_without_replay(manager, tmp_path):
-    await register(manager, tmp_path)
-    await manager.connect("board")
-    task = asyncio.create_task(manager.command("smartTools.call", {"id":"board", "name":"slow"}, "cancel-real"))
-    await wait_for(lambda: (tmp_path / "board-value").exists())
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert manager.operation("cancel-real")["status"] == "interrupted"
-    assert "not replayed" in manager.operation("cancel-real")["error"]
-    assert manager._server("board")["connectionState"] == "disconnected"
+@pytest.mark.parametrize("with_sibling", [False, True])
+async def test_cancel_real_running_tool_records_interruption_without_replay(manager, tmp_path, with_sibling):
+    board, gate, entries = await gated_slow(manager, tmp_path)
+    connection = manager.connections["board"]
+    args = {"id": "board", "name": "slow"}
+    task = asyncio.create_task(manager.command("smartTools.call", args, "cancel-real"))
+    sibling = None
+    try:
+        await slow_entered(board, entries, task)
+        if with_sibling:
+            sibling = asyncio.create_task(manager.command("smartTools.call", args, "sibling"))
+            await wait_for(lambda: entries.read_text() == "entered\nentered\n")
+            assert not sibling.done() and len(connection._interactive_active) == 2
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        receipt = copy.deepcopy(manager.operation("cancel-real"))
+        assert receipt["status"] == "interrupted"
+        assert "not replayed" in receipt["error"]
+        assert "result" not in receipt
+        # Modern interactive invocation cancels one request, not the shared
+        # transport. Queued request() cancellation is covered separately below.
+        assert manager.connections["board"] is connection and connection.is_connected
+        assert manager._server("board")["connectionState"] == "ready"
+        assert len(connection._interactive_active) == int(with_sibling)
+        assert not connection._continuations
+        assert "cancel-real" not in manager.interactions.active
+        if sibling is not None:
+            assert not sibling.done() and "sibling" in manager.interactions.active
+        with pytest.raises(ValueError, match="receipt"):
+            await manager.command("smartTools.call", args, "cancel-real")
+        result = await asyncio.wait_for(manager.command("smartTools.call",
+            {"id": "board", "name": "view_only"}, "independent-read", origin="app"), 5)
+        assert result["structuredContent"] == {"view": "compact"}
+        assert manager.operation("independent-read")["status"] == "completed"
+        assert manager.connections["board"] is connection and connection.is_connected
+        assert manager.operation("cancel-real") == receipt
+        expected_entries = "entered\n" * (2 if with_sibling else 1)
+        assert entries.read_text() == expected_entries and board.read_text() == "started"
+        if sibling is not None:
+            gate.write_text("release")
+            sibling_result = await asyncio.wait_for(sibling, 5)
+            assert sibling_result["content"][0]["text"] == "finished"
+            assert manager.operation("sibling")["status"] == "completed"
+            assert not connection._interactive_active and not manager.interactions.active
+        expected_board = "finished" if with_sibling else "started"
+        # Explicit disposal is fixture cleanup, not a claim that cancellation
+        # rolled back server effects. Reconnecting must not replay the old call.
+        await manager.disconnect("board")
+        assert connection.task.done()
+        assert manager._server("board")["connectionState"] == "disconnected"
+        await manager.connect("board")
+        await manager.call_tool("board", "view_only", {}, origin="app")
+        assert manager.operation("cancel-real") == receipt
+        assert entries.read_text() == expected_entries and board.read_text() == expected_board
+    finally:
+        owned = [task, *([sibling] if sibling is not None else [])]
+        for pending in owned:
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(*owned, return_exceptions=True)
+        await manager.disconnect("board")
+
+
+async def test_cancel_running_queued_request_closes_transport_without_replay(manager, tmp_path):
+    board, _, entries = await gated_slow(manager, tmp_path)
+    connection = manager.connections["board"]
+    task = asyncio.create_task(connection.request("call_tool", "slow", {}))
+    try:
+        await slow_entered(board, entries, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert connection.task.done() and not connection.is_connected
+        assert manager._server("board")["connectionState"] == "disconnected"
+        assert manager._server("board")["catalogState"] == "stale"
+        with pytest.raises(ValueError, match="Connect"):
+            await manager.call_tool("board", "board_set", {"value": "must-not-run"})
+        await manager.connect("board")
+        await manager.call_tool("board", "view_only", {}, origin="app")
+        assert entries.read_text() == "entered\n" and board.read_text() == "started"
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await manager.disconnect("board")
 
 
 async def test_callback_endpoint_is_state_bound_and_does_not_leak_codes(aiohttp_client, tmp_path):
@@ -275,7 +354,7 @@ async def test_sdk_timeout_closes_connection_and_keeps_outcome_unknown(manager, 
 
 def test_sdk_sensitive_diagnostics_are_scoped_and_do_not_render_exception_values():
     import logging
-    from amplifier_web.mcp_connection import PrivateDiagnostics, _private_diagnostics
+    from amplifier_module_tool_mcp.diagnostics import PrivateDiagnostics, private_diagnostics as _private_diagnostics
     record = logging.LogRecord("mcp.client.auth.oauth2", logging.ERROR, __file__, 1,
         "Invalid token %s", ("private-token",), (ValueError, ValueError("private-token"), None))
     scope = _private_diagnostics.set(True)
@@ -296,3 +375,248 @@ async def test_sdk_discovered_auth_endpoints_cannot_downgrade_credentials_to_rem
             await connection._request(httpx2.Request("POST", url))
     await connection._request(httpx2.Request("POST", "https://remote.example/token"))
     await connection._request(httpx2.Request("POST", "http://127.0.0.1:8989/token"))
+
+
+def test_oauth_configuration_preserves_legacy_credential_identity():
+    import hashlib
+    from amplifier_web.smart_tools import configuration_key
+    row = {"id": "old", "transport": "streamable-http", "url": "https://example.test/mcp", "auth": "oauth"}
+    fields = ("id", "command", "args", "env", "cwd", "transport", "url", "headers", "auth")
+    expected = hashlib.sha256(json.dumps({key: row.get(key) for key in fields}, sort_keys=True).encode()).hexdigest()
+    assert configuration_key(row) == expected
+    assert configuration_key({**row, "oauth": {}}) == expected
+    assert configuration_key({**row, "oauth": {"issuer": "https://example.test", "clientId": "app"}}) != expected
+
+
+@pytest.mark.parametrize("oauth", [
+    {"clientMetadataUrl": "https://example.test"},
+    {"clientMetadataUrl": "https://example.test/"},
+    {"clientMetadataUrl": "http://example.test/client.json"},
+    {"clientMetadataUrl": "https://user:secret@example.test/client.json"},
+    {"clientMetadataUrl": "https://example.test/client.json", "clientId": "other"},
+    {"clientId": "missing-issuer"},
+    {"issuer": "https://example.test"},
+    {"issuer": "http://remote.test", "clientId": "app"},
+    {"issuer": "https://example.test", "clientId": "app", "clientSecretEnv": "not a variable"},
+    {"issuer": "https://example.test", "clientId": "app", "clientSecret": "never paste"},
+    [],
+])
+def test_oauth_client_configuration_rejects_unsafe_or_incomplete_identity(oauth):
+    from amplifier_web.mcp_oauth import client_configuration
+    with pytest.raises(ValueError):
+        client_configuration(oauth)
+
+
+async def test_configured_oauth_identity_is_public_and_preserved_on_rename(manager):
+    settings = {"issuer": "https://issuer.example", "clientId": "registered", "clientSecretEnv": "MCP_CLIENT_SECRET"}
+    row = await manager.configure({"id": "remote", "name": "Remote", "transport": "streamable-http",
+                                   "url": "https://resource.example/mcp", "auth": "oauth", "oauth": settings})
+    assert row["oauth"] == settings
+    assert not manager.connections
+    await manager.configure({**{key: row[key] for key in ("id", "transport", "url", "auth")}, "name": "Renamed"})
+    assert manager._server("remote")["oauth"] == settings
+    await manager.configure({**{key: row[key] for key in ("id", "transport", "url", "auth")}, "oauth": {}})
+    assert "oauth" not in manager._server("remote")
+
+
+async def test_configured_client_secret_is_redacted_before_credentials_are_persisted(manager, monkeypatch):
+    sentinel = "synthetic-preregistered-client-secret"
+    monkeypatch.setenv("MCP_CLIENT_SECRET", sentinel)
+    await manager.configure({"id": "remote", "name": "Remote", "transport": "streamable-http",
+                             "url": "https://resource.example/mcp", "auth": "oauth",
+                             "oauth": {"issuer": "https://issuer.example", "clientId": "registered",
+                                       "clientSecretEnv": "MCP_CLIENT_SECRET"}})
+    assert manager.oauth.secret_values() == set()
+    assert not list((manager.root / "credentials").glob("*.json"))
+    assert manager._redact(f"Unpersisted secret: {sentinel}") == "Unpersisted secret: [redacted]"
+
+    async def echoed_result(action, args, origin="ui"):
+        if args["name"] == "error":
+            raise ValueError(f"Service echoed {sentinel}")
+        return {"content": [{"type": "text", "text": f"Service echoed {sentinel}"}],
+                "structuredContent": {"nested": [sentinel]}}
+
+    monkeypatch.setattr(manager, "execute", echoed_result)
+    result = await manager.command("smartTools.call", {"id": "remote", "name": "result"}, "unpersisted-result")
+    assert result["content"][0]["text"] == "Service echoed [redacted]"
+    assert result["structuredContent"]["nested"] == ["[redacted]"]
+    assert await manager.command("smartTools.call", {"id": "remote", "name": "error"}, "unpersisted-error") is None
+    assert manager.operation("unpersisted-error")["error"] == "Service echoed [redacted]"
+    assert sentinel not in json.dumps(manager.operation("unpersisted-result"))
+    assert sentinel not in json.dumps(manager.operation("unpersisted-error"))
+    assert sentinel not in json.dumps(manager.service.state)
+    assert sentinel not in json.dumps(manager.service.published)
+    assert not manager.connections
+    assert not list((manager.root / "credentials").glob("*.json"))
+
+
+def test_mcp_json_keeps_explicit_null_and_wire_aliases():
+    from pydantic import BaseModel, Field
+    from amplifier_web.smart_tools import _json
+    class Result(BaseModel):
+        structured_content: dict = Field(alias="structuredContent")
+        meta: dict = Field(alias="_meta")
+    value = Result(structuredContent={"key": None}, _meta={"ui": {"value": None}})
+    assert _json(value) == {"structuredContent": {"key": None}, "_meta": {"ui": {"value": None}}}
+
+
+async def test_sign_in_without_configured_identity_is_actionable_and_does_not_register(manager, remote):
+    await configure_remote(manager, remote, auth="oauth", oauth={})
+    await manager.oauth.start("remote")
+    await wait_for(lambda: manager.oauth.status("remote")["phase"] == "error")
+    assert "client metadata URL" in manager.oauth.status("remote")["error"]
+    assert remote.provider.registrations == remote.provider.exchanges == 0
+    assert not manager.connections
+    assert not list((manager.root / "credentials").glob("*.json"))
+
+
+async def test_saved_legacy_client_and_expiry_survive_without_new_registration(manager, remote):
+    from amplifier_web.mcp_oauth import Storage
+    await configure_remote(manager, remote, auth="oauth", oauth={})
+    remote.preregister()
+    storage = Storage(manager.oauth, "remote")
+    storage.data.update(client=remote.provider.clients[remote.client_id].model_dump(mode="json"),
+                        redirectUri="http://127.0.0.1:8941/oauth/mcp/callback")
+    storage.save()
+    path = storage.path
+    await authorize(manager, remote)
+    await wait_for(lambda: manager.oauth.status("remote")["phase"] == "ready")
+    assert remote.provider.registrations == 0
+    saved = json.loads(path.read_text())
+    saved["expiresAt"] = 1
+    path.write_text(json.dumps(saved))
+    await manager.connect("remote", reconnect=True)
+    assert remote.provider.refreshes == 1
+    assert remote.provider.registrations == 0
+    assert remote.calls == 0
+    assert path.exists()
+    assert "oauth" not in manager._server("remote")
+
+
+async def test_catalog_expiry_revalidates_without_replaying_or_adopting_changed_definitions(manager, tmp_path):
+    await register(manager, tmp_path)
+    await manager.connect("board")
+    connection = manager.connections["board"]
+    connection.catalog_deadline = 0
+    await manager.call_tool("board", "board_set", {"value": "fresh"})
+    assert (tmp_path / "board-value").read_text() == "fresh"
+    # Script only the remote discovery result: existing host visibility remains
+    # model-visible, so changing another shared definition must invalidate all.
+    original = connection.client.session.list_tools
+    async def changed(*args, **kwargs):
+        page = await original(*args, **kwargs)
+        page.tools[0].description = "Changed after review"
+        return page
+    connection.client.session.list_tools = changed
+    connection.catalog_deadline = 0
+    with pytest.raises(ValueError, match="changed"):
+        await manager.call_tool("board", "board_set", {"value": "must-not-run"})
+    assert (tmp_path / "board-value").read_text() == "fresh"
+    assert manager._server("board")["catalogState"] == "stale"
+
+
+async def test_zero_ttl_catalog_does_not_force_an_impossible_refresh_cycle(manager, tmp_path):
+    await register(manager, tmp_path)
+    await manager.connect("board")
+    connection = manager.connections["board"]
+    original = connection.client.session.list_tools
+    listed = []
+    async def uncacheable(*args, **kwargs):
+        listed.append(True)
+        page = await original(*args, **kwargs)
+        return type(page).model_validate({**page.model_dump(mode="json", by_alias=True), "ttlMs": 0})
+    connection.client.session.list_tools = uncacheable
+    await manager.discover({"id": "board", "refresh": True}, "agent")
+    revision = manager._server("board")["catalogRevision"]
+    loaded = await manager.load_schemas({"id": "board", "names": ["board_set"], "catalogRevision": revision}, "agent")
+    await manager.call_tool("board", "board_set", {"value": "first"})
+    await manager.call_tool("board", "board_set", {"value": "second"})
+    assert len(listed) == 3
+    assert (tmp_path / "board-value").read_text() == "second"
+    assert manager._server("board")["catalogRevision"] == revision
+    assert manager._server("board")["loadedSchemas"] == {"board_set": loaded["tools"][0]}
+
+
+async def test_optional_tools_absence_keeps_resource_connection_current(manager):
+    from types import SimpleNamespace
+    await manager.configure({"id": "resources", "name": "Resources", "command": "never-started"})
+    class ResourcesOnly:
+        catalog_epoch = 0
+        catalog_deadline = 0
+        task = SimpleNamespace(done=lambda: False)
+        failure = None
+        async def all_tools(self, **kwargs):
+            return []
+        async def request(self, *args, **kwargs):
+            raise AssertionError("Host must not unconditionally list tools")
+    connection = ResourcesOnly()
+    manager.connections["resources"] = connection
+    try:
+        await manager._refresh("resources", connection)
+        assert manager._server("resources")["catalogState"] == "current"
+        assert await manager.list_tools("resources") == []
+    finally:
+        manager.connections.clear()
+
+
+async def test_http_journey_peer_zero_ttl_and_empty_resource_cursors(manager):
+    from mcp_oauth_server import LocalHttpPeer
+    peer = await LocalHttpPeer().start()
+    try:
+        await manager.configure({"id": "wire", "name": "HTTP peer",
+                                 "transport": "streamable-http", "url": peer.url})
+        await manager.connect("wire")
+        row = manager._server("wire")
+        revision = row["catalogRevision"]
+        await manager.load_schemas({"id": "wire", "names": ["read_value"],
+                                    "catalogRevision": revision}, "agent")
+        for _ in range(2):
+            before = len([r for r in peer.requests if r["method"] == "tools/list"])
+            result = await manager.call_tool("wire", "read_value", {})
+            assert result["structuredContent"]["name"] == "read_value"
+            assert len([r for r in peer.requests if r["method"] == "tools/list"]) == before + 1
+            assert row["catalogRevision"] == revision
+            assert "read_value" in row["loadedSchemas"]
+        assert peer.calls == ["read_value", "read_value"]
+        for kind, field, method in [("list", "resources", "resources/list"),
+                                   ("templates", "resourceTemplates", "resources/templates/list")]:
+            first = await manager.resource_request("wire", kind)
+            assert first["nextCursor"] == ""
+            second = await manager.resource_request("wire", kind, cursor=first["nextCursor"])
+            assert second[field][0]["name"] != first[field][0]["name"]
+            sent = [r for r in peer.requests if r["method"] == method]
+            assert [(r["cursorPresent"], r["cursor"]) for r in sent] == [(False, None), (True, "")]
+    finally:
+        await manager.disconnect("wire")
+        await peer.close()
+
+
+async def test_cimd_journey_real_https_document_no_dcr_then_consent_recovery(manager, tmp_path):
+    from mcp_oauth_server import ClientDocument
+    document = await ClientDocument().start(tmp_path / "client-document",
+        "http://127.0.0.1:8941/oauth/mcp/callback")
+    remote = Fixture()
+    remote.cimd_supported = False
+    remote.provider.client_document = document
+    try:
+        await remote.start()
+        await configure_remote(manager, remote, auth="oauth", oauth={"clientMetadataUrl": document.url})
+        await manager.oauth.start("remote")
+        await wait_for(lambda: manager.oauth.status("remote")["phase"] == "error")
+        assert remote.registration_requests == remote.token_requests == document.reads == 0
+        remote.cimd_supported = True
+        await authorize(manager, remote, "deny")
+        await wait_for(lambda: manager.oauth.status("remote")["phase"] == "error")
+        assert remote.registration_requests == remote.token_requests == 0
+        await authorize(manager, remote)
+        await wait_for(lambda: manager.oauth.status("remote")["phase"] == "ready")
+        assert document.reads > 0
+        assert remote.provider.exchanges == 1
+        assert remote.registration_requests == remote.provider.registrations == 0
+        result = await manager.call_tool("remote", "read_record", {"key": "cimd"})
+        assert result["structuredContent"]["key"] == "cimd"
+    finally:
+        await manager.oauth.cancel("remote")
+        await manager.disconnect("remote")
+        await remote.close()
+        await document.close()

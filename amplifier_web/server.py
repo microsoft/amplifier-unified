@@ -162,6 +162,11 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     from .smart_canvas import SmartCanvas
     service.smart_tools = SmartToolsManager(service)
     service.smart_canvas = SmartCanvas(service)
+    from .mcp_interactions import routes as input_routes
+    input_routes(app, service.smart_tools)
+    from .mcp_sandbox import Sandbox
+    app["mcp_sandbox"] = Sandbox(config)
+    app.cleanup_ctx.append(app["mcp_sandbox"].lifetime)
     service._publish_full(reason='Startup attaches and reconciles application controllers')
     from .management import Management
     service.management = Management(service)
@@ -642,9 +647,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         if canvas.get("id") != request.match_info["identity"] or canvas.get("kind") not in {"html", "babylon", "mcp-app", "canvas-app"}:
             raise AppError("Canvas document no longer available", 404)
         if canvas.get("kind") == "mcp-app":
-            from .smart_canvas import document_response
-            from .mcp_view_recovery import source
-            return document_response({**canvas, 'content': source(service, canvas['id'])})
+            raise AppError("MCP Apps use the separate sandbox proxy, not a directly embedded document.", 409)
         identity = json.dumps(canvas["id"])
         bridge = 'canvas_app_bridge.js' if canvas.get('app') else 'canvas_bridge.js'
         bootstrap = "<!doctype html><script data-canvas-bridge>" + (Path(__file__).parent / bridge).read_text().replace("__CANVAS_ID__", identity) + "</script>"
@@ -664,6 +667,18 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         return web.json_response(inspect(service, request.match_info['identity']), headers={'Cache-Control': 'no-store'})
 
     app.router.add_get('/api/canvas/{identity}/status', smart_canvas_status)
+
+    async def smart_canvas_sandbox(request):
+        check_tool_view(request)
+        from .mcp_view_recovery import source, saved, revision as binding_revision
+        canvas, _ = saved(service, request.match_info["identity"])
+        descriptor = app["mcp_sandbox"].descriptor(f"{request.scheme}://{request.host}")
+        return web.json_response({**descriptor, "html": source(service, canvas["id"]),
+            "canvasId": canvas["id"], "revision": canvas.get("revision", 1),
+            "bindingRevision": binding_revision(canvas["mcp"])},
+            headers={"Cache-Control": "no-store"})
+
+    app.router.add_get('/api/canvas/{identity}/sandbox', smart_canvas_sandbox)
 
     async def smart_canvas_saved_result(request):
         check_tool_view(request)

@@ -75,9 +75,10 @@ The UI, `window.amplifier`, and agent `app_control` use the same actions:
   Receipt IDs remain valid after the recent-operation list rolls
   over, until configured result retention removes them. Agent action responses are
   compact receipts; read full app state separately when needed.
-- The legacy `smartTools.result {operationId}` action still exposes a receipt at
-  `/smartTools/inspectedOperation` for older clients. That shared slot and indices in
-  `/smartTools/operations` are not stable identities for parallel agent reads.
+- Migration: the superseded `smartTools.result` action has been removed. Use
+  `smartTools.readResult {operationId}` instead; it does not mutate a shared
+  inspection slot. Existing saved inspection/history data remains retained.
+  Indices in `/smartTools/operations` are not stable identities for parallel reads.
 - `smartTools.appCall` is scoped to the current canvas's server and granted tool names.
   Agent callers still obey model visibility; views obey app visibility.
 - `smartTools.context` records bounded view context. It is observation, not an instruction
@@ -246,7 +247,10 @@ against the selected immutable published revision, not automatically per release
 
 ## Supported protocol profile
 
-Uses the official Python MCP SDK and official MCP Apps `AppBridge`, not a new protocol.
+Uses the shared client in `amplifier-module-tool-mcp` over the official Python
+MCP SDK, and the official MCP Apps `AppBridge`, not a new protocol. The module
+owns transport lifetime, pagination, bounded offline schema validation and
+no-replay dispatch; Unified owns configuration, account checks and presentation.
 The client advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`.
 Tools advertise `_meta.ui.resourceUri`; the host reads the corresponding `ui://`
 resource. UI permission/CSP requests are read from the resource's metadata.
@@ -254,7 +258,10 @@ resource. UI permission/CSP requests are read from the resource's metadata.
 This initial host profile supports:
 
 - Local stdio and remote Streamable HTTP MCP servers with typed discovery, calls and UI resource reads.
-- SDK OAuth authorization-code flow with PKCE, resource/issuer validation and token refresh; see [connector lifecycle](CONNECTORS.md).
+- SDK OAuth authorization-code flow with PKCE, resource/issuer validation and
+  token refresh, using configured client metadata or issuer-bound registered
+  clients; existing saved credentials remain usable. New dynamic client
+  registration is disabled; see [connector lifecycle](CONNECTORS.md).
 - Legacy tool-list notifications and modern SDK `subscriptions/listen` invalidate cached definitions.
 - Self-contained MCP App HTML; scripts/styles are inline, images/media are embedded,
   and nested generated previews may use isolated blob frames.

@@ -7,6 +7,7 @@ import inspect
 
 REQUEST_CONTEXT = contextvars.ContextVar('approval_feedback_context', default=None)
 REQUEST_SCOPE = contextvars.ContextVar('approval_tool_scope', default=None)
+REQUIRE_HUMAN = contextvars.ContextVar('approval_requires_human', default=False)
 
 
 class ApprovalDecision(str):
@@ -39,7 +40,7 @@ class Approvals:
                 REQUEST_CONTEXT.reset(token)
         return Approvals(self.runtime, ask, coordinator=coordinator)
 
-    async def request_approval(self, prompt, options=None, timeout=None, default="deny"):
+    async def request_approval(self, prompt, options=None, timeout=None, default="deny", *, require_human=False):
         provider_request = not isinstance(prompt, str)
         request = prompt if provider_request else None
         scope = None
@@ -73,6 +74,7 @@ class Approvals:
             raise RuntimeError("This operation requires approval, but no user approval surface is connected")
         # A default of allow is not human authorization. Timeouts never approve.
         token = REQUEST_SCOPE.set(scope)
+        human_token = REQUIRE_HUMAN.set(require_human is True)
         try:
             result = self.ask(prompt, list(choices))
             if not inspect.isawaitable(result):
@@ -84,6 +86,7 @@ class Approvals:
                 return ApprovalResponse(approved=False, reason="User approval timed out", remember=False)
             return choices["deny"]
         finally:
+            REQUIRE_HUMAN.reset(human_token)
             REQUEST_SCOPE.reset(token)
         if decision not in choices:
             raise ValueError("The approval response is not one of the offered choices")

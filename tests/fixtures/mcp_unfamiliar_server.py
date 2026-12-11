@@ -1,19 +1,27 @@
 """A domain-agnostic standards fixture: no Amplifier imports or host URLs."""
+import argparse
 import asyncio
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from mcp.server import MCPServer
 
 server = MCPServer("Unfamiliar board", instructions="Use board_set for shared state. Read the latest revision before changing it.")
-counter = Path(sys.argv[1])
+parser = argparse.ArgumentParser()
+parser.add_argument("counter", type=Path)
+parser.add_argument("--slow-gate", type=Path,
+                    help="Test-only release file: retain entry evidence and hold slow until explicitly released.")
+options = parser.parse_args()
+counter = options.counter
 
 
 @server.tool(meta={"ui": {"resourceUri": "ui://board/main"}}, structured_output=True)
 def board_set(value: str) -> dict[str, Any]:
     """Save a shared board value and return a durable revision."""
+    if options.slow_gate is not None:
+        with counter.with_name(counter.name + ".slow-entries").open("a") as entries:
+            entries.write(f"board_set:{value}\n")
     counter.write_text(value)
     return {"value": value, "revision": counter.stat().st_mtime_ns}
 
@@ -36,7 +44,15 @@ def environment() -> dict[str, Any]:
 @server.tool()
 async def slow() -> str:
     counter.write_text("started")
-    await asyncio.sleep(2)
+    if options.slow_gate is None:
+        await asyncio.sleep(2)
+    else:
+        # Append survives reconnect: a replay cannot hide behind another write
+        # of the same board value or a filesystem's timestamp resolution.
+        with counter.with_name(counter.name + ".slow-entries").open("a") as entries:
+            entries.write("entered\n")
+        while not options.slow_gate.is_file():
+            await asyncio.sleep(.01)
     counter.write_text("finished")
     return "finished"
 
