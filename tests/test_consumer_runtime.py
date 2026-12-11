@@ -555,6 +555,103 @@ async def test_selected_behavior_acquires_skill_only_content_before_merged_worke
     assert acquired == [skill_source]
 
 
+@pytest.mark.parametrize("composed", [False, True])
+@pytest.mark.parametrize("selection", ["pointer", "worker-environment"])
+@pytest.mark.parametrize("content_kind", ["bundle", "skill"])
+async def test_manager_content_discovery_never_writes_a_retained_generation(
+        tmp_path, monkeypatch, composed, selection, content_kind):
+    """Use real settings and acquisition, not a HostConfig with a supplied cache."""
+    import yaml
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.modules import ModuleActivator
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    from amplifier_web.host.config import read_config
+    from amplifier_web.runtime import RuntimeManager
+
+    home, shared, workspace = (tmp_path / name for name in ("home", "shared", "workspace"))
+    for path in (home, shared, workspace):
+        path.mkdir()
+    old = "d" * 32
+    retained = home / "updates/releases" / old
+    (retained / "foundation/cache/.source-bindings").mkdir(parents=True)
+    (retained / "foundation/cache/.source-bindings/original.json").write_text('{"retained":true}\n')
+    (retained / "runtime.lock").write_text("unchanged old lock\n")
+    pointer = home / "updates/active.json"
+    pointer.write_text(json.dumps({"current": old}))
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(home))
+    monkeypatch.setenv("AMPLIFIER_HOME", str(shared))
+    monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
+    monkeypatch.delenv("AMPLIFIER_UNIFIED_RELEASE", raising=False)
+    if selection == "worker-environment":
+        monkeypatch.setenv("AMPLIFIER_UNIFIED_RELEASE", old)
+
+    origin = tmp_path / "origins/content"
+    (origin / "skills").mkdir(parents=True)
+    (origin / "skills/SKILL.md").write_text("Captured skill bytes.\n")
+    (origin / "bundle.yaml").write_text("bundle: {name: acquired-content}\n")
+    subprocess.run(["git", "init", "-qb", "main", str(origin)], check=True)
+    subprocess.run(["git", "-C", str(origin), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(origin), "-c", "user.name=Fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "content"], check=True)
+    revision = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+    uri = "git+https://example.invalid/content@" + revision
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "url." + origin.parent.as_uri() + "/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://example.invalid/")
+
+    payload, packaged_uri = bundle(tmp_path)
+    if content_kind == "skill":
+        (payload / "runtime/sources" / ("b" * 24) / "bundle.md").write_text(
+            "---\nbundle: {name: packaged-skill-behavior}\ntools:\n"
+            "  - module: tool-skills\n    config:\n      skills: [" + uri + "#subdirectory=skills]\n---\n")
+    if composed:
+        manifest = json.loads((payload / "bundle.json").read_bytes())
+        manifest["composition"] = {"schemaVersion": 1, "kind": "amplifier-composed-payload",
+                                   "runtimeInputSha256": "c" * 64}
+        (payload / "bundle.json").write_text(json.dumps(manifest))
+    reseal(payload)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    settings = {"bundle": {"app": [packaged_uri if content_kind == "skill" else uri]}}
+    (shared / "settings.yaml").write_text(yaml.safe_dump(settings))
+    # Ordinary nonpackaged readers must continue to see the original generation.
+    assert read_config(workspace, home=home).registry_home == retained / "foundation"
+
+    def snapshot(root):
+        return {p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None
+                for p in root.rglob("*")}
+    old_before, payload_before = snapshot(retained), snapshot(payload)
+    settings_before, pointer_before = (shared / "settings.yaml").read_bytes(), pointer.read_bytes()
+    release_before = os.environ.get("AMPLIFIER_UNIFIED_RELEASE")
+    acquired = []
+    resolve = SharedSourceStore.resolve
+    async def acquire(self, reference, cache, **kwargs):
+        acquired.append((reference, Path(cache)))
+        return await resolve(self, reference, cache, **kwargs)
+    monkeypatch.setattr(SharedSourceStore, "resolve", acquire)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Content acquisition attempted executable preparation")
+    monkeypatch.setattr(Bundle, "prepare", forbidden)
+    monkeypatch.setattr(ModuleActivator, "activate", forbidden)
+    monkeypatch.setattr(ModuleActivator, "_install_dependencies", forbidden)
+    manager = RuntimeManager()
+    selected = await asyncio.to_thread(manager._consumer_content, runtime, home,
+        {"id": "chat", "workspace": str(workspace), "bundle": "work"}, check_cancelled=lambda: None)
+    assert acquired == [(uri, home / "foundation/cache")]
+    assert list((home / "foundation/cache/.source-bindings").glob("*.json"))
+    assert snapshot(retained) == old_before and snapshot(payload) == payload_before
+    assert pointer.read_bytes() == pointer_before
+    assert (shared / "settings.yaml").read_bytes() == settings_before
+    assert os.environ.get("AMPLIFIER_UNIFIED_RELEASE") == release_before
+    assert read_config(workspace, home=home).registry_home == retained / "foundation"
+    captured, = selected.content
+    assert captured["owner"] == "chat" and captured["uri"] == uri
+    assert Path(captured["root"]).is_relative_to(home / "sessions/chat/runtime-content")
+    assert selected.python == runtime.python and selected.sha256 == runtime.sha256
+    with pytest.raises(SourceResolutionDenied, match="cannot activate a package"):
+        selected.admit(uri, base_path=workspace, purpose="package")
+
+
 @pytest.mark.parametrize("change", ["original", "snapshot", "link", "new-file"])
 async def test_content_snapshot_binds_reads_and_refuses_changed_captured_bytes(tmp_path, change):
     from amplifier_web.consumer_runtime import qualify_content, content_bindings
