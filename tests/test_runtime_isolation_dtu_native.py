@@ -18,17 +18,27 @@ pytestmark = pytest.mark.skipif(os.environ.get('CHECK_SUITE') != 'runtime-isolat
                                reason='Manual runtime-isolation-native owns this hosted guest')
 
 
+def native_location(root, run_id):
+    """Choose a short FINAL path before qualification, not a relocated home."""
+    assert re.fullmatch(r'[0-9]+', run_id)
+    destination = root.parent / ('n' + run_id)
+    endpoint = destination / 'tmp' / f'amplifier-handoff-{os.getuid()}' / 'h-12345678' / 'control.sock'
+    assert len(os.fsencode(endpoint)) <= 103, 'Hosted final path exceeds Foundation socket budget'
+    return destination
+
+
 async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
     root = Path(os.environ['CLEANUP_NATIVE_ROOT']).resolve()
     output = Path(os.environ['CLEANUP_NATIVE_OUTPUT']).resolve()
     source = Path(os.environ['NATIVE_SOURCE_ROOT']).resolve()
+    native_root = native_location(root, os.environ['GITHUB_RUN_ID'])
     comparison, retired, inputs = reused_portable(root, output, source)
     assert comparison['buildPassed'] is True
     assert comparison['native'] == 'unrun'
     preflight = json.loads((root / 'native-namespace-preflight.json').read_bytes())
     assert preflight['passed'] and preflight['uid'] == os.getuid()
     args = [sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
-        '--hosted-inputs', str(inputs), '--hosted-root', str(root / 'native-final'),
+        '--hosted-inputs', str(inputs), '--hosted-root', str(native_root),
         '--retirement', str(output / 'original/runtime-isolation-guest.json'),
         '--harness-source-witness', str(output / 'reuse-delivery.json'),
         '--output', str(output / 'hosted-native-result.json')]
@@ -42,7 +52,6 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
                 await cancel_hosted(process, output / 'hosted-native-custody.json')
                 raise
     finally:
-        native_root = root / 'native-final'
         evidence = output / 'hosted-native-evidence'
         evidence.mkdir(exist_ok=True)
         if native_root.is_dir():

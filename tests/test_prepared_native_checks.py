@@ -316,6 +316,17 @@ def test_complete_zip_exports_original_old_receipt_bytes_without_a_venv(tmp_path
     assert exported['archive']['sha256'] == hashlib.sha256((output / 'receipts.tar').read_bytes()).hexdigest()
 
 
+def test_native_final_location_respects_the_real_socket_budget():
+    from test_runtime_isolation_dtu_native import native_location
+    root = Path('/home/runner/work/_temp/unified-prepared-native')
+    result = native_location(root, '48872092550')
+    assert result == root.parent / 'n48872092550'
+    with pytest.raises(AssertionError):
+        native_location(Path('/' + 'x' * 100) / 'native', '1')
+    with pytest.raises(AssertionError):
+        native_location(root, '../other')
+
+
 def test_complete_zip_reuse_download_is_fixed_and_token_does_not_cross_to_native():
     import yaml
     value = yaml.safe_load((ROOT / '.github/workflows/python-checks.yml').read_text())
