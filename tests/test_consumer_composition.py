@@ -18,7 +18,7 @@ from amplifier_web import consumer_bundles as bundles
 from amplifier_web import consumer_composition as composition
 
 
-def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker==2.0.0",), worker=b'[project]\ndependencies=["worker==2.0.0"]\n'):
+def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker==2.0.0",), worker=b'[project]\ndependencies=["worker==2.0.0"]\n', reach=None):
     wheel = tmp_path / f"amplifier_unified-{version}-py3-none-any.whl"
     prefix = f"amplifier_unified-{version}.dist-info"
     with zipfile.ZipFile(wheel, "x") as archive:
@@ -32,6 +32,8 @@ def application(tmp_path, version="1.0.0", revision="a" * 40, requires=("worker=
         archive.writestr("amplifier_web/release-source.json", json.dumps({"schema": 1, "repository": "microsoft/amplifier-unified",
                                                                         "version": version, "revision": revision}))
         archive.writestr("amplifier_web/runtime_deps/pyproject.toml", worker)
+        if reach is not None:
+            archive.writestr(composition.REACH_SELECTION, reach)
     archive = tmp_path / f"application-{version}.zip"
     descriptor = composition.package_application(wheel, archive, version=version, revision=revision)
     return archive, descriptor
@@ -147,6 +149,86 @@ def test_one_exact_application_archive_is_shared_by_all_six_targets(tmp_path):
         split = composition.package_runtime(host, app, runtime, expected_manifest_sha256=bundles.manifest_digest(host), target=target)
         assert split["composition"]["applicationContract"] == descriptor["contract"]
     assert app.read_bytes() == original
+
+
+def include_reach(root, manifest, descriptor):
+    body = b'exact independently frozen Reach archive'
+    archive = root / composition.REACH_ARCHIVE
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(body)
+    archive.chmod(0o644)
+    manifest['files'].append(composition._facts(composition.REACH_ARCHIVE, body))
+    manifest['files'].sort(key=lambda row: row['path'])
+    manifest['build_inputs']['reach'] = {
+        'selectionSha256': descriptor['contract']['reachSelectionSha256'],
+        'version': '0.4.4', 'sourceRevision': 'f' * 40,
+        'platform': composition.REACH_PLATFORMS[manifest['target']],
+        'archive': {'path': composition.REACH_ARCHIVE, 'sha256': bundles._digest(archive), 'size': len(body)}}
+    (root / bundles.MANIFEST).write_bytes(composition._json(manifest))
+
+
+@pytest.mark.parametrize('target', sorted(bundles.TARGETS))
+def test_reach_requirement_reuses_only_exact_complete_runtime(tmp_path, target):
+    reach = b'{"original": "selected caller"}'
+    app, descriptor = application(tmp_path, reach=reach)
+    assert descriptor['contract']['reachSelectionSha256'] == hashlib.sha256(reach).hexdigest()
+    host, original = complete_host(tmp_path, app, descriptor, target)
+    with pytest.raises(ValueError, match='selected Amplifier Reach'):
+        composition.package_runtime(host, app, tmp_path / 'missing.zip',
+                                    expected_manifest_sha256=bundles.manifest_digest(host), target=target)
+    include_reach(host, original, descriptor)
+    runtime = tmp_path / 'runtime.zip'
+    split = composition.package_runtime(host, app, runtime,
+        expected_manifest_sha256=bundles.manifest_digest(host), target=target)
+    newer, next_app = application(tmp_path, version='1.0.1', revision='b' * 40, reach=reach)
+    value = composition.composed_manifest(next_app, split)
+    assert value['build_inputs']['reach'] == original['build_inputs']['reach']
+    assert value['version'] == '1.0.1'
+    different, changed_app = application(tmp_path, version='1.0.2', revision='c' * 40, reach=reach + b' ')
+    with pytest.raises(ValueError, match='different runtime'):
+        composition.composed_manifest(changed_app, split)
+    with zipfile.ZipFile(runtime) as archived:
+        assert archived.read(composition.REACH_ARCHIVE) == b'exact independently frozen Reach archive'
+    with composition._application_archive(newer)[0] as archived:
+        assert archived.read(composition.REACH_SELECTION) == reach
+
+
+def test_new_reach_contract_refuses_legacy_runtime_without_rewriting_original(tmp_path):
+    app, runtime, _, _, host, original = selected(tmp_path)
+    original_bytes = runtime.read_bytes()
+    _, legacy = composition._read_runtime_manifest(runtime)
+    _, current = application(tmp_path, version='1.0.1', revision='b' * 40, reach=b'new selected release')
+    with pytest.raises(ValueError, match='different runtime'):
+        composition.composed_manifest(current, legacy)
+    assert runtime.read_bytes() == original_bytes
+    assert 'reachSelectionSha256' not in legacy['composition']['applicationContract']
+
+
+@pytest.mark.parametrize('change', ['selection', 'platform', 'source', 'missing', 'digest', 'size', 'path'])
+def test_reach_runtime_binding_cannot_escape_original_inventory(tmp_path, change):
+    app, descriptor = application(tmp_path, reach=b'selected release')
+    host, original = complete_host(tmp_path, app, descriptor, 'linux-x86_64')
+    include_reach(host, original, descriptor)
+    record = original['build_inputs']['reach']
+    if change == 'selection':
+        record['selectionSha256'] = 'c' * 64
+    elif change == 'platform':
+        record['platform'] = 'macos-x86_64'
+    elif change == 'source':
+        record['sourceRevision'] = 'invalid'
+    elif change == 'missing':
+        del original['build_inputs']['reach']
+    elif change == 'digest':
+        record['archive']['sha256'] = 'c' * 64
+    elif change == 'size':
+        record['archive']['size'] += 1
+    elif change == 'path':
+        record['archive']['path'] = '../outside'
+    (host / bundles.MANIFEST).write_bytes(composition._json(original))
+    with pytest.raises(ValueError):
+        composition.package_runtime(host, app, tmp_path / 'refused.zip',
+            expected_manifest_sha256=bundles.manifest_digest(host), target='linux-x86_64')
+    assert not (tmp_path / 'refused.zip').exists()
 
 
 @pytest.mark.parametrize("target", ["darwin-aarch64", "darwin-x86_64"])
@@ -310,6 +392,118 @@ def test_recipe_is_strict_and_bounds_metadata(tmp_path, change):
         recipe["manifest"]["size"] = bundles.MAX_MANIFEST_BYTES + 1
     with pytest.raises(ValueError):
         composition.validate_recipe(recipe)
+
+
+def native_recipe(tmp_path, *, target="windows-x86_64"):
+    _, _, _, recipe, _, _ = selected(tmp_path, target=target)
+    installer = tmp_path / "AmplifierSetup.exe"
+    installer.write_bytes(b"final installer identity; never executed by the recipe reader")
+    return {**recipe, "schemaVersion": 2, "native": {
+        "product": "amplifier-client-windows", "version": "0.1.0-preview.4",
+        "source": "b" * 40, "manifestSha256": "c" * 64,
+        "packageKind": "windows-inno-complete-installer", "installer": asset(installer)}}
+
+
+@pytest.mark.parametrize("target", ["windows-x86_64", "windows-aarch64"])
+def test_v2_native_recipe_copies_bindings_without_changing_the_input(tmp_path, target):
+    recipe = native_recipe(tmp_path, target=target)
+    raw = composition._json(recipe)
+    decoded = json.loads(raw)
+    parsed = composition.validate_recipe(decoded, target=target)
+    assert parsed == recipe
+    parsed["native"]["source"] = "d" * 40
+    parsed["native"]["installer"]["sha256"] = "e" * 64
+    parsed["runtime"]["sha256"] = "f" * 64
+    assert decoded == recipe
+    assert composition._json(recipe) == raw
+
+
+@pytest.mark.parametrize("schema", [1, 2])
+def test_host_only_recipes_remain_valid_without_an_inferred_native_app(tmp_path, schema):
+    _, _, _, recipe, _, _ = selected(tmp_path)
+    recipe["schemaVersion"] = schema
+    assert composition.validate_recipe(recipe) == recipe
+    assert "native" not in recipe
+
+
+def test_recipe_name_preserves_v1_and_distinguishes_v2_sequences(tmp_path):
+    _, _, _, old, _, _ = selected(tmp_path)
+    assert composition.recipe_name(old) == "amplifier-release-1.0.0-linux-x86_64.json"
+    current = {**old, "schemaVersion": 2, "sequence": 2}
+    assert composition.recipe_name(current) == "amplifier-release-1.0.0-linux-x86_64-2.json"
+    assert composition.recipe_name({**current, "sequence": 3}) == "amplifier-release-1.0.0-linux-x86_64-3.json"
+    with pytest.raises(ValueError):
+        composition.recipe_name({**current, "target": "../outside"})
+
+
+@pytest.mark.parametrize("patch", [
+    {"product": "amplifier-client-macos"}, {"product": None},
+    {"packageKind": "windows-inno-online-bootstrap"},
+    {"version": None}, {"version": True}, {"version": "0.1"},
+    {"version": "0.1.0-preview..4"}, {"version": "0.1.0+"},
+    {"source": "main"}, {"source": True}, {"manifestSha256": "c" * 63},
+    {"manifestSha256": None}, {"command": "cmd.exe"}, {"path": "C:\\other\\app.exe"},
+    {"arguments": ["/SILENT"]}, {"signed": True},
+])
+def test_native_recipe_refuses_ambiguous_or_executable_metadata(tmp_path, patch):
+    recipe = native_recipe(tmp_path)
+    recipe["native"].update(patch)
+    with pytest.raises(ValueError, match="native Windows release"):
+        composition.validate_recipe(recipe)
+
+
+@pytest.mark.parametrize("change", ["v1", "posix", "null", "missing", "extra", "schema-boolean", "schema-unknown"])
+def test_native_recipe_requires_its_exact_supported_schema(tmp_path, change):
+    recipe = native_recipe(tmp_path)
+    if change == "v1": recipe["schemaVersion"] = 1
+    elif change == "posix": recipe["target"] = "linux-aarch64"
+    elif change == "null": recipe["native"] = None
+    elif change == "missing": del recipe["native"]["installer"]
+    elif change == "extra": recipe["fallback"] = "headless"
+    elif change == "schema-boolean": recipe["schemaVersion"] = True
+    else: recipe["schemaVersion"] = 3
+    with pytest.raises(ValueError):
+        composition.validate_recipe(recipe)
+
+
+@pytest.mark.parametrize("patch", [
+    {"url": "https://example.com/Amplifier.exe"},
+    {"url": composition.RELEASE_URL + "latest/download/Amplifier.exe"},
+    {"url": composition.RELEASE_URL + "v1/Amplifier.exe?command=run"},
+    {"url": composition.RELEASE_URL + "v1/%2e%2e"},
+    {"url": "file:///C:/Amplifier.exe"},
+    {"size": True}, {"size": 0}, {"sha256": "wrong"}, {"command": "execute"},
+])
+def test_native_installer_uses_the_same_immutable_artifact_boundary(tmp_path, patch):
+    recipe = native_recipe(tmp_path)
+    recipe["native"]["installer"].update(patch)
+    with pytest.raises(ValueError):
+        composition.validate_recipe(recipe)
+
+
+def test_native_installer_cannot_alias_a_host_payload(tmp_path):
+    recipe = native_recipe(tmp_path)
+    recipe["native"]["installer"] = dict(recipe["runtime"])
+    with pytest.raises(ValueError, match="distinct release asset"):
+        composition.validate_recipe(recipe)
+
+
+def test_v1_retained_receipt_and_v2_native_recipe_compose_identical_host_bytes(tmp_path):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path, target="windows-x86_64")
+    retained = composition._json(recipe)
+    original = composition.compose(app, runtime, manifest, tmp_path / "original", recipe=json.loads(retained))
+    installer = tmp_path / "AmplifierSetup.exe"
+    installer.write_bytes(b"qualified separately; never a host composition input")
+    newer = {**recipe, "schemaVersion": 2, "sequence": 2, "native": {
+        "product": "amplifier-client-windows", "version": "0.1.0", "source": "b" * 40,
+        "manifestSha256": "c" * 64, "packageKind": "windows-inno-complete-installer",
+        "installer": asset(installer)}}
+    current = composition.compose(app, runtime, manifest, tmp_path / "current", recipe=newer)
+    assert current["manifest_sha256"] == original["manifest_sha256"]
+    assert {p.relative_to(tmp_path / "current"): p.read_bytes() for p in (tmp_path / "current").rglob("*") if p.is_file()} == {
+        p.relative_to(tmp_path / "original"): p.read_bytes() for p in (tmp_path / "original").rglob("*") if p.is_file()}
+    assert composition._json(recipe) == retained
+    assert composition.validate_recipe(json.loads(retained)) == recipe
 
 
 def test_source_application_distribution_cannot_share_runtime_files(tmp_path):

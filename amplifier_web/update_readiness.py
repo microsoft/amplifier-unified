@@ -278,10 +278,10 @@ async def qualify_successor(manager, target):
             current = current_delivery(manager.home)
             if isinstance(current, dict) and current.get('kind') == 'composed':
                 from . import release_channels
+                from .consumer_composition import recipe_name
                 from .consumer_updates import validate_delivery
                 platform = packaged.manifest['target']
-                url = (f"{app_updates.SOURCE}/releases/download/{tag}/"
-                       f"amplifier-release-{identity['version']}-{platform}.json")
+                url = f"{app_updates.SOURCE}/releases/download/{tag}/{recipe_name(current['recipe'])}"
                 raw = await asyncio.to_thread(release_channels.read_public, url)
                 delivery = validate_delivery(release_channels.delivery({
                     'recipe': release_channels.decode(raw)}), version=identity['version'], target=platform)

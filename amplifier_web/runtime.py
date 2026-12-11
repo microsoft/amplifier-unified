@@ -2252,7 +2252,7 @@ class RuntimeManager:
             store = SharedSessionStore(session['workspace'],
                 session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'])
             result = await request_release(store, expected_owner=busy.owner, request_id=uuid.uuid4().hex,
-                requester_app='Amplifier Unified', timeout=timeout)
+                requester_app='Amplifier', timeout=timeout)
             # Attempt the real acquisition even if the final reply was lost.
             try:
                 await self.start(session, emit)
@@ -2402,6 +2402,8 @@ class RuntimeManager:
                     # report a busy writer after the release boundary.
                     raise HandoffNotStartedError(busy.owner) from None
                 released_owner = {key: busy.owner[key] for key in ('hostname', 'app', 'pid', 'acquisition_id') if key in busy.owner}
+                # Foundation binds this label into the request's retry identity.
+                # Keep the wire value; ownership.py renders its product name.
                 result = await request_release(store, expected_owner=busy.owner, request_id=request_id, requester_app='Unified checkout handoff', timeout=30)
                 if result.status != 'released':
                     raise RuntimeError(f'Checkout handoff could not confirm saved writer release ({result.status}). {result.message}')

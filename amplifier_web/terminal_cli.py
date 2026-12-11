@@ -1,4 +1,4 @@
-"""Install or launch a saved terminal connection without changing Unified's env."""
+"""Install or launch a saved terminal connection without changing Amplifier's env."""
 from __future__ import annotations
 
 import asyncio
@@ -68,7 +68,7 @@ def install(args, data_dir):
             raise ValueError('A downloaded setup file already identifies its service. Do not combine it with server or credential options.')
         path = Path(args.setup_file).expanduser().resolve()
         if path.stat().st_size > 8_000_000 or not path.read_bytes().startswith(b'#!/bin/bash\n# Amplifier Terminal Setup v1'):
-            raise ValueError('Choose a Terminal setup file downloaded from your Unified service.')
+            raise ValueError('Choose a Terminal setup file downloaded from your Amplifier service.')
         raise SystemExit(subprocess.call(['/bin/bash', str(path)]))
     server, token_file, ca_file = local_options(args, data_dir)
     server = validate_origin(server)

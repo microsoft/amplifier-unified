@@ -1,0 +1,224 @@
+{
+  "schemaVersion": 1,
+  "kind": "amplifier-included-sandbox-engines",
+  "targets": [
+    "linux-aarch64",
+    "linux-x86_64",
+    "darwin-aarch64",
+    "darwin-x86_64"
+  ],
+  "sources": [
+    {
+      "name": "qemu",
+      "version": "11.1.4",
+      "url": "https://download.qemu.org/qemu-11.1.4.tar.xz",
+      "sha256": "2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458",
+      "archive": "qemu-11.1.4.tar.xz",
+      "directory": "qemu-11.1.4",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "COPYING",
+        "COPYING.LIB",
+        "LICENSE",
+        "pc-bios/README",
+        "pc-bios/edk2-licenses.txt",
+        "roms/seabios/COPYING",
+        "roms/seabios/COPYING.LESSER",
+        "roms/ipxe/COPYING",
+        "roms/ipxe/COPYING.GPLv2",
+        "roms/ipxe/COPYING.UBDL",
+        "subprojects/keycodemapdb/LICENSE.GPL2",
+        "subprojects/keycodemapdb/LICENSE.BSD",
+        "subprojects/berkeley-softfloat-3/COPYING.txt",
+        "subprojects/berkeley-testfloat-3/COPYING.txt"
+      ],
+      "size": 141844288
+    },
+    {
+      "name": "xorriso",
+      "version": "1.5.8.pl02",
+      "url": "https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz",
+      "sha256": "b1455ecafbf0692ddafe1d71002a96f2ce2d77f4deae602678261ce033f97bc8",
+      "archive": "xorriso-1.5.8.pl02.tar.gz",
+      "directory": "xorriso-1.5.8",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "COPYING",
+        "COPYRIGHT",
+        "libburn/COPYRIGHT",
+        "libisofs/COPYRIGHT",
+        "libisoburn/COPYRIGHT",
+        "libjte/COPYRIGHT",
+        "xorriso/COPYRIGHT"
+      ],
+      "size": 2996430
+    },
+    {
+      "name": "glib",
+      "version": "2.90.2",
+      "url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz",
+      "sha256": "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd",
+      "archive": "glib-2.90.2.tar.xz",
+      "directory": "glib-2.90.2",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "LICENSES/LGPL-2.1-or-later.txt",
+        "LICENSES/LGPL-2.1-only.txt",
+        "LICENSES/MIT.txt"
+      ],
+      "size": 5880164
+    },
+    {
+      "name": "dtc-libfdt",
+      "version": "1.8.1",
+      "url": "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz",
+      "sha256": "23526015a6f1550e0541a53fe7acea1b5a11e3697cdf3a3bdc076abc38f6045d",
+      "archive": "dtc-1.8.1.tar.xz",
+      "directory": "dtc-1.8.1",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "BSD-2-Clause"
+      ],
+      "size": 178152
+    },
+    {
+      "name": "zlib",
+      "version": "1.4",
+      "url": "https://zlib.net/zlib-1.4.tar.gz",
+      "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+      "archive": "zlib-1.4.tar.gz",
+      "directory": "zlib-1.4",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "LICENSE"
+      ],
+      "size": 1507140
+    },
+    {
+      "name": "pcre2",
+      "version": "10.49",
+      "url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
+      "sha256": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
+      "archive": "pcre2-10.49.tar.bz2",
+      "directory": "pcre2-10.49",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "COPYING"
+      ],
+      "size": 2185271
+    },
+    {
+      "name": "libffi",
+      "version": "3.8.3",
+      "url": "https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz",
+      "sha256": "ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2",
+      "archive": "libffi-3.8.3.tar.gz",
+      "directory": "libffi-3.8.3",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "LICENSE"
+      ],
+      "size": 1773474
+    },
+    {
+      "name": "libseccomp-linux",
+      "version": "2.6.2",
+      "url": "https://github.com/seccomp/libseccomp/releases/download/v2.6.2/libseccomp-2.6.2.tar.gz",
+      "sha256": "6b845d352c6d7887d8d134c43d86850d40f5dcee11ad1675c18197ae4d869d42",
+      "archive": "libseccomp-2.6.2.tar.gz",
+      "directory": "libseccomp-2.6.2",
+      "platforms": [
+        "linux"
+      ],
+      "licenses": [
+        "LICENSE"
+      ],
+      "size": 660276
+    },
+    {
+      "name": "pixman",
+      "version": "0.46.4",
+      "url": "https://cairographics.org/releases/pixman-0.46.4.tar.gz",
+      "sha256": "d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c",
+      "archive": "pixman-0.46.4.tar.gz",
+      "directory": "pixman-0.46.4",
+      "platforms": [
+        "linux",
+        "darwin"
+      ],
+      "licenses": [
+        "COPYING"
+      ],
+      "size": 827198
+    },
+    {
+      "name": "proxy-libintl-mac",
+      "version": "0.5",
+      "url": "https://github.com/frida/proxy-libintl/archive/refs/tags/0.5.tar.gz",
+      "sha256": "f7a1cbd7579baaf575c66f9d99fb6295e9b0684a28b095967cfda17857595303",
+      "archive": "0.5.tar.gz",
+      "directory": "proxy-libintl-0.5",
+      "platforms": [
+        "darwin"
+      ],
+      "licenses": [
+        "COPYING"
+      ],
+      "size": 13056
+    }
+  ],
+  "buildTools": {
+    "meson": {
+      "path": "python/wheels/meson-1.11.1-py3-none-any.whl",
+      "sha256": "9b3a023657e393dbc5335b95c561337d49b7a458f5541e47ec44f2cc566e0d80"
+    },
+    "pycotap": {
+      "path": "python/wheels/pycotap-1.3.1-py3-none-any.whl",
+      "sha256": "1c3a25b3ff89e48f4e00f1f71dbbc1642b4f65c65d416524d07e73492fff25ea"
+    }
+  },
+  "excludedSourceLinks": [
+    {
+      "source": "qemu",
+      "path": "roms/edk2/EmulatorPkg/Unix/Host/X11IncludeHack",
+      "target": "/opt/X11/include",
+      "reason": "Unused firmware-build link; selected tools use archive-provided firmware."
+    }
+  ],
+  "firmware": {
+    "aarch64": [
+      "edk2-aarch64-code.fd",
+      "edk2-arm-vars.fd"
+    ],
+    "x86_64": [
+      "bios-256k.bin",
+      "vgabios-stdvga.bin",
+      "kvmvapic.bin",
+      "linuxboot_dma.bin",
+      "efi-e1000.rom",
+      "efi-virtio.rom"
+    ],
+    "disclosure": "The selected QEMU archive supplies prebuilt EDK2 firmware. Its pc-bios/README records edk2-stable202302 and OpenSSL_1_1_1s, not a current rebuilt firmware. Preserve that README and edk2-licenses.txt with the distribution."
+  }
+}

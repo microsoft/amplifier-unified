@@ -25,10 +25,65 @@ import zipfile
 from . import consumer_bundles as bundles
 
 APPLICATION = "application.json"
+REACH_SELECTION = "amplifier_web/component_delivery/reach.json"
+REACH_ARCHIVE = "runtime/reach/package"
+SANDBOX_SELECTION = "amplifier_web/component_delivery/sandbox-engines.json"
+SANDBOX_PREFIX = "runtime/sandbox"
+SANDBOX_RECEIPT = "runtime/sandbox-build.json"
+REACH_PLATFORMS = {
+    "darwin-aarch64": "macos-arm64", "darwin-x86_64": "macos-x86_64",
+    "windows-aarch64": "windows-arm64", "windows-x86_64": "windows-x86_64",
+    "linux-aarch64": "linux-aarch64", "linux-x86_64": "linux-x86_64",
+}
 MAX_BYTES = 8 * 1024 ** 3
 RELEASE_URL = "https://github.com/microsoft/amplifier-unified/releases/download/"
 RECIPE_FIELDS = {"schemaVersion", "kind", "version", "revision", "target", "sequence",
                  "application", "runtime", "manifest"}
+NATIVE_PLATFORMS = {
+    "windows": ("amplifier-client-windows", "windows-inno-complete-installer", "Amplifier.exe"),
+    "linux": ("amplifier-client-linux", "ubuntu-complete-installer", "/usr/bin/amplifier-desktop"),
+}
+LINUX_NATIVE_IDENTITY = "/usr/lib/amplifier-desktop/identity.json"
+
+
+def native_platform(target):
+    """The package owner's fixed identity, not an executable supplied by a page."""
+    return NATIVE_PLATFORMS.get(str(target).split("-", 1)[0])
+
+
+def linux_native_identity(raw):
+    """Validate the native producer's inventory, shared by packaging and setup."""
+    if not isinstance(raw, bytes) or len(raw) > bundles.MAX_MANIFEST_BYTES:
+        raise ValueError("The native application inventory is too large")
+    value = json.loads(raw, object_pairs_hook=bundles._object)
+    if (not isinstance(value, dict)
+            or set(value) != {"schemaVersion", "product", "source", "version", "entrypoint", "files"}
+            or type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1
+            or value["product"] != NATIVE_PLATFORMS["linux"][0]
+            or value["entrypoint"] != NATIVE_PLATFORMS["linux"][2]
+            or native_version(value["version"]) is None
+            or not isinstance(value["source"], str) or not re.fullmatch("[a-f0-9]{40}", value["source"])
+            or not isinstance(value["files"], list) or not 0 < len(value["files"]) <= bundles.MAX_FILES):
+        raise ValueError("The native application identity is invalid")
+    fixed = {"/usr/bin/amplifier-desktop", "/etc/apparmor.d/amplifier-desktop",
+             "/usr/share/applications/io.github.bkrabach.Amplifier.desktop",
+             "/usr/share/polkit-1/actions/com.microsoft.amplifier.certificate-setup.policy"}
+    prefixes = ("/usr/lib/amplifier-desktop/", "/usr/share/doc/amplifier-desktop/", "/usr/share/icons/hicolor/")
+    names = set()
+    for row in value["files"]:
+        if (not isinstance(row, dict) or set(row) != {"path", "sha256", "size", "mode"}
+                or not isinstance(row["path"], str) or row["path"] in names
+                or row["path"] == LINUX_NATIVE_IDENTITY or not row["path"].startswith("/")
+                or posixpath.normpath(row["path"]) != row["path"]
+                or any(ord(c) < 32 for c in row["path"])
+                or not (row["path"] in fixed or row["path"].startswith(prefixes))
+                or not _sha(row["sha256"]) or type(row["size"]) is not int or not 0 <= row["size"] <= MAX_BYTES
+                or type(row["mode"]) is not int or row["mode"] not in {0o644, 0o755}):
+            raise ValueError("The native application inventory is invalid")
+        names.add(row["path"])
+    if value["entrypoint"] not in names:
+        raise ValueError("The native application entry is missing")
+    return value
 
 
 def _json(value):
@@ -43,6 +98,20 @@ def _identity(version, revision):
     if (not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
             or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision)):
         raise ValueError("Invalid composed application identity")
+
+
+def native_version(value):
+    """Native SemVer order: previews precede final; build labels do not rank."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?'
+                         r'(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?', value)
+    if match is None:
+        return None
+    preview = match[4]
+    parts = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                  for part in preview.split('.')) if preview is not None else ()
+    return (*map(int, match.group(1, 2, 3)), preview is None, parts)
 
 
 def validate_artifact(value):
@@ -63,8 +132,9 @@ def validate_artifact(value):
 
 def validate_recipe(value, *, target=None):
     """Validate a published exact combination; this grants no channel selection."""
-    if (not isinstance(value, dict) or set(value) != RECIPE_FIELDS
-            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+    if (not isinstance(value, dict)
+            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] not in {1, 2}
+            or not RECIPE_FIELDS <= set(value) <= RECIPE_FIELDS | ({"native"} if value["schemaVersion"] == 2 else set())
             or value.get("kind") != "amplifier-release"
             or not isinstance(value.get("target"), str) or value["target"] not in bundles.TARGETS
             or type(value.get("sequence")) is not int or value["sequence"] <= 0):
@@ -79,7 +149,31 @@ def validate_recipe(value, *, target=None):
         raise ValueError("Composed manifest exceeds its size limit")
     if len({result[key]["url"] for key in ("application", "runtime", "manifest")}) != 3:
         raise ValueError("Composition inputs must be distinct release assets")
+    if "native" in result:
+        native = result["native"]
+        platform = native_platform(result["target"])
+        if (platform is None
+                or not isinstance(native, dict)
+                or set(native) != {"product", "version", "source", "manifestSha256", "packageKind", "installer"}
+                or native["product"] != platform[0]
+                or native["packageKind"] != platform[1]
+                or native_version(native["version"]) is None
+                or not isinstance(native["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", native["source"])
+                or not _sha(native["manifestSha256"])):
+            raise ValueError("Invalid native Windows release selection" if result["target"].startswith("windows-")
+                             else "Invalid native release selection")
+        installer = validate_artifact(native["installer"])
+        if installer["url"] in {result[key]["url"] for key in ("application", "runtime", "manifest")}:
+            raise ValueError("The native installer must be a distinct release asset")
+        result["native"] = {**native, "installer": installer}
     return result
+
+
+def recipe_name(recipe):
+    """Keep immutable v1 names; a v2 delivery also names its sequence."""
+    recipe = validate_recipe(recipe)
+    sequence = f'-{recipe["sequence"]}' if recipe["schemaVersion"] == 2 else ""
+    return f'amplifier-release-{recipe["version"]}-{recipe["target"]}{sequence}.json'
 
 
 def verify_artifact(path, artifact, *, check_cancelled=None):
@@ -123,20 +217,81 @@ def site_packages(target):
     return "python/Lib/site-packages" if target.startswith("windows-") else "python/lib/python3.13/site-packages"
 
 
-def _contract(metadata, worker):
-    return {"requiresPython": metadata.get("Requires-Python", ""),
+def _contract(metadata, worker, reach=None, sandbox=None):
+    value = {"requiresPython": metadata.get("Requires-Python", ""),
             "requiresDist": sorted(metadata.get_all("Requires-Dist", [])),
             "providesExtra": sorted(metadata.get_all("Provides-Extra", [])),
             "workerSha256": hashlib.sha256(worker).hexdigest()}
+    if reach is not None:
+        value["reachSelectionSha256"] = hashlib.sha256(reach).hexdigest()
+    if sandbox is not None:
+        value["sandboxEnginesSelectionSha256"] = hashlib.sha256(sandbox).hexdigest()
+    return value
 
 
 def _validate_contract(value):
-    if (not isinstance(value, dict) or set(value) != {"requiresPython", "requiresDist", "providesExtra", "workerSha256"}
+    original = {"requiresPython", "requiresDist", "providesExtra", "workerSha256"}
+    # Immutable original app/runtime pairs retain their original meaning. A
+    # Reach-complete app adds an explicit requirement; old bootstrap readers
+    # refuse it, rather than silently treating a Python-only runtime as complete.
+    additions = {"reachSelectionSha256", "sandboxEnginesSelectionSha256"}
+    if (not isinstance(value, dict) or not original <= set(value) <= original | additions
             or not isinstance(value["requiresPython"], str) or not _sha(value["workerSha256"])
+            or any(not _sha(value[key]) for key in additions & value.keys())
             or any(not isinstance(value[name], list) or any(not isinstance(item, str) for item in value[name])
                    or value[name] != sorted(value[name]) for name in ("requiresDist", "providesExtra"))):
         raise ValueError("Invalid application dependency contract")
     return value
+
+
+def sandbox_engines(manifest, selection_sha256, *, files=None):
+    """An engine requirement belongs to the ordinary immutable runtime closure."""
+    record = manifest.get('build_inputs', {}).get('sandbox_engines')
+    windows = manifest.get('target', '').startswith('windows-')
+    fields = {'path', 'selectionSha256'} | (set() if windows else {'receipt'})
+    if (not isinstance(record, dict) or set(record) != fields
+            or not _sha(selection_sha256) or record['selectionSha256'] != selection_sha256
+            or record['path'] != (None if windows else SANDBOX_PREFIX)):
+        raise ValueError("Runtime does not contain the application's selected Sandbox engines")
+    if files is None:
+        files = _inventory(manifest.get('files'), target=manifest.get('target'), reserved=(bundles.MANIFEST,))
+    if windows:
+        if any(name.startswith(SANDBOX_PREFIX + '/') or name == SANDBOX_RECEIPT for name in files):
+            raise ValueError('Windows uses its native Sandbox capability, not POSIX engines')
+        return record
+    receipt = record['receipt']
+    if (not isinstance(receipt, dict) or set(receipt) != {'path', 'sha256', 'size'}
+            or receipt['path'] != SANDBOX_RECEIPT or not _sha(receipt['sha256'])
+            or type(receipt['size']) is not int or not 0 < receipt['size'] <= bundles.MAX_MANIFEST_BYTES
+            or files.get(SANDBOX_RECEIPT) != {**receipt, 'mode': 0o644}):
+        raise ValueError('Sandbox build receipt differs from the runtime inventory')
+    system = 'qemu-system-aarch64' if manifest['target'].endswith('-aarch64') else 'qemu-system-x86_64'
+    for name in (system, 'qemu-img', 'xorriso'):
+        if files.get(SANDBOX_PREFIX + '/bin/' + name, {}).get('mode') != 0o755:
+            raise ValueError('Sandbox runtime omits a required engine executable')
+    if not any(name.startswith(SANDBOX_PREFIX + '/share/qemu/') for name in files):
+        raise ValueError('Sandbox runtime omits its engine data')
+    return record
+
+
+def reach_archive(manifest, selection_sha256):
+    """Bind the frozen caller to the same runtime inventory and app selection."""
+    record = manifest.get("build_inputs", {}).get("reach")
+    if (not isinstance(record, dict)
+            or set(record) != {"selectionSha256", "version", "sourceRevision", "platform", "archive"}
+            or not _sha(selection_sha256) or record["selectionSha256"] != selection_sha256
+            or record["platform"] != REACH_PLATFORMS.get(manifest.get("target"))):
+        raise ValueError("Runtime does not contain the application's selected Amplifier Reach package")
+    _identity(record["version"], record["sourceRevision"])
+    archive = record["archive"]
+    if (not isinstance(archive, dict) or set(archive) != {"path", "sha256", "size"}
+            or archive["path"] != REACH_ARCHIVE or not _sha(archive["sha256"])
+            or type(archive["size"]) is not int or not 0 < archive["size"] <= MAX_BYTES):
+        raise ValueError("Invalid packaged Amplifier Reach archive")
+    rows = [row for row in manifest.get("files", []) if row.get("path") == REACH_ARCHIVE]
+    if rows != [{**archive, "mode": 0o644}]:
+        raise ValueError("Amplifier Reach archive differs from the runtime inventory")
+    return record
 
 
 def application_descriptor(value):
@@ -153,7 +308,17 @@ def application_descriptor(value):
             or urlsplit(wheel["origin"]).query or urlsplit(wheel["origin"]).fragment):
         raise ValueError("Common application must identify its original universal wheel")
     _validate_contract(value["contract"])
-    _inventory(value["files"], reserved=(APPLICATION,))
+    files = _inventory(value["files"], reserved=(APPLICATION,))
+    if "reachSelectionSha256" in value["contract"]:
+        reach = files.get(REACH_SELECTION)
+        if (reach is None or reach["size"] > 128 * 1024
+                or reach["sha256"] != value["contract"]["reachSelectionSha256"]):
+            raise ValueError("Application dependency contract differs from its Reach selection")
+    if 'sandboxEnginesSelectionSha256' in value['contract']:
+        selected = files.get(SANDBOX_SELECTION)
+        if (selected is None or selected['size'] > 128 * 1024
+                or selected['sha256'] != value['contract']['sandboxEnginesSelectionSha256']):
+            raise ValueError('Application dependency contract differs from its Sandbox selection')
     return value
 
 
@@ -186,10 +351,18 @@ def _application_archive(path):
         for name in (metadata_name, worker_name, stamp_name, direct_name):
             if name not in wanted or wanted[name]["size"] > 4 * 1024 * 1024:
                 raise ValueError("Application archive lacks bounded identity declarations")
+        reach = None
+        if "reachSelectionSha256" in value["contract"]:
+            if REACH_SELECTION not in wanted or wanted[REACH_SELECTION]["size"] > 128 * 1024:
+                raise ValueError("Application archive lacks its bounded Reach selection")
+            reach = package.read(REACH_SELECTION)
+        sandbox = None
+        if 'sandboxEnginesSelectionSha256' in value['contract']:
+            sandbox = package.read(SANDBOX_SELECTION)
         metadata = BytesParser().parsebytes(package.read(metadata_name))
         if (metadata.get("Name", "").replace("_", "-").lower() != "amplifier-unified"
                 or metadata.get("Version") != value["version"]
-                or _contract(metadata, package.read(worker_name)) != value["contract"]
+                or _contract(metadata, package.read(worker_name), reach, sandbox) != value["contract"]
                 or json.loads(package.read(stamp_name), object_pairs_hook=bundles._object) != {
                     "schema": 1, "repository": "microsoft/amplifier-unified",
                     "version": value["version"], "revision": value["revision"]}
@@ -221,9 +394,13 @@ def runtime_descriptor(value):
             or descriptor.get("kind") != "amplifier-runtime"):
         raise ValueError("Selected archive is not a reusable runtime")
     contract = _validate_contract(descriptor["applicationContract"])
+    files = _inventory(value.get("files"), target=value.get("target"), reserved=(bundles.MANIFEST,))
+    if "reachSelectionSha256" in contract:
+        reach_archive(value, contract["reachSelectionSha256"])
+    if 'sandboxEnginesSelectionSha256' in contract:
+        sandbox_engines(value, contract['sandboxEnginesSelectionSha256'], files=files)
     if descriptor["applicationVersion"] is not None and descriptor["applicationVersion"] != value.get("version"):
         raise ValueError("Runtime reverse application dependency changed")
-    _inventory(value.get("files"), target=value.get("target"), reserved=(bundles.MANIFEST,))
     if (not _sha(descriptor["inputSha256"])
             or runtime_input_digest(value, contract, application_version=descriptor["applicationVersion"]) != descriptor["inputSha256"]):
         raise ValueError("Reusable runtime input closure changed")
@@ -411,7 +588,7 @@ def package_application(wheel, output, *, version, revision):
     files[record_name] = record.getvalue().encode()
     descriptor = {"schemaVersion": 1, "kind": "amplifier-application", "version": version, "revision": revision,
                   "wheel": {"filename": wheel.name, "sha256": wheel_hash, "size": wheel_size, "origin": wheel.as_uri()},
-                  "contract": _contract(metadata, worker),
+                  "contract": _contract(metadata, worker, files.get(REACH_SELECTION), files.get(SANDBOX_SELECTION)),
                   "files": [_facts(name, value, modes.get(name, 0o644)) for name, value in sorted(files.items())]}
     application_descriptor(descriptor)
     if bundles._digest(wheel) != wheel_hash:

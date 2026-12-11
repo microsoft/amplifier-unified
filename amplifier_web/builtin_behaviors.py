@@ -8,7 +8,7 @@ COMPUTER_USE_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-c
 CONTEXT_INTELLIGENCE_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=behaviors/context-intelligence.yaml"
 ROUTING_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-routing-matrix@main#subdirectory=behaviors/routing.yaml"
 DEFAULT_BEHAVIORS = {
-    SHELL_BEHAVIOR_URI: "Unified shell",
+    SHELL_BEHAVIOR_URI: "Amplifier shell",
     IMAGEGEN_BEHAVIOR_URI: "Image generation",
     CONTEXT_INTELLIGENCE_BEHAVIOR_URI: "Context intelligence",
     ROUTING_BEHAVIOR_URI: "Model routing",

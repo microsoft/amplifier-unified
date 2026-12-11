@@ -106,6 +106,50 @@ def test_signed_host_binds_original_bytes_source_and_both_completed_runs(tmp_pat
             select()
 
 
+@pytest.mark.parametrize('reader', ['desktop', 'release'])
+@pytest.mark.parametrize('change', [None, 'unbound-origin', 'dependency', 'transformation'])
+def test_signed_reused_runtime_keeps_original_materialization_and_current_app(tmp_path, reader, change):
+    import shutil
+    from test_consumer_native_qualification import reused_fixture, write
+    import consumer_release_handoff
+    manifest, proofs, record = reused_fixture(tmp_path / 'retained')
+    manifest['product'] = 'amplifier-unified'
+    receipt, archive = signed_fixture(tmp_path)
+    shutil.copytree(proofs, tmp_path / 'inputs')
+    archive.rename(tmp_path / 'archive/amplifier-unified-1.2.4-darwin-aarch64.zip')
+    archive = tmp_path / 'archive/amplifier-unified-1.2.4-darwin-aarch64.zip'
+    sidecar = archive.with_suffix('.manifest.json'); write(sidecar, manifest)
+    record['manifestSha256'] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    producer = {'repository': 'microsoft/amplifier-unified', 'revision': 'e' * 40,
+                'run_id': '456', 'run_attempt': '1'}
+    record['runtimeReuse']['producer'] = producer
+    receipt.update(source=manifest['source'], version=manifest['version'], runtimeReuse=record['runtimeReuse'],
+                   host_producer=producer, manifest={'name': sidecar.name, 'sha256': record['manifestSha256']})
+    receipt['archive']['name'] = archive.name
+    candidate = {'manifestSha256': record['manifestSha256'], 'qualification': record}
+    if change == 'unbound-origin':
+        receipt['original_inputs']['source'] = '9' * 40
+    elif change == 'dependency':
+        record['runtime']['componentGraph'][1]['revision'] = '9' * 40
+    elif change == 'transformation':
+        manifest['build_inputs']['signing']['files'][0]['beforeSha256'] = '9' * 64
+        write(sidecar, manifest)
+        receipt['manifest']['sha256'] = candidate['manifestSha256'] = record['manifestSha256'] = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    write(tmp_path / 'candidate.json', candidate)
+    write(tmp_path / 'SIGNED-HOST-INFO.json', receipt)
+    owner = inputs if reader == 'desktop' else consumer_release_handoff
+    assert consumer_release_handoff.selected_signed_host is __import__('consumer_desktop_inputs').selected_signed_host
+    def select():
+        return owner.selected_signed_host(tmp_path, target='darwin-aarch64', source='f' * 40,
+            producer_source='b' * 40, producer_run='123', original_run='456')
+    if change is None:
+        assert select()['revision'] == 'f' * 40
+        assert json.loads((tmp_path / 'inputs/materialization.json').read_bytes())['app']['revision'] == 'a' * 40
+    else:
+        with pytest.raises(ValueError):
+            select()
+
+
 @pytest.mark.parametrize('modern', ['success', 'failure', 'skipped', 'running', 'duplicate', 'absent'])
 def test_windows_group_requires_its_own_freeze_without_failed_group_fallback(modern):
     run = {'repository': {'full_name': 'microsoft/amplifier-unified'}, 'head_sha': 'a' * 40,

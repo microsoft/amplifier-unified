@@ -274,7 +274,7 @@ async def launch(root, *, open_browser=True, progress=None):
         # its entry exists (after an uninstall, setup adds it again).
         owner_notice("Amplifier may not have opened in your browser.\n\n"
                      "Look for an Amplifier tab in your browser. If there is none, " + (
-            "open Amplifier from the Start menu: Amplifier Unified. "
+            "open Amplifier from the Start menu: Amplifier. "
             "If this message appears again, restart this PC." if listed(root) else
             _setup_again(root) + "."))
     return result
@@ -286,7 +286,7 @@ async def _start(root, value, open_browser, progress):
                                        prepare_background, owner_notice, review_browser_trust)
     from . import windows_uninstall
     launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
-                       else "tools/amplifier-unified/Scripts/amplifier-unified.exe")
+                       else "tools/amplifier-unified/Scripts/amplifier.exe")
     created = []
     env = None
 
@@ -448,7 +448,7 @@ def entry_notice(purpose, entry, retry, *, listed=True):
                # Not "Amplifier does not open": the launcher refuses only when its look finds the journal.
                "removal": "Amplifier could not finish its removal from this PC. "
                           "Do not open Amplifier before it has finished: its folder can be incomplete."}[purpose]
-    opens = ("Open Amplifier from the Start menu: Amplifier Unified." if listed else
+    opens = ("Open Amplifier from the Start menu: Amplifier." if listed else
              "Run the Amplifier setup file again.")
     again = {"start": opens, "status": opens, "stop": "Select Stop Amplifier again.",
              "uninstall": "Uninstall Amplifier again.", "removal": "Uninstall Amplifier again."}[purpose]
@@ -631,15 +631,14 @@ def _forget_root(certificate):
 
 def _certificate_sentence(certificate, *, at_the_end):
     """The uninstall question's sentence on what Windows asks: once for each certificate that it holds."""
-    from .windows_trust import ROOT_NAME
     if not certificate:
         return ""
     when = "At the end" if at_the_end else "During the uninstall"
     if len(certificate) == 1:
-        return (f'\n\n{when}, Windows asks whether to delete the certificate "{ROOT_NAME}". '
+        return (f"\n\n{when}, Windows asks whether to delete this installation's local certificate. "
                 + ("Select Yes there to remove it." if at_the_end else "That is a separate question."))
-    return (f'\n\n{when}, Windows asks {len(certificate)} times whether to delete a certificate named '
-            f'"{ROOT_NAME}". Windows holds {len(certificate)} of them. '
+    return (f"\n\n{when}, Windows asks {len(certificate)} times whether to delete a local certificate "
+            f"from this installation. Windows holds {len(certificate)} of them. "
             + ("Select Yes each time to remove them." if at_the_end else "Those are separate questions."))
 
 
@@ -655,17 +654,16 @@ def _certificate_left(certificate, trust):
     Neither outcome says for which certificate, so the text for several gives no number of those
     that stay.
     """
-    from .windows_trust import ROOT_NAME
     if trust not in {"declined", "blocked"}:
         return ""
     count = len(certificate or ())
     if count < 2:
-        return ("\n\n" + (f'Windows kept the certificate "{ROOT_NAME}".' if trust == "declined" else
-                          f'Windows can still hold the certificate "{ROOT_NAME}".')
+        return ("\n\n" + ("Windows kept this installation's local certificate." if trust == "declined" else
+                          "Windows can still hold this installation's local certificate.")
                 + " It works only for Amplifier on this PC.")
-    return ("\n\n" + (f'Windows kept at least one of the {count} certificates named "{ROOT_NAME}".'
+    return ("\n\n" + (f"Windows kept at least one of the {count} local certificates from this installation."
                       if trust == "declined" else
-                      f'Windows can still hold one or more of the {count} certificates named "{ROOT_NAME}".')
+                      f"Windows can still hold one or more of the {count} local certificates from this installation.")
             + " Each works only for Amplifier on this PC.")
 
 
@@ -1056,7 +1054,7 @@ def start_failure(root, step=None, error=None):
         # The start-at-sign-in entry exists and Amplifier does not use it. This
         # is not a failed download, and a restart alone does not change it.
         return entry_notice("start", error.entry, error.retry, listed=has_entries)
-    next_step = ("open Amplifier from the Start menu: Amplifier Unified" if has_entries else
+    next_step = ("open Amplifier from the Start menu: Amplifier" if has_entries else
                  _setup_again(root))
     if step == "prepare":
         return ("Amplifier could not prepare the remaining parts of the app. It downloads them from the internet.\n\n"

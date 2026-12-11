@@ -101,6 +101,21 @@ def test_script_recovers_registered_roots_and_bootstrap_without_running_it(scrip
     assert not script.destination.exists()
 
 
+@pytest.mark.parametrize("foreign", [False, True])
+def test_new_script_command_keeps_generated_entrypoint_ownership_check(script, foreign):
+    launcher = script.launcher.with_name("amplifier")
+    script.launcher.rename(launcher)
+    link = script.link.with_name("amplifier")
+    link.symlink_to(launcher)
+    command = [str(link), *script.command[1:]]
+    write(script.service, unit(command, script.paths["ownership"]))
+    if foreign:
+        write(launcher, "#!" + str(script.python) + "\nfrom another_app import main\nmain()\n")
+    found = discovery.discover(script.destination)
+    assert found["kind"] == ("blocked" if foreign else "script")
+    assert not script.destination.exists()
+
+
 def test_empty_owned_service_settings_directory_is_kept(script):
     settings = script.service.with_name(script.service.name + ".d")
     settings.mkdir(mode=0o700)

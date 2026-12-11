@@ -213,7 +213,7 @@ BARE = ("Setup cannot open Amplifier. Setup found an installation record in this
 # Start-menu entry, and the message after a failed entries step. KEPT ends the last two only when the two
 # looks say `kept`.
 OPEN = ("Amplifier is already installed on this PC.\n\nSelect Yes to open it now.\n\n"
-        "You can also open it from the Start menu: Amplifier Unified.")
+        "You can also open it from the Start menu: Amplifier.")
 ADD = ("Amplifier is already installed on this PC, but setup did not find it in the Start menu.\n\n"
        "Select Yes to add it to the Start menu again and start it now.")
 UNADDED = ("Setup could not add Amplifier to the Start menu. Setup tries to start Amplifier now.\n\n"
@@ -645,7 +645,8 @@ def test_second_setup_restores_entries_before_start_and_waits_without_pins():
     # whose last record write was refused leaves the record with no entry.
     listed = between("internal static bool Listed(", "static int OpenInstalled(")
     assert ('return receipt!=null && Text(receipt,"status")=="installed" &&\n'
-            '                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));') in listed
+            '                    (File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier.lnk")) ||\n'
+            '                     File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk")));') in listed
     assert "bool listed=Listed(root);" in opened
     # A failed entries step does not keep the person from the app, and its
     # message never sends the person to a Start-menu entry that is not there.
@@ -655,10 +656,10 @@ def test_second_setup_restores_entries_before_start_and_waits_without_pins():
     # That message does not end the run: nothing returns between it and the start.
     assert "return" not in between("Say(Unadded(kept)", "app=await Task.Run(()=>StartApp(root));", opened)
     unstarted = between('if(start && !started) Say(', "MessageBoxIcon.Warning", opened)
-    assert unstarted.index("(listed") < unstarted.index("Open it from the Start menu: Amplifier Unified.") \
+    assert unstarted.index("(listed") < unstarted.index("Open it from the Start menu: Amplifier.") \
         < unstarted.index("Restart Windows. Then run this setup file again.")
     # The person sees a window with the stage for the whole time.
-    assert "new Form" in opened and 'Text="Amplifier Unified Setup"' in opened
+    assert "new Form" in opened and 'Text="Amplifier Setup"' in opened
     assert "ProgressBarStyle.Marquee" in opened and "new System.Windows.Forms.Timer" in opened
     assert 'Stage="Starting Amplifier (this can take a few minutes)";' in opened
     # The window stays while setup adds the entries and starts the launcher.
@@ -800,7 +801,7 @@ def test_a_second_setup_run_says_that_chats_and_settings_are_kept_only_where_its
     # The one function that shows a message box of setup shows the text that it gets. (No case shows a
     # message box; the texts are compared as what the text functions return.)
     assert ("        static DialogResult Say(string text, MessageBoxButtons buttons, MessageBoxIcon icon) {\n"
-            '            return MessageBox.Show(text,"Amplifier Unified Setup",buttons,icon);\n        }\n') in SOURCE
+            '            return MessageBox.Show(text,"Amplifier Setup",buttons,icon);\n        }\n') in SOURCE
     # What setup found: it read the entry record and looked for the entry. A second setup run does not
     # read the start-at-sign-in task, so the text does not say that Amplifier does not start at sign-in.
     assert "setup did not find it in the Start menu" in ADD and "sign in" not in ADD

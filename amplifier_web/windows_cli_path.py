@@ -5,10 +5,11 @@ All entry points are best effort; none can fail its caller.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes as C
 from ctypes import wintypes as W
 import json
+import hashlib
 import logging
 import ntpath
 import os
@@ -20,7 +21,8 @@ import threading
 
 RECORD = "cli-path.json"
 LIMIT = 32767  # Environment value, including its terminating NUL, in UTF-16 units.
-NAMES = {"amplifier-unified.cmd", "amplifier-unified", "_unified_cli.py"}
+NAMES = {"amplifier.cmd", "amplifier", "_unified_cli.py"}
+LEGACY_NAMES = {"amplifier-unified.cmd": "amplifier.cmd", "amplifier-unified": "amplifier"}
 log = logging.getLogger(__name__)
 # Run by the stable bootstrap's Python, also after a rollback to an app that
 # predates this module. Use its existing qualified-generation reader and graph
@@ -58,7 +60,10 @@ if (target and target.get('bootstrap') == generations.bootstrap_identity(prefix)
         if result.returncode or digest(normalized(json.loads(result.stdout))) != target['componentDigest']:
             raise ValueError('Active app packages changed; its generation was preserved')
     prefix = target['prefix']
-executable = prefix / 'Scripts/amplifier-unified.exe'
+executable = prefix / 'Scripts/amplifier.exe'
+if not executable.is_file():
+    # A retained bootstrap or generation keeps its original installed command.
+    executable = prefix / 'Scripts/amplifier-unified.exe'
 for name in ('SIGINT', 'SIGBREAK'):
     if hasattr(signal, name):
         signal.signal(getattr(signal, name), signal.SIG_IGN)
@@ -133,8 +138,8 @@ def scripts(home, executable):
             '-I -B "$bin/_unified_cli.py" "$home" "$@"\n')
     # Publish the helper before either command can name it.
     return {"_unified_cli.py": DISPATCH.encode("ascii"),
-            "amplifier-unified.cmd": cmd.encode("ascii"),
-            "amplifier-unified": bash.encode("ascii")}
+            "amplifier.cmd": cmd.encode("ascii"),
+            "amplifier": bash.encode("ascii")}
 
 
 @contextmanager
@@ -250,15 +255,27 @@ def _ensure(home, executable, *, setup=False):
                 raise ValueError("The command folder is not empty.")
         _save(home, row)  # No registry effect when a private record cannot be written.
     with directory(home / "bin", owned_root=home, create=True) as owned:
-        if any(path.name not in NAMES for path in (home / "bin").iterdir()):
+        if any(path.name not in NAMES | LEGACY_NAMES.keys() for path in (home / "bin").iterdir()):
             raise ValueError("The command folder holds other files.")
-        for name, raw in content.items():
+        observed = {}
+        for name in (*content, *LEGACY_NAMES):
             try:
-                current = owned.read_private(name, limit=8192)
+                current = observed[name] = owned.read_private(name, limit=8192)
             except FileNotFoundError:
-                current = None
-            if current != raw:
-                write_private(home / "bin" / name, raw, owned_root=home)
+                continue
+            expected = content[LEGACY_NAMES.get(name, name)]
+            # The existing record owns the generated helper, which is refreshed
+            # normally. Only the visible wrappers need exact migration matching.
+            if current != expected and name != "_unified_cli.py":
+                raise ValueError("The command folder holds a changed command file.")
+        with ExitStack() as held:
+            removals = [held.enter_context(owned.removal_private(name, hashlib.sha256(observed[name]).hexdigest()))
+                        for name in LEGACY_NAMES if name in observed]
+            for name, raw in content.items():
+                if observed.get(name) != raw:
+                    write_private(home / "bin" / name, raw, owned_root=home)
+            for remove in removals:
+                remove()
     if row["state"] != "files" and not (setup and row["state"] == "removed"):
         return  # Includes manual removal and an interrupted/uncertain registry write.
     with environment(write=True) as (handle, commit):

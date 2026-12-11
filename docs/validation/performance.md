@@ -118,6 +118,24 @@ returning or raising. No manifest-sized future queue, validation cache or detach
 thread outlives this owner. The full validation after package probes remains: a
 probe that changes the payload must not produce a qualification receipt.
 
+An installed POSIX status command verifies its payload once at launcher entry.
+The native setup observer consumes that invocation's admitted record instead of
+immediately scanning the same payload again. This removes one full inventory per
+status read without a cache across requests. Service identity, authenticated
+health and active-generation rechecks remain; a later command validates all bytes
+again. The focused launcher check covers running and stopped results and refuses
+a same-size payload change before the next health read. The observed Linux
+35-second status call motivated this removal; no live speedup is claimed until
+the changed launcher is installed.
+
+Complete Windows container packaging verifies its sealed host ZIP directly,
+using the same archive identity, member inventory and per-member byte checks as
+staging. It no longer writes and deletes a second unpacked host solely to verify
+that unchanged archive. Verification keeps one bounded member buffer and no
+extraction directory; work still grows with compressed and expanded bytes. This
+also removes the producer's temporary-directory prefix from Windows path limits.
+The actual install and repair still validate their staged payloads separately.
+
 Consumer generation launch uses the interpreter from its existing graph
 verification, reducing complete inventories from three to two: one before the
 graph probe and one afterward. Focused cases count those reads and still refuse

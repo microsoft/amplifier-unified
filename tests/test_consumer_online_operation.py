@@ -21,6 +21,278 @@ from test_consumer_updates import fake_runner, SOURCE, VERSION, TARGET
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX external Setup operation route")
 
 
+@pytest.fixture
+def native_stage(tmp_path, monkeypatch):
+    """Real private operation files; the OS package boundary is simulated."""
+    import copy
+    from types import SimpleNamespace
+    from test_release_channels import linux_native_recipe, artifact
+    from amplifier_web import release_channels
+    root, home = tmp_path / 'installation', tmp_path / 'installation/app'
+    home.mkdir(parents=True, mode=0o700)
+    selected = linux_native_recipe(sequence=3, version='0.2.0')
+    selected['native']['installer'] = artifact('Amplifier.deb', b'original native package')
+    previous = {'source': 'a' * 40, 'version': '0.1.0', 'target': selected['target'],
+                'manifestSha256': 'd' * 64, 'entrypoint': '/usr/bin/amplifier-desktop'}
+    value = {'root': str(root), 'target': selected['target'], 'nativeDesktop': previous, 'startupRegistered': False,
+             'installation': {'prefix': str(root / 'bootstrap/python')}}
+    installation._write(root / installation.RECORD, value)
+    observed = {'desktop': copy.deepcopy(previous), 'downloads': [], 'packages': [], 'effects': [], 'launches': [],
+                'host': {'installation': value['installation'], 'serviceSha256': 'e' * 64, 'pointerSha256': 'f' * 64}}
+    monkeypatch.setattr(backend, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(installation, 'record', lambda _: installation._read(root / installation.RECORD))
+    monkeypatch.setattr(backend, 'linux_native_installed', lambda target, **kw: copy.deepcopy(observed['desktop']))
+    monkeypatch.setattr(backend, '_native_host', lambda *_: copy.deepcopy(observed['host']))
+    monkeypatch.setattr(backend, '_native_package', lambda path, recipe: observed['packages'].append(str(path)))
+    def fetch(artifact, path, *, cancelled):
+        observed['downloads'].append(artifact)
+        path.write_bytes(b'original native package')
+    monkeypatch.setattr(release_channels, 'fetch', fetch)
+    return root, home, selected, release_channels.delivery({'recipe': selected}), previous, observed
+
+
+async def test_linux_native_prepares_original_once_and_ordinary_observation_does_not_install(native_stage):
+    root, home, recipe, delivery, previous, calls = native_stage
+    operation = 'a' * 32
+    original = await backend.prepare_native_update(home, delivery, 'recommended', operation)
+    assert original['status'] == 'native-ready' and original['readyToExit']
+    assert len(calls['downloads']) == 1 and len(calls['packages']) == 1
+    request = (home / 'temp' / ('native-' + operation) / 'request.json').read_bytes()
+    for _ in range(3):
+        assert backend.read_native_update_completion(home, operation) is None
+    repeated = await backend.prepare_native_update(home, delivery, 'recommended', operation)
+    assert repeated == original and len(calls['downloads']) == 1
+    assert len(calls['packages']) == 1 and calls['effects'] == [] and calls['launches'] == []
+    assert (home / 'temp' / ('native-' + operation) / 'request.json').read_bytes() == request
+    assert installation._read(root / installation.RECORD)['nativeDesktop'] == previous
+    calls['host']['pointerSha256'] = '0' * 64
+    assert (await backend.observe_native_update(home, operation))['status'] == 'current'
+    assert (home / 'temp' / ('native-' + operation) / 'request.json').read_bytes() == request
+    assert calls['effects'] == []
+
+
+async def test_linux_native_cancelled_preparation_waits_for_its_package_reader(native_stage, monkeypatch):
+    import threading
+    from filelock import FileLock, Timeout
+    root, home, _recipe, delivery, _previous, calls = native_stage
+    entered, finish = threading.Event(), threading.Event()
+    def inspect(*_):
+        entered.set()
+        assert finish.wait(3)
+    monkeypatch.setattr(backend, '_native_package', inspect)
+    operation = 'c' * 32
+    task = asyncio.create_task(backend.prepare_native_update(home, delivery, 'recommended', operation))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        with pytest.raises(Timeout):
+            FileLock(root / '.consumer-install.lock', timeout=0).acquire()
+    finally:
+        finish.set()
+        with pytest.raises(backend.NativePreparationCancelled):
+            await task
+    result = installation._read(home / 'temp' / ('native-' + operation) / 'result.json')
+    assert result == {'status': 'cancelled'}
+    assert calls['effects'] == calls['launches'] == []
+
+
+@pytest.mark.parametrize('outcome', ['installed', 'os-cancelled', 'os-unknown', 'os-changed', 'changed-package',
+                                   'no-commit', 'wrong-commit', 'changed-host', 'wrong-parent'])
+async def test_linux_native_finish_waits_for_own_app_then_uses_fixed_package_manager_once(native_stage, monkeypatch, outcome):
+    import io
+    import copy
+    from types import SimpleNamespace
+    root, home, recipe, delivery, previous, calls = native_stage
+    operation = 'a' * 32
+    prepared = await backend.prepare_native_update(home, delivery, 'recommended', operation)
+    incoming = {key: recipe['native'][key] for key in ('source', 'version', 'manifestSha256')} | {
+        'target': recipe['target'], 'entrypoint': '/usr/bin/amplifier-desktop'}
+    def parent(*_):
+        if outcome == 'wrong-parent':
+            raise ValueError('other app')
+        return lambda: None  # Simulated confirmed original exit; no real process effect.
+    monkeypatch.setattr(backend, '_native_parent', parent)
+    def package(command, descriptor):
+        assert command == ['/usr/bin/pkexec', '/usr/bin/dpkg', '--force-confdef', '--force-confold', '--install',
+            str(home / 'temp' / ('native-' + operation) / 'installer.deb')]
+        assert os.fstat(descriptor)
+        calls['effects'].append(command)
+        if outcome in {'installed', 'os-changed'}:
+            calls['desktop'] = copy.deepcopy(incoming)
+        if outcome == 'os-changed':
+            calls['desktop']['manifestSha256'] = '0' * 64
+        return 0 if outcome in {'installed', 'os-changed'} else 126 if outcome == 'os-cancelled' else 1
+    monkeypatch.setattr(backend, '_native_locked_run', package)
+    monkeypatch.setattr(subprocess, 'Popen', lambda command, **kw: calls['launches'].append(command))
+    commit = {'schemaVersion': 1, 'action': 'commit', 'operation': operation,
+              'requestSha256': prepared['requestSha256']}
+    if outcome == 'wrong-commit':
+        commit['requestSha256'] = '0' * 64
+    if outcome == 'changed-host':
+        calls['host']['pointerSha256'] = '1' * 64
+    if outcome == 'changed-package':
+        def changed(*_):
+            raise ValueError('Changed package')
+        monkeypatch.setattr(backend, '_native_package', changed)
+    source = io.BytesIO(b'' if outcome == 'no-commit' else (json.dumps(commit) + '\n').encode())
+    output = io.BytesIO()
+    result = await asyncio.to_thread(backend.apply_native_update_after_exit, home, operation, 123, '123', source, output)
+    expected = {'installed': 'installed', 'os-cancelled': 'cancelled', 'os-unknown': 'unknown', 'os-changed': 'unknown',
+                'changed-package': 'rejected',
+                'no-commit': 'cancelled', 'wrong-commit': 'rejected', 'changed-host': 'unknown', 'wrong-parent': 'rejected'}[outcome]
+    assert result['status'] == expected
+    assert len(calls['effects']) == (1 if outcome in {'installed', 'os-cancelled', 'os-unknown', 'os-changed'} else 0)
+    assert calls['launches'] == ([['/usr/bin/amplifier-desktop']] if outcome in {'installed', 'os-cancelled'} else [])
+    assert installation._read(root / installation.RECORD)['startupRegistered'] is False
+    if outcome == 'installed':
+        witness = backend.read_native_update_completion(home, operation)
+        assert witness['requestSha256'] == prepared['requestSha256']
+        assert backend.verify_native_update_completion(home, operation)['status'] == 'installed'
+        saved = installation._read(root / installation.RECORD)['nativeDesktop']
+        assert saved == {**incoming, 'releaseSelection': {'sequence': recipe['sequence'], 'native': recipe['native']}}
+    else:
+        assert installation._read(root / installation.RECORD)['nativeDesktop'] == previous
+    if outcome in {'installed', 'os-cancelled', 'os-unknown', 'os-changed'}:
+        repeat = await asyncio.to_thread(backend.apply_native_update_after_exit, home, operation, 123, '123',
+                                         io.BytesIO((json.dumps(commit) + '\n').encode()), io.BytesIO())
+        assert repeat['status'] == 'unknown' and len(calls['effects']) == 1
+
+
+def test_linux_headless_association_requires_explicit_native_setup(native_stage, monkeypatch):
+    root, home, recipe, _delivery, previous, calls = native_stage
+    value = installation._read(root / installation.RECORD)
+    value.pop('nativeDesktop')
+    installation._write(root / installation.RECORD, value)
+    assert backend.native_application(recipe, home=home) is None
+    with pytest.raises(ValueError, match='no native'):
+        backend._native_folder(home, 'a' * 32)
+    backend.bind_linux_native(home)
+    assert installation._read(root / installation.RECORD) == {**value, 'nativeDesktop': previous}
+    assert backend.native_application(recipe, home=home)['status'] == 'update'
+    assert calls['downloads'] == calls['effects'] == calls['launches'] == []
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Actual Linux process identity refusal')
+def test_linux_native_parent_refuses_other_python_without_touching_it():
+    import os
+    created = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]
+    with pytest.raises(ValueError, match='installed app'):
+        backend._native_parent(os.getpid(), created)
+    assert Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19] == created
+
+
+@pytest.mark.parametrize('fault', [None, 'absent-result', 'absent-request', 'package-incomplete', 'host-unverified', 'active-install'])
+async def test_linux_native_current_check_ends_old_dependency_without_rewriting_unknown(native_stage, monkeypatch, fault):
+    from filelock import FileLock
+    root, home, recipe, delivery, previous, calls = native_stage
+    operation = 'a' * 32
+    await backend.prepare_native_update(home, delivery, 'recommended', operation)
+    folder = home / 'temp' / ('native-' + operation)
+    original_request = (folder / 'request.json').read_bytes()
+    installation._write(folder / 'result.json', {'status': 'installing'})
+    original_result = (folder / 'result.json').read_bytes()
+    if fault == 'absent-result':
+        (folder / 'result.json').unlink()
+    if fault == 'absent-request':
+        (folder / 'request.json').unlink()
+    def refused(*_, **__):
+        raise ValueError('Current installation not verified')
+    if fault == 'package-incomplete':
+        monkeypatch.setattr(backend, 'linux_native_installed', refused)
+    if fault == 'host-unverified':
+        monkeypatch.setattr(backend, '_native_host', refused)
+    lock = FileLock(root / '.consumer-install.lock', timeout=0, mode=0o600)
+    if fault == 'active-install':
+        lock.acquire()
+    try:
+        if fault != 'absent-request':
+            assert backend.read_native_update_completion(home, operation) is None
+            assert backend.verify_native_update_completion(home, operation)['status'] == 'unknown'
+        result = await backend.observe_native_update(home, operation)
+        assert result['status'] == ('current' if fault in {None, 'absent-result', 'absent-request'} else 'unknown')
+        assert result['readyToExit'] is False
+    finally:
+        lock.release()
+    if fault == 'absent-request':
+        assert not (folder / 'request.json').exists()
+    else:
+        assert (folder / 'request.json').read_bytes() == original_request
+    if fault == 'absent-result':
+        assert not (folder / 'result.json').exists()
+    else:
+        assert (folder / 'result.json').read_bytes() == original_result
+    assert calls['effects'] == calls['launches'] == []
+    assert installation._read(root / installation.RECORD)['startupRegistered'] is False
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Actual inherited Linux install lock')
+def test_linux_native_package_wait_keeps_install_lock_after_finisher_exits(tmp_path):
+    """A harmless original child stands in for an unresolved OS consent prompt."""
+    import time
+    from filelock import FileLock, Timeout
+    ready, release = tmp_path / 'ready', tmp_path / 'release'
+    child = ('import pathlib,sys,time; r=pathlib.Path(sys.argv[1]); '
+             'pathlib.Path(sys.argv[2]).write_text("ready"); deadline=time.monotonic()+10\n'
+             'while not r.exists() and time.monotonic()<deadline: time.sleep(.01)\n')
+    helper = ('import sys\nfrom amplifier_web.consumer_online_setup import _native_install_lock, _native_locked_run\n'
+              'with _native_install_lock(sys.argv[1]) as fd:\n'
+              ' _native_locked_run([sys.executable,"-c",sys.argv[2],sys.argv[3],sys.argv[4]],fd)\n')
+    process = subprocess.Popen([sys.executable, '-c', helper, str(tmp_path), child, str(release), str(ready)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    lock = FileLock(tmp_path / '.consumer-install.lock', timeout=0)
+    try:
+        deadline = time.monotonic() + 5
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert ready.exists(), process.communicate(timeout=1)
+        process.terminate()  # Only this test's known helper; its harmless child keeps waiting.
+        process.wait(timeout=2)
+        with pytest.raises(Timeout):
+            lock.acquire()
+    finally:
+        release.touch()
+        if process.poll() is None:
+            process.terminate()
+        process.communicate(timeout=3)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                lock.acquire()
+                lock.release()
+                break
+            except Timeout:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+
+
+@pytest.mark.parametrize('package,state,architecture,valid', [
+    ('amplifier-setup', 'installed', 'arm64', True),
+    ('amplifier-desktop', 'installed', 'all', True),
+    ('amplifier-setup', 'unpacked', 'arm64', False),
+    ('amplifier-setup', 'half-configured', 'arm64', False),
+    ('amplifier-setup', 'installed', 'amd64', False),
+    ('unrelated', 'installed', 'arm64', False),
+])
+def test_linux_native_recovery_requires_configured_package_manager_owner(monkeypatch, package, state, architecture, valid):
+    from types import SimpleNamespace
+    from amplifier_web.consumer_composition import LINUX_NATIVE_IDENTITY
+    def query(command, **options):
+        assert command[0] == '/usr/bin/dpkg-query' and options['check'] is True
+        if command[1] == '--search':
+            return SimpleNamespace(stdout=package + ': ' + LINUX_NATIVE_IDENTITY + '\n')
+        assert command[-1] == package
+        return SimpleNamespace(stdout=state + '\t' + architecture)
+    monkeypatch.setattr(subprocess, 'run', query)
+    if valid:
+        backend._native_package_state('linux-aarch64')
+    else:
+        with pytest.raises(ValueError):
+            backend._native_package_state('linux-aarch64')
+
+
 def request_for(root, *, action="observe", identity="a" * 32):
     return {"schemaVersion": 1, "action": action, "operation": {"id": identity, "root": str(root)}}
 

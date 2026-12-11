@@ -8,6 +8,12 @@ import os
 _WINDOWS = os.name == "nt"
 
 
+def _requester_label(source):
+    # This exact product-owned legacy label is part of Foundation's retry
+    # fingerprint. Normalize presentation, never the request or a person's name.
+    return 'Amplifier checkout handoff' if source == 'Unified checkout handoff' else source
+
+
 class WorkerOwnership:
     def __init__(self, worker, publish):
         self.worker = worker
@@ -48,7 +54,7 @@ class WorkerOwnership:
                 {
                     "type": "runtime.ownership",
                     "status": "yielding",
-                    "source": request.requester_app,
+                    "source": _requester_label(request.requester_app),
                 }
             )
             token = worker.activation_gate.bind(worker.activation)
@@ -97,13 +103,13 @@ class WorkerOwnership:
                 {
                     "type": "runtime.ownership",
                     "status": "yield-failed",
-                    "source": request.requester_app,
+                    "source": _requester_label(request.requester_app),
                     "detail": f"Unable to finish safe shutdown ({type(exc).__name__}).",
                 }
             )
             return CannotRelease(
                 "shutdown_failed",
-                "Unified could not finish saving and cleanup; ownership is retained.",
+                "Amplifier could not finish saving and cleanup; ownership is retained.",
             )
 
     async def _released(self, held, source):
@@ -113,6 +119,6 @@ class WorkerOwnership:
             if self.worker.shared_handle is held:
                 self.worker.shared_handle = None
             publish(
-                {"type": "runtime.ownership", "status": "yielded", "source": source}
+                {"type": "runtime.ownership", "status": "yielded", "source": _requester_label(source)}
             )
             self.worker.shutdown.set()

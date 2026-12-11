@@ -68,7 +68,7 @@ class Worker:
             except Exception as error:
                 self.shell_tool_containment = {"error": type(error).__name__}
                 try:
-                    print("Unified could not turn off the shell tool's own Windows job: "
+                    print("Amplifier could not turn off the shell tool's own Windows job: "
                           + type(error).__name__, file=sys.stderr, flush=True)
                 except Exception:
                     pass

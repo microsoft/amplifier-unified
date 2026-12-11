@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives import hashes
 
 def test_setup_local_ca_is_servable_has_ca_constraint_and_prints_ca_fingerprint(tmp_path, capsys):
     from cryptography import x509
+    from cryptography.x509.oid import NameOID
     from amplifier_web.deployment import load_server_config
     from amplifier_web.tls import ca_bytes, ca_fingerprint, setup_local_ca
 
@@ -20,6 +21,8 @@ def test_setup_local_ca_is_servable_has_ca_constraint_and_prints_ca_fingerprint(
     certificate = ca_bytes(tmp_path)
     assert config["tls"]["method"] == "ca"
     assert certificate
+    assert x509.load_pem_x509_certificate(certificate).subject == x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Local CA")])
     assert x509.load_pem_x509_certificate(certificate).extensions.get_extension_for_class(x509.BasicConstraints).value.ca
     expected_fingerprint = ":".join(
         f"{byte:02X}" for byte in x509.load_pem_x509_certificate(certificate).fingerprint(hashes.SHA256())
@@ -52,20 +55,32 @@ def test_public_tls_status_command_prints_existing_ca_fingerprint_without_mutati
             for path in tmp_path.rglob('*') if path.is_file()} == before
 
 
-def test_setup_tls_reuses_leaf_until_force_is_requested(tmp_path):
+@pytest.mark.parametrize("ca_name", ["Amplifier Local CA", "Amplifier Unified Local CA"])
+def test_setup_tls_reuses_leaf_until_force_is_requested(tmp_path, monkeypatch, ca_name):
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from amplifier_web import tls
     from amplifier_web.deployment import load_server_config
     from amplifier_web.tls import setup_local_ca
 
     config = load_server_config(tmp_path)
-    setup_local_ca(tmp_path, config)
+    with monkeypatch.context() as initial:
+        initial.setattr(tls, "LOCAL_CA_NAME", ca_name)
+        setup_local_ca(tmp_path, config)
     ca_before = (tmp_path / "config/tls/ca.crt").read_bytes()
+    fingerprint_before = tls.ca_fingerprint(tmp_path)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ca_name)])
+    assert x509.load_pem_x509_certificate(ca_before).subject == name
     leaf_before = (tmp_path / "config/tls/leaf.crt").read_bytes()
     setup_local_ca(tmp_path, config)
     assert (tmp_path / "config/tls/ca.crt").read_bytes() == ca_before
     assert (tmp_path / "config/tls/leaf.crt").read_bytes() == leaf_before
     setup_local_ca(tmp_path, config, force=True)
     assert (tmp_path / "config/tls/ca.crt").read_bytes() == ca_before
+    assert tls.ca_fingerprint(tmp_path) == fingerprint_before
     assert (tmp_path / "config/tls/leaf.crt").read_bytes() != leaf_before
+    assert x509.load_pem_x509_certificate((tmp_path / "config/tls/leaf.crt").read_bytes()).issuer == name
+    assert tls.tls_ready(tmp_path, load_server_config(tmp_path))
 
 
 def test_tls_status_rejects_a_missing_leaf(tmp_path):
@@ -297,6 +312,6 @@ def test_missing_ca_preserves_other_certificate_findings_and_does_not_regenerate
     messages = '\n'.join(row['message'] for row in certificate_checks(tmp_path, config))
     assert 'SAN is missing missing.example' in messages
     assert 'Recover the existing CA from backup' in messages
-    assert 'Run amplifier-unified setup-tls force' not in messages
+    assert 'Run amplifier setup-tls force' not in messages
     assert 'do not run setup-tls force' in messages
     assert not (tmp_path / 'config/tls' / missing).exists()

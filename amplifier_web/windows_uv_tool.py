@@ -14,9 +14,11 @@ def validate_launcher(prefix: Path, bin_root: Path, executable: str) -> None:
     """Require the receipt-bound private public copy and its environment original."""
     prefix = windows_files.address(prefix)
     bin_root = windows_files.address(bin_root)
-    launcher = prefix / "Scripts/amplifier-unified.exe"
-    public = bin_root / launcher.name
     selected = windows_files.address(executable)
+    if selected.name not in {"amplifier.exe", "amplifier-unified.exe"}:
+        raise ValueError("The Windows launcher is outside the active uv tool installation")
+    launcher = prefix / "Scripts" / selected.name
+    public = bin_root / launcher.name
     # WindowsPath equality case-folds. The private-file owner intentionally
     # rejects component case aliases, including collisions in case-sensitive
     # directories; only address()'s drive normalization is permitted here.
@@ -37,7 +39,7 @@ def validate_launcher(prefix: Path, bin_root: Path, executable: str) -> None:
         entries = tool.get("entrypoints") if isinstance(tool, dict) else None
         if not isinstance(entries, list) or any(not isinstance(row, dict) for row in entries):
             raise ValueError("The Windows uv tool receipt has no valid entry points")
-        matches = [row for row in entries if row.get("name") == "amplifier-unified"]
+        matches = [row for row in entries if row.get("name") == launcher.stem]
         if (len(matches) != 1 or matches[0].get("from") != "amplifier-unified"
                 or not isinstance(matches[0].get("install-path"), str)
                 or str(windows_files.address(matches[0]["install-path"])) != str(public)):

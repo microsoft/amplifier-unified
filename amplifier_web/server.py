@@ -141,7 +141,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         raise web.HTTPSeeOther("/oauth/mcp/complete", headers={"Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
 
     async def mcp_oauth_complete(request):
-        return web.Response(text="Authorization response received. Return to Amplifier Unified to check the connection.")
+        return web.Response(text="Authorization response received. Return to Amplifier to check the connection.")
 
     app.router.add_get("/oauth/mcp/callback", mcp_oauth_callback, allow_head=False)
     app.router.add_get("/oauth/mcp/complete", mcp_oauth_complete)
@@ -516,6 +516,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             response["dataIdentity"] = data_identity(service.data_dir)
             response.update({key: service.update_manager.running_identity[key] for key in ('revision', 'instanceId')})
             response["runtime"] = dict(service.state["runtime"])
+            if request.query.get("maintenance") == "1":
+                from .update_health import maintenance_view
+                response["maintenance"] = maintenance_view(service)
             if request.query.get("activity") == "1":
                 # Only on request: the owner's uninstall asks before a normal
                 # stop interrupts work. Ordinary health probes do not scan chats.
@@ -535,7 +538,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         if certificate is None:
             raise web.HTTPNotFound(text="A local CA is not configured.")
         return web.Response(body=certificate, content_type="application/x-x509-ca-cert",
-                            headers={"Content-Disposition": 'attachment; filename="amplifier-unified-ca.crt"'})
+                            headers={"Content-Disposition": 'attachment; filename="amplifier-ca.crt"'})
 
     async def setup(request):
         certificate = ca_bytes(data_dir)

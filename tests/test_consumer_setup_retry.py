@@ -38,7 +38,8 @@ async def failed(script, delivery, monkeypatch, request):
 
 
 def prepared(script):
-    return {"home": str(script.paths["home"]), "launcher": str(script.destination / "bin/amplifier-unified"),
+    value = installation._read(script.destination / installation.RECORD)
+    return {"home": str(script.paths["home"]), "launcher": value["launcher"],
             "network": {"mode": "retained-loopback-http", "origin": "http://127.0.0.1:8941"}}
 
 
@@ -53,8 +54,14 @@ async def test_discovery_offers_fresh_selection_but_observation_keeps_failed_rec
 
 
 @pytest.mark.parametrize("failed", [False, True], indirect=True)
-async def test_online_explicit_retry_uses_incoming_release_and_preserves_originals(failed, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_online_explicit_retry_uses_incoming_release_and_preserves_originals(failed, monkeypatch, legacy):
     script, request, first, raw = failed
+    if legacy:
+        record = installation._read(script.destination / installation.RECORD)
+        record["launcher"] = str(script.destination / "bin/amplifier-unified")
+        installation._write(script.destination / installation.RECORD, record)
+        raw[installation.RECORD] = (script.destination / installation.RECORD).read_bytes()
     original_service = script.service.read_bytes()
     call = AsyncMock(return_value=prepared(script))
     monkeypatch.setattr(adoption, "prepare_existing", call)
@@ -83,6 +90,7 @@ async def test_online_explicit_retry_uses_incoming_release_and_preserves_origina
     assert script.service.read_bytes() == original_service
     assert script.paths["shared"].stat().st_mode & 0o777 == 0o700
     assert not (script.paths["home"] / installation.BINDING).exists()
+    assert installation._read(script.destination / installation.RECORD)["launcher"] == json.loads(raw[installation.RECORD])["launcher"]
 
 
 async def test_second_pre_payload_refusal_can_retry_without_rereading_earlier_receipts(failed, monkeypatch):

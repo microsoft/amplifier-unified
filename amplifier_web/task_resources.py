@@ -177,7 +177,7 @@ def open_parent(home, row, *, create=False, admission=None):
 
 def observe(home, row):
     """Read identity only: no content scan, repair, creation or process probe."""
-    if os.name == 'nt' and row.get('testMachine'):
+    if os.name == 'nt' and (row.get('testMachine') or row.get('sandboxKind') == 'windows-desktop'):
         from .test_origin_storage import observe
         return observe(home, row)
     if not row.get('directoryIdentity'):
@@ -252,7 +252,7 @@ def suppress(home, row, reason):
 
 def allocate(home, initial, admit=None):
     """One admitted local effect; any retry only observes its durable state."""
-    if os.name == 'nt' and initial.get('testMachine'):
+    if os.name == 'nt' and (initial.get('testMachine') or initial.get('sandboxKind') == 'windows-desktop'):
         from .test_origin_storage import allocate
         return allocate(home, initial, admit)
     lock = home / 'workspace-resources' / ('allocation-' + initial['id'] + '.lock')

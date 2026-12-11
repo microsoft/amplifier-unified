@@ -463,6 +463,8 @@ class TestQueue:
             config, _, reason = environments.configuration(self.app)
             if not config:
                 owner.error(reason, 409)
+            if config.get('backend') == 'sandbox':
+                owner.error('Queued test jobs are not supported by this Sandbox provider. Use direct environment commands, or select a Docker or Incus test runner.', 409)
             if queue_policy['maxPendingPerChat'] and self.pending_count(sid=source['id']) >= queue_policy['maxPendingPerChat']:
                 owner.error('This chat’s pending check limit has been reached. Inspect its checks or adjust Advanced execution limits in Settings.', 429)
             if queue_policy['maxPending'] and self.pending_count() >= queue_policy['maxPending']:

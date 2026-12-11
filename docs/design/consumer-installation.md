@@ -30,6 +30,96 @@ owners. These tasks share assessment and operation identity, not destructive
 fallbacks or a second recovery store. The mechanics and current limits below
 remain evidence for individual paths, not a claim of complete parity.
 
+Managed computers cannot reach PyPI or pythonhosted.org. Native and shell/headless
+consumer installers, Repair and updates therefore use complete release payloads:
+Python, application and worker dependencies, and included Reach/Sandbox software
+are prepared before delivery. Installed consumer operations do not fall back to a
+package registry or build missing dependencies. Disposable offline journeys prove
+this separately from network access to published releases and AI providers.
+Developer source installs are not a substitute for this consumer path.
+
+Included Sandbox engines use the same immutable platform runtime as Python,
+for native and headless installations. The producer checks each engine's loader
+dependencies independently of Python: macOS permits system libraries and the
+captured engine closure; Linux records its required glibc versions and permits
+the system C ABI plus captured libraries. Only QEMU's system executable receives
+the upstream macOS Hypervisor entitlement. These package checks do not establish
+guest readiness, hardware acceleration or supported minimum OS versions; those
+remain actual platform qualification outcomes.
+
+The existing environment resource ledger retains the exact included engine
+prefix before a guest starts. An unfinished setup keeps that same dependency in
+its existing private setup record; confirmed completion releases it. Public
+Sandbox inspection supplies the actual dependency; an uncertain result keeps
+the original reference. Stopping a guest
+keeps its engine, and confirmed removal releases it. Application housekeeping
+reads that ledger without initializing Sandbox and protects referenced runtimes
+through its existing snapshot checks. App updates do not switch an existing
+guest's engine or add another retention store.
+
+Complete native and shell installations carry the selected frozen Reach archive
+in their qualified runtime. The application/runtime contract binds that selection;
+the existing bootstrap extracts the local archive into its ordinary cache. Missing
+or damaged packaged input requires Repair, never a registry or first-use network
+fallback. The one-time transition needs the updated installer; immutable earlier
+packages retain their original meaning. Helper activation, OS consent and pairing
+remain Reach-owned.
+
+The offline Linux installer uses the verified full package for final browser
+guidance and desktop entry, just as online setup does. Its bare bootstrap copies
+only the archive verifier. A completion failure retains the confirmed installation
+and operation identity; it does not replay setup or lose that result.
+
+Ubuntu's combined native package can also include an exact complete host ZIP.
+The existing Ubuntu producer takes `--host-archive`, `--host-archive-sha256` and
+`--host-manifest-sha256` together, verifies the complete inventory and its locked
+Python, and embeds the unchanged ZIP beside the bootstrap. Its fixed
+`amplifier-setup` launcher supplies that selection to the same setup reader, so
+native Install and Repair need no catalog, release download or package registry.
+The bootstrap still verifies the archive before running its backend; missing,
+damaged or wrong-platform media refuses without an online fallback. This mode
+keeps the existing channel preference (Recommended for a new installation),
+does not select a published recipe or claim publication, and does not switch
+channels during setup. Normal Settings can change the channel later. Discovery,
+confirmation, privacy consent, preparation, activation, stopped-state retention
+and native completion remain the same existing owners. dpkg installs only the
+shared native app and setup media, never a person's host, trust or data.
+
+Linux desktop updates use the same captured `nativeUpdate` request as Windows.
+Only successful native Setup associates a completed per-user installation with
+the root-owned desktop inventory; merely finding the shared app never adds it
+to a headless installation. The selected complete Ubuntu package is an immutable
+official release asset. The existing updater settles the selected service first,
+then prepares that package without stopping the service. The native app saves
+its windows and agrees to exit through `update --finish-native`; the installed
+POSIX setup owner waits for that exact process, asks the ordinary OS package
+manager for approval, verifies the installed inventory and reopens the app.
+The service, chats and data remain running and unchanged. Preparation, uncertain
+package-manager results and completion are observed through the same original
+operation; a status read never repeats installation or an approval prompt.
+The existing install lock stays held by the waiting package command if its
+finisher exits. An explicit Check can then verify the current configured package,
+native files and host after that lock is released. A healthy current installation
+ends the old attempt's blocking role without rewriting its unknown outcome or
+requiring a dismissal, another install, or a scan of unrelated processes.
+
+### Product name and installed command
+
+New installations present **Amplifier**, and the public terminal entry is
+`amplifier`. Reinstall uses the existing installation owner to replace its old
+entries while retaining data, settings, work and channel choice. An existing
+unrelated `amplifier` command is never overwritten with a forced tool install.
+The shell installer invokes the entry in its own package environment, including
+when an explicitly selected older release still calls that entry
+`amplifier-unified`; it does not use another product found on `PATH`.
+Likewise, an installed update uses the verified absolute entry owned by its
+installation. A different command earlier on `PATH` cannot redirect that update
+or block an otherwise usable installation.
+
+Existing service registrations, package records and certificates keep their
+identity until the operation that owns them replaces them. Historical technical
+identifiers and exact legacy readers are not additional consumer commands.
+
 ### Current in-app Repair and preference Reset boundary
 
 The browser reads a host-bound Repair assessment from `maintenance.repairInfo`.
@@ -239,6 +329,19 @@ roots, changed launchers and unavailable service managers remain visible refusal
 Neither a plausible folder name nor an executable found on Setup's PATH proves
 ownership. Discovery alone never claims a healthy server or starts one.
 
+New POSIX packages write the private `bin/amplifier` launcher. Existing records
+may retain their exact `bin/amplifier-unified` launcher; normal updates, repair
+and unfinished setup preserve that name and the service registration. A completed
+keep-data removal followed by reinstall writes `bin/amplifier` without renaming
+data folders or creating an alias. A file already at that new launcher path is
+a collision, not permission to replace it. The service identities stay unchanged.
+New online and offline Linux installs default to `~/.local/share/amplifier`.
+Setup also checks the former `amplifier-unified` and `amplifier-host` default
+folders, including saved recovery/removal state. A single existing folder still
+needs ordinary ownership discovery; multiple present defaults require an explicit
+destination. Setup never treats a foreign folder as permission to create a second
+installation beside it.
+
 The old generated Python entry point and its software prefix are read only as
 installation identity data. Setup never executes that entry point or its Python;
 preparation uses the selected sealed payload, and stopping the old service uses
@@ -411,6 +514,10 @@ finished prior Setup operation. The same operation record owns a private repair
 folder containing the staged program, the original installation record and raw
 application-selection bytes. The new package is independently verified and its
 retained worker compatibility is qualified before the normal service pause.
+An owned service reported as starting, including a launchd job repeatedly
+failing to start, need not become healthy before Repair. Preparation retains
+that service state; activation uses the same exact-registration stop and
+confirms it stopped before replacement. An uncertain stop is never repeated.
 Under the stopped host's repair and native conversation leases, replacement
 moves only `bootstrap`, updates the installation record and retires the exact
 old application pointer. The stable launcher, service registration and all data

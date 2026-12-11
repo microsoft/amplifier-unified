@@ -254,10 +254,14 @@ def test_consumer_delivery_capture_composes_real_current_binding_checks(tmp_path
     assert manager.service.state == {"updates": {}}
 
 
-def test_no_browser_launch_composes_existing_background_owner_without_reinstall(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind,entry", [
+    ("windows-consumer-preview", "tools/amplifier-unified/Scripts/amplifier.exe"),
+    ("windows-consumer-packaged", "bin/amplifier-unified.exe"),
+])
+def test_no_browser_launch_composes_existing_background_owner_without_reinstall(tmp_path, monkeypatch, kind, entry):
     from amplifier_web import windows_installation
     calls = []
-    monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
+    monkeypatch.setattr(consumer, "installation", lambda root: (root, {"kind": kind}))
     monkeypatch.setattr(consumer, "environment", lambda *a: {})
     async def prepare(root, launcher, env, *, identity, progress):
         assert callable(identity) and callable(env)
@@ -269,7 +273,11 @@ def test_no_browser_launch_composes_existing_background_owner_without_reinstall(
     steps = []
     assert asyncio.run(consumer.launch(tmp_path, open_browser=False, progress=steps.append))["health"]["ok"]
     assert steps == ["ready"]
-    assert calls == [(tmp_path, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe")]
+    assert calls == [(tmp_path, tmp_path / entry)]
+    if kind == "windows-consumer-preview":
+        import tomllib
+        project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+        assert project["project"]["scripts"][Path(entry).stem] == "amplifier_web.cli:main"
 
 
 def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
@@ -295,7 +303,7 @@ def address_launch(tmp_path, monkeypatch, *, answer, kinds=("in-use",)):
     monkeypatch.setattr(windows_installation, "prepare_background", prepare)
     monkeypatch.setattr(windows_installation, "change_address", change)
     monkeypatch.setattr(windows_installation, "owner_notice", notice)
-    return events, tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    return events, tmp_path / "tools/amplifier-unified/Scripts/amplifier.exe"
 
 
 @pytest.mark.parametrize("kind,phrase", [("in-use", "another program is using"),
@@ -543,7 +551,7 @@ def test_first_start_reports_the_browser_on_the_open_commands_own_confirmation(t
     result, events = opening_launch(tmp_path, monkeypatch, CommandOutput(
         "Amplifier is not ready yet.\n" + browser_entry.OPENED))
     assert result["browser"] == {"opened": True} and result["health"]["ok"]
-    launcher = tmp_path / "tools/amplifier-unified/Scripts/amplifier-unified.exe"
+    launcher = tmp_path / "tools/amplifier-unified/Scripts/amplifier.exe"
     # Trust first, then the one command; no message.
     assert events == [("trust",), ("command", (launcher, "--data-dir", tmp_path / "app", "--workspace",
                                                tmp_path / "workspace", "open"),
@@ -577,7 +585,7 @@ def test_browser_that_did_not_open_gives_one_plain_message_and_no_second_attempt
     # browser, so the person looks for a tab first.
     assert message == ("Amplifier may not have opened in your browser.\n\n"
                        "Look for an Amplifier tab in your browser. If there is none, "
-                       "open Amplifier from the Start menu: Amplifier Unified. "
+                       "open Amplifier from the Start menu: Amplifier. "
                        "If this message appears again, restart this PC.")
 
 
@@ -841,7 +849,7 @@ def test_start_failure_message_matrix(tmp_path, monkeypatch, listed, step, folde
     folder_state(monkeypatch, tmp_path, folder)
     # After an uninstall that deleted the folder, the setup file makes a new
     # installation. It has no chats to keep, and the text does not say so.
-    next_step = ("open Amplifier from the Start menu: Amplifier Unified" if listed else
+    next_step = ("open Amplifier from the Start menu: Amplifier" if listed else
                  "run the Amplifier setup file again" + (
                      ". It keeps your chats and settings" if folder == "whole" else ""))
     if step == "prepare":
@@ -955,15 +963,15 @@ def test_a_start_that_cannot_use_the_sign_in_entry_names_that_cause_and_not_the_
         assert ("If you have another Amplifier installation for this Windows account, the entry can belong "
                 "to it. Without the entry, that installation does not start when you sign in.\n\n"
                 "If that is all right, delete the entry. ") in text
-        assert ("4. Restart this PC.\n5. " + ("Open Amplifier from the Start menu: Amplifier Unified."
+        assert ("4. Restart this PC.\n5. " + ("Open Amplifier from the Start menu: Amplifier."
                                                if listed else "Run the Amplifier setup file again.")
                 + " It makes a new entry. Your chats and settings stay.") in text
-        assert ("Start menu: Amplifier Unified" in text) == listed
+        assert ("Start menu: Amplifier" in text) == listed
         assert "was changed" not in text and "tamper" not in text.lower()
     elif cause == "not-checked":
         # Windows gave no answer about the account. That can pass: nothing is deleted.
         assert "Windows could not check the account of Amplifier's start-at-sign-in entry" in text
-        assert "2. Restart this PC.\n3. " + ("Open Amplifier from the Start menu: Amplifier Unified." if listed
+        assert "2. Restart this PC.\n3. " + ("Open Amplifier from the Start menu: Amplifier." if listed
                                              else "Run the Amplifier setup file again.") in text
         assert "delete" not in text.lower() and ENTRY not in text
     else:
@@ -1007,7 +1015,7 @@ def test_an_entry_that_was_not_confirmed_does_not_send_the_person_to_another_ins
         f"3. Select the task named {ENTRY}, press the Delete key and confirm.\n"
         "4. Restart this PC.\n"
         "5. " + ("Uninstall Amplifier again." if removes else
-                 "Open Amplifier from the Start menu: Amplifier Unified. It makes a new entry. "
+                 "Open Amplifier from the Start menu: Amplifier. It makes a new entry. "
                  "Your chats and settings stay."))
     for wrong in ("use that installation", "uninstall it first", "do not delete", "no longer starts when you sign in. If"):
         assert wrong not in rest
@@ -1036,7 +1044,7 @@ def test_a_renamed_windows_account_gets_the_steps_that_make_a_new_entry(tmp_path
     text = consumer.start_failure(tmp_path, None, refused.value)
     assert text == consumer.entry_notice("start", "AmplifierUnified-" + SID, False)
     assert text.startswith("Amplifier could not start.\n\nAmplifier could not confirm that its start-at-sign-in entry")
-    assert text.endswith("4. Restart this PC.\n5. Open Amplifier from the Start menu: Amplifier Unified. "
+    assert text.endswith("4. Restart this PC.\n5. Open Amplifier from the Start menu: Amplifier. "
                          "It makes a new entry. Your chats and settings stay.")
 
 

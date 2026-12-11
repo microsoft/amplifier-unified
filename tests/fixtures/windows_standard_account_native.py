@@ -3156,7 +3156,7 @@ def second(stage, exchange, account, token):
         with answering(steps, asked, "delete", "no", marks):
             removed = again.uninstall(root, notices)
         need(again.kept_folder_question(notices), "Uninstall did not ask its one question", notices)
-        need("Windows asks whether to delete the certificate" in notices[0]["message"],
+        need("Windows asks whether to delete this installation's local certificate" in notices[0]["message"],
              "The uninstall question did not say that Windows asks about the certificate", notices)
         need(one_question(asked, "no") and removed.get("certificate") == "declined",
              "Windows did not ask once about the certificate, or No did not keep it",

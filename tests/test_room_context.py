@@ -65,13 +65,15 @@ async def call(client, name='conversation_read', **args):
 async def test_sdk_accepts_configured_public_authority_and_port(host):
     _, service, session, server, trust = host
     descriptor = service.room_context.descriptor(session['id'], 'alpha')
+    assert descriptor['name'] == 'unified-room-context'
     authority = f'room.example:{server.port}'
     headers = {row['name']: row['value'] for row in descriptor['headers']}
     headers.update(Host=authority, Origin=f'https://{authority}')
     async with httpx2.AsyncClient(headers=headers, verify=trust) as http:
         async with streamable_http_client(descriptor['url'], http_client=http) as streams:
             async with ClientSession(*streams) as client:
-                await client.initialize()
+                initialized = await client.initialize()
+                assert initialized.server_info.name == 'Amplifier room context'
                 assert [tool.name for tool in (await client.list_tools()).tools] == [
                     'conversation_read', 'conversation_read_text']
     async with aiohttp.ClientSession() as http:

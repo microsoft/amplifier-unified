@@ -36,8 +36,8 @@ async def test_only_bootstrap_paths_are_anonymous_and_control_bearer_protects_ap
     assert linux_setup.status == 200
     linux_body = await linux_setup.text()
     assert 'data-platform="linux" open' in linux_body
-    assert 'ca_file="$HOME/Downloads/amplifier-unified-ca (1).crt"' in linux_body
-    assert "ca_dest=/usr/local/share/ca-certificates/amplifier-unified-ca.crt" in linux_body
+    assert 'ca_file="$HOME/Downloads/amplifier-ca (1).crt"' in linux_body
+    assert "ca_dest=/usr/local/share/ca-certificates/amplifier-ca.crt" in linux_body
     assert "OS success is not proof of browser success" in linux_body
     assert not (tmp_path / "config" / "tls").exists()
     login = await client.get("/login")
@@ -410,6 +410,7 @@ async def test_pwa_metadata_is_public_but_conversations_and_canvas_stay_private(
                            voice=False, background_updates=False)
     client = await aiohttp_client(app)
     for path in ['/manifest.webmanifest','/sw.js','/pwa.js','/offline.html','/app-pages.css',
+                 '/native-view-lifecycle.js','/native-sign-in.js',
                  '/favicon.ico','/branding/pwa/pwa-192.png','/branding/pwa/pwa-512.png']:
         response = await client.get(path, allow_redirects=False)
         assert response.status == 200, path
@@ -421,6 +422,7 @@ async def test_pwa_metadata_is_public_but_conversations_and_canvas_stay_private(
     assert (await client.get('/', allow_redirects=False)).status == 307
     assert (await client.get('/index.html', allow_redirects=False)).status == 307
     assert (await client.post('/sw.js', allow_redirects=False)).status == 307
+    assert (await client.post('/native-sign-in.js', allow_redirects=False)).status == 307
     login = await client.get('/login?error=1')
     assert login.headers['Cache-Control'] == 'no-store'
     assert 'Could not sign in.' in await login.text()

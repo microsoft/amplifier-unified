@@ -343,7 +343,7 @@ async def exercise(root, wheel, report):
     report['stage'] = 'uv-owner'
     target = await app_updates.installed_target()
     assert Path(target[2]).parent.parent == Path(sys.prefix)
-    assert Path(target[1]) == root / 'bin/amplifier-unified.exe'
+    assert Path(target[1]) == root / 'bin/amplifier.exe'
     passed('actualUvToolOwner')
     home = root / 'app'
     config = load_server_config(home, overrides={'bind': ['127.0.0.1'], 'port': 8941})
@@ -697,10 +697,12 @@ async def contained():
             counts[index] += len(chunk)
     readers = [asyncio.create_task(drain(stream, i)) for i, stream in enumerate((job.stdout, job.stderr))]
     try:
-        # 967 shipped files receive repeated retained native path/handle checks.
-        # Existing runs measured 306s total and a 1.7x slower file-audit runner.
-        # One 600s fixture budget covers that workload; product deadlines do not change.
-        await asyncio.wait_for(job.wait(), 600)
+        # The current 1,093-file payload took 103s for its first retained
+        # native audit and 240s through the negative cases. Reconciliation and
+        # its explicit readback perform four more full audits: about 652s at
+        # that observed rate. Keep one bounded fixture budget with headroom;
+        # no production timeout or verification is changed.
+        await asyncio.wait_for(job.wait(), 900)
     finally:
         result = await job.close()
         await asyncio.gather(*readers)

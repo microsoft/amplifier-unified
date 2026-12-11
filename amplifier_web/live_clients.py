@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from aiohttp import web
 
 from .errors import AppError
@@ -12,7 +13,6 @@ from .auth import with_history_scope
 @web.middleware
 async def client_context(request, handler):
     from .clean_start_reset import RESULT_PATH
-    import re
     if request.method == 'GET' and re.fullmatch(re.escape(RESULT_PATH) + r'[a-f0-9]{32}', request.path):
         # Its exact proof is checked in the result reader. Observation cannot
         # attach/reconcile a client or restore an authenticated view.
@@ -60,18 +60,27 @@ def setup_routes(app, streams):
 
     async def attach(request):
         payload = await request.json()
-        if not isinstance(payload, dict) or set(payload) - {"clientId", "resumeClientId", "kind", "protocolVersion", "includeState"}:
+        if not isinstance(payload, dict) or set(payload) - {"clientId", "resumeClientId", "resumeHistoryScope", "kind", "protocolVersion", "includeState"}:
             raise AppError("Invalid client registration.")
         if 'includeState' in payload and type(payload['includeState']) is not bool:
             raise AppError("includeState must be a boolean.")
         if payload.get("protocolVersion", 1) != 1:
             raise AppError("Unsupported client protocol version.", 409)
         identity = payload.get("clientId")
+        resume = payload.get("resumeClientId")
+        if 'resumeHistoryScope' in payload:
+            scope = payload['resumeHistoryScope']
+            if not isinstance(scope, str) or not re.fullmatch(r'[a-f0-9]{64}', scope):
+                raise AppError("Invalid prior view history scope.")
+            # Durable native views can outlive a sign-in. Check the authenticated
+            # partition before copying any prior draft, attachment or view.
+            service.clients.validate(resume)
+            if scope != request.get('history_scope'):
+                resume = None
         async with service.lock:
-            resume = payload.get("resumeClientId")
             new_identity = isinstance(identity, str) and identity not in service.clients.records
             previous = service.clients.records.get(resume) if isinstance(resume, str) else None
-            service.clients.attach(identity, payload.get("resumeClientId"), payload.get("kind", "web"),
+            service.clients.attach(identity, resume, payload.get("kind", "web"),
                                    device=request.get("companion_device"))
             service._save_changes()
             with service.clients.bind(identity):

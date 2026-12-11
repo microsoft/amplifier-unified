@@ -258,6 +258,32 @@ def test_live_process_identity_and_caller_error_remain_exact(process_kernel, que
     kernel.CloseHandle.assert_called_once_with(91)
 
 
+@pytest.mark.parametrize('wait_result', [0, 258, 0xFFFFFFFF])
+def test_process_wait_uses_same_synchronized_handle_without_termination(process_kernel, wait_result):
+    kernel, state = process_kernel
+    def wait(handle, timeout):
+        assert handle == 91
+        return 258 if timeout == 0 else wait_result
+    kernel.WaitForSingleObject.side_effect = wait
+    with runtime.process(20) as actual:
+        if wait_result == 0:
+            actual['wait']()
+        else:
+            with pytest.raises(OSError) as raised: actual['wait']()
+            assert raised.value.native_operation == 'WaitForSingleObject'
+        kernel.WaitForSingleObject.assert_called_with(91, 0xFFFFFFFF)
+        kernel.CloseHandle.assert_not_called()
+    kernel.OpenProcess.assert_called_once_with(0x1000 | 0x100000, False, 20)
+    kernel.CloseHandle.assert_called_once_with(91)
+
+
+def test_query_only_process_exposes_no_wait_authority(process_kernel):
+    kernel, _ = process_kernel
+    with runtime.process(20, query_only=True) as actual:
+        assert 'wait' not in actual and 'exited' not in actual
+    kernel.WaitForSingleObject.assert_not_called()
+
+
 def test_private_command_line_uses_same_retained_limited_query_handle(process_kernel, monkeypatch):
     kernel, _ = process_kernel
     calls = []
@@ -1053,6 +1079,7 @@ def test_native_identity_does_not_signal_or_terminate_sentinel():
         with runtime.process(child.pid) as second:
             assert runtime.matches(first, second)
         assert child.poll() is None
+        first["wait"]()  # The same synchronized handle waits; it never stops the child.
         assert child.wait(timeout=10) == 0
         assert first["exited"]()
 

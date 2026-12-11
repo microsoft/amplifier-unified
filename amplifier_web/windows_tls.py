@@ -43,7 +43,10 @@ _BLOCK = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+?-----
 _LAYOUT = {"cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"}
 # Windows shows this name three times in its confirmation; it is the only
 # product text there.
-ROOT_NAME = "Amplifier Unified (this PC only)"
+ROOT_NAME = "Amplifier (this PC only)"
+# An earlier root can still be in use or recorded for the person's later
+# removal decision. Its exact name remains part of the accepted root shape.
+ROOT_NAMES = (ROOT_NAME, "Amplifier Unified (this PC only)")
 LIFETIME = timedelta(days=825)
 
 
@@ -285,9 +288,10 @@ def _new_ca():
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.x509.oid import NameOID
+    from .tls import LOCAL_CA_NAME
     now = datetime.now(UTC)
     key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, LOCAL_CA_NAME)])
     certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
         .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + timedelta(days=3650))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
@@ -506,7 +510,7 @@ def _remember_replaced(pinned, certificate_bytes):
                 unchanged + "Its record of earlier certificates is full. A certificate leaves the record "
                 "only when Windows no longer holds it.\n\n"
                 "Delete earlier certificates in Windows, then run setup-tls force again. "
-                "This command shows their thumbprints: amplifier-unified setup-tls status\n"
+                "This command shows their thumbprints: amplifier setup-tls status\n"
                 "The steps:\n" + _REPLACED_GUIDE)
     # Like the other files here: a first publication never replaces a file.
     pinned.publish_private(_REPLACED, _encoded(kept), replace=content is not None)

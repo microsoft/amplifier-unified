@@ -51,6 +51,9 @@ def fake_install(monkeypatch, *, fail=False, probe_fail=False):
             prefix = Path(os.environ["TEST_RESET_TOOLS"]) / "amplifier-unified"
             prefix.mkdir()
             (prefix / "fresh").write_text("new install")
+            (prefix / "bin").mkdir()
+            (prefix / "bin/amplifier").write_text("fresh entry point")
+            (prefix.parent.parent / "bin/amplifier").symlink_to(prefix / "bin/amplifier")
             if fail:
                 raise subprocess.CalledProcessError(1, args)
         elif len(args) > 3 and "stage_reset_configurations" in str(args[3]):
@@ -113,7 +116,7 @@ def test_reset_attaches_extras_to_explicit_source(repair_tree, monkeypatch, kind
     calls = fake_install(monkeypatch)
     reset.repair(home, "uv", tool, bins, source, {}, None, True)
     install = next(call for call in calls if call[:3] == ("uv", "tool", "install"))
-    assert install == ("uv", "tool", "install", "--force", "--python", "3.13",
+    assert install == ("uv", "tool", "install", "--python", "3.13",
                        "amplifier-unified[decisions-jev] @ " + origin)
 
 
@@ -152,6 +155,11 @@ def test_success_retires_only_owned_caches_and_update_fences(repair_tree, monkey
     backup = reset.repair(home, "uv", tool, bins, "trusted.whl", {}, None, True)
     assert (tool / "amplifier-unified/fresh").is_file()
     assert not (tool / "amplifier-unified/old").exists()
+    assert (bins / "amplifier").resolve() == tool / "amplifier-unified/bin/amplifier"
+    assert (bins / "amplifier-unified").readlink() == tool / "amplifier-unified/bin/amplifier-unified"
+    assert (tool / "amplifier-unified/bin/amplifier-unified").readlink() == Path("amplifier")
+    assert (bins / "amplifier-unified").resolve() == (bins / "amplifier").resolve()
+    assert (backup / "launchers/amplifier-unified").readlink() == tool / "amplifier-unified/bin/amplifier-unified"
     # uv treats every directory here as a tool environment. Recovery copies
     # and reset's lock must not become bogus installed tools.
     assert sorted(path.name for path in tool.iterdir()) == ["amplifier-unified"]
@@ -170,9 +178,28 @@ def test_success_retires_only_owned_caches_and_update_fences(repair_tree, monkey
         assert "updates" in json.loads(db.execute("SELECT value FROM state").fetchone()[0])
 
 
-@pytest.mark.parametrize("failure", ["install", "probe", "database"])
-def test_failure_restores_install_caches_launcher_and_data(repair_tree, monkeypatch, failure):
+def test_reset_keeps_new_command_without_creating_a_legacy_alias(repair_tree, monkeypatch):
     home, tool, bins = repair_tree
+    (bins / "amplifier-unified").unlink()
+    monkeypatch.setenv("TEST_RESET_TOOLS", str(tool))
+    calls = fake_install(monkeypatch)
+    reset.repair(home, "uv", tool, bins, "trusted.whl", {}, None, True)
+    assert (bins / "amplifier").is_file()
+    assert not os.path.lexists(bins / "amplifier-unified")
+    assert not os.path.lexists(tool / "amplifier-unified/bin/amplifier-unified")
+    assert all("--force" not in call for call in calls)
+
+
+@pytest.mark.parametrize("failure", ["install", "probe", "database"])
+@pytest.mark.parametrize("entry_names", [("amplifier",), ("amplifier-unified",), reset.PUBLIC_COMMANDS])
+def test_failure_restores_install_caches_launcher_and_data(repair_tree, monkeypatch, failure, entry_names):
+    home, tool, bins = repair_tree
+    (bins / "amplifier-unified").unlink()
+    targets = {}
+    for name in entry_names:
+        # Preserve even a dangling relative target byte-for-byte on rollback.
+        targets[name] = f"../tools/amplifier-unified/bin/{name}"
+        (bins / name).symlink_to(targets[name])
     monkeypatch.setenv("TEST_RESET_TOOLS", str(tool))
     calls = fake_install(monkeypatch, fail=failure == "install", probe_fail=failure == "probe")
     if failure == "database":
@@ -184,13 +211,87 @@ def test_failure_restores_install_caches_launcher_and_data(repair_tree, monkeypa
     assert (tool / "amplifier-unified/old").read_text() == "locally edited install"
     assert not (tool / "amplifier-unified/fresh").exists()
     assert sorted(path.name for path in tool.iterdir()) == ["amplifier-unified"]
-    assert (bins / "amplifier-unified").is_symlink()
+    assert {path.name: os.readlink(path) for path in bins.iterdir()} == targets
     for name in reset.REGENERABLE:
         assert (home / name / "broken").exists()
     assert calls[0] == ("stop",)
     assert calls[-1] == ("start",)
     with sqlite3.connect(home / "app.sqlite3") as db:
         assert "updates" in json.loads(db.execute("SELECT value FROM state").fetchone()[0])
+
+
+@pytest.mark.parametrize("name", reset.PUBLIC_COMMANDS)
+@pytest.mark.parametrize("kind", ["file", "directory", "foreign-link", "other-entry"])
+def test_reset_refuses_unowned_public_command_before_any_effect(repair_tree, monkeypatch, name, kind):
+    home, tool, bins = repair_tree
+    path = bins / name
+    if os.path.lexists(path):
+        path.unlink()
+    if kind == "file":
+        path.write_bytes(b"another program")
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(tool / ("another-tool/bin/" + name if kind == "foreign-link"
+                                else "amplifier-unified/bin/another-entry"))
+    before = path.lstat()
+    monkeypatch.setattr(reset, "command", lambda *a, **kw: pytest.fail("refusal must precede all commands"))
+    with pytest.raises(ValueError, match="not owned by this installation"):
+        reset.repair(home, "uv", tool, bins, "trusted.whl", {}, (["stop"], ["start"], None), False)
+    assert path.lstat() == before
+    assert not (home / "reset-backups").exists()
+    assert not (home / "reset-recovery").exists()
+    assert not reset.tool_recovery_root(tool).exists()
+    assert (tool / "amplifier-unified/old").read_text() == "locally edited install"
+    assert all((home / name / "broken").exists() for name in reset.REGENERABLE)
+
+
+@pytest.mark.parametrize("when", ["install", "probe"])
+def test_reset_rollback_keeps_concurrent_foreign_public_entry(repair_tree, monkeypatch, when, capsys):
+    home, tool, bins = repair_tree
+    monkeypatch.setenv("TEST_RESET_TOOLS", str(tool))
+    calls = fake_install(monkeypatch)
+    original = reset.command
+    foreign = bins / "amplifier"
+    identity = []
+
+    def replace():
+        if os.path.lexists(foreign):
+            foreign.unlink()
+        foreign.write_bytes(b"another program installed concurrently")
+        identity.append(foreign.lstat())
+
+    if when == "install":
+        def collision(*args, **kwargs):
+            if args[:3] == ("uv", "tool", "install"):
+                assert "--force" not in args
+                replace()
+                raise subprocess.CalledProcessError(1, args)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(reset, "command", collision)
+    else:
+        monkeypatch.setattr(reset, "verify", lambda *a: replace())
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        reset.repair(home, "uv", tool, bins, "trusted.whl", {}, (["stop"], ["start"], None), False)
+    assert foreign.read_bytes() == b"another program installed concurrently"
+    assert foreign.lstat().st_ino == identity[0].st_ino
+    assert os.readlink(bins / "amplifier-unified") == str(tool / "amplifier-unified/bin/amplifier-unified")
+    assert (tool / "amplifier-unified/old").read_text() == "locally edited install"
+    assert all((home / name / "broken").exists() for name in reset.REGENERABLE)
+    assert "Commands changed during Reset were not replaced" in capsys.readouterr().out
+    assert all("--force" not in call for call in calls)
+    assert ("stop",) in calls and ("start",) not in calls
+
+
+def test_reset_does_not_restore_a_command_removed_before_its_own_effect(repair_tree, monkeypatch):
+    home, tool, bins = repair_tree
+    legacy = bins / "amplifier-unified"
+    monkeypatch.setattr(reset, "installed_extras", lambda *a: legacy.unlink() or [])
+    with pytest.raises(ValueError, match="changed during Reset"):
+        reset.repair(home, "uv", tool, bins, "trusted.whl", {}, None, True)
+    assert not os.path.lexists(legacy)
+    assert (tool / "amplifier-unified/old").is_file()
+    assert all((home / name / "broken").exists() for name in reset.REGENERABLE)
 
 
 def test_cache_symlinks_retire_links_without_touching_targets(repair_tree, monkeypatch, tmp_path):
@@ -320,10 +421,10 @@ def wheel(folder, name, files, requires=(), extras=(), entry_points=None):
         info = f"{name}-1.0.0.dist-info"
         archive.writestr(info + "/METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0.0\n" + "".join(f"Requires-Dist: {dep}\n" for dep in requires) + "".join(f"Provides-Extra: {extra}\n" for extra in extras))
         archive.writestr(info + "/WHEEL", "Wheel-Version: 1.0\nGenerator: reset-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-        if name == "amplifier_unified":
-            archive.writestr(info + "/entry_points.txt", "[console_scripts]\namplifier-unified = amplifier_web.cli:main\n")
-        elif entry_points:
+        if entry_points:
             archive.writestr(info + "/entry_points.txt", entry_points)
+        elif name == "amplifier_unified":
+            archive.writestr(info + "/entry_points.txt", "[console_scripts]\namplifier = amplifier_web.cli:main\n")
         archive.writestr(info + "/RECORD", "")
     return path
 
@@ -331,7 +432,8 @@ def wheel(folder, name, files, requires=(), extras=(), entry_points=None):
 @pytest.mark.skipif(not os.environ.get("AMPLIFIER_RESET_TEST_UV"), reason="explicit DTU-only uv installation test")
 @pytest.mark.parametrize("preserve_extra", [False, True])
 @pytest.mark.parametrize("named_source", [False, True])
-def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, preserve_extra, named_source):
+@pytest.mark.parametrize("original_command", reset.PUBLIC_COMMANDS)
+def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, preserve_extra, named_source, original_command):
     """Actual launcher/self replacement with uv, using synthetic local wheels."""
     uv = os.environ["AMPLIFIER_RESET_TEST_UV"]
     package = Path(reset.__file__).parent
@@ -346,11 +448,14 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
                 requires=requires, entry_points=(
                     "[amplifier.decision_backends]\nfixture = reset_fixture_dependency:backend\n"
                     if preserve_extra else None))
-    app = wheel(tmp_path, "amplifier_unified", {
+    files = {
         "amplifier_web/__init__.py": "__version__ = '1.0.0'\n",
         "amplifier_web/cli.py": (package / "cli.py").read_bytes(),
         "amplifier_web/reset.py": package.joinpath("reset.py").read_bytes(),
         "amplifier_web/reset_retention.py": package.joinpath("reset_retention.py").read_bytes(),
+        "amplifier_web/release_channels.py": package.joinpath("release_channels.py").read_bytes(),
+        "amplifier_web/consumer_bundles.py": package.joinpath("consumer_bundles.py").read_bytes(),
+        "amplifier_web/consumer_composition.py": package.joinpath("consumer_composition.py").read_bytes(),
         "amplifier_web/app_optional_features.py": package.joinpath("app_optional_features.py").read_bytes(),
         "amplifier_web/host_dependencies.py": package.joinpath("host_dependencies.py").read_bytes(),
         "amplifier_web/__main__.py": "from .cli import main; main()\n",
@@ -362,7 +467,16 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
         "amplifier_web/host/config.py": "from pathlib import Path\ndef app_home(): return Path.home() / '.amplifier-unified'\n",
         "amplifier_web/installation_health.py": "import json\ndef doctor(home): return {'ok': True}\nasync def status(home, wait=0): return {'ok': False, 'service': 'stopped'}\ndef display(result, **kw): print(json.dumps(result))\n",
         "amplifier_web/app_updates.py": "PROBE = \"import reset_fixture_dependency; assert reset_fixture_dependency.VALUE == 'fresh'\"\n",
-    }, [f"{dep_name.replace("_", "-")} @ {dep.as_uri()}" + ('; extra == "decisions-jev"' if preserve_extra else "")], extras=["decisions-jev"] if preserve_extra else [])
+    }
+    dependencies = [f"{dep_name.replace('_', '-')} @ {dep.as_uri()}" + ('; extra == "decisions-jev"' if preserve_extra else "")]
+    extras = ["decisions-jev"] if preserve_extra else []
+    app = wheel(tmp_path, "amplifier_unified", files, dependencies, extras=extras)
+    original = app
+    if original_command == "amplifier-unified":
+        legacy = tmp_path / "legacy"
+        legacy.mkdir()
+        original = wheel(legacy, "amplifier_unified", files, dependencies, extras=extras,
+                         entry_points="[console_scripts]\namplifier-unified = amplifier_web.cli:main\n")
     # uv tool deliberately ignores virtualenv interpreters while resolving 3.13.
     # Keep the already-running standalone Python discoverable after HOME changes.
     interpreter_bin = str(Path(sys._base_executable).resolve().parent)
@@ -371,7 +485,7 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
            "AMPLIFIER_WEB_HOME": str(tmp_path / "data")}
     for key in ("AMPLIFIER_SOURCE_STORE", "PYTHONPATH"):
         env.pop(key, None)
-    installed = subprocess.run([uv, "tool", "install", "--no-cache", "--python", "3.13", str(app) + ("[decisions-jev]" if preserve_extra else "")], env=env, capture_output=True, text=True)
+    installed = subprocess.run([uv, "tool", "install", "--no-cache", "--python", "3.13", str(original) + ("[decisions-jev]" if preserve_extra else "")], env=env, capture_output=True, text=True)
     assert installed.returncode == 0, installed.stdout + installed.stderr
     prefix = tmp_path / "tools/amplifier-unified"
     assert reset.installed_extras(prefix) == (["decisions-jev"] if preserve_extra else [])
@@ -386,9 +500,10 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     (data / "updates/application-active.json").write_text("broken receipt")
     (data / "keep").write_text("history sentinel")
     source = "amplifier-unified" + ("[decisions-jev]" if preserve_extra else "") + " @ " + app.as_uri() if named_source else str(app)
-    result = subprocess.run([str(tmp_path / "bin/amplifier-unified"), "reset", "--yes", "--no-start", "--source", source], env=env, capture_output=True, text=True, timeout=180)
+    retained_link = os.readlink(tmp_path / "bin" / original_command)
+    result = subprocess.run([str(tmp_path / "bin" / original_command), "reset", "--yes", "--no-start", "--source", source], env=env, capture_output=True, text=True, timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Unified is ready." not in result.stdout
+    assert "Amplifier is ready." not in result.stdout
     assert "left stopped" in result.stdout
     assert "Prepared " not in result.stdout and "Installed 1 executable" not in result.stdout
     reports = list((data / "reset-reports").glob('*.log'))
@@ -403,6 +518,15 @@ def test_real_uv_repairs_modified_packages_and_missing_dependencies(tmp_path, pr
     assert "amplifier-unified" in listed.stdout
     assert not listed.stderr, listed.stderr
     assert not (tmp_path / "tools/.reset.lock").exists()
+    assert (tmp_path / "bin/amplifier").resolve() == prefix / "bin/amplifier"
+    assert os.readlink(tmp_path / "bin" / original_command) == retained_link
+    if original_command == "amplifier-unified":
+        assert (tmp_path / "bin/amplifier-unified").resolve() == prefix / "bin/amplifier"
+        continued = subprocess.run([str(tmp_path / "bin/amplifier-unified"), "reset", "--dry-run"],
+                                   env=env, capture_output=True, text=True, timeout=10)
+        assert continued.returncode == 0, continued.stderr
+    else:
+        assert not os.path.lexists(tmp_path / "bin/amplifier-unified")
     assert reset.installed_extras(prefix) == (["decisions-jev"] if preserve_extra else [])
     subprocess.run([str(prefix / "bin/python"), "-I", "-c", "import reset_fixture_dependency; assert reset_fixture_dependency.VALUE == 'fresh'"], env=env, check=True)
 
@@ -466,7 +590,7 @@ def test_failed_post_repair_check_keeps_fresh_install_but_never_claims_ready(rep
         reset.repair(home, 'uv', tool, bins, 'trusted.whl', {}, (['stop'], ['start'], None), False)
     assert (tool / 'amplifier-unified/fresh').exists()
     assert not (tool / 'amplifier-unified/old').exists()
-    assert 'Unified is ready' not in capsys.readouterr().out
+    assert 'Amplifier is ready' not in capsys.readouterr().out
 
 
 def test_no_start_runs_both_checks_without_claiming_ready(repair_tree, monkeypatch, capsys):
@@ -481,7 +605,7 @@ def test_no_start_runs_both_checks_without_claiming_ready(repair_tree, monkeypat
     reset.repair(home, 'uv', tool, bins, 'trusted.whl', {}, (['stop'], ['start'], None), True)
     assert waits == [0] and ('start',) not in calls
     output = capsys.readouterr().out
-    assert 'left stopped' in output and 'Unified is ready' not in output
+    assert 'left stopped' in output and 'Amplifier is ready' not in output
 
 
 def test_repair_installs_missing_service_and_checks_readiness(repair_tree, monkeypatch, capsys):
@@ -496,7 +620,7 @@ def test_repair_installs_missing_service_and_checks_readiness(repair_tree, monke
     reset.repair(home, 'uv', tool, bins, 'trusted.whl', {}, None, False)
     assert any(args[-2:] == ('service', 'install') for args in calls)
     assert waits == [60]
-    assert 'Unified is ready on this computer.' in capsys.readouterr().out
+    assert 'Amplifier is ready on this computer.' in capsys.readouterr().out
 
 
 def test_repair_distinguishes_local_readiness_from_public_address(repair_tree, monkeypatch, capsys):
@@ -510,7 +634,7 @@ def test_repair_distinguishes_local_readiness_from_public_address(repair_tree, m
                            'publicUrlsVerified': False}})
     reset.repair(home, 'uv', tool, bins, 'trusted.whl', {}, None, False)
     output = capsys.readouterr().out
-    assert 'Unified is ready on this computer.' in output
+    assert 'Amplifier is ready on this computer.' in output
     assert 'Host listener: https://127.0.0.1:8941' in output
     assert 'Configured public address (not checked): https://unreachable-onboarding.invalid' in output
     assert 'Open:' not in output

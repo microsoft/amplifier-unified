@@ -90,6 +90,7 @@ def selected_signed_host(folder: Path, *, target: str, source: str, producer_sou
     receipt = json.loads((folder / "SIGNED-HOST-INFO.json").read_bytes())
     version = receipt.get("version", "")
     original = receipt.get("original_inputs", {})
+    reuse = receipt.get('runtimeReuse')
     signing = receipt.get("signing", {})
     qualification = receipt.get("qualification", {})
     if (receipt.get("schema_version") != 1 or receipt.get("product") != "amplifier-unified"
@@ -98,7 +99,7 @@ def selected_signed_host(folder: Path, *, target: str, source: str, producer_sou
             or receipt.get("producer") != {"repository": "microsoft/amplifier-client-macos",
                                            "revision": producer_source, "run_id": producer_run}
             or original.get("repository") != "microsoft/amplifier-unified"
-            or original.get("source") != source or original.get("run_id") != original_run
+            or (reuse is None and original.get("source") != source) or original.get("run_id") != original_run
             or signing.get("kind") != "DeveloperID"
             or any(signing.get(key) is not True for key in
                    ("nativeSignaturesVerified", "notarized", "archiveUnchanged"))
@@ -123,6 +124,20 @@ def selected_signed_host(folder: Path, *, target: str, source: str, producer_sou
         raise ValueError("The signed manifest differs from its selected host.")
     if receipt["archive"].get("bytes") != chosen["archive"][0].stat().st_size:
         raise ValueError("The signed host archive size changed.")
+    if reuse is not None:
+        from consumer_native_qualification import load, verify
+        from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES
+        candidate = load(folder / 'candidate.json')
+        retained = load(folder / 'inputs/original-manifest.json', limit=MAX_MANIFEST_BYTES)
+        if (not isinstance(reuse, dict) or candidate.get('qualification', {}).get('runtimeReuse') != reuse
+                or candidate.get('manifestSha256') != chosen['manifest'][1]
+                or retained.get('source') != original.get('source')
+                or reuse.get('producer', {}).get('run_id') != original_run
+                or receipt.get('host_producer') != {key: reuse.get('producer', {}).get(key)
+                    for key in ('repository', 'revision', 'run_id', 'run_attempt')}):
+            raise ValueError('The signed host lost its retained runtime provenance')
+        verify(candidate['qualification'], manifest=manifest,
+               manifest_sha256=chosen['manifest'][1], inputs=folder / 'inputs')
     return {"version": version, "revision": source, "target": target,
             "archive": str(chosen["archive"][0].resolve()), "sha256": chosen["archive"][1],
             "manifestSha256": chosen["manifest"][1], "signedProducer": receipt["producer"]}

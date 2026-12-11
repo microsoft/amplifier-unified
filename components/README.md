@@ -109,12 +109,28 @@ the checkout and installed wheel, then qualify the actual caller-to-helper path.
 An older helper's successful connection does not establish support for newer
 operations; report its observed capabilities and unfinished setup honestly.
 
-The bootstrap verifies and extracts the exact frozen package into a versioned
-user cache. It does not resolve Python dependencies, start a helper, alter a
-pairing, or replace another installation. Native installers can preassemble the
-same package offline using `bootstrap.install(release, asset=verified_archive)`;
-the normal host path reuses that cache. This is the installer seam, not a second
-installer or update service.
+The complete consumer runtime carries the selected platform's original frozen
+archive under `runtime/reach/package`. The existing native producer acquires
+that input once, or accepts its verified local original with `--reach-archive`;
+the payload inventory and `build_inputs.reach` bind it to the original app wheel's
+selection. Reach remains independent of Unified's Python dependency graph.
+
+New common application contracts include `reachSelectionSha256`. Composition
+requires the same selection and archive in the native runtime; a Python-only
+runtime is insufficient. Immutable older application/runtime pairs retain their
+original four-field contract. Older installed updaters and frozen installer
+readers refuse the new contract, so this transition requires the newly published
+installer/bootstrap rather than an old download. No published artifact is
+rewritten or treated as Reach-complete.
+
+The installed host resolves this archive through its normal qualified runtime,
+then uses the unchanged public `bootstrap.install(release, asset=archive)` seam.
+The bootstrap verifies and extracts it into Reach's existing versioned user
+cache. Missing or damaged packaged input asks for Repair, never a first-use
+download. Source/developer deployments retain the public download route.
+Neither inclusion nor extraction resolves Python dependencies, starts a helper,
+alters a pairing, or replaces another installation. A valid existing caller
+cache is reused; a damaged one remains preserved for repair.
 
 The caller's public `installation inspect` and `installation ensure` commands
 authenticate and reuse an existing helper, or quietly start an installed helper.

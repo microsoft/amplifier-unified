@@ -67,7 +67,7 @@ def test_installer_checks_release_keeps_cli_and_uses_canonical_launcher(tmp_path
 
 
 def _installer_case(tmp_path, *, verbose=False, bad_checksum=False, anonymous=False,
-                    helper='path', tags='', version=None):
+                    helper='path', tags='', version=None, legacy_entry=False):
     home=tmp_path/'user';home.mkdir()
     cli=home/'.amplifier'/'settings.yaml';cli.parent.mkdir();cli.write_text('working-cli: keep-me\n')
     gitconfig=home/'.gitconfig';gitconfig.write_text('[credential]\n\thelper = synthetic-helper\n')
@@ -83,10 +83,17 @@ def _installer_case(tmp_path, *, verbose=False, bad_checksum=False, anonymous=Fa
     # GitHub's "latest" marker names an earlier compatibility release, so the
     # installer must not read it. The newest tag, 0.20.102, has no public files yet.
     executable('curl','if [ \"$1\" = --version ]; then exit 0; fi\nurl=""; dest=""\nwhile [ "$#" -gt 0 ]; do case "$1" in https:*) url="$1"; shift;; -o) dest="$2"; shift 2;; *) shift;; esac; done\necho "$url" >> "$FIXTURE_URLS"\ncase "$url" in */releases/latest) exit 97;; */download/v0.20.102/*) exit 22;; esac\ncp "$FIXTURE_DOWNLOADS/${url##*/}" "$dest"\n')
-    executable('uv',POLICY_CHECK+'test "$AMPLIFIER_GITHUB_ACCESS" = "$FIXTURE_ACCESS"\ncase "$1 ${2:-}" in\n "--version ") echo uv-fixture;;\n "python install") echo verbose-python-setup;;\n "run --no-project") shift 5; exec "$FIXTURE_PYTHON" "$@";;\n "tool install") echo installed >> "$FIXTURE_EVENTS";;\n "tool dir") echo "$FIXTURE_BIN";;\n *) exit 3;;\nesac\n')
+    executable('uv',POLICY_CHECK+'test "$AMPLIFIER_GITHUB_ACCESS" = "$FIXTURE_ACCESS"\ncase "$1 ${2:-}" in\n "--version ") echo uv-fixture;;\n "python install") echo verbose-python-setup;;\n "run --no-project") shift 5; exec "$FIXTURE_PYTHON" "$@";;\n "tool install") echo installed >> "$FIXTURE_EVENTS";;\n "tool dir") if [ "${3:-}" = --bin ]; then echo "$FIXTURE_BIN"; else echo "$FIXTURE_TOOLS"; fi;;\n *) exit 3;;\nesac\n')
     executable('git','if [ "${1:-}" = ls-remote ]; then\n'+POLICY_CHECK+
                'echo "$AMPLIFIER_GITHUB_ACCESS" >> "$FIXTURE_GIT_EVENTS"\nfi\n'+GIT_TAGS)
-    executable('amplifier-unified','command -v uv >/dev/null\nuv --version >/dev/null\ncommand -v amplifier-unified >/dev/null\necho "launcher $*" >> "$FIXTURE_EVENTS"\necho "Open: http://127.0.0.1:18941"\n')
+    executable('amplifier', 'echo foreign-command-ran >> "$FIXTURE_EVENTS"; exit 91\n')
+    tools = tmp_path / 'tools'
+    installed_bin = tools / 'amplifier-unified/bin'
+    installed_bin.mkdir(parents=True)
+    launcher = installed_bin / ('amplifier-unified' if legacy_entry else 'amplifier')
+    launcher.write_text('#!/bin/bash\nset -eu\ncommand -v uv >/dev/null\nuv --version >/dev/null\n'
+                        'echo "launcher $*" >> "$FIXTURE_EVENTS"\necho "Open: http://127.0.0.1:18941"\n')
+    launcher.chmod(0o755)
     if helper != 'path':
         target = downloads/'uv' if helper == 'new' else home/('.cargo/bin/uv' if helper == 'legacy' else '.local/bin/uv')
         target.parent.mkdir(parents=True,exist_ok=True)
@@ -98,7 +105,7 @@ def _installer_case(tmp_path, *, verbose=False, bad_checksum=False, anonymous=Fa
          'GIT_CONFIG_GLOBAL':str(gitconfig), 'GIT_CONFIG_SYSTEM':'/dev/null', 'GIT_ASKPASS':str(home/'synthetic-askpass'),
          'GIT_CONFIG_COUNT':'2', 'GIT_CONFIG_KEY_0':'url.ssh://git@github.com/.insteadOf', 'GIT_CONFIG_VALUE_0':'https://github.com/',
          'GIT_CONFIG_KEY_1':'http.extraHeader', 'GIT_CONFIG_VALUE_1':'Authorization: synthetic',
-         'FIXTURE_TAGS':tags, 'FIXTURE_GIT_EVENTS':str(tmp_path/'git-events'),
+         'FIXTURE_TOOLS':str(tools), 'FIXTURE_TAGS':tags, 'FIXTURE_GIT_EVENTS':str(tmp_path/'git-events'),
          'GH_TOKEN':'synthetic-token', 'FIXTURE_DOWNLOADS':str(downloads),'FIXTURE_PYTHON':sys.executable,'FIXTURE_BIN':str(bin),'FIXTURE_EVENTS':str(events),
          'FIXTURE_URLS':str(tmp_path/'urls')}
     result=subprocess.run(['bash',str(SCRIPT),'--no-open',*(['--verbose'] if verbose else []), *(['--anonymous'] if anonymous else []), *(['--version',version] if version else [])],env=env,text=True,capture_output=True)
@@ -123,6 +130,7 @@ def _installer_case(tmp_path, *, verbose=False, bad_checksum=False, anonymous=Fa
         assert events.read_text()=='installed\nlauncher --no-open\n'
         assert 'Installing Amplifier 0.20.101...' in result.stdout
         assert 'Open: http://127.0.0.1:18941' in result.stdout
+        assert f'Launch again: {launcher}' in result.stdout
         assert ('verbose-python-setup' in result.stdout)==verbose
     releases=[url.split('/releases/',1)[1] for url in (tmp_path/'urls').read_text().splitlines() if '/releases/' in url]
     # Highest stable tag first, then the next one that is published; never the marker.
@@ -189,3 +197,7 @@ def test_latest_needs_a_stable_tag_with_published_checksums(tmp_path, tags):
     assert [line.split('/download/', 1)[1].split('/', 1)[0] for line in probed.splitlines()] == (
         [] if tags == 'fail' else ['v0.20.102', 'v0.20.101', 'v0.20.100', 'v0.20.99', 'v0.9.200'])
     assert not list(tmp_path.glob('amplifier-install.*'))
+
+
+def test_explicit_old_release_uses_its_owned_legacy_entry_not_other_cli(tmp_path):
+    _installer_case(tmp_path, version='0.20.101', legacy_entry=True)

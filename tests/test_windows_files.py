@@ -69,6 +69,16 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             wf._check_ace(0, 0, 1, "foreign", private=True)
 
+    def test_anchored_volume_root_rights_do_not_apply_to_private_or_mutable_folders(self):
+        wf._check_ace(0, 0, 0x1301bf, "foreign", private=False, anchored_root=True)
+        with self.assertRaises(PermissionError):
+            wf._check_ace(0, 0, 0x1301bf, "foreign", private=False)
+        with self.assertRaises(ValueError):
+            wf._check_ace(0, 0, 0x1301bf, "foreign", private=True, anchored_root=True)
+        for mask in (0x40, 0x40000, 0x80000, 0x40000000, 0x10000000):
+            with self.subTest(mask=mask), self.assertRaises(PermissionError):
+                wf._check_ace(0, 0, mask, "foreign", private=False, anchored_root=True)
+
     def test_acl_policy_fails_closed(self):
         for kind, mask in ((5, 1), (0, 0x2000000)):
             with self.assertRaises(PermissionError):
@@ -275,13 +285,139 @@ class PolicyTests(unittest.TestCase):
         with patch.object(wf, "_API", API), self.assertRaises(PermissionError):
             with wf.directory(target, owned_root=root / "owned", create=True):
                 pass
-        self.assertEqual([event[0] for event in events], ["open", "acl", "close"])
+        self.assertEqual([event[0] for event in events], ["open", "acl", "acl", "close"])
 
     @unittest.skipIf(os.name == "nt", "non-Windows refusal")
     def test_no_posix_privacy_emulation(self):
         with self.assertRaises(RuntimeError):
             with wf.directory(Path.cwd(), owned_root=Path.cwd()):
                 pass
+
+
+class TraversalRootTests(unittest.TestCase):
+    """The actual pin owner, with deterministic filesystem/ACL changes."""
+
+    def setUp(self):
+        self.drive = Path(Path.cwd().anchor)
+        self.parent = self.drive / "existing"
+        self.root = self.parent / "app"
+        self.present = {self.drive, self.parent}
+        self.created, self.closed = [], []
+        self.ids = {self.drive: 1, self.parent: 2}
+        self.grants = {self.drive: 0x1301bf}
+        self.invalid = set()
+        self.volumes = {}
+        self.before_missing = lambda path: None
+        case = self
+
+        class API:
+            def GetDriveTypeW(self, path):
+                return 3
+            def open(self, path, *, directory):
+                if path not in case.present:
+                    case.before_missing(path)
+                    raise FileNotFoundError(path)
+                return path
+            def info(self, handle, path, *, directory):
+                if path in case.invalid:
+                    raise PermissionError("reparse point or alternate namespace")
+                return wf.FILE_INFO(volume=case.volumes.get(path, 1), index_low=case.ids[path])
+            def GetVolumeInformationByHandleW(self, handle, a, b, c, d, e, fs, size):
+                fs.value = "NTFS"
+                return True
+            ok = staticmethod(wf._API.ok)
+            def validate_acl(self, handle, *, private, anchored_root=False):
+                wf._check_ace(0, 0, case.grants.get(handle, 0), "foreign",
+                              private=private, anchored_root=anchored_root)
+                return ("owner", 4, ())
+            @contextmanager
+            def private_security(self, **kwargs):
+                yield wf.SECURITY_ATTRIBUTES()
+            def CreateDirectoryW(self, path, security):
+                path = Path(path)
+                case.created.append(path)
+                case.present.add(path)
+                case.ids[path] = len(case.ids) + 1
+                return True
+            def close(self, handle):
+                case.closed.append(handle)
+        self.patch = patch.object(wf, "_API", API)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def test_existing_protected_child_allows_private_creation_and_stable_identity(self):
+        with wf.directory(self.root, owned_root=self.root, create=True) as pinned:
+            original = pinned.identity()
+            self.assertEqual(pinned.identity(), original)
+        self.assertEqual(self.created, [self.root])
+        self.assertEqual(set(self.closed), self.present)
+
+    def test_root_exception_never_creates_its_first_child(self):
+        self.present.remove(self.parent)
+        for options in ({"create": True}, {"allow_missing": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(PermissionError, "existing protected child"):
+                with wf.directory(self.parent, owned_root=self.parent, **options):
+                    pass
+        self.assertEqual(self.created, [])
+
+    def test_drive_named_as_private_root_stays_private(self):
+        with self.assertRaises(PermissionError):
+            with wf.directory(self.drive, owned_root=self.drive):
+                pass
+        self.assertEqual(self.created, [])
+
+    def test_unsafe_first_child_never_allows_creation(self):
+        for fault in ("attributes", "delete", "delete-child", "reparse", "volume"):
+            with self.subTest(fault=fault):
+                self.grants[self.parent] = {"attributes": 0x100, "delete": 0x10000,
+                                           "delete-child": 0x40}.get(fault, 0)
+                self.invalid = {self.parent} if fault == "reparse" else set()
+                self.volumes = {self.parent: 2} if fault == "volume" else {}
+                with self.assertRaises(PermissionError):
+                    with wf.directory(self.root, owned_root=self.root, create=True):
+                        pass
+                self.assertEqual(self.created, [])
+
+    def test_child_changes_invalidate_every_later_pin_and_identity_check(self):
+        for fault in ("identity", "attributes", "delete", "reparse", "volume"):
+            with self.subTest(fault=fault):
+                with wf.directory(self.root, owned_root=self.root, allow_missing=True) as pinned:
+                    before = self.ids[self.parent]
+                    self.ids[self.parent] += fault == "identity"
+                    self.grants[self.parent] = {"attributes": 0x100, "delete": 0x10000}.get(fault, 0)
+                    self.invalid = {self.parent} if fault == "reparse" else set()
+                    self.volumes = {self.parent: 2} if fault == "volume" else {}
+                    for observe in (pinned._check, pinned.identity):
+                        with self.assertRaises(PermissionError):
+                            observe()
+                    self.ids[self.parent] = before
+                    self.grants.pop(self.parent, None)
+                    self.invalid, self.volumes = set(), {}
+        self.assertEqual(self.created, [])
+
+    def test_child_acl_is_rechecked_between_initial_open_and_creation(self):
+        self.before_missing = lambda path: self.grants.update({self.parent: 0x10000})
+        with self.assertRaises(PermissionError):
+            with wf.directory(self.root, owned_root=self.root, create=True):
+                pass
+        self.assertEqual(self.created, [])
+
+    def test_later_root_mutation_grants_are_never_accepted(self):
+        for mask in (0x40, 0x40000, 0x80000, 0x40000000, 0x10000000):
+            with self.subTest(mask=mask):
+                with wf.directory(self.root, owned_root=self.root, allow_missing=True) as pinned:
+                    self.grants[self.drive] |= mask
+                    for observe in (pinned._check, pinned.identity):
+                        with self.assertRaises(PermissionError):
+                            observe()
+                    self.grants[self.drive] = 0x1301bf
+
+    def test_ordinary_root_still_allows_its_first_private_child(self):
+        self.grants[self.drive] = 4
+        self.present.remove(self.parent)
+        with wf.directory(self.parent, owned_root=self.parent, create=True):
+            pass
+        self.assertEqual(self.created, [self.parent])
 
 
 class RenameTests(unittest.TestCase):
@@ -1198,6 +1334,43 @@ class NativeTests(unittest.TestCase):
                 with wf.directory(absent.parent, owned_root=self.root, create=True):
                     pass
 
+    def test_missing_private_root_below_admin_owned_parent_keeps_parent_acl(self):
+        parent = self.root / "ordinary-parent"
+        root = parent / "Amplifier"
+        api, descriptor = wf._API(), wf.PVOID()
+        # This is a new synthetic parent, never a repair of a guest/profile ACL.
+        api.ok(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:BAD:P(A;OICI;FA;;;{api.sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            1, C.byref(descriptor), None))
+        try:
+            security = wf.SECURITY_ATTRIBUTES(C.sizeof(wf.SECURITY_ATTRIBUTES), descriptor, False)
+            try:
+                api.ok(api.CreateDirectoryW(str(parent), C.byref(security)))
+            except OSError as error:
+                if getattr(error, "winerror", None) in {1307, 1314}:
+                    self.skipTest("Creating the Administrators-owned test parent requires an elevated account")
+                raise
+        finally:
+            api.LocalFree(descriptor)
+        handle = api.open(parent, directory=True)
+        try:
+            before = api.validate_acl(handle, private=False)
+            self.assertEqual(before[0], "S-1-5-32-544")
+            with self.assertRaises(PermissionError):
+                api.validate_acl(handle, private=True)
+            with wf.directory(root, owned_root=root, allow_missing=True) as pinned:
+                original = pinned.identity()
+                self.assertEqual(original[-1], (str(root), None, None))
+                self.assertFalse(root.exists())
+            with wf.directory(root, owned_root=root, create=True) as pinned:
+                child = api.validate_acl(pinned._pins[-1][1], private=True)
+                self.assertEqual(child[0], api.sid)
+                self.assertTrue(child[1] & 0x1000)
+                self.assertEqual(pinned.identity()[:-1], original[:-1])
+            self.assertEqual(api.validate_acl(handle, private=False), before)
+        finally:
+            api.close(handle)
+
     def test_reset_equal_bytes_replacement_and_safe_acl_change_invalidate_preview(self):
         import hashlib
         name, content = "reset-secret", b"same bytes"
@@ -1799,10 +1972,10 @@ class ReplacedWhileReadNativeTests(unittest.TestCase):
                     fire()
             return handle
 
-        def validate_acl(handle, *, private):
+        def validate_acl(handle, *, private, anchored_root=False):
             if point == "between-checks" and handle in opened:
                 fire()
-            return acl(handle, private=private)
+            return acl(handle, private=private, anchored_root=anchored_root)
 
         def final_path(handle, *rest):
             if point == "before-final-path" and handle in opened:

@@ -673,7 +673,7 @@ namespace UnifiedBootstrap {
                 dynamic shortcut=shell.CreateShortcut(path);
                 try {
                     shortcut.TargetPath=entry; shortcut.Arguments="-I -B "+Quote(launcher)+(background?" --background":"");
-                    shortcut.WorkingDirectory=Storage.Root; shortcut.Description="Experimental Amplifier Unified - owner sign-in background host";
+                    shortcut.WorkingDirectory=Storage.Root; shortcut.Description="Experimental Amplifier - owner sign-in background host";
                     shortcut.Save();
                 } finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut); }
             } finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell); }
@@ -715,7 +715,7 @@ namespace UnifiedBootstrap {
                     shortcut.TargetPath=entry;
                     shortcut.Arguments="-B -I -m amplifier_web.windows_consumer --root "+Quote(root)+operation;
                     shortcut.WorkingDirectory=Path.Combine(root,"workspace");
-                    shortcut.Description="Amplifier Unified - start or reopen your background app";
+                    shortcut.Description="Amplifier - start or reopen your background app";
                     shortcut.Save();
                 } finally {System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut);}
             } finally {System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);}
@@ -907,7 +907,7 @@ namespace UnifiedBootstrap {
             return shortcut;
         }
         static DialogResult Say(string text, MessageBoxButtons buttons, MessageBoxIcon icon) {
-            return MessageBox.Show(text,"Amplifier Unified Setup",buttons,icon);
+            return MessageBox.Show(text,"Amplifier Setup",buttons,icon);
         }
         static void ShowStop(Exception error) {
             string[] text=Explain(error,FailedStage??Stage,Installed);
@@ -1053,7 +1053,7 @@ namespace UnifiedBootstrap {
             // The question of a second setup run when Signs did not answer
             // "removal". `kept`: it answered "kept".
             if(listed) return "Amplifier is already installed on this PC.\n\nSelect Yes to open it now.\n\n"+
-                "You can also open it from the Start menu: Amplifier Unified.";
+                "You can also open it from the Start menu: Amplifier.";
             return "Amplifier is already installed on this PC, but setup did not find it in the Start menu.\n\n"+
                 "Select Yes to add it to the Start menu again and start it now."+(kept?" Your chats and settings are kept.":"");
         }
@@ -1603,7 +1603,7 @@ if __name__ == '__main__':
                 "Setup will use the complete application package and reopen Amplifier after the update.",
                 MessageBoxButtons.YesNo,MessageBoxIcon.Information)!=DialogResult.Yes) return 0;
             int result=1;bool settled=false;
-            using(var form=new Form {Text="Amplifier Unified Setup",ClientSize=new Size(540,140),
+            using(var form=new Form {Text="Amplifier Setup",ClientSize=new Size(540,140),
                 FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}) {
                 var label=new Label {Left=20,Top=20,Width=500,Height=55,Text="Preparing the Amplifier update..."};
                 var bar=new ProgressBar {Left=20,Top=85,Width=500,Style=ProgressBarStyle.Marquee};
@@ -1628,7 +1628,8 @@ if __name__ == '__main__':
             try {
                 var receipt=Json.Deserialize<Dictionary<string,object>>(File.ReadAllText(Path.Combine(root,"consumer-shell.json")));
                 return receipt!=null && Text(receipt,"status")=="installed" &&
-                    File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));
+                    (File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier.lnk")) ||
+                     File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk")));
             } catch(Exception) { return false; }
         }
         static int OpenInstalled(string root) {
@@ -1662,7 +1663,7 @@ if __name__ == '__main__':
             // The person sees that setup works: a start can take minutes, and
             // the launcher has no window of its own.
             Stage=listed?"Starting Amplifier (this can take a few minutes)":"Adding Amplifier to the Start menu";
-            using(var form=new Form {Text="Amplifier Unified Setup",ClientSize=new Size(540,140),
+            using(var form=new Form {Text="Amplifier Setup",ClientSize=new Size(540,140),
                 FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}) {
                 var label=new Label {Left=20,Top=20,Width=500,Height=55,Text=Stage+"...\n\nKeep this window open."};
                 var bar=new ProgressBar {Left=20,Top=85,Width=500,Style=ProgressBarStyle.Marquee};
@@ -1702,7 +1703,7 @@ if __name__ == '__main__':
                     // The launcher runs. It shows its own messages.
                     if(started && app!=null) { waiting=true; return; }
                     if(start && !started) Say("Setup could not start Amplifier.\n\n"+(listed
-                        ? "Open it from the Start menu: Amplifier Unified."
+                        ? "Open it from the Start menu: Amplifier."
                         : "Restart Windows. Then run this setup file again."),
                         MessageBoxButtons.OK,MessageBoxIcon.Warning);
                     else result=listed?0:1;  // No start was asked for, or Windows gave no process to wait for.
@@ -1811,11 +1812,11 @@ if __name__ == '__main__':
                 "Update your existing Amplifier installation and keep its chats, settings and accounts?\n\n"+
                 "Finish any running work first. Setup pauses Amplifier through its existing background service, keeps your data in its original folders, "+
                 "installs the complete program separately, and leaves it stopped until you choose Start. WSL installations stay in WSL.":
-                "Install Amplifier Unified for your Windows account? Setup downloads private prerequisites. "+
+                "Install Amplifier for your Windows account? Setup downloads private prerequisites. "+
                 "You do not need WSL, Python, Git or a terminal. This is an unsigned preview; Windows/browser trust "+
-                "is separate and no security policy will be bypassed.","Amplifier Unified Setup",
+                "is separate and no security policy will be bypassed.","Amplifier Setup",
                 MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK) return 2;
-            using(var form=new Form {Text="Amplifier Unified Setup",ClientSize=new Size(540,140),
+            using(var form=new Form {Text="Amplifier Setup",ClientSize=new Size(540,140),
                 FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}) {
                 var label=new Label {Left=20,Top=20,Width=500,Height=55,Text="Preparing the Amplifier folder..."};
                 var bar=new ProgressBar {Left=20,Top=85,Width=500,Style=ProgressBarStyle.Marquee};
@@ -1835,7 +1836,7 @@ if __name__ == '__main__':
                                 Process.Start(AppStart(root));
                         } else Say("Amplifier is installed.\n\nAmplifier now starts in the background and then opens in your browser. "+
                             "The first start can take a few minutes. Follow the messages that appear.\n\n"+
-                            "Later, open Amplifier from the Start menu: Amplifier Unified.",
+                            "Later, open Amplifier from the Start menu: Amplifier.",
                             MessageBoxButtons.OK,MessageBoxIcon.Information);
                     } catch(Exception error) {
                         ShowStop(error);

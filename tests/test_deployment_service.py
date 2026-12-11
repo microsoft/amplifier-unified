@@ -10,6 +10,7 @@ import pytest
 
 from amplifier_web import deployment_service
 from amplifier_web.cli import _parse
+from test_consumer_setup_discovery import account, script  # noqa: F401 — exact generated entrypoint fixture
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +39,7 @@ def test_install_replace_backs_up_unmanaged_unit_only_when_explicit(tmp_path, mo
     unit.write_text("[Service]\nExecStart=/old/host\n")
     monkeypatch.setattr(deployment_service, "unit_path", lambda: unit)
     monkeypatch.setattr(deployment_service, "_systemctl", lambda *args, **kwargs: None)
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda name: "/usr/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/usr/bin/amplifier")
     deployment_service.install(tmp_path / "data", replace=True)
     backups = list(tmp_path.glob("amplifier-unified.service.backup-*"))
     assert len(backups) == 1
@@ -50,15 +51,16 @@ def test_generated_exec_start_uses_top_level_options_before_serve(tmp_path, monk
     unit = tmp_path / "amplifier-unified.service"
     monkeypatch.setattr(deployment_service, "unit_path", lambda: unit)
     monkeypatch.setattr(deployment_service, "_systemctl", lambda *args, **kwargs: None)
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda name: "/usr/bin/amplifier-unified" if name == "amplifier-unified" else None)
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/usr/bin/amplifier")
     data_dir, workspace = tmp_path / "data", tmp_path / "workspace"
     deployment_service.install(data_dir, workspace)
     # SIGTERM reaches the host first; its final SIGKILL still covers the cgroup.
     assert 'KillMode=mixed\n' in unit.read_text()
+    assert 'Description=Amplifier\n' in unit.read_text()
     exec_start = next(line.removeprefix("ExecStart=") for line in unit.read_text().splitlines()
                       if line.startswith("ExecStart="))
     command = shlex.split(exec_start)
-    assert command == ["/usr/bin/amplifier-unified", "--no-open", "--data-dir", str(data_dir),
+    assert command == ["/usr/bin/amplifier", "--no-open", "--data-dir", str(data_dir),
                        "--workspace", str(workspace), "serve"]
     monkeypatch.setattr(sys, "argv", command)
     args = _parse()
@@ -67,11 +69,36 @@ def test_generated_exec_start_uses_top_level_options_before_serve(tmp_path, monk
     assert args.workspace == str(workspace)
 
 
+@pytest.mark.parametrize("entry", ["current", "other-app", "other-prefix", "other-distribution", "missing"])
+def test_script_service_uses_only_its_own_generated_amplifier_entry(script, monkeypatch, entry):
+    registered = script.service.read_bytes()
+    launcher = script.launcher.with_name("amplifier")
+    script.launcher.rename(launcher)
+    link = script.link.with_name("amplifier")
+    link.symlink_to(launcher)
+    monkeypatch.setattr(sys, "prefix", str(script.prefix))
+    monkeypatch.setattr(deployment_service.shutil, "which", lambda name: str(link) if name == "amplifier" else None)
+    if entry == "other-app":
+        launcher.write_text("#!" + str(script.python) + "\nfrom amplifier_app_cli.main import main\nmain()\n")
+    elif entry == "other-prefix":
+        monkeypatch.setattr(sys, "prefix", str(script.prefix.parent / "another-app"))
+    elif entry == "other-distribution":
+        script.metadata.write_text("Name: amplifier-app-cli\nVersion: 1.0.0\n")
+    elif entry == "missing":
+        launcher.unlink()
+    command, *_ = deployment_service._service_values(script.paths["home"], script.paths["workspace"])
+    if entry == "current":
+        assert command[0] == str(link)
+    else:
+        assert command[:3] == [sys.executable, "-m", "amplifier_web"]
+    assert script.service.read_bytes() == registered
+
+
 def test_install_replace_creates_private_timestamped_backup(tmp_path, monkeypatch):
     unit = tmp_path / "amplifier-unified.service"
     monkeypatch.setattr(deployment_service, "unit_path", lambda: unit)
     monkeypatch.setattr(deployment_service, "_systemctl", lambda *args, **kwargs: None)
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda name: "/usr/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/usr/bin/amplifier")
     deployment_service.install(tmp_path / "data")
     original = unit.read_bytes()
     assert deployment_service.install(tmp_path / "data")['status'] == 'current'
@@ -91,7 +118,7 @@ def test_install_replace_creates_private_timestamped_backup(tmp_path, monkeypatc
 def test_repeat_systemd_install_starts_without_rewrite_backup_or_restart(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(deployment_service, "_systemctl", lambda *args, **kwargs: calls.append(args))
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda name: "/usr/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/usr/bin/amplifier")
     first = deployment_service.install(tmp_path / 'data', tmp_path)
     path = Path(first['path'])
     original, modified = path.read_bytes(), path.stat().st_mtime_ns
@@ -112,11 +139,11 @@ def test_replacement_can_preserve_a_stopped_service(tmp_path, monkeypatch, platf
     monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: False)
     monkeypatch.setattr(deployment_service, "_launchd_bootout", lambda uid: pytest.fail("Do not stop on no-start"))
     monkeypatch.setattr(deployment_service, "_launchd_bootstrap", lambda uid: pytest.fail("Do not start on no-start"))
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/old/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/old/bin/amplifier")
     first = deployment_service.install(tmp_path / "data", tmp_path, start=False)
     path = Path(first["path"])
     previous = path.read_bytes()
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/new/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/new/bin/amplifier")
     result = deployment_service.install(tmp_path / "data", tmp_path, replace=True, start=False,
         expected_registration_sha256=hashlib.sha256(previous).hexdigest())
     assert result["status"] == "replaced" and path.read_bytes() != previous
@@ -128,12 +155,12 @@ def test_no_start_mac_replacement_refuses_loaded_service_before_writing(tmp_path
     import hashlib
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: False)
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/old/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/old/bin/amplifier")
     first = deployment_service.install(tmp_path / "data", tmp_path, start=False)
     path = Path(first["path"])
     previous = path.read_bytes()
     monkeypatch.setattr(deployment_service, "_launchd_loaded", lambda uid: True)
-    monkeypatch.setattr(deployment_service.shutil, "which", lambda _: "/new/bin/amplifier-unified")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/new/bin/amplifier")
     with pytest.raises(RuntimeError, match="must be stopped"):
         deployment_service.install(tmp_path / "data", tmp_path, replace=True, start=False,
             expected_registration_sha256=hashlib.sha256(previous).hexdigest())
@@ -212,7 +239,7 @@ def test_shutdown_migration_requires_exact_generated_launch_root(tmp_path, selec
 def test_shutdown_migration_accepts_installer_command_including_spaces(tmp_path, monkeypatch, module_launch):
     calls = []
     monkeypatch.setattr(deployment_service, '_systemctl', lambda *a, **k: calls.append(a))
-    monkeypatch.setattr(deployment_service.shutil, 'which', lambda _: None if module_launch else '/retained tools/amplifier-unified')
+    monkeypatch.setattr(deployment_service, '_script_executable', lambda: None if module_launch else '/retained tools/amplifier')
     root = tmp_path / 'data with spaces'
     deployment_service.install(root, tmp_path / 'workspace with spaces')
     path = deployment_service.unit_path()
@@ -410,8 +437,7 @@ def test_macos_install_writes_private_launch_agent_and_bootstraps(tmp_path, monk
     calls = []
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(deployment_service, "launchd_path", lambda: plist)
-    monkeypatch.setattr(deployment_service.shutil, "which",
-                        lambda name: "/opt/homebrew/bin/amplifier-unified" if name == "amplifier-unified" else "/bin/launchctl")
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/opt/homebrew/bin/amplifier")
     monkeypatch.setenv("PATH", "/custom/bin:/usr/bin:/bin")
     monkeypatch.setenv("AMPLIFIER_SESSION_STATE_HOME", str(tmp_path / "shared-state"))
     _macos_launchctl(monkeypatch, calls)
@@ -424,7 +450,7 @@ def test_macos_install_writes_private_launch_agent_and_bootstraps(tmp_path, monk
     assert contents["Label"] == deployment_service.LAUNCHD_LABEL
     assert contents["AmplifierUnifiedMarker"] == deployment_service.LAUNCHD_MARKER
     assert contents["ProgramArguments"] == [
-        "/opt/homebrew/bin/amplifier-unified", "--no-open", "--data-dir", str(data_dir),
+        "/opt/homebrew/bin/amplifier", "--no-open", "--data-dir", str(data_dir),
         "--workspace", str(workspace), "serve",
     ]
     assert contents["WorkingDirectory"] == str(workspace)

@@ -133,7 +133,8 @@ def _preparation_retry(root, saved):
         raise ValueError("The preparation lock changed; its files were kept.")
     value = installation._read(root / installation.RECORD)
     original = installation._identity(root, value["delivery"], saved["version"], saved["revision"],
-                                      installation._target(), existing=value.get("paths"))
+                                      installation._target(), existing=value.get("paths"),
+                                      launcher=value.get("launcher"))
     if not value.get("paths") or value != {**original, "phase": "preparing"}:
         raise ValueError("Setup passed initial preparation or its identity changed. Keep its recovery evidence.")
     if privacy and privacy.get("path") != value["paths"]["shared"]:
@@ -483,6 +484,9 @@ async def prepare(value):
         payload["revision"], payload["target"],
         existing={k: str(locations[k]) for k in ("home", "shared", "ownership", "workspace")}
             if locations else None)
+    if retry:
+        previous_installation = json.loads(retry[3][installation.RECORD])
+        identity["launcher"] = str(installation._launcher_path(root, previous_installation.get("launcher")))
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600) as lock:
         _require_online(value.get("onlineConfirmation"), found)
         if value.get("onlineConfirmation") is not None and not retry:
@@ -549,10 +553,11 @@ async def activate(operation, *, expected=None):
             return await observe(operation)
         if saved["kind"] in {"script", "consumer"} and not saved.get("reinstall"):
             state = installation_health.service_state(Path(saved["home"]))
-            if state == "running":
-                # This explicit Update action can pause the selected idle host
-                # through its original normal owner. Record intent before the
-                # manager call, and never replay an unconfirmed stop.
+            if state == "running" or (saved["kind"] == "consumer" and state == "starting"):
+                # This explicit setup action can pause the selected idle host
+                # or a consumer service which cannot finish starting through
+                # its normal owner. Record intent before the manager call,
+                # and never replay an unconfirmed stop.
                 saved.update(phase="stopping", message="Pausing Amplifier to finish the update.")
                 _save(root, saved)
                 try:

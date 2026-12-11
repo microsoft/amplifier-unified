@@ -835,7 +835,9 @@ namespace UnifiedBootstrap {
                 Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="entries,start,",
                     "maintenance missing link adds entries before starting");
                 File.WriteAllText(link,"synthetic shortcut"); File.Delete(ran);
-                Need(NativeInstaller.Listed(root),"maintenance preserved receipt and link are listed");
+                Need(NativeInstaller.Listed(root),"maintenance legacy receipt and link are listed");
+                File.Move(link,Path.Combine(folder,"Amplifier.lnk")); link=Path.Combine(folder,"Amplifier.lnk");
+                Need(NativeInstaller.Listed(root),"maintenance Amplifier receipt and link are listed");
                 Need(Window(root,NativeInstaller.Listed(root),true)==0 && File.ReadAllText(ran)=="start,",
                     "maintenance start keeps installed entries and succeeds");
                 Environment.SetEnvironmentVariable(names[1],"23"); File.Delete(ran);
@@ -1389,7 +1391,7 @@ namespace UnifiedBootstrap {
                 Need(NativeInstaller.Offer(false,true)==offered+" Your chats and settings are kept." && NativeInstaller.Offer(false,false)==offered,
                     "the question without a Start-menu entry names chats and settings only when the looks say so");
                 string opening="Amplifier is already installed on this PC.\n\nSelect Yes to open it now.\n\n"+
-                    "You can also open it from the Start menu: Amplifier Unified.";
+                    "You can also open it from the Start menu: Amplifier.";
                 Need(NativeInstaller.Offer(true,true)==opening && NativeInstaller.Offer(true,false)==opening,"the question with a Start-menu entry");
                 string unadded="Setup could not add Amplifier to the Start menu. Setup tries to start Amplifier now.\n\n"+
                     "To open it later, run this setup file again.";

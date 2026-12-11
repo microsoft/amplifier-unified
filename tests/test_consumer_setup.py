@@ -1,5 +1,6 @@
 """Native setup composes the existing installation/service owners."""
 import functools
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -46,7 +47,7 @@ async def test_native_setup_uses_the_installed_launcher_and_requires_real_readin
     result = await entry.install(selection(tmp_path, delivery))
     assert not result["ok"] and result["status"] == "installed"
     assert result["service"]["registered"] is True and result["service"]["ready"] is False
-    assert launches == [str(tmp_path / "Amplifier Host/bin/amplifier-unified")]
+    assert launches == [str(tmp_path / "Amplifier Host/bin/amplifier")]
     assert result["browserTrustVerified"] is False
     assert result["network"]["origin"].startswith("https://")
 
@@ -73,7 +74,7 @@ async def test_background_start_is_idempotent_bound_to_receipt_and_authenticates
     first = await entry.start_installed(root)
     assert first["registered"] and first["ready"]
     text = service.unit_path().read_text()
-    assert str(root / "bin/amplifier-unified") in text and "/older/bin" not in text
+    assert str(root / "bin/amplifier") in text and "/older/bin" not in text
     assert f'AMPLIFIER_SESSION_STATE_HOME={root / "ownership"}' in text
     assert background[-1] == ("restart", service.UNIT_NAME)
     background.clear()
@@ -104,7 +105,7 @@ async def test_missing_wsl_user_manager_keeps_installation_and_offers_foreground
     monkeypatch.setattr(entry, "_background_available", lambda: False)
     result = await entry.start_installed(root)
     assert result["reason"] == "background-unavailable"
-    assert result["foregroundCommand"] == [str(root / "bin/amplifier-unified"), "--no-open", "serve"]
+    assert result["foregroundCommand"] == [str(root / "bin/amplifier"), "--no-open", "serve"]
     assert not result["registered"] and not result["ready"] and not background
     assert not service.unit_path().exists()
     assert setup.record(root / "app")["phase"] == "complete"
@@ -174,7 +175,7 @@ async def test_observe_existing_installation_never_reinstalls_or_restarts(
     before = (root / setup.RECORD).read_bytes()
 
     async def health(home, *, wait):
-        assert home == root / "app" and wait == 10
+        assert home == root / "app" and wait == 0
         return {"ok": healthy, "message": "ready" if healthy else "not ready"}
 
     monkeypatch.setattr(installation_health, "status", health)
@@ -184,6 +185,35 @@ async def test_observe_existing_installation_never_reinstalls_or_restarts(
     result = await entry.observe_installed(root)
     assert result["ok"] is (healthy and registered)
     assert result["service"]["ready"] is (healthy and registered)
+    assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
+    assert (root / setup.RECORD).read_bytes() == before
+    assert not background
+
+
+async def test_stopped_observation_returns_current_state_without_waiting_for_start(
+        tmp_path, delivery, background, monkeypatch):
+    root, _ = await install(tmp_path, delivery)
+    from amplifier_web import installation_health
+    before = (root / setup.RECORD).read_bytes()
+    probes = []
+    stopped = {"ok": False, "responding": False, "service": "stopped"}
+
+    async def probe(home):
+        probes.append(home)
+        return stopped
+
+    async def retry(delay):
+        pytest.fail("A passive observation must not wait for the stopped service to start")
+
+    monkeypatch.setattr(installation_health, "_status_once", probe)
+    monkeypatch.setattr(installation_health.asyncio, "sleep", retry)
+    monkeypatch.setattr(service, "managed", lambda home: True)
+    monkeypatch.setattr(service, "command", lambda *a, **k: pytest.fail("Observation must not start or stop"))
+    result = await entry.observe_installed(root)
+    assert probes == [root / "app"]
+    assert result["ok"] is False and result["service"]["ready"] is False
+    assert result["service"]["registered"] is True
+    assert result["service"]["health"] == stopped
     assert result["status"] == "current" and result["network"]["origin"].startswith("https://localhost:")
     assert (root / setup.RECORD).read_bytes() == before
     assert not background
@@ -211,3 +241,68 @@ async def test_observation_reuses_newer_active_generation_without_replacing_it(
     assert result["ok"] is (not changed_during_probe)
     assert (root / setup.RECORD).read_bytes() == before
     assert not background
+
+
+@pytest.mark.parametrize("healthy", [False, True])
+def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_later_changes(
+        tmp_path, delivery, monkeypatch, capsys, healthy):
+    root, value = asyncio.run(install(tmp_path, delivery))
+    from amplifier_web import installation_health
+    monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
+    monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
+    monkeypatch.setattr(setup.os, "environ", dict(os.environ))
+    before = (root / setup.RECORD).read_bytes()
+    reads, probes = [], []
+    load_runtime = setup.load_runtime
+
+    def load(*args, **kwargs):
+        reads.append(args[0])
+        return load_runtime(*args, **kwargs)
+
+    async def health(home, *, wait):
+        probes.append((home, wait))
+        return {"ok": healthy, "service": "running" if healthy else "stopped"}
+
+    monkeypatch.setattr(setup, "load_runtime", load)
+    monkeypatch.setattr(installation_health, "status", health)
+    monkeypatch.setattr(service, "managed", lambda home: True)
+    monkeypatch.setattr(service, "command", lambda *a, **k: pytest.fail("Observation must not start or stop"))
+    monkeypatch.setattr(service, "install", lambda *a, **k: pytest.fail("Observation must not install"))
+    setup.launch(root, ["--consumer-setup-observe"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is healthy
+    assert result["service"]["health"]["service"] == ("running" if healthy else "stopped")
+    assert reads == [root / "bootstrap"]
+    assert probes == [(root / "app", 0)]
+    assert (root / setup.RECORD).read_bytes() == before
+
+    # Reuse ends with this invocation: a later read still checks actual bytes.
+    python = root / "bootstrap/python/bin/python3.13"
+    raw = python.read_bytes()
+    python.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    with pytest.raises(ValueError, match="inventory"):
+        setup.launch(root, ["--consumer-setup-observe"])
+    assert reads == [root / "bootstrap"] * 2
+    assert probes == [(root / "app", 0)]
+    assert (root / setup.RECORD).read_bytes() == before
+
+
+def test_launcher_observation_refuses_installation_change_during_payload_read(
+        tmp_path, delivery, monkeypatch):
+    root, value = asyncio.run(install(tmp_path, delivery))
+    from amplifier_web import installation_health
+    monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
+    monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
+    monkeypatch.setattr(setup.os, "environ", dict(os.environ))
+    load_runtime = setup.load_runtime
+
+    def changed(*args, **kwargs):
+        runtime = load_runtime(*args, **kwargs)
+        current = setup.record(root / "app")
+        setup._write(root / setup.RECORD, {**current, "revision": "d" * 40})
+        return runtime
+
+    monkeypatch.setattr(setup, "load_runtime", changed)
+    monkeypatch.setattr(installation_health, "status", lambda *a, **k: pytest.fail("Changed installation"))
+    with pytest.raises(ValueError, match="installation changed"):
+        setup.launch(root, ["--consumer-setup-observe"])

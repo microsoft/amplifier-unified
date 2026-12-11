@@ -194,7 +194,7 @@ def question(message, *, cancel=False):
     # In front of other windows, as `windows_installation.owner_notice`
     # (system-modal, foreground, topmost); the second button is the default.
     flags = 0x51000 | 0x100 | (0x40 | 0x3 if cancel else 0x30 | 0x4)
-    result = dialog(None, message, "Amplifier Unified", flags)
+    result = dialog(None, message, "Amplifier", flags)
     if not result:
         raise OSError("The uninstall question could not be displayed.")
     return {6: "yes", 7: "no"}.get(result, "cancel" if cancel else "no")

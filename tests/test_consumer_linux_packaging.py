@@ -60,8 +60,8 @@ def test_installer_reuses_exact_host_zip_and_canonical_verifier_with_bare_bootst
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as package:
         assert package.extractfile("host.zip").read() == Path(args["archive"]).read_bytes()
         assert package.extractfile("consumer_bundles.py").read() == (ROOT / "amplifier_web/consumer_bundles.py").read_bytes()
-        assert package.extractfile("consumer_browser_setup.py").read() == (ROOT / "amplifier_web/consumer_browser_setup.py").read_bytes()
-        assert package.extractfile("static/branding/icons/amplifier-icon-128.png").read() == (ROOT / "amplifier_web/static/branding/icons/amplifier-icon-128.png").read_bytes()
+        assert "consumer_browser_setup.py" not in package.getnames()
+        assert "static/branding/icons/amplifier-icon-128.png" not in package.getnames()
         assert not any("site-packages/amplifier" in name for name in package.getnames())
         selected = json.load(package.extractfile("delivery.json"))
         assert selected["delivery"]["sha256"] == args["archive_sha256"]

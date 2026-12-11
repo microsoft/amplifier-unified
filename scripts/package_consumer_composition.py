@@ -27,14 +27,61 @@ def file_receipt(path):
     return {"path": str(path), "sha256": checksum, "size": path.stat().st_size}
 
 
+def native_installer(path, receipt_path, url, manifest, manifest_sha256):
+    """Bind final complete installer bytes, not an executable path from its receipt.
+
+    The original producer binds its native inventory and complete host. Native
+    installation, signature and public-download qualification still belong to
+    the publisher; compiling an installer does not establish any of them.
+    """
+    path, receipt_path = Path(path), Path(receipt_path)
+    if composition.bundles._regular(receipt_path).st_size > 128 * 1024:
+        raise ValueError("The native installer producer receipt is too large")
+    receipt = json.loads(receipt_path.read_bytes(), object_pairs_hook=composition.bundles._object)
+    platform = composition.native_platform(manifest["target"])
+    if (not isinstance(receipt, dict) or type(receipt.get("schemaVersion")) is not int
+            or receipt["schemaVersion"] != 1 or platform is None or receipt.get("kind") != platform[1]
+            or receipt.get("target") != manifest["target"]
+            or receipt.get("includesApplication") is not True
+            or (receipt.get("compiled") is not True if manifest["target"].startswith("windows-")
+                else receipt.get("installsNativeClient") is not True)
+            or not composition._sha(receipt.get("sha256"))
+            or not composition._sha(receipt.get("bootstrapSha256"))):
+        raise ValueError("Use the final complete installer producer receipt")
+    composition._identity(receipt.get("version"), receipt.get("source"))
+    host, desktop = receipt.get("host"), receipt.get("desktop")
+    if (not isinstance(host, dict)
+            or set(host) != {"version", "source", "target", "sha256", "manifestSha256"}
+            or any(host[key] != manifest[key] for key in ("version", "source", "target"))
+            or host["manifestSha256"] != manifest_sha256 or not composition._sha(host["sha256"])):
+        raise ValueError("The native installer contains a different selected host")
+    if (not isinstance(desktop, dict)
+            or set(desktop) != {"source", "version", "target", "manifestSha256", "entrypoint"}
+                | ({"sha256", "depends"} if manifest["target"].startswith("linux-") else set())
+            or desktop["target"] != manifest["target"] or desktop["entrypoint"] != platform[2]):
+        raise ValueError("The native installer has no matching desktop selection")
+    composition.bundles._regular(path)
+    artifact = composition.validate_artifact({"url": url,
+        **{key: value for key, value in file_receipt(path).items() if key != "path"}})
+    if artifact["sha256"] != receipt["sha256"]:
+        raise ValueError("The final native installer bytes changed")
+    return {"product": platform[0], "version": desktop["version"],
+            "source": desktop["source"], "manifestSha256": desktop["manifestSha256"],
+            "packageKind": receipt["kind"], "installer": artifact}
+
+
 def release(application, runtime, output, *, application_url, runtime_url, manifest_url,
-            runtime_input_sha256, sequence):
+            runtime_input_sha256, sequence, native_installer_path=None,
+            native_installer_receipt=None, native_installer_url=None):
     """Bind reused runtime bytes to a new app without rebuilding that runtime."""
     from urllib.parse import urlsplit
     output = Path(output)
     composition.validate_artifact({"url": manifest_url, "sha256": "0" * 64, "size": 1})
     if type(sequence) is not int or sequence <= 0:
         raise ValueError("Select a positive release sequence")
+    native_inputs = (native_installer_path, native_installer_receipt, native_installer_url)
+    if any(value is not None for value in native_inputs) and any(value is None for value in native_inputs):
+        raise ValueError("Select the final native installer, original producer receipt and immutable URL together")
     app = composition.validate_artifact({"url": application_url,
         **{k: v for k, v in file_receipt(application).items() if k != "path"}})
     platform = composition.validate_artifact({"url": runtime_url,
@@ -43,12 +90,15 @@ def release(application, runtime, output, *, application_url, runtime_url, manif
     manifest_path = output / Path(urlsplit(manifest_url).path).name
     value = composition.write_manifest(application, runtime, manifest_path,
                                        expected_runtime_inputs=runtime_input_sha256)
-    recipe = composition.validate_recipe({"schemaVersion": 1, "kind": "amplifier-release",
+    manifest_artifact = {"url": manifest_url,
+        **{k: v for k, v in file_receipt(manifest_path).items() if k != "path"}}
+    native = ({"native": native_installer(*native_inputs, value, manifest_artifact["sha256"])}
+              if native_installer_path is not None else {})
+    recipe = composition.validate_recipe({"schemaVersion": 2, "kind": "amplifier-release",
         "version": value["version"], "revision": value["source"], "target": value["target"],
         "sequence": sequence, "application": app, "runtime": platform,
-        "manifest": {"url": manifest_url,
-            **{k: v for k, v in file_receipt(manifest_path).items() if k != "path"}}})
-    path = output / f"amplifier-release-{value['version']}-{value['target']}.json"
+        "manifest": manifest_artifact, **native})
+    path = output / composition.recipe_name(recipe)
     with path.open("x") as stream:
         stream.write(json.dumps(recipe, sort_keys=True, indent=2) + "\n")
     return {"status": "prepared", "recipe": file_receipt(path), "manifest": file_receipt(manifest_path),
@@ -82,6 +132,12 @@ def main(argv=None):
     for name in ("application-url", "runtime-url", "manifest-url", "runtime-input-sha256"):
         selected.add_argument("--" + name, required=True)
     selected.add_argument("--sequence", type=int, required=True)
+    selected.add_argument("--native-installer", dest="native_installer_path", type=Path,
+                          help="Final complete native installer from its platform producer")
+    selected.add_argument("--native-installer-receipt", type=Path,
+                          help="Original complete installer producer receipt; this is not installed qualification")
+    selected.add_argument("--native-installer-url",
+                          help="Immutable official release URL for these exact final installer bytes")
     for command in (app, runtime, manifest, compose, selected):
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)

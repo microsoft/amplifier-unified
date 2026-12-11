@@ -270,11 +270,11 @@ files and that workflow do not name one and the same revision of the tool.
 ### Stable launcher and update recovery
 
 On Windows, open a new terminal window after setup or the first host start
-after an update. `amplifier-unified --help`, `doctor`, `service` and `config`
+after an update. `amplifier --help`, `doctor`, `service` and `config`
 then use this installation's data folder.
 
-The app writes two small commands in `<data>\bin`: `amplifier-unified.cmd`
-for PowerShell and cmd.exe, and `amplifier-unified` for Git Bash. A small
+The app writes two small commands in `<data>\bin`: `amplifier.cmd`
+for PowerShell and cmd.exe, and `amplifier` for Git Bash. A small
 `_unified_cli.py` beside them uses the stable bootstrap's Python. It
 reads the active generation at each call, checks its bootstrap and qualified
 graph, then waits for that app's executable with this installation's
@@ -283,6 +283,11 @@ Each host start from the start-at-sign-in task writes the three files only
 when their content differs. Setup uses the same function. A hand-built
 installation gets it at its first task host start. A plain `serve` adds
 nothing. No Python or Git executable goes in that folder.
+The existing command record also owns the name change: exact earlier generated
+`amplifier-unified` command files are removed after their replacements are written.
+Changed visible commands and foreign files are preserved; this optional step
+refuses them without blocking the app. The existing record continues to own and
+refresh the generated hidden helper. It and installation identities keep their names.
 
 Reading the target at each call also covers a rollback to a release from
 before this feature: that old app cannot rewrite the command files. With no
@@ -1116,8 +1121,12 @@ with it. The private store holds `ca.crt`, `leaf.crt` and `leaf.key`, and no
 
 | Certificate | Shape |
 | --- | --- |
-| Root | `Amplifier Unified (this PC only)`, path length 0, server-authentication use only, 825 days. Critical name constraints permit only `localhost`, `127.0.0.1`, `::1` and addresses the owner configured, as exact hosts and full-length address masks. The constraints are a second barrier. |
+| Root | `Amplifier (this PC only)`, path length 0, server-authentication use only, 825 days. Critical name constraints permit only `localhost`, `127.0.0.1`, `::1` and addresses the owner configured, as exact hosts and full-length address masks. The constraints are a second barrier. |
 | Server | No subject name. A critical subject alternative name with the same names, so every name lies inside the root's constraints. Valid exactly as long as the root. Its key stays on disk because the host needs it. The computer name is left out: nothing opens the app by that name, and a renamed PC must not need a certificate that cannot be issued. |
+
+Existing roots named `Amplifier Unified (this PC only)` retain their exact
+certificate bytes and trust. The naming change creates no replacement certificate
+and never identifies a root for removal by its name.
 
 `windows_trust.py` owns the Windows step. When the launcher's check finds the
 connection untrusted, it:
@@ -1184,7 +1193,7 @@ seconds). Without the confirmation line the launcher knows only that
 the browser was not confirmed: after its limit, a command that a generation
 took over still runs and can open the browser. So its one message says that
 Amplifier may not have opened in the browser, to look for an Amplifier tab
-first, and otherwise to open it from the Start menu: Amplifier Unified. When
+first, and otherwise to open it from the Start menu: Amplifier. When
 the Start-menu entry does not exist, the message names the setup file instead,
 by the same two facts as the launcher's failure message. The message does not
 say that Amplifier is running; the launcher made no new check of that.
@@ -3250,7 +3259,7 @@ as described under "Uninstall stops the app before it removes an entry".
 
 - Listed, the question: "Amplifier is already installed on this PC.", "Select
   Yes to open it now." and "You can also open it from the Start menu:
-  Amplifier Unified."
+  Amplifier."
 - Not listed, the question: "Amplifier is already installed on this PC, but
   setup did not find it in the Start menu." and "Select Yes to add it to the
   Start menu again and start it now."
@@ -5192,7 +5201,7 @@ A browser on the PC that is not signed in gets the sign-in page, or a refusal
 of its ticket. Both name one next step (`browser_entry.next_step`). The step is
 a text of the host, and a text says only what this host knows.
 
-- **The Start menu.** "Open Amplifier from the Start menu: Amplifier Unified.
+- **The Start menu.** "Open Amplifier from the Start menu: Amplifier.
   Amplifier then opens in your browser." Only when all of these hold. This
   host can give a ticket (it has its ticket store); without one it would
   refuse the entry's `open`. The
@@ -5428,6 +5437,30 @@ entry gives no right on the folder that carries it; this work did not measure
 that. Every folder of the path is checked for itself, so an entry that a
 folder of the path inherited is checked there. Do not silently rewrite an
 existing custom root's ACLs.
+
+A volume root is different from a replaceable traversal folder. When its
+ordinary access check refuses only file creation, write-EA, write-attributes
+or DELETE grants, the pin owner can accept those grants only after opening
+and validating an existing first child. That child has the ordinary ownership,
+ACL, reparse, path and volume checks, and is checked again before each later
+root ACL use and before creating anything. It cannot be created to satisfy
+this condition. The root therefore stays nonempty through the foreign-access
+boundary: Windows forbids renaming a volume root, and its reparse and deletion
+operations refuse a nonempty directory. DELETE_CHILD, WRITE_DAC, WRITE_OWNER
+and generic mutation grants remain refused. Naming the drive itself as the
+private root still uses the private rule, without this exception. This does
+not change any Windows ACL or rely on recognizing a particular guest image.
+The Windows rules are documented in
+[FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information),
+[FSCTL_SET_REPARSE_POINT](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4aeefef8-92c3-4abc-af7a-a610caf8a165)
+and [FileDispositionInformation](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/386d9ec5-e0f6-4853-b175-c05be01419e0).
+
+Setup's absent-root confirmation uses those same pins with the actual
+installation root and an observed missing child. The existing parent remains
+a traversal folder; it need not be TokenUser-owned private application storage.
+Its original identity is checked again after the private child is created.
+New application storage still receives explicit TokenUser ownership and its
+protected DACL at creation, regardless of the process's default TokenOwner.
 
 What a pin of this boundary holds (`amplifier_web/windows_files.py`), measured
 on hosted Windows runners (Windows Server 2025), not on Windows 11. A pin is
@@ -5877,7 +5910,7 @@ wording below is checked against the product's actual prompts and outcomes.
   - **ChatGPT Subscription**, **Google Gemini API** and
     **OpenAI Compatible API:** we have not tested this.
 - **Uninstall:** open **Settings > Apps > Installed apps**, find
-  **Amplifier Unified (unsigned preview)**, select **More options (…)**, then
+  **Amplifier**, select **More options (…)**, then
   **Uninstall**, then **Uninstall** again. Amplifier first asks: "Do you also
   want to delete your chats, settings and saved accounts?"
   - **No** uninstalls Amplifier and keeps the folder. Your chats, settings and
@@ -5929,6 +5962,47 @@ passes the selected client tree and inventory digest to the existing online setu
 request. A channel whose installed backend cannot handle that selection is refused
 before installation effects. Shell/headless setup has no native input.
 
+The same Inno composer also accepts complete media: an unchanged, hash-selected
+host ZIP and manifest, an exact native app, and the architecture-matched Microsoft
+Evergreen standalone WebView2 installer. The producer verifies the canonical
+host inventory and the selected prerequisite's Microsoft signature receipt and
+bytes; a complete package requires its exact current shared setup reader. It
+cannot substitute the online WebView2 bootstrapper or acquire software from a
+catalog. Inno checks the included host hash before extracting its interpreter,
+then the shared reader stages and verifies the complete inventory before running
+the existing Windows backend. Inno expands only its own temporary source paths;
+the backend retains all installation directory, ACL, task and ownership checks.
+
+Complete media keeps the saved update channel without resolving it or accepting
+a channel override. Its software selection remains the included host, while
+future ordinary updates still use the person's channel. The native runtime probe
+runs before and after any necessary offline WebView2 installation. The producer
+receipt distinguishes complete media from an online bootstrap; neither receipt
+claims an actual installed result. The offered plan and Windows' locked recheck
+share the same ordering rule: composed selections keep their exact recipe order,
+while complete media compares verified application versions and refuses a
+downgrade. Native compilation, installation, repair and cleanup keep their separate
+results and existing owners; fresh-install evidence does not prove Repair.
+
+Native-only replacement of an initial complete-media installation uses that same
+verified host identity. Its request retains the original complete-installer
+receipt alongside the exact local EXE and legacy delivery; the producer's saved
+build path is never an executable location. Host archive, manifest, source,
+version and target must match the current private installation qualification.
+The existing stage and finish owners verify the native inventory and preserve the
+running host, saved channel and original receipt. No composed provenance is
+manufactured. An existing native release-order floor refuses an unsequenced
+different-native replacement; ordinary full Repair remains a separate operation.
+
+The retained-host Inno producer may explicitly select a different, clean application
+checkout to correct a private candidate without materializing its runtime again.
+It binds the original candidate's runtime archive and input closure, builds only
+the selected application with the ordinary offline build owners, and uses the
+canonical composition and sealing checks before compiling either native wrapper.
+Its receipt keeps producer, application and original runtime sources separate;
+the original outcome and worker evidence remain unchanged. Local recipe metadata
+is unpublished and grants no channel selection or installed qualification.
+
 The installed Windows owner copies the client into `bin/desktop` during its saved
 finish operation and binds its identity in `unified-setup-complete.json`. Existing
 `bin` ownership supplies uninstall and after-exit cleanup. Client preferences,
@@ -5952,3 +6026,18 @@ client replacement currently belongs to Setup/repair; application-only updates d
 not claim to update this separately selected client. General automatic native
 component delivery must use the existing release selection/update owner before
 that all-layers promise can be marked complete.
+
+### Amplifier naming transition
+
+New setup uses **Amplifier** for its window, Start-menu entry and Apps-list name.
+An explicit reinstall replaces the old branded entries through the existing
+receipt-bound shell removal and installation steps. The old registration key is
+an internal ownership identity; keeping it prevents two registrations for one
+installation. An ordinary app update can still update the version or remove an
+older installation using its exact recorded names. A changed shortcut, unrelated
+entry or pending version transaction is preserved. If reinstall stops after
+removal, ordinary setup resumes from that existing removal record. Chats, settings,
+channel choice and user-added files in the old menu folder are not moved or removed.
+
+Certificate and executable-name transitions are separate installed identities;
+this shell-entry change does not rotate certificates or rename a running service.

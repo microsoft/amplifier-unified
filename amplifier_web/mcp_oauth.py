@@ -126,7 +126,7 @@ class Authorization:
         async def callback():
             return await self.sessions[identity]["callback"]
 
-        provider = OAuthClientProvider(row["url"], OAuthClientMetadata(client_name="Amplifier Unified",
+        provider = OAuthClientProvider(row["url"], OAuthClientMetadata(client_name="Amplifier",
             redirect_uris=[redirect_uri], token_endpoint_auth_method="none", application_type="web"),
             storage, redirect_handler=redirect, callback_handler=callback)
         # MCP 2.2 TokenStorage carries OAuthToken but no acquired-at timestamp or
@@ -199,7 +199,7 @@ class Authorization:
                 session["callback"].set_exception(ValueError("The authorization callback is invalid."))
                 raise ValueError("The authorization callback is invalid.")
             session["callback"].set_result(AuthorizationCodeResult(code=code, state=state, iss=issuer))
-        return "Authorization response received. Return to Amplifier Unified to check the connection."
+        return "Authorization response received. Return to Amplifier to check the connection."
 
     async def cancel(self, identity):
         session = self.sessions.get(identity)

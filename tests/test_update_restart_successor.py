@@ -202,17 +202,18 @@ async def test_cold_successor_provenance_keeps_host_responsive_and_cannot_confir
         await runner.cleanup();sock.close();await service.close()
 
 
+@pytest.mark.parametrize('schema', [1, 2])
 @pytest.mark.parametrize('broken', [None, 'unpublished', 'source', 'platform', 'version',
                                    'runtime', 'graph', 'probe', 'changed-delivery', 'replacement'])
 async def test_composed_install_supersedes_old_restart_only_with_exact_public_inputs(
-        tmp_path, monkeypatch, broken):
+        tmp_path, monkeypatch, broken, schema):
     """A normal repair can replace an old complete ZIP with a split release.
 
     Qualification must read that installed version's immutable recipe, even if
     the update channel has advanced, and preserve the original failed attempt.
     """
     from amplifier_web import consumer_updates, release_channels
-    from test_release_channels import recipe
+    from test_release_channels import native_recipe, recipe
 
     service, manager, target, failure, _, _ = successor_manager(tmp_path, monkeypatch)
     platform = 'windows-x86_64'
@@ -220,7 +221,9 @@ async def test_composed_install_supersedes_old_restart_only_with_exact_public_in
         'url': f'{app_updates.SOURCE}/releases/download/v0.0.1/amplifier-unified-0.0.1-{platform}.zip',
         'sha256': '1' * 64, 'manifestSha256': '2' * 64, 'target': platform}
     service.state['updates']['pendingRestart'] = deepcopy(target)
-    selected = {**recipe(__version__), 'revision': REVISION, 'target': platform}
+    selected = {**recipe(__version__), 'revision': REVISION, 'target': platform, 'schemaVersion': schema}
+    if schema == 2:
+        selected['native'] = native_recipe()['native']
     current = release_channels.delivery({'recipe': selected})
     published = deepcopy(selected)
     if broken in {'source', 'platform', 'version'}:
@@ -248,8 +251,9 @@ async def test_composed_install_supersedes_old_restart_only_with_exact_public_in
     def read_public(url):
         reads.append(url)
         assert threading.get_ident() != owner_thread
+        suffix = f'-{selected["sequence"]}' if schema == 2 else ''
         assert url == (f'{app_updates.SOURCE}/releases/download/v{__version__}/'
-                       f'amplifier-release-{__version__}-{platform}.json')
+                       f'amplifier-release-{__version__}-{platform}{suffix}.json')
         if broken == 'unpublished':
             raise OSError('recipe unavailable')
         return json.dumps(published).encode()

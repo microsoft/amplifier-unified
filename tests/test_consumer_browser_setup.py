@@ -57,16 +57,20 @@ def test_https_opens_local_instructions_not_untrusted_https_entry(tmp_path, monk
 
 @pytest.mark.parametrize('no_open', [False, True])
 def test_native_entry_keeps_guide_and_leaves_all_launching_to_app(tmp_path, monkeypatch, no_open):
+    from amplifier_web import consumer_online_setup
+    bound = []
+    monkeypatch.setattr(consumer_online_setup, 'bind_linux_native', lambda home: bound.append(home))
     monkeypatch.setattr(browser.sys, 'platform', 'linux')
     monkeypatch.setenv('DISPLAY', ':8')
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'desktop'))
     guidance = {'guide': str(tmp_path / 'guide.html'), 'trustChanged': False}
     monkeypatch.setattr(browser, 'browser_guidance', lambda value: guidance)
     monkeypatch.setattr(browser, 'open_browser', lambda *_: pytest.fail('native app owns launching'))
-    value = {'ok': True, 'status': 'ready', 'launcher': str(tmp_path / 'bin/amplifier'),
+    value = {'ok': True, 'status': 'ready', 'home': str(tmp_path), 'launcher': str(tmp_path / 'bin/amplifier'),
              'network': {'origin': 'https://localhost:8941'}, 'service': {'ready': True}}
     result = browser.finish(value, no_open=no_open, native_client=True)
     assert result['nativeClient'] is True and result['browserSetup'] == guidance
+    assert bound == [tmp_path]
     assert result['browserTrustVerified'] is False
     assert not (tmp_path / 'desktop').exists()
     assert 'shortcut' not in result and 'browserLaunchRequested' not in result
@@ -372,6 +376,7 @@ def test_shared_bootstrap_routes_exact_selected_request_to_canonical_backend(tmp
     monkeypatch.setattr(operations, 'discover', discover)
     monkeypatch.setattr(operations, 'prepare', prepare_owner)
     monkeypatch.setattr(operations, 'activate', activate)
+    monkeypatch.setattr(backend, 'bind_linux_native', lambda home: None)
     monkeypatch.setattr(windows, 'run', native)
     monkeypatch.delenv('DISPLAY', raising=False); monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
     calls = []

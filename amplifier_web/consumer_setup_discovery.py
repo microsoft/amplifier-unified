@@ -255,7 +255,7 @@ def _definition(raw):
             or set(environment) - _ENVIRONMENT or "AMPLIFIER_SESSION_STATE_HOME" not in environment
             or environment.get("AMPLIFIER_GITHUB_ACCESS", "anonymous") != "anonymous"):
         raise ValueError("The existing service does not preserve an unambiguous data location.")
-    if command and Path(command[0]).name == "amplifier-unified":
+    if command and Path(command[0]).name in {"amplifier", "amplifier-unified"}:
         offset = 1
     elif (len(command) >= 3 and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", Path(command[0]).name)
           and command[1:3] == ["-m", "amplifier_web"]):
@@ -297,7 +297,7 @@ def _bootstrap(command):
     executable = Path(command[0])
     if not executable.is_absolute():
         raise ValueError("The existing launcher has no absolute location.")
-    if executable.name == "amplifier-unified":
+    if executable.name in {"amplifier", "amplifier-unified"}:
         launcher = executable.resolve(strict=True)
         raw, launcher_file = _read_entrypoint(launcher)
         lines = raw.decode("utf-8").splitlines()

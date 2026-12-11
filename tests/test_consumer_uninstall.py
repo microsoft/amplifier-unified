@@ -273,10 +273,16 @@ async def test_closed_request_rejects_arbitrary_paths_or_missing_choice(installe
     assert (root / "bootstrap").is_dir()
 
 
-async def test_keep_data_removal_ordinary_discovery_and_reinstall_remain_stopped(installed, delivery, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True, "prepared-legacy-reinstall"])
+async def test_keep_data_removal_ordinary_discovery_and_reinstall_remain_stopped(installed, delivery, monkeypatch, legacy):
     from amplifier_web import consumer_updates, consumer_setup
     from test_consumer_updates import fake_runner, SOURCE, VERSION, TARGET
     root, value, _ = installed
+    if legacy:
+        value = installation.record(root / "app")
+        old_launcher = root / "bin/amplifier-unified"
+        Path(value["launcher"]).rename(old_launcher)
+        installation._write(root / installation.RECORD, {**value, "launcher": str(old_launcher)})
     preserved = [root / "app/config/server.yaml", root / "app/config/tls/ca.crt", root / "app/config/tls/ca.key"]
     before = {str(path): path.read_bytes() for path in preserved}
     removed = await removal.remove(root, removal.plan(root)["plan"])
@@ -297,12 +303,66 @@ async def test_keep_data_removal_ordinary_discovery_and_reinstall_remain_stopped
     saved = operations.read(root / operations.RECORD)
     assert saved["reinstall"] and not saved["startup"]
     assert saved["repair"]["completedRemoval"]["id"] == removed["operation"]["id"]
+    if legacy == "prepared-legacy-reinstall":
+        # A reinstall already prepared by the earlier app keeps its exact
+        # pending identity. Only a new reinstall chooses the new command name.
+        saved["repair"]["replacement"]["launcher"] = str(old_launcher)
+        installation._write(root / operations.RECORD, saved)
     result = await operations.activate(prepared["operation"])
     assert result["status"] == "installed", result
     assert result["service"] == {"requested": False, "registered": False, "ready": False}
     assert installation.record(root / "app")["root"] == str(root)
+    expected = "amplifier-unified" if legacy == "prepared-legacy-reinstall" else "amplifier"
+    assert installation.record(root / "app")["launcher"] == str(root / "bin" / expected)
+    assert sorted(path.name for path in (root / "bin").iterdir()) == [expected]
     assert {name: Path(name).read_bytes() for name in before} == before
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("moment", ["before-prepare", "before-activate"])
+@pytest.mark.parametrize("collision", ["file", "directory", "symlink"])
+async def test_legacy_reinstall_keeps_a_collision_at_the_new_launcher_name(
+        installed, delivery, monkeypatch, moment, collision):
+    from amplifier_web import consumer_updates
+    from test_consumer_updates import fake_runner, SOURCE, VERSION, TARGET
+    root, _, _ = installed
+    value = installation.record(root / "app")
+    legacy = root / "bin/amplifier-unified"
+    Path(value["launcher"]).rename(legacy)
+    installation._write(root / installation.RECORD, {**value, "launcher": str(legacy)})
+    await removal.remove(root, removal.plan(root)["plan"])
+    before = (root / installation.RECORD).read_bytes()
+    found = await operations.discover(root)
+    runner, _ = fake_runner(delivery[2])
+    qualify_runtime = consumer_updates.qualify_runtime
+    async def qualify(runtime, *, run=None):
+        return await qualify_runtime(runtime, run=runner)
+    monkeypatch.setattr(consumer_updates, "qualify_runtime", qualify)
+    launcher = root / "bin/amplifier"
+    def add_collision():
+        if collision == "directory":
+            launcher.mkdir()
+            (launcher / "kept").write_bytes(b"foreign")
+        elif collision == "symlink":
+            target = root / "foreign-launcher"
+            target.write_bytes(b"foreign")
+            launcher.symlink_to(target)
+        else:
+            launcher.write_bytes(b"foreign")
+    if moment == "before-prepare":
+        add_collision()
+    result = await operations.prepare({"schemaVersion": 1, "action": "prepare", "archive": str(delivery[0]),
+        "destination": str(root), "delivery": delivery[1], "revision": SOURCE, "version": VERSION,
+        "target": TARGET, "selection": found["selection"]})
+    if moment == "before-activate":
+        assert result["status"] == "prepared", result
+        add_collision()
+        result = await operations.activate(result["operation"])
+    assert result["status"] in {"failed", "unknown"}, result
+    assert not (root / "bootstrap").exists() and not legacy.exists()
+    assert (root / installation.RECORD).read_bytes() == before
+    assert ((launcher / "kept") if collision == "directory" else launcher).read_bytes() == b"foreign"
+    assert launcher.is_symlink() == (collision == "symlink")
 
 
 @pytest.mark.parametrize("changed", ["service", "record", "marker", "program", "binding", "pointer"])

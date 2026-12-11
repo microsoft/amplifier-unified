@@ -62,31 +62,59 @@ async def test_setup_installs_exact_payload_and_keeps_identity_on_repeat(tmp_pat
     assert repeated == {**installed, "status": "current"}
     assert (root / "app/config/tls/ca.crt").read_bytes() == original
     assert setup.baseline_qualification(root / "app")["consumerBundle"] == delivery[1]
-    assert '"$@"' in (root / "bin/amplifier-unified").read_text()
-    assert "-B -I -m amplifier_web.consumer_installation" in (root / "bin/amplifier-unified").read_text()
+    assert '"$@"' in (root / "bin/amplifier").read_text()
+    assert "-B -I -m amplifier_web.consumer_installation" in (root / "bin/amplifier").read_text()
+    assert not (root / "bin/amplifier-unified").exists()
 
 
-async def test_incomplete_setup_resumes_same_verified_payload(tmp_path, delivery):
+async def test_existing_legacy_launcher_stays_exact_on_repeat_setup(tmp_path, delivery):
+    runner, calls = fake_runner(delivery[2])
+    root, _ = await install(tmp_path, delivery, run=runner)
+    value = setup.record(root / "app")
+    legacy = root / "bin/amplifier-unified"
+    Path(value["launcher"]).rename(legacy)
+    value["launcher"] = str(legacy)
+    setup._write(root / setup.RECORD, value)
+    before = (root / setup.RECORD).read_bytes(), legacy.read_bytes()
+    _, result = await install(tmp_path, delivery, run=runner)
+    assert result["status"] == "current" and result["launcher"] == str(legacy)
+    assert setup.record(root / "app") == value
+    assert ((root / setup.RECORD).read_bytes(), legacy.read_bytes()) == before
+    assert len(calls) == 2 and not (root / "bin/amplifier").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_incomplete_setup_resumes_same_verified_payload(tmp_path, delivery, legacy):
     failed, _ = fake_runner(delivery[2], bad_probe=True)
     with pytest.raises(ValueError, match="probe"):
         await install(tmp_path, delivery, run=failed)
     root = tmp_path / "Amplifier Host"
     assert json.loads((root / setup.RECORD).read_bytes())["phase"] == "preparing"
-    assert not (root / "bin/amplifier-unified").exists()
+    assert not (root / "bin/amplifier").exists()
+    if legacy:
+        saved = setup._read(root / setup.RECORD)
+        setup._write(root / setup.RECORD, {**saved, "launcher": str(root / "bin/amplifier-unified")})
     # Once the original failed operation is known terminal, setup resumes the
     # captured payload. It needs neither another download nor a package index.
     delivery[0].unlink()
     _, result = await install(tmp_path, delivery)
     assert result["status"] == "installed"
+    chosen = "amplifier-unified" if legacy else "amplifier"
+    assert result["launcher"] == str(root / "bin" / chosen)
+    assert sorted(path.name for path in (root / "bin").iterdir()) == [chosen]
 
 
-@pytest.mark.parametrize("changed", ["binding", "launcher", "bootstrap", "payload", "qualification"])
+@pytest.mark.parametrize("changed", ["binding", "launcher", "launcher-location", "launcher-type", "bootstrap", "payload", "qualification"])
 async def test_changed_installation_cannot_claim_original_launcher(tmp_path, delivery, changed):
     root, _ = await install(tmp_path, delivery)
     if changed == "binding":
         setup._write(root / "app" / setup.BINDING, {"schemaVersion": 1, "root": str(tmp_path)})
     elif changed == "launcher":
-        (root / "bin/amplifier-unified").write_text("#!/bin/sh\nexit 0\n")
+        (root / "bin/amplifier").write_text("#!/bin/sh\nexit 0\n")
+    elif changed in {"launcher-location", "launcher-type"}:
+        value = setup._read(root / setup.RECORD)
+        launcher = str(root / "amplifier") if changed == "launcher-location" else [value["launcher"]]
+        setup._write(root / setup.RECORD, {**value, "launcher": launcher})
     elif changed == "bootstrap":
         next((root / "bootstrap").rglob("METADATA")).write_text("Name: amplifier-unified\nVersion: 0.0.1\n")
     elif changed == "payload":

@@ -253,7 +253,7 @@ ACTION_DEFINITIONS = {
     "updates.diagnostics": ("Collect a sanitized update support report, including source provenance, without credentials, chat content or private paths.", schema()),
     "updates.safeResume": ("Queue new work, let active tasks save and yield, then resume after the prepared app and its included components are ready.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["hostInstanceId","revision","generation","attemptId"])),
     "updates.forceRestart": ("Explicitly confirm interrupting active work to restart into one staged qualified app. Saved history and unresolved checkout fences remain; no work is replayed.", schema({"confirm":{"enum":[True]},"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(200)}, ["confirm","hostInstanceId","revision","generation","attemptId"])),
-    "updates.install": ("Stage and validate available application or ecosystem updates; activate when idle. Application updates restart the host.", schema()),
+    "updates.install": ("Update this installation's application, components and installed desktop app through their existing owners. The application restarts when ready; a prepared desktop update finishes when its app reopens.", schema()),
     "updates.reconcileManualHandoff": ("Verify an already completed manual Windows app handoff against the exact retained pre-effect refusal and the actual installed official wheel, owner, launcher, dependencies and pinned listener. Does not install, restart or promote. Preserves existing whole-sequence Install intent. Read updates.manualHandoffResults for the durable result; never replay an unknown request.", schema({"hostInstanceId":string(200),"revision":string(40),"generation":string(32),"attemptId":string(32)}, ["hostInstanceId","revision","generation","attemptId"])),
     "settings.update": ("Change installation-owner preferences, voice, workspace or update defaults. suggestedMessages is a synced boolean, submitted alone; expectedSuggestedMessagesRevision protects a captured choice. Update checks support intervalHours 1, 4, 8 or 24.", schema({"patch": {"type": "object", "properties": {"suggestedMessages": {"type": "boolean"}}}, "expectedSuggestedMessagesRevision": {"type": "integer", "minimum": 0}}, ["patch"])),
     "state.export": ("Export app state and attached device views", schema()),
@@ -628,7 +628,7 @@ class AppService:
             "releaseNoticeStartVersion": __version__,
             "updates": {"initialPreparation": True},
             "settings": {"preferredVoice": "gpt-live-1", "fallbackVoice": "gpt-realtime-2.1", "bundle": "work", "workspace": self.default_workspace},
-            "theme": {"name": "Amplifier Unified", "css": self.default_theme()},
+            "theme": {"name": "Amplifier", "css": self.default_theme()},
             "view": {"setupJourney":"welcome", "mode": "chat", "panel": None, "draft": "", "scheme": "system", "layout": "balanced"},
             "voice": {"status": "disconnected"}, "runtime": {"available": runtime is not None}, "devices": {}, "events": [],
         }
@@ -872,7 +872,7 @@ class AppService:
             path = Path(__file__).parent / "static" / name
             if path.exists():
                 return path.read_text()
-        return "/* Amplifier Unified uses the app's bundled default styling. */"
+        return "/* Amplifier uses the app's bundled default styling. */"
 
     def _refresh_shared_preferences(self):
         from collections import OrderedDict
@@ -2438,6 +2438,9 @@ class AppService:
             from .registered_test_runners import dispatch as test_runner_dispatch
             return await test_runner_dispatch(self, action, args, configuration_authority)
         if action in TEST_CAPACITY_ACTIONS:
+            if action.startswith('testing.sandbox.'):
+                from .test_environment_setup import sandbox_dispatch
+                return await sandbox_dispatch(self, action, args, configuration_authority)
             from .test_capacity_settings import dispatch as test_capacity_dispatch
             return await test_capacity_dispatch(self, action, args, configuration_authority)
         if action in TEST_EXECUTION_ACTIONS:
@@ -2723,7 +2726,7 @@ class AppService:
         if action.startswith('terminal.'):
             manager = getattr(self, 'terminal_setup', None)
             if manager is None:
-                raise AppError('Terminal setup is available through the running Unified service.', 503)
+                raise AppError('Terminal setup is available through the running Amplifier service.', 503)
             try:
                 return await manager.perform(action, args, command_id)
             except (ValueError, OSError, TimeoutError) as exc:

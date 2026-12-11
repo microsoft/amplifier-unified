@@ -78,9 +78,12 @@ def verify_payload(wheel, distribution, prefix, scripts, *, read_bytes, sha256=N
         entries.optionxform = str
         entries.read_string(archive.read(info + '/entry_points.txt').decode('utf-8'))
         _require(entries.sections() == ['console_scripts'])
-        _require(dict(entries['console_scripts']) == {
-            'amplifier-unified': 'amplifier_web.cli:main',
-            'amplifier-unified-status': 'amplifier_web.status_protocol.cli:main'})
+        # The immutable original wheel owns its entry names. Recognize the
+        # old published form for retained installs, never both global commands.
+        _require(dict(entries['console_scripts']) in [
+            {command: 'amplifier_web.cli:main',
+             'amplifier-unified-status': 'amplifier_web.status_protocol.cli:main'}
+            for command in ('amplifier', 'amplifier-unified')])
         launchers = {os.path.relpath(scripts / (name + '.exe'), root).replace(os.sep, '/'):
                      scripts / (name + '.exe') for name in entries['console_scripts']}
         _require(set(launchers) <= set(installed_rows))

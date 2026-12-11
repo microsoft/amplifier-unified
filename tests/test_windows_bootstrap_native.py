@@ -319,7 +319,8 @@ def test_maintenance_start_reuses_the_installed_entry_observation():
     source = (SCRIPTS / 'windows_bootstrap_native.cs').read_text()
     listed = source[source.index('internal static bool Listed('):source.index('static int OpenInstalled(')]
     assert 'return receipt!=null && Text(receipt,"status")=="installed" &&' in listed
-    assert 'File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk"));' in listed
+    assert 'File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier.lnk")) ||' in listed
+    assert 'File.Exists(Path.Combine(Text(receipt,"folder"),"Amplifier Unified.lnk")))' in listed
     assert 'catch(Exception) { return false; }' in listed
     assert source.count('Listed(root)') == 2
     native = (ROOT / 'tests/windows/native_setup.Tests.cs').read_text()

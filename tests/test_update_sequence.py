@@ -93,6 +93,24 @@ async def test_manual_install_intent_survives_app_staging(manager,monkeypatch):
     assert restored.service.state['updates']['sequence']['install'] is True
 
 
+async def test_ordinary_update_applies_already_prepared_idle_application(manager, monkeypatch):
+    import time
+    from unittest.mock import AsyncMock
+    state = manager.service.state['updates']
+    state.update(pendingApp={'revision': 'a' * 40, 'generation': 'b' * 32, 'attemptId': 'c' * 32},
+                 phase='app-staged', pendingAppCheckAt=time.time(),
+                 sequence={'stage': 'application', 'install': False})
+    stage = AsyncMock(side_effect=AssertionError('A prepared update must not be prepared again'))
+    activate = AsyncMock()
+    monkeypatch.setattr(app_updates, 'stage', stage)
+    monkeypatch.setattr(app_updates, 'activate', activate)
+    await manager.command('install', command_id='one-update')
+    activate.assert_awaited_once_with(manager)
+    stage.assert_not_awaited()
+    assert state['pendingApp']['updateIntent'] == {'id': 'one-update', 'scope': 'whole'}
+    assert state['sequence']['install'] and not state.get('nativeUpdate')
+
+
 @pytest.mark.parametrize('install',[False,True])
 @pytest.mark.parametrize('tier',['included','other'])
 async def test_after_activation_tick_checks_next_tier_without_waiting_for_interval(manager,monkeypatch,install,tier):

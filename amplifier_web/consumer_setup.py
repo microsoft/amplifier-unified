@@ -183,15 +183,24 @@ async def observe_installed(root):
     the ordinary service identity and authenticated health reader; a saved
     registration alone never establishes that this installation is ready.
     """
-    from . import consumer_installation as setup, deployment, deployment_service as services, tls
-    from .installation_health import status, started_identity
+    from . import consumer_installation as setup
     root = setup._root(root)
     home = setup.installation_home(root)
     value = setup.installed_target(home)["record"]
+    return await _observe_installed(root, home, value)
+
+
+async def _observe_installed(root, home, value):
+    """Observe after this invocation's launcher/payload admission, without repeating it."""
+    from . import consumer_installation as setup, deployment_service as services
+    from .installation_health import status, started_identity
+    if setup.record(home) != value:
+        raise ValueError("The installation changed while its status was being read. Check again.")
     baseline = {"version": value["version"], "revision": value["revision"]}
     selected = started_identity(home, baseline)
     registered = await asyncio.to_thread(services.managed, home)
-    health = await status(home, wait=10)
+    # Read current state; explicit Start/Restart owns the readiness wait.
+    health = await status(home, wait=0)
     ready = (registered is True and health.get("ok") is True
              and started_identity(home, baseline) == selected)
     from .consumer_network import existing_network

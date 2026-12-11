@@ -49,7 +49,7 @@ candidate="$(mktemp -d "$root/versions/client-__VERSION__-XXXXXXXX")"
 echo '2/4 Installing the prebuilt terminal client…'
 "$uv" --no-config pip install --python "$candidate/bin/python" --no-sources --only-binary :all: \
   --index-url https://pypi.org/simple "$work/__WHEEL_NAME__"
-echo '3/4 Connecting to your Unified service…'
+echo '3/4 Connecting to your Amplifier service…'
 "$candidate/bin/python" "$work/install.py" "$work/profile.json" "$root" "$candidate"
 echo '4/4 Ready. Run the terminal command shown above whenever you want to return.'
 echo 'Your conversations and tools continue running on the connected service.'

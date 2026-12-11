@@ -123,7 +123,7 @@ def test_append_confirms_payloads_before_recipe_and_retry_is_read_only(publicati
 
 
 @pytest.mark.parametrize('name', ['amplifier-runtime-1.0.0-linux-x86_64.zip', 'composed.manifest.json',
-                                  'amplifier-release-1.0.0-linux-x86_64.json'])
+                                  'amplifier-release-1.0.0-linux-x86_64-1.json'])
 def test_uncertain_upload_retry_confirms_saved_original_without_overwrite(publication, name):
     c = publication; c.fail[0] = name
     with pytest.raises(RuntimeError, match='Uncertain'):
@@ -245,6 +245,7 @@ def refresh_composition(c):
         runtime_url=asset(c.runtime)['url'], manifest_url=composition.RELEASE_URL + 'v1.0.0/composed.manifest.json',
         runtime_input_sha256=value['composition']['inputSha256'], sequence=2)
     c.recipe_receipt.write_text(json.dumps(c.receipt))
+    c.recipe_path = Path(c.receipt['recipe']['path'])
     c.recipe = json.loads(c.recipe_path.read_bytes())
 
 
@@ -354,6 +355,74 @@ def original_bootstrap(c, tmp_path):
     receipt = bootstrap.build(path, version='1.0.0', source='a' * 40, root=c.root)
     selected = tmp_path / 'bootstrap-result.json'; selected.write_text(json.dumps(receipt))
     return path, selected
+
+
+def complete_native(c, tmp_path):
+    common, bootstrap_receipt = original_bootstrap(c, tmp_path)
+    from test_composed_release_producer import native_inputs
+    executable, receipt_path, receipt = native_inputs(c.dist, Path(c.receipt['manifest']['path']))
+    receipt.update(source='a' * 40, bootstrapSha256=publisher.sha(common))
+    if c.recipe['target'].startswith('linux-'):
+        original = executable
+        executable = original.with_suffix('.deb')
+        original.rename(executable)
+        receipt.update(kind='ubuntu-complete-installer', installsNativeClient=True,
+                       installsApplication=False, changesUserData=False,
+                       python={'target': bootstrap.TARGETS[c.recipe['target']],
+                               'archive_sha256': bootstrap.python_asset(c.recipe['target'], root=c.root)['sha256']})
+        receipt['desktop'].update(entrypoint='/usr/bin/amplifier-desktop', sha256='f' * 64, depends='python3')
+    receipt_path.write_text(json.dumps(receipt))
+    host = {'version': c.recipe['version'], 'source': c.recipe['revision'], 'target': c.recipe['target']}
+    c.recipe['native'] = packaging.native_installer(executable, receipt_path, asset(executable)['url'],
+                                                  host, c.recipe['manifest']['sha256'])
+    c.recipe_path.write_text(json.dumps(c.recipe))
+    c.receipt['recipe'] = packaging.file_receipt(c.recipe_path)
+    c.recipe_receipt.write_text(json.dumps(c.receipt))
+    return executable, receipt_path, bootstrap_receipt
+
+
+@pytest.mark.parametrize('publication', ['windows-x86_64', 'linux-aarch64'], indirect=True)
+def test_native_recipe_uploads_verified_final_installer_before_recipe(publication, tmp_path):
+    c = publication
+    executable, receipt, bootstrap_receipt = complete_native(c, tmp_path)
+    result = publish(c, bootstrap_receipt=bootstrap_receipt, installer_receipts=[receipt])
+    assert c.uploads.index(executable.name) < c.uploads.index(c.recipe_path.name)
+    assert not result['installerQualified'] and not result['channelPromoted']
+    c.uploads.clear()
+    assert publish(c)['uploaded'] == []  # Exact existing public installer is reusable.
+
+
+@pytest.mark.parametrize('publication', ['windows-x86_64', 'linux-aarch64'], indirect=True)
+@pytest.mark.parametrize('damage', ['unpublished', 'different-public', 'changed-host', 'changed-native'])
+def test_native_recipe_cannot_publish_without_its_exact_installer(publication, tmp_path, damage):
+    c = publication
+    executable, receipt, bootstrap_receipt = complete_native(c, tmp_path)
+    options = {}
+    if damage == 'different-public':
+        c.public['v1.0.0'][executable.name] = b'changed public installer'
+    elif damage in {'changed-host', 'changed-native'}:
+        value = json.loads(receipt.read_bytes())
+        value['host' if damage == 'changed-host' else 'desktop']['source'] = 'e' * 40
+        receipt.write_text(json.dumps(value))
+        options = {'bootstrap_receipt': bootstrap_receipt, 'installer_receipts': [receipt]}
+    with pytest.raises(ValueError):
+        publish(c, **options)
+    assert not c.uploads
+
+
+@pytest.mark.parametrize('publication', ['windows-x86_64'], indirect=True)
+def test_unconfirmed_native_upload_keeps_recipe_private_and_retry_reuses_original(publication, tmp_path):
+    c = publication
+    executable, receipt, bootstrap_receipt = complete_native(c, tmp_path)
+    c.fail[0] = executable.name
+    options = {'bootstrap_receipt': bootstrap_receipt, 'installer_receipts': [receipt]}
+    with pytest.raises(RuntimeError, match='Uncertain'):
+        publish(c, **options)
+    assert c.recipe_path.name not in c.public['v1.0.0']
+    c.fail[0] = None
+    publish(c, **options)
+    assert c.uploads.count(executable.name) == 1
+    assert c.uploads[-1] == c.recipe_path.name
 
 
 @pytest.mark.parametrize('producer_ending,publisher_ending', [(b'\n', b'\r\n'), (b'\r\n', b'\n')])

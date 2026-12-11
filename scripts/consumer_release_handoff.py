@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from amplifier_web.consumer_bundles import MAX_MANIFEST_BYTES, _object
+from consumer_desktop_inputs import selected_signed_host
 
 UNIFIED = 'microsoft/amplifier-unified'
 MAC = 'microsoft/amplifier-client-macos'
@@ -410,59 +411,6 @@ def application(value, *, dist, work, github, evidence=None):
     proof['version'] = version
     return proof
 
-
-
-def selected_signed_host(folder: Path, *, target: str, source: str, producer_source: str,
-                         producer_run: str, original_run: str) -> dict:
-    """Use the original signed ZIP, never sign or reseal an inventoried payload.
-
-    The caller verifies the producer run through GitHub before downloading. This
-    binds that run's finite receipt to its original inputs and actual bytes; the
-    canonical bundle verifier still checks the complete payload at composition.
-    """
-    if (target not in {"darwin-aarch64", "darwin-x86_64"}
-            or not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (source, producer_source))
-            or not all(re.fullmatch(r"[0-9]+", value) for value in (producer_run, original_run))):
-        raise ValueError("Select the exact signed producer and original host build.")
-    receipt = json.loads((folder / "SIGNED-HOST-INFO.json").read_bytes())
-    version = receipt.get("version", "")
-    original = receipt.get("original_inputs", {})
-    signing = receipt.get("signing", {})
-    qualification = receipt.get("qualification", {})
-    if (receipt.get("schema_version") != 1 or receipt.get("product") != "amplifier-unified"
-            or receipt.get("source") != source or receipt.get("target") != target
-            or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version)
-            or receipt.get("producer") != {"repository": "microsoft/amplifier-client-macos",
-                                           "revision": producer_source, "run_id": producer_run}
-            or original.get("repository") != "microsoft/amplifier-unified"
-            or original.get("source") != source or original.get("run_id") != original_run
-            or signing.get("kind") != "DeveloperID"
-            or any(signing.get(key) is not True for key in
-                   ("nativeSignaturesVerified", "notarized", "archiveUnchanged"))
-            or qualification.get("firstChatNetworkBlocked") is not True):
-        raise ValueError("The signed host receipt differs from its selected, qualified producer.")
-    chosen = {}
-    for key, suffix in (("archive", ".zip"), ("manifest", ".manifest.json")):
-        item = receipt.get(key, {})
-        name = f"amplifier-unified-{version}-{target}{suffix}"
-        checksum = item.get("sha256", "")
-        path = folder / "archive" / name
-        if (item.get("name") != name or not isinstance(checksum, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", checksum)
-                or path.is_symlink() or not path.is_file()):
-            raise ValueError("The signed host's original asset is missing or substituted.")
-        with path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
-                raise ValueError("The signed host's original asset bytes changed.")
-        chosen[key] = (path, checksum)
-    manifest = json.loads(chosen["manifest"][0].read_bytes())
-    if any(manifest.get(key) != receipt[key] for key in ("product", "version", "source", "target")):
-        raise ValueError("The signed manifest differs from its selected host.")
-    if receipt["archive"].get("bytes") != chosen["archive"][0].stat().st_size:
-        raise ValueError("The signed host archive size changed.")
-    return {"version": version, "revision": source, "target": target,
-            "archive": str(chosen["archive"][0].resolve()), "sha256": chosen["archive"][1],
-            "manifestSha256": chosen["manifest"][1], "signedProducer": receipt["producer"]}
 
 
 def original_mac_setup_files(folder, *, version, target):

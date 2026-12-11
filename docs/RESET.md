@@ -26,15 +26,21 @@ the script, follow [script installation and repair](DEPLOYMENT.md#script-install
 If your installed command still works on macOS or Linux, you can also run:
 
 ```sh
-amplifier-unified repair
+amplifier repair
 ```
 
 Confirm the verified repair plan when asked. This uses your saved update channel
 and keeps an already stopped installation stopped. For a custom data folder,
 put `--data-dir /path/to/your/data` before `repair`.
 
-The older `amplifier-unified reset` command remains available for
-[Advanced recovery](DEPLOYMENT.md#advanced-repair).
+An older installation may still use `amplifier-unified`; use its existing command
+until you reinstall. The advanced `amplifier reset` command is only for uv-based
+script installations. It recognizes an exact older `amplifier-unified` entry and
+never replaces another program's `amplifier` command. If repair fails, it restores
+the original owned commands and data; a command changed by another installation
+is kept for you to resolve. See [Advanced recovery](DEPLOYMENT.md#advanced-repair).
+Installations made by the full installer use the installer's **Repair**, including
+on managed computers where direct Python package downloads are unavailable.
 
 ## Reset everyday preferences
 
@@ -91,17 +97,17 @@ Linux, including WSL. Installed removal/reinstall acceptance is still pending;
 this is not a claim that every published installer offers these commands. An
 older script installation without a consumer binding is refused.
 
-Use the installed `amplifier-unified` command under the account that installed it,
+Use the installed `amplifier` command under the account that installed it,
 without `sudo`. Review the exact paths first:
 
 ```sh
-amplifier-unified uninstall --plan --json
+amplifier uninstall --plan --json
 ```
 
 To remove this account's host program and service while keeping data, run:
 
 ```sh
-amplifier-unified uninstall
+amplifier uninstall
 ```
 
 Confirm when asked. For a custom data folder, put `--data-dir /path/to/your/data`
@@ -112,7 +118,7 @@ If you also want to delete the listed local app database and session settings,
 use this alternative **instead of** the command above:
 
 ```sh
-amplifier-unified uninstall --delete-data
+amplifier uninstall --delete-data
 ```
 
 Review its paths and separate confirmation. This is not deletion of all Amplifier

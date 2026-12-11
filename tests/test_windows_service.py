@@ -2300,7 +2300,8 @@ def test_launch_roots_are_public_paths_not_arbitrary_environment():
             spec(launch_roots=roots)
 
 
-@pytest.mark.parametrize("change", [None, "foreign-pid", "starting", "two-instances", "wrong-python"])
+@pytest.mark.parametrize("change", [None, "legacy-entry", "missing-entry", "corrupt-entry",
+                                   "foreign-pid", "starting", "two-instances", "wrong-python"])
 def test_background_target_discovery_uses_exact_owned_task_not_uv_global_state(tmp_path, monkeypatch, change):
     from pathlib import Path
     from amplifier_web import application_generations, windows_files, windows_task_runtime
@@ -2311,6 +2312,12 @@ def test_background_target_discovery_uses_exact_owned_task_not_uv_global_state(t
     python.write_bytes(b"test interpreter")
     other = prefix / "Scripts/other.exe"
     other.write_bytes(b"other")
+    launcher = prefix / ("Scripts/amplifier-unified.exe" if change == "legacy-entry"
+                         else "Scripts/amplifier.exe")
+    if change != "missing-entry":
+        launcher.write_bytes(b"not executable" if change == "corrupt-entry" else b"MZ launcher")
+    if change == "corrupt-entry":
+        (prefix / "Scripts/amplifier-unified.exe").write_bytes(b"MZ old launcher")
     value = spec(supervised=True)
     # Native path/type/private checks are tested independently; this portable
     # seam isolates actual task/host binding and never grants restart capability.
@@ -2328,14 +2335,19 @@ def test_background_target_discovery_uses_exact_owned_task_not_uv_global_state(t
     @contextmanager
     def directory(path, **kwargs):
         seen.append((path, kwargs))
-        yield SimpleNamespace(read_private=lambda name, limit: b"MZ launcher")
+        yield SimpleNamespace(read_private=lambda name, limit: (path / name).read_bytes())
     monkeypatch.setattr(windows_files, "directory", directory)
     monkeypatch.setattr(application_generations, "bootstrap_identity",
                         lambda path: {"prefix": str(path), "digest": "0" * 64})
-    if change is None:
-        assert service.installed_target(value.data_dir) == (prefix, prefix / "Scripts/amplifier-unified.exe")
+    if change in (None, "legacy-entry"):
+        assert service.installed_target(value.data_dir) == (prefix, launcher)
         assert len(seen) == 2
         assert service.SUPERVISED_UPDATES_QUALIFIED is False
+    elif change in ("missing-entry", "corrupt-entry"):
+        expected = FileNotFoundError if change == "missing-entry" else service.WindowsServiceError
+        with pytest.raises(expected):
+            service.installed_target(value.data_dir)
+        assert len(seen) == 2
     else:
         with pytest.raises(service.WindowsServiceError):
             service.installed_target(value.data_dir)

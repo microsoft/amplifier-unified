@@ -15,7 +15,7 @@ import aiohttp
 class SessionClientError(Exception):
     def __init__(self, status, payload):
         self.status, self.payload = status, payload
-        super().__init__(payload.get("error", f"Unified returned HTTP {status}"))
+        super().__init__(payload.get("error", f"Amplifier returned HTTP {status}"))
 
 
 async def _lines(content):

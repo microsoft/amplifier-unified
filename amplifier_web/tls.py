@@ -12,6 +12,10 @@ from urllib.parse import urlsplit
 from .deployment import canonical_host, resolve_path, save_server_config, write_file
 
 _WINDOWS = os.name == "nt"
+LOCAL_CA_NAME = "Amplifier Local CA"
+# Existing roots keep their identity and trust. Only newly created roots use
+# the current name; readers recognize the exact earlier single-CN shape too.
+LOCAL_CA_NAMES = (LOCAL_CA_NAME, "Amplifier Unified Local CA")
 
 
 def tls_dir(data_dir: Path) -> Path:
@@ -68,7 +72,7 @@ def setup_local_ca(data_dir: Path, config: dict, *, force: bool = False,
     created_ca = not ca_cert.exists() or not ca_key.exists()
     if created_ca:
         key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, LOCAL_CA_NAME)])
         builder = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + timedelta(days=3650))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
@@ -218,7 +222,7 @@ def certificate_checks(data_dir: Path, config: dict) -> list[dict]:
     now = datetime.now(UTC)
     app_owned = (config['tls']['cert'] == 'config/tls/leaf.crt'
                  and config['tls']['key'] == 'config/tls/leaf.key')
-    repair = ('Run amplifier-unified setup-tls force to renew the leaf while preserving the CA, then restart the service.'
+    repair = ('Run amplifier setup-tls force to renew the leaf while preserving the CA, then restart the service.'
               if app_owned else 'Replace the supplied certificate/chain with your certificate issuer, then restart the service.')
     checks = []
 

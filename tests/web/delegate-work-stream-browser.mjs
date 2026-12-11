@@ -422,6 +422,12 @@ async function checkReadingAnchor(page,operation) {
   }
 }
 async function enterStreamConversation(page,expectedSessionId,stage) {
+  // Let the initial Home read finish before this fixture changes its scope.
+  // Client attachment alone does not mean the shell baseline was accepted.
+  await page.waitForFunction(()=>{
+    const raw=document.documentElement.getAttribute('data-amplifier-shell-diagnostics');
+    return raw&&JSON.parse(raw).resourceRevisions?.acceptedEnvelopes>0;
+  });
   // Keep the shared Home-to-chat setup and desktop pinned preference intact.
   await showFixtureConversation(page);
   const selected=await page.evaluate(()=>window.amplifier.getState().selectedSessionId);

@@ -10,6 +10,127 @@ qualified by this implementation.
 
 ## Shared interface
 
+### Sandbox provider
+
+The same environment actions and resource ledger can use the included Sandbox
+Computer library or an explicitly configured managed installation. This provider
+is separate from Docker and Incus: existing resources retain their original
+instance, owner, baseline and configuration. It calls the installed public Python library in the existing
+isolated helper, not engine commands or MCP, and adds no manager, scheduler or
+registry. Passive setup/readiness reads do not initialize the library, probe an
+engine, prepare an image or create a guest.
+
+The application dependency lock and native runtime composition select and include
+the library during installation or explicit Repair, including the offline
+dependency closure. Ordinary startup, status reads and first use do not fetch or
+prepare it. Missing or incompatible software calls for Repair. Package installation
+does not establish engine access or baseline readiness. In Testing settings,
+**Set up Sandbox** reuses an available prepared image or prepares the fixed
+Ubuntu command image through Sandbox's public `source_onboard` owner. This
+explicit action can download verified official media and the fixed offline
+preparation seed into the library's private state directory. It uses a compatible
+installed or included engine set; it does not install engines, change host
+permissions, start a guest or call a model. Missing virtualization access or
+other prerequisites remain visible instead of triggering system changes.
+
+`testing.sandbox.read` stays passive. `testing.sandbox.check` explicitly inventories
+engines and existing images without downloading. `testing.sandbox.setup` owns
+preparation in the existing setup record and lock. If its result is interrupted,
+**Continue setup** sends that same request again and observes the original source
+operation. A pending import uses the library's reconciliation without repeating
+the import. If the source owner confirms that no import was admitted in the same
+original private registry, its ordinary operation can finish preparation using
+the same ID and verified cached inputs. An interrupted initial availability
+check can also continue before its first preparation. Missing or replaced state,
+conflicting receipts and ambiguous imports remain unresolved; they are never
+treated as proof that nothing happened. The original state directory, source
+operation and included engine prefix stay bound across application updates.
+Confirmed preparation refreshes the existing image chooser; it does not claim a
+booted or ready guest. **Use this image** is the separate explicit selection for
+future work. Docker/Incus selections and existing environments remain unchanged.
+On Windows the same setup action only checks the existing desktop capability;
+it does not download Ubuntu or create a desktop.
+
+An operator can also provide an authorized prepared baseline and its existing
+private state directory. The existing private `test-environments.json` selects
+`backend: "sandbox"`, `enabled`, and a `sandbox` object containing `stateRoot`,
+`baselineId`, `baselineRevision`, `name`, `location`, `retention`, `network`, and
+`profile`. The labels name the environment and the local computer; they do not
+select a remote transport. Omitting `installationId` and `commit` uses the included
+library. Supplying both retains the existing independently managed Smart Tool
+selection and its exact interpreter; introducing the included package never
+retargets that selection.
+
+An included-library configuration retains its supported public API family, not an
+app Python path. The current compatible app manages the same instance after an
+update, including stopped instances. The selected 0.21 patch family uses the same
+adapter contract; exact package source remains dependency provenance. Sandbox's
+[public reader](https://github.com/bkrabach/amplifier-smart-tool-sandbox/blob/431ee28417e9aa50a54bb676e1d53cc7ebb8ddb5/docs/maintenance.md#private-state-compatibility)
+owns registry compatibility and refuses unknown state. No old app
+generation is retained merely because it created an environment. Instance,
+operation, owner, baseline, generation and unresolved-outcome checks remain in
+force; a software update does not authorize recreation or replay. Explicit managed
+tool installations retain their existing removal guards. Initial platform support
+is the existing POSIX helper boundary; native Windows integration and remote
+routing need their own qualification. No lazy bootstrap is provided.
+
+Native Windows uses the same task resource and request owners with the included
+library's disposable desktop API. Its configuration names
+`kind: "windows-desktop"`, `stateRoot`, `memoryMb`, `name`, `location`,
+`retention: "destroy"`, `network: "none"` and `profile: "installer"`.
+It has no prepared baseline or generation and shares no folders, clipboard or
+credentials. An explicit check reports the native client and edition; it cannot
+claim that the Windows feature or an actual desktop is ready. Feature enablement
+and any Windows restart remain the person's normal Windows setup.
+
+The native library runs on the existing settled task thread. Its native command
+owner already bounds calls and filters their environment. Another helper Job
+would add a competing lifetime owner around a desktop that must survive command
+completion, so this path does not use the POSIX command helper. The existing
+portable private-file owner retains local records; it does not label a local
+desktop as a remote machine.
+
+The controls are Create, Open desktop, Inspect, and Close and discard. The latter
+explicitly destroys the exact task-owned session, retaining the original request
+and outcome. There is no retained Stop, resume, guest command/stdout, captured
+baseline or file sharing on this path. A missing session is not a successful
+old operation. After an interrupted launch, explicit inspection asks the tool for
+that original operation; it never computes a private session identity or calls
+start again. Source tests establish this mapping only. Native invocation,
+interactive-account lifetime and the ordinary desktop journey remain subject to
+the disposable Windows qualification before consumer delivery.
+
+Use `workspace.environments.start` with `profileId: "sandbox"`. Its public
+capability and resource say `sourceCopied: false`: this creates the selected
+baseline without a Git copy or dependency preparation. Queued test presets and
+Compose options remain Docker/Incus work. `execute` uses explicit `argv` and a
+maximum 60-second timeout through the baseline's disclosed guest agent. The
+agent's configured guest identity is unchanged; no host shell or credentials are
+forwarded. Guest-file transfer, automatic output export and an embedded desktop
+are not provided by this slice.
+
+Creation retains a stable acquire operation and resource-derived owner. Later
+calls bind the same instance, baseline revision and generation. A duplicate
+request returns its saved receipt; interruption or command timeout remains
+unknown. Inspection cannot prove that an unknown guest command ended and never
+clears that receipt. Normal stop remains available; it does not save memory or
+silently force termination. Explicit removal requires a stopped, settled guest
+and deletes only that instance through Sandbox's lifecycle API. Its disk is not
+exported; the existing host-owned command output and receipts stay. Retained
+environments are not automatically released on conversation Cancel.
+
+Availability says **configured**, not Ready. A running process, observed guest
+agent and display channel are distinct facts; none claims OS, application or
+desktop readiness. Ordinary lists read only known instance IDs within the
+existing requested resource page. Only explicit reconciliation after an
+unconfirmed create consults the public Sandbox instance inventory, matching the
+exact acquire operation and owner; that recovery pass grows with the provider's
+retained instances and refuses more than 1,024 returned entries. It is not a
+constant-time lookup or a polling path. Source-level controlled tests do not
+qualify an actual guest journey; disposable provider checks remain required.
+
+### Existing test providers
+
 The user interface and agents call the same host actions:
 
 | Action | Input and result |

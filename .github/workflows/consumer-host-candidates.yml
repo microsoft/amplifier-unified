@@ -21,6 +21,14 @@ on:
         type: choice
         default: all
         options: [all, linux-x86_64, linux-aarch64, darwin-x86_64, darwin-aarch64, windows-x86_64, windows-aarch64]
+      source_overrides:
+        description: Optional JSON list of exact authored component revisions for the initial freeze
+        type: string
+        required: false
+      macos_engine_deployment_target:
+        description: Explicit supported deployment floor, required only when the selected Mac app includes native engines
+        type: string
+        required: false
       windows_installed_acceptance:
         description: Run scheduled-host installation and classic migration checks after packaging
         type: boolean
@@ -45,6 +53,10 @@ on:
         description: Optional original windows-local-dependencies artifact for hash-matched wheel reuse
         type: string
         required: false
+      windows_native_inputs:
+        description: Optional exact native client original and offline WebView2 selection JSON for a complete Inno installer
+        type: string
+        required: false
   workflow_call:
     inputs:
       source:
@@ -59,6 +71,12 @@ on:
       target:
         type: string
         default: all
+      source_overrides:
+        type: string
+        default: ''
+      macos_engine_deployment_target:
+        type: string
+        required: false
       windows_installed_acceptance:
         type: boolean
         default: true
@@ -77,6 +95,12 @@ on:
       windows_wheel_cache_run_id:
         type: string
         default: ''
+      windows_native_inputs:
+        type: string
+        default: ''
+    secrets:
+      CONSUMER_ARTIFACTS_READ_TOKEN:
+        required: false
 
 # This reuses the ordinary release's wheel and host dependency selection. It
 # produces candidates only: native consumer acceptance and signed publication
@@ -99,6 +123,7 @@ jobs:
       - id: select
         env:
           SELECTED_TARGET: ${{ inputs.target || 'all' }}
+          WINDOWS_NATIVE_INPUTS: ${{ inputs.windows_native_inputs }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -111,6 +136,10 @@ jobs:
               {'target': 'windows-aarch64', 'runner': 'windows-11-arm', 'architecture': 'arm64'},
           ]
           selected = os.environ['SELECTED_TARGET']
+          native = os.environ.get('WINDOWS_NATIVE_INPUTS', '')
+          if native and (selected not in {'windows-x86_64', 'windows-aarch64'}
+                         or json.loads(native).get('target') != selected):
+              raise SystemExit('Complete Inno composition requires one matching explicit Windows target')
           rows = [row for row in rows if selected == 'all' or row['target'] == selected]
           if not rows:
               raise SystemExit('Select a supported native target')
@@ -231,6 +260,7 @@ jobs:
         env:
           CONFIGURATION_GROUP: ${{ matrix.configurationGroup }}
           APPLICATION_SOURCE: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
+          SOURCE_OVERRIDES_JSON: ${{ inputs.source_overrides }}
         run: |
           uv pip install --system 'packaging==25.0'
           configuration=()
@@ -251,13 +281,20 @@ jobs:
               Path(os.environ['RUNNER_TEMP'], 'runtime-configuration.json').write_bytes(raw)
           elif group == 'windows':
               raise SystemExit('Windows runtime configuration must be committed in the producer source')
+          overrides = os.environ.get('SOURCE_OVERRIDES_JSON', '')
+          if overrides:
+              Path(os.environ['RUNNER_TEMP'], 'source-overrides.json').write_text(overrides, encoding='utf-8')
           PY
           if [[ -f "$RUNNER_TEMP/runtime-configuration.json" ]]; then
             configuration=(--configuration "$RUNNER_TEMP/runtime-configuration.json")
           fi
+          source_overrides=()
+          if [[ -n "$SOURCE_OVERRIDES_JSON" ]]; then
+            source_overrides=(--source-overrides "$RUNNER_TEMP/source-overrides.json")
+          fi
           application=()
           if [[ -n "$APPLICATION_RUN" ]]; then test -f application-run.json; application=(--application-checkout "$GITHUB_WORKSPACE/application-source"); fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
+          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" "${source_overrides[@]}" --freeze-only --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --output "$RUNNER_TEMP/frozen-consumer"
           if [[ -f application-run.json ]]; then cp application-run.json "$RUNNER_TEMP/frozen-consumer/application-run.json"; fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -267,6 +304,7 @@ jobs:
             ${{ runner.temp }}/frozen-consumer/runtime-seed.lock
             ${{ runner.temp }}/frozen-consumer/producer-inputs.json
             ${{ runner.temp }}/frozen-consumer/runtime-configuration.json
+            ${{ runner.temp }}/frozen-consumer/source-overrides.json
             ${{ runner.temp }}/frozen-consumer/application-run.json
             ${{ runner.temp }}/frozen-consumer/collection/collection.json
           if-no-files-found: error
@@ -310,6 +348,12 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           enable-cache: false
+      - name: Check the complete installer compiler before preparing its host
+        if: startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'The hosted runner has no Inno Setup compiler.' }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-distributions
@@ -411,9 +455,25 @@ jobs:
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
           WINDOWS_WHEEL_CACHE_RUN: ${{ inputs.windows_wheel_cache_run_id }}
+          MACOS_ENGINE_DEPLOYMENT_TARGET: ${{ inputs.macos_engine_deployment_target }}
         run: |
-          uv pip install --system 'packaging==25.0'
+          producer_python="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "$producer_python" 'packaging==25.0'
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            # QEMU's offline tooling needs these in its parent interpreter.
+            # Reuse the versions from the qualified Linux engine producer.
+            uv pip install --python "$producer_python" 'setuptools==68.1.2' 'wheel==0.42.0'
+          fi
           python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
+          engine_minimum=()
+          if [[ "$RUNNER_OS" == macOS && -n "$MACOS_ENGINE_DEPLOYMENT_TARGET" ]]; then engine_minimum=(--macos-deployment-target "$MACOS_ENGINE_DEPLOYMENT_TARGET"); fi
+          # Bind the original app before acquisition. Historical apps and Windows
+          # skip cleanly; selected Mac engines require the explicit floor above.
+          python -B scripts/build_sandbox_engines.py --application-distributions original-distributions --application-source "$APPLICATION_SOURCE" --target "$EXPECTED_TARGET" --cache "$RUNNER_TEMP/sandbox-engine-cache" --sources "$RUNNER_TEMP/sandbox-engines/sources" --work "$RUNNER_TEMP/sandbox-engines/work" --prefix "$RUNNER_TEMP/sandbox-engines/payload/runtime/sandbox" --receipt "$RUNNER_TEMP/sandbox-engines/build-receipt.json" --preparation-receipt "$RUNNER_TEMP/sandbox-engines/preparation.json" "${engine_minimum[@]}"
+          engines=()
+          if [[ "$(python -c 'import json,os; from pathlib import Path; print(json.loads((Path(os.environ["RUNNER_TEMP"])/"sandbox-engines/preparation.json").read_bytes())["status"])')" == prepared ]]; then
+            engines=(--sandbox-engine-prefix "$RUNNER_TEMP/sandbox-engines/payload/runtime/sandbox" --sandbox-engine-receipt "$RUNNER_TEMP/sandbox-engines/build-receipt.json")
+          fi
           signing=()
           if [[ "$RUNNER_OS" == macOS ]]; then signing=(--mac-signing-identity=-); fi
           native=()
@@ -427,7 +487,7 @@ jobs:
             cache_path=$(python -c 'from pathlib import Path; import os; rows=list((Path(os.environ["RUNNER_TEMP"])/"windows-wheel-cache").rglob("delivery")); assert len(rows)==1 and rows[0].is_dir(); print(rows[0])')
             cache=(--wheel-cache "$cache_path")
           fi
-          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}"
+          python -B scripts/build_consumer_candidate.py "${application[@]}" "${configuration[@]}" --source "$APPLICATION_SOURCE" --distributions original-distributions --host-resolution original-host-resolution --frozen-sources frozen-consumer/frozen-sources.json --runtime-lock frozen-consumer/runtime-seed.lock --output "$RUNNER_TEMP/native-consumer" "${signing[@]}" "${native[@]}" "${cache[@]}" "${engines[@]}"
           if [[ -f frozen-consumer/application-run.json ]]; then cp frozen-consumer/application-run.json "$RUNNER_TEMP/native-consumer/application-run.json"; fi
       - name: Confirm Windows runtime coverage excludes unsupported platform tools
         if: matrix.target == 'windows-aarch64' || matrix.target == 'windows-x86_64'
@@ -504,6 +564,19 @@ jobs:
           }
           & (Join-Path $payload 'python/python.exe') -B -I tests/fixtures/consumer_windows_first_chat.py --payload $payload --manifest-sha256 $candidate.manifestSha256 --archive $candidate.archive --archive-sha256 $candidate.sha256 --output (Join-Path $root 'first-chat') @configuration
           if ($LASTEXITCODE -ne 0) { throw 'Sealed Windows worker or owned firewall cleanup failed; inspect original evidence.' }
+      - name: Compose the complete Inno installer from the qualified local host
+        if: startsWith(matrix.target, 'windows-') && inputs.windows_native_inputs != ''
+        timeout-minutes: 25
+        shell: pwsh
+        env:
+          INNO_NATIVE_INPUTS: ${{ inputs.windows_native_inputs }}
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'native-consumer'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          python -I -S -B tests/fixtures/consumer_inno_compile.py --compiler "$compiler" --complete-host (Join-Path $root 'candidate.json') --native-inputs "$env:INNO_NATIVE_INPUTS" --receipt (Join-Path $root 'complete-installer-result.json') --output (Join-Path $root 'complete-installer')
+          if ($LASTEXITCODE -ne 0) { throw 'Complete Inno composition failed; preserve its original inputs and receipt.' }
       - name: Exercise native Windows installation and owned scheduled host
         if: matrix.target == 'windows-x86_64' && inputs.windows_installed_acceptance
         shell: pwsh
@@ -565,6 +638,23 @@ jobs:
           fi
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_macos_network.py"
           /usr/bin/sandbox-exec -f "$GITHUB_WORKSPACE/tests/fixtures/consumer_loopback_macos.sb" "$private_python" -B -I "$GITHUB_WORKSPACE/tests/fixtures/consumer_first_chat.py" --payload "$payload" --manifest-sha256 "$manifest" --archive "$archive" --archive-sha256 "$archive_sha" --output "$RUNNER_TEMP/native-consumer/first-chat" "${configuration[@]}"
+      - name: Retain finite engine preparation evidence
+        if: always()
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          base = Path(os.environ['RUNNER_TEMP']) / 'sandbox-engines'
+          destination = Path(os.environ['RUNNER_TEMP']) / 'native-consumer/sandbox-engines'
+          for source in [base / 'preparation.json', base / 'build-receipt.json', *sorted((base / 'work/logs').glob('attempt-*.json'))]:
+              if source.is_symlink():
+                  raise SystemExit('Engine evidence must be an ordinary original file')
+              if source.is_file():
+                  target = destination / source.relative_to(base)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with target.open('xb') as stream:
+                      stream.write(source.read_bytes())
+          PY
       - name: Retain original hosted definition readiness
         if: always() && matrix.target == 'windows-x86_64'
         shell: pwsh
@@ -581,9 +671,14 @@ jobs:
         with:
           name: consumer-host-${{ matrix.target }}
           path: |
+            ${{ runner.temp }}/native-consumer/sandbox-engines/preparation.json
+            ${{ runner.temp }}/native-consumer/sandbox-engines/build-receipt.json
+            ${{ runner.temp }}/native-consumer/sandbox-engines/work/logs/attempt-*.json
             ${{ runner.temp }}/native-consumer/archive
             ${{ runner.temp }}/native-consumer/composition
             ${{ runner.temp }}/native-consumer/windows-setup
+            ${{ runner.temp }}/native-consumer/complete-installer
+            ${{ runner.temp }}/native-consumer/complete-installer-result.json
             ${{ runner.temp }}/native-consumer/producer-scripts
             ${{ runner.temp }}/native-consumer/producer-scripts.json
             ${{ runner.temp }}/native-consumer/defender-readiness.json

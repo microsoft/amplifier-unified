@@ -35,9 +35,9 @@ def connection_options(args, data_dir):
         token_file = token_file or str(data_dir / 'config/auth/control-token')
     server = validate_origin(server)
     if urlsplit(server).scheme != 'https' and not is_loopback(urlsplit(server).hostname):
-        raise ValueError('Use verified HTTPS for a remote Unified host.')
+        raise ValueError('Use verified HTTPS for a remote Amplifier host.')
     if not token_file:
-        raise ValueError('Specify --token-file for the existing Unified owner credential.')
+        raise ValueError('Specify --token-file for the existing Amplifier owner credential.')
     from .browser_entry import is_windows, current_owner_sid, read_owner_control_token
     if is_windows() and Path(token_file) == data_dir / 'config/auth/control-token':
         token = read_owner_control_token(data_dir, current_owner_sid())
@@ -64,10 +64,10 @@ async def relay(ws, reader, writer):
     async def incoming():
         async for message in ws:
             if message.type != aiohttp.WSMsgType.TEXT:
-                raise ValueError('The Unified ACP connection ended unexpectedly; inspect retained work before retrying.')
+                raise ValueError('The Amplifier ACP connection ended unexpectedly; inspect retained work before retrying.')
             writer.write((message.data + '\n').encode('utf-8'))
             await writer.drain()
-        raise ConnectionError('Unified disconnected; work may continue. No input was replayed.')
+        raise ConnectionError('Amplifier disconnected; work may continue. No input was replayed.')
 
     sending, receiving = asyncio.create_task(outgoing()), asyncio.create_task(incoming())
     try:
@@ -101,4 +101,4 @@ async def run(args, data_dir):
                 reader, writer = await stdio_streams(limit=MAX_MESSAGE_BYTES)
                 await relay(ws, reader, writer)
     except aiohttp.ClientError:
-        raise ValueError('Cannot attach to the selected Unified host. Check its address, trust and owner credential; no automatic retry or host start was attempted.') from None
+        raise ValueError('Cannot attach to the selected Amplifier host. Check its address, trust and owner credential; no automatic retry or host start was attempted.') from None

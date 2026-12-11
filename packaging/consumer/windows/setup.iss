@@ -1,4 +1,4 @@
-; Small native shell. The shared zipapp owns release choice and installation.
+; Native shell. The shared zipapp owns online or complete-media installation.
 #include "selection.iss"
 
 [Setup]
@@ -30,34 +30,54 @@ SignTool={#BootstrapSignTool}
 ReadyLabel1=Install or repair Amplifier on this computer.
 
 [Files]
-Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion
-Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion
+Source: "bootstrap.pyz"; DestDir: "{tmp}"; Flags: ignoreversion; Check: FullSetup
+Source: "notices\*"; DestDir: "{tmp}\notices"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: FullSetup
+#ifdef HostArchiveSHA256
+Source: "host.zip"; DestDir: "{tmp}"; Flags: ignoreversion nocompression; Check: FullSetup
+#else
+Source: "{#PythonURL}"; DestDir: "{tmp}"; DestName: "python.tar.gz"; ExternalSize: {#PythonSize}; Hash: "{#PythonSHA256}"; Flags: external download ignoreversion; Check: FullSetup
+#endif
 
 #ifdef DesktopManifestSHA256
-Source: "native\*"; DestDir: "{tmp}\native"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion
+; Exclude this inventory from Inno rollback too. Only its owner may retire an
+; external native stage; normal setup's copy still lives in Inno's own {tmp}.
+Source: "native\*"; DestDir: "{code:NativeDestination}"; Flags: ignoreversion recursesubdirs createallsubdirs uninsneveruninstall
+Source: "MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: ignoreversion; Check: FullSetup
 #endif
 
 [Code]
-var SetupFailed: Boolean;
+var
+  SetupFailed: Boolean;
+  NativeStage: String;
+#ifdef HostArchiveSHA256
+  IncludedHostFolder: String;
+#endif
 
-#ifdef DesktopManifestSHA256
+function FullSetup: Boolean;
+begin
+  Result := NativeStage = '';
+end;
+
+function NativeDestination(Param: String): String;
+begin
+  Result := NativeStage;
+  if Result = '' then Result := ExpandConstant('{tmp}\native');
+end;
+
 function GetLongPathNameW(ShortPath, LongPath: String; BufferSize: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
 
-function NativeSourceDirectory: String;
+function SetupSourcePath(Relative: String): String;
 var Size: Cardinal;
 begin
   // Expand only Inno's extracted source spelling, never a person's data path.
   // The backend still verifies the directory, its ancestors and inventory.
   SetLength(Result, 32768);
-  Size := GetLongPathNameW(ExpandConstant('{tmp}\native'), Result, Length(Result));
+  Size := GetLongPathNameW(ExpandConstant('{tmp}\') + Relative, Result, Length(Result));
   if (Size = 0) or (Size >= Cardinal(Length(Result))) then
-    RaiseException('Setup could not read its extracted Amplifier app folder.');
+    RaiseException('Setup could not read its extracted software.');
   SetLength(Result, Size);
 end;
-#endif
 
 function TakeField(var Text, Value: String; Separator: String): Boolean;
 var At: Integer;
@@ -140,32 +160,105 @@ begin
     ExpandConstant('{tmp}\amplifier-setup-result.json') + '"';
   Channel := ExpandConstant('{param:CHANNEL|}');
   if Channel <> '' then Result := Result + ' --channel ' + Channel;
+#ifdef HostArchiveSHA256
+  Result := Result + ' --host-archive "' + SetupSourcePath('host.zip') + '"' +
+    ' --host-archive-sha256 {#HostArchiveSHA256} --host-manifest-sha256 {#HostManifestSHA256}';
+#endif
 #ifdef DesktopManifestSHA256
-  Result := Result + ' --windows-desktop "' + NativeSourceDirectory + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
+  Result := Result + ' --windows-desktop "' + SetupSourcePath('native') + '" --windows-desktop-sha256 {#DesktopManifestSHA256}';
 #endif
   if HasParameter('NOOPEN') then Result := Result + ' --no-open';
   if HasParameter('NOSTART') then Result := Result + ' --no-start';
 end;
 
 function InitializeSetup: Boolean;
-var Channel: String;
+var Channel, Argument: String; Entry: TFindRec; Index, StageParameters: Integer;
 begin
+  NativeStage := ExpandConstant('{param:NATIVESTAGE|}');
   Channel := ExpandConstant('{param:CHANNEL|}');
+  StageParameters := 0;
+  for Index := 1 to ParamCount do begin
+    Argument := ParamStr(Index);
+    if (CompareText(Argument, '/NATIVESTAGE') = 0) or
+       (CompareText(Copy(Argument, 1, 13), '/NATIVESTAGE=') = 0) then
+      StageParameters := StageParameters + 1;
+  end;
+  // An invalid extraction request must never fall through to ordinary Repair.
+  if (StageParameters > 0) and ((StageParameters <> 1) or (NativeStage = '')) then begin
+    Result := False;
+    Exit;
+  end;
+  if NativeStage <> '' then begin
+    Result := False;
+#ifdef DesktopManifestSHA256
+    // The installed owner creates and holds this fresh private folder. Setup
+    // only extracts its fixed native inventory; it neither removes this path
+    // nor interprets a host request, interpreter or executable from it.
+    if (Length(NativeStage) < 4) or (NativeStage[2] <> ':') or
+       (NativeStage[3] <> '\') or (ExpandFileName(NativeStage) <> NativeStage) or
+       (Channel <> '') or HasParameter('NOSTART') or HasParameter('NOOPEN') or
+       (not DirExists(NativeStage)) then Exit;
+    if FindFirst(NativeStage + '\*', Entry) then begin
+      try
+        repeat
+          if (Entry.Name <> '.') and (Entry.Name <> '..') then Exit;
+        until not FindNext(Entry);
+      finally
+        FindClose(Entry);
+      end;
+    end;
+    Result := True;
+#endif
+    Exit;
+  end;
+#ifdef HostArchiveSHA256
+  Result := Channel = '';
+  if not Result then
+    MsgBox('This package includes its software and keeps your update channel. You can change the channel later in Settings.', mbError, MB_OK);
+#else
   Result := (Channel = '') or (Channel = 'recommended') or
     (Channel = 'preview') or (Channel = 'experimental');
   if not Result then
     MsgBox('Choose recommended, preview or experimental for the update channel.', mbError, MB_OK);
+#endif
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
   MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
   Result := 'Your chats and settings stay in place.' + NewLine + NewLine +
+#ifdef HostArchiveSHA256
+    'This package includes the software needed for setup. No downloads are required.' + NewLine + NewLine +
+#endif
     'Setup keeps your current update channel. New installations use Recommended.' + NewLine + NewLine +
     'Amplifier may close while setup replaces the required software.';
 end;
 
 procedure PreparePython;
+#ifdef HostArchiveSHA256
+var HostArchive, HostFolder: String;
+begin
+  HostArchive := SetupSourcePath('host.zip');
+  // The producer validated every original archive member. Bind those same
+  // bytes before Inno extracts anything whose interpreter will execute.
+  if CompareText(GetSHA256OfFile(HostArchive), '{#HostArchiveSHA256}') <> 0 then
+    RaiseException('The included software changed. Obtain an intact setup package.');
+  HostFolder := ExpandConstant('{tmp}\included-host');
+  if DirExists(HostFolder) or FileExists(HostFolder) then
+    RaiseException('Setup needs a new folder for its included software.');
+  if not ForceDirectories(HostFolder) then
+    RaiseException('Setup could not prepare its included software folder.');
+  // Only filesystem access uses the extended spelling. The ordinary source
+  // paths still go to the backend, which owns identity and payload validation.
+  // No machine-wide long-path policy or shorter temporary root is required.
+  HostFolder := SetupSourcePath('included-host');
+  if Copy(HostFolder, 1, 2) = '\\' then
+    IncludedHostFolder := '\\?\UNC\' + Copy(HostFolder, 3, Length(HostFolder) - 2)
+  else
+    IncludedHostFolder := '\\?\' + HostFolder;
+  ExtractArchive(HostArchive, IncludedHostFolder, '', True, nil);
+end;
+#else
 var ArchiveFolder, TarFile: String; Entry: TFindRec;
 begin
   ArchiveFolder := ExpandConstant('{tmp}\python-archive');
@@ -183,6 +276,20 @@ begin
   end;
   ExtractArchive(TarFile, ExpandConstant('{tmp}'), '', True, nil);
 end;
+#endif
+
+#ifdef HostArchiveSHA256
+procedure DeinitializeSetup;
+var Removed: Boolean;
+begin
+  if IncludedHostFolder = '' then Exit;
+  // Inno's normal temporary-directory cleanup uses an ordinary path. Remove
+  // only this invocation's newly created payload with the same long-path form
+  // used to extract it, including after a partial extraction failure.
+  Removed := DelTree(IncludedHostFolder, True, True, True);
+  Log('AmplifierSetupCleanup|included-host|' + IntToStr(Ord(Removed)));
+end;
+#endif
 
 #ifdef DesktopManifestSHA256
 procedure PrepareWebView;
@@ -193,9 +300,15 @@ begin
     RaiseException('Setup could not check the Amplifier window runtime.');
   if ExitCode = 0 then Exit;
   WizardForm.StatusLabel.Caption := 'Preparing the Amplifier window...';
+  if CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe')), '{#WebViewSHA256}') <> 0 then
+    RaiseException('The included window installer changed. Obtain an intact setup package.');
   if (not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
+#ifdef HostArchiveSHA256
+    RaiseException('The included Microsoft Edge WebView2 installer could not finish. Check its installation result before running Setup again.');
+#else
     RaiseException('Microsoft Edge WebView2 could not finish installing. Check your connection and run Setup again.');
+#endif
   if (not Exec(ExpandConstant('{tmp}\native\Amplifier.exe'), '--webview2-status',
       ExpandConstant('{tmp}\native'), SW_HIDE, ewWaitUntilTerminated, ExitCode)) or (ExitCode <> 0) then
     RaiseException('Microsoft Edge WebView2 is not ready. Run Setup again after its installation finishes.');
@@ -206,6 +319,11 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var ExitCode, Index: Integer; Output: TExecOutput; Started, CaptureError: Boolean; Phase: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  if NativeStage <> '' then begin
+    // The parent verifies the exact extracted inventory before app exit.
+    // Its private stage survives both successful and uncertain Setup results.
+    Exit;
+  end;
   // An exception in this callback must not leave a successful Setup exit code.
   SetupFailed := True;
   Started := False;
@@ -214,8 +332,8 @@ begin
   Phase := 'prepare-python';
   try
     WizardForm.StatusLabel.Caption := 'Preparing Amplifier setup...';
-    // Inno's ordinary extractor handles each compression layer. The download's
-    // ExternalSize is its compressed size, never a guessed extracted size.
+    // The complete package uses its included interpreter. Online setup keeps
+    // the ordinary hash-checked interpreter download and extraction.
     PreparePython;
 #ifdef DesktopManifestSHA256
     Phase := 'prepare-webview';
@@ -223,7 +341,11 @@ begin
 #endif
     Phase := 'bootstrap';
     WizardForm.StatusLabel.Caption := 'Setting up Amplifier...';
+#ifdef HostArchiveSHA256
+    Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\included-host\python\python.exe'),
+#else
     Started := ExecAndCaptureOutput(ExpandConstant('{tmp}\python\python.exe'),
+#endif
       SetupArguments, ExpandConstant('{tmp}'), SW_HIDE,
       ewWaitUntilTerminated, ExitCode, Output);
     CaptureError := Output.Error;

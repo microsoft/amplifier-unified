@@ -44,11 +44,11 @@ _SCRYPT = "scrypt 15 8 1 "           # The start of a password's record: N = 2**
 # and the command also needs that installation's data folder. A full command
 # with both paths would put the Windows user name on a page that needs no
 # sign-in; that was decided against. macOS and Linux have no Start-menu entry.
-START_MENU = ("Open Amplifier from the Start menu: Amplifier Unified. "
+START_MENU = ("Open Amplifier from the Start menu: Amplifier. "
               "Amplifier then opens in your browser.")
 ON_THE_PC = "Open Amplifier again on the Windows PC that runs it."
-RUN_OPEN = "To open Amplifier, run this: amplifier-unified open."
-# What `amplifier-unified open` says on Windows when it gets no ticket. It never
+RUN_OPEN = "To open Amplifier, run this: amplifier open."
+# What `amplifier open` says on Windows when it gets no ticket. It never
 # names itself or the Start menu: its reader ran this command, or the launcher
 # ran it and shows its own message.
 NO_ANSWER = ("No Amplifier of this version and this data folder answered on this PC. "
@@ -56,7 +56,7 @@ NO_ANSWER = ("No Amplifier of this version and this data folder answered on this
 REFUSED = "Amplifier refused the request. Try again."
 UNCONFIRMED = "Amplifier's answer was not confirmed. The request was not repeated. Try again."
 BUSY = "Amplifier has too many browser openings in progress. Wait one minute. Then try again."
-# The line that `amplifier-unified open` prints after the browser accepted the
+# The line that `amplifier open` prints after the browser accepted the
 # address. The Windows launcher reads it, because the exit status says nothing
 # to a launcher from a setup file before pull request 2270: there a command
 # that an app generation takes over ends with status 0 for its caller, whatever
@@ -68,7 +68,7 @@ OPENED = "Amplifier opened in your browser."
 # for some seconds, and before that the earlier version still answers.
 HOST_WAIT = 60.0
 RELOAD_KEY = "Could not sign in. Open the sign-in page again and type the password."
-NEW_KEY = "Then run this again: amplifier-unified browsers key."
+NEW_KEY = "Then run this again: amplifier browsers key."
 GUIDE = ("https://github.com/microsoft/amplifier-unified/blob/main/docs/DEPLOYMENT.md"
          "#windows-host-reach-unified-from-another-device")
 
@@ -919,9 +919,9 @@ _WITH_PASSWORD = (_PASSWORD_FORM
                   'A sign-in key also goes in the Password field. It needs the same username.</p>\n')
 _WITHOUT_PASSWORD = ('<p id="password-help">No Amplifier password is set. '
                      "On the PC that runs Amplifier, open Amplifier and set a username and password there. "
-                     "Or open a new terminal window there and run: amplifier-unified browsers password.</p>\n")
+                     "Or open a new terminal window there and run: amplifier browsers password.</p>\n")
 _NO_USERNAME = ('<p id="password-help">No Amplifier username is set. On the PC that runs Amplifier, '
-                'open a new terminal window and run: amplifier-unified browsers password --username NAME.</p>\n')
+                'open a new terminal window and run: amplifier browsers password --username NAME.</p>\n')
 _SETTINGS_NOT_READ = ('<p id="password-help">Amplifier could not read the sign-in settings. '
                       'Open this page again in a moment.</p>\n')
 # Not "no password is set": that is not known when the record could not be read.
@@ -992,7 +992,7 @@ def remote_login_page(request):
         script = '<script src="/browser-entry.js" defer></script>'
         step = next_step(request)
         if step == ON_THE_PC:
-            step = "On the Windows PC that runs Amplifier, open a new terminal window and run: amplifier-unified open."
+            step = "On the Windows PC that runs Amplifier, open a new terminal window and run: amplifier open."
         launcher = (f'<p>{html.escape(step)} This opens Amplifier without typing a password.</p>'
                     '<p id="entry-status" role="status" hidden></p>'
                     f'<form id="browser-entry" method="post" action="{REDEEM_PATH}" hidden>'
@@ -1031,8 +1031,8 @@ __BODY__</main></body></html>
 _NOT_HERE = ("<p>Open this page in Amplifier on the PC that runs it, in a browser that signed in there. "
              "A browser that signed in with the password or a key cannot set the password.</p>")
 _PASSWORD_SESSION = ("<p>This browser signed in with the password or a key, so it cannot change the password. "
-                     "On the PC that runs Amplifier, run this in a terminal: amplifier-unified open. "
-                     "Then open this page again. Or run: amplifier-unified browsers password.</p>")
+                     "On the PC that runs Amplifier, run this in a terminal: amplifier open. "
+                     "Then open this page again. Or run: amplifier browsers password.</p>")
 _NOT_WINDOWS = ("<p>On this computer, a browser on another device signs in with the password of the "
                 "host account. There is no other password to set.</p>")
 _SIGNED_OUT = ("<p>A sign-out of all browsers ended this sign-in. This change does not count. "

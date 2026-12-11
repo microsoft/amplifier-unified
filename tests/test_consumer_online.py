@@ -1,4 +1,5 @@
 from unittest.mock import AsyncMock
+import hashlib
 import json
 import errno
 import os
@@ -15,6 +16,22 @@ from amplifier_web import consumer_setup_operations as operations
 from test_consumer_setup_operations import selected, privacy_request  # noqa: F401
 from test_consumer_setup_discovery import account, script  # noqa: F401
 from test_consumer_installation import delivery  # noqa: F401
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX discovery")
+@pytest.mark.parametrize("name", ["amplifier", "amplifier-unified", "amplifier-host"])
+def test_default_folder_is_not_ownership_or_permission_for_a_parallel_install(account, name):
+    from amplifier_web import consumer_setup_discovery
+    root = account / ".local/share" / name
+    root.mkdir(parents=True)
+    foreign = root / "foreign.txt"
+    foreign.write_text("keep this")
+    destination = consumer_online.default_destination()
+    assert destination == root
+    found = consumer_setup_discovery.discover(destination)
+    assert found["kind"] == "blocked" and not found["selection"]
+    assert foreign.read_text() == "keep this"
+    assert sorted(path.name for path in root.parent.iterdir()) == [name]
 
 
 def offered(request, *, kind="fresh", status="available", channel="recommended", privacy=False):
@@ -44,6 +61,59 @@ def test_backend_keeps_its_result_after_multiple_valid_phases(monkeypatch, tmp_p
     monkeypatch.setattr(consumer_online.subprocess, "run", completed)
     request = {"schemaVersion": 1, "action": "install"}
     assert consumer_online._backend(tmp_path / "python", request, tmp_path / "request.json") == response
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Actual Windows temporary-directory long-path cleanup')
+@pytest.mark.parametrize('failure', ['returned', 'raised'])
+def test_windows_setup_cleanup_keeps_original_plan_failure_with_long_payload(
+        bootstrap_inputs, monkeypatch, tmp_path, capsys, failure):
+    owned = tmp_path / 'setup-temporary'
+    owned.mkdir()
+    monkeypatch.setattr(consumer_online.tempfile, 'tempdir', str(owned))
+    stages = []
+
+    def native(path):
+        return Path('\\\\?\\' + str(path))
+
+    def prepare(selection, folder):
+        assert not str(folder).startswith('\\\\?\\')
+        stages.append(folder)
+        leaf = folder / ('nested-package/' * 18) / 'module.py'
+        native(leaf.parent).mkdir(parents=True)
+        native(leaf).write_bytes(b'original sealed payload member')
+        try:
+            leaf.read_bytes()
+        except OSError as error:
+            assert error.winerror in (3, 206) or error.errno == 2
+        else:
+            pytest.skip('This Windows process accepts ordinary paths above 260 characters')
+        return tmp_path, {'python': str(folder / 'python.exe'), 'directory': str(folder)}
+
+    calls = []
+    def backend(python, request, request_path):
+        calls.append(request['action'])
+        if request['action'] == 'discover':
+            return offered(request)
+        assert request['action'] == 'plan'
+        if failure == 'raised':
+            raise PermissionError(errno.EACCES, 'private plan failure')
+        return {'schemaVersion': 1, 'ok': False, 'status': 'unknown', 'message': 'Original plan refusal'}
+
+    monkeypatch.setattr(consumer_online, '_prepare', prepare)
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    try:
+        assert consumer_online.main(bootstrap_inputs) == 1
+        result = json.loads(capsys.readouterr().out)
+        assert result['failurePhase'] == 'plan'
+        if failure == 'raised':
+            assert result['errorType'] == 'PermissionError' and result['osError'] == 'EACCES'
+        else:
+            assert result['status'] == 'unknown' and result['message'] == 'Original plan refusal'
+        assert calls == ['discover', 'plan']
+        assert len(stages) == 1 and list(owned.iterdir()) == []
+    finally:
+        # Remove only this fixture's tree even when testing the old cleanup.
+        shutil.rmtree(native(owned))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX temporary-directory aliases")
@@ -171,6 +241,238 @@ def bootstrap_inputs(monkeypatch, tmp_path):
                         (tmp_path, {'python': str(tmp_path / 'python'), 'directory': str(tmp_path)}))
     return ['--yes', '--json', '--destination', str(tmp_path / 'installed'),
             '--result-file', str(tmp_path / 'result.json')]
+
+
+@pytest.fixture
+def complete_inputs(monkeypatch, tmp_path):
+    from scripts.package_consumer_archive import seal
+    from test_consumer_bundles import fixture_bundle
+
+    if sys.platform != 'linux':
+        pytest.skip('Complete Ubuntu setup uses the Linux installation owner')
+    folder, manifest, checksum = fixture_bundle(tmp_path)
+    package = seal(folder, tmp_path / 'complete', expected_sha256=checksum, target=manifest['target'])
+    monkeypatch.setattr(consumer_online.sys, 'platform', 'linux')
+    monkeypatch.setattr(consumer_online.channels, 'target', lambda: manifest['target'])
+    if hasattr(os, 'getuid'):
+        monkeypatch.setattr(consumer_online.os, 'getuid', lambda: tmp_path.stat().st_uid)
+    for name in ('resolve', 'download', '_open'):
+        monkeypatch.setattr(consumer_online.channels, name, lambda *a, **kw: pytest.fail('Complete setup must not acquire online inputs'))
+    arguments = ['--host-archive', package['archive'], '--host-archive-sha256', package['sha256'],
+                 '--host-manifest-sha256', checksum, '--yes', '--json', '--no-open', '--native-client',
+                 '--destination', str(tmp_path / 'installed')]
+    return manifest, package, arguments
+
+
+@pytest.mark.parametrize('repair,stopped', [(False, False), (True, False), (True, True)])
+def test_complete_native_setup_reuses_confirmed_backend_and_preserves_channel(
+        complete_inputs, monkeypatch, tmp_path, capsys, repair, stopped):
+    import asyncio
+    from amplifier_web import consumer_browser_setup, release_channel_settings, consumer_setup
+
+    manifest, package, arguments = complete_inputs
+    home = tmp_path / 'data'
+    home.mkdir(mode=0o700)
+    protected = home / 'keep'
+    protected.write_bytes(b'person-owned data')
+    preference = 'preview' if repair else None
+    found = {'schemaVersion': 1, 'ok': True, 'kind': 'consumer' if repair else 'fresh',
+             'status': 'installed' if repair else 'available', 'home': str(home) if repair else None,
+             'root': str(tmp_path / 'installed'), 'selection': {'schemaVersion': 1, 'identity': 'a' * 64}}
+    monkeypatch.setattr(operations, 'discover', AsyncMock(return_value=found))
+    monkeypatch.setattr(operations, 'online_confirmation', lambda _: {'original': 'authority'})
+    monkeypatch.setattr(release_channel_settings, 'read_saved', lambda _: preference)
+    monkeypatch.setattr(consumer_online_setup, '_posix_current', lambda *a: {'version': manifest['version']} if repair else None)
+    operation = {'id': 'b' * 32, 'root': found['root']}
+    requests, finished = [], []
+
+    async def prepare(request):
+        payload = {key: request[key] for key in ('schemaVersion', 'archive', 'destination', 'delivery', 'revision', 'version', 'target')}
+        consumer_setup.request(payload)  # The ordinary complete-delivery contract.
+        requests.append(request)
+        return {'status': 'prepared', 'canActivate': True, 'operation': operation}
+
+    monkeypatch.setattr(operations, 'prepare', prepare)
+    activated = {'schemaVersion': 1, 'ok': True, 'status': 'installed' if stopped else 'ready',
+                 'operation': operation, 'service': {'requested': not stopped, 'ready': not stopped}}
+    activate = AsyncMock(return_value=activated)
+    monkeypatch.setattr(operations, 'activate', activate)
+
+    def finish(result, **options):
+        finished.append(options)
+        return {**result, 'nativeClient': options['native_client']}
+
+    monkeypatch.setattr(consumer_browser_setup, 'finish', finish)
+    calls = []
+    def backend(python, request, path):
+        assert Path(python).is_file()  # Real full-inventory staging precedes every backend call.
+        assert Path(python).read_bytes() == b'fixture executable, never invoked'
+        calls.append(request['action'])
+        return asyncio.run(consumer_online_setup.run(request))
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    if repair:
+        arguments += ['--repair', '--adopt-existing', '--existing-home', str(home)]
+    if stopped:
+        arguments.append('--no-start')
+    assert consumer_online.main(arguments) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert calls == ['discover', 'plan', 'install'] and activate.await_count == 1
+    assert result['nativeClient'] is True and result['operation'] == operation
+    assert result['channel'] == (preference or 'recommended') and 'release' not in result
+    assert result['completeHost'] == {'version': manifest['version'], 'revision': manifest['source'],
+        'target': manifest['target'], 'sha256': package['sha256'], 'manifestSha256': package['manifestSha256']}
+    assert requests[0]['archive'] == package['archive'] and requests[0]['selection'] == found['selection']
+    assert requests[0]['releaseChannel'] == (preference or 'recommended')
+    assert requests[0].get('startup') is (False if stopped else None)
+    assert finished == [{'no_open': True, 'native_client': True}]
+    assert protected.read_bytes() == b'person-owned data' and preference == ('preview' if repair else None)
+
+
+@pytest.mark.parametrize('failure', ['missing', 'corrupt', 'invalid-zip', 'manifest', 'target', 'linked', 'hardlink', 'partial', 'channel'])
+def test_complete_setup_invalid_media_never_reaches_backend_or_network(
+        complete_inputs, monkeypatch, tmp_path, capsys, failure):
+    manifest, package, arguments = complete_inputs
+    archive = Path(package['archive'])
+    if failure == 'missing':
+        archive.unlink()
+    elif failure == 'corrupt':
+        archive.write_bytes(b'changed')
+    elif failure == 'invalid-zip':
+        import hashlib
+        archive.write_bytes(b'not a ZIP')
+        arguments[arguments.index('--host-archive-sha256') + 1] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    elif failure == 'manifest':
+        arguments[arguments.index('--host-manifest-sha256') + 1] = '0' * 64
+    elif failure == 'target':
+        monkeypatch.setattr(consumer_online.channels, 'target', lambda: 'linux-x86_64')
+    elif failure == 'linked':
+        link = tmp_path / 'linked.zip'
+        link.symlink_to(archive)
+        arguments[arguments.index('--host-archive') + 1] = str(link)
+    elif failure == 'hardlink':
+        (tmp_path / 'second-name.zip').hardlink_to(archive)
+    elif failure == 'partial':
+        offset = arguments.index('--host-archive-sha256')
+        del arguments[offset:offset + 2]
+    elif failure == 'channel':
+        arguments += ['--channel', 'experimental']
+    monkeypatch.setattr(consumer_online, '_backend', lambda *a: pytest.fail('Invalid media must not execute code'))
+    assert consumer_online.main(arguments) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['ok'] is False and not (tmp_path / 'installed').exists()
+
+
+def test_complete_setup_keeps_unknown_original_operation_without_replay(complete_inputs, monkeypatch, capsys):
+    _, _, arguments = complete_inputs
+    result = {'schemaVersion': 1, 'ok': True, 'status': 'unknown', 'operation': {'id': 'c' * 32}}
+    calls = []
+    def backend(python, request, path):
+        assert Path(python).is_file()
+        calls.append(request['action'])
+        return result
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    assert consumer_online.main(arguments) == 2
+    assert json.loads(capsys.readouterr().out) == {**result, 'failurePhase': 'discover'}
+    assert calls == ['discover']
+
+
+@pytest.fixture
+def windows_complete_media(tmp_path, monkeypatch):
+    from scripts.package_consumer_archive import seal
+    from tests.test_windows_packaged_host import payload
+    from amplifier_web import consumer_bundles
+    folder = tmp_path / 'windows-host'
+    payload(folder, '2.0.0', 'd' * 40)
+    backend = folder / 'python/Lib/site-packages/amplifier_web/windows_consumer_desktop.py'
+    backend.write_bytes(b'# fixture native-selection backend')
+    backend.chmod(0o644)
+    manifest = json.loads((folder / 'bundle.json').read_bytes())
+    manifest['files'].append({'path': backend.relative_to(folder).as_posix(), 'size': backend.stat().st_size,
+        'mode': 0o644, 'sha256': hashlib.sha256(backend.read_bytes()).hexdigest()})
+    (folder / 'bundle.json').write_text(json.dumps(manifest))
+    selected = seal(folder, tmp_path / 'windows-media',
+        expected_sha256=consumer_bundles.manifest_digest(folder), target='windows-x86_64')
+    monkeypatch.setattr(consumer_online, 'sys', SimpleNamespace(platform='win32', stdin=sys.stdin, stderr=sys.stderr))
+    monkeypatch.setattr(consumer_online.channels, 'target', lambda: 'windows-x86_64')
+    if hasattr(os, 'getuid'):
+        monkeypatch.setattr(consumer_online.os, 'getuid', lambda: tmp_path.stat().st_uid)
+    for name in ('resolve', 'download', '_open'):
+        monkeypatch.setattr(consumer_online.channels, name, lambda *a, **kw: pytest.fail('Complete media must not acquire software'))
+    arguments = ['--host-archive', selected['archive'], '--host-archive-sha256', selected['sha256'],
+        '--host-manifest-sha256', selected['manifestSha256'], '--destination', str(tmp_path / 'installed'),
+        '--yes', '--json', '--windows-desktop', str(tmp_path / 'selected-native'),
+        '--windows-desktop-sha256', 'b' * 64]
+    return selected, arguments
+
+
+@pytest.mark.parametrize('repair,stopped', [(False, False), (True, False), (True, True)])
+def test_complete_windows_reader_preserves_backend_channel_and_start_intent(
+        windows_complete_media, monkeypatch, capsys, repair, stopped):
+    from amplifier_web import consumer_bundles, consumer_updates
+    selected, arguments = windows_complete_media
+    saved_channel = 'experimental' if repair else 'recommended'
+    calls = []
+    def backend(python, value, request_path):
+        manifest = consumer_bundles.validate_bundle(Path(python).parent.parent,
+            expected_sha256=selected['manifestSha256'], target='windows-x86_64')
+        assert manifest['source'] == selected['source']
+        calls.append(dict(value))
+        if value['action'] != 'install':
+            return offered(value, kind='consumer' if repair else 'fresh',
+                           status='installed' if repair else 'available', channel=saved_channel)
+        assert value['confirmation'] and value['selection']['identity']
+        consumer_updates.validate_delivery(value['delivery'], version=value['version'], target=value['target'])
+        assert value['delivery']['sha256'] == selected['sha256']
+        return {'schemaVersion': 1, 'ok': True, 'status': 'installed' if stopped else 'ready'}
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    if repair: arguments.append('--repair')
+    if stopped: arguments.append('--no-start')
+    assert consumer_online.main(arguments) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['channel'] == saved_channel and result['completeHost']['revision'] == selected['source']
+    assert [call['action'] for call in calls] == ['discover', 'plan', 'install']
+    assert calls[-1]['channel'] == saved_channel and calls[-1]['repair'] is repair
+    assert calls[-1].get('startup') is (False if stopped else None)
+    assert calls[-1]['windowsDesktop'] == {'directory': str(Path(selected['archive']).parents[1] / 'selected-native'), 'sha256': 'b' * 64}
+    assert 'nativeClient' not in calls[-1]  # The Windows owner receives its existing native selection.
+
+
+@pytest.mark.parametrize('change', ['archive', 'manifest', 'target', 'partial', 'channel', 'alias'])
+def test_complete_windows_media_refuses_before_backend_or_network(windows_complete_media, monkeypatch, capsys, change):
+    selected, arguments = windows_complete_media
+    if change == 'archive': Path(selected['archive']).write_bytes(b'changed')
+    elif change == 'manifest': arguments[arguments.index('--host-manifest-sha256') + 1] = '0' * 64
+    elif change == 'target': monkeypatch.setattr(consumer_online.channels, 'target', lambda: 'windows-aarch64')
+    elif change == 'partial':
+        offset = arguments.index('--host-archive-sha256'); del arguments[offset:offset + 2]
+    elif change == 'channel': arguments += ['--channel', 'preview']
+    elif change == 'alias':
+        alias = Path(selected['archive']).with_name('alias.zip'); alias.symlink_to(selected['archive'])
+        arguments[arguments.index('--host-archive') + 1] = str(alias)
+    monkeypatch.setattr(consumer_online, '_backend', lambda *a: pytest.fail('Invalid media must not execute the backend'))
+    assert consumer_online.main(arguments) == 1
+    assert json.loads(capsys.readouterr().out)['ok'] is False
+    assert not (Path(selected['archive']).parents[1] / 'installed').exists()
+
+
+@pytest.mark.parametrize('action', ['observe', 'remove-observe'])
+def test_complete_media_supplies_existing_operation_backend_without_online_acquisition(
+        complete_inputs, monkeypatch, tmp_path, action):
+    _, package, _ = complete_inputs
+    args = SimpleNamespace(channel=None, host_archive=Path(package['archive']),
+        host_archive_sha256=package['sha256'], host_manifest_sha256=package['manifestSha256'],
+        result_file=None, _pipe_result_directory=None)
+    request = {'action': action}
+    calls = []
+    def backend(python, value, path, **options):
+        assert Path(python).is_file()
+        calls.append((value, options))
+        return {'schemaVersion': 1, 'ok': True, 'status': 'observed'}
+    monkeypatch.setattr(consumer_online, '_backend', backend)
+    result = (consumer_online._operation(args, request, lambda: None) if action == 'observe'
+              else consumer_online._remove(args, request))
+    assert result['status'] == 'observed'
+    assert calls == [(request, {'operation_mode': True} if action == 'observe' else {})]
 
 
 @pytest.fixture
@@ -330,7 +632,7 @@ def test_bootstrap_reports_actual_phase_without_private_error_text(bootstrap_inp
     assert json.loads((tmp_path / 'result.json').read_bytes()) == result
     assert result['failurePhase'] == phase and result['errorType'] == 'PermissionError'
     assert result['osError'] == 'EACCES'
-    owner = 'prepare' if phase == 'prepare' else '_install'
+    owner = {'prepare': 'prepare', 'resolve': '_selection'}.get(phase, '_install')
     assert result['failureLocation'].startswith(f'amplifier_web.consumer_online:{owner}:')
     assert output.err.startswith(f'AmplifierSetupFailure|{phase}|PermissionError|EACCES|')
     assert output.err.count('\n') == 1

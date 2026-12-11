@@ -170,7 +170,7 @@ def test_default_name_fallback_and_no_name_are_safe(host, monkeypatch, password_
     with pytest.raises(SystemExit) as stopped:
         password_command()
     assert str(stopped.value) == ('No Amplifier username is set. Run: '
-                                  'amplifier-unified browsers password --username NAME. Nothing was changed.')
+                                  'amplifier browsers password --username NAME. Nothing was changed.')
     capsys.readouterr()
     # An explicitly chosen name does not depend on either default-name reader.
     monkeypatch.setattr(getpass, 'getpass', lambda prompt: PASSWORD)
@@ -186,7 +186,7 @@ def test_local_launcher_words_with_and_without_start_menu(host, monkeypatch):
     assert 'command-line install' not in page and "install's data folder" not in page
     monkeypatch.setattr(entry, '_start_menu_opens', lambda app: True)
     page = call(host, '/login', method='GET').text
-    assert ('Open Amplifier from the Start menu: Amplifier Unified. Amplifier then opens in your browser. '
+    assert ('Open Amplifier from the Start menu: Amplifier. Amplifier then opens in your browser. '
             'This opens Amplifier without typing a password.') in page
 
 

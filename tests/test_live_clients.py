@@ -67,16 +67,72 @@ async def test_attach_reports_only_an_actual_prior_view_copy(
     assert (await repeated.json())['resumedClientId'] is None
 
 
-async def test_attach_does_not_report_resume_without_authentication(aiohttp_client, tmp_path):
+@pytest.mark.parametrize('scope', [None, 'a' * 64])
+async def test_attach_does_not_report_resume_without_authentication(aiohttp_client, tmp_path, scope):
     app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
                            runtime=Runtime(), voice=False, background_updates=False)
     app['service'].clients.attach('prior')
     client = await aiohttp_client(app)
     response = await client.post('/api/clients/attach', json={
-        'clientId': 'current', 'resumeClientId': 'prior', 'includeState': False})
+        'clientId': 'current', 'resumeClientId': 'prior', 'includeState': False,
+        **({'resumeHistoryScope': scope} if scope is not None else {})})
     assert response.status in {401, 403}
     assert 'resumedClientId' not in await response.text()
     assert 'current' not in app['service'].clients.records
+
+
+@pytest.mark.parametrize('matching,existing_target', [(True, False), (False, False),
+                                                     (True, True), (False, True)])
+async def test_persistent_view_checks_authenticated_scope_before_copying(
+        authenticated_client, tmp_path, matching, existing_target):
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    service = app['service']
+    client = await authenticated_client(app)
+    response = await client.post('/api/clients/attach', json={
+        'clientId': 'prior', 'includeState': False})
+    assert response.status == 200
+    scope = (await response.json())['historyScope']
+    with service.clients.bind('prior'):
+        service.clients.draft(None, 'Private retained input')
+    service.clients.records['prior']['questionAttachmentClientId'] = 'private-custodian'
+    if existing_target:
+        service.clients.attach('current')
+        with service.clients.bind('current'):
+            service.clients.draft(None, 'Existing current input')
+    response = await client.post('/api/clients/attach', json={
+        'clientId': 'current', 'resumeClientId': 'prior', 'includeState': False,
+        'resumeHistoryScope': scope if matching else ('a' if scope[0] != 'a' else 'b') + scope[1:]})
+    assert response.status == 200, await response.text()
+    result = await response.json()
+    copied = matching and not existing_target
+    assert result['resumedClientId'] == ('prior' if copied else None)
+    assert result['historyScope'] == scope
+    current = service.clients.records['current']
+    assert current['view']['draft'] == ('Existing current input' if existing_target else
+                                       'Private retained input' if copied else '')
+    assert current.get('questionAttachmentClientId') == ('private-custodian' if copied else None)
+    assert service.clients.records['prior']['view']['draft'] == 'Private retained input'
+    assert 'Private retained input' not in json.dumps(result)
+    assert 'private-custodian' not in json.dumps(result)
+    assert not service.runtime.sent and not service.runtime.started
+
+
+@pytest.mark.parametrize('scope,resume', [(None, 'prior'), ('', 'prior'), ('a' * 63, 'prior'),
+                                       ('A' * 64, 'prior'), (42, 'prior'),
+                                       ('a' * 64, None), ('a' * 64, '')])
+async def test_persistent_view_refuses_invalid_scope_before_attaching(
+        authenticated_client, tmp_path, scope, resume):
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path,
+                           runtime=Runtime(), voice=False, background_updates=False)
+    service = app['service']
+    service.clients.attach('prior')
+    client = await authenticated_client(app)
+    response = await client.post('/api/clients/attach', json={
+        'clientId': 'current', 'resumeClientId': resume, 'resumeHistoryScope': scope,
+        'includeState': False})
+    assert response.status == 400, await response.text()
+    assert 'current' not in service.clients.records
 
 
 async def test_attach_acknowledges_immediate_predecessor_across_reload_and_host_restart(

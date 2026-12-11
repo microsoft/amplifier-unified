@@ -153,7 +153,7 @@ async def test_failed_app_metadata_still_discovers_stages_and_activates_componen
     assert next(row for row in state['items'] if row['id'] == 'application') == failed_app
     assert state['currentStatus']['actionRequired']
     assert state['currentStatus']['action'] == 'check'
-    assert state['currentStatus']['component'] == 'Amplifier Unified'
+    assert state['currentStatus']['component'] == 'Amplifier'
     assert reader.call_count == validate.await_count == c.stage_sources.await_count == 1
 
 

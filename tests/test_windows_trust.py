@@ -40,11 +40,13 @@ def identity(config=CONFIG):
 
 
 def variant_root(*, name=wt.ROOT_NAME, path_length=0, permitted=None, excluded=None, days=825,
-                 purposes=(ExtendedKeyUsageOID.SERVER_AUTH,), constraints_critical=True, constrained=True):
+                 purposes=(ExtendedKeyUsageOID.SERVER_AUTH,), constraints_critical=True, constrained=True,
+                 subject=None, issuer=None):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    subject = subject if subject is not None else x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     now = datetime.now(UTC)
-    builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+    builder = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer if issuer is not None else subject)
+        .public_key(key.public_key())
         .serial_number(x509.random_serial_number()).not_valid_before(now).not_valid_after(now + timedelta(days=days))
         .add_extension(x509.BasicConstraints(ca=True, path_length=path_length), critical=True)
         .add_extension(x509.KeyUsage(digital_signature=False, content_commitment=False, key_encipherment=False,
@@ -98,11 +100,25 @@ def test_check_accepts_exactly_the_identity_setup_creates():
         trust.check(root.public_bytes(DER), leaf.public_bytes(DER), CONFIG)
 
 
+@pytest.mark.parametrize("name", ["Amplifier (this PC only)", "Amplifier Unified (this PC only)"])
+def test_current_and_legacy_root_names_keep_the_exact_trust_shape(name):
+    root, key = variant_root(name=name)
+    leaf, _ = variant_leaf(root, key)
+    der = root.public_bytes(DER)
+    trust.check(der, leaf.public_bytes(DER), CONFIG)
+    assert trust._own_shape(der)
+
+
 @pytest.mark.parametrize("change", [
     {"constrained": False},                      # An ordinary CA, as earlier setups made.
     {"constraints_critical": False},
     {"path_length": None}, {"path_length": 1},
     {"name": "Some Other Authority"},
+    {"name": "Amplifier (this PC only) "},
+    {"name": "amplifier (this PC only)"},
+    {"subject": x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, wt.ROOT_NAME),
+                            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Amplifier")])},
+    {"issuer": x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified (this PC only)")])},
     {"days": 3650},
     {"purposes": ()},
     {"purposes": (ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CODE_SIGNING)},
@@ -397,15 +413,16 @@ def test_a_certificate_that_cannot_be_read_as_the_products_shape_is_not_one_and_
 def test_replaced_names_only_recorded_roots_of_the_products_shape_that_windows_holds(store, monkeypatch):
     fake = store()
     held, gone, current = (identity()[0].public_bytes(DER) for _ in range(3))
+    legacy = variant_root(name="Amplifier Unified (this PC only)")[0].public_bytes(DER)
     foreign = wt._new_ca()[0].public_bytes(DER)  # Not the product's shape, and Windows holds it.
     monkeypatch.setattr(wt, "replaced_roots",
-                        lambda home, strict=False: [held, gone, foreign, current, b"not a certificate"])
-    fake.held.update({held, foreign, current, b"not a certificate"})
-    assert trust.replaced("home", current) == [held]
+                        lambda home, strict=False: [legacy, held, gone, foreign, current, b"not a certificate"])
+    fake.held.update({legacy, held, foreign, current, b"not a certificate"})
+    assert trust.replaced("home", current) == [legacy, held]
     # Read-only: Windows asked nothing, and the store was never opened for a change.
     assert fake.questions == [] and fake.opens and not any(write for _, write in fake.opens)
     # Without a known current root the answer still never names a certificate of another shape.
-    assert trust.replaced("home") == [held, current]
+    assert trust.replaced("home") == [legacy, held, current]
 
 
 def test_held_roots_lists_the_current_root_first_and_never_raises(store, monkeypatch):
@@ -608,7 +625,7 @@ result = []
 def show():
     if sys.argv[1] == "earlier-flags":   # Foreground and topmost flags, as released in 0.94.0.
         result.append(ctypes.WinDLL("user32").MessageBoxW(
-            None, "Measurement of the earlier flags.", "Amplifier Unified", 0x50040) == 1)
+            None, "Measurement of the earlier flags.", "Amplifier", 0x50040) == 1)
     else:
         from amplifier_web import windows_installation as launcher
         result.append(launcher.owner_notice("Test of the launcher message."))
@@ -650,7 +667,7 @@ def show_message(code, arguments, other):
         while message is None and time.monotonic() < deadline and child.poll() is None:
             pump()
             message = next((row[0] for row in windows() if row[0] not in before
-                            and row[1:] == ("#32770", "Amplifier Unified")), None)
+                            and row[1:] == ("#32770", "Amplifier")), None)
             time.sleep(0.01)
         if message is None:
             return facts

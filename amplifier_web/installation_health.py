@@ -1,4 +1,4 @@
-"""Read-only installation and service checks shared by CLI and reset."""
+"""Installation checks and local maintenance adapters shared by CLI and reset."""
 from __future__ import annotations
 
 import asyncio
@@ -49,8 +49,8 @@ def doctor(home):
             if record is not None and record[0] <= saved_sign_out(home):
                 record = None
             if record is None:
-                message = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier-unified open. "
-                           "To set a password, run: amplifier-unified browsers password.")
+                message = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier open. "
+                           "To set a password, run: amplifier browsers password.")
             else:
                 kind = "password" if record[1].startswith("scrypt ") else "sign-in key"
                 message = f"An Amplifier {kind} is set."
@@ -58,8 +58,8 @@ def doctor(home):
         except (OSError, ValueError, RuntimeError):
             # Includes NotImplementedError from the Windows private-file reader.
             checks.append({"ok": False, "message": "Amplifier could not read the saved sign-in record. "
-                           "Run: amplifier-unified browsers sign-out. "
-                           "Then run: amplifier-unified browsers password. "
+                           "Run: amplifier browsers sign-out. "
+                           "Then run: amplifier browsers password. "
                            "If a step fails, ask for help with this report."})
     else:
         try:
@@ -68,7 +68,7 @@ def doctor(home):
                 raise ImportError("Authentication support is unavailable")
             checks.append({"ok": True, "message": "Sign-in support is available"})
         except (ImportError, OSError, AttributeError) as error:
-            checks.append({"ok": False, "message": "Sign-in support needs repair. Try amplifier-unified reset.", "detail": str(error)})
+            checks.append({"ok": False, "message": "Sign-in support needs repair. Run the Amplifier installer again using this account.", "detail": str(error)})
     try:
         ssl_context(home, config)
         checks.append({"ok": True, "message": "Secure connection is configured" if config['tls']['method'] != 'none' else "Local connection is configured"})
@@ -268,12 +268,15 @@ async def local_computer(home, *, expected, origin, request_id, mode, revalidate
         return unknown if sent else unavailable
 
 
-async def status(home, wait=0, *, expected=None):
+async def status(home, wait=0, *, expected=None, maintenance=False):
     # A fresh service has not necessarily created its control token or TLS
     # material yet. Apply the readiness budget to initialization as well.
     deadline = asyncio.get_running_loop().time() + wait
     while True:
-        result = await _status_once(home, **({"expected": expected} if expected is not None else {}))
+        options = {"expected": expected} if expected is not None else {}
+        if maintenance:
+            options['maintenance'] = True
+        result = await _status_once(home, **options)
         if result['ok'] or result.get('service') in {'not configured', 'unavailable'}:
             return result
         if asyncio.get_running_loop().time() >= deadline:
@@ -281,7 +284,60 @@ async def status(home, wait=0, *, expected=None):
         await asyncio.sleep(.5)
 
 
-async def _status_once(home, wait=0, *, expected=None):
+async def maintenance_command(home, action, args=None, *, request_id=None):
+    """Submit once through the installed host after its normal owner/health proof.
+
+    The host's existing action/update owners perform the operation. This caller
+    neither starts a temporary host nor retries a lost effectful request.
+    """
+    import uuid
+    import re
+    if action not in {'updates.check', 'updates.install', 'settings.update'}:
+        raise ValueError('Choose an update or channel action.')
+    if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch('[a-f0-9]{32}', request_id)):
+        raise ValueError('Use the original maintenance request identity.')
+    command = {'action': action, 'args': args or {}, 'id': request_id or uuid.uuid4().hex}
+    return await _status_once(home, maintenance=True, command=command)
+
+
+async def _send_maintenance(client, url, pin, headers, command):
+    import aiohttp
+    result = {'id': command['id'], 'action': command['action'], 'status': 'unknown',
+              'accepted': None, 'completed': False,
+              'message': 'Amplifier has not confirmed the request. Read service status before trying again.'}
+    try:
+        async with client.post(url.removesuffix('/api/health') + '/api/actions',
+                json=command, ssl=pin, allow_redirects=False,
+                headers={**headers, 'X-Amplifier-State-Transport': 'delta-v1'},
+                timeout=aiohttp.ClientTimeout(total=30, connect=2)) as response:
+            # Compact action receipts do not include the chat/history state.
+            try:
+                await response.content.readexactly(1024 * 1024 + 1)
+            except asyncio.IncompleteReadError as error:
+                raw = error.partial
+            else:
+                return result
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                return result
+            if response.status == 200 and value.get('accepted') is True:
+                # settings.update is synchronous; update work continues in its
+                # existing owner after admission. Never call acceptance success.
+                complete = command['action'] == 'settings.update'
+                return {**result, 'accepted': True, 'completed': complete,
+                        'status': 'completed' if complete else 'accepted',
+                        'message': 'Update channel saved.' if complete else
+                                   'Update requested. Use service status to follow its progress.'}
+            if 400 <= response.status < 500:
+                return {**result, 'status': 'rejected', 'accepted': False,
+                        'message': value.get('error') if isinstance(value.get('error'), str) else
+                                   'Amplifier did not accept the request.'}
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
+        pass
+    return result
+
+
+async def _status_once(home, wait=0, *, expected=None, maintenance=False, command=None):
     import aiohttp
     from .deployment import load_server_config
     from .update_readiness import probe_targets, running_identity
@@ -306,7 +362,8 @@ async def _status_once(home, wait=0, *, expected=None):
         return {'ok': False, 'service': initial_state, 'message': "The background service manager could not be reached.",
                 'nextStep': service_manager_help() if sys.platform == 'linux' else 'Sign in to your desktop account and retry service status.'}
     if sys.platform == 'win32':
-        return await _windows_status(home, expected, initial_state)
+        options = {'maintenance': True, 'command': command} if maintenance else {}
+        return await _windows_status(home, expected, initial_state, **options)
     try:
         config = load_server_config(home)
         manager = SimpleNamespace(home=home, service=SimpleNamespace(server_config=config, port=config['port']))
@@ -315,25 +372,28 @@ async def _status_once(home, wait=0, *, expected=None):
         token = (Path(home) / 'config/auth/control-token').read_text().strip()
     except (OSError, ValueError, yaml.YAMLError) as error:
         if initial_state == 'not configured':
-            return {"ok": False, "service": initial_state, "message": "Unified's background service is not set up.",
-                    "nextStep": "Run amplifier-unified service install to set it up."}
-        return {"ok": False, "service": initial_state, "message": "Unified's connection settings need attention. Run amplifier-unified doctor.", "detail": str(error)}
+            return {"ok": False, "service": initial_state, "message": "Amplifier's background service is not set up.",
+                    "nextStep": "Run amplifier service install to set it up."}
+        return {"ok": False, "service": initial_state, "message": "Amplifier's connection settings need attention. Run amplifier doctor.", "detail": str(error)}
     deadline = asyncio.get_running_loop().time() + wait
     state = 'unknown'
     listener_checks = []
     diagnostics = {'configuredBinds': config['bind'], 'publicUrls': config['public_origins'],
                    'publicUrlsVerified': False, **scope}
     slots = asyncio.Semaphore(4)
+    observations = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False) as client:
         async def check_listener(url):
             row = {'url': url.removesuffix('/api/health'), 'verified': False}
             try:
                 async with slots:
                     async with client.get(url, ssl=pin, allow_redirects=False,
+                                          **({'params': {'maintenance': '1'}} if maintenance else {}),
                                           headers={'Authorization': 'Bearer ' + token, 'Host': f"localhost:{config['port']}"}) as response:
                         value = await response.json() if response.status == 200 else None
                         if matches_health(value, home, expected):
                             row['verified'] = True
+                            observations[row['url']] = value
                         else:
                             row['detail'] = 'No matching authenticated installation health response.'
             except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
@@ -353,20 +413,26 @@ async def _status_once(home, wait=0, *, expected=None):
             if verified and (state == 'running' or asyncio.get_running_loop().time() >= deadline):
                 # A manual host cannot stand in for a healthy managed service.
                 ok = state == 'running'
-                return {"ok": ok, "responding": True, "service": state,
-                        "message": "Unified is running and responding on this computer." if ok else "Unified responds on this computer, but its background service is " + state + ".",
+                result = {"ok": ok, "responding": True, "service": state,
+                        "message": "Amplifier is running and responding on this computer." if ok else "Amplifier responds on this computer, but its background service is " + state + ".",
                         "url": verified[0], "listenerUrls": verified,
                         "listenerChecks": listener_checks, **diagnostics}
+                if maintenance and isinstance(observations[verified[0]].get('maintenance'), dict):
+                    result['maintenance'] = observations[verified[0]]['maintenance']
+                if command and ok:
+                    result['command'] = await _send_maintenance(client, verified[0] + '/api/health', pin,
+                        {'Authorization': 'Bearer ' + token, 'Host': f"localhost:{config['port']}"}, command)
+                return result
             if asyncio.get_running_loop().time() >= deadline:
                 break
             await asyncio.sleep(.5)
     return {"ok": False, "responding": False, "service": state,
             "listenerUrls": [], "listenerChecks": listener_checks, **diagnostics,
-            "message": f"Unified is not ready yet (background service: {state}).",
-            "nextStep": "Run amplifier-unified service logs to see why startup has not completed."}
+            "message": f"Amplifier is not ready yet (background service: {state}).",
+            "nextStep": "Run amplifier service logs to see why startup has not completed."}
 
 
-async def _windows_status(home, expected, state):
+async def _windows_status(home, expected, state, *, maintenance=False, command=None):
     """Correlate private task receipt, real PID, listener and authenticated app."""
     import aiohttp
     from urllib.parse import urlsplit
@@ -376,7 +442,7 @@ async def _windows_status(home, expected, state):
     result = {"ok": False, "service": state, "responding": False,
               "probeAttempted": False, "processVerified": False,
               "message": "Windows background host is not ready.",
-              "nextStep": "Run amplifier-unified service status --verbose; preserve the failed stage before retrying."}
+              "nextStep": "Run amplifier service status --verbose; preserve the failed stage before retrying."}
     started = phase_started = time.monotonic()
     phase, durations = 'task', {}
 
@@ -441,6 +507,7 @@ async def _windows_status(home, expected, state):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2),
                                              trust_env=False) as client:
                 async with client.get(url, ssl=pin, allow_redirects=False,
+                                      **({'params': {'maintenance': '1'}} if maintenance else {}),
                                       headers={"Authorization": "Bearer " + token,
                                                "Host": address.netloc}) as response:
                     mark('response')
@@ -455,11 +522,18 @@ async def _windows_status(home, expected, state):
                 if not matches_health(value, home, expected):
                     code = 'http_status' if http_status != 200 else 'health_mismatch'
                     continue
-                return {**finish('ready'), "ok": True, "service": "running", "responding": True,
+                ready = {**finish('ready'), "ok": True, "service": "running", "responding": True,
                         "processVerified": True, "pid": record["pid"], "created": record["created"],
                         "url": url.removesuffix("/api/health"),
                         "publicUrls": config["public_origins"], "publicUrlsVerified": False,
-                        "message": "Unified's owner-logon host is running and responding on this computer."}
+                        "message": "Amplifier's owner-logon host is running and responding on this computer."}
+                if maintenance and isinstance(value.get('maintenance'), dict):
+                    ready['maintenance'] = value['maintenance']
+                if command:
+                    async with aiohttp.ClientSession(trust_env=False) as client:
+                        ready['command'] = await _send_maintenance(client, url, pin,
+                            {'Authorization': 'Bearer ' + token, 'Host': address.netloc}, command)
+                return ready
             code = 'owner_changed'
     except (OSError, ValueError, RuntimeError, aiohttp.ClientError, TimeoutError) as error:
         code = ('timeout' if isinstance(error, TimeoutError) else
@@ -571,13 +645,25 @@ def display(result, *, as_json=False, verbose=False):
             '·✓•'.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
         except UnicodeEncodeError:
             separator, passed, failed = '-', '[ok]', '[!]'
-        print(f'Amplifier Unified {separator} Installation check')
+        print(f'Amplifier {separator} Installation check')
         for row in result['checks']:
             print((passed if row['ok'] else failed) + ' ' + row['message'])
             if verbose and row.get('detail'):
                 print('  ' + row['detail'])
     else:
         print(result['message'])
+        maintenance = result.get('maintenance', {})
+        current = maintenance.get('updates', {}).get('currentStatus', {})
+        if current.get('title'):
+            print(current['title'])
+        if current.get('detail'):
+            print(current['detail'])
+        if maintenance.get('channel'):
+            print('Update channel: ' + maintenance['channel'])
+        if verbose:
+            for part in maintenance.get('parts', []):
+                version = part.get('version') or part.get('current')
+                print(f"{part.get('name') or part.get('id')}: {version or 'not observed'}")
         for url in result.get('listenerUrls', [result['url']] if result.get('ok') and result.get('url') else []):
             print('Host listener: ' + url)
         for row in result.get('listenerChecks', []):

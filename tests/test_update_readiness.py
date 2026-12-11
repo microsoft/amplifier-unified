@@ -145,6 +145,47 @@ async def test_readiness_publishes_confirmation_with_current_progress_and_contro
         await service.close()
 
 
+async def test_whole_update_resumes_original_desktop_only_after_exact_host_readiness(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from amplifier_web import app_updates, consumer_online_windows
+    from test_release_channels import native_recipe
+    delivery = {'recipe': {**native_recipe(), 'version': __version__, 'revision': REVISION}}
+    intent = {'id': 'original-update', 'scope': 'whole'}
+    native = {'requestId': intent['id'], 'operation': 'e' * 32, 'status': 'waiting-for-service',
+              'channel': 'recommended', 'delivery': delivery, 'readyToExit': False}
+    service, manager = make_manager(tmp_path, monkeypatch, state={
+        'phase': 'activating', 'pendingRestart': {**TARGET, 'updateIntent': intent},
+        'applicationIntent': intent, 'nativeUpdate': native,
+        'application': {'id': 'application', 'status': 'update', 'consumerBundle': delivery},
+        'sequence': {'stage': 'application', 'install': True}})
+    prepare = AsyncMock(return_value={'status': 'native-ready', 'readyToExit': True,
+        'requestSha256': 'f' * 64, 'message': 'Reopen to finish.'})
+    monkeypatch.setattr(app_updates, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(app_updates, 'native_application', lambda *args, **kwargs: {'status': 'update'})
+    monkeypatch.setattr(consumer_online_windows, 'prepare_native_update', prepare)
+    try:
+        await app_updates.stage_native_application(manager)
+        prepare.assert_not_awaited()
+        assert await manager.confirm_readiness(health(manager))
+        state = service.state['updates']
+        assert state['sequence']['install'] and state['sequence']['nextStage'] == 'included'
+        # The existing next-stage check clears applicationIntent; the desktop
+        # still belongs to the original installation request and recipe.
+        state['applicationIntent'] = None
+        state['error'] = 'An independent component could not be checked.'
+        await app_updates.stage_native_application(manager)
+        await app_updates.stage_native_application(manager)
+        prepare.assert_awaited_once_with(manager.home, delivery, 'recommended', native['operation'])
+        assert state['nativeUpdate']['requestId'] == intent['id']
+        assert state['nativeUpdate']['status'] == 'native-ready'
+        assert state['nativeUpdate']['delivery'] == delivery
+        assert state['applicationResult']['phase'] == 'restart-ack'
+        assert state['error'] == 'An independent component could not be checked.'
+        assert not service.runtime.sent and not service.runtime.started
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize('outcome', ['stable', 'still-staged', 'changed-target'])
 async def test_same_version_settlement_requires_exact_stable_installation(tmp_path, monkeypatch, outcome):
     from amplifier_web import app_updates

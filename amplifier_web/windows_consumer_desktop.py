@@ -13,26 +13,14 @@ import re
 import subprocess
 
 from .consumer_bundles import _path, _object, _regular
+from .consumer_composition import native_version as _version
 
 FOLDER = 'bin/desktop'
 MANIFEST = 'client-manifest.json'
 MAX_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 4096
 MAX_MANIFEST_BYTES = 1024 * 1024
-
-
-def _version(value):
-    """Native SemVer order: previews precede final; build labels do not rank."""
-    if not isinstance(value, str):
-        return None
-    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?'
-                         r'(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?', value)
-    if match is None:
-        return None
-    preview = match[4]
-    parts = tuple((0, int(part)) if part.isdecimal() else (1, part)
-                  for part in preview.split('.')) if preview is not None else ()
-    return (*map(int, match.group(1, 2, 3)), preview is None, parts)
+SELECTION_FIELDS = frozenset({'source', 'version', 'target', 'manifestSha256', 'entrypoint'})
 
 
 def inventory(raw, target):
@@ -121,7 +109,30 @@ def source_info(path, checksum, target):
     return selection(raw, value), raw, value
 
 
-def installed(root):
+def _identity(selected):
+    if selected is not None and (
+            not isinstance(selected, dict) or set(selected) not in (SELECTION_FIELDS, SELECTION_FIELDS | {'releaseSelection'})
+            or selected.get('target') not in {'windows-x86_64', 'windows-aarch64'}
+            or selected.get('entrypoint') != 'Amplifier.exe'
+            or not isinstance(selected.get('source'), str) or not re.fullmatch('[a-f0-9]{40}', selected['source'])
+            or _version(selected.get('version')) is None
+            or not isinstance(selected.get('manifestSha256'), str) or not re.fullmatch('[a-f0-9]{64}', selected['manifestSha256'])):
+        raise ValueError('The installed native app selection is invalid. Its files were kept.')
+    if selected is not None and 'releaseSelection' in selected:
+        floor = selected['releaseSelection']
+        if (not isinstance(floor, dict) or set(floor) != {'sequence', 'recipeSha256'}
+                or type(floor['sequence']) is not int or floor['sequence'] < 1
+                or not isinstance(floor['recipeSha256'], str) or not re.fullmatch('[a-f0-9]{64}', floor['recipeSha256'])):
+            raise ValueError('The installed native release ordering record is invalid. Its files were kept.')
+    return {key: selected[key] for key in SELECTION_FIELDS} if selected is not None else None
+
+
+def installed_completion(root):
+    """Read the original completion once, keeping missing distinct from no desktop.
+
+    A present record is not by itself proof of a headless installation: the
+    caller must also establish packaged completion and absence of app files.
+    """
     from .windows_files import directory
     from .windows_uninstall import COMPLETE
     with directory(root, owned_root=root) as owner:
@@ -132,15 +143,50 @@ def installed(root):
     if not isinstance(record, dict) or record.get('schema') != 1:
         raise ValueError('The installed setup completion record is invalid.')
     selected = record.get('desktop')
-    if selected is not None and (
-            not isinstance(selected, dict) or set(selected) != {'source', 'version', 'target', 'manifestSha256', 'entrypoint'}
-            or selected.get('target') not in {'windows-x86_64', 'windows-aarch64'}
-            or selected.get('entrypoint') != 'Amplifier.exe'
-            or not isinstance(selected.get('source'), str) or not re.fullmatch('[a-f0-9]{40}', selected['source'])
-            or _version(selected.get('version')) is None
-            or not isinstance(selected.get('manifestSha256'), str) or not re.fullmatch('[a-f0-9]{64}', selected['manifestSha256'])):
-        raise ValueError('The installed native app selection is invalid. Its files were kept.')
+    _identity(selected)
+    return record
+
+
+def installed_record(root):
+    """Read inventory identity and its optional accepted-release ordering floor."""
+    record = installed_completion(root)
+    return record.get('desktop') if record is not None else None
+
+
+def installed(root):
+    return _identity(installed_record(root))
+
+
+def release_selection(recipe, *, previous=None):
+    """Ordering is retained separately from the observed five-field inventory."""
+    from .consumer_composition import validate_recipe
+    recipe = validate_recipe(recipe)
+    if recipe['schemaVersion'] != 2 or 'native' not in recipe:
+        raise ValueError('The native update needs its exact ordered release selection.')
+    _identity(previous)
+    floor = previous.get('releaseSelection') if previous is not None else None
+    selected = {'sequence': recipe['sequence'], 'recipeSha256': hashlib.sha256(
+        json.dumps(recipe, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+    if floor is not None and (selected['sequence'] < floor['sequence'] or
+            selected['sequence'] == floor['sequence'] and selected != floor):
+        raise ValueError('The native release is older or changed its accepted sequence.')
     return selected
+
+
+def completion(selected, *, recipe=None, previous=None):
+    """Offline Repair preserves ordering without claiming an online selection."""
+    identity = _identity(selected)
+    _identity(previous)
+    if identity is None:
+        return None
+    floor = previous.get('releaseSelection') if previous is not None else None
+    if recipe is not None and recipe.get('schemaVersion') == 2 and recipe.get('native') is not None:
+        from .consumer_composition import validate_recipe
+        recipe = validate_recipe(recipe, target=identity['target'])
+        native = recipe['native']
+        if all(native[key] == identity[key] for key in ('version', 'source', 'manifestSha256')):
+            floor = release_selection(recipe, previous=previous)
+    return {**identity, **({'releaseSelection': floor} if floor is not None else {})}
 
 
 def verified(root, selected, *, contents=True):
@@ -190,18 +236,49 @@ def _verify_members(root, raw, value, *, complete, contents):
         raise ValueError('Run Amplifier Setup to restore its missing app files.')
 
 
+def stage_directory(root, request):
+    """One operation-owned source location; never an arbitrary inside-root repair."""
+    from .windows_files import address
+    operation, incoming = request.get('operation'), request.get('windowsDesktop')
+    if (request.get('nativeOnly') is not True or not isinstance(operation, str)
+            or not re.fullmatch('[a-f0-9]{32}', operation) or not isinstance(incoming, dict)
+            or set(incoming) != {'directory', 'sha256'} or not isinstance(incoming['directory'], str)
+            or not isinstance(incoming['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', incoming['sha256'])):
+        raise ValueError('Choose the exact native operation’s private source folder.')
+    source = address(root) / 'temp' / ('native-' + operation) / 'source'
+    if incoming['directory'] != str(source):
+        raise ValueError('Keep native extraction in its exact operation’s private source folder.')
+    return source
+
+
+def source_location(root, request):
+    """Ordinary Repair stays external; only a confirmed native stage is internal."""
+    incoming = request.get('windowsDesktop')
+    source = Path(incoming['directory']) if incoming is not None else None
+    # A replaced parent must not turn the operation's internal spelling into
+    # an apparently external source and bypass its saved directory identity.
+    if source is not None and (source.is_relative_to(root) or source.resolve().is_relative_to(Path(root).resolve())):
+        from .consumer_online_windows import native_stage_source
+        stage_directory(root, request)
+        return native_stage_source(root, request)
+    return None
+
+
 def prepare(root, request, *, pending=None):
     """Selection and live-process refusal happen before Setup starts an effect."""
     from .application_retention import process_references
-    earlier = installed(root) if Path(root).exists() else None
+    previous = installed_record(root) if Path(root).exists() else None
+    earlier = _identity(previous)
     incoming = request.get('windowsDesktop')
     if incoming is None:
         if pending is not None:
             raise ValueError('The pending native app requires its exact source package.')
         return earlier
-    if Path(incoming['directory']).resolve().is_relative_to(Path(root).resolve()):
-        raise ValueError('Keep the selected native app outside the installation being repaired.')
+    source_location(root, request)
     selected, raw, value = source_info(incoming['directory'], incoming['sha256'], request['target'])
+    # A captured native release carries ordering even when the host is current.
+    # An offline installer has no self-referential final recipe and keeps the floor.
+    completion(selected, recipe=request.get('delivery', {}).get('recipe'), previous=previous)
     if pending is not None and pending != selected:
         raise ValueError('The pending native app differs from the saved setup selection.')
     if earlier is not None and _version(selected['version']) < _version(earlier['version']):
@@ -262,6 +339,127 @@ def install(root, request, *, pending=None):
             else:
                 owner.publish_private(MANIFEST, raw)
     verified(root, selected)
+
+
+def native_selection(request):
+    """Read one captured native selection without inventing host provenance."""
+    from .consumer_updates import validate_delivery
+    if (not isinstance(request, dict) or request.get('target') not in {'windows-x86_64', 'windows-aarch64'}
+            or not isinstance(request.get('version'), str) or not re.fullmatch(r'\d+\.\d+\.\d+', request['version'])
+            or not isinstance(request.get('revision'), str) or not re.fullmatch('[a-f0-9]{40}', request['revision'])):
+        raise ValueError('Choose the exact native installer and its selected host.')
+    delivery = validate_delivery(request.get('delivery'), version=request['version'], target=request['target'])
+    if delivery.get('kind') == 'composed':
+        recipe = delivery['recipe']
+        native = recipe.get('native')
+        if ('nativeInstallerReceipt' in request or native is None or recipe['revision'] != request['revision']):
+            raise ValueError('The native app update has no exact release selection.')
+        return {key: native[key] for key in ('source', 'version', 'manifestSha256')} | {
+            'target': recipe['target'], 'entrypoint': 'Amplifier.exe'}
+    receipt = request.get('nativeInstallerReceipt')
+    try:
+        raw = json.dumps(receipt, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError('The complete native installer receipt is invalid.') from None
+    fields = {'schemaVersion', 'kind', 'target', 'version', 'source', 'bootstrapSha256', 'compiled',
+              'signed', 'nativeInstallQualified', 'host', 'includesApplication', 'desktop', 'webview2', 'file', 'sha256'}
+    host = {'version': request['version'], 'source': request['revision'], 'target': request['target'],
+            **{key: delivery[key] for key in ('sha256', 'manifestSha256')}}
+    if (request.get('nativeOnly') is not True or len(raw) > 128 * 1024
+            or not isinstance(receipt, dict) or set(receipt) != fields
+            or type(receipt.get('schemaVersion')) is not int or receipt['schemaVersion'] != 1
+            or receipt.get('kind') != 'windows-inno-complete-installer'
+            or receipt.get('compiled') is not True or receipt.get('includesApplication') is not True
+            or type(receipt.get('signed')) is not bool or type(receipt.get('nativeInstallQualified')) is not bool
+            or any(receipt.get(key) != host[key] for key in ('version', 'source', 'target'))
+            or receipt.get('host') != host
+            or any(not isinstance(receipt.get(key), str) or not re.fullmatch('[a-f0-9]{64}', receipt[key])
+                   for key in ('sha256', 'bootstrapSha256'))
+            or not isinstance(receipt.get('file'), str) or not receipt['file']
+            or not isinstance(receipt.get('webview2'), dict)
+            or not isinstance(receipt.get('desktop'), dict) or set(receipt['desktop']) != SELECTION_FIELDS):
+        raise ValueError('The complete native installer differs from the selected host.')
+    selected = _identity(receipt['desktop'])
+    if selected['target'] != request['target']:
+        raise ValueError('The complete native installer targets another platform.')
+    incoming = request.get('windowsDesktop')
+    if not isinstance(incoming, dict) or incoming.get('sha256') != selected['manifestSha256']:
+        raise ValueError('The complete native installer differs from its selected app inventory.')
+    return selected
+
+
+def native_order(request, previous):
+    """Keep published ordering; complete media grants no new sequence."""
+    from . import release_channels
+    selected, earlier = native_selection(request), _identity(previous)
+    recipe = request['delivery'].get('recipe')
+    if recipe is not None:
+        release_selection(recipe, previous=previous)
+        return release_channels.compare_native(recipe, installed=earlier)
+    if earlier is None:
+        return None
+    if earlier['target'] != selected['target']:
+        raise ValueError('The installed native app targets another platform.')
+    if selected == earlier:
+        return 'current'
+    if 'releaseSelection' in previous:
+        raise ValueError('Use the ordered release selection to replace this native app.')
+    return 'ahead' if _version(selected['version']) < _version(earlier['version']) else 'update'
+
+
+def verify_native_installer(request):
+    """Verify the supplied local EXE; the compiler's recorded path is inert."""
+    from .consumer_composition import MAX_BYTES as MAX_INSTALLER_BYTES, verify_artifact
+    native_selection(request)
+    installer = request.get('nativeInstaller')
+    if not isinstance(installer, str) or not Path(installer).is_absolute():
+        raise ValueError('Choose the exact retained native installer.')
+    recipe = request['delivery'].get('recipe')
+    if recipe is not None:
+        return verify_artifact(installer, recipe['native']['installer'])
+    installer = Path(installer)
+    size = _regular(installer).st_size
+    if (not 0 < size <= MAX_INSTALLER_BYTES
+            or not _matches(installer, {'size': size, 'sha256': request['nativeInstallerReceipt']['sha256']})):
+        raise ValueError('The complete native installer differs from its compiler receipt.')
+    return installer
+
+
+def native_source(request):
+    """Bind the final installer and its exact native inventory before effects."""
+    expected = native_selection(request)
+    incoming = request.get('windowsDesktop')
+    if (not isinstance(incoming, dict) or set(incoming) != {'directory', 'sha256'}
+            or not isinstance(incoming['directory'], str) or not Path(incoming['directory']).is_absolute()
+            or not isinstance(incoming['sha256'], str) or not re.fullmatch('[a-f0-9]{64}', incoming['sha256'])):
+        raise ValueError('Choose the exact native installer and its selected app files.')
+    verify_native_installer(request)
+    selected, _, _ = source_info(incoming['directory'], incoming['sha256'], request['target'])
+    if selected != expected:
+        raise ValueError('The native app differs from the selected release.')
+    return selected
+
+
+def remove_previous(root, raw, selected):
+    """Finish only old-file removal, never interpret a mixed old/new copy."""
+    from .application_retention import process_references
+    from .windows_removal import folder
+    value = inventory(raw, selected['target'])
+    if selection(raw, value) != selected or installed(root) != selected:
+        raise ValueError('The original native app ownership changed. Its files were kept.')
+    root = Path(root)
+    if process_references([str(root / FOLDER)]):
+        raise ValueError('Quit Amplifier before finishing its saved native update.')
+    if not os.path.lexists(root / FOLDER):
+        return  # A lost removal result does not authorize another copy phase.
+    with folder(root / 'bin') as owned:
+        identity = owned.identity('desktop')
+        _verify_members(root, raw, value, complete=False, contents=True)
+        if process_references([str(root / FOLDER)]):
+            raise ValueError('The native app is still in use. Its saved update was kept.')
+        result = owned.remove(['desktop'], expected_folders={'desktop': identity})
+        if result['leftCount'] or os.path.lexists(root / FOLDER):
+            raise ValueError('The previous native app removal is unconfirmed. Keep its saved update.')
 
 
 def launch(root, *, background=False):

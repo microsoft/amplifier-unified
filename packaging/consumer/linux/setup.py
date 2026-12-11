@@ -7,22 +7,30 @@ import os
 from pathlib import Path
 import platform
 import runpy
-import shlex
 import subprocess
 import sys
 
 
-# The composed .run carries this exact source from its selected wheel. Source
-# checks import the canonical owner directly; neither route authors a copy.
-_browser_companion = Path(__file__).with_name("consumer_browser_setup.py")
-if _browser_companion.is_file():
-    _browser = runpy.run_path(str(_browser_companion))
-    desktop_entry = _browser["desktop_entry"]
-    browser_guidance = _browser["browser_guidance"]
-    open_browser_setup = _browser["open_browser_setup"]
-    open_browser = _browser["open_browser"]
-else:
-    from amplifier_web.consumer_browser_setup import desktop_entry, browser_guidance, open_browser_setup, open_browser
+def finish_setup(python, result, args):
+    """Use the verified package's ordinary completion, not a copied module."""
+    command = [str(python), "-B", "-I", "-m", "amplifier_web.consumer_browser_setup"]
+    if args.headless:
+        command.append("--headless")
+    if args.no_open or args.foreground or args.no_start:
+        command.append("--no-open")
+    try:
+        completed = subprocess.run(command, input=json.dumps(result), capture_output=True,
+                                   text=True, timeout=90)
+        finished = json.loads(completed.stdout.splitlines()[-1])
+        if (not isinstance(finished, dict) or type(finished.get("ok")) is not bool
+                or (completed.returncode and finished["ok"])):
+            raise ValueError("Setup completion did not return its result")
+        return finished
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        # Installation already confirmed its outcome. Preserve that identity
+        # and report only this final step as unknown; never replay setup here.
+        return {**result, "ok": False, "completion": {"status": "unknown"},
+                "message": "Amplifier is installed, but its shortcut and browser guidance did not confirm completion. Your installation and chats are kept."}
 
 
 def setup_action(python, base, request):
@@ -136,9 +144,21 @@ def perform_setup(python, base, selected, args, destination):
     return prepared
 
 
+def default_destination():
+    # This wrapper runs in bare Python, before the verified app can be entered.
+    # Keep the same bounded candidate names as online setup; discovery alone
+    # decides whether a present folder is an installation or a refusal.
+    base = Path.home() / ".local/share"
+    roots = [base / name for name in ("amplifier", "amplifier-unified", "amplifier-host")]
+    present = [root for root in roots if os.path.lexists(root)]
+    if len(present) > 1:
+        raise ValueError("More than one Amplifier folder exists. Choose the installation folder explicitly; its files were kept.")
+    return present[0] if present else roots[0]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Install the included Amplifier host for your Linux account.")
-    parser.add_argument("--destination", type=Path, help="Private installation folder (default: ~/.local/share/amplifier-host)")
+    parser.add_argument("--destination", type=Path, help="Private installation folder (default: ~/.local/share/amplifier; existing installations keep their folder)")
     parser.add_argument("--headless", action="store_true", help="No browser or desktop shortcut")
     parser.add_argument("--foreground", action="store_true", help="Run in this terminal without background registration")
     parser.add_argument("--no-start", action="store_true", help="Install only; do not start a service or host")
@@ -170,7 +190,7 @@ def main(argv=None):
     architecture = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
     if selected["target"] != "linux-" + architecture:
         raise ValueError("This download is for another kind of computer")
-    destination = (args.destination or Path.home() / ".local/share/amplifier-host").expanduser().absolute()
+    destination = (args.destination or default_destination()).expanduser().absolute()
     if any(ord(char) < 32 or ord(char) == 127 for char in str(destination)):
         raise ValueError("The installation folder has an invalid path")
     # The verifier is copied byte-for-byte from the selected host bundle by the
@@ -184,9 +204,7 @@ def main(argv=None):
     installed = result.get("ok") is True and (result.get("status") == "ready" or (
         result.get("status") == "installed" and result.get("service", {}).get("requested") is False))
     if installed:
-        guidance = browser_guidance(result)
-        if guidance is not None:
-            result["browserSetup"] = guidance
+        result = finish_setup(staged["python"], result, args)
         launcher = Path(result["launcher"])
         if args.windows_sign_in and result["service"].get("ready") is not True:
             result["windowsStartup"] = {"registered": False, "outcome": "not-requested"}
@@ -206,28 +224,11 @@ def main(argv=None):
                 result["windowsStartup"] = {"registered": None, "outcome": "unknown"}
                 result["ok"] = False
                 result["message"] = "The host is installed. Windows sign-in startup needs inspection before retrying."
-        if not args.headless:
-            data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-            if not data.is_absolute():
-                raise ValueError("The desktop data folder must be absolute")
-            result["shortcut"] = desktop_entry(launcher, data / "applications/amplifier-unified.desktop")
-        if result["service"].get("ready") is True and not (args.headless or args.no_open or args.foreground or args.no_start):
-            result["browserLaunchRequested"] = (open_browser_setup(guidance["guide"]) if guidance is not None
-                                                 else open_browser(result["network"]["origin"]))
-            result["browserEntry"] = "setup-guide" if guidance is not None else "local-address"
-        if guidance is not None:
-            result["browserTrustVerified"] = False
-        print("Amplifier is installed. " + ("The background host is ready." if result["service"].get("ready") else "Start it when you are ready."))
-        print("Address: " + result["network"]["origin"])
-        if guidance is not None:
-            print("Browser trust is a separate operating-system step; this installer has not changed the system trust store.")
-            print("Browser setup guide: " + guidance["guide"])
-        print("Launch again: " + shlex.quote(str(launcher)))
+        print(result.get("message") or "Amplifier is installed.",
+              file=sys.stdout if result.get("ok") else sys.stderr)
         if args.windows_sign_in and result["windowsStartup"].get("registered") is True:
             print("Windows sign-in startup keeps this WSL host available while you are signed in. It does not run before sign-in.")
             print("Stopping the distro or Linux service ends that run; Amplifier does not start it again automatically.")
-        elif args.windows_sign_in:
-            print(result["message"], file=sys.stderr)
     else:
         print(result.get("message") or result.get("service", {}).get("message") or "Amplifier setup needs attention.", file=sys.stderr)
         print("Your installed files and setup evidence are preserved.", file=sys.stderr)

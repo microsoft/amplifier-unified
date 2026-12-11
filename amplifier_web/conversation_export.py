@@ -221,7 +221,7 @@ def chat_reference_lines(references, message, *, include_ids=False):
         else:
             continue
         text = 'Chat reference: ' + plain(item['title']) + ' — ' + plain(item['workspace'])
-        text += ' (host-local reference; ' + ('unavailable' if not item['available'] else 'open in Unified') + ')'
+        text += ' (host-local reference; ' + ('unavailable' if not item['available'] else 'open in Amplifier') + ')'
         if include_ids:
             text += ' — ID: ' + plain(item['targetSessionId'])
         result.append(text)

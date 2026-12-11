@@ -71,3 +71,22 @@ def test_signing_rejects_symlink_and_non_native_interpreter(tmp_path):
     python.symlink_to(tmp_path / 'elsewhere')
     with pytest.raises(ValueError, match='ordinary'):
         signing.native_files(root)
+
+
+def test_included_engine_signing_grants_hypervisor_only_to_qemu(tmp_path):
+    root, python, _, _ = runtime(tmp_path)
+    names = ['bin/qemu-system-aarch64', 'bin/qemu-img', 'bin/xorriso', 'lib/libglib.dylib']
+    paths = [root / 'runtime/sandbox' / name for name in names]
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes.fromhex('cffaedfe') + b'engine')
+    grants = {}
+    def run(command, **kwargs):
+        if '--sign' in command:
+            grants[Path(command[-1])] = (plistlib.loads(Path(command[command.index('--entitlements') + 1]).read_bytes())
+                                        if '--entitlements' in command else {})
+    receipt = signing.sign_runtime(root, python=python, identity='-', run=run)
+    assert grants[paths[0]] == {'com.apple.security.hypervisor': True}
+    assert all(grants[path] == {} for path in paths[1:])
+    assert 'com.apple.security.hypervisor' not in grants[python]
+    assert {str(path.relative_to(root)) for path in paths} <= {row['path'] for row in receipt['files']}

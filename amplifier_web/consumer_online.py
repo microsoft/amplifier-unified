@@ -1,4 +1,4 @@
-"""Small online installer shared by native packages and the bash entry.
+"""Shared setup reader for public releases or included complete packages.
 
 Only selected verified application code runs. The bootstrap never edits a host
 database, pauses work, registers a service or handles certificate trust itself.
@@ -17,9 +17,11 @@ import subprocess
 import sys
 import tempfile
 import uuid
+import zipfile
 
 from . import release_channels as channels
-from .consumer_composition import compose
+from .consumer_composition import RELEASE_URL, compose
+from .consumer_bundles import _io_path, stage_archive
 from . import update_diagnostics as diagnostics
 
 
@@ -50,7 +52,14 @@ def default_destination():
         return Path(base) / "Amplifier"
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Amplifier"
-    return Path.home() / ".local/share/amplifier-unified"
+    base = Path.home() / ".local/share"
+    roots = [base / name for name in ("amplifier", "amplifier-unified", "amplifier-host")]
+    present = [root for root in roots if os.path.lexists(root)]
+    if len(present) > 1:
+        raise ValueError("More than one Amplifier folder exists. Choose the installation folder explicitly; its files were kept.")
+    # Existence selects only where to inspect. Ordinary discovery must still
+    # prove ownership, including an unfinished setup or a completed removal.
+    return present[0] if present else roots[0]
 
 
 def _write_new(path, value, *, directory=None):
@@ -100,7 +109,38 @@ def _backend(python, request, request_path, *, operation_mode=False):
     return value
 
 
+def _selection(args):
+    """Select public inputs or explicit complete media, never a fallback."""
+    archive = getattr(args, "host_archive", None)
+    checksum = getattr(args, "host_archive_sha256", None)
+    manifest = getattr(args, "host_manifest_sha256", None)
+    if all(item is None for item in (archive, checksum, manifest)):
+        return channels.resolve(args.channel or channels.DEFAULT)
+    if (sys.platform not in {"linux", "win32"} or archive is None
+            or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
+                   for value in (checksum, manifest))):
+        raise ValueError("Complete setup needs its host archive and both exact checksums.")
+    if args.channel is not None:
+        raise ValueError("This package includes its selected software. Setup keeps your saved update channel.")
+    archive = Path(archive)
+    if (not archive.is_absolute() or archive.resolve(strict=True) != archive
+            or any(ord(char) < 32 or ord(char) == 127 for char in str(archive))):
+        raise ValueError("The complete host archive must be an absolute ordinary path.")
+    return {"channel": channels.DEFAULT, "completeHost": {
+        "archive": str(archive), "sha256": checksum, "manifestSha256": manifest,
+        "target": channels.target()}}
+
+
 def _prepare(selection, folder):
+    if "completeHost" in selection:
+        selected = selection["completeHost"]
+        archive = Path(selected["archive"])
+        try:
+            result = stage_archive(archive, folder / "payload", expected_archive_sha256=selected["sha256"],
+                                   expected_sha256=selected["manifestSha256"], target=selected["target"])
+        except zipfile.BadZipFile as error:
+            raise ValueError("The complete host archive is invalid. Obtain an intact setup package.") from error
+        return archive, result
     inputs = channels.download(selection["recipe"], folder / "inputs")
     result = compose(inputs / "application.zip", inputs / "runtime.zip", inputs / "manifest.json",
                      folder / "payload", recipe=selection["recipe"])
@@ -114,7 +154,7 @@ def _frame(value):
     print(raw, flush=True)
 
 
-def _read_plan(value, selection):
+def _read_plan(value, version, channel):
     fields = {"action", "channel", "version", "installedVersion", "canConfirm", "requiresPrivateFolder", "message"}
     if (not isinstance(value, dict) or set(value) != fields
             or type(value.get("canConfirm")) is not bool
@@ -123,8 +163,8 @@ def _read_plan(value, selection):
                 value.get("action") != "update" or value.get("canConfirm") is not True)
             or value.get("action") not in (None, "install", "update", "repair")
             or value["canConfirm"] != (value["action"] is not None)
-            or value.get("channel") != selection["channel"]
-            or value.get("version") != selection["recipe"]["version"]
+            or value.get("channel") != channel
+            or value.get("version") != version
             or value.get("installedVersion") is not None and (
                 not isinstance(value["installedVersion"], str)
                 or not re.fullmatch(r"\d+\.\d+\.\d+", value["installedVersion"]))
@@ -284,11 +324,11 @@ def operation(args):
 
 def _operation(args, request, check):
     args._phase = "resolve"
-    selection = channels.resolve(args.channel or channels.DEFAULT)
+    selection = _selection(args)
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         candidate = folder / "candidate-0"
         candidate.mkdir(mode=0o700)
         _, prepared = _prepare(selection, candidate)
@@ -347,11 +387,11 @@ def remove(args):
 
 def _remove(args, request, check=lambda: None):
     args._phase = "resolve"
-    selection = channels.resolve(args.channel or channels.DEFAULT)
+    selection = _selection(args)
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         candidate = folder / "candidate-0"
         candidate.mkdir(mode=0o700)
         _, prepared = _prepare(selection, candidate)
@@ -439,11 +479,17 @@ def _check_result_parent(args):
 
 
 def _install_request(args, destination, selection, inputs, prepared):
-    recipe = selection["recipe"]
+    if "completeHost" in selection:
+        identity = {"version": prepared["version"], "revision": prepared["source"], "target": prepared["target"]}
+        delivery = {key: selection["completeHost"][key] for key in ("sha256", "manifestSha256", "target")}
+        delivery["url"] = (f"{RELEASE_URL}v{identity['version']}/"
+                           f"amplifier-unified-{identity['version']}-{identity['target']}.zip")
+    else:
+        identity = {key: selection["recipe"][key] for key in ("version", "revision", "target")}
+        delivery = channels.delivery(selection)
     request = {"schemaVersion": 1, "action": "plan", "confirmPlan": True,
                "destination": str(destination), "archive": str(inputs),
-               "payload": prepared["directory"], "delivery": channels.delivery(selection),
-               **{key: recipe[key] for key in ("version", "revision", "target")},
+               "payload": prepared["directory"], "delivery": delivery, **identity,
                "channel": selection["channel"], "repair": args.repair,
                "adoptExisting": args.adopt_existing, "makeSharedPrivate": args.make_shared_private,
                "noOpen": args.no_open}
@@ -523,17 +569,20 @@ def _install(args, target):
     if not destination.is_absolute():
         raise ValueError("Choose an absolute installation folder.")
     args._phase = "resolve"
-    selection = channels.resolve(args.channel or channels.DEFAULT)
+    selection = _selection(args)
     # A verified package supplies discovery even if the old app is damaged.
     # Keep its preparation in this process; a native confirmation is not a
     # second installer invocation or another download of identical bytes.
     args._phase = "prepare"
     temporary_root = Path(tempfile.gettempdir()).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=temporary_root) as temporary:
-        folder = Path(temporary)
+    # The archive may contain paths above Windows' ordinary path limit. Give
+    # tempfile the same I/O form as staging so cleanup can remove those files;
+    # requests and payload identities still use the ordinary path below.
+    with tempfile.TemporaryDirectory(prefix="amplifier-setup-", dir=_io_path(temporary_root)) as temporary:
+        folder = temporary_root / Path(temporary).name
         prepared_recipes = {}
         def prepare(selected):
-            key = json.dumps(selected["recipe"], sort_keys=True, separators=(",", ":"))
+            key = json.dumps(selected.get("completeHost", selected.get("recipe")), sort_keys=True, separators=(",", ":"))
             if key not in prepared_recipes:
                 chosen_folder = folder / ("candidate-" + str(len(prepared_recipes)))
                 chosen_folder.mkdir(mode=0o700)
@@ -547,6 +596,8 @@ def _install(args, target):
             return {**found, "failurePhase": "discover"}
         _check_repair_target(target, found)
         chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
+        if "completeHost" in selection:
+            selection = {**selection, "channel": chosen}
         explicit_channel = args.channel is not None
         request_number = 0
         while True:
@@ -564,7 +615,7 @@ def _install(args, target):
             _check_repair_target(target, planned, found)
             if not explicit_channel and planned.get("channel", channels.DEFAULT) != chosen:
                 raise ValueError("The saved update channel changed. Check Setup again to use its current choice.")
-            plan = _read_plan(planned.get("plan"), selection)
+            plan = _read_plan(planned.get("plan"), request["version"], chosen)
             token = uuid.uuid4().hex
             if pipe:
                 _frame({"schemaVersion": 1, "event": "plan", "token": token, **plan})
@@ -579,6 +630,8 @@ def _install(args, target):
                     return {"schemaVersion": 1, "ok": True, "status": "cancelled", "operation": None,
                             "message": "Setup was cancelled. Nothing was changed."}
                 if decision["decision"] == "choose-channel":
+                    if "completeHost" in selection:
+                        raise ValueError("This package keeps your saved update channel. Choose a channel later in Settings.")
                     chosen = decision["channel"]
                     explicit_channel = True
                     continue
@@ -608,6 +661,10 @@ def _install(args, target):
             result = _backend(prepared["python"], request, folder / "install.json")
             if result.get("ok") is False or result.get("status") not in {"ready", "installed"}:
                 result = {**result, "failurePhase": "install"}
+            if "completeHost" in selection:
+                return {**result, "channel": chosen, "completeHost": {
+                    **{key: request[key] for key in ("version", "revision", "target")},
+                    **{key: selection["completeHost"][key] for key in ("sha256", "manifestSha256")}}}
             recipe = selection["recipe"]
             return {**result, "channel": chosen, "release": {
                 **{key: recipe[key] for key in ("version", "revision", "target", "sequence")},
@@ -617,6 +674,9 @@ def _install(args, target):
 def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
+    parser.add_argument("--host-archive", type=Path, help="Use this complete host ZIP without downloading software")
+    parser.add_argument("--host-archive-sha256", help="Selected complete host ZIP checksum")
+    parser.add_argument("--host-manifest-sha256", help="Selected complete host manifest checksum")
     parser.add_argument("--destination")
     parser.add_argument("--existing-home", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--repair", action="store_true")

@@ -59,6 +59,23 @@ def home(tmp_path, network_template):
     return Path(shutil.copytree(network_template, tmp_path / "home"))
 
 
+def test_legacy_local_ca_is_accepted_without_replacing_its_identity(tmp_path, monkeypatch):
+    with monkeypatch.context() as initial:
+        initial.setattr(tls, "LOCAL_CA_NAME", "Amplifier Unified Local CA")
+        network.prepare_consumer_network(tmp_path, port=18461)
+    ca = (tmp_path / "config/tls/ca.crt").read_bytes()
+    ca_fingerprint = fingerprint(tmp_path / "config/tls/ca.crt")
+    config = deployment.load_server_config(tmp_path, create=False)
+    for force in (False, True):
+        tls.setup_local_ca(tmp_path, config, force=force)
+        assert (tmp_path / "config/tls/ca.crt").read_bytes() == ca
+        assert fingerprint(tmp_path / "config/tls/ca.crt") == ca_fingerprint
+        before = snapshot(tmp_path)
+        result, _ = check_material(tmp_path)
+        assert result["caFingerprint"] == ca_fingerprint and result["trust"] == "not_requested"
+        assert snapshot(tmp_path) == before
+
+
 @pytest.fixture
 def selected(home, tmp_path, monkeypatch):
     root = tmp_path / "installed"
@@ -115,7 +132,7 @@ async def test_real_installed_binding_and_launcher_are_verified_before_health(tm
     before = snapshot(root)
     assert (await operations.request(request))["ok"] is True
     assert calls == [installed["launcher"]] and snapshot(root) == before
-    (root / "bin/amplifier-unified").write_text("#!/bin/sh\nexit 0\n")
+    (Path(installed["launcher"])).write_text("#!/bin/sh\nexit 0\n")
     assert (await operations.request(request))["ok"] is False
     assert len(calls) == 1
 
@@ -234,7 +251,8 @@ def rewrite_certificate(home, which, *, extensions=None, before=None, after=None
 
 
 @pytest.mark.parametrize("fault", ["missing", "noncritical", "broad-dns", "broad-ip", "extra-dns", "other-stable",
-                                   "excluded", "duplicate", "path-length", "not-ca", "usage", "subject", "expired", "future", "signature"])
+                                   "excluded", "duplicate", "path-length", "not-ca", "usage", "subject",
+                                   "legacy-subject-current-issuer", "extra-subject", "expired", "future", "signature"])
 def test_root_constraints_and_identity_reject_other_trust_authority(home, fault):
     ca = x509.load_pem_x509_certificate((home / "config/tls/ca.crt").read_bytes())
     constraints = ca.extensions.get_extension_for_class(x509.NameConstraints)
@@ -263,6 +281,10 @@ def test_root_constraints_and_identity_reject_other_trust_authority(home, fault)
         changes[x509.ExtensionOID.KEY_USAGE] = (x509.KeyUsage(True, False, False, False, False, True, True, False, False), True)
     elif fault == "subject":
         arguments["subject"] = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Another local CA")])
+    elif fault == "legacy-subject-current-issuer":
+        arguments["subject"] = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Amplifier Unified Local CA")])
+    elif fault == "extra-subject":
+        arguments["subject"] = x509.Name([*ca.subject, x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Amplifier")])
     elif fault == "expired":
         arguments["after"] = datetime.now(UTC) - timedelta(seconds=1)
     elif fault == "future":

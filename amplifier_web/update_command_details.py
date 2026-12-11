@@ -157,7 +157,7 @@ def guidance(event):
                 f"updates/command-details/{event['localDetailSlot']:02}.json under the app data folder. "
                 "Review before sharing; this text is excluded from shared diagnostics. "
                 "Later commands can reuse this slot; match its command and attempt IDs. "
-                "To locate the data folder, run amplifier-unified doctor --verbose on this computer.")
+                "To locate the data folder, run amplifier doctor --verbose on this computer.")
     if event.get('localDetailStatus') == 'unavailable':
         return " Local command details could not be saved. Do not retry an installation just to recover its explanation."
     return ''

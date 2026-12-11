@@ -84,12 +84,12 @@ def test_renderer_instructions_use_trusted_transfer_then_minimal_user_trust():
     assert page.count("setup-tls export") == 1
     assert page.count("Transfer that file over verified SSH") == 1
     assert "&lt;trusted-host&gt;" in page
-    assert "openssl x509 -in amplifier-unified-ca.crt -noout -fingerprint -sha256" in page
+    assert "openssl x509 -in amplifier-ca.crt -noout -fingerprint -sha256" in page
     assert "security add-trusted-cert -r trustRoot -p ssl -k \"$HOME/Library/Keychains/login.keychain-db\"" in page
     assert "Keychain Access" in page
     assert "System.keychain" not in page
     assert "sudo security" not in page
-    assert "certutil -user -addstore -f Root amplifier-unified-ca.crt" in page
+    assert "certutil -user -addstore -f Root amplifier-ca.crt" in page
     assert "elevated PowerShell" not in page
     assert "Managed devices may require their approved administrator path" in page
     assert "Install a certificate" in page
@@ -155,9 +155,9 @@ def test_linux_commands_are_copyable_shell_with_safe_paths():
     html = render_setup_page(Platform.LINUX, True, "AA:BB")
     commands = CommandBlocks(html).commands
     assert len(commands) == 6
-    assert commands["linux-ca-duplicate"] == 'ca_file="$HOME/Downloads/amplifier-unified-ca (1).crt"'
+    assert commands["linux-ca-duplicate"] == 'ca_file="$HOME/Downloads/amplifier-ca (1).crt"'
     install = commands["linux-ca-install"]
-    assert "ca_dest=/usr/local/share/ca-certificates/amplifier-unified-ca.crt" in install
+    assert "ca_dest=/usr/local/share/ca-certificates/amplifier-ca.crt" in install
     assert "sudo install -d -m 0755 /usr/local/share/ca-certificates &&" in install
     assert 'sudo install -m 0644 -- "$ca_file" "$ca_dest" &&' in install
     assert '[ -e "$ca_dest" ] || [ -L "$ca_dest" ]' in install

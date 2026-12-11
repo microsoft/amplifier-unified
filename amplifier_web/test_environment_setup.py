@@ -81,8 +81,229 @@ def definitions(schema, string):
         'workspace.environments.setup.cleanup': ('Clean up only this interrupted setup’s verified disposable probe and unused owned network. Preserve installed packages, base images and private receipts. Never touch a ready runner or active task environment.', schema({key: value for key, value in fields.items() if key != 'backend'}, [key for key in fields if key != 'backend']))}
 
 
+def sandbox_definitions(schema, string):
+    request = {'requestId': {**string(200), 'minLength': 1}, 'expectedRevision': string(64)}
+    return {
+        'testing.sandbox.read': ('Read included Sandbox software, saved selection and the last explicit availability check. Does not import or initialize Sandbox, probe an engine or create a guest.', schema()),
+        'testing.sandbox.check': ('Explicitly check included Sandbox engines and existing prepared starting images. May initialize or upgrade Sandbox’s own local records. No package installation, image download, guest creation or model call. An optional existing private folder overrides the library’s default location.', schema({**request, 'stateRoot': string(4096)}, list(request))),
+        'testing.sandbox.setup': ('Set up Sandbox using an available prepared image, or download and verify its fixed Ubuntu starting image on a supported Mac or Linux computer. No guest, model, host permission change or default selection. Windows only checks its desktop capability. Keep requestId unchanged to inspect an interrupted import without repeating it.', schema({**request, 'stateRoot': string(4096)}, list(request))),
+        'testing.sandbox.select': ('Use an exact prepared Sandbox image for future task environments after checking its current identity and prerequisites. Existing environments retain their original connections; no guest is created.', schema({**request, 'inspectionId': string(64), 'candidateId': string(200)}, [*request, 'inspectionId', 'candidateId'])),
+    }
+
+
+def sandbox_snapshot(app, operation_id=None):
+    from .sandbox_environments import installed_package
+    package = installed_package()
+    if os.name not in {'posix', 'nt'}:
+        return {'supported': False, 'package': package, 'selected': None, 'operation': None,
+                'reason': 'Sandbox task integration on native Windows is not qualified yet.'}
+    config = read_json(Path(app.data_dir) / 'test-environments.json')
+    revision = hashlib.sha256(json.dumps([config, package], sort_keys=True).encode()).hexdigest()
+    folder = root(app, create=False)
+    latest = read_json(folder / 'sandbox-latest.json')
+    identity = operation_id or (latest['id'] if latest else None)
+    record = read_json(folder / (identity + '.json')) if identity else None
+    operation = None
+    if record:
+        operation = {key: record[key] for key in ('id', 'state', 'detail', 'updatedAt')}
+        operation['phase'] = record.get('phase')
+        if operation['state'] in ACTIVE and not unfinished(app, record['id']):
+            operation.update(state='outcome_unknown', detail='Setup did not retain a confirmed result. Nothing was replayed.')
+        operation['canContinue'] = (record.get('intent', {}).get('action') == 'testing.sandbox.setup'
+                                    and operation['state'] == 'outcome_unknown')
+        if operation['canContinue']:
+            operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot')
+                                    if key in record['intent']}
+    selected = config.get('sandbox') if config and config.get('backend') == 'sandbox' else None
+    return {'supported': True, 'package': package, 'revision': revision,
+            'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else None,
+            'operation': operation,
+            'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
+            'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. No guest starts until you request one.'
+                       if package['compatible'] else 'Repair Amplifier to restore its included Sandbox software.')}
+
+
+async def sandbox_dispatch(app, action, args, authority):
+    """Settings admission into the existing setup owner, without a synthetic chat."""
+    from .errors import AppError
+    from . import sandbox_environments as sandbox
+    try:
+        async with app.lock:
+            current = sandbox_snapshot(app)
+            if action.endswith('.read'):
+                return {'accepted': True, 'result': current}
+            app.configuration_authority.check(authority)
+            if not current['supported'] or not current['package']['compatible']:
+                raise ValueError(current['reason'])
+            folder = root(app)
+            identity = hashlib.sha256(('sandbox-settings:' + args['requestId']).encode()).hexdigest()[:32]
+            path = folder / (identity + '.json')
+            intent = {'action': action, **args}
+            existing = read_json(path)
+            recovering = False
+            if existing:
+                if existing['intent'] != intent:
+                    raise ValueError('This setup request already belongs to different choices.')
+                recovering = (action == 'testing.sandbox.setup' and not unfinished(app, identity)
+                              and existing['state'] in {*ACTIVE, 'outcome_unknown'})
+                if not recovering:
+                    return {'accepted': True, 'duplicate': True, 'result': sandbox_snapshot(app, identity)}
+            if not recovering and args['expectedRevision'] != current['revision']:
+                raise ValueError('The selected environment or included software changed. Refresh before choosing again.')
+            if (current['operation'] and current['operation'].get('canContinue')
+                    and (not recovering or current['operation']['id'] != identity)):
+                raise ValueError('Continue the original Sandbox setup before starting another check or choosing an image.')
+            selected = None
+            if action.endswith('.select'):
+                if not current['operation'] or current['operation']['id'] != args['inspectionId'] or not current['inspection']:
+                    raise ValueError('Check availability before choosing a starting image.')
+                selected = next((row for row in current['inspection']['choices'] if row['id'] == args['candidateId']), None)
+                if not selected or not selected['available']:
+                    raise ValueError('This starting image is not available. Check its prerequisites first.')
+            lock = FileLock(str(folder / 'setup.lock'), timeout=0)
+            try:
+                lock.acquire()
+            except Timeout as exc:
+                raise ValueError('Setup is already working. Wait for its original result.') from exc
+            try:
+                if recovering:
+                    record = existing
+                    # Only this persisted phase proves no source preparation was
+                    # admitted. Re-observe availability; later phases consult
+                    # the original source operation before any continuation.
+                    initial_check = record.get('phase') == 'checking'
+                    record.update(state='accepted', phase='checking' if initial_check else 'checking-source',
+                                  updatedAt=time.time(), detail=('Checking Sandbox availability. No guest is being started.'
+                                  if initial_check else 'Checking the original Ubuntu preparation before continuing.'))
+                else:
+                    record = {'id': identity, 'intent': intent, 'state': 'accepted', 'phase': 'checking',
+                              'detail': 'Checking Sandbox availability. No guest is being started.',
+                              'createdAt': time.time(), 'updatedAt': time.time(),
+                              'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
+                              'stateRoot': (current['inspection']['stateRoot'] if selected else
+                                            args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
+                    if action == 'testing.sandbox.setup':
+                        record.update(sourceOperationId='amplifier-setup-' + identity,
+                                      sandboxEnginePrefix=sandbox.engine_prefix(app.data_dir))
+                if selected:
+                    record['selection'] = selected
+                write_json(path, record)
+                write_json(folder / 'sandbox-latest.json', {'id': identity})
+                track(app, identity, asyncio.create_task(_run_sandbox_settings(app, record, lock, authority, recovering=recovering),
+                                                         name='sandbox-setup-' + identity))
+            except BaseException:
+                lock.release()
+                raise
+            return {'accepted': True, 'result': sandbox_snapshot(app)}
+    except (OSError, ValueError, TypeError) as exc:
+        raise AppError(str(exc), 409) from None
+
+
+async def _run_sandbox_settings(app, record, lock, authority, *, recovering=False):
+    from . import sandbox_environments as sandbox
+    from .sandbox_environment_worker import included_contract
+    path = root(app) / (record['id'] + '.json')
+    try:
+        async with app.lock:
+            app.configuration_authority.check(authority)
+            record.update(state='running', updatedAt=time.time())
+            write_json(path, record)
+        state_root = record['stateRoot']
+        if os.name == 'nt' and state_root is None:
+            state_root = str(root(app) / 'windows-sandbox')
+        preparing = record['intent']['action'] == 'testing.sandbox.setup'
+        options = ({'engine_reference': record, 'state_identity': record.get('sourceStateIdentity'),
+                    'capture_identity': os.name != 'nt'} if preparing else {})
+        if recovering and record.get('phase') != 'checking' and os.name != 'nt':
+            if (not state_root or not record.get('sourceOperationId') or 'sandboxEnginePrefix' not in record
+                    or not record.get('sourceStateIdentity')):
+                raise RuntimeError('The original Ubuntu preparation location is unconfirmed. Its saved records were kept; no import was repeated.')
+            source_action = 'setup-recover'
+        else:
+            inspection = await settled_thread(sandbox.check_setup, state_root, **options)
+            source_action = ('setup-prepare' if preparing and os.name != 'nt'
+                             and not any(item['available'] for item in inspection['choices']) else None)
+            async with app.lock:
+                app.configuration_authority.check(authority)
+                record['stateRoot'] = state_root = inspection['stateRoot']
+                if preparing and os.name != 'nt':
+                    identity = inspection.get('stateIdentity')
+                    if not isinstance(identity, dict) or not identity:
+                        raise RuntimeError('The original Sandbox registry identity was not confirmed. No image preparation was admitted.')
+                    record['sourceStateIdentity'] = options['state_identity'] = identity
+                    inspection = {key: value for key, value in inspection.items() if key != 'stateIdentity'}
+                record['inspection'] = inspection
+                if source_action:
+                    record.update(phase='preparing-source', detail='Preparing Ubuntu. This may download its verified starting image; no guest is being started.')
+                write_json(path, record)
+        if source_action:
+            source = await settled_thread(sandbox.check_setup, state_root, action=source_action,
+                source_operation=record['sourceOperationId'], **options)
+            async with app.lock:
+                app.configuration_authority.check(authority)
+                if source['stateRoot'] != state_root:
+                    raise RuntimeError('The original Ubuntu preparation location changed.')
+                record['sourceResult'] = source['source']
+                if source['source']['stage'] == 'blocked':
+                    record.update(phase='prerequisites', state='failed', detail=source['source']['reason'])
+                    return
+                record.update(phase='checking-image', detail='Checking the prepared Ubuntu image. No guest has been started.')
+                write_json(path, record)
+            inspection = await settled_thread(sandbox.check_setup, state_root, **options)
+            if inspection.get('stateIdentity') != record['sourceStateIdentity']:
+                raise RuntimeError('The original Sandbox registry identity changed during preparation.')
+            inspection = {key: value for key, value in inspection.items() if key != 'stateIdentity'}
+            inspection['prepared'] = source['source']
+        async with app.lock:
+            app.configuration_authority.check(authority)
+            record['inspection'] = inspection
+            selected = record.get('selection')
+            if selected:
+                current = next((item for item in inspection['choices'] if item['id'] == selected['id']), None)
+                if not current or not current['available'] or current['token'] != selected['token']:
+                    subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'starting image'
+                    raise ValueError(f'The {subject} or its prerequisites changed. Check availability and choose again.')
+                settings = ({**current['settings'], 'stateRoot': inspection['stateRoot']}
+                            if current.get('settings', {}).get('kind') == 'windows-desktop' else
+                            {'stateRoot': inspection['stateRoot'], 'baselineId': current['baselineId'],
+                                      'baselineRevision': current['baselineRevision'], 'name': current['label'][:120],
+                                      'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'})
+                config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
+                sandbox.validate_configuration(app, config)
+                if read_json(Path(app.data_dir) / 'test-environments.json') != record['priorConfiguration']:
+                    raise ValueError('Another environment was selected. Its settings were kept.')
+                record['candidateConfiguration'] = config
+                record['phase'] = 'saving'
+                write_json(path, record)
+                write_json(Path(app.data_dir) / 'test-environments.json', config)
+            if selected:
+                subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
+                detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
+            else:
+                detail = inspection['reason']
+            record.update(state='completed', detail=detail)
+    except asyncio.CancelledError:
+        record.update(state='outcome_unknown', detail='Setup ended without a confirmed result. Existing Sandbox records were kept; nothing was replayed.')
+    except Exception as exc:
+        record.update(state='outcome_unknown' if isinstance(exc, RuntimeError) or record['phase'] in
+                      {'saving', 'preparing-source', 'checking-source', 'checking-image'} else 'failed',
+                      detail=str(exc)[:1000])
+    finally:
+        record['updatedAt'] = time.time()
+        try:
+            write_json(path, record)
+        finally:
+            lock.release()
+
+
 def root(app, *, create=True):
     folder = Path(app.data_dir) / 'test-runner-setup'
+    if os.name == 'nt':
+        if not create and not folder.exists():
+            return folder
+        from .test_origin_files import directory
+        with directory(folder, create=create, private=True):
+            return folder
     if any(path.is_symlink() for path in (folder, *folder.parents)):
         raise ValueError('The private test setup location was replaced.')
     if not folder.exists() and not create:
@@ -95,6 +316,12 @@ def root(app, *, create=True):
 
 
 def read_json(path):
+    if os.name == 'nt':
+        from .test_origin_files import read
+        try:
+            return read(path)
+        except FileNotFoundError:
+            return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -108,6 +335,10 @@ def read_json(path):
 
 def write_json(path, value):
     read_json(path)  # Refuse replacing someone else’s file or a symlink.
+    if os.name == 'nt':
+        from .test_origin_files import replace
+        replace(path, value)
+        return
     handle, temporary = tempfile.mkstemp(prefix='.setup-', dir=path.parent)
     try:
         with os.fdopen(handle, 'w') as stream:
@@ -235,6 +466,9 @@ async def readiness(app, *, force=False):
     from .task_environments import configuration, invoke
     from . import test_capacity_settings
     config, state, reason = await settled_thread(configuration, app)
+    if config and config.get('backend') == 'sandbox':
+        return {'status': 'configured', 'reason': reason, 'backend': 'sandbox',
+                'guestReady': False, 'setupAvailable': False}
     if config and config.get('remoteRunner'):
         return {'status': 'ready', 'reason': reason, 'remote': True, 'backend': 'incus'}
     if not sys.platform.startswith('linux'):
@@ -284,6 +518,10 @@ async def readiness(app, *, force=False):
 async def read(app):
     from .task_environments import configuration
     config, state, reason = await settled_thread(configuration, app)
+    if config and config.get('backend') == 'sandbox':
+        return {'status': 'configured', 'reason': reason, 'backend': 'sandbox',
+                'guestReady': False, 'setupAvailable': False,
+                'requestId': None, 'backends': [], 'operation': None}
     if config and config.get('remoteRunner'):
         return {'status': 'ready', 'reason': reason, 'remote': True, 'backend': 'incus',
                 'requestId': None, 'backends': [], 'operation': None}

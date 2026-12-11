@@ -675,9 +675,11 @@ def test_actual_private_constructor_refusal_offsets_are_safe_with_inert_api(monk
             return True
         def ok(self, value):
             assert value
-        def validate_acl(self, handle, *, private):
+        def validate_acl(self, handle, *, private, anchored_root=False):
             if fault == "foreign_ace":
-                native._check_ace(0, 0, 0x100, "PRIVATE-SID", private=private)
+                # DACL mutation remains unsafe even for an anchored drive root.
+                native._check_ace(0, 0, 0x40000, "PRIVATE-SID", private=private,
+                                  anchored_root=anchored_root)
         def close(self, handle):
             closed.append(handle)
     monkeypatch.setattr(native, "_API", API)
@@ -1940,7 +1942,7 @@ def candidate_record_model(tmp_path, monkeypatch):
     payloads.update({
         info + "/METADATA": b"Name: amplifier-unified\nVersion: 0.46.2\n",
         info + "/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\n",
-        info + "/entry_points.txt": b"[console_scripts]\namplifier-unified = amplifier_web.cli:main\n"
+        info + "/entry_points.txt": b"[console_scripts]\namplifier = amplifier_web.cli:main\n"
                                    b"amplifier-unified-status = amplifier_web.status_protocol.cli:main\n",
     })
     def row(raw):
@@ -1968,7 +1970,7 @@ def candidate_record_model(tmp_path, monkeypatch):
     generated = {info + "/INSTALLER": b"uv\n", info + "/REQUESTED": b"",
         info + "/direct_url.json": json.dumps({"url": wheel.as_uri(), "archive_info": {}}).encode(),
         info + "/uv_build.json": b"{}", info + "/uv_cache.json": b'{"timestamp":null}'}
-    for script in ("amplifier-unified", "amplifier-unified-status"):
+    for script in ("amplifier", "amplifier-unified-status"):
         suffix = ".exe" if sys.platform == "win32" else ""
         generated["../../Scripts/" + script + suffix] = b"synthetic installer launcher"
     for name, raw in generated.items():

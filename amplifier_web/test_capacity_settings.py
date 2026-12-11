@@ -16,9 +16,11 @@ MAXIMUM = 2**53 - 1
 
 
 def definitions(schema, string):
+    from .test_environment_setup import sandbox_definitions
     limits = schema({key: {'type': 'integer', 'minimum': 0, 'maximum': MAXIMUM}
                      for key in LIMITS}, [])
     return {
+        **sandbox_definitions(schema, string),
         'testing.machine.read': ('Read shared local-machine test budgets and current reservations. Does not launch work.', schema()),
         'testing.machine.save': ('Change shared local-machine resource budgets for future test admissions across cooperating installations. Active work continues; zero disables a ceiling.', schema({'expectedRevision': string(64), 'limits': schema({key: {'type': 'integer', 'minimum': 0, 'maximum': MAXIMUM} for key in host_resources.FIELDS}, [])}, ['expectedRevision', 'limits'])),
         'testing.capacity.read': ('Read global test capacity settings and the selected runner. Passive; does not probe or launch environments.', schema()),

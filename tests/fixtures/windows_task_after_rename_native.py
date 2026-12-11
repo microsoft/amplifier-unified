@@ -218,7 +218,7 @@ def run():
             "AMPLIFIER_UNIFIED_IMPORT_HOME": str(root / "import"),
             "TEMP": str(root / "temp"), "TMP": str(root / "temp"),
             "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "GIT_TERMINAL_PROMPT": "0"})
-        scope = [str(scripts / "amplifier-unified.exe"), "--data-dir", str(home),
+        scope = [str(scripts / "amplifier.exe"), "--data-dir", str(home),
                  "--workspace", str(root / "workspace")]
 
         def cli(label, *args, expect=0, timeout=150):

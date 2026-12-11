@@ -3,7 +3,7 @@
 
 def owner_label(owner):
     app = owner.get("app") or "another application"
-    return {"amplifier-cli": "Amplifier CLI", "amplifier-unified": "Amplifier Unified"}.get(app, app)
+    return {"amplifier-cli": "Amplifier CLI", "amplifier-unified": "Amplifier"}.get(app, app)
 
 
 def blocked(session, owner, detail=None, *, keep_pending=False):

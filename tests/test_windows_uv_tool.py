@@ -38,6 +38,14 @@ class WindowsUvLauncherTests(unittest.TestCase):
                                 f'name = "{name}"\nfrom = "{package}"\n'
                                 'install-path = ' + json.dumps(str(path or self.public)) + '\n')
 
+    def current_entry(self):
+        launcher = self.launcher.with_name('amplifier.exe')
+        public = self.public.with_name('amplifier.exe')
+        self.launcher.rename(launcher)
+        self.public.rename(public)
+        self.launcher, self.public = launcher, public
+        self.write_receipt(name='amplifier')
+
     @contextmanager
     def directory(self, path, *, owned_root):
         self.assertIn((path, owned_root), [
@@ -72,6 +80,20 @@ class WindowsUvLauncherTests(unittest.TestCase):
 
     def test_explicit_environment_entrypoint_requires_same_public_receipt(self):
         self.validate(self.launcher)
+
+    def test_amplifier_entry_keeps_exact_package_receipt_and_byte_checks(self):
+        self.current_entry()
+        self.validate()
+        self.write_receipt(name='amplifier-unified')
+        with self.assertRaisesRegex(ValueError, 'does not own'):
+            self.validate()
+        self.write_receipt(name='amplifier', package='another-amplifier')
+        with self.assertRaisesRegex(ValueError, 'does not own'):
+            self.validate()
+        self.write_receipt(name='amplifier')
+        self.public.write_bytes(b'MZforeign-amplifier')
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.validate()
 
     def test_foreign_selected_launcher_refuses_even_when_bytes_equal(self):
         foreign = self.root / "foreign.exe"
@@ -221,6 +243,29 @@ class InstalledTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[2], self.files.prefix / "Scripts/python.exe")
         self.assertEqual(result[3]["installation"], str(self.files.prefix))
 
+    async def test_current_amplifier_entry_uses_its_owned_absolute_path(self):
+        self.files.current_entry()
+        # target()'s PATH oracle only knows the legacy name. The installation's
+        # private entry and uv receipt are sufficient; PATH does not select it.
+        result = await self.target()
+        self.assertEqual(result[1], str(self.files.public))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX symlink semantics run on POSIX')
+    async def test_posix_current_entry_and_foreign_public_command(self):
+        f = self.files
+        (f.prefix / 'bin').mkdir()
+        launcher = f.prefix / 'bin/amplifier'
+        launcher.write_bytes(b'posix-entrypoint')
+        public = f.bin / 'amplifier'
+        public.symlink_to(launcher)
+        self.assertEqual((await self.target(platform='posix'))[1], str(public))
+        public.unlink()
+        foreign = f.root / 'other-amplifier'
+        foreign.write_bytes(b'posix-entrypoint')
+        public.symlink_to(foreign)
+        with self.assertRaisesRegex(ValueError, 'not running from the active uv tool'):
+            await self.target(platform='posix')
+
     async def test_windows_manual_venv_rejected_before_receipt_reads(self):
         with self.assertRaisesRegex(ValueError, "not running from the active uv tool"):
             await self.target(running=self.files.root / "manual")
@@ -298,6 +343,12 @@ class WindowsSpellingTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "requires native Win64 private-file backend")
 class NativeWindowsUvLauncherTests(unittest.TestCase):
     def test_native_private_copy_and_hardlink_refusal(self):
+        self.check_private_copy('amplifier-unified')
+
+    def test_native_current_private_copy_and_hardlink_refusal(self):
+        self.check_private_copy('amplifier')
+
+    def check_private_copy(self, name):
         import json
         import shutil
         import uuid
@@ -307,12 +358,12 @@ class NativeWindowsUvLauncherTests(unittest.TestCase):
             pass
         self.addCleanup(shutil.rmtree, root)
         prefix, bin_root = root / "tools/amplifier-unified", root / "bin"
-        public = bin_root / "amplifier-unified.exe"
+        public = bin_root / (name + '.exe')
         launcher = prefix / "Scripts" / public.name
         for path in (prefix, launcher.parent, bin_root):
             with backend.directory(path, owned_root=root, create=True):
                 pass
-        receipt = ('[tool]\n[[tool.entrypoints]]\nname="amplifier-unified"\n'
+        receipt = (f'[tool]\n[[tool.entrypoints]]\nname="{name}"\n'
                    'from="amplifier-unified"\ninstall-path=' + json.dumps(str(public)) + '\n')
         for path, data in ((prefix / "uv-receipt.toml", receipt.encode()),
                            (launcher, b"MZnative-private-test-copy"),

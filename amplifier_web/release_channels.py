@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import ssl
 import sys
 import time
@@ -18,7 +19,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 from .consumer_bundles import TARGETS, _object, _regular
-from .consumer_composition import validate_artifact, validate_recipe
+from .consumer_composition import native_version, validate_artifact, validate_recipe
 
 CHANNELS = ("recommended", "preview", "experimental")
 DEFAULT = "recommended"
@@ -126,24 +127,53 @@ def delivery(selection):
 
 
 def compare(recipe, *, version, installed_recipe=None):
-    """Do not downgrade the app or replace one sequence with different bytes."""
+    """Compare host bytes; a native-only delivery never replaces the host."""
     recipe = validate_recipe(recipe)
     def number(value):
-        import re
         if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
             raise ValueError("The installed application version is invalid.")
         return tuple(map(int, value.split(".")))
     desired, current = number(recipe["version"]), number(version)
-    if desired < current:
-        return "ahead"
     if installed_recipe is not None:
         installed_recipe = validate_recipe(installed_recipe, target=recipe["target"])
         if recipe["sequence"] == installed_recipe["sequence"] and recipe != installed_recipe:
             raise ValueError("A published release sequence changed its packages.")
+    if desired < current:
+        return "ahead"
+    if installed_recipe is not None:
         if recipe["sequence"] < installed_recipe["sequence"]:
             return "ahead"
-        if recipe == installed_recipe:
+        if all(recipe[key] == installed_recipe[key] for key in
+               ("version", "revision", "target", "application", "runtime", "manifest")):
             return "current"
+    return "update"
+
+
+def compare_native(recipe, *, installed=None):
+    """Compare an observed desktop receipt, never grant installation authority.
+
+    None means one binding is absent, not headless or permission to install or
+    remove an app. The caller owns receipt observation, sequence admission and
+    replacement; this reader does not enable native maintenance by itself.
+    """
+    recipe = validate_recipe(recipe)
+    native = recipe.get("native")
+    if native is None or installed is None:
+        return None
+    from .consumer_composition import native_platform
+    platform = native_platform(recipe["target"])
+    if (not isinstance(installed, dict)
+            or set(installed) != {"source", "version", "target", "manifestSha256", "entrypoint"}
+            or installed["target"] != recipe["target"] or platform is None or installed["entrypoint"] != platform[2]
+            or native_version(installed["version"]) is None
+            or not isinstance(installed["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", installed["source"])
+            or not isinstance(installed["manifestSha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", installed["manifestSha256"])):
+        raise ValueError("The installed native app selection is invalid.")
+    if native_version(native["version"]) < native_version(installed["version"]):
+        return "ahead"
+    if all(native[key] == installed[key] for key in ("version", "source", "manifestSha256")):
+        return "current"
     return "update"
 
 

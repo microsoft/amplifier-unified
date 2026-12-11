@@ -201,7 +201,7 @@ async def test_posix_qualified_home_uses_actual_setup_owner(probe, tmp_path, del
     runtime = setup.baseline_runtime(home)
     payload = runtime.folder
     if fault == 'missing-binding': (home / setup.BINDING).unlink()
-    elif fault == 'changed-launcher': (root / 'bin/amplifier-unified').write_text('changed')
+    elif fault == 'changed-launcher': (root / 'bin/amplifier').write_text('changed')
     elif fault == 'foreign-payload': payload = tmp_path / 'input'
     elif fault == 'output-in-home': task = home / 'work-proof'
     if fault:

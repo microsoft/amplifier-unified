@@ -841,7 +841,7 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                     description='Permanently delete this chat, its managed files, saved history, and unshared attachments and artifacts. Published links from this chat stop working.',
                     preserved=['Independent copies and files saved outside this chat', 'Separately saved global memories, exports, and existing backups'])
                 if history is not None:
-                    result.update(description='Permanently delete the reviewed sessions and their worker history from both CLI and Unified, along with their unshared saved outputs and attachments. Project working files and CLI configuration remain.', preserved=['Project working files and Git history', 'CLI settings and credentials', 'Other sessions, shared outputs, memories, exports and backups'])
+                    result.update(description='Permanently delete the reviewed sessions and their worker history from both CLI and Amplifier, along with their unshared saved outputs and attachments. Project working files and CLI configuration remain.', preserved=['Project working files and Git history', 'CLI settings and credentials', 'Other sessions, shared outputs, memories, exports and backups'])
                 return {'accepted':True, 'result':result}
             if current != {key:value.get(key) for key in current}:
                 raise ValueError('The chat changed since this preview. Review it again before deleting.')

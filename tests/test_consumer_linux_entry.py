@@ -4,28 +4,144 @@ import json
 import runpy
 import shlex
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
+
+from amplifier_web import consumer_browser_setup as browser
 
 ROOT = Path(__file__).parents[1]
 setup = runpy.run_path(str(ROOT / "packaging/consumer/linux/setup.py"))
 
 
+def test_bare_installer_entry_needs_no_application_import(tmp_path):
+    """The outer Python has no app packages; only the verified Python does."""
+    entry = tmp_path / "setup.py"
+    entry.write_bytes((ROOT / "packaging/consumer/linux/setup.py").read_bytes())
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", str(entry), "--help"],
+                            capture_output=True, text=True, cwd=tmp_path, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert "Install the included Amplifier" in result.stdout
+
+
+@pytest.mark.parametrize("stopped,edited", [(False, False), (True, False), (False, True)])
+def test_verified_package_finishes_https_setup_in_real_isolated_child(tmp_path, monkeypatch, stopped, edited):
+    from amplifier_web.consumer_network import prepare_consumer_network
+    root = tmp_path / "installed"
+    home = root / "app"
+    home.mkdir(parents=True)
+    result = {"schemaVersion": 1, "ok": True, "status": "installed" if stopped else "ready",
+              "root": str(root), "home": str(home), "launcher": str(root / "bin/amplifier"),
+              "operation": {"id": "a" * 32, "root": str(root)},
+              "service": {"ready": not stopped, "requested": not stopped},
+              "network": prepare_consumer_network(home)}
+    if edited:
+        browser.browser_guidance(result)
+        (root / "browser-setup/index.html").write_text("The person's own guidance")
+    before = {path: path.read_bytes() for path in (home / "config").rglob("*") if path.is_file()}
+    # The installed candidate supplies this package via site-packages. Select
+    # the source package only for this isolated child, without copying modules
+    # or modifying the shared test interpreter.
+    original_run = subprocess.run
+    calls = []
+    def child(command, **options):
+        calls.append(command)
+        assert command[:5] == [sys.executable, "-B", "-I", "-m", "amplifier_web.consumer_browser_setup"]
+        return original_run([sys.executable, "-B", "-I", "-c",
+            "import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
+            "runpy.run_module('amplifier_web.consumer_browser_setup',run_name='__main__')",
+            str(ROOT), *command[5:]], **options)
+    monkeypatch.setattr(subprocess, "run", child)
+    monkeypatch.setenv("DISPLAY", ":8")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "desktop"))
+    args = SimpleNamespace(headless=True, no_open=True, foreground=False, no_start=stopped)
+    finished = setup["finish_setup"](sys.executable, result, args)
+    assert len(calls) == 1 and "--headless" in calls[0] and "--no-open" in calls[0]
+    for key in ("root", "home", "launcher", "operation", "status", "service", "network"):
+        assert finished[key] == result[key]
+    assert before == {path: path.read_bytes() for path in (home / "config").rglob("*") if path.is_file()}
+    assert not (tmp_path / "desktop").exists() and "browserLaunchRequested" not in finished
+    if edited:
+        assert not finished["ok"] and finished["completion"]["status"] == "failed"
+        assert "installed" in finished["message"] and "guide differs" in finished["message"]
+        assert (root / "browser-setup/index.html").read_text() == "The person's own guidance"
+    else:
+        assert finished["ok"]
+        assert Path(finished["browserSetup"]["guide"]).is_file()
+        assert finished["browserTrustVerified"] is False
+        assert ("Start Amplifier:" if stopped else "Open Amplifier:") in finished["message"]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "malformed", "empty", "failed-exit"])
+def test_unknown_completion_preserves_completed_setup_without_replay(tmp_path, monkeypatch, outcome):
+    result = {"schemaVersion": 1, "ok": True, "status": "ready", "root": str(tmp_path),
+              "operation": {"id": "a" * 32, "root": str(tmp_path)}, "service": {"ready": True}}
+    calls = []
+    def child(command, **options):
+        calls.append(command)
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command, 90)
+        return SimpleNamespace(returncode=1 if outcome == "failed-exit" else 0,
+            stdout={"empty": "", "malformed": "not a result", "failed-exit": json.dumps(result)}[outcome])
+    monkeypatch.setattr(subprocess, "run", child)
+    args = SimpleNamespace(headless=True, no_open=True, foreground=False, no_start=False)
+    finished = setup["finish_setup"]("verified-python", result, args)
+    assert len(calls) == 1
+    assert finished == {**result, "ok": False, "completion": {"status": "unknown"}, "message": finished["message"]}
+    assert "installed" in finished["message"]
+
+
+@pytest.mark.parametrize("entry", ["online", "offline"])
+@pytest.mark.parametrize("existing", [None, "amplifier", "amplifier-unified", "amplifier-host"])
+def test_linux_default_uses_product_name_and_finds_either_retained_root(tmp_path, monkeypatch, entry, existing):
+    from amplifier_web import consumer_online
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(consumer_online.sys, "platform", "linux")
+    base = tmp_path / ".local/share"
+    if existing:
+        root = base / existing
+        root.mkdir(parents=True)
+        (root / "recovery-evidence").write_bytes(b"owned by discovery, not the default selector")
+    choose = consumer_online.default_destination if entry == "online" else setup["default_destination"]
+    assert choose() == base / (existing or "amplifier")
+    if existing is None:
+        assert not base.exists()
+    else:
+        assert (root / "recovery-evidence").is_file()
+
+
+@pytest.mark.parametrize("entry", ["online", "offline"])
+@pytest.mark.parametrize("names", [("amplifier", "amplifier-unified"), ("amplifier", "amplifier-host"),
+                                   ("amplifier-unified", "amplifier-host")])
+def test_linux_default_refuses_multiple_folders_without_choosing_or_mutating(tmp_path, monkeypatch, entry, names):
+    from amplifier_web import consumer_online
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(consumer_online.sys, "platform", "linux")
+    roots = [tmp_path / ".local/share" / name for name in names]
+    for root in roots:
+        root.mkdir(parents=True)
+        (root / "kept").write_bytes(b"retained")
+    choose = consumer_online.default_destination if entry == "online" else setup["default_destination"]
+    with pytest.raises(ValueError, match="explicitly"):
+        choose()
+    assert all((root / "kept").read_bytes() == b"retained" for root in roots)
+
+
 def test_desktop_shortcut_uses_desktop_quoting_and_preserves_user_edits(tmp_path):
     launcher = tmp_path / 'space % "dollar$`backslash\\' / "amplifier-unified"
     destination = tmp_path / "apps/amplifier.desktop"
-    setup["desktop_entry"](launcher, destination)
+    browser.desktop_entry(launcher, destination)
     text = destination.read_text()
     assert '%%' in text and '\\"' in text and '\\$' in text and '\\`' in text
     assert ' open\n' not in text and 'Terminal=false' in text
     icon = destination.with_suffix('.png')
     assert f'Icon={icon}\n' in text
     assert icon.read_bytes() == (ROOT / 'amplifier_web/static/branding/icons/amplifier-icon-128.png').read_bytes()
-    setup["desktop_entry"](launcher, destination)
+    browser.desktop_entry(launcher, destination)
     destination.write_text("User selected a different command")
     with pytest.raises(ValueError, match="preserved"):
-        setup["desktop_entry"](launcher, destination)
+        browser.desktop_entry(launcher, destination)
     assert destination.read_text() == "User selected a different command"
 
 
@@ -41,17 +157,17 @@ def test_launch_updates_only_the_exact_previous_generated_shortcut(tmp_path, bra
                            'Comment=Open your local Amplifier host\n'
                            f'Exec="{launcher}" open\nTerminal=false\n'
                            f'Icon={icon if branded else "applications-development"}\nCategories=Development;\n')
-    setup['desktop_entry'](launcher, destination)
+    browser.desktop_entry(launcher, destination)
     assert 'Icon=applications-development' not in destination.read_text()
     assert f'Exec="{launcher}"\n' in destination.read_text()
     assert ' open\n' not in destination.read_text()
     before = destination.read_bytes(), icon.read_bytes()
-    setup['desktop_entry'](launcher, destination)
+    browser.desktop_entry(launcher, destination)
     assert (destination.read_bytes(), icon.read_bytes()) == before
     icon.write_bytes(b'User selected a different image')
     before = destination.read_bytes()
     with pytest.raises(ValueError, match='preserved'):
-        setup['desktop_entry'](launcher, destination)
+        browser.desktop_entry(launcher, destination)
     assert destination.read_bytes() == before
     assert icon.read_bytes() == b'User selected a different image'
 
@@ -76,7 +192,7 @@ def test_launch_migration_keeps_customized_old_shortcuts(tmp_path, branded, cust
     destination.write_text(original)
     before_icon = icon.read_bytes() if branded else None
     with pytest.raises(ValueError, match='preserved'):
-        setup['desktop_entry'](launcher, destination)
+        browser.desktop_entry(launcher, destination)
     assert destination.read_text() == original
     assert (icon.read_bytes() if icon.exists() else None) == before_icon
 
@@ -87,7 +203,7 @@ def test_desktop_click_uses_normal_start_and_health_before_open(tmp_path, monkey
     from amplifier_web import cli, deployment_service as service, installation_health as health
     launcher = tmp_path / 'installed/bin/amplifier-unified'
     destination = tmp_path / 'apps/amplifier.desktop'
-    setup['desktop_entry'](launcher, destination)
+    browser.desktop_entry(launcher, destination)
     command = shlex.split(next(line.removeprefix('Exec=') for line in destination.read_text().splitlines()
                                if line.startswith('Exec=')))
     home = tmp_path / 'app'
@@ -121,7 +237,7 @@ def test_browser_guide_exports_only_existing_public_certificate(tmp_path):
     root = tmp_path / "installed"; root.mkdir()
     home = root / "app"; home.mkdir()
     network = prepare_consumer_network(home)
-    result = setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network})
+    result = browser.browser_guidance({"root": str(root), "home": str(home), "network": network})
     assert result["trustChanged"] is False and result["browserVerified"] is False
     assert Path(result["publicCertificate"]).read_bytes() == (home / "config/tls/ca.crt").read_bytes()
     assert "PRIVATE KEY" not in "".join(path.read_text() for path in (root / "browser-setup").iterdir())
@@ -136,7 +252,7 @@ def test_adopted_browser_guide_keeps_the_existing_data_home_and_certificate(tmp_
     # Passive setup observation carries public identity, not every transport path.
     network.pop("caCertificate")
     certificate = (home / "config/tls/ca.crt").read_bytes()
-    result = setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network})
+    result = browser.browser_guidance({"root": str(root), "home": str(home), "network": network})
     assert Path(result["publicCertificate"]).read_bytes() == certificate
     assert (home / "config/tls/ca.crt").read_bytes() == certificate
     assert not (root / "app").exists()
@@ -148,7 +264,7 @@ def test_retained_http_needs_no_certificate_guide_or_files(tmp_path, origin):
     root = tmp_path / "new-program"
     home = tmp_path / "old-data"
     network = {"mode": "retained-loopback-http", "origin": origin}
-    assert setup["browser_guidance"]({"root": str(root), "home": str(home), "network": network}) is None
+    assert browser.browser_guidance({"root": str(root), "home": str(home), "network": network}) is None
     assert not list(tmp_path.iterdir())
 
 
@@ -168,7 +284,7 @@ def test_retained_http_needs_no_certificate_guide_or_files(tmp_path, origin):
 ])
 def test_only_explicit_valid_loopback_http_can_skip_certificate_guidance(tmp_path, network):
     with pytest.raises(ValueError):
-        setup["browser_guidance"]({"root": str(tmp_path), "home": str(tmp_path / "home"), "network": network})
+        browser.browser_guidance({"root": str(tmp_path), "home": str(tmp_path / "home"), "network": network})
     assert not list(tmp_path.iterdir())
 
 
@@ -186,7 +302,7 @@ def test_installer_opens_local_trust_guide_before_secure_app_entry(tmp_path, mon
         return SimpleNamespace(returncode=0 if accepted else 1)
 
     monkeypatch.setattr(setup["subprocess"], "run", open_request)
-    assert setup["open_browser_setup"](str(guide)) is accepted
+    assert browser.open_browser_setup(str(guide)) is accepted
     assert calls == [guide.as_uri()]
     assert calls[0].startswith("file://") and "%23" in calls[0]
     assert "https://" not in calls[0]
@@ -365,11 +481,16 @@ def test_unconfirmed_subprocess_outcome_has_one_attempt_and_keeps_handle(tmp_pat
 
 
 @pytest.mark.parametrize("mode,existing_ready", [("--no-start", False), ("--foreground", False), ("--foreground", True), (None, False)])
-def test_install_only_is_success_without_restarting_an_existing_service(tmp_path, monkeypatch, mode, existing_ready):
+@pytest.mark.parametrize("completion_failed", [False, True])
+def test_install_only_keeps_service_and_completion_outcomes(tmp_path, monkeypatch, mode, existing_ready, completion_failed):
     scope = setup["main"].__globals__
     monkeypatch.setitem(scope, "__file__", str(tmp_path / "setup.py"))
-    monkeypatch.setitem(scope, "browser_guidance", lambda result: {"guide": str(tmp_path / "guide.html")})
-    monkeypatch.setitem(scope, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setattr(browser, "browser_guidance", lambda result: {"guide": str(tmp_path / "guide.html")})
+    monkeypatch.setattr(browser, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setenv("DISPLAY", ":8")
+    monkeypatch.setitem(scope, "finish_setup", lambda python, result, args: browser.finish(
+        result, headless=args.headless, no_open=args.no_open or args.no_start or args.foreground) if not completion_failed else {
+            **result, "ok": False, "completion": {"status": "unknown"}, "message": "Amplifier is installed; completion needs attention."})
     monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
     machine = setup["platform"].machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
@@ -390,12 +511,15 @@ def test_install_only_is_success_without_restarting_an_existing_service(tmp_path
     monkeypatch.setattr(setup["subprocess"], "run", run)
     result = tmp_path / "result.json"
     args = [mode] if mode else []
-    assert setup["main"]([*args, "--result", str(result)]) == 0
-    assert commands == ([[launcher, "serve"]] if mode == "--foreground" and not existing_ready else [])
+    assert setup["main"]([*args, "--result", str(result)]) == (1 if completion_failed else 0)
+    assert commands == ([[launcher, "serve"]] if mode == "--foreground" and not existing_ready and not completion_failed else [])
     recorded = json.loads(result.read_bytes())
     assert recorded["service"]["ready"] is existing_ready
     assert recorded["status"] == ("ready" if existing_ready else "installed")
     assert "browserLaunchRequested" not in recorded
+    assert recorded["ok"] is not completion_failed
+    if completion_failed:
+        assert recorded["completion"] == {"status": "unknown"}
 
 
 @pytest.mark.parametrize("status, flags, opened", [
@@ -406,7 +530,10 @@ def test_retained_http_entry_opens_only_ready_local_address_without_trust_steps(
         tmp_path, monkeypatch, capsys, status, flags, opened):
     scope = setup["main"].__globals__
     monkeypatch.setitem(scope, "__file__", str(tmp_path / "setup.py"))
-    monkeypatch.setitem(scope, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setattr(browser, "desktop_entry", lambda *args: str(tmp_path / "shortcut.desktop"))
+    monkeypatch.setenv("DISPLAY", ":8")
+    monkeypatch.setitem(scope, "finish_setup", lambda python, result, args: browser.finish(
+        result, headless=args.headless, no_open=args.no_open or args.no_start or args.foreground))
     monkeypatch.setattr(setup["os"], "getuid", lambda: 1000, raising=False)
     machine = setup["platform"].machine().lower()
     machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)

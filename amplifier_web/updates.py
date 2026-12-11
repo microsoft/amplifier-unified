@@ -665,10 +665,21 @@ class UpdateManager:
         from .release_notes import history
         application['releaseNotes']=history(application.get('releaseNotes',[]),application.get('latest') if version_tuple(application.get('latest')) else None)
         application['runningRevision'] = self.running_identity['revision']
+        if isinstance(application.get('native'), dict):
+            application['native'] = {**application['native'], 'status': 'not_checked',
+                'updateAvailable': False, 'detail': 'Check for updates to verify the installed desktop app.'}
         state['application']=application
         latest=version_tuple(application.get('latest'))
         current=version_tuple(__import__('amplifier_web').__version__)
-        if latest and current and latest<=current and not (latest==current and application.get('componentUpdates')):
+        if latest == current and application.get('releaseRecipe') and application.get('status') == 'update':
+            # An equal app version can still select different runtime bytes.
+            # After a host start, neither a saved offer nor version equality
+            # proves that selection. The next admitted check observes it again.
+            application = {**application, 'status': 'not_checked',
+                           'detail': 'Check for updates to verify the installed release.'}
+            state.update(application=application, appAvailable=False)
+            state['items']=[application if row.get('id')=='application' else row for row in state['items']]
+        elif latest and current and latest<=current and not (latest==current and application.get('componentUpdates')):
             application={**application,'current':__import__('amplifier_web').__version__,'status':'current','releaseBehind':latest<current,
                          'detail':'This installation is newer than the latest published release. Updates follow published releases, not the main branch.' if latest<current else 'The latest published application release is installed.'}
             state.update(application=application,appAvailable=False)
@@ -943,8 +954,6 @@ class UpdateManager:
                         return
                 await self.app()
             elif action == 'install':
-                from .windows_launcher_follow import request_by_button
-                if await request_by_button(self): return
                 # A click during a check must not disappear at install()'s
                 # busy guard. Join that check, then re-evaluate its inventory.
                 if self.check_task and not self.check_task.done():
@@ -968,8 +977,11 @@ class UpdateManager:
                     pending = self.service.state['updates'].get('pendingApp')
                     if pending:
                         pending.pop('cancelledWait', None)
+                    from .app_updates import native_update_request
+                    native = native_update_request(self, intent['id'])
                     await self.publish(applicationIntent=intent,
                         **({} if retry else {'retryCheck': None}),
+                        **({'nativeUpdate': native} if native is not None else {}),
                         **({'pendingApp': {**pending, 'updateIntent': intent}} if pending else {}))
                     if retry and not found():
                         failed = self.service.state['updates'].get('phase') in {'error', 'interrupted'}
@@ -977,8 +989,16 @@ class UpdateManager:
                             'result': 'check-failed' if failed else 'nothing-to-install'})
                         return
                     prior_attempt = self.diagnostics.state.get('batch', {}).get('attemptId')
+                from .windows_launcher_follow import request_by_button
+                if await request_by_button(self):
+                    # This same request covers the remaining sequence after the
+                    # existing launcher owner settles; no second click is needed.
+                    await self.publish(sequence={**self.service.state['updates'].get('sequence', {}), 'install': True})
+                    return
                 if not self.closed and not self.awaiting_restart():
                     await self.install_checked(found)
+                    from .app_updates import stage_native_application
+                    await stage_native_application(self)
                     if retry:
                         async with self.lock:
                             # Settings-race checks clear intent; a newer request
@@ -1117,6 +1137,14 @@ class UpdateManager:
                     if checked_channel != selected_channel(self.service):
                         raise ValueError('The update channel changed. Check for updates again.')
                     previous=self.service.state['updates'].get('application',{})
+                    from .app_updates import observe_native_update, native_application
+                    if await observe_native_update(self):
+                        # Completion can arrive after this check read native
+                        # metadata. Refresh only that part of this same recipe;
+                        # never resolve another release or keep the stale offer.
+                        recipe = (application.get('consumerBundle') or {}).get('recipe')
+                        if recipe is not None:
+                            application['native'] = await asyncio.to_thread(native_application, recipe, home=self.home)
                     if application.get('status')=='check_failed':
                         from .release_notes import history
                         from .app_updates import version_tuple
@@ -1334,6 +1362,10 @@ class UpdateManager:
             if pending_tool_activations(state) and not has_new_app_target(self, state):
                 return
             pending = state.get('pendingApp')
+            if not pending and not state.get('appAvailable'):
+                # A native-only recipe is not a host update. A repeated app
+                # action must not stage an unchanged host or pause its work.
+                return
             cancelled = (pending or {}).get('cancelledWait') or {}
             if (cancelled and all(pending.get(key) == cancelled.get(key)
                                  for key in ('revision', 'generation', 'attemptId'))
@@ -2079,6 +2111,8 @@ class UpdateManager:
         return None
 
     async def tick(self):
+        from .app_updates import observe_native_update
+        await observe_native_update(self, completion_only=True)
         if getattr(self, '_manual_handoff_commit_unknown', False):return
         settings=self.service.state['settings'].get('updates',{})
         state=self.service.state['updates']
@@ -2100,6 +2134,8 @@ class UpdateManager:
             from .update_health import refresh as refresh_health
             await refresh_health(self)
             await self.publish()
+        from .app_updates import stage_native_application
+        await stage_native_application(self)
         from .update_drain import finish
         drain = state.get('drain') or {}
         if drain.get('phase') in {'draining', 'replacing', 'releasing'}:
@@ -2285,7 +2321,8 @@ class UpdateManager:
             # A pending external notification can make wait_for_work return
             # immediately; give HTTP and other owners a turn even in that case.
             await asyncio.sleep(0)
-            await self.wait_for_work(60)
+            from .app_updates import native_update_pending
+            await self.wait_for_work(3 if native_update_pending(self) else 60)
 
     async def retire_storage(self):
         # Storage maintenance is outside the activation request. Worker leases

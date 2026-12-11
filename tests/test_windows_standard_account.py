@@ -519,6 +519,26 @@ TASK = {"managed": True, "state": "running", "processVerified": False, "healthy"
 STATUS = {"exitCode": 0, "json": dict(SAID["health"]), "stdout": "", "stderr": "", "seconds": 1.2}
 
 
+@pytest.mark.parametrize("warned", [True, False])
+def test_uninstall_certificate_expectation_matches_production_notice(case, warned):
+    from amplifier_web.windows_consumer import _certificate_sentence
+    message = "The uninstall question did not say that Windows asks about the certificate"
+    checks = [node for node in ast.walk(ast.parse(FIXTURE.read_text(encoding="utf-8")))
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "need"
+              and len(node.args) > 1 and isinstance(node.args[1], ast.Constant) and node.args[1].value == message]
+    assert len(checks) == 1
+    # Execute the real fixture assertion against the real product renderer;
+    # no Windows question or uninstall operation runs in this portable check.
+    check = compile(ast.Expression(checks[0]), str(FIXTURE), "eval")
+    notice = _certificate_sentence([object()] if warned else [], at_the_end=False)
+    inputs = {"need": case.need, "notices": [{"message": notice}]}
+    if warned:
+        eval(check, inputs)
+    else:
+        with pytest.raises(AssertionError, match="did not say"):
+            eval(check, inputs)
+
+
 @pytest.fixture(scope="module")
 def start_rules():
     """The two rules of the maintained start-again case. The standard-account case uses them unchanged."""
@@ -4330,7 +4350,7 @@ def test_second_sign_in_log_snapshot_accepts_the_real_public_helpers_plain_text_
     result = helper.cli(run.root, "service", "logs", timeout=30)
     assert result["exitCode"] == 0 and result["json"] is None and result["stdout"] == text
     assert calls[0][0] == list(map(str, [
-        run.root / "tools/amplifier-unified/Scripts/amplifier-unified.exe",
+        run.root / "tools/amplifier-unified/Scripts/amplifier.exe",
         "--data-dir", run.home, "--workspace", run.root / "workspace", "service", "logs"]))
     assert calls[0][1]["timeout"] == 30 and calls[0][1]["cwd"] == run.root
     monkeypatch.setattr(run.again, "cli", helper.cli)

@@ -3,7 +3,7 @@
 ## Update policy contract — accepted direction
 
 **Status:** user-directed product requirements, accepted November 9, 2026.
-This section owns the intended update behavior for Amplifier Unified, not a
+This section owns the intended update behavior for Amplifier, not a
 system-wide agent preference. It is not a claim that every requirement is
 implemented or qualified. The implementation descriptions below retain their
 existing evidence boundaries; in particular, shared dependency batches and host
@@ -45,6 +45,40 @@ Chat Cancel, deliberate Stop and unresolved input keep their existing meaning.
 The shell/headless path uses the same intents and results without a display,
 hidden consent dialog or mandatory browser.
 
+The installed launcher's `update --check` and `update` subcommands submit the
+existing check or install action once to this installation's running service.
+Their result distinguishes an accepted request from a completed update. Use
+`service status --json` to read the update owner's current outcome, application
+intent/result, selected channel and observed installed parts; this read does not
+check for new releases or prepare anything. The service and bundled web interface
+have one application version. A native viewer's version is reported by that
+viewer, not inferred by the host.
+
+On a Windows installation with an installed desktop app, that same Update also
+captures the desktop target, channel and request. The existing update owner first
+settles the matching service and its launcher, then prepares the desktop through
+the normal Setup owner. Component checks cannot retarget that saved desktop
+request, and an unrelated component failure does not block it. A service-only
+installation never acquires a desktop app this way. An already-prepared idle
+service update applies from the same ordinary Update action.
+
+The native app observes the original request across the service restart and can
+reopen once when its exact desktop stage is ready. Ready is not installed. If the
+app is closed, or reopening is refused or cancelled, the prepared stage remains
+for explicit **Reopen to finish** on the next launch. Draft, editor and sign-in
+checks still run before native windows close. A lost initial command response is
+never automatically replayed. These steps use the existing update state and Setup
+stage/finish records; there is no second updater or command store.
+
+`channel` reads the current channel and `channel recommended|preview|experimental`
+saves it through the existing Settings action. The same current-operation rules
+apply as in Settings. An unavailable service leads to the ordinary Start or Repair
+path; these commands do not create a temporary host. A lost response is reported
+as unconfirmed, with its request identity, and is never automatically resubmitted.
+Command entry branding and the native installed-parts summary are separate parts
+of the integrated installation transition; these subcommands alone do not qualify
+that transition.
+
 Keep application and bundled web source paired, qualify all declared application
 targets before promotion, and reuse compatible unchanged native/runtime/installer
 pieces. A single user experience is not a monolithic release. Broader native,
@@ -57,7 +91,7 @@ owns integrated native lifecycle promises; the existing agent continuation
 owner remains responsible for pause/resume. These commitments introduce no
 second scheduler, operation database or checkpoint store.
 
-For example, if Unified is already current, two providers have newer commits on
+For example, if Amplifier is already current, two providers have newer commits on
 `main`, and one provider fails installation, Update must still adopt the other
 provider where compatible. It retains the failed provider's working version and
 reports the partial result. A session already using the older provider may

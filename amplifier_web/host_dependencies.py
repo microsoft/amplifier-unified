@@ -82,5 +82,5 @@ def require_uv(home=None):
         "Amplifier cannot find its setup helper (uv) on the computer running the app. "
         "Run the Amplifier installer again as the same user, then retry. "
         "If uv works in a terminal but is installed in a custom location, refresh the "
-        "background service with amplifier-unified service install --replace, keeping "
+        "background service with amplifier service install --replace, keeping "
         "any original --data-dir and --workspace options. Your saved chats are kept.")
