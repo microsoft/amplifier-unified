@@ -662,9 +662,13 @@ def launch(root, args):
         # Native setup enters through the installed launcher, so this operation
         # uses the verified bootstrap and the ordinary service/readiness owners.
         import asyncio
-        from .consumer_setup import start_installed, observe_installed
-        operation = observe_installed if args == ["--consumer-setup-observe"] else start_installed
-        print(json.dumps(asyncio.run(operation(root)), sort_keys=True))
+        from .consumer_setup import start_installed, _observe_installed
+        # This invocation has just checked the complete payload, launcher and
+        # executing prefix. A status read needs the existing health owner next,
+        # not a second inventory of the same installation before its first await.
+        operation = (_observe_installed(root, home, value) if args == ["--consumer-setup-observe"]
+                     else start_installed(root))
+        print(json.dumps(asyncio.run(operation), sort_keys=True))
         return
     sys.argv = [value["launcher"], "--data-dir", str(home),
                 "--workspace", str(locations["workspace"]), *args]
