@@ -226,7 +226,7 @@ def mac_library_name(name, stage):
 
 
 def qemu_options(target, stage):
-    flags = [f'--prefix={stage}', '--libdir=lib', '--datadir=share',
+    flags = [f'--prefix={stage}', '--libdir=lib', '--datadir=share', f'--python={sys.executable}',
              f'--target-list={target.split("-")[1]}-softmmu', '--disable-download',
              '--without-default-features', '--enable-system', '--enable-tools',
              '--enable-tcg', '--enable-pixman', '--enable-vnc', '--enable-tpm', '--enable-fdt',
@@ -409,6 +409,11 @@ class Producer:
             'compiler': ['cc', '--version'], 'cxx': ['c++', '--version'], 'ninja': ['ninja', '--version'],
             'cmake': ['cmake', '--version'], 'make': ['make', '--version'], 'pkg-config': ['pkg-config', '--version'],
             'python': [sys.executable, '--version']}.items()}
+        # Configure inherits these build-only packages. Check before compiling
+        # dependencies, and retain their actual versions with the existing tools.
+        self.record['tools']['python-packaging'] = self.run([
+            sys.executable, '-B', '-c', 'from importlib.metadata import version; '
+            'print("\\n".join(name + "==" + version(name) for name in ("pip", "setuptools", "wheel")))']).strip()
         if self.args.target.startswith('darwin-'):
             self.record['tools']['sdk'] = self.run(['xcrun', '--show-sdk-version']).strip()
         qemu = self.sources['qemu']

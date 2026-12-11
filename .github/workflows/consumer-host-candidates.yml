@@ -441,7 +441,13 @@ jobs:
           WINDOWS_WHEEL_CACHE_RUN: ${{ inputs.windows_wheel_cache_run_id }}
           MACOS_ENGINE_DEPLOYMENT_TARGET: ${{ inputs.macos_engine_deployment_target }}
         run: |
-          uv pip install --system 'packaging==25.0'
+          producer_python="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "$producer_python" 'packaging==25.0'
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            # QEMU's offline tooling needs these in its parent interpreter.
+            # Reuse the versions from the qualified Linux engine producer.
+            uv pip install --python "$producer_python" 'setuptools==68.1.2' 'wheel==0.42.0'
+          fi
           python -B -c 'import sys; sys.path.insert(0,"scripts"); from package_consumer_host import native_target; import os; assert native_target()==os.environ["EXPECTED_TARGET"]'
           engine_minimum=()
           if [[ "$RUNNER_OS" == macOS && -n "$MACOS_ENGINE_DEPLOYMENT_TARGET" ]]; then engine_minimum=(--macos-deployment-target "$MACOS_ENGINE_DEPLOYMENT_TARGET"); fi

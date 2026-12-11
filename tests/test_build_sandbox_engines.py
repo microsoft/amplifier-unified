@@ -116,8 +116,11 @@ def test_mac_capture_keeps_selected_library_origin(tmp_path):
 
 
 @pytest.mark.parametrize('target', ['linux-aarch64', 'linux-x86_64', 'darwin-aarch64', 'darwin-x86_64'])
-def test_fixed_qemu_features_preserve_adapter_paths_without_host_network_backends(target, tmp_path):
+def test_fixed_qemu_features_preserve_adapter_paths_without_host_network_backends(target, tmp_path, monkeypatch):
+    monkeypatch.setattr(engines.sys, 'executable', str(tmp_path / 'prepared-python'))
+    monkeypatch.setenv('PYTHON', '/unprepared-python')
     flags = engines.qemu_options(target, tmp_path)
+    assert f'--python={tmp_path / "prepared-python"}' in flags
     assert {'--disable-download', '--without-default-features', '--enable-system', '--enable-tools',
             '--enable-tcg', '--enable-pixman', '--enable-vnc', '--enable-tpm', '--enable-fdt',
             '--enable-relocatable', '--disable-slirp', '--disable-vmnet', '--disable-sdl', '--disable-gtk'} <= set(flags)

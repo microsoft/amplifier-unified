@@ -222,6 +222,10 @@ def test_native_workflow_binds_engines_before_build_and_retains_finite_originals
     step = next(row for row in native['steps'] if row.get('name') == 'Materialize native wheels and seal the complete payload')
     command = step['run']
     preparation = 'python -B scripts/build_sandbox_engines.py '
+    prerequisites = 'uv pip install --python "$producer_python" \'setuptools==68.1.2\' \'wheel==0.42.0\''
+    assert 'producer_python="$(python -c \'import sys; print(sys.executable)\')"' in command
+    assert prerequisites in command.split('if [[ "$RUNNER_OS" != Windows ]]; then\n', 1)[1].split('\nfi', 1)[0]
+    assert command.index(prerequisites) < command.index(preparation)
     assert command.count(preparation) == 1
     assert command.index(preparation) < command.index('python -B scripts/build_consumer_candidate.py ')
     assert '--application-source "$APPLICATION_SOURCE"' in command
