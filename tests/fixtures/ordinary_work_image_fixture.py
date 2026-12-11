@@ -7,6 +7,7 @@ public provider mount with a supplied offline client setup. All Work tools,
 hooks and agent declarations survive composition; no other tool is called.
 """
 import copy
+from collections import Counter
 import hashlib
 import json
 import os
@@ -43,6 +44,17 @@ WORK_AGENTS = {
     "context-intelligence:graph-analyst",
     "context-intelligence:session-navigator", "context-intelligence:server-data-ops",
 }
+
+
+def assert_work_loads(evidence, provider_module="provider-openai"):
+    # The current plan has 13 tools, 4 hooks, context, loop and one provider.
+    # The former 23 included three since-retired controller declarations. Check
+    # actual identities/mounts, not a stale count or merely a nonempty graph.
+    expected = Counter((*WORK_TOOLS, *WORK_HOOKS, "context-managed", "loop-live", provider_module))
+    observed = Counter(row["module"] for row in evidence["loads"])
+    assert observed == expected, (observed, expected)
+    assert all(row["mounted"] for row in evidence["loads"]), [
+        row["module"] for row in evidence["loads"] if not row["mounted"]]
 
 REPOSITORIES = {
     "amplifier-bundle-work": "work", "amplifier-foundation": "foundation",
@@ -154,6 +166,12 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
             for key in ("skills", "search_paths"):
                 if key in config:
                     config[key] = [local(v) for v in config[key]]
+            if row["module"] == "hooks-routing":
+                # A wheel's __file__ is not its bundle repository root. Supply
+                # the selected real resources through the public search option.
+                config["custom_routing_dirs"] = [str(roots["routing"] / "routing")]
+            if row["module"] == "hooks-mode":
+                config.setdefault("search_paths", []).append(str(roots["modes"] / "modes"))
     store = store or SessionStore(tmp_path / "sessions")
     def initialize_media(session):
         session.coordinator.loader = WorkLoader(provider)
@@ -198,7 +216,7 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
             provider_setup(provider)
         graph = coordinator.get_capability("web.media.construction").graph
         evidence = graph.participants_evidence()
-        assert len(evidence["loads"]) == 23 and all(row["mounted"] for row in evidence["loads"])
+        assert_work_loads(evidence, provider_module)
         assert evidence["ready"] and all(row["completed"] for row in evidence["ready"])
         assert type(coordinator.get("context")).__name__ == "BoundaryContextManager"
         assert "computer" not in coordinator.get("tools") and "desktop" not in coordinator.get("tools")
