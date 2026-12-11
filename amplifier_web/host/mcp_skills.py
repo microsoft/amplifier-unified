@@ -68,7 +68,7 @@ def inherits_context(parent, messages, metadata, *, resumed):
         return True
     if inherited is not None:
         return inherited
-    if parent is not None and parent.policy.export_state()["active"]:
+    if parent is not None and parent.policy is not None and parent.policy.export_state()["active"]:
         raise PermissionError(
             "The child context origin is unavailable. Use a delegate that records actual "
             "context inheritance before starting a new child; this child was not run.")
@@ -82,7 +82,6 @@ class Installer:
         self.policy = None
 
     async def install(self, session):
-        from amplifier_module_tool_skills.mcp_policy import SkillPolicy, ToolEffect, install_policy
         coordinator = session.coordinator
         path = self.store.directory(coordinator.session_id) / "mcp-skills-policy.json"
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -96,6 +95,12 @@ class Installer:
             # tools. Selection authority stays with that live parent adapter.
             self.admitted.update(self.parent.admitted)
         identities = sorted(self.admitted)
+        if not identities and initial is None and not (self.inherit and self.parent and self.parent.policy):
+            # Ordinary roots without an MCP source or retained origin do not
+            # acquire an IPC dependency on the optional Skills bridge. A saved
+            # policy or inherited acting scope still installs enforcement.
+            return
+        from amplifier_module_tool_skills.mcp_policy import SkillPolicy, ToolEffect, install_policy
         records = await self.bridge(coordinator, "mcp.skills", {"method": "bind", "servers": identities})
 
         async def transport(operation, args):
@@ -128,7 +133,7 @@ class Installer:
         self.policy = SkillPolicy(validate_source=validate_source, request_consent=consent,
                                   save_state=save, initial_state=initial,
                                   reuse_grants=self.parent is None)
-        if self.inherit and self.parent is not None:
+        if self.inherit and self.parent is not None and self.parent.policy is not None:
             if initial is None:
                 self.policy.inherit_from(self.parent.policy)
             else:

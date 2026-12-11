@@ -105,6 +105,20 @@ async def test_metadata_source_identity_needs_no_manifest_or_peer_rpc(setup):
     assert setup.peer.requests == before
 
 
+async def test_ordinary_root_without_sources_or_retained_policy_needs_no_bridge(tmp_path):
+    bridge, ask = AsyncMock(side_effect=AssertionError("Unexpected MCP IPC")), AsyncMock()
+    store = SessionStore(tmp_path / "ordinary")
+    session = SimpleNamespace(session_id="ordinary", parent_id=None, config={"tools": []})
+    coordinator = ModuleCoordinator(session=session)
+    installer = Installer(bridge, store, Approvals(None, ask))
+    await installer.install(SimpleNamespace(coordinator=coordinator))
+    assert installer.policy is None
+    assert coordinator.get_capability("mcp.skills_policy") is None
+    assert inherits_context(installer, None, {}, resumed=False) is False
+    bridge.assert_not_awaited()
+    ask.assert_not_awaited()
+
+
 async def test_catalog_metadata_cannot_survive_connection_replacement(setup):
     loader, entry, _ = await load(setup)
     state = setup.installer.policy.export_state()
