@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import signal
 import shutil
 import subprocess
 import sys
@@ -41,13 +43,12 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
         '--output', str(output / 'hosted-native-result.json')]
     try:
         with (output / 'hosted-native.log').open('x') as log:
-            process = await asyncio.create_subprocess_exec(*args, stdout=log, stderr=subprocess.STDOUT)
+            process = await asyncio.create_subprocess_exec(*args, stdout=log, stderr=subprocess.STDOUT,
+                                                           start_new_session=True)
             try:
                 code = await asyncio.wait_for(process.wait(), 1800)
             except BaseException:
-                if process.returncode is None:
-                    process.terminate()
-                    await asyncio.wait_for(process.wait(), 60)
+                await cancel_hosted(process, output / 'hosted-native-custody.json')
                 raise
     finally:
         native_root = root / 'native-final'
@@ -59,12 +60,112 @@ async def test_runtime_isolation_in_independent_prepared_guest(monkeypatch):
             for path in list(native_root.glob('*.json')) + list(native_root.glob('*.log')):
                 if path.is_file() and not path.is_symlink():
                     shutil.copyfile(path, evidence / path.name)
+            export_native_receipts(native_root, evidence)
         for name in ('native-namespace-preflight.json', 'native-namespace-proof.json'):
             shutil.copyfile(root / name, evidence / name)
     native = json.loads((output / 'hosted-native-result.json').read_bytes())
     assert code == 0 and native['passed'], native
+    assert not list(evidence.rglob('*-custody.json')), 'UNKNOWN descendant custody prevents qualification'
     # A native pass does not erase source-test failure/skip evidence.
     assert comparison['passed'] and retired['passed'], comparison
+
+
+async def cancel_hosted(process, receipt):
+    """Cancel only the new qualifier group; escaped descendants stay UNKNOWN."""
+    value = {'state': 'UNKNOWN', 'pid': process.pid, 'processGroup': process.pid,
+             'descendantsSettled': False, 'signals': [],
+             'custody': 'Retain this exact hosted allocation and raw results; no replay or unowned PID scan.'}
+    receipt.write_text(json.dumps(value, indent=2) + '\n')
+    for signum, seconds in ((signal.SIGTERM, 60), (signal.SIGKILL, 10)):
+        if process.returncode is None:
+            try:
+                os.killpg(process.pid, signum)
+                value['signals'].append(signal.Signals(signum).name)
+            except ProcessLookupError:
+                value['groupObservedAbsent'] = True
+            except PermissionError:
+                value['signalPermissionDenied'] = True
+        try:
+            await asyncio.wait_for(asyncio.shield(process.wait()), seconds)
+            break
+        except TimeoutError:
+            continue
+    value['directExitCode'] = process.returncode
+    receipt.write_text(json.dumps(value, indent=2) + '\n')
+
+
+def export_native_receipts(root, destination):
+    """Evidence-only copies at exact relative paths; never copy a home or venv."""
+    allowed = (
+        'runtime-installed.json', 'runtime.toml', 'runtime.lock', 'runtime-project.json',
+        'profiles-qualified.json', 'validated.json', 'runtime-base.toml', 'runtime-sources.json',
+        'runtime-install-overrides.txt', 'runtime-install-policy.json', 'profile-attempt.json',
+        'profiles.json', 'selected-source-declarations.json', 'foundation/profile-characteristics.json',
+    )
+    candidates = [root / 'collector' / name for name in ('pyproject.toml', 'uv.lock', 'resolution.json')]
+    candidates += [root / 'home/updates/active.json']
+    generations, expected = set(), {}
+    for name in ('old-frozen.json', 'old-ready.json'):
+        path = root / name
+        if not path.is_file():
+            continue
+        assert not path.is_symlink() and path.stat().st_size <= 64 * 1024**2
+        value = json.loads(path.read_bytes())
+        generations.update(value[key] for key in ('parentGeneration', 'generation') if key in value)
+        for folder, rows in value.get('receipts', {}).items():
+            for relative, facts in rows.items():
+                if 'sha256' in facts:
+                    expected[str(Path(folder) / relative)] = facts
+    assert len(generations) <= 2
+    for generation in sorted(generations):
+        assert re.fullmatch('[a-f0-9]{32}', generation)
+        folder = root / 'home/updates/releases' / generation
+        candidates += [folder / name for name in allowed]
+    # Profile indexes and immutable-source binding receipts are original
+    # evidence too. Bound their exact owner and count, not arbitrary home scans.
+    profiles = list((root / 'home/updates/profiles').glob('*.json'))
+    bindings = [path for generation in generations for path in
+                (root / 'home/updates/releases' / generation / 'foundation/cache/.source-bindings').glob('*.json')]
+    custody = list(root.glob('*-custody.json')) + list((root / 'cold-skill-inputs').glob('*-custody.json'))
+    assert len(profiles) <= 16 and len(bindings) <= 256 and len(custody) <= 64
+    candidates += profiles + bindings + custody
+    rows, missing, total = {}, [], 0
+    export = {'schema': 1, 'complete': False, 'files': rows, 'missing': missing,
+              'meaning': 'original receipt bytes only; qualified homes/interpreters remain at final runner paths'}
+    try:
+        for path in dict.fromkeys(candidates):
+            relative = path.relative_to(root).as_posix()
+            if not path.exists():
+                missing.append(relative)
+                continue
+            assert path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root.resolve())
+            size = path.stat().st_size
+            assert size <= 16 * 1024**2
+            total += size
+            assert total <= 64 * 1024**2
+            raw = path.read_bytes()
+            facts = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
+            original = expected.get(str(path))
+            if original is not None:
+                assert facts == original, 'Original OLD receipt changed before evidence export'
+            target = destination / 'receipts' / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            assert not target.exists()
+            target.write_bytes(raw)
+            assert hashlib.sha256(target.read_bytes()).hexdigest() == facts['sha256']
+            assert path.read_bytes() == raw, 'Source receipt changed while exporting'
+            rows[relative] = {**facts, 'originalSnapshotMatched': original is not None}
+        # Missing optional/early-failure records are named, never fabricated.
+        if (root / 'old-ready.json').exists():
+            required = ('runtime-installed.json', 'runtime.toml', 'runtime.lock',
+                        'runtime-project.json', 'profiles-qualified.json')
+            assert all(f'home/updates/releases/{generation}/{name}' in rows
+                       for generation in generations for name in required)
+            assert all('collector/' + name in rows for name in ('pyproject.toml', 'uv.lock', 'resolution.json'))
+        export['complete'] = True
+    finally:
+        export['bytes'] = total
+        (destination / 'receipt-export.json').write_text(json.dumps(export, sort_keys=True, indent=2) + '\n')
 
 
 def import_portable(artifact, destination):

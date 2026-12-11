@@ -184,8 +184,63 @@ def namespace_proof(original):
 
 def run_logged(root, name, command, *, env=None, timeout=900):
     with (root / (name + ".log")).open("x") as log:
-        result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
-    require(result.returncode == 0, name + " failed; original log retained")
+        child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = child.wait(timeout=timeout)
+        except BaseException:
+            stop_owned(child, root / (name + "-custody.json"))
+            raise
+    if code:
+        write_result(root / (name + "-custody.json"), {"state": "UNKNOWN", "pid": child.pid,
+            "processGroup": child.pid, "directExitCode": code, "descendantsSettled": False,
+            "custody": "Nonzero command exit does not prove detached descendant settlement; preserve this hosted attempt."})
+        raise RuntimeError(name + " failed; original log retained")
+
+
+def stop_owned(child, receipt):
+    """Bounded owned-group cleanup, never claim escaped descendants settled."""
+    value = {"state": "UNKNOWN", "pid": child.pid, "processGroup": child.pid,
+             "descendantsSettled": False, "signals": [],
+             "custody": "Retain the exact disposable hosted allocation; no replay or broad PID cleanup."}
+    write_result(receipt, value)
+    for signum, seconds in ((signal.SIGTERM, 45), (signal.SIGKILL, 10)):
+        if child.poll() is not None:
+            break  # Never signal a reaped leader's possibly reused identity.
+        try:
+            # Every caller creates this group with start_new_session=True.
+            # Separate product groups remain with their own cancellation owner.
+            os.killpg(child.pid, signum)
+            value["signals"].append(signal.Signals(signum).name)
+        except ProcessLookupError:
+            value["groupObservedAbsent"] = True
+        except PermissionError:
+            value["signalPermissionDenied"] = True
+        try:
+            child.wait(timeout=seconds)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    value["directExitCode"] = child.poll()
+    write_result(receipt, value)
+    # Even joined direct/group exit cannot attest uv/Git that started another
+    # group. This abnormal attempt remains red with its original PID/receipt.
+
+
+def run_async_owned(coroutine):
+    """SIGTERM cancels the task so updates.process performs its owned cleanup."""
+    async def run():
+        loop, task = asyncio.get_running_loop(), asyncio.current_task()
+        prior = signal.getsignal(signal.SIGTERM)
+        def cancel_once():
+            if not task.cancelling():
+                task.cancel()
+        loop.add_signal_handler(signal.SIGTERM, cancel_once)
+        try:
+            return await coroutine
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, prior)
+    return asyncio.run(run())
 
 
 def hosted_inputs(folder, root, retirement, report):
@@ -269,7 +324,7 @@ Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
         delivery = {"url": "https://github.com/microsoft/amplifier-unified/releases/download/"
                     + f"v{app['version']}/amplifier-unified-{app['version']}-{app['target']}.zip",
                     "sha256": app["archiveSha256"], "manifestSha256": app["manifestSha256"], "target": app["target"]}
-        qualified = asyncio.run(consumer_updates.stage_candidate(root / "home", folder / app["archive"],
+        qualified = run_async_owned(consumer_updates.stage_candidate(root / "home", folder / app["archive"],
             delivery=delivery, revision=app["revision"], version=app["version"], target=app["target"]))
         runtime = consumer_updates.selected_runtime(qualified["folder"], qualified)
         require("composition" not in runtime.manifest, "Native staged payload is not a complete ZIP")
@@ -286,7 +341,7 @@ Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
     report.update(finalRoot=str(root), inputManifestSha256=hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest(),
                   dtuRetiredBeforeNative=True, native="unrun")
     with (root / "controller.log").open("x") as log:
-        controller_process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        controller_process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             deadline = time.monotonic() + 30
             while not (root / "inference-port.json").exists():
@@ -299,12 +354,12 @@ Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
             require(controller_process.wait(timeout=900) == 0, "Isolated native proof failed")
         finally:
             if controller_process.poll() is None:
-                controller_process.terminate()
-                controller_process.wait(timeout=60)
+                stop_owned(controller_process, root / "controller-custody.json")
             report["controllerExit"] = controller_process.returncode
     native = json.loads((root / "complete-native.json").read_bytes())
     report["nativeResult"] = native
     require(native["passed"] and native["inferenceClosed"], "Native proof/cleanup incomplete")
+    require(not list(root.rglob("*-custody.json")), "An abnormal child retains UNKNOWN custody")
     report.update(passed=True, native="passed", workersExited=True)
 
 
@@ -714,6 +769,218 @@ async def worker_case(descriptor, label, report, *, pause=False, remount=False):
         report["payloadAndOldReceiptsUnchanged"] = True
 
 
+async def cold_skill_case(descriptor, host_namespace, report):
+    """One real worker reads a newly acquired skill through its mounted tool."""
+    import yaml
+    import jsonschema
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+    from amplifier_web.consumer_updates import running_runtime
+    from amplifier_web.consumer_runtime import content_bindings, content_digest, load_runtime
+    from amplifier_web.execution_suspension import verify_packaged_runtime
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+    from amplifier_web.deployment import write_private
+    report["isolation"] = namespace_proof(host_namespace)
+    root = descriptor.parent
+    inputs = json.loads(descriptor.read_bytes())
+    old = json.loads((root / "old-ready.json").read_bytes())
+    home = Path(old["home"])
+    runtime = running_runtime(home)
+    require(runtime is not None and runtime.sha256 == inputs["payloads"]["candidate"]["sha256"]
+            and "composition" not in runtime.manifest, "Cold skill needs the selected complete candidate")
+    require(Path(sys.prefix).resolve() == runtime.folder / "python", "Cold skill host uses another interpreter")
+    payload_before = snapshot(runtime.folder)
+    pointer_before = (home / "updates/active.json").read_bytes()
+    old_settings = (Path(old["shared"]) / "settings.yaml").read_bytes()
+    fixture = root / "cold-skill-inputs"
+    require(not fixture.exists(), "Cold skill input already exists; preserve the earlier attempt")
+    fixture.mkdir(mode=0o700)
+    origin = fixture / "origin"
+    skill_name = "completezip-cold-skill"
+    marker = "COMPLETEZIP_COLD_SKILL_ORIGINAL_BYTES"
+    changed_marker = "COMPLETEZIP_COLD_SKILL_LATER_AUTHORED_BYTES"
+    skill_file = origin / "skills" / skill_name / "SKILL.md"
+    skill_file.parent.mkdir(parents=True)
+    original_skill = ("---\nname: " + skill_name + "\ndescription: Synthetic native content read only.\n"
+                      "---\n" + marker + "\n")
+    skill_file.write_text(original_skill)
+    # Ordinary Git owns the local origin. No source-store metadata, content
+    # binding or module loader is supplied by this test.
+    run_logged(fixture, "git-init", ["git", "init", "-qb", "main", str(origin)], timeout=30)
+    run_logged(fixture, "git-add", ["git", "-C", str(origin), "add", "skills"], timeout=30)
+    run_logged(fixture, "git-commit", ["git", "-C", str(origin), "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "commit", "-qm", "synthetic skill content"], timeout=30)
+    revision = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "HEAD"],
+                                       text=True, timeout=10).strip()
+    repository = "https://example.invalid/completezip-cold-skill"
+    base = "git+" + repository + "@" + revision
+    skill_uri = base + "#subdirectory=skills"
+    # Fetch sees a read-only fixture origin. Only the authored SKILL.md is
+    # deliberately edited later; the Git objects and selected commit stay put.
+    for path in origin.rglob("*"):
+        require(not path.is_symlink(), "Synthetic origin unexpectedly contains a link")
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    origin.chmod(0o555)
+    shared, workspace, behavior = (fixture / name for name in ("shared", "workspace", "behavior"))
+    for path in (shared, workspace, behavior):
+        path.mkdir(mode=0o700)
+    skills_source = next(row for row in runtime.sources if row["uri"] ==
+                         "git+https://github.com/microsoft/amplifier-bundle-skills@main")
+    package = next(row for row in skills_source["packages"] if row["name"] == "amplifier-module-tool-skills")
+    module_source = skills_source["uri"] + "#subdirectory=" + package["path"]
+    (behavior / "bundle.yaml").write_text(yaml.safe_dump({
+        "bundle": {"name": "cold-skill-behavior", "version": "1.0.0"},
+        "tools": [{"module": "tool-skills", "source": module_source, "config": {"skills": [skill_uri]}}]}))
+    settings = yaml.safe_load(old_settings)
+    settings["bundle"]["app"] = [*settings["bundle"].get("app", []), str(behavior)]
+    write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=shared)
+    settings_before = (shared / "settings.yaml").read_bytes()
+    # A new absent store establishes cold acquisition without deleting or
+    # repointing any OLD source. This case intentionally has another config key.
+    store = home / "cold-skill-source-store"
+    require(not store.exists(), "Cold skill store must be absent before startup")
+    report.update(source=skill_uri, revision=revision, sourceStore=str(store),
+        sourceStoreExistedBefore=False, coldCacheBefore=True,
+        oldProfileConfigurationMatchRequired=False, noInputSent=True)
+    saved_environment = dict(os.environ)
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            os.environ.pop(key)
+    os.environ.update(AMPLIFIER_HOME=str(shared), AMPLIFIER_SOURCE_STORE=str(store),
+        GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="url." + origin.as_uri() + ".insteadOf",
+        GIT_CONFIG_VALUE_0=repository, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0")
+    manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
+    app = AppService(home, manager, workspace=workspace); app.management = Management(app)
+    manager.app_bridge = app.app_bridge
+    events, processes = [], []
+    async def emit(kind, data):
+        events.append({"type": kind, **data})
+        await app.on_runtime_event(kind, data)
+    try:
+        await app.dispatch("session.create", {"workspace": str(workspace), "bundle": "work",
+                           "selection": {"instance": "openai", "model": "gpt-4.1-mini"}})
+        session = app._session()
+        require(not store.exists(), "A pre-start action warmed the cold skill store")
+        await manager.start(session, emit)
+        row = manager.workers[session["id"]]; processes.append(row["process"])
+        require(row["generation"] is None and row["source_generation"] is None
+                and row["channel_runtime"] == runtime.sha256, "Cold skill fell back to OLD")
+        binding = row["execution_runtime"]
+        content = content_bindings(binding["content"], home=home, identity=row["runtime_id"])
+        matches = [item for item in content if item["uri"] == base]
+        require(len(matches) == 1, "Actual worker has no unique captured skill source")
+        captured = matches[0]
+        captured_root = Path(captured["root"])
+        expected_directory = captured_root / "skills" / skill_name
+        require(captured["owner"] == row["runtime_id"]
+                and captured_root.parent == home / "sessions" / row["runtime_id"] / "runtime-content"
+                and Path(captured["origin"]).is_relative_to(store)
+                and (expected_directory / "SKILL.md").read_text() == original_skill,
+                "Actual skill content has another owner or origin")
+        selected_runtime = verify_packaged_runtime(home, binding, identity=row["runtime_id"])
+        observed = await manager.provenance(session["id"], ["amplifier_module_tool_skills",
+            "amplifier_module_provider_openai", "amplifier_module_provider_gemini"])
+        report["provenance"] = observed
+        require(Path(observed["python"]).resolve() == runtime.python.resolve(), "Cold skill used another worker Python")
+        verify_provider_provenance(observed, runtime)
+        verify_provider_provenance(observed, runtime, source_uri=GEMINI_SOURCE,
+            module="amplifier_module_provider_gemini", class_name="GeminiProvider")
+        require(any(m["section"] == "tools" and m["name"] == "load_skill"
+                    and m["module"] == "amplifier_module_tool_skills" and m["class"] == "SkillsTool"
+                    for m in observed["mounts"]), "Actual SkillsTool was not mounted")
+        tool_module = next(m for m in observed["modules"] if m["module"] == "amplifier_module_tool_skills")
+        tool_origin = (Path(skills_source["root"]) / package["path"] /
+                       "amplifier_module_tool_skills/__init__.py").as_posix()
+        manifest_file = next(item for item in runtime.manifest["files"] if item["path"] == tool_origin)
+        tool_wheel = next(item for item in runtime.manifest["build_inputs"]["wheels"]
+                          if item["name"] == package["name"])
+        require(tool_wheel["sha256"] == package["wheel_sha256"] and tool_wheel["version"] == package["version"],
+                "SkillsTool source and wheel binding differ")
+        require(tool_module["loaded"] and tool_module["fileStatus"] == "observed"
+                and Path(tool_module["origin"]) == runtime.folder / tool_origin
+                and tool_module["currentFileSha256"] == manifest_file["sha256"]
+                and tool_module["bytes"] == manifest_file["size"], "SkillsTool origin/bytes differ from selected payload")
+        catalog = await manager.control(session["id"], "catalog.inspect")
+        require(any(item["name"] == skill_name for item in catalog["skills"]), "Cold skill absent from actual catalog")
+        tool = next(item for item in catalog["tools"] if item["name"] == "load_skill")
+        arguments = {"skill_name": skill_name}
+        jsonschema.validate(arguments, tool["inputSchema"])
+        report["catalog"] = {"skill": skill_name, "tool": tool}
+        async def read_skill():
+            value = await manager.control(session["id"], "tool.invoke",
+                {"name": "load_skill", "arguments": arguments, "actor": "ui"})
+            require(value.get("callId") and value.get("result", {}).get("success") is True,
+                    "Actual load_skill invocation did not succeed")
+            output = value["result"]["output"]
+            require(output["skill_name"] == skill_name and marker in output["content"]
+                    and changed_marker not in output["content"]
+                    and Path(output["skill_directory"]) == expected_directory,
+                    "Actual load_skill did not read the captured skill bytes")
+            return value
+        report["firstRead"] = await read_skill()
+        captured_before = snapshot(captured_root)
+        store_before = snapshot(store)
+        skill_file.chmod(0o644)
+        skill_file.write_text(original_skill.replace(marker, changed_marker))
+        skill_file.chmod(0o444)
+        require(changed_marker in skill_file.read_text(), "Authored source edit did not occur")
+        report["afterAuthoredEditRead"] = await read_skill()
+        require(report["firstRead"]["callId"] != report["afterAuthoredEditRead"]["callId"],
+                "Second read reused an old invocation receipt")
+        require(snapshot(captured_root) == captured_before and snapshot(store) == store_before
+                and content_digest(captured_root) == captured["sha256"],
+                "Read changed captured content or reacquired the source")
+        try:
+            selected_runtime.admit(skill_uri, base_path=workspace, purpose="package")
+        except SourceResolutionDenied as error:
+            require("Extension content cannot activate a package" in str(error),
+                    "Package admission refused for an unrelated reason")
+            report["contentOnlyPackageRefused"] = True
+        else:
+            raise AssertionError("Skill-only source was admitted as executable")
+        require(not any(e["type"] == "runtime.generation" for e in events), "Cold skill admitted a model turn")
+        report.update(passed=True, captured=captured, sourceStoreExistsAfter=store.is_dir(),
+            originalSkillSha256=hashlib.sha256(original_skill.encode()).hexdigest(),
+            authoredEditSha256=hashlib.sha256(skill_file.read_bytes()).hexdigest(),
+            capturedReadAfterAuthoredEdit=True, skillModuleSourceRevision=skills_source["revision"],
+            skillModuleWheelSha256=package["wheel_sha256"],
+            importedBytesVerified=tool_module.get("importedBytesVerified", False))
+    finally:
+        report["events"] = events
+        processes += [item["process"] for item in manager.workers.values() if item["process"] not in processes]
+        try:
+            await asyncio.wait_for(app.close(), 45)
+            report["workerExitCodes"] = [p.returncode for p in processes]
+            require(all(p.returncode is not None for p in processes), "Cold skill workers not joined")
+            require(snapshot(runtime.folder) == payload_before, "Cold skill changed packaged bytes/inventory")
+            load_runtime(runtime.folder, expected_sha256=runtime.sha256)
+            require((home / "updates/active.json").read_bytes() == pointer_before, "Cold skill changed OLD pointer")
+            require((Path(old["shared"]) / "settings.yaml").read_bytes() == old_settings
+                    and (shared / "settings.yaml").read_bytes() == settings_before, "Cold skill changed settings")
+            for path, original in old["receipts"].items():
+                require(snapshot(Path(path)) == original, "Cold skill changed OLD receipts")
+            for path, original in old["projects"].items():
+                require(snapshot(Path(path)) == original, "Cold skill changed OLD project/provider bytes")
+            report["payloadAndOldReceiptsUnchanged"] = True
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_environment)
+
+
+def selected_source_denial(failures, diagnostic, source):
+    """Positive original evidence, not an allowlist of unrelated failure types."""
+    require(any(row.get("module") == "provider-gemini" and row.get("instance_id") == "broken"
+                and row.get("reason_code") == "provider_preparation_failed"
+                and row.get("diagnostic", {}).get("stage") == "preparation"
+                for row in failures), "Selected provider failed for another reason")
+    require("SourceResolutionDenied" in diagnostic and source in diagnostic and "provider-gemini" in diagnostic
+            and ("Source is outside the selected extension content" in diagnostic
+                 or "Source is not included in the selected release" in diagnostic),
+            "Selected provider refusal is unproven: original diagnostic lacks exact source denial")
+
+
 async def negative_case(descriptor, case, report):
     """Independent real preparation refusals; a healthy sibling must survive."""
     from amplifier_web.consumer_updates import running_runtime
@@ -786,19 +1053,19 @@ async def negative_case(descriptor, case, report):
                 report["startupDiagnostic"] = raw
                 failures = getattr(error, "failures", [])
                 if case == "selected-provider":
-                    require(any(f.get("module") == "provider-gemini" and f.get("instance_id") == "broken"
-                                and f.get("reason_code") == "provider_preparation_failed"
-                                and f.get("diagnostic", {}).get("stage") == "preparation"
-                                and f.get("diagnostic", {}).get("category") not in
-                                    {"timeout", "missing_dependency", "missing_environment", "connection"}
-                                for f in failures), "Selected provider failed for another reason")
+                    injected = settings["config"]["providers"][1]["source"]
+                    selected_source_denial(failures, raw, injected)
+                    report["sourceDenialWitness"] = {"source": injected, "module": "provider-gemini",
+                        "exception": "SourceResolutionDenied", "diagnostic": diagnostic.name,
+                        "sha256": hashlib.sha256(raw.encode()).hexdigest()}
                 else:
                     require("tool-unknown-completezip" in raw and "SourceResolutionDenied" in raw
                             and ("Source is outside the selected extension content" in raw
                                  or "Source is not included in the selected release" in raw),
                             "Unknown executable failed for another reason")
-                require(any(e["type"] == "runtime.error" and e.get("phase") == "worker_startup"
-                            and e.get("startupAttemptId") == getattr(error, "startupAttemptId", None)
+                attempt = getattr(error, "startupAttemptId", None)
+                require(attempt and any(e["type"] == "runtime.error" and e.get("phase") == "worker_startup"
+                            and e.get("startupAttemptId") == attempt
                             for e in events), "Refusal is not tied to the intended startup")
                 report["refusal"] = {"errorType": type(error).__name__, "failureChain": failure_chain(error),
                                      "failures": failures}
@@ -872,7 +1139,8 @@ def controller(descriptor, host_namespace, report):
                  ("pause", "baseline", "--pause"), ("remount", "candidate", "--remount"),
                  ("negative-unknown-executable", "candidate", None),
                  ("negative-selected-provider", "candidate", None),
-                 ("negative-healthy-sibling", "candidate", None))
+                 ("negative-healthy-sibling", "candidate", None),
+                 ("cold-skill", "candidate", None))
         for case, label, flag in cases:
             if case == "remount" and not report["cases"].get("pause", {}).get("passed"):
                 report["cases"][case] = {"passed": False, "unrunDependency": "real pause did not settle"}
@@ -887,15 +1155,18 @@ def controller(descriptor, host_namespace, report):
                 inference.release.clear()
             before = len(inference.requests)
             output = root / (case + "-result.json")
-            command = [str(runtime.python), "-B", "-I", str(Path(__file__).resolve()),
-                       "--negative-case" if case.startswith("negative-") else "--worker-case",
+            mode = ("--cold-skill-case" if case == "cold-skill" else
+                    "--negative-case" if case.startswith("negative-") else "--worker-case")
+            command = [str(runtime.python), "-B", "-I", str(Path(__file__).resolve()), mode,
                        str(descriptor), "--label", label, "--output", str(output)]
+            if case == "cold-skill":
+                command += ["--host-namespace", host_namespace]
             if case.startswith("negative-"):
                 command += ["--negative", case.removeprefix("negative-")]
             if flag:
                 command.append(flag)
             with (root / (case + ".log")).open("x") as log:
-                process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 deadline = time.monotonic() + 300
                 try:
                     while process.poll() is None:
@@ -908,8 +1179,7 @@ def controller(descriptor, host_namespace, report):
                         time.sleep(.05)
                 finally:
                     if process.poll() is None:
-                        process.terminate()
-                        process.wait(timeout=45)
+                        stop_owned(process, root / (case + "-custody.json"))
             result = json.loads(output.read_bytes()) if output.exists() else {"passed": False, "missingResult": True}
             result.update(exit=process.returncode, requests=inference.requests[before:])
             report["cases"][case] = result
@@ -923,7 +1193,7 @@ def controller(descriptor, host_namespace, report):
         requests = report["cases"]["candidate"]["requests"]
         require(sum(r["path"].endswith("/responses") for r in requests) == 1
                 and any(r["path"].endswith("/responses/input_tokens") for r in requests), "Missing real count/response")
-        require(not any(r["method"] == "POST" for name in ("baseline", "remount")
+        require(not any(r["method"] == "POST" for name in ("baseline", "remount", "cold-skill")
                         for r in report["cases"][name]["requests"]), "No-input case made a count/generation request")
         require(not any(r["method"] == "POST" for name, _, _ in cases if name.startswith("negative-")
                         for r in report["cases"][name]["requests"]), "Negative case made a count/generation request")
@@ -942,6 +1212,7 @@ def complete_main():
     modes.add_argument("--finish-old", type=Path)
     modes.add_argument("--worker-case", type=Path)
     modes.add_argument("--negative-case", type=Path)
+    modes.add_argument("--cold-skill-case", type=Path)
     modes.add_argument("--hosted-inputs", type=Path)
     modes.add_argument("--namespace-preflight", action="store_true")
     modes.add_argument("--namespace-proof", action="store_true")
@@ -980,17 +1251,24 @@ def complete_main():
         elif args.controller:
             controller(args.controller, args.host_namespace, report)
         elif args.prepare_old:
-            asyncio.run(prepare_old(args.prepare_old, report))
+            run_async_owned(prepare_old(args.prepare_old, report))
         elif args.old_dependencies:
-            asyncio.run(old_dependencies(args.old_dependencies, report))
+            run_async_owned(old_dependencies(args.old_dependencies, report))
         elif args.finish_old:
-            asyncio.run(finish_old(args.finish_old, args.host_namespace, report))
+            run_async_owned(finish_old(args.finish_old, args.host_namespace, report))
         elif args.negative_case:
-            asyncio.run(negative_case(args.negative_case, args.negative, report))
+            run_async_owned(negative_case(args.negative_case, args.negative, report))
+        elif args.cold_skill_case:
+            run_async_owned(cold_skill_case(args.cold_skill_case, args.host_namespace, report))
         else:
-            asyncio.run(worker_case(args.worker_case, args.label, report, pause=args.pause, remount=args.remount))
+            run_async_owned(worker_case(args.worker_case, args.label, report, pause=args.pause, remount=args.remount))
     except BaseException as error:
         report.update(passed=False, errorType=type(error).__name__, failureChain=failure_chain(error))
+        if (isinstance(error, (KeyboardInterrupt, asyncio.CancelledError, TimeoutError, subprocess.TimeoutExpired))
+                or getattr(error, "diagnostic_facts", {}).get("timedOut")):
+            report["custody"] = {"state": "UNKNOWN", "pid": os.getpid(), "descendantsSettled": False,
+                "reason": "Cancellation/timeout is not proof of escaped descendant settlement; preserve hosted allocation."}
+            write_result(args.output.with_name(args.output.stem + "-custody.json"), report["custody"])
         raise
     finally:
         write_result(args.output, report)

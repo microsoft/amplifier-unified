@@ -181,6 +181,105 @@ def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
     assert "inputs.suite == 'runtime-isolation-native' && 90 || 50" in workflow
 
 
+def test_complete_zip_cold_skill_case_reads_through_actual_worker_not_direct_qualification():
+    import ast
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    tree = ast.parse(probe)
+    function = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                    and node.name == 'cold_skill_case')
+    body = ast.get_source_segment(probe, function)
+    assert 'require(not store.exists()' in body
+    assert 'sourceStoreExistedBefore=False' in body
+    assert body.index('require(not store.exists()') < body.index('await manager.start(session, emit)')
+    assert 'GIT_CONFIG_KEY_0="url."' in body
+    assert 'await manager.control(session["id"], "catalog.inspect")' in body
+    assert 'await manager.control(session["id"], "tool.invoke"' in body
+    assert '"name": "load_skill", "arguments": arguments' in body
+    assert 'jsonschema.validate(arguments, tool["inputSchema"])' in body
+    assert 'report["firstRead"] = await read_skill()' in body
+    assert 'report["afterAuthoredEditRead"] = await read_skill()' in body
+    assert 'Path(output["skill_directory"]) == expected_directory' in body
+    assert 'content_bindings(binding["content"], home=home, identity=row["runtime_id"])' in body
+    assert 'selected_runtime.admit(skill_uri, base_path=workspace, purpose="package")' in body
+    assert 'except SourceResolutionDenied' in body
+    assert 'qualify_content(' not in body and 'allow_prepare' not in body
+    assert 'payloadAndOldReceiptsUnchanged' in body
+    assert '"cold-skill", "candidate", None' in probe
+
+
+@pytest.mark.parametrize('fault', ['cause', 'source', 'module', 'instance', 'stage'])
+def test_complete_zip_selected_provider_refusal_needs_positive_original_cause(fault):
+    import runpy
+    helper = runpy.run_path(str(ROOT / 'tests/fixtures/runtime_isolation_packaged.py'))
+    source = helper['GEMINI_SOURCE'].rsplit('@', 1)[0] + '@' + helper['OLD_GEMINI']
+    diagnostic = f'provider-gemini {source}: SourceResolutionDenied: Source is not included in the selected release'
+    failures = [{'module': 'provider-gemini', 'instance_id': 'broken',
+                 'reason_code': 'provider_preparation_failed',
+                 'diagnostic': {'stage': 'preparation', 'category': 'unknown'}}]
+    helper['selected_source_denial'](failures, diagnostic, source)
+    if fault == 'cause':
+        diagnostic = diagnostic.replace('SourceResolutionDenied', 'ImportError')
+    elif fault == 'source':
+        diagnostic = diagnostic.replace(source, 'another-source')
+    elif fault == 'module':
+        failures[0]['module'] = 'provider-openai'
+    elif fault == 'instance':
+        failures[0]['instance_id'] = 'healthy'
+    else:
+        failures[0]['diagnostic']['stage'] = 'mount'
+    with pytest.raises(AssertionError):
+        helper['selected_source_denial'](failures, diagnostic, source)
+
+
+def test_complete_zip_cancellation_and_receipt_export_keep_unsettled_ownership_red():
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    test = (ROOT / 'tests/test_runtime_isolation_dtu_native.py').read_text()
+    assert 'loop.add_signal_handler(signal.SIGTERM, cancel_once)' in probe
+    assert 'task.cancel()' in probe
+    assert 'run_async_owned(prepare_old(' in probe and 'run_async_owned(finish_old(' in probe
+    assert 'start_new_session=True' in probe and 'start_new_session=True' in test
+    assert '"descendantsSettled": False' in probe and "'descendantsSettled': False" in test
+    assert 'signal.SIGTERM, 45' in probe and 'signal.SIGKILL, 10' in probe
+    assert 'os.killpg(child.pid, signum)' in probe
+    assert 'root.rglob("*-custody.json")' in probe
+    assert "export_native_receipts(native_root, evidence)" in test
+    for name in ('runtime-installed.json', 'runtime.toml', 'runtime.lock', 'runtime-project.json',
+                 'profiles-qualified.json', 'validated.json', 'runtime-sources.json',
+                 'profile-characteristics.json', 'receipt-export.json'):
+        assert name in test
+    assert 'originalSnapshotMatched' in test and 'Source receipt changed while exporting' in test
+
+
+def test_complete_zip_exports_original_old_receipt_bytes_without_a_venv(tmp_path):
+    from test_runtime_isolation_dtu_native import export_native_receipts
+    import hashlib
+    root, output = tmp_path / 'native', tmp_path / 'evidence'
+    root.mkdir(); output.mkdir()
+    collector = root / 'collector'; collector.mkdir()
+    for name in ('pyproject.toml', 'uv.lock', 'resolution.json'):
+        (collector / name).write_text('fixture\n')
+    generation = 'a' * 32
+    receipt = root / 'home/updates/releases' / generation
+    receipt.mkdir(parents=True)
+    expected = {}
+    for name in ('runtime-installed.json', 'runtime.toml', 'runtime.lock',
+                 'runtime-project.json', 'profiles-qualified.json', 'validated.json'):
+        raw = (name + '\n').encode()
+        (receipt / name).write_bytes(raw)
+        expected[name] = {'sha256': hashlib.sha256(raw).hexdigest(), 'size': len(raw)}
+    (root / 'old-ready.json').write_text(json.dumps({
+        'parentGeneration': generation, 'generation': generation, 'receipts': {str(receipt): expected}}))
+    (receipt / 'unlisted-secret.txt').write_text('must not export')
+    export_native_receipts(root, output)
+    exported = json.loads((output / 'receipt-export.json').read_bytes())
+    assert exported['complete']
+    for name in expected:
+        relative = 'home/updates/releases/' + generation + '/' + name
+        assert (output / 'receipts' / relative).read_bytes() == (receipt / name).read_bytes()
+        assert exported['files'][relative]['originalSnapshotMatched']
+    assert not list(output.rglob('unlisted-secret.txt')) and not list(output.rglob('.venv'))
+
+
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):
     from native_cleanup_fixture import CheckoutGate
     from amplifier_web import environment_cleanup_execution as execution
