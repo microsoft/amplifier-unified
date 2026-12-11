@@ -134,6 +134,20 @@ dependencies, and must then pass its actual network-denied Work check, cleanup a
 notarization. Only that successful signed producer supplies the final host proof.
 Ordinary qualified-host readers retain their stricter successful-run/target rules.
 
+A separately named **successful-target acquisition** may select a target from a
+terminal run interrupted in another target. It shares the exact original
+run/source/attempt, group-specific freeze and artifact checks above, and additionally
+requires the selected target's whole job and actual platform Work step to pass.
+That step includes its fixture's owned cleanup; cancelled or failed Work never
+qualifies through this path. Keep the literal run and target conclusions in the
+acquisition record. Before composition or publication, the downloaded candidate
+still passes the existing native graph and locked-input validators, and the
+publisher must separately verify its retained actual first-chat/cleanup receipts.
+`qualify_native` checks the graph and inputs, not those actual Work receipts.
+Metadata admission alone does not qualify an artifact. This boundary
+does not widen materialized-only Mac inputs into successful targets or change the
+ordinary host readers.
+
 Reuse of an already public runtime instead verifies its existing public bytes.
 When only the split metadata changes,
 replace `--native-original` with `--runtime-origin-recipe /owned/original-assets/amplifier-release-X.Y.Z-TARGET.json`.

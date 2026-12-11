@@ -61,9 +61,51 @@ def validate_materialized_host_run(run: dict, jobs: dict, artifacts: dict, *,
     A separate signing run must still qualify its actual signed Work worker.
     Keep an interrupted original's conclusions in that run's input provenance.
     """
+    if target not in {"darwin-aarch64", "darwin-x86_64"}:
+        raise ValueError("Materialized-only admission is limited to the Mac signing inputs.")
+    selection, evidence = _retained_host_input(run, jobs, artifacts, source=source,
+        target=target, run_id=run_id, attempt=attempt)
+    return {**selection, "materialization": {"scope": "materialized-runtime-only", **evidence}}
+
+
+def validate_successful_host_target(run: dict, jobs: dict, artifacts: dict, *,
+                                    source: str, target: str, run_id: str, attempt: str) -> dict:
+    """Admit acquisition of one successful target without relabeling its run.
+
+    Work fixture cleanup is part of the required platform step. The downloaded
+    candidate still needs its full graph and actual first-chat/cleanup receipts
+    verified before publication; Actions metadata cannot supply them.
+    """
+    selection, evidence = _retained_host_input(run, jobs, artifacts, source=source,
+        target=target, run_id=run_id, attempt=attempt)
+    if evidence["targetConclusion"] != "success":
+        raise ValueError("Successful-target acquisition requires the whole selected job to pass.")
+    work_name = {
+        "linux": "Run actual Work first chat with all external networking disabled",
+        "darwin": "Run actual Work first chat under macOS loopback-only policy",
+        "windows": "Check the sealed Windows Work worker without installing a service",
+    }[target.split("-", 1)[0]]
+    steps = evidence["steps"]
+    work = [step for step in steps if step["name"] == work_name]
+    if (len(work) != 1 or work[0]["status"] != "completed" or work[0]["conclusion"] != "success"
+            or type(work[0]["number"]) is not int or work[0]["number"] <= 0):
+        raise ValueError("The exact platform Work and owned cleanup step must have passed.")
+    materialized, uploaded = (next(step["number"] for step in steps if step["name"] == name)
+        for name in ("Materialize native wheels and seal the complete payload",
+                     "Retain exact candidate assets and finite producer evidence"))
+    if not materialized < work[0]["number"] < uploaded:
+        raise ValueError("The platform Work check must follow materialization and precede upload.")
+    return {**selection, "successfulTarget": {
+        "scope": "successful-target-acquisition-only", **evidence}}
+
+
+def _retained_host_input(run: dict, jobs: dict, artifacts: dict, *,
+                         source: str, target: str, run_id: str, attempt: str) -> tuple[dict, dict]:
+    """Bind a terminal original and retained artifact without declaring readiness."""
     repository = "microsoft/amplifier-unified"
     terminal = {"success", "failure", "cancelled"}
-    if (target not in {"darwin-aarch64", "darwin-x86_64"}
+    if (target not in {f"{system}-{machine}" for system in ("darwin", "linux", "windows")
+                      for machine in ("aarch64", "x86_64")}
             or not re.fullmatch(r"[a-f0-9]{40}", source)
             or not re.fullmatch(r"[1-9][0-9]*", str(run_id))
             or not re.fullmatch(r"[1-9][0-9]*", str(attempt))
@@ -85,7 +127,8 @@ def validate_materialized_host_run(run: dict, jobs: dict, artifacts: dict, *,
 
     rows = listing(jobs, "jobs")
     selected = [job for job in rows if job.get("name", "").startswith(f"native ({target},")]
-    freezes = [job for job in rows if job.get("name") == "freeze"]
+    freeze_name = "freeze-windows" if target.startswith("windows-") else "freeze"
+    freezes = [job for job in rows if job.get("name") == freeze_name]
     if len(selected) != 1 or len(freezes) != 1:
         raise ValueError("Select one exact native target and source collection.")
     native, freeze = selected[0], freezes[0]
@@ -133,12 +176,12 @@ def validate_materialized_host_run(run: dict, jobs: dict, artifacts: dict, *,
         raise ValueError("The retained artifact does not belong to this original materialization attempt.")
     return {"repository": repository, "revision": source, "run_id": str(run_id),
             "run_attempt": str(attempt), "artifactId": asset["id"], "artifact": asset["name"],
-            "transportSha256": asset["digest"].removeprefix("sha256:"),
-            "materialization": {"scope": "materialized-runtime-only", "runConclusion": run["conclusion"],
+            "transportSha256": asset["digest"].removeprefix("sha256:")}, {
+                "runConclusion": run["conclusion"],
                 "targetConclusion": native["conclusion"], "freezeJobId": freeze["id"],
                 "nativeJobId": native["id"],
                 "steps": [{key: step.get(key) for key in ("name", "number", "status", "conclusion")}
-                          for step in steps]}}
+                          for step in steps]}
 
 
 def selected_host(folder: Path, *, target: str, source: str, signed_source: str = "",
