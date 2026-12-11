@@ -212,7 +212,11 @@ async def test_complete_zip_ambiguous_source_identities_cannot_borrow_old_invent
     runtime = consumer_updates.selected_runtime(candidate['folder'], candidate)
     for name, value in runtime.environment().items():
         monkeypatch.setenv(name, value)
+    # Optional-feature discovery reached through project_path uses the serving
+    # app home. Bind it to this fixture before testing source-key ambiguity.
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
     monkeypatch.setattr(consumer_updates.sys, 'prefix', str(candidate['prefix']))
+    assert consumer_updates.running_runtime().sha256 == runtime.sha256
     monkeypatch.setattr(update_sequence, 'included_sources', lambda: ({'amplifier-unified'}, SOURCES))
     with pytest.raises(ValueError, match='ambiguous source identities'):
         update_sequence.classify(home, [])
