@@ -14,7 +14,7 @@ import httpx
 import pytest
 from amplifier_core import AmplifierSession
 from amplifier_core.llm_errors import InvalidRequestError
-from amplifier_core.message_models import ChatRequest, ImageBlock, Message, TextBlock
+from amplifier_core.message_models import ChatRequest, Message
 
 from amplifier_web.host import media
 from amplifier_web.host.storage import SessionStore
@@ -30,7 +30,9 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 async def gemini_media(tmp_path, monkeypatch, request):
     import amplifier_module_provider_gemini as gemini
+    from google import genai
     from google.genai import types
+    sdk_client = genai.Client
 
     def no_network(*args, **kwargs):
         pytest.fail("Gemini session-media qualification cannot open a socket")
@@ -38,6 +40,7 @@ async def gemini_media(tmp_path, monkeypatch, request):
     for name in ("connect", "connect_ex"):
         monkeypatch.setattr(socket.socket, name, no_network)
     monkeypatch.setattr(socket, "create_connection", no_network)
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
     monkeypatch.setattr("google.genai.Client", no_network)
     for name in ("GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
                  "GOOGLE_GENAI_USE_ENTERPRISE"):
@@ -85,11 +88,23 @@ async def gemini_media(tmp_path, monkeypatch, request):
 
         counted = []
         real_client = httpx.AsyncClient
+        def receive(outgoing):
+            if outgoing.method == "GET":
+                assert outgoing.url.path == "/v1beta/models"
+                # Explicit offline limits, not a claim about Google's catalogue.
+                return httpx.Response(200, json={"models": [
+                    {"name": "models/" + known, "inputTokenLimit": 1_048_576,
+                     "outputTokenLimit": 65_536,
+                     "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]}
+                    for known in ("gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-neon")
+                ]})
+            assert outgoing.method == "POST" and outgoing.url.path.endswith(":countTokens")
+            counted.append(json.loads(outgoing.content))
+            return httpx.Response(200, json={"totalTokens": 12})
         def count_client(*, timeout):
-            def receive(outgoing):
-                counted.append(json.loads(outgoing.content))
-                return httpx.Response(200, json={"totalTokens": 12})
             return real_client(timeout=timeout, transport=httpx.MockTransport(receive))
+        discovery_client = sdk_client(api_key="offline-placeholder", http_options=types.HttpOptions(
+            async_client_args={"transport": httpx.MockTransport(receive)}))
         monkeypatch.setattr(httpx, "AsyncClient", count_client)
         response = types.GenerateContentResponse(
             candidates=[types.Candidate(content=types.Content(parts=[types.Part(text="OK")]))],
@@ -98,47 +113,35 @@ async def gemini_media(tmp_path, monkeypatch, request):
         )
         async def chunks():
             yield response
-        async def async_request(method, path, body):
-            assert method == "get" and path == "models"
-            payload = {"models": [
-                {"name": "models/gemini-3.7-flash", "inputTokenLimit": 1_048_576,
-                 "outputTokenLimit": 65_536,
-                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"]},
-                {"name": "models/gemini-4-neon",
-                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
-                {"name": "models/gemini-4-hydrogen",
-                 "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
-            ]}
-            return SimpleNamespace(body=json.dumps(payload))
-
         models = SimpleNamespace(
             generate_content=AsyncMock(return_value=response),
             generate_content_stream=AsyncMock(side_effect=lambda **kwargs: chunks()),
         )
-        client = SimpleNamespace(
-            vertexai=False,
-            _api_client=SimpleNamespace(async_request=async_request),
-            aio=SimpleNamespace(models=models),
-        )
+        client = SimpleNamespace(aio=SimpleNamespace(models=models), vertexai=False,
+                                 _api_client=discovery_client._api_client)
         provider._client = provider._count_route_client = client
         provider._client_uses_canonical_developer_route = True
         wrapper = SurfaceProvider(provider, MediaOnlyDelivery(), coordinator=coordinator)
         yield SimpleNamespace(session=session, coordinator=coordinator, provider=provider,
                               wrapper=wrapper, capability=capability, models=models, counted=counted)
     finally:
-        # The synthetic client has no real transport to close.
         provider._client = provider._count_route_client = None
-        await session.cleanup()
+        try:
+            await session.cleanup()
+        finally:
+            if "discovery_client" in locals():
+                await discovery_client.aio.aclose()
+                discovery_client.close()
 
 
 async def invoke(rig, request, operation):
     if operation == "budget":
         result = await rig.wrapper.request_budget(request, context_estimate=100)
-        if rig.provider.default_model == "gemini-3.7-flash":
+        if rig.provider.default_model in {"gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-neon"}:
             assert result["estimated_input_tokens"] == 12
         else:
-            # Accepted provider catalog has no native-count limits for these
-            # models. No media refusal is progress, not an invented token count.
+            # The explicit synthetic unknown is absent from this HTTP catalogue.
+            # No media refusal is progress, not an invented token count.
             assert result is None
     else:
         # Gemini exposes streaming through complete(), not a separate stream().
@@ -153,7 +156,7 @@ def assert_no_generation(rig):
     rig.models.generate_content_stream.assert_not_called()
 
 
-@pytest.mark.parametrize("gemini_media", ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.7-flash"], indirect=True)
+@pytest.mark.parametrize("gemini_media", ["gemini-4-neon", "gemini-99-absent-fixture", "gemini-3.7-flash"], indirect=True)
 @pytest.mark.parametrize("operation", ["budget", "complete", "stream"])
 async def test_plain_text_skips_projection_without_media_refusal(gemini_media, operation):
     rig = gemini_media
@@ -172,7 +175,7 @@ async def test_plain_text_skips_projection_without_media_refusal(gemini_media, o
     assert not rig.wrapper._media
     assert not rig.coordinator.get_capability("web.media.request_only").requests
     if operation == "budget":
-        assert len(rig.counted) == (1 if rig.provider.default_model == "gemini-3.7-flash" else 0)
+        assert len(rig.counted) == (0 if rig.provider.default_model == "gemini-99-absent-fixture" else 1)
         assert_no_generation(rig)
     else:
         assert not rig.counted
@@ -285,8 +288,14 @@ async def test_ordinary_inline_composer_image_succeeds_with_session_media_bound(
     assert not rig.coordinator.get_capability("web.media.request_only").requests
     if operation == "budget":
         assert_no_generation(rig)
-        if rig.provider.default_model == "gemini-3.7-flash":
-            assert encoded_pixels in json.dumps(rig.counted[0])
+        assert len(rig.counted) == 1
+        parts = rig.counted[0]["generateContentRequest"]["contents"][0]["parts"]
+        images = [part["inlineData"] for part in parts if "inlineData" in part]
+        assert len(images) == 1
+        assert images[0]["mimeType"] == "image/png"
+        # The SDK count wire uses URL-safe Base64; compare the admitted bytes,
+        # not the spelling of their equivalent standard Base64 representation.
+        assert base64.b64decode(images[0]["data"], altchars=b"-_", validate=True) == pixels
     else:
         call = (rig.models.generate_content_stream if operation == "stream"
                 else rig.models.generate_content)
@@ -294,8 +303,8 @@ async def test_ordinary_inline_composer_image_succeeds_with_session_media_bound(
         assert encoded_pixels in str(call.await_args.kwargs["contents"])
 
 
-@pytest.mark.parametrize("gemini_media", ["gemini-4-neon"], indirect=True)
-async def test_neon_unavailable_count_reaches_normal_loop_completion(gemini_media, monkeypatch):
+@pytest.mark.parametrize("gemini_media", ["gemini-99-absent-fixture"], indirect=True)
+async def test_unknown_count_reaches_optional_loop_completion(gemini_media, monkeypatch):
     """Do not fabricate provider-count support to force the measured branch."""
     rig = gemini_media
     rig.provider.use_streaming = False
@@ -309,9 +318,11 @@ async def test_neon_unavailable_count_reaches_normal_loop_completion(gemini_medi
     diagnostic = AsyncMock(wraps=rig.provider._report_request_budget_unavailable)
     monkeypatch.setattr(rig.provider, "_report_request_budget_unavailable", diagnostic)
     monkeypatch.setattr(rig.coordinator.get("orchestrator"), "root_provider", rig.wrapper)
+    # The cold asynchronous counting seam settles unavailable after discovery.
     assert await rig.session.execute("Hi") == "OK"
+    assert "request_budget:provider_count" not in rig.provider.get_info().capabilities
     assert decisions and all(value is None for value in decisions)
-    assert diagnostic.await_count and all(call.args[0] == "unsupported_model"
+    assert diagnostic.await_count and all(call.args == ("unsupported_model",)
                                          for call in diagnostic.await_args_list)
     assert not rig.counted
     rig.models.generate_content.assert_awaited_once()
@@ -319,8 +330,8 @@ async def test_neon_unavailable_count_reaches_normal_loop_completion(gemini_medi
     assert rig.capability.enabled and not rig.wrapper._media
 
 
-@pytest.mark.parametrize("gemini_media", [("gemini-4-neon", "context-managed")], indirect=True)
-async def test_neon_context_managed_final_count_keeps_local_fit(gemini_media):
+@pytest.mark.parametrize("gemini_media", [("gemini-99-absent-fixture", "context-managed")], indirect=True)
+async def test_optional_context_final_count_keeps_local_fit(gemini_media):
     """Real Context final-count capability; not loop-driven measured selection."""
     rig = gemini_media
     rig.provider.use_streaming = False
