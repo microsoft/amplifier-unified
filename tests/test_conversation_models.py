@@ -15,13 +15,21 @@ async def app(tmp_path):
     await service.close()
 
 
+def held(app,key,models,**result):
+    # A model list as the host has it: held by the shared cache and presented
+    # by it. A read of the chat's models publishes what the cache holds.
+    from amplifier_web.provider_catalog import model_key
+    app.management.provider_catalog.put(model_key(key),{'models':models,**result})
+    return app.management.provider_catalog.entry(model_key(key))
+
+
 async def test_catalog_browse_uses_shared_models_without_loading_a_conversation(app,monkeypatch):
     from amplifier_web import draft_defaults
     async def resolve(*args,**kwargs):
         return {'providers':[{'id':'one','sharedCatalogKey':'account-one'}],
                 'effective':{'instance':'one','model':'model','effort':'high'},
-                'catalogs':{'account-one':{'phase':'ready','models':[{'id':'model'}],
-                    'metadata':{'info':{},'configSchema':{'fields':[]}}}}}
+                'catalogs':{'account-one':held(app,'account-one',[{'id':'model'}],
+                    providerMetadata={'info':{},'configSchema':{'fields':[]}})}}
     monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
     session=app._session(app.state['selectedSessionId'])
     before=deepcopy(session)
@@ -90,6 +98,103 @@ async def test_picker_never_probes_and_settings_refresh_owns_discovery(app,monke
     monkeypatch.setattr(app.management.provider_catalog,'put',no_write)
     await browse(app.management,session)
     assert len(calls)==1
+
+
+async def test_browse_publishes_the_list_that_finished_loading_while_it_waited(app,monkeypatch):
+    # The chat's read copies the shared lists, then waits for the history read
+    # and the lock. The loader publishes its result once, in that time.
+    import threading,yaml
+    from amplifier_web import next_message_impact
+    from amplifier_web.host.config import write_private
+    from amplifier_web.session_files import amplifier_home
+    from amplifier_web.setup import SetupManager
+    session=app._session(app.state['selectedSessionId'])
+    session.pop('_lastPromptUsage',None)
+    write_private(amplifier_home()/'settings.yaml', yaml.safe_dump({'config':{'providers':[
+        {'id':'one','module':'provider-fixture','config':{}}]}}))
+    probing,finish=asyncio.Event(),asyncio.Event()
+    copied,resume=threading.Event(),threading.Event()
+    async def probe(*args,**kwargs):
+        probing.set();await finish.wait()
+        return {'models':[{'id':'model'}], 'modelsSupported':True,
+                'providerMetadata':{'info':{},'configSchema':{'fields':[]}}}
+    def prior_request(home,row):
+        copied.set()
+        assert resume.wait(5), 'Release the chat read'
+    monkeypatch.setattr(SetupManager,'probe',probe)
+    monkeypatch.setattr(next_message_impact,'prior_request',prior_request)
+    loading=asyncio.create_task(app.management.command('providers.models',{'id':'one','workspace':session['workspace']}))
+    reading=None
+    try:
+        await asyncio.wait_for(probing.wait(),2)
+        reading=asyncio.create_task(browse(app.management,session))
+        assert await asyncio.to_thread(copied.wait,2)
+        finish.set()
+        await asyncio.wait_for(loading,2)
+        key,=[key for key,entry in app.state['modelCatalogs'].items() if entry['phase']=='ready']
+        resume.set()
+        await asyncio.wait_for(reading,2)
+        assert app.state['runtimeControl'][session['id']]['configuration.catalog']['providers'][0]['sharedCatalogKey']==key
+        entry=app.state['modelCatalogs'][key]
+        assert (entry['phase'],entry['refreshing'],entry['models'])==('ready',False,[{'id':'model'}])
+    finally:
+        finish.set();resume.set()
+        await asyncio.gather(loading,*([reading] if reading else []),return_exceptions=True)
+
+
+async def test_browse_does_not_publish_a_load_that_ended_without_a_list(app,monkeypatch):
+    # A load that ends because its connection changed leaves the cache with no
+    # list and no load. A read that copied it as loading must not publish that
+    # copy afterwards: nothing would ever replace it.
+    import threading
+    from amplifier_web import draft_defaults,next_message_impact
+    from amplifier_web.provider_catalog import CatalogInvalidated,model_key
+    session=app._session(app.state['selectedSessionId'])
+    session.pop('_lastPromptUsage',None)
+    cache,key=app.management.provider_catalog,model_key('account-one')
+    finish=asyncio.Event()
+    copied,resume=threading.Event(),threading.Event()
+    async def loader():
+        await finish.wait()
+        raise CatalogInvalidated('Provider configuration changed during discovery')
+    async def resolve(*args,**kwargs):
+        return {'providers':[{'id':'one','sharedCatalogKey':'account-one'}],'catalogs':{'account-one':cache.entry(key)}}
+    def prior_request(home,row):
+        copied.set()
+        assert resume.wait(5), 'Release the chat read'
+    monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
+    monkeypatch.setattr(next_message_impact,'prior_request',prior_request)
+    loading=asyncio.create_task(cache.get(key,loader))
+    reading=None
+    try:
+        await asyncio.sleep(0)
+        assert cache.entry(key)['phase']=='working'
+        reading=asyncio.create_task(browse(app.management,session))
+        assert await asyncio.to_thread(copied.wait,2)
+        finish.set()
+        with pytest.raises(CatalogInvalidated):
+            await asyncio.wait_for(loading,2)
+        resume.set()
+        await asyncio.wait_for(reading,2)
+        entry=app.state['modelCatalogs']['account-one']
+        assert (entry['phase'],entry['refreshing'],entry['models'])==('unloaded',False,[])
+    finally:
+        finish.set();resume.set()
+        await asyncio.gather(loading,*([reading] if reading else []),return_exceptions=True)
+
+
+async def test_browse_keeps_the_sign_in_notice_over_a_cached_list(app,monkeypatch):
+    # The cache does not own the notice for a connection that needs sign-in.
+    from amplifier_web import draft_defaults
+    held(app,'account-one',[{'id':'cached'}])
+    notice={'sharedCatalogKey':'account-one','models':[],'phase':'invalidated','supported':False,
+            'error':'This connection needs sign-in. Cached models are not available until it is reconnected.'}
+    async def resolve(*args,**kwargs):
+        return {'providers':[{'id':'one','sharedCatalogKey':'account-one','authenticationRequired':True}],
+                'catalogs':{'account-one':dict(notice)}}
+    monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
+    await browse(app.management,app._session(app.state['selectedSessionId']))
+    assert app.state['modelCatalogs']['account-one']==notice
 
 
 async def test_next_send_applies_pending_selection_before_message_and_preserves_failure():
@@ -253,7 +358,7 @@ async def test_replaced_catalog_owner_rechecks_after_history_read(app, monkeypat
             latest_entered.set()
             await latest_release.wait()
         return {'providers': [{'id': bundle, 'sharedCatalogKey': bundle}],
-                'catalogs': {bundle: {'phase': 'ready', 'models': [{'id': bundle + '-model'}]}}}
+                'catalogs': {bundle: held(app, bundle, [{'id': bundle + '-model'}])}}
 
     def connection_bindings(home, workspace, sid, providers, **options):
         bindings.append([row['id'] for row in providers])
@@ -490,7 +595,7 @@ async def test_unpinned_display_and_refresh_never_prepare_bundle_defaults(app, m
         calls.append(kwargs.get('catalog',False))
         if kwargs.get('catalog'):
             return {'providers':[{'id':'one','sharedCatalogKey':'key'}],
-                'catalogs':{'key':{'phase':'ready','models':[{'id':'real'}],'supported':True}}}
+                'catalogs':{'key':held(app,'key',[{'id':'real'}],modelsSupported=True)}}
         raise AssertionError('Ordinary model display must not prepare the bundle')
     monkeypatch.setattr(draft_defaults,'resolve_defaults',resolve)
     await browse(app.management,app._session())

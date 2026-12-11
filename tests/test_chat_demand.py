@@ -183,9 +183,14 @@ async def test_catalog_pruning_conserves_configured_running_and_incoming(tmp_pat
         dormant = service._session(ids[-1])
         dormant['selection'] = {'instance': 'saved', 'model': 'saved-model'}
         service._state['configurationRevision'] = 1
+        # The list is held by the shared cache, as in production: the chat's
+        # read publishes what the cache holds for a connection.
+        from amplifier_web.provider_catalog import model_key
+        cache = service.management.provider_catalog
+        cache.put(model_key('current-account'), {'models': ['current-model'], 'providerMetadata': {'info': {}}})
         async def resolve(*args, **kwargs):
             return {'providers': [{'id': 'current', 'sharedCatalogKey': 'current-account'}],
-                    'catalogs': {'current-account': {'phase': 'ready', 'models': ['current-model'], 'metadata': {'info': {}}}}}
+                    'catalogs': {'current-account': cache.entry(model_key('current-account'))}}
         monkeypatch.setattr(draft_defaults, 'resolve_defaults', resolve)
         await browse(service.management, dormant)
         full = service.get_state()
