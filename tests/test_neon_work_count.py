@@ -117,7 +117,16 @@ class Wire:
             # Observe identity where SurfaceProvider owns the fitted request.
             # Its plaintext delivery layers may return equal detached copies to
             # the raw provider. Private media has a different identity contract.
-            ours = surface.original is self.provider
+            owner = surface.original
+            seen = set()
+            while owner is not self.provider and id(owner) not in seen:
+                seen.add(id(owner))
+                # Unified's request-recovery wrapper is intentionally between
+                # SurfaceProvider and the actual transport provider.
+                owner = vars(owner).get("original")
+                if owner is None:
+                    break
+            ours = owner is self.provider
             before = request.model_dump_json() if ours else None
             if ours and kwargs.get("explicit_budget"):
                 self.surface_fits.append((surface, request, before))

@@ -222,26 +222,27 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
     assert hashlib.sha256((ROOT / 'tests/test_provider_probe.py').read_bytes()).hexdigest() == (
         'b1208aea491e00cb7466082097ca148eada5e8e3bc2fe099b1218135b2111392')
     save('comparison.json', outcome)
-    loop_test_files = ['tests/test_measured_compaction_runtime.py', 'tests/test_request_refit.py',
-                       'tests/test_execution_suspension.py']
-    loop_regressions = ('strict_foreground or optional_foreground_preserves_unadvertised_none_fallback'
-                        ' or required_measurement_survives_pretransport_refit'
-                        ' or prepared_plaintext_preserves_required_measurement')
-    old_env = {**environments['fixed'], 'PYTHONPATH': os.pathsep.join(map(str, (
-        loop_targets['baseline'], ROOT / '.gemini-installed-fixed', supplemental, work_modules, ROOT)))}
-    run('old-loop-import', [sys.executable, '-P', '-c',
-        "import hashlib,amplifier_module_loop_streaming as m,sys;from pathlib import Path;"
-        "p=Path(m.__file__).resolve();assert p.is_relative_to(Path(sys.argv[1]));"
-        "assert p.read_bytes()==Path(sys.argv[2]).read_bytes();print(p,hashlib.sha256(p.read_bytes()).hexdigest())",
-        str(loop_targets['baseline']), str(loop_baseline / 'amplifier_module_loop_streaming/__init__.py')],
-        env=old_env)
-    code = pytest_run('baseline-loop', [*loop_test_files, '-k', loop_regressions],
-                      old_env, cwd=loop_baseline)
-    baseline_rows = cases('baseline-loop')
-    outcome['results']['baseline-loop'] = {
-        'exit': code, 'cases': len(baseline_rows),
-        'failures': [row.get('name') for row in baseline_rows if row.find('failure') is not None],
-        'meaning': 'Actual tests-first 5022 failures and passing controls, never assume all controls red'}
+    # Only the Work test observer and scripted provider fixture changed. Reuse
+    # the already executed loop/risk/control/media slices, retaining their exact
+    # source/dependency witnesses and baseline failures rather than rerunning.
+    excluded = {'tests/test_neon_work_count.py', 'tests/test_tool_image_consumer_join.py',
+                'tests/fixtures/gemini_media_dtu_probe.py'}
+    paths = [p for folder in ('amplifier_web', 'tests') for p in (ROOT / folder).rglob('*.py')
+             if p.relative_to(ROOT).as_posix() not in excluded]
+    paths += [ROOT / 'pyproject.toml', ROOT / 'uv.lock']
+    retained = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    retained_hash = hashlib.sha256(json.dumps(retained, sort_keys=True).encode()).hexdigest()
+    assert len(retained) == 2158 and retained_hash == (
+        'd1967515143adb3773e04b977179f3597f3e51b0ade209df02c9ee71c1319a4b'), 'Reassess prior loop evidence'
+    assert STREAMING_FIXED == '237ee4fd587ec338049e74389d04adee09fe99c3'
+    outcome['reusedLoopSlices'] = {
+        'run': 48839164195,
+        'artifactTarSha256': 'ff9aebee5a13f0c63b4b2166294b39a202c1091ad2d884c03e1ed2f041b53f08',
+        'inputSha256': retained_hash, 'loopCases': 220, 'riskCases': 222,
+        'unifiedConsumerCases': 276, 'mediaCases': 26,
+        'baseline': {'cases': 80, 'failures': 52, 'passed': 28, 'error': 0, 'skipped': 0},
+        'meaning': 'Original passing slices and causal reds retained, not newly executed',
+    }
     save('comparison.json', outcome)
     code = pytest_run('baseline-strict',
         ['tests/test_neon_work_count.py::test_baseline_neon_refuses_strict_work_before_generation'],
@@ -254,33 +255,18 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         'fixed-work': (['tests/test_neon_work_count.py::test_neon_counts_full_strict_work_before_sdk_send',
                         'tests/test_neon_work_count.py::test_strict_work_keeps_unavailable_count_fail_closed'], ROOT),
         'fixed-work-fixture': (['tests/test_ordinary_work_tool_images.py',
-                                'tests/test_tool_image_consumer_join.py'], ROOT),
-        'fixed-loop': ([*loop_test_files, 'tests/test_provider_budget_guard.py',
-                       'tests/test_measured_output_fitting.py', 'tests/test_suspension_review_paths.py'], loop_source),
-        'fixed-loop-risk': (['tests/test_provider_overflow_recovery.py',
-                            'tests/test_ordinary_settled_response.py', 'tests/test_pending_settled_foreground.py',
-                            'tests/test_root_media.py', 'tests/test_large_image_runtime.py',
-                            'tests/test_call_budget.py', 'tests/test_cancellation_sibling_preservation.py',
-                            'tests/test_error_propagation.py'], loop_source),
-        'fixed-loop-consumers': (['tests/test_settled_assignment_compaction.py',
-                                 'tests/test_runtime_controls.py', 'tests/test_execution_suspension.py',
-                                 'tests/test_native_media_registration.py', 'tests/test_media_model_scope.py'], ROOT),
-        'fixed-regression': (['tests/test_gemini_session_media.py'], ROOT),
+                                'tests/test_tool_image_consumer_join.py',
+                                'tests/test_new_chat_image_storage.py::test_ordinary_inline_provider_sees_only_the_same_admitted_composer_upload',
+                                'tests/test_compact_composer_openai.py::test_ordinary_and_compact_uploads_reach_the_same_openai_wire',
+                                'tests/test_question_attachments.py::test_question_answer_actual_loop_creates_native_provenance_and_pixels'], ROOT),
     }
     for name, (targets, cwd) in groups.items():
         code = pytest_run(name, targets, environments['fixed'], cwd=cwd)
         outcome['results'][name] = {'exit': code, 'cases': len(cases(name))}
         save('comparison.json', outcome)
     passed('baseline-strict', outcome['results']['baseline-strict']['exit'], expected=2)
-    assert outcome['results']['baseline-loop']['exit'] == 1
-    assert outcome['results']['baseline-loop']['failures']
-    assert not any(row.find(tag) is not None for row in baseline_rows for tag in ('error', 'skipped'))
     passed('fixed-work', outcome['results']['fixed-work']['exit'], expected=13)
     passed('fixed-work-fixture', outcome['results']['fixed-work-fixture']['exit'])
-    passed('fixed-loop', outcome['results']['fixed-loop']['exit'])
-    passed('fixed-loop-risk', outcome['results']['fixed-loop-risk']['exit'])
-    passed('fixed-loop-consumers', outcome['results']['fixed-loop-consumers']['exit'])
-    passed('fixed-regression', outcome['results']['fixed-regression']['exit'], expected=26)
     outcome['passed'] = True
     save('comparison.json', outcome)
 

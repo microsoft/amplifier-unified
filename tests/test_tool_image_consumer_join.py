@@ -47,7 +47,8 @@ class ScriptedReadProvider:
         self.counted = request
         if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
             self.capability.validate(request, purpose="count", request_options=request_options or {})
-        return {"estimated_input_tokens": 10, "input_limit_tokens": 10000, "context_token_budget": 9000}
+        return {"estimated_input_tokens": 10, "input_limit_tokens": 10000, "context_token_budget": 9000,
+                "measurement": {"kind": "provider_count", "source": "synthetic.read-fixture", "input_tokens": 10}}
 
     async def complete(self, request, **kwargs):
         if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
