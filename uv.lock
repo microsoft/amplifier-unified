@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-delegate"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=2560bfaa94080e1f5f4ddc1b73de0ab3cbe4061a#2560bfaa94080e1f5f4ddc1b73de0ab3cbe4061a" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=e89aa4b57397d6ba7aa8ad882eb31e6d8148a95e#e89aa4b57397d6ba7aa8ad882eb31e6d8148a95e" }
 dependencies = [
     { name = "amplifier-core" },
 ]
@@ -615,7 +615,7 @@ dev = [
     { name = "amplifier-module-provider-openai", extras = ["native"], git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
     { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b" },
     { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=515599f0d0763a946aa96ed1d0110db723f5c386" },
-    { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=2560bfaa94080e1f5f4ddc1b73de0ab3cbe4061a" },
+    { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=e89aa4b57397d6ba7aa8ad882eb31e6d8148a95e" },
     { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=f267548ccd1b38a236a46afb96252bb6dd474dcd" },
     { name = "amplifier-module-tool-filesystem", git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=29ab75b32a5a7c066bb366f43d2c0353a87e814b" },
     { name = "amplifier-module-tool-image", git = "https://github.com/microsoft/amplifier-bundle-imagegen?subdirectory=modules%2Ftool-image&rev=8acd3773102b77378c0d46da53a901f8297a38fc" },

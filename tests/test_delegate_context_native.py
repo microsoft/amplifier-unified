@@ -4,7 +4,7 @@ Only provider replies and the approval decision are scripted. Core sessions,
 PreparedBundle loading, both context managers, the mounted delegate, child
 registry, request composition and SessionStore persistence are real. This checks
 delivery/custody, not model comprehension, compaction or full Worker restart.
-Select a Foundation candidate with PYTHONPATH; do not replace pinned dependencies.
+The existing native lane installs the declared dependencies and rejects skips.
 """
 import asyncio
 from dataclasses import dataclass
@@ -17,9 +17,6 @@ import pytest
 @pytest.mark.parametrize("context_module", ["context-managed", "context-simple"])
 @pytest.mark.parametrize("case", ["recent", "snapshots-only", "none"])
 async def test_native_delegate_context_delivery(tmp_path, context_module, case):
-    pytest.importorskip("amplifier_module_loop_live")
-    pytest.importorskip("amplifier_module_" + context_module.replace("-", "_"))
-    pytest.importorskip("amplifier_module_tool_delegate")
     from amplifier_core import AmplifierSession, ToolResult
     from amplifier_core.message_models import ChatResponse, ToolCall, Usage
     from amplifier_foundation.bundle import Bundle, BundleModuleResolver, PreparedBundle
