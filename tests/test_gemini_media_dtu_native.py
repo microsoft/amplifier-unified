@@ -28,7 +28,7 @@ async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
         probe='python tests/fixtures/gemini_media_dtu_probe.py')
 
 
-async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
+async def run_in_independent_prepared_guest(monkeypatch, *, name, probe, portable_handoff=False):
     """One fixed caller-selected probe; lifecycle and uncertain-effect rules shared."""
     assert os.environ.get('GITHUB_ACTIONS') == 'true'
     assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
@@ -99,8 +99,9 @@ async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
         checked = await act('execute', command=probe, timeoutSeconds=1800)
         execution = checked['request']['result']['result']
         report['execution'] = execution
-        assert execution['exit_code'] == 0, execution
-        report['passed'] = True
+        if not portable_handoff:
+            assert execution['exit_code'] == 0, execution
+        report['passed'] = execution['exit_code'] == 0
     finally:
         try:
             if row:
@@ -118,6 +119,9 @@ async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
                     path = Path(archive['destination'])
                     assert hashlib.sha256(path.read_bytes()).hexdigest() == archive['sha256']
                     shutil.copyfile(path, output / (name + '-' + path.name))
+                    if portable_handoff and archive['source'] == '/artifacts':
+                        report['portableArchive'] = {'path': str(output / (name + '-' + path.name)),
+                            'sha256': archive['sha256'], 'size': path.stat().st_size}
                     if archive['source'] == '/artifacts' and report['passed']:
                         with tarfile.open(path) as stream:
                             matches = [m for m in stream.getmembers() if m.isfile() and m.name.endswith('/comparison.json')]
@@ -150,3 +154,6 @@ async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
                         shutil.copyfile(path, destination)
             save(result_path, report)
             await app.close()
+    # This is evidence transfer after normal stop/remove/independent absence and
+    # dependency retirement. It grants no lifecycle shortcut to either caller.
+    return report

@@ -1,20 +1,25 @@
-"""Finite native content/runtime checks in an already qualified disposable payload.
+"""Complete-ZIP native selection against a genuinely qualified OLD generation.
 
-Run with that payload's real Python -B -I and environment. The DTU owner supplies
-and cleans the home/payload. No pytest, resolver installs, live inference or fake
-installation receipts. The output distinguishes these checks from a real chat.
+The online preparation phase installs only into disposable owned projects.
+Compatibility, worker mounts and synthetic inference run in proved loopback-only
+namespaces. The outer hosted owner retains results and cleans the single guest.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import hashlib
-import importlib
-import importlib.metadata
 import json
 import os
 from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess
 import sys
+import time
+import tomllib
+import uuid
 
 
 PROVIDER_SOURCE = "git+https://github.com/microsoft/amplifier-module-provider-openai@main"
@@ -71,22 +76,24 @@ def provenance_summary(observed, runtime):
                 for row in observed.get("modules", []) if row.get("module") in names][:17]}
 
 
-def verify_provider_provenance(observed, runtime):
+def verify_provider_provenance(observed, runtime, *, source_uri=PROVIDER_SOURCE,
+                               module="amplifier_module_provider_openai", class_name="OpenAIProvider"):
     """Join the mounted implementation to this selection's exact source and wheel."""
     require(observed.get("status") == "observed" and observed.get("identityStable")
             and observed.get("mounted"), "Worker provider identities were not observed")
     mounts = [row for row in observed["mounts"] if row["section"] == "providers"]
-    require(mounts and len({row["name"] for row in mounts}) == 1, "Expected one mounted provider account")
+    mounts = [row for row in mounts if row["module"] == module]
+    require(mounts, "Expected provider was not mounted")
     leaves = [row for row in mounts if row["wrapperDepth"] == max(row["wrapperDepth"] for row in mounts)]
-    require(len(leaves) == 1 and leaves[0]["class"] == "OpenAIProvider", "Real OpenAI provider was not mounted")
+    require(len(leaves) == 1 and leaves[0]["class"] == class_name, "Real provider was not mounted")
     modules = [row for row in observed["modules"] if row["module"] == leaves[0]["module"]]
     require(len(modules) == 1 and modules[0]["loaded"] and modules[0]["fileStatus"] == "observed",
             "Mounted provider file was not observed")
     provider = modules[0]
-    sources = [row for row in runtime.sources if row["uri"] == PROVIDER_SOURCE]
+    sources = [row for row in runtime.sources if row["uri"] == source_uri]
     require(len(sources) == 1, "Configured provider source was not selected exactly")
     source = sources[0]
-    packages = [row for row in source["packages"] if row["name"] == "amplifier-module-provider-openai"]
+    packages = [row for row in source["packages"] if row["name"] == module.replace("_", "-")]
     require(len(packages) == 1, "Selected provider package binding is missing")
     package = packages[0]
     wheels = [row for row in runtime.manifest["build_inputs"]["wheels"] if row["name"] == package["name"]]
@@ -95,7 +102,7 @@ def verify_provider_provenance(observed, runtime):
     # An explicit Git declaration loads its admitted source package, not the
     # wheel's site-packages copy. Both are in the immutable payload, but only
     # this exact source record is the fixture's selected provider.
-    relative = (Path(source["root"]) / package["path"] / "amplifier_module_provider_openai/__init__.py").as_posix()
+    relative = (Path(source["root"]) / package["path"] / module / "__init__.py").as_posix()
     expected = runtime.folder / relative
     require(isinstance(provider["origin"], str) and Path(provider["origin"]) == expected
             and expected.resolve() == expected, "Mounted provider origin differs from its selected source")
@@ -107,241 +114,887 @@ def verify_provider_provenance(observed, runtime):
             "importedBytesVerified": provider.get("importedBytesVerified", False)}
 
 
-async def native_start(home, workspace, extension, runtime, report):
-    """Ordinary host admission, real worker, no command or provenance substitutes."""
-    import yaml
-    from amplifier_web.deployment import write_private
+GEMINI_SOURCE = "git+https://github.com/microsoft/amplifier-module-provider-gemini@main"
+OLD_GEMINI = "7e4ff59595d05f89bf7d909cf870c794b86bf344"
+NEW_GEMINI = "8aa7e5abd87d075f45b47e9a87f1c5de123765eb"
+
+
+def snapshot(folder):
+    """Include unlisted files and bytecode, not only a manifest's listed paths."""
+    rows = {}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            rows[name] = {"link": os.readlink(path)}
+        elif path.is_file():
+            with path.open("rb") as stream:
+                rows[name] = {"sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+                              "size": path.stat().st_size}
+        elif path.is_dir():
+            rows[name] = {"directory": True}
+        else:
+            raise ValueError("Unexpected special file in retained runtime")
+    return rows
+
+
+def write_result(path, result):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result, indent=2, default=str) + "\n")
+    temporary.replace(path)
+
+
+def test_environment(home, shared):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("AMPLIFIER_", "UV_", "PIP_")) and k not in ("PYTHONPATH", "VIRTUAL_ENV")}
+    env.update(AMPLIFIER_WEB_HOME=str(home), AMPLIFIER_HOME=str(shared),
+               AMPLIFIER_SOURCE_STORE=str(home / "source-store"),
+               PYTHONDONTWRITEBYTECODE="1", UV_PYTHON_DOWNLOADS="never",
+               NO_PROXY="127.0.0.1,localhost")
+    return env
+
+
+def hosted_only():
+    require(sys.platform == "linux" and os.getuid() != 0 and os.geteuid() == os.getuid()
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and not Path("/.dockerenv").exists(),
+            "Use the explicitly selected disposable hosted runner, never Docker or a retained host")
+
+
+def namespace_command(command, environment):
+    """Only the selected hosted runner's child namespace; drop back to its UID."""
+    hosted_only()
+    for tool in ("sudo", "unshare", "ip", "setpriv"):
+        require(shutil.which(tool), "Missing hosted namespace prerequisite: " + tool)
+    require(all(isinstance(k, str) and isinstance(v, str) and "=" not in k and "\0" not in k + v
+                for k, v in environment.items()), "Malformed namespace environment")
+    return ["sudo", "-n", "unshare", "--net", "--", "bash", "-c",
+            'set -eu; ip link set lo up; exec "$@"', "--",
+            "setpriv", "--reuid", str(os.getuid()), "--regid", str(os.getgid()),
+            "--init-groups", "--no-new-privs", "env", "-i",
+            *[key + "=" + value for key, value in sorted(environment.items())], *command]
+
+
+def namespace_proof(original):
+    require(os.getuid() != 0 and os.geteuid() == os.getuid(), "Native proof must not run as root")
+    proof = runpy.run_path(str(Path(__file__).with_name("consumer_linux_network.py")))["prove"](original)
+    return {"passed": True, "isolation": proof, "uid": os.getuid(), "gid": os.getgid(),
+            "originalNamespace": original, "namespace": os.readlink("/proc/self/ns/net")}
+
+
+def run_logged(root, name, command, *, env=None, timeout=900):
+    with (root / (name + ".log")).open("x") as log:
+        result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+    require(result.returncode == 0, name + " failed; original log retained")
+
+
+def hosted_inputs(folder, root, retirement, report):
+    """Stage only after guest teardown, then prepare at the FINAL native paths."""
+    hosted_only()
+    retired = json.loads(retirement.read_bytes())
+    require(retired["cleanupComplete"] and retired["absence"]["observation"]["absenceConfirmed"]
+            and not retired["finalOwner"].get("pendingRequest"), "Original DTU has not fully retired")
+    deps = retired["dependencyAfter"]
+    require(deps["complete"] and not deps["protectedIds"] and not deps["candidates"], "DTU dependencies remain")
+    require(not root.exists(), "Inspect the original hosted-native attempt; do not replay")
+    handoff = json.loads((folder / "handoff.json").read_bytes())
+    require(handoff["schema"] == 1 and not handoff["published"] and not handoff["containsQualifiedHome"],
+            "Not a portable build input")
+    require(set(handoff["applications"]) == {"candidate", "baseline"}
+            and handoff["candidate"] == handoff["applications"]["candidate"]["revision"],
+            "Portable app selection mismatch")
+    references = [handoff["seedLock"]]
+    references += [app[key] for app in handoff["applications"].values() for key in ("archive", "manifest", "wheel")]
+    references += [wheel["path"] for wheel in handoff["wheels"].values()]
+    require(all(name in handoff["files"] for name in references), "Uninventoried execution input")
+    for name, expected in handoff["files"].items():
+        path = folder / name
+        require(not Path(name).is_absolute() and ".." not in Path(name).parts
+                and path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(folder.resolve()),
+                "Portable input escaped its owner")
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == expected["sha256"]
+                    and path.stat().st_size == expected["size"], "Portable input changed")
+    source = Path(__file__).resolve().parents[2]
+    for name, expected in handoff["harness"].items():
+        require(hashlib.sha256((source / name).read_bytes()).hexdigest() == expected, "Transferred harness differs")
+    root.mkdir(mode=0o700)
+    for name in ("home", "tmp", "shared", "user-home"):
+        (root / name).mkdir(mode=0o700)
+    environment = test_environment(root / "home", root / "shared")
+    # The dedicated fixture HOME carries no runner credentials. Only explicit
+    # transport/build essentials cross sudo into the namespace.
+    environment.update(HOME=str(root / "user-home"), TMPDIR=str(root / "tmp"))
+    environment = {key: value for key, value in environment.items()
+                   if key in {"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NO_PROXY", "PYTHONDONTWRITEBYTECODE",
+                              "UV_PYTHON_DOWNLOADS", "AMPLIFIER_WEB_HOME", "AMPLIFIER_HOME", "AMPLIFIER_SOURCE_STORE"}}
+    environment.update(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
+    os.environ.clear()
+    os.environ.update(environment)
+    from amplifier_web import consumer_updates
+    from amplifier_web.app_component_graph import requirements
+    from amplifier_web.runtime_environment import toml_value
+    sys.path.insert(0, str(source / "scripts"))
+    from build_consumer_candidate import collector_project
+    from package_consumer_host import read_wheel
+    candidate = handoff["applications"]["candidate"]
+    wheel = read_wheel(folder / candidate["wheel"])
+    collector = root / "collector"; collector.mkdir()
+    declaration = tomllib.loads(collector_project(wheel, handoff["newGraph"]))
+    declaration["project"]["dependencies"] += requirements(handoff["newGraph"]).splitlines()
+    (collector / "pyproject.toml").write_text("\n".join(json.dumps(k) + "=" + toml_value(v)
+                                                    for k, v in declaration.items()) + "\n")
+    shutil.copyfile(folder / handoff["seedLock"], collector / "uv.lock")
+    # A newly located resolver project, never a relocated qualification receipt.
+    run_logged(root, "hosted-collector-lock", ["uv", "lock", "--project", str(collector),
+        "--python", sys.executable], env=environment)
+    run_logged(root, "hosted-collector-sync", ["uv", "sync", "--locked", "--no-dev", "--no-editable",
+        "--no-install-project", "--project", str(collector), "--python", sys.executable], env=environment)
+    python = collector / ".venv/bin/python"
+    code = """import json,sys
+from pathlib import Path
+from amplifier_web.app_component_graph import installed_graph,validate_graph,digest
+g=validate_graph(installed_graph())
+Path(sys.argv[1]).write_text(json.dumps({'resolved':g,'graphSha256':digest(g)}))
+"""
+    run_logged(root, "hosted-collector-graph", [str(python), "-B", "-I", "-c", code,
+        str(collector / "resolution.json")], env=environment)
+    actual = json.loads((collector / "resolution.json").read_bytes())
+    require(actual["resolved"] == handoff["newGraph"], "Final-location collector differs from exported actual NEW graph")
+    payloads = {}
+    for label, app in handoff["applications"].items():
+        require(handoff["files"][app["archive"]]["sha256"] == app["archiveSha256"]
+                and handoff["files"][app["manifest"]]["sha256"] == app["manifestSha256"],
+                "Portable delivery does not match its original sealed bytes")
+        delivery = {"url": "https://github.com/microsoft/amplifier-unified/releases/download/"
+                    + f"v{app['version']}/amplifier-unified-{app['version']}-{app['target']}.zip",
+                    "sha256": app["archiveSha256"], "manifestSha256": app["manifestSha256"], "target": app["target"]}
+        qualified = asyncio.run(consumer_updates.stage_candidate(root / "home", folder / app["archive"],
+            delivery=delivery, revision=app["revision"], version=app["version"], target=app["target"]))
+        runtime = consumer_updates.selected_runtime(qualified["folder"], qualified)
+        require("composition" not in runtime.manifest, "Native staged payload is not a complete ZIP")
+        write_result(root / (label + "-qualification.json"), qualified)
+        payloads[label] = {"home": str(root / "home"), "payload": str(runtime.folder), "sha256": runtime.sha256}
+    descriptor = root / "native-inputs.json"
+    write_result(descriptor, {"payloads": payloads, "authored": handoff["authored"],
+        "collector": str(python), "collectorProject": str(collector), "portableInputs": str(folder),
+        "newGraph": handoff["newGraph"], "wheels": handoff["wheels"]})
+    original = os.readlink("/proc/self/ns/net")
+    command = namespace_command([str(python), "-B", "-I", str(Path(__file__).resolve()),
+        "--controller", str(descriptor), "--host-namespace", original,
+        "--output", str(root / "complete-native.json")], environment)
+    report.update(finalRoot=str(root), inputManifestSha256=hashlib.sha256((folder / "handoff.json").read_bytes()).hexdigest(),
+                  dtuRetiredBeforeNative=True, native="unrun")
+    with (root / "controller.log").open("x") as log:
+        controller_process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 30
+            while not (root / "inference-port.json").exists():
+                require(controller_process.poll() is None and time.monotonic() < deadline,
+                        "Isolated controller did not start")
+                time.sleep(.05)
+            run_logged(root, "prepare-old", [str(python), "-B", "-I", str(Path(__file__).resolve()),
+                "--prepare-old", str(descriptor), "--output", str(root / "old-preparation-result.json")],
+                env=environment, timeout=900)
+            require(controller_process.wait(timeout=900) == 0, "Isolated native proof failed")
+        finally:
+            if controller_process.poll() is None:
+                controller_process.terminate()
+                controller_process.wait(timeout=60)
+            report["controllerExit"] = controller_process.returncode
+    native = json.loads((root / "complete-native.json").read_bytes())
+    report["nativeResult"] = native
+    require(native["passed"] and native["inferenceClosed"], "Native proof/cleanup incomplete")
+    report.update(passed=True, native="passed", workersExited=True)
+
+
+async def prepare_old(descriptor, report):
+    """Real preparer/freeze/profile owners; no manufactured qualification rows.
+
+    The active parent and its lazily-qualified local-content profile are both
+    retained. ensure(parent, allow_prepare=False) must select that exact child.
+    """
     from amplifier_web.runtime import RuntimeManager
     from amplifier_web.service import AppService
     from amplifier_web.management import Management
-    shared = workspace / "shared"
-    shared.mkdir()
-    os.environ["AMPLIFIER_HOME"] = str(shared)
-    os.environ["AMPLIFIER_SOURCE_STORE"] = str(home / "source-store")
-    settings = {"bundle": {"active": "work", "app": [str(extension)]},
-                "config": {"providers": [{
-                    "module": "provider-openai",
-                    "source": PROVIDER_SOURCE,
-                    "config": {"api_key": "synthetic-unused-fixture-key", "default_model": "gpt-4.1-mini",
-                               "base_url": "http://127.0.0.1:1/v1", "max_retries": 0}}]}}
-    write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=home)
-    # Deliberately incomplete historical generation: it must not be selected,
-    # repaired or promoted merely because custom content is enabled.
-    old = "c" * 32
-    receipt = home / "updates/releases" / old
-    receipt.mkdir(parents=True)
-    write_private(receipt / "runtime.lock", "retained fixture lock\n", owned_root=home)
-    write_private(home / "updates/active.json", json.dumps({"current": old}), owned_root=home)
-    retained = {path: path.read_bytes() for path in (
-        home / "updates/active.json", receipt / "runtime.lock")}
+    from amplifier_web.deployment import write_private
+    from amplifier_web.runtime_environment import prepare_project, receipt_directory, toml_value
+    from amplifier_web.runtime_qualification import freeze
+    from amplifier_web.host.config import PRECONFIGURED_BUNDLES
+    from amplifier_web.builtin_behaviors import DEFAULT_BEHAVIORS
+    from amplifier_foundation.sources.shared import SharedSourceStore
+    root = descriptor.parent
+    inputs = json.loads(descriptor.read_bytes())
+    home = Path(inputs["payloads"]["candidate"]["home"])
+    shared, workspace = root / "shared", root / "native-workspace"
+    require(shared.is_dir(), "Final shared directory was not established by its owner")
+    workspace.mkdir(mode=0o700)
+    os.environ.update(test_environment(home, shared))
+    helper = runpy.run_path(str(Path(__file__).with_name("consumer_first_chat.py")))
+    port = json.loads((root / "inference-port.json").read_bytes())["port"]
+    helper["write_synthetic_settings"](shared, port)
+    import yaml
+    settings = yaml.safe_load((shared / "settings.yaml").read_text())
+    settings["config"]["providers"][0]["config"]["priority"] = 1
+    settings["config"]["providers"].append({"module": "provider-gemini", "source": GEMINI_SOURCE,
+        "config": {"api_key": "synthetic-unused-gemini-key", "default_model": "gemini-2.5-flash", "priority": 100}})
+    settings["web_bundles"] = {"excluded": list(DEFAULT_BEHAVIORS),
+        "entries": [{"uri": uri, "name": name, "role": "standalone", "enabled": False}
+                    for name, uri in PRECONFIGURED_BUNDLES.items() if name != "work"]}
+    extension = root / "content-extension"; extension.mkdir()
+    (extension / "context").mkdir()
+    (extension / "context/test.md").write_text("Synthetic native selection context.\n")
+    (extension / "bundle.yaml").write_text(
+        "bundle: {name: complete-zip-test, version: 1.0.0}\n"
+        "context:\n  include: [complete-zip-test:context/test.md]\n"
+        "tools:\n  - module: tool-filesystem\n    config: {complete_zip_fixture: true}\n")
+    settings["bundle"]["app"] = [str(extension)]
+    write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=shared)
+    report["settingsSha256"] = hashlib.sha256((shared / "settings.yaml").read_bytes()).hexdigest()
+    old = uuid.uuid4().hex
+    receipt = receipt_directory(home, old)
+    receipt.mkdir(parents=True, mode=0o700)
+    (receipt / "shared-config").mkdir()
+    write_private(receipt / "shared-config/settings.yaml", yaml.safe_dump(settings), owned_root=home)
+    # Normal SharedSourceStore bindings, at full immutable revisions. They are
+    # acquisition inputs, not made-up .amplifier_cache_meta or profile receipts.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from collect_consumer_inputs import source_parts, validate_overrides
+    overrides = validate_overrides(inputs["authored"]["sources"])
+    store = SharedSourceStore(os.environ["AMPLIFIER_SOURCE_STORE"])
+    for uri, row in overrides.items():
+        _, repo, ref, _ = source_parts(uri)
+        revision = OLD_GEMINI if uri == GEMINI_SOURCE else row["revision"]
+        bound = await store.bind(receipt / "foundation/cache", repo, ref or "HEAD", revision)
+        if uri == GEMINI_SOURCE:
+            from amplifier_web.consumer_runtime import load_runtime
+            current = inputs["payloads"]["candidate"]
+            runtime = load_runtime(Path(current["payload"]), expected_sha256=current["sha256"])
+            new = next(r for r in runtime.sources if r["uri"] == GEMINI_SOURCE)
+            require((Path(bound) / "pyproject.toml").read_bytes() ==
+                    (runtime.folder / new["root"] / "pyproject.toml").read_bytes(),
+                    "OLD/NEW Gemini dependency declarations differ")
+            report["geminiDeclarationSha256"] = hashlib.sha256((Path(bound) / "pyproject.toml").read_bytes()).hexdigest()
+    content = tomllib.loads((Path(inputs["collectorProject"]) / "pyproject.toml").read_text())
+    # This is a test-owned preparation project, not the immutable prepared guest.
+    for section in (content["project"]["dependencies"], content["tool"]["uv"]["override-dependencies"]):
+        section[:] = [value.replace(NEW_GEMINI, OLD_GEMINI) for value in section]
+    gemini = content["tool"]["uv"].get("sources", {}).get("amplifier-module-provider-gemini")
+    if gemini is not None:
+        require(gemini.get("rev") == NEW_GEMINI, "NEW collector has another Gemini source")
+        gemini["rev"] = OLD_GEMINI
+    text = "\n".join(json.dumps(k) + "=" + toml_value(v) for k, v in content.items()) + "\n"
+    project = prepare_project(home, old, content=text.encode())
+    shutil.copyfile(Path(inputs["collectorProject"]) / "uv.lock", project / "uv.lock")
+    from amplifier_web.updates import process
+    await process(shutil.which("uv"), "lock", "--project", str(project), "--python", "3.13", timeout=900)
+    await process(shutil.which("uv"), "sync", "--locked", "--no-dev", "--no-install-project",
+                  "--project", str(project), "--python", "3.13", timeout=900)
+    # Actual module preparation must happen in the OLD interpreter. Do not
+    # import new Gemini into it or substitute a resolver/loader.
+    preparation = {"home": str(home), "generation": old, "workspace": str(workspace),
+                   "shared": str(shared), "project": str(project)}
+    preparation_file = root / "old-preparation.json"
+    write_result(preparation_file, preparation)
+    await process(str(project / ".venv/bin/python"), "-B", "-I", str(Path(__file__).resolve()),
+                  "--old-dependencies", str(preparation_file), "--output", str(root / "old-dependencies-result.json"),
+                  timeout=900, env=test_environment(home, shared))
     manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
-    app = AppService(home, manager, workspace=workspace)
-    app.management = Management(app)
+    app = AppService(home, manager, workspace=workspace); app.management = Management(app)
     manager.app_bridge = app.app_bridge
-    observed = None
-    processes = []
-    events = []
     try:
+        from amplifier_web.updates import UpdateManager
+        updater = app.update_manager = UpdateManager(app)
+        final = await freeze(updater, old, project, baseline_manifest=text.encode())
+        report.update(parentGeneration=old, home=str(home), shared=str(shared), workspace=str(workspace),
+                      extension=str(extension), parentProject=str(final))
+    finally:
+        await asyncio.wait_for(app.close(), 45)
+    # Signal only after the online owner and its AppService have settled. The
+    # existing controller performs compatibility in its SAME isolated namespace.
+    write_result(root / "old-frozen.json", report)
+    report["preparationComplete"] = True
+
+
+async def finish_old(descriptor, host_namespace, report):
+    from amplifier_web.runtime import RuntimeManager
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+    from amplifier_web.runtime_environment import receipt_directory, project_path
+    from amplifier_web.runtime_qualification import verify_recorded
+    from amplifier_web.runtime_profiles import ensure
+    from amplifier_web.deployment import write_private
+    isolation = namespace_proof(host_namespace)
+    root = descriptor.parent
+    report.update(json.loads((root / "old-frozen.json").read_bytes()))
+    home, workspace = Path(report["home"]), Path(report["workspace"])
+    old, final = report["parentGeneration"], Path(report["parentProject"])
+    receipt = receipt_directory(home, old)
+    manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
+    app = AppService(home, manager, workspace=workspace); app.management = Management(app)
+    manager.app_bridge = app.app_bridge
+    try:
+        from amplifier_web.updates import UpdateManager
+        updater = app.update_manager = UpdateManager(app)
+        # Existing nonfresh validation performs real compatibility probes and is
+        # the writer of profiles-qualified.json. No fixture writes that file.
+        await updater.validate(receipt, old)
+        expected = json.loads((receipt / "runtime-installed.json").read_bytes())
+        require(expected, "OLD installed graph must not be empty")
+        verify_recorded(final, receipt, expected=expected)
+        # Test-owned pointer chooses a genuinely qualified generation only now.
+        write_private(home / "updates/active.json", json.dumps({"current": old}), owned_root=home)
         await app.dispatch("session.create", {"workspace": str(workspace), "bundle": "work"})
         session = app._session()
-        async def emit(kind, data):
-            events.append({"type": kind, **data})
-            await app.on_runtime_event(kind, data)
-        await manager.start(session, emit)
-        row = manager.workers[session["id"]]
-        processes.append(row["process"])
-        require(row["generation"] is None and row["source_generation"] is None,
-                "Fresh worker selected old generation")
-        require(row["channel_runtime"] == runtime.sha256, "Fresh worker did not select packaged base")
-        require(row["execution_runtime"]["content"], "Fresh worker lost custom content binding")
-        observed = await manager.provenance(session["id"], ["amplifier_module_provider_openai"])
-        report["workerProvenance"] = provenance_summary(observed, runtime)
-        require(observed["status"] == "observed" and observed["identityStable"], "Worker provenance unavailable")
-        require(Path(observed["python"]).resolve() == runtime.python.resolve(), "Wrong actual worker Python")
-        provider = verify_provider_provenance(observed, runtime)
-        require(all(path.read_bytes() == content for path, content in retained.items()),
-                "Retained generation was changed")
-        return {"started": True, "oldGenerationUnchanged": True,
-                "pythonInsidePayload": True, "providerLoadedInsidePayload": True,
-                **provider,
-                "noInputSent": True}
+        selected = await ensure(home, old, session)
+        require(await ensure(home, old, session, allow_prepare=False) == selected,
+                "OLD profile cannot be reused without preparation")
+        qualified = receipt_directory(home, selected)
+        verify_recorded(project_path(home, selected), qualified,
+                        expected=json.loads((qualified / "runtime-installed.json").read_bytes()))
+        graph = json.loads((qualified / "runtime-installed.json").read_bytes())
+        # Compare actual executable dependency identities, not intended pins.
+        # pip belongs to standalone Python's declared bootstrap, not a Work
+        # module; keep that explicit transport difference in the report.
+        inputs = json.loads(descriptor.read_bytes())
+        candidate = inputs["wheels"]
+        from zipfile import ZipFile
+        from email.parser import BytesParser
+        wanted = {}
+        for name, wheel in candidate.items():
+            with ZipFile(Path(inputs["portableInputs"]) / wheel["path"]) as archive:
+                metadata_name, = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+                metadata = BytesParser().parsebytes(archive.read(metadata_name))
+            wanted[name] = {"version": metadata["Version"], "revision": wheel.get("revision"),
+                            "repository": wheel.get("repository", "").removesuffix(".git"),
+                            "subdirectory": wheel.get("subdirectory", "")}
+        actual = {}
+        for item in graph:
+            if item["name"] == "amplifier-unified":
+                continue  # Running host code is separately bound to each app stamp.
+            source = item.get("cacheSource") or {}
+            direct = item.get("directUrl") or {}
+            vcs = direct.get("vcs_info") or {}
+            actual[item["name"]] = {"version": item["version"],
+                "revision": source.get("revision") or vcs.get("commit_id"),
+                "repository": (source.get("url") or (direct.get("url", "") if vcs else "")).removesuffix(".git"),
+                "subdirectory": (source.get("subdirectory") or direct.get("subdirectory", "")).removeprefix("./")}
+            if actual[item["name"]]["subdirectory"] == ".":
+                actual[item["name"]]["subdirectory"] = ""
+        report["bootstrapDifferences"] = {name: {"old": actual.get(name), "new": wanted.get(name)}
+                                         for name in ("pip",) if actual.get(name) != wanted.get(name)}
+        actual.pop("pip", None); wanted.pop("pip", None)
+        differences = {name: {"old": actual.get(name), "new": wanted.get(name)}
+                       for name in sorted(actual.keys() | wanted.keys()) if actual.get(name) != wanted.get(name)}
+        report["dependencyDifferences"] = differences
+        require(set(differences) == {"amplifier-module-provider-gemini"},
+                "OLD and NEW executable graphs differ beyond the intended Gemini source")
+        old_provider, new_provider = (differences["amplifier-module-provider-gemini"][key] for key in ("old", "new"))
+        require(old_provider["revision"] == OLD_GEMINI and new_provider["revision"] == NEW_GEMINI
+                and {k: v for k, v in old_provider.items() if k != "revision"} ==
+                    {k: v for k, v in new_provider.items() if k != "revision"},
+                "Gemini comparison changed package identity beyond source revision")
+        provider = next(row for row in graph if row["name"] == "amplifier-module-provider-gemini")
+        revision = provider.get("cacheSource", {}).get("revision") or provider.get("directUrl", {}).get(
+            "vcs_info", {}).get("commit_id")
+        require(revision == OLD_GEMINI, "Qualified OLD graph selected a different Gemini")
+        paths = {final, project_path(home, selected)}
+        paths.update(Path(row["path"]) for row in graph if row.get("cacheSource") and row.get("path"))
+        report.update(passed=True, generation=selected, qualificationIsolation=isolation,
+            python=str(project_path(home, selected) / ".venv/bin/python"), session=session,
+            receipts={str(path): snapshot(path) for path in {receipt, qualified}},
+            project=str(project_path(home, selected)),
+            projects={str(path): snapshot(path) for path in paths})
     finally:
-        processes += [row["process"] for row in manager.workers.values() if row["process"] not in processes]
         await asyncio.wait_for(app.close(), 45)
-        require(all(process.returncode is not None for process in processes), "Native worker cleanup unconfirmed")
-        (workspace / "worker-start-events.json").write_text(json.dumps(events, default=str, indent=2) + "\n")
+    # No candidate/baseline host may race this qualification's AppService.
+    write_result(root / "old-ready.json", report)
 
 
-async def check(home, payload, checksum, report):
-    from amplifier_foundation import BundleRegistry
-    from amplifier_foundation.modules import ModuleActivator, dependency_installation_policy
-    from amplifier_foundation.modules import DependencyInstallationDenied
-    from amplifier_foundation.modules.install_policy import assert_installation_allowed
-    from amplifier_foundation.sources.policy import (
-        SOURCE_RESOLUTION_POLICY_VERSION, SourceResolutionDenied, source_resolution_policy,
-    )
-    from amplifier_web.consumer_runtime import qualify_content, content_bindings, load_runtime
+async def old_dependencies(path, report):
+    """Use the ordinary batch and catalog owner inside the actual OLD env."""
+    from amplifier_web.host.config import load_config
+    from amplifier_web.host.session import prepare_dependencies
+    from amplifier_web.runtime_qualification import prepare_overrides
+    from amplifier_web.profile_catalog import save_catalog
+    from amplifier_foundation.modules.batch import DependencyBatch
+    value = json.loads(path.read_bytes())
+    home, stage = Path(value["home"]), Path(value["home"]) / "updates/releases" / value["generation"]
+    os.environ.update(test_environment(stage, stage / "shared-config"))
+    # Keep the shared source store selected by the original preparation owner.
+    os.environ["AMPLIFIER_SOURCE_STORE"] = str(home / "source-store")
+    policy = await prepare_overrides(Path(value["project"]), stage / "runtime-install-overrides.txt", owned_root=home)
+    catalog, batch = {}, DependencyBatch()
+    await prepare_dependencies(value["workspace"], bundle="work", global_only=True,
+        dependency_batch=batch, profile_catalog=catalog, install_overrides=policy)
+    require(catalog["work"]["complete"] and catalog["work"]["supportedLoop"], "Work is incomplete")
+    report["installation"] = await batch.install()
+    save_catalog(load_config(value["workspace"], global_only=True), ["work"], catalog)
+    report.update(passed=True, catalog=catalog)
+
+
+async def worker_case(descriptor, label, report, *, pause=False, remount=False):
     from amplifier_web.consumer_updates import running_runtime
-    from amplifier_web.execution_suspension import packaged_binding, verify_packaged_runtime
-    from amplifier_web.host.config import HostConfig
+    from amplifier_web.consumer_runtime import load_runtime
     from amplifier_web.runtime import RuntimeManager
-
-    require(SOURCE_RESOLUTION_POLICY_VERSION == 2, "Real Foundation policy v2 is required")
-    require(Path(sys.prefix).resolve() == payload / "python", "Not the packaged interpreter")
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+    from amplifier_web.runtime_profiles import ensure
+    from amplifier_web.runtime_qualification import verify_recorded
+    from amplifier_web.runtime_environment import receipt_directory
+    root = descriptor.parent
+    inputs = json.loads(descriptor.read_bytes())
+    old = json.loads((root / "old-ready.json").read_bytes())
+    home, workspace = Path(old["home"]), Path(old["workspace"])
     runtime = running_runtime(home)
-    require(runtime.folder == payload and runtime.sha256 == checksum, "Wrong serving payload")
-    # Read the actual installed provider, not a fixture module or claimed version.
-    provider = importlib.import_module("amplifier_module_provider_openai")
-    provider_path = Path(provider.__file__).resolve()
-    require(provider_path.is_relative_to(payload / "python"), "Provider imported outside packaged base")
-    distribution = importlib.metadata.distribution("amplifier-module-provider-openai")
-    package = next(package for source in runtime.sources for package in source["packages"]
-                   if package["name"] == "amplifier-module-provider-openai")
-    require(distribution.version == package["version"], "Provider package differs from captured base")
-    before = {name: hashlib.sha256((payload / name).read_bytes()).hexdigest()
-              for name in ("bundle.json", "runtime/sources.json")}
-
-    # Six external includes: four base-covered and two custom local content roots.
-    # Five YAML documents in the primary private-style tree, no private input.
-    work = next(source for source in runtime.sources if "amplifier-bundle-work@" in source["uri"])
-    work_uri = work["uri"] + "#subdirectory=bundle.md"
-    fixture = home / "runtime-isolation-inputs"
-    fixture.mkdir()
-    root = fixture / "extension"
-    root.mkdir()
-    (root / "context").mkdir()
-    (root / "context/guide.md").write_text("Synthetic isolated support context.\n")
-    external = []
-    for index in range(2):
-        other = fixture / f"external-{index}"
-        other.mkdir()
-        (other / "bundle.yaml").write_text(f"bundle: {{name: external-{index}, version: 1.0.0}}\n")
-        external.append(str(other))
-    (root / "bundle.yaml").write_text(
-        "bundle: {name: fixture-extension, version: 1.0.0}\nincludes:\n" +
-        "".join(f"  - bundle: fixture-extension:part-{index}.yaml\n" for index in range(4)))
-    for index in range(4):
-        body = f"bundle: {{name: part-{index}, version: 1.0.0}}\nincludes:\n  - bundle: {work_uri}\n"
-        if index < 2:
-            body += f"  - bundle: {external[index]}\n"
-            body += ("tools:\n  - module: tool-filesystem\n    config:\n"
-                     f"      fixture_option_{index}: true\n")
-        if index == 3:
-            body += "context:\n  include:\n    - fixture-extension:context/guide.md\n"
-        (root / f"part-{index}.yaml").write_text(body)
-    config = HostConfig(home, fixture, {"bundle": {"app": [str(root)]}}, home / "foundation")
-    path_before = sys.path[:]
-    selected = await qualify_content(runtime, config, "work", "content-native")
-    require(len(selected.content) == 3, "Transitive custom roots not captured")
-    require(selected.python == runtime.python and selected.sha256 == runtime.sha256,
-            "Content changed executable selection")
-    require(path_before == sys.path, "Content capture changed imports")
-    manager = RuntimeManager()
-    manager.home = home
-    require(manager._command(None, home=home, packaged=selected)[0] == str(runtime.python),
-            "Worker command did not select current base")
-    with dependency_installation_policy(False), source_resolution_policy(selected.admit):
-        try:
-            assert_installation_allowed(sys.executable)
-        except DependencyInstallationDenied:
-            pass
-        else:
-            raise AssertionError("Installation denial policy was not active")
-        registry = BundleRegistry(home=fixture / "registry", strict=True,
-                                  persist=False, read_persisted=False)
-        loaded = await registry.load(str(root))
-        filesystem = next(row for row in loaded.to_mount_plan()["tools"] if row["module"] == "tool-filesystem")
-        require(filesystem["config"]["fixture_option_0"] and filesystem["config"]["fixture_option_1"],
-                "Configuration-only overrides were lost")
-        require(selected.covers(filesystem["source"], base_path=fixture),
-                "Merged standard module is not base-covered")
-        # Work declares the public loop selector; Unified owns the installed
-        # loop implementation. Raw Foundation preparation omits this mandatory
-        # host adaptation and would request an uncaptured @main alias instead
-        # of the selected installed package. Use the normal owners, not a new
-        # fixture alias or relaxed source/ref comparison.
-        from amplifier_web.host.session import live_plan, required_components, module_source, is_snapshot
-        from amplifier_web.host.components import prepare_bundle
-        adapted, _ = live_plan(loaded.to_mount_plan())
-        loaded.session = adapted["session"]
-        loaded.agents = adapted.get("agents", {})
-        components = required_components()
-        components.apply(loaded)
-        prepared = await prepare_bundle(
-            loaded, install_deps=False, strict=True, cache_dir=fixture / "absent-cache",
-            source_resolver=lambda module, source: module_source(
-                config, is_snapshot(loaded), module, source, components))
-        module_path = prepared.resolver.resolve("tool-filesystem", filesystem["source"]).resolve()
-        require(module_path.is_relative_to(payload), "Module activated outside base")
-
-        async def lazy_child():
-            try:
-                await ModuleActivator(cache_dir=fixture / "absent-cache", install_deps=False,
-                                      strict=True).activate("tool-filesystem", str(root))
-            except SourceResolutionDenied:
-                return
-            raise AssertionError("Custom content activated as an executable")
-        await asyncio.create_task(lazy_child())
-    actual_start = await native_start(home, fixture, root, runtime, report)
-    # Preparation can add only verified base source paths, never content roots.
-    require(not any(Path(row["root"]) == Path(path) for row in selected.content for path in sys.path if path),
-            "Content snapshot became an import overlay")
-    binding = packaged_binding(home, selected)
-    resumed = verify_packaged_runtime(home, binding, identity="content-native")
-    require(resumed.content == selected.content, "Continuation did not retain its exact content")
-    refuse(verify_packaged_runtime, home, binding, identity="different-chat")
-    refuse(content_bindings, list(selected.content), home=home, identity="different-chat")
-    captured = Path(next(row for row in selected.content if row["origin"] == str(root))["root"])
-    # Original edits are separate from an exact paused binding.
-    (root / "context/guide.md").write_text("New authored local text.\n")
-    require(selected.admit(str(root / "context/guide.md"), base_path=fixture).active_path.read_text()
-            == "Synthetic isolated support context.\n", "Original edit altered retained content")
-    verify_packaged_runtime(home, binding, identity="content-native")
-    # A changed selected copy is never blessed by an older verification cache.
-    (captured / "context/guide.md").write_text("Changed selected content.\n")
-    refuse(verify_packaged_runtime, home, binding, identity="content-native")
+    require(runtime is not None and "composition" not in runtime.manifest, "Not a genuine complete payload")
+    require(runtime.sha256 == inputs["payloads"][label]["sha256"], "Wrong payload")
+    require(Path(sys.prefix).resolve() == runtime.folder / "python", "Wrong host interpreter")
+    settings_before = (Path(old["shared"]) / "settings.yaml").read_bytes()
+    require(hashlib.sha256(settings_before).hexdigest() == old["settingsSha256"], "Settings changed after qualification")
+    before = snapshot(runtime.folder)
+    pointer = (home / "updates/active.json").read_bytes()
+    manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
+    app = AppService(home, manager, workspace=workspace); app.management = Management(app)
+    manager.app_bridge = app.app_bridge
+    events, processes = [], []
+    async def emit(kind, data):
+        events.append({"type": kind, **data})
+        await app.on_runtime_event(kind, data)
     try:
-        selected.admit(str(root / "context/guide.md"), base_path=fixture)
-    except SourceResolutionDenied:
-        pass
+        if remount:
+            saved = json.loads((root / "paused-session.json").read_bytes())
+            session = app._session(saved["id"])
+        else:
+            await app.dispatch("session.create", {"workspace": str(workspace), "bundle": "work",
+                               "selection": {"instance": "openai", "model": "gpt-4.1-mini"}})
+            session = app._session()
+        if not remount:
+            require(await ensure(home, old["parentGeneration"], session, allow_prepare=False) == old["generation"],
+                    "Fixture setup mismatch, NOT a causal baseline red")
+        verify_recorded(Path(old["project"]), receipt_directory(home, old["generation"]),
+                        expected=json.loads((receipt_directory(home, old["generation"]) / "runtime-installed.json").read_bytes()))
+        # Ordinary pending-suspension startup owns exact remount. The separate
+        # placement-only preserve_configuration flag requires a placement guard
+        # and is not a substitute for pause authority.
+        await manager.start(session, emit)
+        row = manager.workers[session["id"]]; processes.append(row["process"])
+        observed = await manager.provenance(session["id"], [
+            "amplifier_module_provider_openai", "amplifier_module_provider_gemini"])
+        report["provenance"] = observed  # Save raw mounted/current-file evidence, including false byte attestation.
+        report["selection"] = {key: row.get(key) for key in
+                               ("generation", "source_generation", "channel_runtime", "execution_runtime")}
+        expected_old = label == "baseline" or remount
+        if expected_old:
+            require(row["generation"] == old["parentGeneration"] and row["source_generation"] == old["generation"],
+                    "Baseline did not genuinely select OLD parent/profile")
+            require(Path(observed["python"]) == Path(old["python"]), "Wrong OLD worker interpreter")
+            graph = json.loads((receipt_directory(home, old["generation"]) / "runtime-installed.json").read_bytes())
+            gemini = next(r for r in graph if r["name"] == "amplifier-module-provider-gemini")
+            source = gemini.get("cacheSource", {})
+            revision = source.get("revision") or gemini.get("directUrl", {}).get("vcs_info", {}).get("commit_id")
+            require(revision == OLD_GEMINI, "OLD provider graph has the wrong revision")
+            mounted = [r for r in observed["mounts"] if r["section"] == "providers"
+                       and r["module"] == "amplifier_module_provider_gemini"]
+            require(mounted and observed["identityStable"], "OLD Gemini was not really mounted")
+            leaf = next(r for r in observed["modules"] if r["module"] == "amplifier_module_provider_gemini")
+            origin = Path(leaf["origin"])
+            require(leaf["loaded"] and leaf["fileStatus"] == "observed" and
+                    hashlib.sha256(origin.read_bytes()).hexdigest() == leaf["currentFileSha256"],
+                    "OLD mounted bytes not observed")
+            if gemini.get("path"):
+                require(origin.is_relative_to(Path(gemini["path"])), "OLD origin outside qualified source")
+            else:
+                require(origin.is_relative_to(Path(old["project"]) / ".venv"), "OLD origin outside qualified env")
+            report["causalBaselineRed"] = label == "baseline"
+        else:
+            require(row["generation"] is None and row["source_generation"] is None, "Candidate fell back to OLD")
+            require(row["channel_runtime"] == runtime.sha256 and row["execution_runtime"]["content"],
+                    "Candidate lost its complete-payload/content binding")
+            require(Path(observed["python"]).resolve() == runtime.python.resolve(), "Wrong new worker Python")
+            report["gemini"] = verify_provider_provenance(observed, runtime, source_uri=GEMINI_SOURCE,
+                module="amplifier_module_provider_gemini", class_name="GeminiProvider")
+            require(report["gemini"]["providerSourceRevision"] == NEW_GEMINI, "Wrong NEW Gemini")
+            report["openai"] = verify_provider_provenance(observed, runtime)
+        if remount:
+            from amplifier_web.execution_suspension import read, verify_runtime
+            saved = json.loads((root / "paused-binding.json").read_bytes())
+            current = read(home, row["runtime_id"])
+            require(current == saved and row["execution_runtime"] == saved["runtime"], "Paused binding changed")
+            invalid = json.loads(json.dumps(saved["runtime"]))
+            invalid["receipts"]["runtime.lock"] = "0" * 64
+            refuse(verify_runtime, home, invalid)
+            invalid = json.loads(json.dumps(saved["runtime"]))
+            invalid["receipts"]["profiles-qualified.json"] = "0" * 64
+            refuse(verify_runtime, home, invalid)
+            refuse(verify_runtime, root / "foreign-absent-home", saved["runtime"])
+            report["tamperedReceiptAndLockAndForeignOwnerRefused"] = True
+            report["noInputSent"] = True
+        elif pause:
+            input_id = "complete-zip-pause-" + uuid.uuid4().hex
+            report["sendAck"] = await manager.send(session, "Reply briefly.", input_id, emit)
+            require(report["sendAck"].get("accepted") is True and report["sendAck"].get("inputId") == input_id,
+                    "Held input ACK did not bind the requested input")
+            async with asyncio.timeout(60):
+                while not (root / "inference-entered.json").exists():
+                    await asyncio.sleep(.05)
+            entered = json.loads((root / "inference-entered.json").read_bytes())
+            require(entered["case"] == "pause" and entered["responses"] == 1, "Wrong held inference")
+            starts = [e for e in events if e["type"] == "runtime.generation" and e.get("event") == "generation.started"]
+            require(len(starts) == 1 and starts[0].get("generation_id") and starts[0].get("initial_input_id") == input_id,
+                    "Held inference lacks exact admitted input/generation")
+            generation_id = starts[0]["generation_id"]
+            status = await manager.control(session["id"], "execution.status")
+            require(status.get("canPause"), "Held generation cannot pause")
+            epoch = "complete-zip-" + uuid.uuid4().hex
+            report["pauseRequest"] = await manager.control(session["id"], "execution.pause",
+                {"epoch": epoch, "resumeAfterHandoff": True})
+            # Parent controller releases its held HTTP response only after this
+            # exact real maintenance request. No fixture fabricates a checkpoint.
+            (root / "release-inference").write_text(epoch)
+            async with asyncio.timeout(60):
+                while (await manager.control(session["id"], "execution.status")).get("state") != "paused":
+                    await asyncio.sleep(.05)
+            report["release"] = await manager.control(session["id"], "execution.release", {"epoch": epoch})
+            require(report["release"].get("released") and processes[0].returncode == 0, "Pause release unconfirmed")
+            from amplifier_web.execution_suspension import read
+            saved = read(home, row["runtime_id"])
+            require(saved["state"] == "paused" and saved["epoch"] == epoch and saved.get("frame")
+                    and saved["envelope"]["generation"]["id"] == generation_id
+                    and input_id in saved["envelope"]["generation"]["input_ids"]
+                    and saved["envelope"]["turn"]["continuation"] == saved["frame"]
+                    and saved["runtime"] == row["execution_runtime"], "Pause frame/input/generation did not join")
+            report["pausedInput"] = {"inputId": input_id, "generationId": generation_id, "epoch": epoch,
+                                    "inference": entered}
+            write_result(root / "paused-binding.json", saved)
+            write_result(root / "paused-session.json", session)
+            report["paused"] = True
+        else:
+            # Baseline is a no-input OLD-selection witness. NEW does one real
+            # OpenAI count/response request; Gemini live Google is never claimed.
+            if label == "candidate":
+                input_id = "complete-zip-input-" + uuid.uuid4().hex
+                report["ack"] = await manager.send(session, "Reply briefly.", input_id, emit)
+                async with asyncio.timeout(90):
+                    while not any(e["type"] == "runtime.generation" and e.get("event") in
+                                  {"generation.finished", "generation.failed"} for e in events):
+                        await asyncio.sleep(.05)
+                finished = [e for e in events if e["type"] == "runtime.generation"
+                            and e.get("event") == "generation.finished"]
+                started = [e for e in events if e["type"] == "runtime.generation"
+                           and e.get("event") == "generation.started"]
+                require(len(finished) == 1 and any(e["type"] == "assistant.message"
+                    and "Packaged Work completed this synthetic offline turn." in e.get("text", "") for e in events),
+                    "Synthetic turn did not complete")
+                require(len(started) == 1 and started[0].get("generation_id")
+                        and started[0]["generation_id"] == finished[0].get("generation_id")
+                        and input_id == started[0].get("initial_input_id")
+                        and input_id in finished[0].get("input_ids", [])
+                        and finished[0].get("sessionId") == session["id"], "Input/generation identity did not join")
+                require(not any(e["type"] == "runtime.generation" and e.get("event") == "generation.failed"
+                                for e in events), "Synthetic generation failed")
+                report["inputId"] = input_id
+            else:
+                report["noInputSent"] = True
+        report["passed"] = True
+    finally:
+        report["events"] = events
+        processes += [r["process"] for r in manager.workers.values() if r["process"] not in processes]
+        await asyncio.wait_for(app.close(), 45)
+        report["workerExitCodes"] = [p.returncode for p in processes]
+        require(all(p.returncode is not None for p in processes), "Worker exit not joined")
+        require(snapshot(runtime.folder) == before, "Payload gained changed/unlisted files or bytecode")
+        load_runtime(runtime.folder, expected_sha256=runtime.sha256)
+        require((home / "updates/active.json").read_bytes() == pointer, "OLD pointer changed")
+        require((Path(old["shared"]) / "settings.yaml").read_bytes() == settings_before, "Settings changed")
+        for path, original in old["receipts"].items():
+            require(snapshot(Path(path)) == original, "OLD qualification receipt changed")
+        for path, original in old["projects"].items():
+            require(snapshot(Path(path)) == original, "OLD project/provider bytes or inventory changed")
+        report["payloadAndOldReceiptsUnchanged"] = True
+
+
+async def negative_case(descriptor, case, report):
+    """Independent real preparation refusals; a healthy sibling must survive."""
+    from amplifier_web.consumer_updates import running_runtime
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+    from amplifier_web.service import AppService
+    from amplifier_web.management import Management
+    from amplifier_web.deployment import write_private
+    root = descriptor.parent
+    old = json.loads((root / "old-ready.json").read_bytes())
+    home = Path(old["home"])
+    runtime = running_runtime(home)
+    require(runtime is not None and "composition" not in runtime.manifest, "Negative needs complete ZIP")
+    payload_before = snapshot(runtime.folder)
+    pointer_before = (home / "updates/active.json").read_bytes()
+    shared = root / ("negative-" + case + "-shared"); shared.mkdir()
+    workspace = root / ("negative-" + case + "-workspace"); workspace.mkdir()
+    import yaml
+    settings = yaml.safe_load((Path(old["shared"]) / "settings.yaml").read_text())
+    if case == "unknown-executable":
+        settings["config"]["tools"] = [{"module": "tool-unknown-completezip",
+            "source": "git+https://example.invalid/uncaptured-executable@main"}]
     else:
-        raise AssertionError("Content tampering reused a prior admission")
-    # Full base verification, including every packaged file, after all operations.
-    checked = load_runtime(payload, expected_sha256=checksum)
-    require(checked.sha256 == runtime.sha256, "Base payload changed")
-    require(all(hashlib.sha256((payload / name).read_bytes()).hexdigest() == digest
-                for name, digest in before.items()), "Base receipts changed")
-    return {"passed": True, "foundationPolicy": SOURCE_RESOLUTION_POLICY_VERSION,
-            "baseManifestSha256": checksum, "provider": {"distribution": package["name"],
-                "version": distribution.version, "insidePayload": True,
-                "moduleSha256": hashlib.sha256(provider_path.read_bytes()).hexdigest()},
-            "transitiveContentRoots": len(selected.content), "currentBaseSelected": True,
-            "configOnlyOverrides": True, "lazyTaskExecutableRefused": True,
-            "exactBindingRemount": True, "actualWorkerStart": actual_start,
-            "installationPolicyDenied": True, "foreignOwnerRefused": True,
-            "contentTamperRefused": True, "basePayloadUnchanged": True,
-            "liveInference": False, "nativeMacAcceptance": False}
+        # Existing actual provider, deliberately uncaptured source revision;
+        # OpenAI remains unchanged and selected only in the sibling case.
+        settings["config"]["providers"][1]["source"] = GEMINI_SOURCE.rsplit("@", 1)[0] + "@" + OLD_GEMINI
+        settings["config"]["providers"][1]["instance_id"] = "broken"
+    write_private(shared / "settings.yaml", yaml.safe_dump(settings), owned_root=shared)
+    settings_before = (shared / "settings.yaml").read_bytes()
+    os.environ["AMPLIFIER_HOME"] = str(shared)
+    manager = RuntimeManager(startup_timeout=120, preparation_timeout=120)
+    app = AppService(home, manager, workspace=workspace); app.management = Management(app)
+    manager.app_bridge = app.app_bridge
+    events, processes = [], []
+    async def emit(kind, data):
+        events.append({"type": kind, **data})
+        await app.on_runtime_event(kind, data)
+    try:
+        selected = {"instance": "broken", "model": "gemini-2.5-flash"} if case == "selected-provider" else {
+            "instance": "openai", "model": "gpt-4.1-mini"}
+        await app.dispatch("session.create", {"workspace": str(workspace), "bundle": "work", "selection": selected})
+        session = app._session()
+        if case == "healthy-sibling":
+            await manager.start(session, emit)
+            row = manager.workers[session["id"]]; processes.append(row["process"])
+            require(row["generation"] is None and row["source_generation"] is None
+                    and row["channel_runtime"] == runtime.sha256, "Provider failure fell back to OLD")
+            observed = await manager.provenance(session["id"], ["amplifier_module_provider_openai",
+                                                                "amplifier_module_provider_gemini"])
+            report["provenance"] = observed
+            report["healthyProvider"] = verify_provider_provenance(observed, runtime)
+            broken = [r for r in observed["mounts"] if r["section"] == "providers" and r["name"] == "broken"]
+            require(any(r["class"] == "UnavailableProvider" for r in broken),
+                    "Unqualified provider did not retain an unavailable marker")
+            require(not any(r["module"] == "amplifier_module_provider_gemini" for r in broken),
+                    "Unqualified provider implementation mounted")
+        else:
+            try:
+                await manager.start(session, emit)
+            except (RuntimeStartupError, ValueError, RuntimeError) as error:
+                # Catch to retain evidence, not to bless arbitrary exceptions.
+                # Require this actual worker's startup receipt and exact
+                # injected identity at the source-preparation boundary.
+                diagnostic = getattr(error, "diagnostic_path", None)
+                require(diagnostic is not None and diagnostic.is_file()
+                        and diagnostic.parent == home / "logs/workers"
+                        and not diagnostic.is_symlink(), "Negative failed before intended worker preparation")
+                raw = diagnostic.read_text()
+                require(len(raw.encode()) <= 256000, "Unexpected oversized startup diagnostic")
+                report["startupDiagnostic"] = raw
+                failures = getattr(error, "failures", [])
+                if case == "selected-provider":
+                    require(any(f.get("module") == "provider-gemini" and f.get("instance_id") == "broken"
+                                and f.get("reason_code") == "provider_preparation_failed"
+                                and f.get("diagnostic", {}).get("stage") == "preparation"
+                                and f.get("diagnostic", {}).get("category") not in
+                                    {"timeout", "missing_dependency", "missing_environment", "connection"}
+                                for f in failures), "Selected provider failed for another reason")
+                else:
+                    require("tool-unknown-completezip" in raw and "SourceResolutionDenied" in raw
+                            and ("Source is outside the selected extension content" in raw
+                                 or "Source is not included in the selected release" in raw),
+                            "Unknown executable failed for another reason")
+                require(any(e["type"] == "runtime.error" and e.get("phase") == "worker_startup"
+                            and e.get("startupAttemptId") == getattr(error, "startupAttemptId", None)
+                            for e in events), "Refusal is not tied to the intended startup")
+                report["refusal"] = {"errorType": type(error).__name__, "failureChain": failure_chain(error),
+                                     "failures": failures}
+            else:
+                raise AssertionError("Uncovered executable/selected provider was not refused")
+            for row in manager.workers.values():
+                processes.append(row["process"])
+                require(row.get("generation") is None and row.get("source_generation") is None,
+                        "Negative preparation fell back to OLD")
+            require(not any(e["type"] == "runtime.generation" for e in events), "Negative admitted an input")
+        report.update(passed=True, noInputSent=True)
+    finally:
+        report["events"] = events
+        processes += [r["process"] for r in manager.workers.values() if r["process"] not in processes]
+        await asyncio.wait_for(app.close(), 45)
+        report["workerExitCodes"] = [p.returncode for p in processes]
+        require(all(p.returncode is not None for p in processes), "Negative workers not joined")
+        require((shared / "settings.yaml").read_bytes() == settings_before, "Authored negative choices changed")
+        require((home / "updates/active.json").read_bytes() == pointer_before, "Negative changed OLD pointer")
+        require(snapshot(runtime.folder) == payload_before, "Negative changed payload")
+        for path, original in old["receipts"].items():
+            require(snapshot(Path(path)) == original, "Negative changed OLD receipts")
+        for path, original in old["projects"].items():
+            require(snapshot(Path(path)) == original, "Negative changed OLD provider/project")
+        load_runtime(runtime.folder, expected_sha256=runtime.sha256)
 
 
-def main():
+def invalid_marker(descriptor, report):
+    """Damage only a disposable unqualified copy; never rewrite original proof."""
+    from amplifier_web.consumer_runtime import load_runtime
+    inputs = json.loads(descriptor.read_bytes())
+    original = Path(inputs["payloads"]["candidate"]["payload"])
+    damaged = descriptor.parent / "invalid-marker-payload"
+    shutil.copytree(original, damaged, symlinks=True)
+    manifest = json.loads((damaged / "bundle.json").read_bytes())
+    require("composition" not in manifest, "Not the original complete format")
+    manifest["composition"] = {"schemaVersion": 1}
+    (damaged / "bundle.json").write_text(json.dumps(manifest))
+    checksum = hashlib.sha256((damaged / "bundle.json").read_bytes()).hexdigest()
+    try:
+        load_runtime(damaged, expected_sha256=checksum)
+    except ValueError as error:
+        require("composition record" in str(error), "Refused for a reason other than malformed marker")
+        report.update(passed=True, originalUnchanged=True, checksumMatched=True,
+                      scope="real loader on an explicitly unqualified damaged copy; no fabricated staging receipt")
+    else:
+        raise AssertionError("Malformed present marker was accepted")
+    load_runtime(original, expected_sha256=inputs["payloads"]["candidate"]["sha256"])
+
+
+def controller(descriptor, host_namespace, report):
+    report["isolation"] = namespace_proof(host_namespace)
+    helper = runpy.run_path(str(Path(__file__).with_name("consumer_first_chat.py")))
+    inference = helper["InferenceFixture"]().start()
+    root = descriptor.parent
+    inputs = json.loads(descriptor.read_bytes())
+    report.update(passed=False, cases={}, inference="synthetic OpenAI loopback, NOT Gemini/Google")
+    try:
+        write_result(root / "inference-port.json", {"port": inference.server.server_port})
+        deadline = time.monotonic() + 900
+        while not (root / "old-frozen.json").exists():
+            require(time.monotonic() < deadline, "OLD online preparation did not complete")
+            time.sleep(.1)
+        environment = dict(os.environ)
+        environment["UV_OFFLINE"] = "true"
+        run_logged(root, "finish-old", [sys.executable, "-B", "-I", str(Path(__file__).resolve()),
+            "--finish-old", str(descriptor), "--host-namespace", host_namespace,
+            "--output", str(root / "old-finish-result.json")], env=environment, timeout=900)
+        old = json.loads((root / "old-ready.json").read_bytes())
+        cases = (("baseline", "baseline", None), ("candidate", "candidate", None),
+                 ("pause", "baseline", "--pause"), ("remount", "candidate", "--remount"),
+                 ("negative-unknown-executable", "candidate", None),
+                 ("negative-selected-provider", "candidate", None),
+                 ("negative-healthy-sibling", "candidate", None))
+        for case, label, flag in cases:
+            if case == "remount" and not report["cases"].get("pause", {}).get("passed"):
+                report["cases"][case] = {"passed": False, "unrunDependency": "real pause did not settle"}
+                continue
+            payload = Path(inputs["payloads"][label]["payload"])
+            from amplifier_web.consumer_runtime import load_runtime
+            runtime = load_runtime(payload, expected_sha256=inputs["payloads"][label]["sha256"])
+            env = test_environment(Path(old["home"]), Path(old["shared"]))
+            env.update(runtime.environment())
+            if case == "pause":
+                inference.entered.clear()
+                inference.release.clear()
+            before = len(inference.requests)
+            output = root / (case + "-result.json")
+            command = [str(runtime.python), "-B", "-I", str(Path(__file__).resolve()),
+                       "--negative-case" if case.startswith("negative-") else "--worker-case",
+                       str(descriptor), "--label", label, "--output", str(output)]
+            if case.startswith("negative-"):
+                command += ["--negative", case.removeprefix("negative-")]
+            if flag:
+                command.append(flag)
+            with (root / (case + ".log")).open("x") as log:
+                process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                deadline = time.monotonic() + 300
+                try:
+                    while process.poll() is None:
+                        if case == "pause" and inference.entered.is_set() and not (root / "inference-entered.json").exists():
+                            write_result(root / "inference-entered.json", {"case": "pause",
+                                "responses": sum(r["path"].endswith("/responses") for r in inference.requests[before:])})
+                        if case == "pause" and (root / "release-inference").exists():
+                            inference.release.set()
+                        require(time.monotonic() < deadline, "Native worker case timeout")
+                        time.sleep(.05)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=45)
+            result = json.loads(output.read_bytes()) if output.exists() else {"passed": False, "missingResult": True}
+            result.update(exit=process.returncode, requests=inference.requests[before:])
+            report["cases"][case] = result
+        marker = report["cases"]["invalid-marker"] = {"passed": False}
+        try:
+            invalid_marker(descriptor, marker)
+        except Exception as error:
+            marker["errorType"] = type(error).__name__
+        require(marker.get("passed") and all(r.get("passed") and r.get("exit") == 0
+                for k, r in report["cases"].items() if k != "invalid-marker"), "Native cases failed")
+        requests = report["cases"]["candidate"]["requests"]
+        require(sum(r["path"].endswith("/responses") for r in requests) == 1
+                and any(r["path"].endswith("/responses/input_tokens") for r in requests), "Missing real count/response")
+        require(not any(r["method"] == "POST" for name in ("baseline", "remount")
+                        for r in report["cases"][name]["requests"]), "No-input case made a count/generation request")
+        require(not any(r["method"] == "POST" for name, _, _ in cases if name.startswith("negative-")
+                        for r in report["cases"][name]["requests"]), "Negative case made a count/generation request")
+        report["passed"] = True
+    finally:
+        inference.close()
+        report["inferenceClosed"] = True
+
+
+def complete_main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--home", type=Path, required=True)
-    parser.add_argument("--payload", type=Path, required=True)
-    parser.add_argument("--manifest-sha256", required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--controller", type=Path)
+    modes.add_argument("--prepare-old", type=Path)
+    modes.add_argument("--old-dependencies", type=Path)
+    modes.add_argument("--finish-old", type=Path)
+    modes.add_argument("--worker-case", type=Path)
+    modes.add_argument("--negative-case", type=Path)
+    modes.add_argument("--hosted-inputs", type=Path)
+    modes.add_argument("--namespace-preflight", action="store_true")
+    modes.add_argument("--namespace-proof", action="store_true")
+    parser.add_argument("--host-namespace")
+    parser.add_argument("--hosted-root", type=Path)
+    parser.add_argument("--retirement", type=Path)
+    parser.add_argument("--label", choices=("baseline", "candidate"))
+    parser.add_argument("--pause", action="store_true")
+    parser.add_argument("--remount", action="store_true")
+    parser.add_argument("--negative", choices=("unknown-executable", "selected-provider", "healthy-sibling"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    home, payload = args.home.resolve(strict=True), args.payload.resolve(strict=True)
-    os.environ["AMPLIFIER_WEB_HOME"] = str(home)
-    result = {"passed": False}
+    report = {"passed": False}
+    require(not args.output.exists(), "Preserve original native result; do not replay")
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt("Owned native qualifier interrupted")
+    signal.signal(signal.SIGTERM, interrupted)
     try:
-        result.update(asyncio.run(check(home, payload, args.manifest_sha256, result)))
+        if args.namespace_preflight:
+            hosted_only()
+            original = os.readlink("/proc/self/ns/net")
+            environment = {key: value for key, value in os.environ.items()
+                           if key in {"PATH", "HOME", "LANG", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT"}}
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            inner = args.output.with_name("native-namespace-proof.json")
+            command = namespace_command([sys.executable, "-B", "-I", str(Path(__file__).resolve()),
+                "--namespace-proof", "--host-namespace", original, "--output", str(inner)], environment)
+            subprocess.run(command, check=True, timeout=30)
+            report.update(json.loads(inner.read_bytes()))
+            require(report["uid"] == os.getuid(), "Namespace did not return to the ordinary runner UID")
+        elif args.namespace_proof:
+            report.update(namespace_proof(args.host_namespace))
+        elif args.hosted_inputs:
+            require(args.hosted_root is not None and args.retirement is not None, "Missing final-location owners")
+            hosted_inputs(args.hosted_inputs, args.hosted_root, args.retirement, report)
+        elif args.controller:
+            controller(args.controller, args.host_namespace, report)
+        elif args.prepare_old:
+            asyncio.run(prepare_old(args.prepare_old, report))
+        elif args.old_dependencies:
+            asyncio.run(old_dependencies(args.old_dependencies, report))
+        elif args.finish_old:
+            asyncio.run(finish_old(args.finish_old, args.host_namespace, report))
+        elif args.negative_case:
+            asyncio.run(negative_case(args.negative_case, args.negative, report))
+        else:
+            asyncio.run(worker_case(args.worker_case, args.label, report, pause=args.pause, remount=args.remount))
     except BaseException as error:
-        result["errorType"] = type(error).__name__
-        result["failureChain"] = failure_chain(error)
+        report.update(passed=False, errorType=type(error).__name__, failureChain=failure_chain(error))
         raise
     finally:
-        args.output.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
+        write_result(args.output, report)
 
 
 if __name__ == "__main__":
-    main()
+    complete_main()

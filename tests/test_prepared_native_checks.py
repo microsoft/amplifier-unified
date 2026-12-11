@@ -64,14 +64,121 @@ def test_isolation_candidate_is_stamped_once_and_copied_with_its_original_hash()
     assert driver.index("'stage-source'") < driver.index("run(['uv', 'build'")
     assert "hashlib.sha256(copied.read_bytes()).hexdigest() == digest" in driver
     probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
-    assert "selected['revision'] == contract['source']['sourceHead']" in probe
+    assert "selected['candidate'] == contract['source']['sourceHead']" in probe
     assert "archive.read(member) == (ROOT / member).read_bytes()" in probe
-    assert "runtime_input = public_manifest['composition']['runtimeInputSha256']" in probe
-    assert "expected_runtime_inputs=runtime_input" in probe
-    assert "consumer_updates.stage_candidate" in probe and "run=run" not in probe
+    assert "assert 'composition' not in manifest" in probe
+    assert "from package_consumer_host import build" in probe
+    assert "from package_consumer_archive import seal" in probe
+    assert "sandbox_engine_prefix=engines['prefix']" in probe
+    assert "sandbox_engine_receipt=engines['receipt']" in probe
+    assert "validate_bundle(engines['reference'], expected_sha256=engines['sha256'])" in probe
+    assert "def compose_candidates(" not in probe and "def legacy_composed_main(" not in probe
+    assert "'--frozen'" in probe and "'actual-collector-graph.json'" in probe
+    native = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    assert "consumer_updates.stage_candidate" in native and "run=run" not in native
     assert "monkeypatch" not in probe
     assert not any(isinstance(node, ast.Attribute) and node.attr == 'prefix'
                    and isinstance(node.ctx, ast.Store) for node in ast.walk(ast.parse(probe)))
+
+
+def test_complete_zip_authored_inputs_do_not_contain_self_referential_candidate():
+    import re
+    from packaging.requirements import Requirement
+    from collect_consumer_inputs import validate_overrides, source_parts
+    path = ROOT / 'tests/fixtures/runtime_isolation_inputs.json'
+    value = json.loads(path.read_bytes())
+    assert set(value) == {'schema', 'baseline', 'sources', 'packages', 'bootstrap', 'engines'}
+    assert value['schema'] == 1
+    assert value['baseline'] == 'd8d8f638b4b6443d276f34a8b9563c4cdfb62937'
+    rows = validate_overrides(value['sources'])
+    assert rows['git+https://github.com/microsoft/amplifier-module-provider-gemini@main']['revision'] == (
+        '8aa7e5abd87d075f45b47e9a87f1c5de123765eb')
+    for name, raw in value['packages'].items():
+        requirement = Requirement(raw)
+        assert requirement.name == name
+        if requirement.url:
+            assert re.fullmatch('[a-f0-9]{40}', source_parts(requirement.url)[2])
+        else:
+            assert re.fullmatch(r'==[A-Za-z0-9.+]+', str(requirement.specifier))
+    assert 'amplifier-module-provider-copilot' not in value['packages']
+    assert 'amplifier-module-provider-github-copilot' in value['packages']
+    assert not any(name in rows for name in (
+        'git+https://github.com/microsoft/amplifier-module-provider-ollama@main',
+        'git+https://github.com/microsoft/amplifier-module-provider-vllm@main',
+        'git+https://github.com/microsoft/amplifier-module-provider-chat-completions@main'))
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "contract = source / 'tests/fixtures/runtime_isolation_inputs.json'" in driver
+    assert 'RUNTIME_ISOLATION_INPUTS' not in driver
+
+
+def test_complete_zip_engine_reuse_keeps_original_selection_and_producer_receipt():
+    import hashlib
+    from amplifier_web.consumer_composition import validate_recipe
+    value = json.loads((ROOT / 'tests/fixtures/runtime_isolation_inputs.json').read_bytes())['engines']
+    recipe = validate_recipe(value['recipe'], target='linux-x86_64')
+    assert recipe['sequence'] == 71 and recipe['schemaVersion'] == 2
+    assert recipe['manifest']['sha256'] == '4cf630e32e08ae9e69bab40314f9e2506d028eb78bcb0729c4897a65a3071f8a'
+    assert value['selectionSha256'] == hashlib.sha256((ROOT / 'components/sandbox-engines.source.json').read_bytes()).hexdigest()
+    assert value['receipt'] == {'sha256': '8f9d0586db6b6e8299690bd7e39778c76c1e532d446804159c306631d5e89350',
+                                'size': 44327}
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
+    assert 'build_sandbox_engines.py' not in probe  # No needless fresh engine build.
+    assert "assert 'composition' in manifest" in probe  # Reference remains composed.
+
+
+def test_complete_zip_native_requires_real_qualification_and_namespace():
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    assert 'await freeze(updater, old, project' in probe
+    assert 'await updater.validate(receipt, old)' in probe
+    assert probe.count('app.update_manager = UpdateManager(app)') == 2
+    assert 'allow_prepare=False' in probe
+    assert 'consumer_linux_network.py' in probe
+    assert 'await manager.control(session["id"], "execution.pause"' in probe
+    assert 'await manager.control(session["id"], "execution.release"' in probe
+    assert 'inference.entered.is_set()' in probe
+    assert 'saved["envelope"]["generation"]["id"] == generation_id' in probe
+    assert 'report["sendAck"].get("inputId") == input_id' in probe
+    assert 'Negative failed before intended worker preparation' in probe
+    assert 'Unknown executable failed for another reason' in probe
+    assert 'Selected provider failed for another reason' in probe
+    assert 'def native_start(' not in probe and 'retained fixture lock' not in probe
+    # Preserve the maintained independently-tested provenance oracle.
+    assert 'def verify_provider_provenance(' in probe and 'def provenance_summary(' in probe
+
+
+def test_complete_zip_baseline_uses_exact_source_and_its_own_observed_graph():
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert "'fetch', '--depth=1', 'https://github.com/microsoft/amplifier-unified'" in driver
+    assert "git(baseline_source, 'rev-parse', 'HEAD') == authored['baseline']" in driver
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
+    assert "capture_collector(baseline, python, 'baseline-collector-graph')" in probe
+    assert "shutil.copyfile(collector_project_path / 'uv.lock', folder / 'runtime-seed.lock')" in probe
+    assert "'sharedSeedSha256': digest(shared_seed)" in probe
+    assert "'closure/consumer-inputs.json'" in probe and "'inputs/uv.lock'" in probe
+    assert 'test_four_included_sources_have_their_installed_commits_and_no_missing_environment' in probe
+
+
+def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
+    probe = (ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py').read_text()
+    native = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
+    test = (ROOT / 'tests/test_runtime_isolation_dtu_native.py').read_text()
+    shared = (ROOT / 'tests/test_gemini_media_dtu_native.py').read_text()
+    driver = (ROOT / 'scripts/fresh_cleanup_native_checks.py').read_text()
+    assert 'stage_candidate' not in probe and 'unshare' not in probe
+    assert "'containsQualifiedHome': False" in probe and "def export_portable(" in probe
+    assert test.index("assert retired['cleanupComplete']") < test.index("--hosted-inputs")
+    assert "require_absent(retired['dependencyAfter'])" in test
+    assert 'portable_handoff=False' in shared  # Existing Gemini behavior is default.
+    assert 'if not portable_handoff:' in shared
+    assert '"sudo", "-n", "unshare", "--net"' in native
+    assert '"setpriv", "--reuid", str(os.getuid())' in native
+    assert '"--init-groups", "--no-new-privs"' in native
+    assert '"--map-current-user"' not in native
+    assert driver.index("'--namespace-preflight'") < driver.index("candidate = application_inputs(")
+    assert 'Original DTU has not fully retired' in native
+    assert 'def retention_budget(' in probe and "'limitBytes': 4 * 1024**3" in probe
+    workflow = (ROOT / '.github/workflows/python-checks.yml').read_text()
+    assert "inputs.suite == 'runtime-isolation-native' && 90 || 50" in workflow
 
 
 def test_checkout_gate_uses_actual_bytes_and_distinct_evidence(monkeypatch):

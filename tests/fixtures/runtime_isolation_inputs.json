@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "baseline": "d8d8f638b4b6443d276f34a8b9563c4cdfb62937",
+  "bootstrap": ["pip==26.3"],
+  "packages": {
+    "amplifier-core": "amplifier-core==2.0.2",
+    "google-genai": "google-genai==2.34.0",
+    "microsoft-copilot-sdk": "microsoft-copilot-sdk==2.0.6",
+    "amplifier-foundation": "amplifier-foundation @ git+https://github.com/microsoft/amplifier-foundation@471378ae5c49fe67e2d7422456e656e9acd5f954",
+    "amplifier-module-tool-delegate": "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@471378ae5c49fe67e2d7422456e656e9acd5f954#subdirectory=modules/tool-delegate",
+    "amplifier-module-loop-streaming": "amplifier-module-loop-streaming @ git+https://github.com/microsoft/amplifier-module-loop-streaming@0dcf2d172c09e549e8d3cae4e71801f3ff0cd3e4",
+    "amplifier-module-loop-live": "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@f4667005efb8a647c2e2de1dcc7e482f6af0d8fd",
+    "amplifier-module-context-managed": "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8dd863ef73b1687717c8e0bd69e66a3acb40982a#subdirectory=modules/context-managed",
+    "amplifier-module-provider-gemini": "amplifier-module-provider-gemini @ git+https://github.com/microsoft/amplifier-module-provider-gemini@8aa7e5abd87d075f45b47e9a87f1c5de123765eb",
+    "amplifier-module-provider-openai": "amplifier-module-provider-openai @ git+https://github.com/microsoft/amplifier-module-provider-openai@59ac059279788569160b6ef0972e54cd385c0b4a",
+    "amplifier-module-provider-github-copilot": "amplifier-module-provider-github-copilot @ git+https://github.com/microsoft/amplifier-module-provider-github-copilot@7dd2ad858c4d5aab1edcef23f5f0adf1d97b692c",
+    "amplifier-bundle-context-intelligence": "amplifier-bundle-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@acf30139e1869f83854e619ad3625bf31b22df5b",
+    "amplifier-module-hook-context-intelligence": "amplifier-module-hook-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@acf30139e1869f83854e619ad3625bf31b22df5b#subdirectory=modules/hook-context-intelligence",
+    "amplifier-module-tool-context-intelligence-transcript": "amplifier-module-tool-context-intelligence-transcript @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@acf30139e1869f83854e619ad3625bf31b22df5b#subdirectory=modules/tool-context-intelligence-transcript",
+    "amplifier-module-tool-context-intelligence-set-filters": "amplifier-module-tool-context-intelligence-set-filters @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@acf30139e1869f83854e619ad3625bf31b22df5b#subdirectory=modules/tool-context-intelligence-set-filters",
+    "amplifier-module-tool-skills": "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@5f05f98c60b5a1b3d17b7f6038014ab4df858c77#subdirectory=modules/tool-skills"
+  },
+  "sources": [
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-work@main", "revision": "d4315cd73d1ba246fa847de0505137bce5d53368", "reason": "Finite Work closure inspected by the source-closure owner; preserve the full Work composition."},
+    {"uri": "git+https://github.com/microsoft/amplifier-foundation@main", "revision": "471378ae5c49fe67e2d7422456e656e9acd5f954", "reason": "Work resource and tool-delegate source, matching the original 486375 native graph rather than the dev tool-delegate lock."},
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-context-managed@main", "revision": "8dd863ef73b1687717c8e0bd69e66a3acb40982a", "reason": "Work-authored context behavior at the reviewed Context input."},
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-skills@main", "revision": "5f05f98c60b5a1b3d17b7f6038014ab4df858c77", "reason": "Work resource and tool-skills source, matching the original 486375 native graph, not the older dev module lock."},
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main", "revision": "acf30139e1869f83854e619ad3625bf31b22df5b", "reason": "Actual original 486375 native host-injected CI hook/resource graph; differs from dev a80."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-loop-live@main", "revision": "f4667005efb8a647c2e2de1dcc7e482f6af0d8fd", "reason": "Work-authored selector; host still selects the installed loop through its ordinary owner."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-tool-filesystem@main", "revision": "29ab75b32a5a7c066bb366f43d2c0353a87e814b", "reason": "Work-authored filesystem source, exact root lock input."},
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-filesystem@main", "revision": "515599f0d0763a946aa96ed1d0110db723f5c386", "reason": "Work-authored patch behavior, exact root lock package source."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-tool-search@main", "revision": "ccd11795f6bb47853cfd1761b126f3b40d95a517", "reason": "Work-authored search source, exact root lock input."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-tool-bash@main", "revision": "3ca72d04386d2035a4a0f163f1421fa39be8e02e", "reason": "Work-authored shell source, exact root lock input."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-tool-exec@main", "revision": "f267548ccd1b38a236a46afb96252bb6dd474dcd", "reason": "Work-authored execution source, exact root lock input; not the older original native source."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-tool-web@main", "revision": "2a58cf71f6f941f5b5ef28d59564f5d47af5f294", "reason": "Work-authored web source, exact root lock input."},
+    {"uri": "git+https://github.com/microsoft/amplifier-bundle-imagegen@main", "revision": "8acd3773102b77378c0d46da53a901f8297a38fc", "reason": "Work skills-only resource include; not a request to generate images."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-gemini@main", "revision": "8aa7e5abd87d075f45b47e9a87f1c5de123765eb", "reason": "Reviewed NEW Gemini input; OLD generation separately binds 7e4ff without changing this receipt."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-openai@main", "revision": "59ac059279788569160b6ef0972e54cd385c0b4a", "reason": "Unchanged OpenAI source for local synthetic count/response, not live Google proof."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-github-copilot@main", "revision": "7dd2ad858c4d5aab1edcef23f5f0adf1d97b692c", "reason": "Canonical runtime dependency and catalog alias, exact original 486375 native graph, SDK 2.0.6."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-anthropic@main", "revision": "da3497908b220548550e8006696c3b64506b2977", "reason": "Installed-provider catalog alias; exact root lock, no provider request."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@main", "revision": "fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b", "reason": "Installed-provider catalog alias; exact root lock, no provider request."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-azure-openai@main", "revision": "dc47ad450da8395daf8a7909fb43c0db24ac7740", "reason": "Installed-provider catalog alias; exact root lock, not the older original native source."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-jev@main", "revision": "bb4f809e41d64fb56dfb27d216713d3b92ee3dd5", "reason": "Installed-provider catalog alias; exact root lock, no provider request."},
+    {"uri": "git+https://github.com/microsoft/amplifier-module-provider-local-decisions@main", "revision": "dea52898f10736c35d5bc3e3723a3d7eda3ac54a", "reason": "Installed-provider catalog alias; exact root lock, no provider request."}
+  ],
+  "engines": {
+    "selectionSha256": "8bb63545b596fbe0eef9a7e4660ddd4c333fddc091e1fe536608f4b1790310e3",
+    "receipt": {"sha256": "8f9d0586db6b6e8299690bd7e39778c76c1e532d446804159c306631d5e89350", "size": 44327},
+    "recipe": {
+      "schemaVersion": 2,
+      "kind": "amplifier-release",
+      "version": "0.142.24",
+      "revision": "e4f8eb642745e54dbf10276778a27a17633bd33d",
+      "sequence": 71,
+      "target": "linux-x86_64",
+      "application": {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier-application-0.142.24.zip", "sha256": "d703de0c8a0971bb988b7c24284ad574770a8ff934807088a2c833758992d914", "size": 11580538},
+      "runtime": {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier-runtime-0.142.22-linux-x86_64.zip", "sha256": "34a55c09c7c0d3a17bf43806691073856e82b1bc5431e5b2c142c89bd17611f3", "size": 713374452},
+      "manifest": {"url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier-unified-0.142.24-linux-x86_64.manifest.json", "sha256": "4cf630e32e08ae9e69bab40314f9e2506d028eb78bcb0729c4897a65a3071f8a", "size": 6112014}
+    }
+  }
+}

@@ -55,6 +55,33 @@ def verify_cases(code, xml, suite):
     return len(cases)
 
 
+def application_inputs(source, output, revision, label):
+    """Build/stamp each real app once; never reconstruct an app from wheel files."""
+    version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
+    assert git(source, 'rev-parse', 'HEAD') == revision
+    assert not git(source, 'status', '--porcelain', '--untracked-files=no')
+    run([sys.executable, 'scripts/release.py', 'stage-source', '--version', version,
+         '--repository', 'microsoft/amplifier-unified', '--revision', revision], cwd=source)
+    run(['uv', 'build', '--wheel', '--out-dir', str(output)], cwd=source)
+    wheel, = output.glob('*.whl')
+    # The common app ZIP is an input of the collector even though this test's
+    # final host build deliberately does NOT request composition.
+    code = ('import sys;from pathlib import Path;'
+            'from amplifier_web.consumer_composition import package_application,verify_application;'
+            'w,z=map(Path,sys.argv[1:3]);v,r=sys.argv[3:];'
+            'package_application(w,z,version=v,revision=r);'
+            'verify_application(w,z,version=v,revision=r)')
+    common = output / f'amplifier-application-{version}.zip'
+    run([str(source / '.venv/bin/python'), '-B', '-I', '-c', code,
+         str(wheel), str(common), version, revision], cwd=output)
+    def artifact(path):
+        return {'name': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                'size': path.stat().st_size}
+    return {'label': label, 'revision': revision, 'tree': git(source, 'rev-parse', 'HEAD^{tree}'),
+            'version': version, 'wheel': artifact(wheel), 'application': artifact(common),
+            'published': False}
+
+
 def main():
     suite = os.environ['CHECK_SUITE']
     filename, _ = SUITES[suite]
@@ -90,17 +117,35 @@ def main():
         record(output / 'independent-daemon.json', {'engineId': daemon,
             'runnerName': os.environ.get('RUNNER_NAME'), 'runnerEnvironment': os.environ.get('RUNNER_ENVIRONMENT')})
         assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+        if suite == 'runtime-isolation-native':
+            # Positively qualify the selected child-only hosted namespace before
+            # wheel builds, DTU setup or large public-runtime acquisition.
+            run([sys.executable, '-B', '-I', str(source / 'tests/fixtures/runtime_isolation_packaged.py'),
+                 '--namespace-preflight', '--output', str(root / 'native-namespace-preflight.json')], timeout=45)
         run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=source)
     # The selected app's lock owns its dependencies. No development/provider extras.
     run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=source, timeout=900)
     dist = output / 'dist'
     if suite == 'runtime-isolation-native':
-        # Real candidate provenance through the normal source owner. This is
-        # neither a version change nor a claim that the candidate is published.
-        version = tomllib.loads((source / 'pyproject.toml').read_text())['project']['version']
-        run([sys.executable, 'scripts/release.py', 'stage-source', '--version', version,
-             '--repository', 'microsoft/amplifier-unified', '--revision', selected['candidate']], cwd=source)
-    run(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=source)
+        # Require the reviewed input contract BEFORE either app build. No
+        # default moving closure, guessed tool wheel, or hidden old home.
+        contract = source / 'tests/fixtures/runtime_isolation_inputs.json'
+        authored = json.loads(contract.read_bytes())
+        assert authored['schema'] == 1 and authored['baseline'] == 'd8d8f638b4b6443d276f34a8b9563c4cdfb62937'
+        assert 'candidate' not in authored, 'Candidate HEAD is bound by this outer owner, never a self-referential fixture'
+        candidate = application_inputs(source, dist, selected['candidate'], 'candidate')
+        baseline_source = root / 'baseline-source'
+        # Separate owned checkout: never change candidate HEAD or working files.
+        run(['git', 'init', '--quiet', str(baseline_source)])
+        run(['git', 'fetch', '--depth=1', 'https://github.com/microsoft/amplifier-unified',
+             authored['baseline']], cwd=baseline_source)
+        run(['git', 'checkout', '--detach', 'FETCH_HEAD'], cwd=baseline_source)
+        assert git(baseline_source, 'rev-parse', 'HEAD') == authored['baseline']
+        run([sys.executable, 'scripts/web_client_build.py', 'prepare'], cwd=baseline_source)
+        run(['uv', 'sync', '--locked', '--no-dev', '--no-editable'], cwd=baseline_source, timeout=900)
+        baseline = application_inputs(baseline_source, output / 'baseline-dist', authored['baseline'], 'baseline')
+    else:
+        run(['uv', 'build', '--wheel', '--out-dir', str(dist)], cwd=source)
     wheel, = dist.glob('*.whl')
     if suite == 'runtime-isolation-native':
         # Ordinary copied-source snapshots include explicit untracked inputs.
@@ -108,14 +153,20 @@ def main():
         inputs = source / 'native-test-inputs'
         assert not inputs.exists()
         inputs.mkdir()
-        copied = inputs / wheel.name
-        shutil.copyfile(wheel, copied)
-        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-        assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
-        record(inputs / 'candidate.json', {'revision': selected['candidate'],
-            'tree': selected['candidateTree'], 'version': version,
-            'wheel': {'name': wheel.name, 'sha256': digest, 'size': wheel.stat().st_size},
-            'published': False})
+        for label, document, origin in (('candidate', candidate, dist),
+                                        ('baseline', baseline, output / 'baseline-dist')):
+            destination = inputs / label
+            destination.mkdir()
+            for key in ('wheel', 'application'):
+                artifact = document[key]
+                copied = destination / artifact['name']
+                shutil.copyfile(origin / artifact['name'], copied)
+                digest = artifact['sha256']
+                assert hashlib.sha256(copied.read_bytes()).hexdigest() == digest
+            record(destination / 'application.json', document)
+        shutil.copyfile(contract, inputs / 'authored.json')
+        record(inputs / 'transfer.json', {'authoredSha256': hashlib.sha256(contract.read_bytes()).hexdigest(),
+            'candidate': candidate, 'baseline': baseline})
     packages = subprocess.check_output(['uv', 'pip', 'freeze', '--python', str(source / '.venv/bin/python')], text=True)
     requirements = output / 'requirements.txt'
     requirements.write_text('\n'.join(p for p in packages.splitlines() if not p.startswith(('#', '-e ', 'amplifier-unified'))) + '\n')
@@ -164,7 +215,8 @@ print(json.dumps({'prefix':sys.prefix,'wheelSha256':hashlib.sha256(wheel.read_by
         result = subprocess.run([str(python), '-I', '-c', bootstrap, str(harness), '-p', 'pytest_asyncio.plugin',
             '-c', '/dev/null', '--rootdir=' + str(harness), '-p', 'no:cacheprovider',
             '-o', 'asyncio_mode=auto', '-v', '-s', '--tb=short', filename,
-            '--junitxml=' + str(output / 'junit.xml')], cwd=harness, env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=2100)
+            '--junitxml=' + str(output / 'junit.xml')], cwd=harness, env=env, stdout=stream, stderr=subprocess.STDOUT,
+            timeout=4200 if suite == 'runtime-isolation-native' else 2100)
     count = verify_cases(result.returncode, (output / 'junit.xml').read_bytes(), suite)
     record(output / 'result.json', {**selected, 'native': 'passed', 'passed': True, 'cases': count, 'returncode': result.returncode})
 

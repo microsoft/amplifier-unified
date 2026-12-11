@@ -1139,7 +1139,10 @@ jobs:
   prepared-runtime-native:
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.core_wheels && (inputs.suite == 'prepared-runtime-native' || inputs.suite == 'gemini-media-native' || inputs.suite == 'runtime-isolation-native') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # Complete-ZIP qualification is sequential: <=30m DTU execute, verified
+    # teardown, <=30m hosted native proof, plus build/setup/export allowance.
+    # Other native suites retain their original budget.
+    timeout-minutes: ${{ inputs.suite == 'runtime-isolation-native' && 90 || 50 }}
     permissions:
       contents: read
     env:
