@@ -343,7 +343,7 @@ async def exercise(root, wheel, report):
     report['stage'] = 'uv-owner'
     target = await app_updates.installed_target()
     assert Path(target[2]).parent.parent == Path(sys.prefix)
-    assert Path(target[1]) == root / 'bin/amplifier-unified.exe'
+    assert Path(target[1]) == root / 'bin/amplifier.exe'
     passed('actualUvToolOwner')
     home = root / 'app'
     config = load_server_config(home, overrides={'bind': ['127.0.0.1'], 'port': 8941})

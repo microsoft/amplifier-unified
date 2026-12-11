@@ -531,12 +531,12 @@ def test_a_request_that_is_not_from_this_computer_reads_no_file(host, monkeypatc
 
 def test_the_texts_name_no_command_on_windows_and_other_systems_keep_theirs(host, monkeypatch):
     for text in (entry.START_MENU, entry.ON_THE_PC):
-        assert "amplifier-unified" not in text and "\\" not in text
+        assert "amplifier open" not in text and "\\" not in text
         assert "launcher" not in text and "candidate" not in text and "host" not in text
     from_setup(host, monkeypatch)
     monkeypatch.setattr(entry, "is_windows", lambda: False)
-    # macOS and Linux have no Start-menu entry; their text is the earlier one.
-    assert step(host) == "To open Amplifier, run this: amplifier-unified open."
+    # macOS and Linux have no Start-menu entry; their text names the installed command.
+    assert step(host) == "To open Amplifier, run this: amplifier open."
 
 
 def test_the_password_form_on_windows_gives_the_same_next_step(host, monkeypatch):
@@ -627,9 +627,9 @@ def test_the_host_reads_the_real_start_menu_record(home):
     assert now() == entry.ON_THE_PC
 
 
-# What `amplifier-unified open` says when it cannot open the browser.
+# What `amplifier open` says when it cannot open the browser.
 
-@pytest.mark.parametrize("windows,again", [(True, ""), (False, " To open Amplifier, run this: amplifier-unified open.")])
+@pytest.mark.parametrize("windows,again", [(True, ""), (False, " To open Amplifier, run this: amplifier open.")])
 def test_a_browser_that_does_not_open_gets_the_cause_and_on_windows_no_command(tmp_path, monkeypatch, windows, again):
     from argparse import Namespace
     from amplifier_web import cli, update_readiness
@@ -652,7 +652,7 @@ def test_a_browser_that_does_not_open_gets_the_cause_and_on_windows_no_command(t
     assert str(failed.value) == "Could not open the browser." + again
 
 
-@pytest.mark.parametrize("windows,again", [(True, ""), (False, " To open Amplifier, run this: amplifier-unified open.")])
+@pytest.mark.parametrize("windows,again", [(True, ""), (False, " To open Amplifier, run this: amplifier open.")])
 def test_an_open_command_that_cannot_start_names_no_command_on_windows(home, monkeypatch, windows, again):
     from amplifier_web import application_generations, deployment, host_dependencies
     monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)
@@ -732,7 +732,7 @@ def test_open_says_what_it_knows_and_never_names_itself(home, monkeypatch, answe
     owner_request(home, monkeypatch, answer)
     text = said(entry.owner_browser_url(home, {}))
     assert text == message
-    assert "amplifier-unified open" not in text and "Start menu" not in text and TOKEN not in text
+    assert "amplifier open" not in text and "Start menu" not in text and TOKEN not in text
 
 
 def test_open_with_no_host_of_its_version_says_so(home, monkeypatch):
@@ -740,7 +740,7 @@ def test_open_with_no_host_of_its_version_says_so(home, monkeypatch):
     text = said(entry.owner_browser_url(home, {}))
     assert text == ("No Amplifier of this version and this data folder answered on this PC. "
                     "Make sure that Amplifier is running. If it is updating, wait one minute. Then try again.")
-    assert "amplifier-unified open" not in text and "Start menu" not in text
+    assert "amplifier open" not in text and "Start menu" not in text
 
 
 def test_a_wrong_owner_credential_file_gives_its_cause_and_no_step(home, monkeypatch):
@@ -824,7 +824,7 @@ def test_remote_address_gets_the_password_page_and_the_local_page_is_unchanged(h
     assert "did not work" not in call(host, "/login?error=1", method="GET", at=REMOTE, origin=None).text
     # The link of the owner's page to the guide has its target.
     guide = (Path(__file__).resolve().parents[1] / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
-    assert "\n## Windows host: reach Unified from another device\n" in guide
+    assert "\n## Windows host: reach Amplifier from another device\n" in guide
     assert entry.GUIDE.endswith("/docs/DEPLOYMENT.md#windows-host-reach-unified-from-another-device")
     # The host boundary reads "localhost." as this computer; so does the page.
     for at in ("https://localhost.:8941", "https://LOCALHOST:8941"):
@@ -968,7 +968,7 @@ def test_owner_request_never_repeats_a_refused_or_unconfirmed_request(home, monk
     with pytest.raises(entry.BrowserEntryUnavailable) as error:
         asyncio.run(entry.owner_browser_url(home, {}))
     assert calls == ["get", "post"]                         # The second local address is not asked after a refusal.
-    assert str(error.value) == message and "amplifier-unified" not in message and TOKEN not in message
+    assert str(error.value) == message and "amplifier open" not in message and TOKEN not in message
 
 
 def test_host_serves_the_password_endpoint_and_no_code_endpoint():

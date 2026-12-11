@@ -10,10 +10,10 @@ from amplifier_web import installation_health as health
 
 
 PASSWORD = "An Amplifier password is set."
-NO_PASSWORD = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier-unified open. "
-               "To set a password, run: amplifier-unified browsers password.")
+NO_PASSWORD = ("No Amplifier password is set. Open Amplifier on this PC with: amplifier open. "
+               "To set a password, run: amplifier browsers password.")
 UNREADABLE = ("Amplifier could not read the saved sign-in record. "
-              "Run: amplifier-unified browsers sign-out. Then run: amplifier-unified browsers password. "
+              "Run: amplifier browsers sign-out. Then run: amplifier browsers password. "
               "If a step fails, ask for help with this report.")
 
 
@@ -487,7 +487,7 @@ def test_other_command_json_keeps_main_bytes_and_caller_policy(tmp_path, monkeyp
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("pam_ready", [True, False])
-def test_posix_doctor_rows_output_and_exit_are_unchanged(doctor_home, monkeypatch, capsys, platform, pam_ready):
+def test_posix_doctor_keeps_checks_and_directs_installer_repair(doctor_home, monkeypatch, capsys, platform, pam_ready):
     from amplifier_web import application_generations, auth, cli, host_dependencies
     import builtins
     home, _ = doctor_home
@@ -507,13 +507,14 @@ def test_posix_doctor_rows_output_and_exit_are_unchanged(doctor_home, monkeypatc
     assert [row["message"] for row in value["checks"]] == [
         "Setup helper is available", "Component download support is available", "Settings are valid",
         ("Sign-in support is available" if pam_ready else
-         "Sign-in support needs repair. Try amplifier-unified reset."), "Secure connection is configured"]
+         "Sign-in support needs repair. Run the Amplifier installer again using this account."),
+        "Secure connection is configured"]
     health.display(value)
     assert capsys.readouterr().out == (
         "Amplifier · Installation check\n✓ Setup helper is available\n"
         "✓ Component download support is available\n✓ Settings are valid\n"
         + ("✓ Sign-in support is available\n" if pam_ready else
-           "• Sign-in support needs repair. Try amplifier-unified reset.\n")
+           "• Sign-in support needs repair. Run the Amplifier installer again using this account.\n")
         + "✓ Secure connection is configured\n")
     monkeypatch.setattr(application_generations, "delegate", lambda: None)
     monkeypatch.setattr(host_dependencies, "prepare_environment", lambda: None)

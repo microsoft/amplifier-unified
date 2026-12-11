@@ -5,7 +5,7 @@
    **Run as administrator**, WSL, Python or Git.
 3. Approve the local certificate prompt if shown, then connect an AI account.
 
-Later, open **Amplifier Unified** from the Start menu.
+Later, open **Amplifier** from the Start menu.
 
 ## Windows or Edge holds the download
 
@@ -21,7 +21,7 @@ your chats and settings stay in place.
 
 ## Uninstalling
 
-Open **Settings → Apps → Installed apps**, find **Amplifier Unified (unsigned preview)**, and choose
+Open **Settings → Apps → Installed apps**, find **Amplifier**, and choose
 **Uninstall**. Keep your chats and settings unless you intend to delete them.
 
 [Other computers](INSTALL.md) · [Advanced Windows details](design/native-windows-installation.md)

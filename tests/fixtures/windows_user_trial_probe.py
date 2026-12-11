@@ -577,7 +577,7 @@ def candidate_members(archive, dist):
     scripts.read_string(archive.read(info + "/entry_points.txt").decode("utf-8"))
     assert scripts.sections() == ["console_scripts"]
     assert dict(scripts["console_scripts"]) == {
-        "amplifier-unified": "amplifier_web.cli:main",
+        "amplifier": "amplifier_web.cli:main",
         "amplifier-unified-status": "amplifier_web.status_protocol.cli:main"}
     script_root = Path(sysconfig.get_path("scripts")).resolve()
     assert script_root.is_relative_to(Path(sys.prefix).resolve())

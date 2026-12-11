@@ -97,17 +97,17 @@ Linux, including WSL. Installed removal/reinstall acceptance is still pending;
 this is not a claim that every published installer offers these commands. An
 older script installation without a consumer binding is refused.
 
-Use the installed `amplifier-unified` command under the account that installed it,
+Use the installed `amplifier` command under the account that installed it,
 without `sudo`. Review the exact paths first:
 
 ```sh
-amplifier-unified uninstall --plan --json
+amplifier uninstall --plan --json
 ```
 
 To remove this account's host program and service while keeping data, run:
 
 ```sh
-amplifier-unified uninstall
+amplifier uninstall
 ```
 
 Confirm when asked. For a custom data folder, put `--data-dir /path/to/your/data`
@@ -118,7 +118,7 @@ If you also want to delete the listed local app database and session settings,
 use this alternative **instead of** the command above:
 
 ```sh
-amplifier-unified uninstall --delete-data
+amplifier uninstall --delete-data
 ```
 
 Review its paths and separate confirmation. This is not deletion of all Amplifier

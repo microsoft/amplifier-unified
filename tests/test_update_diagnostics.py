@@ -182,6 +182,7 @@ async def test_candidate_install_failure_cannot_replace_host_or_become_generic(t
     service=AppService(tmp_path,Runtime(),workspace=tmp_path)
     manager=UpdateManager(service);service.update_manager=manager
     service.state['updates']['application']={'status':'update','revision':'a'*40,'latest':'99.0.0'}
+    service.state['updates']['appAvailable']=True
     monkeypatch.setattr(app_updates.shutil,'which',lambda name:'/fixture/tool')
     async def command(*args,**kwargs):raise CommandFailure({'exitCode':2,'durationMs':1,'stdoutBytes':0,'stderrBytes':7})
     monkeypatch.setattr(app_updates,'process',command)

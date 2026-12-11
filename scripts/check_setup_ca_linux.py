@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 
 
-DEST = Path('/usr/local/share/ca-certificates/amplifier-unified-ca.crt')
+DEST = Path('/usr/local/share/ca-certificates/amplifier-ca.crt')
 BUNDLE = '/etc/ssl/certs/ca-certificates.crt'
 
 
@@ -180,7 +180,7 @@ def main():
         root.chmod(0o755)
         downloads = root / 'Downloads'
         downloads.mkdir(mode=0o755)
-        ca = downloads / 'amplifier-unified-ca (1).crt'
+        ca = downloads / 'amplifier-ca (1).crt'
         wrong = root / 'wrong.crt'
         for cert, key in ((ca, root / 'ca.key'), (wrong, root / 'wrong.key')):
             run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',

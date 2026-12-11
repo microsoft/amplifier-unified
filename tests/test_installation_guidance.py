@@ -206,8 +206,8 @@ class InstallationGuidanceTests(unittest.TestCase):
         self.assertIn("usual computer account", reset)
         self.assertRegex(reset, r"WSL.*same Ubuntu distribution")
         self.assertIn("amplifier-setup", reset)
-        self.assertIn("amplifier-unified reset", reset)
-        self.assertLess(reset.index("INSTALL.md#downloads"), reset.index("amplifier-unified reset"))
+        self.assertIn("amplifier reset", reset)
+        self.assertLess(reset.index("INSTALL.md#downloads"), reset.index("amplifier reset"))
         self.assertIn("Settings → Updates", section)
 
 
