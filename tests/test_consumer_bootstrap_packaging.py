@@ -1599,7 +1599,7 @@ def recomposition_inputs(tmp_path, monkeypatch):
     case = SimpleNamespace(fixture=fixture, folder=original_root, original=original, inputs=inputs,
         candidate=candidate, candidate_path=candidate_path, inputs_path=inputs_path, runtime=runtime,
         checkout=checkout, repository=checkout, source=source, head=source, dirty='', work=tmp_path / 'recomposed',
-        evidence=tmp_path / 'evidence', bind=bind, calls=[], git_reads=[], requires=('worker==2.0.0',))
+        evidence=tmp_path / 'evidence', bind=bind, calls=[], environments=[], git_reads=[], requires=('worker==2.0.0',))
     def git(command, *, cwd, text):
         assert Path(cwd) == checkout and text is True
         case.git_reads.append(command)
@@ -1620,6 +1620,7 @@ def recomposition_inputs(tmp_path, monkeypatch):
         assert not {'GH_TOKEN', 'GITHUB_TOKEN'} & kwargs['env'].keys()
         assert kwargs['env']['UV_OFFLINE'] == '1' and kwargs['env']['UV_PYTHON_DOWNLOADS'] == 'never'
         command = list(map(str, command)); case.calls.append(command)
+        case.environments.append(dict(kwargs['env']))
         def option(name):
             return command[command.index('--' + name) + 1]
         if command[0] == '/existing/uv':
@@ -1631,19 +1632,19 @@ def recomposition_inputs(tmp_path, monkeypatch):
             (distribution / 'SHA256SUMS').write_text('Synthetic build receipt.\n')
             value = {'built': True}
         else:
-            assert command[:3] == [sys.executable, '-I', '-B']
-            script = Path(command[3]); assert script.parent == checkout / 'scripts'
+            assert command[:5] == [sys.executable, '-I', '-X', 'utf8', '-B']
+            script = Path(command[5]); assert script.parent == checkout / 'scripts'
             if script.name == 'release.py':
-                assert command[4] in {'stage-source', 'verify'}
+                assert command[6] in {'stage-source', 'verify'}
                 assert option('revision') == source and option('version') == '1.0.0'
                 assert option('repository') == 'microsoft/amplifier-unified'
                 value = {'checked': True}
-            elif script.name == 'package_consumer_composition.py' and command[4] == 'release':
+            elif script.name == 'package_consumer_composition.py' and command[6] == 'release':
                 value = release(Path(option('application')), Path(option('runtime')), Path(option('output')),
                     application_url=option('application-url'), runtime_url=option('runtime-url'),
                     manifest_url=option('manifest-url'), runtime_input_sha256=option('runtime-input-sha256'),
                     sequence=int(option('sequence')))
-            elif script.name == 'package_consumer_composition.py' and command[4] == 'compose':
+            elif script.name == 'package_consumer_composition.py' and command[6] == 'compose':
                 value = composition.compose(Path(option('application')), Path(option('runtime')),
                     Path(option('manifest')), Path(option('output')),
                     recipe=json.loads(Path(option('recipe')).read_bytes()))
@@ -1680,6 +1681,26 @@ def test_retained_runtime_recomposition_binds_new_application_and_keeps_original
     assert {path: path.read_bytes() for path in before} == before
     assert case.original['originalConclusion'] == 'failure'
     assert not any('materializ' in argument for command in case.calls for argument in command)
+
+
+def test_retained_runtime_recomposition_isolated_python_reads_utf8_notes(tmp_path, monkeypatch):
+    run_python = subprocess.run
+    case = recomposition_inputs(tmp_path, monkeypatch)
+    case.fixture.recompose_retained_application(case.folder, case.original,
+        case.checkout, case.source, case.work, case.evidence)
+    text = 'Release notes: “Ready” — café.\r\n'
+    raw = text.encode('utf-8')
+    with pytest.raises(UnicodeDecodeError):
+        raw.decode('cp1252')
+    notes = tmp_path / 'release-notes.json'; notes.write_bytes(raw)
+    environment = {**case.environments[0], 'PYTHONUTF8': '0', 'PYTHONIOENCODING': 'ascii'}
+    result = run_python(case.calls[0][:5] + ['-c',
+        'import json,pathlib,sys; print(json.dumps({"text":pathlib.Path(sys.argv[1]).read_text(),'
+        '"utf8":sys.flags.utf8_mode,"isolated":sys.flags.isolated,"noBytecode":sys.dont_write_bytecode}))',
+        str(notes)], cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=20, check=True)
+    assert json.loads(result.stdout) == {'text': text.replace('\r\n', '\n'),
+        'utf8': 1, 'isolated': 1, 'noBytecode': True}
+    assert result.stderr == '' and notes.read_bytes() == raw
 
 
 @pytest.mark.parametrize('changed', ['source-shape', 'source-head', 'nested-checkout', 'dirty', 'version',

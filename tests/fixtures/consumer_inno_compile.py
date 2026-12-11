@@ -668,7 +668,8 @@ def recompose_retained_application(folder, original, application_checkout, appli
             return json.loads(log.read_text(encoding='utf-8').splitlines()[-1], object_pairs_hook=_object)
 
     try:
-        python = [sys.executable, '-I', '-B']
+        # Isolated Python ignores PYTHONUTF8; repository text is UTF-8 on Windows too.
+        python = [sys.executable, '-I', '-X', 'utf8', '-B']
         release = python + [checkout / 'scripts/release.py']
         version, target = old['version'], old['target']
         distribution = work / 'dist'
