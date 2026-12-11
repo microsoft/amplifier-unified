@@ -138,10 +138,13 @@ print(json.dumps({'imports':out,'packages':{d.metadata['Name']:{'version':d.vers
         run(label + '-imports', [sys.executable, '-P', '-c', identity, str(target), str(checkout)], env=env)
 
     def pytest_run(name, targets, env, *, cwd=ROOT):
+        evidence = OUT / (name + '-evidence')
+        evidence.mkdir()
         return run(name, [sys.executable, '-P', '-m', 'pytest', '-p', 'pytest_asyncio.plugin',
             '-p', 'no:cacheprovider', '-o', 'asyncio_mode=auto', '-v', '--tb=short', '-ra',
             '--basetemp=' + str(temporary / name),
-            '--junitxml=' + str(OUT / (name + '.xml')), *targets], env=env, cwd=cwd, check=False)
+            '--junitxml=' + str(OUT / (name + '.xml')), *targets],
+            env={**env, 'NEON_TEST_EVIDENCE': str(evidence)}, cwd=cwd, check=False)
 
     # Original independent groups passed at these unchanged inputs. The only
     # helper-test change is within the six setup_probe_ cases rerun below.
