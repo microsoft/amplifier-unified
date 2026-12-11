@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import importlib.metadata
 import json
-import math
 
 from .module_failures import ConfiguredModuleError, safe_failures
 
@@ -25,33 +24,21 @@ class ProviderUnavailable(ConfiguredModuleError):
 
 
 class UnavailableProvider:
-    """Keep selection identity and priority, but never execute a failed account."""
+    """Keep explicit selection identity, but never execute a failed account."""
     def __init__(self, spec, failure):
         self.name = spec["module"].removeprefix("provider-")
         self.instance_id = identity(spec)
         config = spec.get("config")
         config = config if isinstance(config, dict) else {}
-        # A failed constructor cannot reveal a provider-specific implicit
-        # priority. Unknown priority must block automatic selection rather than
-        # invent an ordering which could choose a different account. Explicit
-        # healthy selections bypass this marker normally.
-        from .host.config import expand_environment
-        try:
-            priority = expand_environment(config["priority"])
-            if isinstance(priority, bool) or not isinstance(priority, (int, float, str)):
-                raise ValueError("Invalid priority")
-            priority = float(priority)
-            if not math.isfinite(priority):
-                raise ValueError("Invalid priority")
-        except (KeyError, ValueError, TypeError):
-            priority = float("-inf")
-        self.priority = priority
+        # An unavailable account is not an automatic default. Retain it for
+        # explicit selection/routing, which still raises its original failure.
+        # The ordinary selector keeps the available providers' priority/order;
+        # no cached default or configuration change is needed.
+        self.priority = float("inf")
         self.default_model = config.get("default_model")
         self.failure = safe_failures([failure])[0]
         # No secret-bearing config survives in the marker.
         self.config = {"default_model": self.default_model}
-        if math.isfinite(self.priority):
-            self.config["priority"] = self.priority
 
     def get_info(self):
         from amplifier_core.models import ProviderInfo

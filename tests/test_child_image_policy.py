@@ -857,7 +857,7 @@ async def test_legacy_image_resume_ignores_unrelated_chat_provider_changes(resum
 async def test_resume_checks_image_binding_after_provider_preference_resolution(resume_at_image_boundary, monkeypatch):
     calls = []
 
-    async def resolve(plan, preferences, coordinator):
+    async def resolve(plan, preferences, coordinator, *, diagnostics=None):
         calls.append(preferences)
         result = copy.deepcopy(plan)
         result["providers"][0]["config"]["image_generation"]["model"] = "resolution-changed-image"

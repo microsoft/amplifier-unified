@@ -88,13 +88,24 @@ async def test_native_silent_named_mount_cannot_steal_other_account(native_accou
         require_available(session.coordinator, "broken")
 
 
-async def test_real_default_selector_keeps_broken_priority_and_explicit_healthy_selection(native_accounts):
+async def test_real_default_selector_uses_healthy_account_but_refuses_explicit_failed_selection(native_accounts):
     from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
+    from amplifier_web.host.session import SelectedProvider
     session, _, healthy = native_accounts
     loop = BundleLiveOrchestrator({})
     await session.coordinator.mount("orchestrator", loop)
-    with pytest.raises(ProviderUnavailable):
+    providers = session.coordinator.get("providers")
+    before = copy.deepcopy(session.config)
+    require_selected(session.coordinator)
+    assert loop._select_provider(providers) is healthy
+    assert loop.root_provider is None  # Automatic selection is not a retained pin.
+    assert list(providers) == ["fixture", "broken"]
+    assert isinstance(providers["broken"], UnavailableProvider)
+    assert session.config == before
+    loop.root_provider = SelectedProvider(providers["broken"], {"instance": "broken", "model": "model-v1"})
+    with pytest.raises(ProviderUnavailable) as error:
         require_selected(session.coordinator)
+    assert error.value.failures[0]["instance_id"] == "broken"
     loop.root_provider = healthy
     require_selected(session.coordinator)
 
@@ -148,9 +159,12 @@ async def test_native_preflight_refuses_loader_for_missing_secret():
 
 async def test_real_foundation_prepare_keeps_failed_provider_but_not_failed_tool(tmp_path, monkeypatch):
     from amplifier_foundation import Bundle
+    from amplifier_module_loop_live.orchestrator import BundleLiveOrchestrator
+    from amplifier_web.host.session import SelectedProvider
     policy = ProviderIsolation()
+    missing = str(tmp_path / "missing-provider")
     rows = [{"module": "provider-good", "source": "good", "instance_id": "good"},
-            {"module": "provider-bad", "source": "bad", "instance_id": "bad"}]
+            {"module": "provider-bad", "source": missing, "instance_id": "bad"}]
     class Activator:
         bundle_package_paths = []
         def __init__(self, **kwargs):
@@ -160,8 +174,8 @@ async def test_real_foundation_prepare_keeps_failed_provider_but_not_failed_tool
                 raise ValueError("non-provider source failed")
             return {}
         async def activate(self, module, source, **kwargs):
-            if source == "bad":
-                raise ValueError("private source credential must not escape")
+            if source == missing:
+                raise FileNotFoundError("private source credential must not escape")
             return tmp_path
         def finalize(self):
             pass
@@ -173,6 +187,44 @@ async def test_real_foundation_prepare_keeps_failed_provider_but_not_failed_tool
     assert len(prepared.provider_preparation_failures) == 1
     assert policy.failure(rows[1])["reason_code"] == "provider_preparation_failed"
     assert "private" not in str(policy.failure(rows[1]))
+    assert "priority" not in rows[1].get("config", {})
+
+    # Carry the real Foundation outcome through real Core initialization and
+    # the native loop selector. Only module activation/loading is synthetic.
+    session = AmplifierSession({"session": {"orchestrator": "probe", "context": "probe"},
+                                "providers": copy.deepcopy(prepared.mount_plan["providers"])})
+    healthy, loaded = Healthy(), []
+    async def load(module, config=None, **_):
+        loaded.append(module)
+        assert module != "provider-bad", "A failed preparation must never reach module load"
+        if module != "provider-good":
+            return AsyncMock(return_value=None)
+        async def mount(coordinator):
+            await coordinator.mount("providers", healthy, name="good")
+        return mount
+    loader = MagicMock(spec=ModuleLoader)
+    loader.load = AsyncMock(side_effect=load)
+    loader.get_on_session_ready_queue.return_value = []
+    session.coordinator.loader = loader
+    await policy.before_initialize(session)
+    try:
+        await session.initialize()
+        loop = BundleLiveOrchestrator({})
+        await session.coordinator.mount("orchestrator", loop)
+        providers = session.coordinator.get("providers")
+        require_selected(session.coordinator)
+        assert loop._select_provider(providers) is healthy and loop.root_provider is None
+        assert list(providers) == ["good", "bad"] and "provider-good" in loaded
+        assert isinstance(providers["bad"], UnavailableProvider)
+        assert providers["bad"].failure["reason_code"] == "provider_preparation_failed"
+        assert session.config["providers"] == rows
+        loop.root_provider = SelectedProvider(providers["bad"], {"instance": "bad", "model": "model-v1"})
+        with pytest.raises(ProviderUnavailable) as error:
+            require_selected(session.coordinator)
+        assert error.value.failures[0]["instance_id"] == "bad"
+    finally:
+        await session.cleanup()
+
     bundle.tools = [{"module": "tool-bad", "source": "bad"}]
     with pytest.raises(ValueError, match="non-provider source failed"):
         await bundle.prepare(strict=True, install_deps=False,
@@ -211,6 +263,8 @@ class ProbeProvider:
     def parse_tool_calls(self, response):
         return []
 async def mount(coordinator, config=None):
+    if (config or {}).get("reject_mount"):
+        raise ValueError("Synthetic child provider mount refusal")
     provider = ProbeProvider(config)
     await coordinator.mount("providers", provider, name=provider.name)
 ''')
@@ -219,14 +273,19 @@ async def mount(coordinator, config=None):
     rows = [
         {"module": "provider-isolation-probe", "instance_id": "healthy", "config": {"api_key": "key", "priority": 20, "default_model": "model-v1"}},
         {"module": "provider-isolation-probe", "instance_id": "broken", "config": {"priority": 1, "default_model": "model-v1"}},
+        {"module": "provider-isolation-probe", "instance_id": "alternate", "config": {"api_key": "alternate-key", "priority": 30, "default_model": "model-v1"}},
     ]
     repaired = copy.deepcopy(rows[1])
     repaired["config"]["api_key"] = "repaired-child-key"
     invalid_child = copy.deepcopy(rows[0])
-    invalid_child["config"].pop("api_key")
+    invalid_child["config"]["api_key"] = ""  # Absence would inherit the parent's key.
+    refused_child = copy.deepcopy(rows[0])
+    refused_child["config"]["reject_mount"] = True
     plan = {"session": {"orchestrator": {"module": "loop-live"}, "context": {"module": "context-simple"}},
             "providers": rows, "agents": {"worker": {}, "broken-worker": {"providers": [rows[1]]},
-                "repaired-worker": {"providers": [repaired]}, "invalid-child": {"providers": [invalid_child]}}}
+                "repaired-worker": {"providers": [repaired]}, "invalid-child": {"providers": [invalid_child]},
+                "available-worker": {"providers": [rows[1], rows[2]]},
+                "preference-failure": {"providers": [refused_child, copy.deepcopy(rows[2])]}}}
     paths = {name: __import__('pathlib').Path(importlib.util.find_spec("amplifier_module_" + name.replace("-", "_")).origin).parent
              for name in ("loop-live", "context-simple")}
     paths["provider-isolation-probe"] = package
@@ -276,6 +335,37 @@ async def mount(coordinator, config=None):
     with pytest.raises(ProviderUnavailable):
         await registry.spawn("invalid-child", "never execute", parent, sub_session_id="child-invalid")
     assert len(calls) == 2  # A healthy parent cannot grant an invalid child account.
+    # Foundation resolves the exact preference against the healthy parent, but
+    # the child's overlay makes that account fail. Its other declared healthy
+    # account must not become an implicit preference fallback after mounting.
+    with pytest.raises(ProviderUnavailable) as error:
+        await registry.spawn("preference-failure", "never execute", parent,
+            provider_preferences=[{"provider": "healthy", "model": "model-v1"}],
+            sub_session_id="child-preference-failed")
+    assert error.value.failures[0]["instance_id"] == "healthy"
+    assert error.value.failures[0]["reason_code"] == "provider_mount_failed"
+    assert len(calls) == 2 and store.load("child-preference-failed") is None
+    require_available(parent.coordinator, "healthy")
+    require_available(parent.coordinator, "alternate")
     result = await registry.spawn("repaired-worker", "explicitly repaired", parent, sub_session_id="repaired")
     assert result["output"] == "Finished" and selected_keys == ["key", "key", "repaired-child-key"]
+    result = await registry.spawn("available-worker", "declared alternate", parent, sub_session_id="alternate-child")
+    assert result["output"] == "Finished" and selected_keys[-1] == "alternate-key"
+    assert parent.coordinator.get("orchestrator").root_provider.selection["instance"] == "healthy"
+    # Even without the routing-policy capability, an unmatched preference may
+    # not become a default or an IndexError when the resolver has no outcome.
+    from amplifier_web.host.model_selection import ProviderSelectionError
+    parent.coordinator.register_capability("provider.check_available", None)
+    original_calls = list(calls)
+    for missing_diagnostics in (False, True):
+        with monkeypatch.context() as patch:
+            if missing_diagnostics:
+                async def unresolved(plan, preferences, coordinator, *, diagnostics):
+                    return plan
+                patch.setattr("amplifier_foundation.apply_provider_preferences_with_resolution", unresolved)
+            with pytest.raises(ProviderSelectionError, match="No requested child provider/model"):
+                await registry.spawn("worker", "never execute", parent,
+                    provider_preferences=[{"provider": "missing", "model": "model-v1"}],
+                    sub_session_id="unresolved-" + str(missing_diagnostics))
+            assert calls == original_calls
     await parent.cleanup()
