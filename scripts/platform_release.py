@@ -322,8 +322,17 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
             raise ValueError('A new runtime needs its original qualified native producer')
         from consumer_release_handoff import qualify_native, selected_signed_host, validate_run
         original = Path(native_original)
-        candidate, _ = qualify_native(original, source=revision, version=version, target=recipe['target'])
-        bound = {'application': {'name': paths['application'].name, **{k: recipe['application'][k] for k in ('sha256', 'size')}},
+        identity = load(original / 'candidate.json')
+        original_version, original_source = identity.get('version'), identity.get('source')
+        composition._identity(original_version, original_source)
+        candidate, _ = qualify_native(original, source=original_source, version=original_version, target=recipe['target'])
+        original_app = paths['application']
+        if (original_version, original_source) != (version, revision):
+            original_app = _original_file(original / 'composition', candidate.get('composition', {}).get('application'),
+                name=f'amplifier-application-{original_version}.zip')
+        # The old producer proves its own app/runtime split; the current recipe
+        # above separately proves compatibility with the newly selected app.
+        bound = {'application': {'name': original_app.name, 'sha256': sha(original_app), 'size': original_app.stat().st_size},
                  'runtime': {'name': paths['runtime'].name, **{k: recipe['runtime'][k] for k in ('sha256', 'size')},
                              'inputSha256': runtime['composition']['inputSha256']},
                  'completeManifestSha256': candidate['manifestSha256']}
@@ -331,7 +340,7 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
             raise ValueError('Runtime differs from its original native composition receipt')
         if recipe['target'].startswith('darwin-'):
             signed = load(original / 'SIGNED-HOST-INFO.json')
-            selected_signed_host(original, target=recipe['target'], source=revision,
+            selected_signed_host(original, target=recipe['target'], source=original_source,
                 producer_source=signed['producer']['revision'], producer_run=signed['producer']['run_id'],
                 original_run=signed['original_inputs']['run_id'])
             attempt = signed.get('producer_run_attempt')
@@ -344,14 +353,14 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
                          repository=producer['repository'], workflows=('signed-host-candidate.yml',))
             if signed.get('composition') != bound:
                 raise ValueError('Runtime differs from its final signed composition receipt')
-        archive = original / 'archive' / f'amplifier-unified-{version}-{recipe["target"]}.zip'
+        archive = original / 'archive' / f'amplifier-unified-{original_version}-{recipe["target"]}.zip'
         # Existing canonical readers verify the complete original and unchanged
         # split, including native signatures in its final inventory. Nothing runs.
         with tempfile.TemporaryDirectory(prefix='composition-original-') as temporary:
             host = Path(temporary) / 'host'
             composition.bundles.stage_archive(archive, host, expected_archive_sha256=candidate['sha256'],
                 expected_sha256=candidate['manifestSha256'], target=recipe['target'])
-            composition.verify_runtime(host, paths['application'], paths['runtime'],
+            composition.verify_runtime(host, original_app, paths['runtime'],
                 expected_manifest_sha256=candidate['manifestSha256'], target=recipe['target'])
     return recipe_path, recipe, paths, tags
 
