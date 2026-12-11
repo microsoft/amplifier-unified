@@ -13,7 +13,7 @@ try{
  page.on('pageerror',error=>errors.push(error.message));
  await page.goto(base+'/');await page.waitForSelector('#amp-one');
  await openSettingsPage(page,'testing');
- const section=page.getByRole('region',{name:'Testing and resources'});
+ const section=page.getByRole('region',{name:'Environments',exact:true});
  await expect(section.getByRole('heading',{name:'Test runner not ready'})).toBeVisible();
  await section.getByText('Advanced limits',{exact:true}).click();
  await section.getByLabel('Running test environments',{exact:true}).fill('7');

@@ -96,7 +96,10 @@ try{
  await page.reload();await page.locator('#preferred-voice').waitFor();await page.getByText('If the preferred model is unavailable',{exact:true}).click();
  assert.equal(await page.locator('#preferred-voice').inputValue(),'gpt-realtime-2.1');assert.equal(await page.getByRole('combobox',{name:'Fallback model',exact:true}).inputValue(),'gpt-live-1');
  await openSettingsPage(page,'providers');
- // Missing credentials open this disclosure initially; only expand a closed one.
+ // The editor first shows an empty connection with this disclosure open. The
+ // saved list then selects the first connection, which has credentials, and
+ // that closes it. Decide once that connection is in the editor.
+ await expect(page.locator('#provider-id')).toHaveValue('one');
  if(!await page.locator('.a-provider-access').evaluate(el=>el.open))await page.locator('.a-provider-access summary').click();
  await page.locator('#provider-key-source').selectOption('private');
  await page.locator('#provider-key').fill('fixture-unsaved-key');
