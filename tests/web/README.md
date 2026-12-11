@@ -37,6 +37,17 @@ it retains both registry identities in evidence. `--part K/N` runs one share of 
 plan; the nightly runs the full plan as four such parts in parallel jobs.
 Named host journeys are also available through this directory's package scripts.
 
+The fourteen `journey-*` scenarios cover complete everyday tasks, from first
+start and chatting through shared work, settings, data protection and recovery.
+They run as separate items in this same nightly/manual plan, before the existing
+detail checks. Each uses the production host and selected client with synthetic
+fixture state. Its result names the completed steps and failed step; failures
+retain `failure.png` and `failure-outline.txt` in that journey's artifact folder.
+Run one directly with `node tests/web/journey-<name>-browser.mjs` after the client
+is built. These checks add coverage; they do not replace existing checks or add
+a pull-request or publication gate. Known product failures remain named debts
+under the same nightly comparison rules below.
+
 [readiness-checks.json](readiness-checks.json) and
 [readiness-after-install-checks.json](readiness-after-install-checks.json) are the
 readiness lane's two plans for the same runner. They are read as they are, with no
