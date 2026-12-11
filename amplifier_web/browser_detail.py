@@ -420,7 +420,10 @@ def read_text(session, args):
             text = observation_response(row) if part == 'messages' and field == 'delegateResponse' else field_value(row, field)
     if not isinstance(text,str):raise ValueError('This detail is no longer available.')
     from .event_log_view import event_field_digest
-    detail = row.get(field + 'Detail', {}) if row else {}
+    # A previewed field that fits its 512-character preview is recorded with
+    # no detail entry (None). A delegation still hands the browser a lazy
+    # reference to such a payload, by the digest of its text.
+    detail = (row.get(field + 'Detail') if row else None) or {}
     expected = event_field_digest(reference) if reference and detail.get('digestKind') == 'event-field-v1' else digest(text)
     if expected != args.get('digest') and digest(text) != args.get('digest'):raise ValueError('This detail changed. Refresh this conversation to load the current version.')
     offset=int(args.get('offset',0))
