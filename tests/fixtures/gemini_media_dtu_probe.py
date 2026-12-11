@@ -38,9 +38,7 @@ PROVIDER_TESTS = [
     'tests/test_native_count.py', 'tests/test_discovered_count_limits.py',
 ]
 GROUPS = {
-    'fixed-media': ['tests/test_gemini_session_media.py'],
     'shared-work-sdk': ['tests/test_openai_work_tool_images.py'],
-    'producer-inputs': ['tests/test_consumer_candidate_build.py'],
 }
 REUSE_EXCLUDED = {
     'tests/fixtures/gemini_media_dtu_probe.py', 'tests/test_gemini_session_media.py',
@@ -191,6 +189,18 @@ def main():
                         'producerPublication': 281},
         'meaning': '812 original passes, not rerun; original 14 failures retained. '
                    'Changed test files run in full. Imported helper definitions must remain unchanged.',
+    }
+    repaired_inputs = {
+        'tests/test_gemini_session_media.py': '562eb05b951a9df257d69d309b417db73f5f8349b143e21e38417838057e09f3',
+        'tests/test_consumer_candidate_build.py': '2c60841991f61a199664c81ada37fb6cb4edbcacd34709b2c59d0a9c29463394',
+    }
+    assert all(sha(ROOT / path) == digest for path, digest in repaired_inputs.items())
+    outcome['reusedRepairs'] = {
+        'run': 48893073014, 'attempt': 1, 'originalConclusion': 'failure',
+        'artifactSha256': '7de8e82c7f35471552960add2beeca1bb6bdf9dfb7ba835a4a83102f86a15785',
+        'inputs': repaired_inputs, 'passedCases': {'media': 35, 'producerCandidate': 102},
+        'meaning': '137 passing cases reused at unchanged inputs. Three OpenAI cases '
+                   'remain failed in that original run; their whole file runs now.',
     }
     save('comparison.json', outcome)
     constraints = OUT / 'prepared-constraints.txt'

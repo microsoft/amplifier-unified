@@ -208,7 +208,7 @@ async def test_actual_openai_work_first_read_ack_deleted_source_warm_cold(tmp_pa
                 "RequestMeasurementUnavailable: No usable provider input count was returned")):
             await resumed.execute("Continue with text on the unqualified route")
         assert cold.wire[start:] == []  # Neither a count nor a generation was sent.
-        assert cold.provider._client.base_url == httpx.URL("https://proxy.invalid/v1/")
+        assert str(cold.provider._client.base_url) == "https://proxy.invalid/v1/"
         assert checks == []
         assert all(request.messages == [] for request in cold.private)
         assert not resumed.coordinator.get_capability("web.media.request_only").requests
