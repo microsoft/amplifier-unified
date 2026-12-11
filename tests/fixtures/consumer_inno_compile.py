@@ -586,7 +586,7 @@ def verify_bootstrap_source(host, *, github=None):
     return bindings
 
 
-def application_checkout_identity(checkout, source, version):
+def application_checkout_identity(checkout, source, version=None):
     """Keep a corrected application separate from the fixture and old runtime."""
     if not isinstance(source, str) or not re.fullmatch('[a-f0-9]{40}', source):
         raise ValueError('Select the exact corrected application source.')
@@ -596,8 +596,10 @@ def application_checkout_identity(checkout, source, version):
     repository = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=checkout, text=True).strip()
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=checkout, text=True).strip()
     dirty = subprocess.check_output(['git', 'status', '--porcelain'], cwd=checkout, text=True)
+    actual_version = tomllib.loads((checkout / 'pyproject.toml').read_text())['project']['version']
     if (Path(repository).resolve() != checkout.resolve() or head != source or dirty
-            or tomllib.loads((checkout / 'pyproject.toml').read_text())['project']['version'] != version):
+            or not isinstance(actual_version, str) or not re.fullmatch(r'\d+\.\d+\.\d+', actual_version)
+            or version is not None and actual_version != version):
         raise ValueError('The corrected application checkout/source/version changed.')
     return checkout.resolve()
 
@@ -608,7 +610,8 @@ def recompose_retained_application(folder, original, application_checkout, appli
     from consumer_release_handoff import MAX_ARTIFACT, UNIFIED
     folder, work, evidence = Path(folder), Path(work), Path(evidence)
     old = original['host']
-    checkout = application_checkout_identity(application_checkout, application_source, old['version'])
+    checkout = application_checkout_identity(application_checkout, application_source)
+    version = tomllib.loads((checkout / 'pyproject.toml').read_text())['project']['version']
 
     def read(path):
         if _regular(path).st_size > 64 * 1024:
@@ -639,7 +642,7 @@ def recompose_retained_application(folder, original, application_checkout, appli
     work.mkdir(parents=True, exist_ok=False)
     evidence.mkdir(parents=True, exist_ok=False)
     proof = {'schemaVersion': 1, 'status': 'preparing', 'applicationSource': application_source,
-             'runtimeOriginal': {'source': old['source'], 'runId': original['runId'],
+             'runtimeOriginal': {'source': old['source'], 'version': old['version'], 'runId': original['runId'],
                                  'attempt': original['attempt'], 'candidateSha256': original['candidateSha256'],
                                  'originalConclusion': original['originalConclusion'], **runtime},
              'runtimeRebuilt': False, 'published': False, 'sequenceScope': 'private-local-only',
@@ -671,7 +674,7 @@ def recompose_retained_application(folder, original, application_checkout, appli
         # Isolated Python ignores PYTHONUTF8; repository text is UTF-8 on Windows too.
         python = [sys.executable, '-I', '-X', 'utf8', '-B']
         release = python + [checkout / 'scripts/release.py']
-        version, target = old['version'], old['target']
+        target = old['target']
         distribution = work / 'dist'
         command('stage-source', release + ['stage-source', '--repository', UNIFIED,
                                           '--revision', application_source, '--version', version])
@@ -695,9 +698,10 @@ def recompose_retained_application(folder, original, application_checkout, appli
         proof['runtimeContract'] = runtime_manifest['composition']['applicationContract']
         composition = python + [checkout / 'scripts/package_consumer_composition.py']
         prefix = f'https://github.com/{UNIFIED}/releases/download/v{version}/'
+        runtime_prefix = f'https://github.com/{UNIFIED}/releases/download/v{old["version"]}/'
         prepared = command('release', composition + ['release', '--application', application,
             '--runtime', runtime_path, '--runtime-input-sha256', runtime['inputSha256'],
-            '--application-url', prefix + application.name, '--runtime-url', prefix + runtime['name'],
+            '--application-url', prefix + application.name, '--runtime-url', runtime_prefix + runtime['name'],
             '--manifest-url', prefix + f'amplifier-unified-{version}-{target}.manifest.json',
             '--sequence', '1', '--output', work / 'composition'], result=True)
         if (prepared.get('revision') != application_source or prepared.get('version') != version
@@ -811,7 +815,7 @@ def run(compiler, receipt, output, *, native=None, complete_host=None, retained_
     source = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
     if application_source is not None:
-        application_checkout = application_checkout_identity(application_checkout, application_source, version)
+        application_checkout = application_checkout_identity(application_checkout, application_source)
     result = {'schemaVersion': 1, 'source': source, 'version': version,
               'compilerSha256': digest(compiler), 'compiled': [],
               'setupExecuted': False, 'nativeInstallQualified': False, 'ok': False}
