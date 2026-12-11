@@ -79,7 +79,17 @@ async def run_in_independent_prepared_guest(monkeypatch, *, name, probe, portabl
             report['calls'][-1] = {'action': action, 'result': result}
             if result.get('resource'):
                 row = owner.get(app.data_dir, session['id'], result['resource']['id'])
-            assert result['request']['state'] == 'completed', result
+            request = result['request']
+            # A known nonzero command is terminal, unlike a transport failure
+            # or uncertain effect. The portable caller may inspect its retained
+            # build outcome after cleanup; it still cannot call failures passed.
+            terminal_failure = (
+                portable_handoff and action == 'execute' and request['state'] == 'failed'
+                and request.get('result', {}).get('ok') is True
+                and type(request['result'].get('result', {}).get('exit_code')) is int
+                and request['result']['result']['exit_code'] != 0
+            )
+            assert request['state'] == 'completed' or terminal_failure, result
             return result
         finally:
             if row:

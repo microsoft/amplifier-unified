@@ -181,6 +181,28 @@ def test_complete_zip_sequential_handoff_never_exports_a_qualified_home():
     assert "inputs.suite == 'runtime-isolation-native' && 90 || 50" in workflow
 
 
+def test_complete_zip_build_caches_use_workspace_disk(tmp_path, monkeypatch):
+    import runpy
+    helper = runpy.run_path(str(ROOT / 'tests/fixtures/runtime_isolation_dtu_probe.py'))
+    work, output = tmp_path / 'work', tmp_path / 'output'
+    work.mkdir(); output.mkdir()
+    function = helper['build_cache_environment']
+    monkeypatch.setitem(function.__globals__, 'WORK', work)
+    monkeypatch.setitem(function.__globals__, 'OUT', output)
+    for name in ('HOME', 'XDG_CACHE_HOME', 'UV_CACHE_DIR', 'PIP_CACHE_DIR'):
+        monkeypatch.setenv(name, '/tmp/old-cache')
+    monkeypatch.setenv('TMPDIR', str(work))
+    function()
+    from materialize_consumer_inputs import build_environment
+    clean = build_environment()
+    assert clean['HOME'] == str(work / 'build-home')
+    assert clean['XDG_CACHE_HOME'] == str(work / 'cache')
+    assert 'UV_CACHE_DIR' not in clean  # The producer uses the retained XDG base.
+    record = json.loads((output / 'build-cache-environment.json').read_bytes())
+    assert record['UV_CACHE_DIR'] == str(work / 'cache/uv')
+    assert record['PIP_CACHE_DIR'] == str(work / 'cache/pip')
+
+
 def test_complete_zip_cold_skill_case_reads_through_actual_worker_not_direct_qualification():
     import ast
     probe = (ROOT / 'tests/fixtures/runtime_isolation_packaged.py').read_text()
