@@ -717,7 +717,23 @@ async def worker_case(descriptor, label, report, *, pause=False, remount=False):
                     hashlib.sha256(origin.read_bytes()).hexdigest() == leaf["currentFileSha256"],
                     "OLD mounted bytes not observed")
             if gemini.get("path"):
-                require(origin.is_relative_to(Path(gemini["path"])), "OLD origin outside qualified source")
+                # Qualification records the package build view. Foundation
+                # mounts the corresponding immutable source-store object, not
+                # that build directory. Verify both identities and the actual
+                # module bytes rather than requiring the wrong path ancestry.
+                from amplifier_foundation.sources.shared import SharedSourceStore
+                object_root = SharedSourceStore(home / "source-store").verify(source["url"], revision)
+                module_path = Path(source.get("subdirectory", ".")) / "amplifier_module_provider_gemini/__init__.py"
+                expected_origin = object_root / module_path
+                build_file = Path(gemini["path"]) / "amplifier_module_provider_gemini/__init__.py"
+                require(origin == expected_origin and origin.resolve() == expected_origin
+                        and build_file.read_bytes() == origin.read_bytes(),
+                        "OLD object/build/module byte binding differs")
+                report["oldSourceBinding"] = {
+                    "repository": source["url"], "revision": revision,
+                    "object": str(object_root), "qualifiedBuild": gemini["path"],
+                    "moduleSha256": leaf["currentFileSha256"], "buildBytesEqualObject": True,
+                }
             else:
                 require(origin.is_relative_to(Path(old["project"]) / ".venv"), "OLD origin outside qualified env")
             report["causalBaselineRed"] = label == "baseline"
