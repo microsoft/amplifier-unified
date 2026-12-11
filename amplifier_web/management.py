@@ -197,22 +197,28 @@ class Management:
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
         rows, enabled = self.catalog_roster(manager, workspace)
+        # The implementation witness reads the configuration and a receipt: it
+        # stays outside the lock.
+        revisions = [(row, manager.catalog_revision({'id': row['id']}, workspace)) for row in enabled]
         entries, pending = {}, []
-        for row in enabled:
-            key = row['sharedCatalogKey']; cache_key = model_key(key)
-            revision = manager.catalog_revision({'id': row['id']}, workspace)
-            entry = self.provider_catalog.entry(cache_key)
-            if row.get('authenticationRequired'):
-                entry = {'sharedCatalogKey': key, 'models': [], 'phase': 'invalidated', 'supported': False,
-                         'error': 'This connection needs sign-in. Cached models are unavailable until it is reconnected.'}
-            else:
-                known = not refresh and self.provider_catalog.revision(cache_key) == revision and (
-                    self.provider_catalog.fresh(cache_key) or cache_key in self.provider_catalog.failed_at)
-                if not known:
-                    entry.update(refreshing=True, phase='ready' if entry.get('loadedAt') is not None else 'working')
-                    pending.append((row, revision))
-            entries[key] = entry
         async with self.service.lock:
+            # The shared cache is read here, just before publication, and only
+            # from memory. A copy made before the wait for the lock would
+            # replace a list that another owner published during the wait, and
+            # a known connection has no later publication to correct it.
+            for row, revision in revisions:
+                key = row['sharedCatalogKey']; cache_key = model_key(key)
+                entry = self.provider_catalog.entry(cache_key)
+                if row.get('authenticationRequired'):
+                    entry = {'sharedCatalogKey': key, 'models': [], 'phase': 'invalidated', 'supported': False,
+                             'error': 'This connection needs sign-in. Cached models are unavailable until it is reconnected.'}
+                else:
+                    known = not refresh and self.provider_catalog.revision(cache_key) == revision and (
+                        self.provider_catalog.fresh(cache_key) or cache_key in self.provider_catalog.failed_at)
+                    if not known:
+                        entry.update(refreshing=True, phase='ready' if entry.get('loadedAt') is not None else 'working')
+                        pending.append((row, revision))
+                entries[key] = entry
             roster_changed = self.publish_catalog_roster(manager, workspace, rows)
             changed = publish_catalogs(self, entries)
             if changed or roster_changed:

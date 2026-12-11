@@ -136,6 +136,36 @@ async def test_failed_service_refresh_keeps_valid_models_and_exact_capabilities(
     assert 'SECRET' not in str(service.state['modelCatalogs'])
 
 
+async def test_inventory_publishes_the_list_another_owner_published_while_it_waited_for_the_lock(catalog):
+    # The inventory reads the shared cache under the lock, just before it
+    # publishes. A copy made before the wait would replace the newer list, and
+    # nothing would publish it again: the connection is known, so nothing loads.
+    from amplifier_web.conversation_models import publish_catalogs
+    service,calls,_,_=catalog
+    await service.management.refresh_service_catalog()
+    manager=SetupManager(service.data_dir,catalog=service.management.provider_catalog,global_only=True)
+    workspace=str(service.data_dir)
+    shared=manager.catalog_key({'id':'one'},workspace);key=model_key(shared)
+    cache=service.management.provider_catalog
+    revision=manager.catalog_revision({'id':'one'},workspace)
+    assert cache.fresh(key) and cache.revision(key)==revision and key not in cache.pending
+    probes=sum(calls.values())
+    newer={'models':[{'id':'Newer/one'}],'modelsSupported':True,'modelsProvenance':'provider-api',
+           'providerMetadata':{'module':'provider-fixture','info':{'display_name':'Fixture'},'configSchema':{'fields':[]}}}
+    async with service.lock:
+        waiting=asyncio.create_task(service.management.warm_providers(manager,workspace))
+        for _ in range(50):await asyncio.sleep(0)
+        assert not waiting.done(),'The inventory waits for the lock'
+        # Another owner's finished refresh: the cache takes the list, and its
+        # presentation is published under the lock.
+        cache.put(key,newer,revision=revision)
+        publish_catalogs(service.management,{shared:cache.entry(key)})
+    await asyncio.wait_for(waiting,2)
+    current=service.state['modelCatalogs'][shared]
+    assert current['models']==newer['models'] and current['phase']=='ready' and not current['refreshing']
+    assert key not in cache.pending and sum(calls.values())==probes
+
+
 def test_provider_witness_reads_receipt_once_and_ignores_qualified_install_folder(tmp_path,monkeypatch):
     import amplifier_web.provider_catalog as catalogs
     catalogs._implementation_rows.cache_clear()

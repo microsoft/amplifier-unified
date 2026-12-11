@@ -119,6 +119,15 @@ async def browse(management, session, *, refresh=False, instance=None, include_h
             current['nextMessageImpact'] = hint
         changed = hint_changed or control.get('configuration.catalog') != result
         control['configuration.catalog'] = result
+        # The lists were copied from the shared cache before this read waited
+        # for the history read and for the lock. A load can end in that time,
+        # and its owner publishes the result once. The cache owns every list
+        # except the sign-in notice, so publish what it holds now: an earlier
+        # copy must not replace a list that has since loaded, failed or gone.
+        from .provider_catalog import model_key
+        for key, entry in entries.items():
+            if entry.get('phase') != 'invalidated':
+                entries[key] = management.provider_catalog.entry(model_key(key))
         catalog_changed = publish_catalogs(management, entries)
         if changed or catalog_changed:
             service._publish_changes(sessions={sid} if changed else set(),
