@@ -47,11 +47,21 @@ class SkillsBridge:
 
     def guard(self, bound):
         server = self.manager._server(bound["server"])
+        connection = bound["connection"]
+        # Only the host's current authenticated attestation can outlive token
+        # rotation; default/native connections retain their full live digest.
+        try:
+            source_current = (
+                getattr(connection, "durable_source_binding", connection.source_binding)
+                == bound.get("durableSource", bound["source"])
+            )
+        except Exception:
+            raise AppError("This skill source's connection or account is unavailable. Refresh it explicitly.", 409) from None
         if (self.manager.closed or self.manager.connections.get(bound["server"]) is not bound["connection"]
                 or not bound["connection"].is_connected
                 or bound["connection"].session is not bound["connectionSession"]
                 or configuration_key(server) != bound["configuration"] or account(server) != bound["account"]
-                or bound["connection"].source_binding != bound["source"]
+                or not source_current
                 or server.get("accountBinding") and server.get("account", {}).get("status") != "verified"):
             raise AppError("This skill source's connection or account changed. Refresh it explicitly.", 409)
 

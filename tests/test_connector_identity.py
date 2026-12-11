@@ -181,6 +181,59 @@ async def test_verified_account_reconnect_refresh_and_restart(manager, remote):
         await restarted.close()
 
 
+async def test_same_authorization_reattestation_keeps_durable_identity_while_waiting(manager, remote, monkeypatch):
+    await connected(manager, remote)
+    connection = manager.connections["remote"]
+    original = connection.durable_source_binding
+    entered, release = asyncio.Event(), asyncio.Event()
+    read = connection.client.read_resource
+    async def held(uri, **kwargs):
+        entered.set()
+        await release.wait()
+        return await read(uri, **kwargs)
+    monkeypatch.setattr(connection.client, "read_resource", held)
+    checking = asyncio.create_task(connection.account_guard(connection.client))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert connection.durable_source_binding == original
+        assert connection._verified_account_identity
+    finally:
+        release.set()
+        await checking
+    assert connection.durable_source_binding == original and remote.calls == 0
+
+
+async def test_mid_connection_refresh_keeps_verified_skill_binding_but_not_live_invocation(manager, remote):
+    from amplifier_web.smart_tools import configuration_key
+    from amplifier_web.mcp_view_recovery import account
+    row = await connected(manager, remote)
+    connection = manager.connections["remote"]
+    bound = {"server": "remote", "connection": connection, "connectionSession": connection.session,
+             "configuration": configuration_key(row), "account": account(row),
+             "source": connection.source_binding, "durableSource": connection.durable_source_binding}
+    durable = manager.skills_bridge.source_binding(bound)
+    connection.auth.context.token_expiry_time = 1
+    # A real SDK token refresh and authenticated identity read, on the SAME
+    # connection. No reconnect, replacement Worker, or synthetic response.
+    await connection.account_guard(connection.client)
+    assert remote.provider.refreshes == 1 and remote.calls == 0
+    assert connection.source_binding != bound["source"]
+    assert connection.durable_source_binding == bound["durableSource"]
+    manager.skills_bridge.guard(bound)
+    assert manager.skills_bridge.source_binding(bound) == durable
+    assert manager.connections["remote"] is connection and connection.session is bound["connectionSession"]
+    # A newly attested different principal still refuses the old binding.
+    remote.identity_override = {"schemaVersion": 1, "issuer": row["accountBinding"]["issuer"], "subject": "other"}
+    with pytest.raises(AccountReviewRequired):
+        await connection.account_guard(connection.client)
+    with pytest.raises((AccountReviewRequired, ValueError)):
+        _ = connection.durable_source_binding
+    from amplifier_web.errors import AppError
+    with pytest.raises((AccountReviewRequired, ValueError, AppError)):
+        manager.skills_bridge.guard(bound)
+    assert remote.calls == 0
+
+
 async def test_identity_switch_blocks_calls_and_requires_exact_shared_accept(manager, remote):
     row = await connected(manager, remote)
     for token in remote.provider.access.values():

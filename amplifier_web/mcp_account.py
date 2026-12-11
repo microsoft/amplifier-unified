@@ -69,9 +69,9 @@ class Accounts:
         connection.account_resource_uri = uri
 
         async def verify(client=None):
-            # Clear before the awaited attestation. An earlier good principal
-            # cannot stand in for a failed or changed current authorization.
-            connection._verified_account_identity = None
+            # Keep an unchanged attested identity while a same-authorization
+            # check is in flight. The request hook fences any new credential
+            # before its wire send; failures below revoke the attestation.
             try:
                 if client is None:
                     result = await connection.request('read_resource', uri, timeout=15)
@@ -80,6 +80,7 @@ class Accounts:
                     result = _json(await client.read_resource(uri))
                 current = parse_result(result, uri, issuer)
             except Exception:
+                connection._verified_account_identity = None
                 await self.unavailable(row, 'The connector could not attest the current account identity.')
                 raise AccountReviewRequired('Account identity could not be confirmed; tools remain disconnected.') from None
             connection.account_authorization = connection.last_identity_authorization
@@ -88,12 +89,14 @@ class Accounts:
                            observedAt=time.time())
             expected = row.get('accountBinding')
             if expected and identity(expected) != identity(current):
+                connection._verified_account_identity = None
                 await self.changed(row, {'status': 'changed', 'expected': copy.deepcopy(expected), 'candidate': current,
                                         'detail': 'The connector reports a different account. Review this identity before reconnecting.'})
                 raise AccountReviewRequired('The connected account changed. Review and explicitly accept it before reconnecting.')
             if not expected:
                 await self.manager._change(lambda _: row.update(accountBinding=copy.deepcopy(current)))
             connection._verified_account_identity = identity(current)
+            connection._account_identity_established = True
             if connection.observation_active and expected and row.get('account', {}).get('status') == 'verified':
                 # The exact principal was just re-attested. A quiet check does
                 # not need a timestamp-only publication of the whole app state.

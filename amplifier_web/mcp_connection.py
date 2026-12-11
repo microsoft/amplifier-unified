@@ -44,7 +44,10 @@ class Connection(SharedConnection):
     @property
     def durable_source_binding(self):
         principal = getattr(self, "_verified_account_identity", None)
-        if principal is None or self.config.get("auth") != "oauth" or not self.account_guard:
+        if principal is None and getattr(self, "_account_identity_established", False):
+            from .mcp_account import AccountReviewRequired
+            raise AccountReviewRequired("The current account attestation is unavailable; no durable identity was substituted.")
+        if principal is None or self.config.get("auth") != "oauth":
             return super().durable_source_binding
         from amplifier_module_tool_mcp.approval_binding import digest
         from .smart_tools import configuration_key
@@ -96,6 +99,8 @@ class Connection(SharedConnection):
             if not isinstance(body, dict):
                 return
             authorization = request.headers.get('authorization')
+            if authorization != self.account_authorization:
+                self._verified_account_identity = None
             if body.get('method') == 'resources/read' and body.get('params', {}).get('uri') == self.account_resource_uri:
                 self.last_identity_authorization = authorization
             elif body.get('method') in {
