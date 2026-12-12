@@ -140,7 +140,7 @@ async def test_unresolved_conversation_keeps_actual_current_activity(
     elif owner == 'preparation':
         native_dependency._preparations[sid] = object()
     else:
-        app.operations._activity_unknown.add((sid, 'failed-current-observation', 'current-owner'))
+        app.operations._unobserved[(sid, 'failed-current-observation', 'current-owner', 'original-child', None, None, None)] = True
     saved = journal_bytes(app)
     assert sid in app.operations.native_dependency_holds()
     assert not await reconcile_replacement(app)
@@ -218,7 +218,7 @@ async def test_ended_owner_needs_current_and_original_writer_exclusion(
         held = SharedSessionStore(app._session()['workspace'],
             original if guard == 'original-native' else sid).acquire(app='independent-writer')
     elif guard == 'failed-observation':
-        app.operations._activity_unknown.add((sid, 'unknown-write', 'new-owner'))
+        app.operations._unobserved[(sid, 'unknown-write', 'new-owner', 'original-child', None, None, None)] = True
     else:
         monkeypatch.setattr(native_dependency, 'stopped_boundary', None)
     try:
@@ -480,6 +480,105 @@ async def test_failed_observation_keeps_original_child_identity_after_owner_exit
         held.release()
     assert await reconcile_replacement(app)
     assert app.operations.journal.list(sid) == []
+
+
+@pytest.mark.parametrize('late_callback', [False, True])
+async def test_terminal_observation_releases_failed_observation_with_warm_worker(
+        prepared, native_dependency, monkeypatch, late_callback):
+    app = prepared
+    sid = app._session()['id']
+    await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
+    native_dependency.workers[sid] = {'runtimeOwnerId': 'original'}
+    entered, release = asyncio.Event(), asyncio.Event()
+    ingest, thread = app.operations.journal.ingest, asyncio.to_thread
+
+    def fail_output(*args, **kwargs):
+        if args[2]['phase'] == 'output':
+            raise OSError('Synthetic missing output observation')
+        return ingest(*args, **kwargs)
+
+    async def delayed_failure(*args, **kwargs):
+        try:
+            return await thread(*args, **kwargs)
+        except OSError:
+            entered.set()
+            if late_callback:
+                await release.wait()
+            raise
+
+    monkeypatch.setattr(app.operations.journal, 'ingest', fail_output)
+    monkeypatch.setattr('amplifier_web.operations.asyncio.to_thread', delayed_failure)
+    failed = asyncio.create_task(app.operations.observe(sid, sid, output(), runtime_owner_id='original'))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if not late_callback:
+            with pytest.raises(OSError, match='missing output'):
+                await failed
+            assert not await reconcile_replacement(app)
+        await app.operations.observe(sid, sid, final(), runtime_owner_id='original')
+    finally:
+        release.set()
+        if late_callback:
+            with pytest.raises(OSError, match='missing output'):
+                await failed
+    saved = journal_bytes(app)
+    assert app.operations.journal.status(sid, 'p1')['state'] == 'completed'
+    assert not app.operations.active_session_ids()
+    assert not app.operations._activity
+    assert await reconcile_replacement(app)
+    assert not app.operations.native_dependency_holds()
+    assert not app.operations.native_blocked_session_ids()
+    assert not app.update_manager.app_busy()
+    assert sid in native_dependency.workers  # No worker was killed or retired.
+    assert journal_bytes(app) == saved
+
+
+async def test_rejected_observation_after_completion_does_not_revive_operation(prepared, native_dependency):
+    app = prepared
+    sid = app._session()['id']
+    await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
+    await app.operations.observe(sid, sid, final(), runtime_owner_id='original')
+    native_dependency.workers[sid] = {'runtimeOwnerId': 'original'}
+    saved = journal_bytes(app)
+    with pytest.raises(ValueError, match='Out-of-order'):
+        await app.operations.observe(sid, sid, output(), runtime_owner_id='original')
+    assert not app.operations.active_session_ids()
+    assert await reconcile_replacement(app)
+    assert not app.operations.native_dependency_holds()
+    assert not app.update_manager.app_busy()
+    assert not app.operations._activity
+    assert journal_bytes(app) == saved
+
+
+@pytest.mark.parametrize('different', ['operation', 'native', 'runtime', 'mount'])
+async def test_terminal_result_does_not_clear_another_failed_observation(
+        prepared, native_dependency, different):
+    app = prepared
+    sid = app._session()['id']
+    await app.operations.observe(sid, sid, event(), runtime_owner_id='original')
+    await app.operations.observe(sid, sid, final(), runtime_owner_id='original')
+    native_dependency.workers[sid] = {'runtimeOwnerId': 'original'}
+    late = output()
+    native, owner = sid, 'original'
+    if different == 'operation':
+        late = {**output('unrecorded'), 'chunk': None}
+    elif different == 'native':
+        native = 'different-native'
+    elif different == 'runtime':
+        owner = 'different-runtime'
+    else:
+        late['ownerId'] = 'different-mount'
+    saved = journal_bytes(app)
+    with pytest.raises(ValueError):
+        await app.operations.observe(sid, native, late, runtime_owner_id=owner)
+    # A duplicate completion from the first operation cannot settle another
+    # binding's unknown work, even when both came from the same warm worker.
+    await app.operations.observe(sid, sid, final(), runtime_owner_id='original')
+    assert app.operations.active_session_ids() == {sid}
+    assert app.operations.native_dependency_holds() == {sid: [native]}
+    assert not await reconcile_replacement(app)
+    assert app.update_manager.app_busy()
+    assert journal_bytes(app) == saved
 
 
 async def test_withdrawn_app_update_does_not_keep_its_ownership_sample_as_global_busy(
