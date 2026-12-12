@@ -365,7 +365,7 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
     return recipe_path, recipe, paths, tags
 
 
-def _composed_host_archive(dist, receipt, recipe):
+def _composed_host_archive(dist, receipt, recipe, *, sealed_archive=None):
     """Bind a sealed complete ZIP to the already verified app/runtime recipe."""
     from amplifier_web.consumer_bundles import validate_archive
     value = load(receipt)
@@ -379,14 +379,23 @@ def _composed_host_archive(dist, receipt, recipe):
                                          ('manifest', name + '.manifest.json')))):
         raise ValueError('Sealed host archive differs from the selected composition')
     archive = _original_file(dist, {'sha256': value.get('sha256')}, name=name + '.zip')
-    validate_archive(archive, expected_archive_sha256=value['sha256'],
-                     expected_sha256=recipe['manifest']['sha256'], target=recipe['target'])
+    if sealed_archive is None:
+        validate_archive(archive, expected_archive_sha256=value['sha256'],
+                         expected_sha256=recipe['manifest']['sha256'], target=recipe['target'])
+    else:
+        from scripts.package_consumer_archive import _SealedArchive
+        # _original_file still verifies the complete ZIP hash and regular-file
+        # identity. Only the sealer's live extraction result avoids decompressing
+        # and hashing all members a second time; a JSON receipt never does.
+        if type(sealed_archive) is not _SealedArchive or not sealed_archive.matches(value):
+            raise ValueError('Sealed archive validation differs from the selected bytes')
     return archive
 
 
 def publish_composition(root, repository, tag, revision, dist, *, owner,
                         recipe_receipt=None, native_original=None, runtime_origin_recipe=None,
-                        bootstrap_receipt=None, installer_receipts=(), host_archive_receipt=None):
+                        bootstrap_receipt=None, installer_receipts=(), host_archive_receipt=None,
+                        sealed_archive=None):
     """Append named original composition/installer assets; never select a channel.
 
     Uses the same sole publication owner as publish-platform. Recipes become
@@ -396,6 +405,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
     from amplifier_web import consumer_composition as composition
     if host_archive_receipt is not None and recipe_receipt is None:
         raise ValueError('A sealed host archive requires its exact composition receipt')
+    if sealed_archive is not None and host_archive_receipt is None:
+        raise ValueError('In-process archive validation requires its exact archive receipt')
     if runtime_origin_recipe is not None and (native_original is not None or recipe_receipt is None):
         raise ValueError('Select a composition receipt and exactly one runtime provenance source')
     if (repository != 'microsoft/amplifier-unified' or not re.fullmatch(r'[a-f0-9]{40}', revision or '')
@@ -452,7 +463,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
             raise ValueError('Recipe must use the original public common application')
         confirmed(paths['runtime'], tags['runtime'], required=tags['runtime'] != tag)
         if host_archive_receipt is not None:
-            payloads.append(_composed_host_archive(dist, host_archive_receipt, recipe))
+            payloads.append(_composed_host_archive(dist, host_archive_receipt, recipe,
+                                                   sealed_archive=sealed_archive))
         payloads += [paths['manifest']]
         if tags['runtime'] == tag:
             payloads.insert(0, paths['runtime'])
