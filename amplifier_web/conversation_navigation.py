@@ -42,7 +42,7 @@ def source(session):
                     rows.rows[index].offset if isinstance(rows, TranscriptIndex) else None)
         # Cache only descriptors, including input identity multiplicity. A
         # duplicate outside the requested page must not qualify a native row.
-        facts = rows.project('unified-navigation-v9:'+session['id'], fact) if isinstance(rows, TranscriptIndex) else [fact(row,i) for i,row in enumerate(rows)]
+        facts = rows.project('unified-navigation-v10:'+session['id'], fact) if isinstance(rows, TranscriptIndex) else [fact(row,i) for i,row in enumerate(rows)]
         input_counts = Counter(row[4] for row in facts if row[4])
         visible = [row for row in facts if row[0]]
         def read(positions):

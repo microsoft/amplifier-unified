@@ -8,6 +8,14 @@ def test_shared_state_probe_only_projects_displayable_user_and_assistant_text():
         {"type": "tool_use", "input": {"private": "value"}},
         {"type": "output_text", "text": "also visible"},
     ]}) == "visible\nalso visible"
+    assert text_content({"content": [
+        {"type": "thinking", "thinking": "reasoning", "visibility": "internal"},
+        {"type": "text", "text": "final answer"},
+        {"type": "text", "text": "", "signature": "c2lnbmF0dXJl"},
+    ]}) == "final answer"
+    assert text_content({"content": [
+        {"type": "text", "text": "", "signature": "c2lnbmF0dXJl"},
+    ]}) == ""
     assert text_content({"content": {"private": "value"}}) == ""
 
 def test_native_history_precedes_legacy_checkpoint_without_modifying_files(tmp_path):
