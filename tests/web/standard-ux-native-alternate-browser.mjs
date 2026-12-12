@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 // Ordinary conversation never switches its saved web rows into raw runtime history.
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -14,12 +14,13 @@ let browser,page,logs='',failure;const errors=[],pages=[],checks=[],requests=[];
 fixture.stderr.on('data',chunk=>logs+=chunk);
 try{
  const ready=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('Native history fixture timed out')),15000);fixture.once('error',reject);fixture.once('exit',code=>{clearTimeout(timer);reject(Error('Native history fixture exited '+code))});fixture.stdout.on('data',chunk=>{text+=chunk;for(const line of text.split('\n'))try{const value=JSON.parse(line);if(value.url){clearTimeout(timer);resolve(value)}}catch{}})});
- browser=await chromium.launch({headless:true});page=await browser.newPage({viewport:{width:1280,height:950},permissions:['clipboard-read','clipboard-write'],extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
+ browser=await chromium.launch({headless:true,args:process.env.DTU_CHROMIUM_SINGLE_PROCESS?['--no-zygote','--single-process','--disable-gpu']:[]});page=await browser.newPage({viewport:{width:1280,height:950},permissions:['clipboard-read','clipboard-write'],extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  page.on('pageerror',error=>errors.push(error.message));page.on('request',request=>requests.push(new URL(request.url())));
  const inspect=async()=>{const response=await page.request.get(ready.url+'/api/fixture/nativeWindow');assert.equal(response.status(),200);return response.json()};
  await page.goto(ready.url);await showFixtureConversation(page,{navPinned:true});await expect(page.getByRole('button',{name:'Close panel',exact:true})).toBeVisible();await page.getByRole('button',{name:'Close panel',exact:true}).click();
  const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});await expect(composer).toBeEditable();await composer.fill('Keep private alternate-history draft');
  const original=await inspect(),messages=page.locator('article[data-message-id]');
+ await scrollEarlierConversation(page);
  await expect.poll(()=>messages.evaluateAll(rows=>rows.map(row=>row.dataset.messageId))).toEqual(original.messageIds);
  assert.equal(original.messageIds.length,21);assert.ok(original.messageIds.includes('voice'));assert.deepEqual(original.runtimeCalls,[]);
  await expect(page.getByRole('button',{name:'View saved runtime history',exact:true})).toHaveCount(0);

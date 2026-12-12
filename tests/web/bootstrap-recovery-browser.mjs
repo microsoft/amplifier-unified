@@ -1,3 +1,4 @@
+import {scrollEarlierConversation} from './browser-chat-pages.mjs';
 // Production assets and disposable retained history; no provider calls/user data.
 import {chromium,expect} from '@playwright/test';
 import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
@@ -33,13 +34,13 @@ try{
  const built=await page.request.get(base+'/build.json').then(response=>response.json());
  assert.equal(await page.evaluate(()=>window.amplifier.getState().client.build.frontend.id),built.id,'Streamed identity must match the served build');
  let blockedDetail;await page.route('**/api/conversation/detail?**',route=>{blockedDetail=route});
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
- await expect(page.getByRole('button',{name:'Loading earlier conversation…',exact:true})).toBeDisabled();
+ await scrollEarlierConversation(page);
+ await expect(page.locator('.a-messages')).toHaveAttribute('aria-busy','true');
  await openSettingsPage(page,'history');await page.locator('.a-settings-experience[data-settings-page="history"]').waitFor();
  assert.ok(blockedDetail,'Slow history is independent of Settings/Maintenance');
  await blockedDetail.fulfill({status:503,json:{error:'Fixture history temporarily unavailable'}});
  await page.getByRole('button',{name:'Close panel',exact:true}).click();await page.getByRole('alert').filter({hasText:'Fixture history temporarily unavailable'}).waitFor();
- await page.unroute('**/api/conversation/detail?**');const earlier=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/conversation/detail'&&response.ok()).then(response=>response.json());await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();const older=await earlier;assert.ok(older.items.length>0&&older.items.length<=100);await expect(page.locator('[data-message-id]')).toHaveCount(initialIds.length+older.items.length);
+ await page.unroute('**/api/conversation/detail?**');const earlier=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/conversation/detail'&&response.ok()).then(response=>response.json());await page.getByRole('alert').filter({hasText:'Fixture history temporarily unavailable'}).getByRole('button',{name:'Try again',exact:true}).click();const older=await earlier;assert.ok(older.items.length>0&&older.items.length<=100);await expect(page.locator('[data-message-id]')).toHaveCount(initialIds.length+older.items.length);
  const messageIds=await page.locator('[data-message-id]').evaluateAll(els=>els.map(el=>el.dataset.messageId));assert.equal(new Set(messageIds).size,messageIds.length);assert.deepEqual(messageIds.slice(-100),initialIds);assert.deepEqual(messageIds.slice(0,-100),older.items.map(row=>row.id));
  const alpha=await (await fetch(base+'/api/state?sessionId='+seeded.alpha,{headers})).json(),beta=await (await fetch(base+'/api/state?sessionId='+seeded.beta,{headers})).json();
  assert.equal(alpha.sessions.find(s=>s.id===seeded.alpha).messages.length,520);assert.equal(beta.sessions.find(s=>s.id===seeded.beta).messages.length,549);

@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {fixturePython} from './fixture-python.mjs';
 import './composer-test-helpers.mjs';
 // Real HTTP/SSE and saved JSONL, with a synthetic runtime and temporary home.
@@ -54,7 +54,6 @@ try{
  const range=(start,end)=>Array.from({length:end-start},(_,i)=>start+i);
  const renderedIds=()=>page.locator('[data-message-id]').evaluateAll(rows=>rows.map(row=>row.dataset.messageId));
  const messages=page.locator('[data-message-id]'),pane=page.locator('.a-messages');
- const earlierButton=()=>page.getByRole('button',{name:'Load earlier conversation',exact:true});
  const latest=()=>page.getByRole('button',{name:'End & follow',exact:true});
  await expect(messages).toHaveCount(20);
  await expect(pane).toHaveAttribute('aria-busy','false');
@@ -79,11 +78,11 @@ try{
  };
  await page.getByRole('textbox',{name:'Message Amplifier'}).fill('Keep this draft');
  await page.waitForFunction(()=>{const p=document.querySelector('.a-messages');return p.scrollHeight-p.scrollTop-p.clientHeight<3});
- // This explicit click is not a scroll gesture. Startup is20; each requested
- // older page independently keeps its existing up-to100-message contract.
- stage='manual-first-page';
+ // A directional gesture requests one older page. Startup is20; each page
+ // independently keeps its existing up-to100-message contract.
+ stage='directional-first-page';
  const firstResponse=observed(page.waitForResponse(response=>earlier(new URL(response.url()))));
- await earlierButton().evaluate(button=>button.click());
+ await scrollEarlierConversation(page);
  await acceptPage(await firstResponse,185,285);assert.equal(pages.length,1);
  await expect(pane).toHaveAttribute('aria-busy','false');
  await pane.evaluate(element=>element.scrollTop=60);
@@ -97,7 +96,7 @@ try{
  const secondResponse=observed(page.waitForResponse(response=>earlier(new URL(response.url()))));
  await pane.hover();await page.mouse.wheel(0,-60);
  await expect.poll(()=>pages.length).toBe(2);
- await expect(page.getByRole('button',{name:'Loading earlier conversation…',exact:true})).toBeDisabled();
+ await expect(page.getByText('Loading messages…',{exact:true})).toBeVisible();
  await expect(pane).toHaveAttribute('aria-busy','true');assert.deepEqual(await renderedIds(),ids);
  const anchor=await pane.evaluate(element=>{const first=element.querySelector('[data-message-id]');return {id:first.dataset.messageId,y:first.getBoundingClientRect().y}});
  releasePage();
@@ -109,10 +108,10 @@ try{
  await page.unroute('**/api/conversation/detail?*',holdPage);assert.equal(pages.length,2);
  stage='final-native-page';
  const finalResponse=observed(page.waitForResponse(response=>earlier(new URL(response.url()))));
- await earlierButton().evaluate(button=>button.click());
+ await scrollEarlierConversation(page);
  const finalPage=await acceptPage(await finalResponse,0,85);
  assert.equal(finalPage.hasEarlier,false);assert.equal(finalPage.before,null);assert.equal(pages.length,3);
- await expect(earlierButton()).toHaveCount(0);await expect(pane).toHaveAttribute('aria-busy','false');
+ await expect(pane).toHaveAttribute('aria-busy','false');
  assert.deepEqual((await inspect()).session.messages,before.session.messages);
  assert.deepEqual((await inspect()).files,before.files);
  // An older user message's complete body requires its exact issued descriptor,
@@ -169,7 +168,7 @@ try{
  };
  await page.route('**/api/conversation/detail?*',holdLate);
  await page.evaluate(()=>window.fixtureHistoryReads=[]);
- await earlierButton().evaluate(button=>button.click());await expect.poll(()=>!!capturedLate).toBe(true);
+ await scrollEarlierConversation(page);await expect.poll(()=>!!capturedLate).toBe(true);
  await expect(pane).toHaveAttribute('aria-busy','true');
  await page.evaluate(async id=>{const r=await window.amplifier.dispatch('session.select',{id});if(!r.accepted)throw Error('Fixture selection refused')},prepared.beta);
  await expect.poll(()=>page.evaluate(()=>window.fixtureHistoryReads.length>0&&window.fixtureHistoryReads.every(row=>row.signal?.aborted))).toBe(true);

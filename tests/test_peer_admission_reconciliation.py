@@ -5,7 +5,10 @@ import json
 
 import pytest
 
+from amplifier_web.collaboration_input import admit
+from amplifier_web.runtime_controls import RuntimeControls
 from amplifier_web.runtime import RuntimeOperationPending
+from test_collaboration_input import boundary, input_type
 from test_collaborative_workspaces import app, generation, send, settled, until
 from test_runtime_event_batches import reader
 
@@ -246,30 +249,36 @@ async def test_invalid_peer_identity_cannot_leave_an_inflight_fence(monkeypatch,
     await task
 
 
+@pytest.mark.parametrize('mode', ['auto', 'queue'])
 @pytest.mark.parametrize('waiting', [True, False])
-async def test_normal_no_effect_reply_preserves_existing_wait_policy(app, waiting):
+@pytest.mark.parametrize('effect', ['none', None])
+async def test_normal_no_effect_reply_preserves_existing_wait_policy(app, mode, waiting, effect):
     _, target = app.state['sessions']
     await generation(app, target, 'original-generation', ['original-input'])
     await until(lambda: not app.tasks)  # Finish the setup generation's scheduled inbox reconsideration.
+    if mode == 'queue': target['status'] = 'idle'  # The host's observation can lag native admission.
     calls = []
     async def no_effect(snapshot, args, guard, emit):
         calls.append(args['inputId'])
-        result = {'accepted': False, 'effect': 'none', 'waitingForBoundary': waiting}
+        result = {'accepted': False, 'waitingForBoundary': waiting}
+        if effect is not None: result['effect'] = effect
         await emit('runtime.delivery', {'sessionId': target['id'], 'inputId': args['inputId'],
             'interruptionRevision': 0, 'peerAdmission': result})
         return result
     app.runtime.collaboration_input = no_effect
-    await send(app, 'wait', mode='auto')
+    await send(app, 'wait', mode=mode)
     await until(lambda: calls and target['id'] not in app.collaboration.draining)
     result = app.collaboration.receipt('wait')
-    assert result['delivery'] == ('queued' if waiting else 'suppressed')
+    assert result['delivery'] == ('queued' if waiting and effect == 'none' else 'suppressed')
     assert calls == ['wait'] and not app.runtime.inputs
 
 
-async def test_prior_safe_wait_is_not_absence_evidence_for_the_next_attempt(app):
+@pytest.mark.parametrize('mode', ['auto', 'queue'])
+async def test_prior_safe_wait_is_not_absence_evidence_for_the_next_attempt(app, mode):
     _, target = app.state['sessions']
     await generation(app, target, 'original-generation', ['original-input'])
     await until(lambda: not app.tasks)  # Finish the setup generation's scheduled inbox reconsideration.
+    if mode == 'queue': target['status'] = 'idle'
     calls = []
     async def admit(snapshot, args, guard, emit):
         calls.append(args['inputId'])
@@ -280,7 +289,7 @@ async def test_prior_safe_wait_is_not_absence_evidence_for_the_next_attempt(app)
             return result
         raise RuntimeOperationPending('control')
     app.runtime.collaboration_input = admit
-    await send(app, 'wait-then-timeout', mode='auto')
+    await send(app, 'wait-then-timeout', mode=mode)
     await until(lambda: calls and target['id'] not in app.collaboration.draining)
     first = app.collaboration.receipt('wait-then-timeout')
     assert first['delivery'] == 'queued' and first['admission']['effect'] == 'none'
@@ -290,7 +299,64 @@ async def test_prior_safe_wait_is_not_absence_evidence_for_the_next_attempt(app)
     value = await settled(app, 'wait-then-timeout', 'unknown')
     assert value['admissionOrder'] > first['admissionOrder']
     assert value['admission'].get('effect') != 'none' and calls == ['wait-then-timeout'] * 2
+    await app.collaboration.drain(target['id'])
+    assert calls == ['wait-then-timeout'] * 2
     await app.on_runtime_event('runtime.delivery', {'sessionId': target['id'], 'inputId': 'wait-then-timeout',
         'interruptionRevision': 0, 'peerAdmission': {'accepted': True, 'inputId': 'wait-then-timeout', 'mode': 'queue'}})
     assert app.collaboration.receipt('wait-then-timeout')['delivery'] == 'accepted'
     assert calls == ['wait-then-timeout'] * 2
+
+
+@pytest.mark.parametrize('change', ['none', 'stop', 'task', 'unknown'])
+async def test_queue_busy_race_reconsiders_original_only_at_native_boundary(app, boundary, input_type, change):
+    _, target = app.state['sessions']
+    await until(lambda: not app.tasks)
+    b = boundary
+    b.controls.runtime = b.runtime
+    b.controls.coordinator.get = lambda name: None
+    b.controls.tasks.record = lambda: target.get('task') or app.coordination.task(target['id'])
+    b.controls.require_idle = lambda: RuntimeControls.require_idle(b.controls)
+    b.runtime.generation = {'id': 'notification'}
+    b.runtime.queued_inputs = 0
+    b.runtime.submit.return_value = 'queued-race'
+    async def authorize(args):
+        return app.collaboration.admission(target['id'], args)
+    attempts = []
+    async def native(snapshot, args, guard, emit):
+        attempts.append(args['inputId'])
+        assert guard() is None and not args.get('automaticDelivery')
+        if len(attempts) == 1:
+            # Another admitted input starts after the host selected an idle row.
+            await generation(app, target, 'notification', ['notice'])
+        result = await admit(b.controls, b.runtime, args, b.activation, authorize,
+                             stop_epoch=lambda: target.get('interruptionRevision', 0))
+        await emit('runtime.delivery', {'sessionId': target['id'], 'inputId': args['inputId'],
+            'interruptionRevision': 0, 'peerAdmission': result})
+        return result
+    app.runtime.collaboration_input = native
+    await send(app, 'queued-race', mode='queue')
+    await until(lambda: attempts and target['id'] not in app.collaboration.draining)
+    waiting = app.collaboration.receipt('queued-race')
+    assert waiting['delivery'] == 'queued' and waiting['admission']['effect'] == 'none'
+    assert attempts == ['queued-race'] and b.runtime.submit.await_count == 0
+    if change == 'stop': target['interruptionRevision'] = 1
+    elif change == 'task': target['task'] = {'id': 'replacement-task', 'revision': 1, 'status': 'active'}
+    elif change == 'unknown': b.runtime.submit.side_effect = RuntimeOperationPending('control')
+    b.runtime.generation = None
+    await app.on_runtime_event('runtime.generation', {'sessionId': target['id'], 'rootSessionId': target['id'],
+        'event': 'generation.finished', 'generation_id': 'notification', 'input_ids': ['notice'],
+        'disposition': 'manager_turn_finished'})
+    # A finished generation is not idle proof; the native worker emits both.
+    await app.on_runtime_event('runtime.status', {'sessionId': target['id'],
+        'status': 'idle', 'event': 'session.idle'})
+    expected = 'accepted' if change == 'none' else 'unknown' if change == 'unknown' else 'suppressed'
+    result = await settled(app, 'queued-race', expected)
+    await app.collaboration.drain(target['id'])
+    assert result['inputId'] == waiting['inputId'] and result['mode'] == 'queue'
+    submitted = change in {'none', 'unknown'}
+    assert b.runtime.submit.await_count == int(submitted)
+    assert attempts == ['queued-race'] * (2 if submitted else 1)
+    if submitted:
+        command = b.runtime.submit.call_args.args[0]
+        assert command.kind == 'user' and command.id == waiting['inputId']
+    b.capability['submit'].assert_not_awaited()

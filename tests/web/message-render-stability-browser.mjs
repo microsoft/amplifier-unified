@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import './composer-test-helpers.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -113,7 +113,7 @@ try{
  await user.getByRole('button',{name:'Cancel',exact:true}).click();
  await expect(user.locator('.a-markdown')).toContainText('Saved message 118');
  // Keep earlier-history loading and chat-specific drafts working.
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+ await scrollEarlierConversation(page);
  await expect(page.locator('[data-message-id="message-0"]')).toBeAttached();
  await action('session.create');
  await expect(composer).toHaveDraft('');

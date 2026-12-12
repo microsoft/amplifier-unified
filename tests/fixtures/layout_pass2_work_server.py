@@ -18,12 +18,26 @@ import tempfile
 import zipfile
 
 
+def branded_index(package, snapshot):
+    """Render wheel HTML with the fixture's observed listener presentation."""
+    from amplifier_web.instance_branding import InstanceBranding
+
+    # document/icon_url read only this public snapshot. No second listener,
+    # settings store, default hostname or copied HTML transformation is needed.
+    branding = object.__new__(InstanceBranding)
+    branding._snapshot = snapshot
+    source = (package / "static" / "index.html").read_text(encoding="utf-8")
+    return branding.document(source).encode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--phase", required=True,
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--phase",
         choices=("detail", "questions", "approvals", "workspace", "workspace-config", "navigation"),
     )
+    mode.add_argument("--branded-index", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     assert sys.flags.isolated and sys.dont_write_bytecode, "Launch with -I -B"
@@ -79,6 +93,15 @@ def main():
         for name, value in checked.items() if name.startswith("amplifier_web/static/")
     }
     assert "index.html" in static and any(name.endswith(".js") for name in static)
+    if args.branded_index:
+        snapshot = json.load(sys.stdin)
+        print(json.dumps({
+            "rawSha256": static["index.html"],
+            "servedSha256": digest(branded_index(package, snapshot)),
+            "transformSha256": checked["amplifier_web/instance_branding.py"],
+            "branding": snapshot,
+        }), flush=True)
+        return
     print(json.dumps({
         "fixture": "layout-pass2-provenance", "phase": args.phase,
         "pid": os.getpid(), "packageRoot": str(package),

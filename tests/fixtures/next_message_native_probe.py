@@ -80,7 +80,8 @@ def offline_discovery(root, binding):
     # downloader is needed: the fixture's explicit modules are already installed.
     async def resolver(home, workspace, bundle=None, app_bundle=None, **kwargs):
         if binding and kwargs.get('catalog'):
-            manager = SetupManager(home)
+            shared_catalog = kwargs.get('catalog_cache')
+            manager = SetupManager(home, catalog=shared_catalog)
             # Replace only dependency/probe transport with a local metadata
             # fixture; host discovery, cache and binding producers stay real.
             async def offline_probe(action, args, workspace):
@@ -100,7 +101,8 @@ def offline_discovery(root, binding):
                 return await manager.discover_catalog(workspace, instance=kwargs.get('instance'),
                     selected_only=kwargs.get('selected_only', False))
             finally:
-                await manager.catalog.close()
+                if shared_catalog is None:
+                    await manager.catalog.close()
         return await query({'home': str(home), 'workspace': workspace, 'bundle': bundle,
             'sessionId': kwargs.get('session_id'), 'catalog': kwargs.get('catalog', False),
             'refresh': kwargs.get('refresh', False), 'replacement': kwargs.get('replacement'),

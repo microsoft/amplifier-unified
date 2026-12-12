@@ -131,9 +131,16 @@ try{
  await model.locator('button.a-execution-action-line').click();await model.locator('button.a-execution-action-line').click();assert.equal(requestReads.length,2);
  await expect(inspector.getByRole('button',{name:/^View request/})).toBeVisible();assert.equal(responseReads.length,1);
  const noRequest=interim.locator('[data-kind="llm"]');await noRequest.locator('button.a-execution-action-line').click();assert.match(await inspector.innerText(),/This call’s request recording isn’t available here/);
- const priorWindow=await saved.getAttribute('data-group-id');
+ const workProjection=async()=>JSON.parse(await page.locator('.a-messages').getAttribute('data-work-projection'));
+ const priorProjection=await workProjection();
  await control({op:'canonical-append'});
- await expect(saved).not.toHaveAttribute('data-group-id',priorWindow,{timeout:15000});
+ await expect.poll(async()=>{
+  const projection=await workProjection();
+  return projection.status==='ready'&&projection.current===true&&projection.receipt?.scope==='recent-events'&&
+   projection.hostInstanceId===priorProjection.hostInstanceId&&projection.sessionId===priorProjection.sessionId&&
+   projection.receipt.generation>priorProjection.receipt.generation&&
+   typeof projection.receipt.windowKey==='string'&&projection.receipt.windowKey!==priorProjection.receipt.windowKey;
+ },{timeout:15000}).toBe(true);
  await checkGroups(['canonical@before','canonical@interim','canonical@final']);
  assert.deepEqual(await order(),['before','before','interim','interim','final','final']);
  const finalGroup=page.locator('[data-group-id$="@final"]'),finalToggle=finalGroup.locator('button.a-execution-turn-line');

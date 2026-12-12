@@ -1,6 +1,6 @@
 // Focused actual-host regression: older history must not erase an adjacent peer run.
 import './composer-test-helpers.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -33,7 +33,7 @@ try{
   const sourceRows=await page.evaluate(ids=>{const s=window.amplifier.getState(),session=s.sessions.find(x=>x.id===s.selectedSessionId);return {window:session.messageWindow,rows:session.messages.filter(row=>ids.includes(row.id)).map(row=>({id:row.id,inputId:row.inputId,via:row.via,inputOrigin:row.inputOrigin,attribution:row.attribution||null}))}},facts.originals);
   assert.deepEqual(sourceRows.rows.map(row=>row.id),facts.originals);
   if(partial){
-   await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+   await scrollEarlierConversation(page);
    await expect(page.locator(`[data-message-id="${facts.earlierRecipient}"]`)).toBeAttached();
   }
   const run=page.locator('.a-peer-run');

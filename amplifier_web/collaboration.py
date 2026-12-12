@@ -1291,7 +1291,7 @@ class Collaboration:
                         snapshot, arguments, lambda: self.guard(self.receipt(identity)), self.service.on_runtime_event)
                     phase = "accepted" if result.get("accepted") else (
                         "queued" if result.get('effect') == 'none' and (result.get('waitingForUpdate') is True
-                        or automatic_delivery(receipt) and result.get('waitingForBoundary') is True) else
+                        or result.get('waitingForBoundary') is True) else
                         "not_sent" if result.get("delivery") == "not_sent" else "suppressed")
                 except BaseException as exc:
                     result, phase = {"reason": "Admission outcome unknown; no replay."}, "unknown"

@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -140,7 +140,7 @@ try{
  // The remaining earlier messages are reachable through a separate deliberate
  // page request; the default startup suffix is not missing canonical history.
  const finalResponse=page.waitForResponse(response=>earlierMessage(new URL(response.url())));
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+ await scrollEarlierConversation(page);
  const final=await finalResponse;assert.equal(final.status(),200);
  const finalPage=await final.json();pageFacts.push(finalPage);
  assert.equal(new URL(final.url()).searchParams.get('before'),firstPage.before);
