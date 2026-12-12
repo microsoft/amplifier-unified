@@ -3703,3 +3703,55 @@ fixture-worker={path=''' + json.dumps(str(worker)) + '''}
         'runtime-fixture': '0.0.0', 'fixture-worker': '1.0.0',
         'fixture-shared': '1.2.3', 'fixture-recipes': '2.0.0'}
     assert {path.name: path.read_bytes() for path in evidence.iterdir()} == original_evidence
+
+
+def test_qualify_host_dependencies_preserves_authored_commit_pins(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        'qualify_host_dependencies', ROOT / 'scripts/qualify_host_dependencies.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    pyproject = tmp_path / 'pyproject.toml'
+    pin_a = '920afed54b9c2741736190f3fbd09007dba4f1f4'
+    pin_b = '509cabe8bd4aa6c54c54ca9d99e6b5ff79180632'
+    pyproject.write_text(
+        '[project]\n'
+        'name = "demo"\n'
+        'version = "0.1.0"\n'
+        'dependencies = [\n'
+        f'  "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@{pin_a}",\n'
+        f'  "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@{pin_b}#subdirectory=modules/tool-skills",\n'
+        '  "amplifier-foundation @ git+https://github.com/microsoft/amplifier-foundation@main",\n'
+        '  "amplifier-core>=2.0.2",\n'
+        ']\n',
+        encoding='utf-8',
+    )
+    pinned = module.pinned_project_revisions(pyproject)
+    assert pinned == {
+        'amplifier-module-tool-mcp': pin_a,
+        'amplifier-module-tool-skills': pin_b,
+    }
+    components = [
+        {'name': 'amplifier-module-tool-mcp', 'version': '0.3.1',
+         'url': 'https://github.com/microsoft/amplifier-module-tool-mcp', 'revision': 'a' * 40},
+        {'name': 'amplifier-module-tool-skills', 'version': '1.0.0',
+         'url': 'https://github.com/microsoft/amplifier-bundle-skills', 'revision': 'b' * 40,
+         'subdirectory': 'modules/tool-skills'},
+        {'name': 'amplifier-foundation', 'version': '1.0.0',
+         'url': 'https://github.com/microsoft/amplifier-foundation', 'revision': 'c' * 40},
+        {'name': 'amplifier-core', 'version': '2.0.2'},
+    ]
+    refreshed = module.refresh_component_specs(components, pinned)
+    assert refreshed == [
+        {'name': 'amplifier-module-tool-mcp', 'version': '0.3.1',
+         'url': 'https://github.com/microsoft/amplifier-module-tool-mcp', 'revision': pin_a},
+        {'name': 'amplifier-module-tool-skills', 'version': '1.0.0',
+         'url': 'https://github.com/microsoft/amplifier-bundle-skills', 'revision': pin_b,
+         'subdirectory': 'modules/tool-skills'},
+        {'name': 'amplifier-foundation', 'version': '1.0.0',
+         'url': 'https://github.com/microsoft/amplifier-foundation', 'revision': 'main'},
+        {'name': 'amplifier-core', 'version': '2.0.2'},
+    ]
+    # Also confirm real repo pins are discovered cleanly.
+    repo_pins = module.pinned_project_revisions(ROOT / 'pyproject.toml')
+    assert repo_pins.get('amplifier-module-tool-mcp') == pin_a
+    assert repo_pins.get('amplifier-module-tool-skills') == pin_b
