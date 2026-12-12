@@ -22,8 +22,8 @@ reuses compatible public runtimes.
    notes and selected web assets and starts **Fast release checks**. Inspect the
    changes and check results, mark the PR ready, and merge through the normal
    repository rules. No local preparation or second build is needed.
-3. Watch **Publish application release**, its automatic **Post-release
-   verification**, and **Deliver application release**. Delivery finishes only
+3. Watch **Publish application release**, its automatic **Release smoke and
+   nightly verification** (`post-release.yml`), and **Deliver application release**. Delivery finishes only
    when its final completion receipt is successful. A published tag alone is
    not a completed release.
 
