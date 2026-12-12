@@ -26,7 +26,7 @@ dependencies = [
     "watchfiles>=1.1,<2",
     "mcp>=2.3,<3",
     # Accepted shared SDK transport and modern capability owner.
-    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@920afed54b9c2741736190f3fbd09007dba4f1f4",
+    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@e7da386fb2d632793e4f92614a40647f53aeb880",
     # Shared manifest and skill-scope policy also run in the host bridge.
     "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@509cabe8bd4aa6c54c54ca9d99e6b5ff79180632#subdirectory=modules/tool-skills",
     "httpx>=0.28,<1",
