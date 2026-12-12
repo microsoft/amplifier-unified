@@ -498,6 +498,12 @@ def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
     assert workflow['concurrency']['cancel-in-progress'] is False
     jobs = workflow['jobs']
     native = jobs['deliver']
+    line_ends = next(step for step in native['steps']
+                     if step.get('run') == 'git config --global core.autocrlf false')
+    assert line_ends['if'] == "runner.os == 'Windows'"
+    assert all(native['steps'].index(line_ends) < index
+               for index, step in enumerate(native['steps'])
+               if step.get('uses', '').startswith('actions/checkout@'))
     assert native['runs-on'] == '${{ matrix.runner }}'
     assert native['strategy']['fail-fast'] is False
     probe = next(step for step in native['steps'] if 'release_delivery.py smoke' in step.get('run', ''))

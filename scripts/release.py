@@ -392,7 +392,7 @@ def release_notes(root, expected):
     if not path.is_file():
         raise ValueError('Release notes module is required')
     module = notes_module(root)
-    entries = module.parse((root / 'amplifier_web/release-notes.json').read_text(), expected)
+    entries = module.parse((root / 'amplifier_web/release-notes.json').read_text(encoding='utf-8'), expected)
     return module.markdown(entries, expected)
 
 
