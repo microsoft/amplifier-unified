@@ -350,3 +350,40 @@ def test_terminal_receipts_join_only_their_saved_assistant_occurrence(tmp_path, 
     generations[0]['nativeTerminal']['rootSessionId'] = 'other'
     generations[1]['finalMessageRefs']['sequences'].append(12)
     assert ids() == ['native-0', 'native-1', 'live-0', 'live-1', 'pending']
+
+
+def test_anchored_assistant_messages_are_aliased_once_without_duplication(tmp_path, monkeypatch):
+    from amplifier_web import history_query as history
+
+    native = [
+        dict(id='native-interim', nativeIndex=4, role='assistant', text='Checking logs.'),
+        dict(id='native-final', nativeIndex=12, role='assistant', text='Root cause confirmed.'),
+    ]
+    visible = [
+        dict(id='live-interim', role='assistant', text='Checking logs.',
+             source='amplifier', inputId='in-1', generationId='gen-1', nativeIndex=4),
+        dict(id='live-final', role='assistant', text='Root cause confirmed.',
+             source='amplifier', inputId='in-1', generationId='gen-1', nativeIndex=12),
+        dict(id='live-pending', role='assistant', text='Still working.',
+             source='amplifier', inputId='in-2', generationId='gen-2'),
+    ]
+    session = dict(id='s', nativeProject='p', messages=visible)
+    monkeypatch.setattr('amplifier_web.automatic_history.directory', lambda row: tmp_path)
+    monkeypatch.setattr('amplifier_web.automatic_history.read_transcript', lambda *a, **kw:
+                        dict(messages=native, revision='r'))
+
+    rows, _ = history._rows(history._read_snapshot(session))
+    assert [(row['id'], row['text']) for row in rows] == [
+        ('live-interim', 'Checking logs.'),
+        ('live-final', 'Root cause confirmed.'),
+        ('live-pending', 'Still working.'),
+    ]
+
+    # Ambiguous or text-mismatched nativeIndex claims must not alias.
+    ambiguous = dict(id='live-interim-dup', role='assistant', text='Checking logs.',
+                     source='amplifier', inputId='in-1', nativeIndex=4)
+    session_ambig = dict(id='s', nativeProject='p', messages=[*visible, ambiguous])
+    rows_ambig, _ = history._rows(history._read_snapshot(session_ambig))
+    assert [row['id'] for row in rows_ambig] == [
+        'native-interim', 'live-final', 'live-interim', 'live-pending', 'live-interim-dup',
+    ]

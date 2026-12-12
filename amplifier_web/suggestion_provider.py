@@ -264,7 +264,9 @@ async def complete(provider, config, model, transcript, info, *, effort=None, pr
         raise ValueError('Nontext suggestion response')
     # Match the ordinary public-text boundary for known private reasoning.
     # Never read, log or project those payloads; tools/unknown kinds still fail.
-    texts = [block.text for block in blocks if getattr(block, 'type', None) == 'text']
+    texts = [block.text for block in blocks
+             if getattr(block, 'type', None) == 'text'
+             and isinstance(getattr(block, 'text', None), str) and block.text]
     if not texts:
         raise ValueError('No public suggestion response')
     suggestion = parse(''.join(texts), progress=progress)

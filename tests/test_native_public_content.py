@@ -292,3 +292,53 @@ def test_trailing_empty_signed_text_block_does_not_duplicate_reply_on_merge(tmp_
     nav_facts, nav_read = source({**session, 'historyManaged': True})
     assert [fact[0] for fact in nav_facts] == [row['id'] for row in page['messages']]
     assert nav_read([1])[0]['text'] == 'Here is the final answer.'
+
+
+def test_shared_projection_version_invalidates_display_and_navigation_together(tmp_path, monkeypatch):
+    from amplifier_foundation.session.history import SessionHistoryStore
+    from amplifier_web import native_message_projection as projection
+    from amplifier_web.conversation_navigation import source
+    from amplifier_web.session_health import recovery_context
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path))
+    directory = tmp_path / 'projects/project/sessions/native'
+    directory.mkdir(parents=True)
+    raw = [
+        {'role': 'user', 'content': 'Hello'},
+        {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': 'Internal', 'visibility': 'internal'},
+            {'type': 'text', 'text': '', 'signature': 'seal-only'},
+            {'type': 'tool_call', 'id': 'call-1', 'name': 'bash', 'input': {}},
+        ]},
+        {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': 'Done.'},
+            {'type': 'text', 'text': '', 'signature': 'seal-final'},
+        ]},
+    ]
+    (directory / 'transcript.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in raw))
+
+    # Recovery history must drop empty signed text blocks instead of emitting empty assistant rows.
+    recovery, _ = recovery_context(raw)
+    assert [row for row in recovery if row['role'] == 'assistant'] == [
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Done.'}], 'metadata': {}}
+    ]
+
+    scope = {'id': 'conversation', 'nativeIdentity': 'native', 'nativeProject': 'project', 'historyManaged': True}
+    page_before = read_transcript(scope, include_activity=False)
+    facts_before, _ = source(scope)
+    assert len(page_before['messages']) == 2 and len(facts_before) == 2
+
+    # Bumping PROJECTION_VERSION alone must invalidate both display and navigation caches.
+    index = SessionHistoryStore(directory).indexed_messages()
+    display_key_v1 = projection.projection_key('unified-display', 7, 'native')
+    nav_key_v1 = projection.projection_key('unified-navigation', 10, 'conversation')
+    assert display_key_v1 != nav_key_v1
+    monkeypatch.setattr(projection, 'PROJECTION_VERSION', projection.PROJECTION_VERSION + 1)
+    assert projection.projection_key('unified-display', 7, 'native') != display_key_v1
+    assert projection.projection_key('unified-navigation', 10, 'conversation') != nav_key_v1
+    # Re-reading under the bumped shared version computes fresh valid facts.
+    page_after = read_transcript(scope, include_activity=False)
+    facts_after, _ = source(scope)
+    assert page_after['messages'] == page_before['messages']
+    assert facts_after == facts_before
+    assert index.rows is not None
