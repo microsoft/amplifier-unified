@@ -18,6 +18,22 @@ import tempfile
 import zipfile
 
 
+class _SealedArchive(dict):
+    """JSON receipt plus the extraction check completed in this invocation.
+
+    Serializing the receipt deliberately loses this in-memory result. An
+    independent publisher must validate the archive's members again.
+    """
+    _fields = ('sha256', 'manifestSha256', 'target', 'version', 'source', 'revision')
+
+    def __init__(self, receipt):
+        super().__init__(receipt)
+        self._validated = tuple(receipt[key] for key in self._fields)
+
+    def matches(self, receipt):
+        return self._validated == tuple(receipt.get(key) for key in self._fields)
+
+
 def seal(host: Path, output: Path, *, expected_sha256: str, target: str) -> dict:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from amplifier_web.consumer_bundles import stage_archive, validate_bundle
@@ -36,12 +52,15 @@ def seal(host: Path, output: Path, *, expected_sha256: str, target: str) -> dict
         manifest.write_bytes((host / "bundle.json").read_bytes())
         inventory = {row["path"]: row for row in bundle["files"]}
         inventory["bundle.json"] = {"mode": 0o644}
-        with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as package:
+        with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as package:
             for relative, row in sorted(inventory.items()):
                 info = zipfile.ZipInfo(relative, date_time=(1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
                 info.external_attr = (stat.S_IFREG | row["mode"]) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
+                # Streaming an existing ZipInfo does not inherit the enclosing
+                # ZipFile's level. Favor release latency over smallest ZIP size.
+                info.compress_level = 1
                 with (host / relative).open("rb") as source, package.open(info, "w", force_zip64=True) as dest:
                     shutil.copyfileobj(source, dest)
         with archive.open("rb") as stream:
@@ -59,10 +78,10 @@ def seal(host: Path, output: Path, *, expected_sha256: str, target: str) -> dict
         if output.exists() or output.is_symlink():
             raise ValueError("Archive output appeared during preparation.")
         stage.rename(output)
-        return {"archive": str(output / archive.name), "manifest": str(output / manifest.name),
+        return _SealedArchive({"archive": str(output / archive.name), "manifest": str(output / manifest.name),
                 "sha256": archive_digest, "manifestSha256": expected_sha256,
                 "version": bundle["version"], "source": bundle["source"],
-                "revision": bundle["source"], "target": target}
+                "revision": bundle["source"], "target": target})
     finally:
         if stage.exists():
             shutil.rmtree(stage)

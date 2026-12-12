@@ -144,10 +144,11 @@ def test_sealed_host_appends_exact_composition_without_rebuilding_public_runtime
     assert not c.uploads
 
 
+@pytest.mark.parametrize('in_process', [False, True])
 @pytest.mark.parametrize('damage', ['version', 'source', 'revision', 'target', 'manifestSha256',
                                   'archive-name', 'manifest-name', 'missing', 'digest',
                                   'member', 'symlink', 'public-conflict'])
-def test_sealed_host_refuses_changed_binding_or_bytes_before_upload(publication, tmp_path, damage):
+def test_sealed_host_refuses_changed_binding_or_bytes_before_upload(publication, tmp_path, damage, in_process):
     c = publication
     receipt, value, archive = sealed_composition(c, tmp_path)
     if damage in {'version', 'source', 'revision', 'target', 'manifestSha256'}:
@@ -172,7 +173,71 @@ def test_sealed_host_refuses_changed_binding_or_bytes_before_upload(publication,
         c.public['v1.0.0'][archive.name] = b'occupied immutable name'
     receipt.write_text(json.dumps(value))
     with pytest.raises((ValueError, OSError)):
-        publish(c, host_archive_receipt=receipt)
+        publish(c, host_archive_receipt=receipt, sealed_archive=value if in_process else None)
+    assert not c.uploads
+
+
+def test_same_invocation_seal_reuses_member_validation_but_independent_publisher_does_not(
+        publication, tmp_path, monkeypatch):
+    c = publication
+    c.recipe['runtime']['url'] = c.recipe['runtime']['url'].replace('/v1.0.0/', '/v0.9.0/')
+    c.recipe_path.write_text(json.dumps(c.recipe))
+    c.receipt['recipe'] = packaging.file_receipt(c.recipe_path)
+    c.recipe_receipt.write_text(json.dumps(c.receipt))
+    c.public['v0.9.0'] = {c.runtime.name: c.runtime.read_bytes()}
+    name = f'amplifier-unified-1.0.0-{c.recipe["target"]}.zip'
+    reads = []
+    original = zipfile.ZipFile.open
+
+    def counted(package, entry, mode='r', *args, **kwargs):
+        if mode == 'r' and package.filename and Path(package.filename).name == name:
+            reads.append(entry.filename if isinstance(entry, zipfile.ZipInfo) else entry)
+        return original(package, entry, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, 'open', counted)
+    receipt, value, archive = sealed_composition(c, tmp_path)
+    manifest = json.loads(Path(c.receipt['manifest']['path']).read_bytes())
+    members = {row['path'] for row in manifest['files']}
+    assert set(reads) == members | {'bundle.json'}  # Real extraction still checked every member.
+    reads.clear()
+    publish(c, native_original=None, host_archive_receipt=receipt, sealed_archive=value)
+    assert reads == []
+    assert c.public['v1.0.0'][name] == archive.read_bytes()
+    assert c.uploads[-1] == c.recipe_path.name  # Recipe still follows verified payload publication.
+
+    # A new invocation has only JSON; it independently decompresses/hashes every member.
+    c.uploads.clear()
+    publish(c, native_original=None, host_archive_receipt=receipt)
+    assert set(reads) == members | {'bundle.json'}
+    assert len(reads) == len(members) + 1
+    assert c.uploads == []
+
+
+def test_serialized_receipt_cannot_skip_archive_validation(publication, tmp_path):
+    receipt, value, _ = sealed_composition(publication, tmp_path)
+    with pytest.raises(ValueError, match='validation differs'):
+        publish(publication, host_archive_receipt=receipt, sealed_archive=json.loads(json.dumps(value)))
+    with pytest.raises(ValueError, match='exact archive receipt'):
+        publish(publication, sealed_archive=value)
+    assert not publication.uploads
+
+
+def test_in_process_validation_keeps_publication_mutation_guard(publication, tmp_path, monkeypatch):
+    c = publication
+    receipt, value, archive = sealed_composition(c, tmp_path)
+    matching = publisher.matching_asset
+    # Occupied immutable archive passes its public readback; a concurrent local
+    # change after validation must still refuse before any upload.
+    c.public['v1.0.0'][archive.name] = archive.read_bytes()
+
+    def changed(repository, tag, path, item, *, owner):
+        matching(repository, tag, path, item, owner=owner)
+        if path == archive:
+            path.write_bytes(path.read_bytes() + b'changed after validation')
+
+    monkeypatch.setattr(publisher, 'matching_asset', changed)
+    with pytest.raises(ValueError, match='changed during publication'):
+        publish(c, host_archive_receipt=receipt, sealed_archive=value)
     assert not c.uploads
 
 

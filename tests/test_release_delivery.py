@@ -1,5 +1,6 @@
 """Hosted orchestration must preserve canonical package and publication owners."""
 import base64
+from collections import Counter
 import copy
 import io
 import json
@@ -170,6 +171,146 @@ def test_old_recipe_sequence_comes_from_verified_body_not_its_version(selected):
                                       read=lambda url, **kwargs: raw)
 
 
+@pytest.mark.parametrize('target_count', [2, 6])
+def test_fresh_plan_reads_each_selected_recipe_once(selected, tmp_path, monkeypatch, record_property, target_count):
+    """Count public metadata requests through the actual fresh-plan owner."""
+    from scripts import consumer_release_handoff
+    targets = sorted(delivery.smoke_owner.RUNNERS)[:target_count]
+    public = dict(selected.public)
+    snapshot = copy.deepcopy(selected.snapshot)
+    snapshot['catalog']['channels'] = {name: {} for name in delivery.channels.CHANNELS}
+    original = selected.plan['targets']['linux-x86_64']['origin']['recipe']
+    original_manifest = json.loads(public[original['manifest']['url']])
+    rows, recipe_urls, manifest_urls = [], [], []
+    for target in targets:
+        # This case qualifies metadata planning, not the payloads of these targets.
+        manifest = {**original_manifest, 'target': target}
+        manifest_raw = delivery.encoded(manifest)
+        manifest_url = delivery.composition.RELEASE_URL + f'v1.0.0/manifest-{target}.json'
+        public[manifest_url] = manifest_raw
+        recipe = {**original, 'target': target, 'manifest': {
+            'url': manifest_url, 'sha256': delivery.digest(manifest_raw), 'size': len(manifest_raw)}}
+        name = delivery.composition.recipe_name(recipe)
+        raw = delivery.encoded(recipe)
+        chosen = {'url': delivery.composition.RELEASE_URL + 'v1.0.0/' + name,
+                  'sha256': delivery.digest(raw), 'size': len(raw)}
+        public[chosen['url']] = raw
+        rows.append({'name': name, 'state': 'uploaded', 'digest': 'sha256:' + chosen['sha256'],
+                     'browser_download_url': chosen['url'], 'size': chosen['size']})
+        for entries in snapshot['catalog']['channels'].values():
+            entries[target] = chosen
+        recipe_urls.append(chosen['url'])
+        manifest_urls.append(manifest_url)
+    snapshot['sha256'] = delivery.digest(delivery.encoded(snapshot['catalog']))
+    reads, inventory_calls, uploaded = [], [], {}
+    def read(url, **kwargs):
+        reads.append(url)
+        return public[url]
+    def api(*args):
+        inventory_calls.append(args)
+        return [{'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False, 'assets': rows}]
+    original_sequences, original_make, original_read = delivery.published_sequences, delivery.make_plan, delivery.read_asset
+    monkeypatch.setattr(delivery, 'published_sequences', lambda **kwargs: original_sequences(api=api, read=read, **kwargs))
+    monkeypatch.setattr(delivery, 'make_plan', lambda *args, **kwargs: original_make(*args, read=read, **kwargs))
+    monkeypatch.setattr(delivery, 'read_asset', lambda item, **kwargs: original_read(item, **{**kwargs, 'read': read}))
+    monkeypatch.setattr(delivery, 'inventory', lambda tag: {**selected.assets, **uploaded})
+    monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: copy.deepcopy(snapshot))
+    monkeypatch.setattr(delivery, 'git_head', lambda root: selected.identity['revision'])
+    monkeypatch.setattr(delivery, 'trusted_tools', lambda: 'e' * 40)
+    monkeypatch.setattr(consumer_release_handoff, 'delivery_policy', lambda root: (set(targets), True))
+    def upload(command, **kwargs):
+        raw = Path(command[4]).read_bytes()
+        url = delivery.composition.RELEASE_URL + 'v1.1.0/' + delivery.PLAN
+        public[url] = raw
+        uploaded[delivery.PLAN] = {'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw),
+                                   'size': len(raw), 'browser_download_url': url}
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(delivery.subprocess, 'run', upload)
+    plan = delivery.freeze_plan(selected.identity, tmp_path, tmp_path / 'plan.json')
+    assert set(plan['targets']) == set(targets) and plan['sequence'] == 6
+    assert plan['publishedSequences']['recipeCount'] == target_count
+    assert len(plan['publishedSequences']['verified']) == target_count
+    assert all(set(row) == {'artifact', 'sequence'} for row in plan['publishedSequences']['verified'])
+    assert len(inventory_calls) == 1
+    counts = Counter(reads)
+    record_property('public_recipe_reads', json.dumps({url: counts[url] for url in recipe_urls}, sort_keys=True))
+    record_property('public_metadata_reads', len(reads))
+    assert {url: counts[url] for url in manifest_urls} == dict.fromkeys(manifest_urls, 1)
+    assert counts[uploaded[delivery.PLAN]['browser_download_url']] == 1
+    assert {url: counts[url] for url in recipe_urls} == dict.fromkeys(recipe_urls, 1)
+    assert len(reads) == 2 * target_count + 1
+
+
+@pytest.mark.parametrize('changed', ['target', 'url', 'sha256', 'size', 'manifest'])
+def test_recipe_reuse_refuses_different_selection_and_still_reads_manifests(selected, changed):
+    snapshot, public = copy.deepcopy(selected.snapshot), dict(selected.public)
+    chosen = snapshot['catalog']['channels']['recommended']['linux-x86_64']
+    cached = {delivery._recipe_key(item, target): None
+              for target, item in snapshot['catalog']['channels']['recommended'].items()}
+    rows = [{'name': Path(item['url']).name, 'state': 'uploaded', 'digest': 'sha256:' + item['sha256'],
+             'browser_download_url': item['url'], 'size': item['size']}
+            for item in snapshot['catalog']['channels']['recommended'].values()]
+    reads = []
+    def read(url, **kwargs):
+        reads.append(url)
+        return public.get(url, b'not the selected public recipe')
+    proof = delivery.published_sequences(recipes=cached, read=read,
+        api=lambda *args: [{'tag_name': 'v1.0.0', 'assets': rows}])
+    assert all(cached.values())
+    reads.clear()
+    if changed == 'manifest':
+        manifest_url = json.loads(public[chosen['url']])['manifest']['url']
+        public[manifest_url] += b'changed'
+        required_read = manifest_url
+    else:
+        replacement = dict(chosen)
+        if changed == 'url':
+            replacement['url'] = chosen['url'].replace('/v1.0.0/', '/v0.9.0/')
+        elif changed == 'sha256':
+            replacement['sha256'] = 'f' * 64
+        elif changed == 'size':
+            replacement['size'] += 1
+        target = 'linux-aarch64' if changed == 'target' else 'linux-x86_64'
+        for entries in snapshot['catalog']['channels'].values():
+            entries[target] = replacement
+        required_read = replacement['url']
+    with pytest.raises(ValueError, match='different platform|differs from its selected bytes'):
+        delivery.make_plan(selected.identity, snapshot, selected.runtimes, selected.assets,
+                           sequences=proof, recipes=cached, read=read)
+    assert required_read in reads
+
+
+def test_recipe_reuse_keeps_legacy_ceiling_and_does_not_retain_unselected_bodies(selected):
+    chosen = selected.snapshot['catalog']['channels']['recommended']
+    cached = {delivery._recipe_key(item, target): None for target, item in chosen.items()}
+    public = dict(selected.public)
+    rows = [{'name': Path(item['url']).name, 'state': 'uploaded', 'digest': 'sha256:' + item['sha256'],
+             'browser_download_url': item['url'], 'size': item['size']} for item in chosen.values()]
+    original = selected.plan['targets']['linux-x86_64']['origin']['recipe']
+    for schema, sequence in ((1, 93), (2, 4)):
+        recipe = {**original, 'schemaVersion': schema, 'sequence': sequence}
+        name = delivery.composition.recipe_name(recipe)
+        raw = delivery.encoded(recipe)
+        url = delivery.composition.RELEASE_URL + 'v1.0.0/' + name
+        public[url] = raw
+        rows.append({'name': name, 'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw),
+                     'browser_download_url': url, 'size': len(raw)})
+    reads = []
+    def read(url, **kwargs):
+        reads.append(url)
+        return public[url]
+    proof = delivery.published_sequences(recipes=cached, read=read,
+        api=lambda *args: [{'tag_name': 'v1.0.0', 'assets': rows}])
+    assert proof['maximum'] == 93 and proof['recipeCount'] == 4
+    assert len(proof['verified']) == 3 and len(cached) == 2 and all(cached.values())
+    assert rows[-2]['browser_download_url'] in reads  # Legacy body still establishes the ceiling.
+    assert rows[-1]['browser_download_url'] not in reads  # Lower v2 stays in the complete inventory.
+    plan = delivery.make_plan(selected.identity, selected.snapshot, selected.runtimes, selected.assets,
+                              sequences=proof, recipes=cached, read=read)
+    assert plan['sequence'] == 94
+    assert all(reads.count(item['url']) == 1 for item in chosen.values())
+
+
 def test_persisted_plan_is_reused_without_recapturing_channels_or_allocating_sequence(selected, tmp_path, monkeypatch):
     raw = delivery.encoded(selected.plan)
     row = {'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw), 'size': len(raw),
@@ -246,7 +387,7 @@ def test_plan_inventory_over_single_metadata_limit_keeps_exact_bytes(selected, t
         return copy.deepcopy(plan)
     monkeypatch.setattr(delivery, 'make_plan', make)
     monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: selected.snapshot)
-    monkeypatch.setattr(delivery, 'published_sequences', lambda: selected.sequences)
+    monkeypatch.setattr(delivery, 'published_sequences', lambda **kwargs: selected.sequences)
     def upload(command, **kwargs):
         assert not existing, 'Recovery must not upload again'
         uploaded.append(Path(command[4]).read_bytes())
@@ -267,7 +408,7 @@ def test_oversized_composite_plan_is_refused_before_upload(selected, tmp_path, m
     monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
     monkeypatch.setattr(delivery, 'inventory', lambda tag: {})
     monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: selected.snapshot)
-    monkeypatch.setattr(delivery, 'published_sequences', lambda: selected.sequences)
+    monkeypatch.setattr(delivery, 'published_sequences', lambda **kwargs: selected.sequences)
     monkeypatch.setattr(delivery, 'make_plan', lambda *args, **kwargs: dict(selected.plan))
     monkeypatch.setattr(delivery, 'trusted_tools', lambda: 'e' * 40)
     monkeypatch.setattr(delivery, 'encoded', lambda value: b'x' * (delivery.MAX_PLAN_BYTES + 1))
@@ -483,6 +624,7 @@ def test_hosted_target_uses_real_composition_and_seal_then_separate_native_owner
         assert repository == delivery.REPOSITORY and tag == 'v1.1.0' and revision == selected.plan['revision']
         receipt = delivery.read_json(kwargs['recipe_receipt'])
         seal = delivery.read_json(kwargs['host_archive_receipt'])
+        assert kwargs['sealed_archive'].matches(seal)
         published.update(recipe=delivery.read_json(dist / receipt['recipe']['path']), seal=seal)
         archive = dist / seal['archive']
         manifest = delivery.bundles.validate_archive(archive, expected_archive_sha256=seal['sha256'],

@@ -1,9 +1,11 @@
 """The same sealed artifact feeds standalone updates and desktop composition."""
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import zipfile
+import zlib
 
 import pytest
 
@@ -53,6 +55,30 @@ def test_archive_does_not_change_with_input_timestamps(tmp_path):
             os.utime(path, (900000000, 900000000))
     second = seal(tmp_path, args, "second")
     assert first["sha256"] == second["sha256"]
+
+
+def test_streamed_members_use_fast_compression_without_changing_payload(tmp_path):
+    args = make_inputs(tmp_path)
+    host = tmp_path / 'standalone-host'
+    raw = b'public synthetic application source\n' * 8192
+    (host / 'app/host.txt').write_bytes(raw)
+    manifest = json.loads((host / 'bundle.json').read_bytes())
+    for row in manifest['files']:
+        if row['path'] == 'app/host.txt':
+            row.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    (host / 'bundle.json').write_text(json.dumps(manifest))
+    args['expected_host_sha256'] = hashlib.sha256((host / 'bundle.json').read_bytes()).hexdigest()
+    result = seal(tmp_path, args)
+
+    def compressed_size(level):
+        compressor = zlib.compressobj(level, zlib.DEFLATED, -15)
+        return len(compressor.compress(raw) + compressor.flush())
+
+    with zipfile.ZipFile(result['archive']) as package:
+        assert package.read('app/host.txt') == raw
+        assert package.getinfo('app/host.txt').compress_size == compressed_size(1)
+        assert compressed_size(1) != compressed_size(6)
+        assert json.loads(package.read('bundle.json')) == manifest
 
 
 def test_changed_source_bytes_during_archive_are_refused_and_stage_removed(tmp_path, monkeypatch):

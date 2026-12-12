@@ -144,7 +144,12 @@ def catalog_snapshot():
     return {'commit': commit, 'sha256': digest(raw), 'catalog': listing}
 
 
-def published_sequences(*, api=checks.gh, read=channels.read_public):
+def _recipe_key(item, target):
+    item = composition.validate_artifact(item)
+    return target, item['url'], item['sha256'], item['size']
+
+
+def published_sequences(*, api=checks.gh, read=channels.read_public, recipes=None):
     """Include unpromoted immutable recipes, not only today's channel pointers.
 
     V2's canonical filename contains its sequence. Verify the highest named
@@ -196,13 +201,18 @@ def published_sequences(*, api=checks.gh, read=channels.read_public):
         recipe = composition.validate_recipe(channels.decode(read_asset(item, read=read)), target=target)
         if composition.recipe_name(recipe) != name or (named_sequence is not None and recipe['sequence'] != named_sequence):
             raise ValueError('Published recipe sequence differs from its immutable name.')
+        key = _recipe_key(item, target)
+        if recipes is not None and key in recipes:
+            # Retain only this invocation's selected channel recipes, not every
+            # historical body needed to establish the sequence ceiling.
+            recipes[key] = recipe
         maximum = max(maximum, recipe['sequence'])
         evidence.append({'artifact': item, 'sequence': recipe['sequence']})
     return {'maximum': maximum, 'recipeCount': len(rows),
             'inventorySha256': digest(encoded(sorted(rows, key=lambda row: row['url']))), 'verified': evidence}
 
 
-def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public):
+def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public, recipes=None):
     """Freeze public selections once. A native installer is never silently dropped."""
     selected = check_identity(selected)
     targets = set(targets)
@@ -214,11 +224,11 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=chann
     if (not isinstance(sequences, dict) or type(sequences.get('maximum')) is not int
             or sequences['maximum'] < 0 or not composition._sha(sequences.get('inventorySha256'))):
         raise ValueError('Freeze the published recipe inventory before allocating a sequence.')
-    cache, maximum = {}, sequences['maximum']
+    cache, maximum = {} if recipes is None else recipes, sequences['maximum']
     for entries in listing['channels'].values():
         for target, chosen in entries.items():
-            key = (target, chosen['sha256'])
-            if key not in cache:
+            key = _recipe_key(chosen, target)
+            if cache.get(key) is None:
                 cache[key] = composition.validate_recipe(channels.decode(read_asset(chosen, read=read)), target=target)
             previous = cache[key]
             if tuple(map(int, previous['version'].split('.'))) >= tuple(map(int, selected['version'].split('.'))):
@@ -227,7 +237,7 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=chann
     inputs = {}
     for target in sorted(targets):
         chosen = listing['channels']['recommended'][target]
-        recipe = cache[target, chosen['sha256']]
+        recipe = cache[_recipe_key(chosen, target)]
         if recipe.get('native') is not None:
             raise ValueError('This selection includes a native installer. Supply a newly bound native candidate before delivery.')
         manifest = channels.decode(read_asset(recipe['manifest'], limit=bundles.MAX_MANIFEST_BYTES, read=read),
@@ -300,7 +310,14 @@ def freeze_plan(selected, root, output):
     if PLAN in assets:
         raw, value = read_plan(asset(assets[PLAN]), selected=selected, targets=targets)
     else:
-        value = make_plan(selected, catalog_snapshot(), targets, assets, sequences=published_sequences())
+        snapshot = catalog_snapshot()
+        # Share exact immutable metadata only until this fresh plan is complete.
+        # At most one entry per channel/target; no retained or cross-run cache.
+        recipes = {_recipe_key(chosen, target): None
+                   for entries in channels.catalog(snapshot['catalog'])['channels'].values()
+                   for target, chosen in entries.items()}
+        sequences = published_sequences(recipes=recipes)
+        value = make_plan(selected, snapshot, targets, assets, sequences=sequences, recipes=recipes)
         value['preparedToolRevision'] = trusted_tools()
         raw = encoded(value)
         if len(raw) > MAX_PLAN_BYTES:
@@ -391,7 +408,8 @@ def deliver_target(plan, target, output, *, root=ROOT):
             shutil.copyfile(manifest_path, output / 'manifest.json')
             result['phase'] = 'publish'
             published = publish_composition(root, REPOSITORY, plan['tag'], plan['revision'], dist,
-                owner=release, recipe_receipt=output / 'composition.json', host_archive_receipt=output / 'archive.json')
+                owner=release, recipe_receipt=output / 'composition.json',
+                host_archive_receipt=output / 'archive.json', sealed_archive=archive)
             write(output / 'publication.json', published)
             result['recipe'] = {'url': composition.RELEASE_URL + plan['tag'] + '/' + recipe_path.name,
                                 **{key: composed['recipe'][key] for key in ('sha256', 'size')}}
