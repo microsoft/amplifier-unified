@@ -1,0 +1,186 @@
+name: Deliver application release
+on:
+  workflow_run:
+    workflows: [Publish application release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      publication_run_id:
+        description: Successful original application publisher to resume (reuses its frozen plan)
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  # One release owns the channel transaction. Never cancel a partial publisher.
+  group: application-delivery
+  cancel-in-progress: false
+jobs:
+  resolve:
+    if: >-
+      github.repository == 'microsoft/amplifier-unified' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      identity: ${{ steps.resolve.outputs.identity }}
+      revision: ${{ steps.resolve.outputs.revision }}
+      version: ${{ steps.resolve.outputs.version }}
+      status: ${{ steps.resolve.outputs.status }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Bind the original published application
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/release_delivery.py resolve --output "$RUNNER_TEMP/publisher.json" --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: delivery-publisher-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publisher.json
+          if-no-files-found: ignore
+  plan:
+    needs: resolve
+    if: needs.resolve.outputs.status == 'published'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      artifact: ${{ steps.plan.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.revision }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Freeze or recover the existing delivery plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_IDENTITY: ${{ needs.resolve.outputs.identity }}
+        run: |
+          python -B scripts/release_delivery.py plan --source-root "$GITHUB_WORKSPACE/release-source" --output "$RUNNER_TEMP/release-delivery-plan.json" --github-output "$GITHUB_OUTPUT"
+          echo "artifact=delivery-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: delivery-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-delivery-plan.json
+          if-no-files-found: error
+  deliver:
+    needs: [resolve, plan]
+    name: deliver (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.revision }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/delivery-plan
+      - name: Compose, seal and publish exact unchanged runtime bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DELIVERY_TARGET: ${{ matrix.target }}
+        run: python -B scripts/release_delivery.py target --source-root "$GITHUB_WORKSPACE/release-source" --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --target "$DELIVERY_TARGET" --output "$RUNNER_TEMP/delivery-target"
+      # No publication token, checkout credentials, service, account or model
+      # credentials reach the native executable. This is the existing smoke.
+      - name: Test the exact public package on its native platform
+        shell: bash
+        env:
+          DELIVERY_TARGET: ${{ matrix.target }}
+        run: python -B scripts/release_delivery.py smoke --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --target "$DELIVERY_TARGET" --output "$RUNNER_TEMP/delivery-target"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: release-delivery-${{ github.run_id }}-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery-target/
+          if-no-files-found: error
+  promote:
+    needs: [resolve, plan, deliver]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.revision }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/delivery-plan
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-delivery-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/delivery-evidence
+      - name: Confirm original wheel smoke and promote every platform together
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/release_delivery.py promote --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --evidence "$RUNNER_TEMP/delivery-evidence" --output "$RUNNER_TEMP/delivery-result/delivery.json"
+      - name: Confirm complete legacy update availability
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_REVISION: ${{ needs.resolve.outputs.revision }}
+        run: |
+          cd "$GITHUB_WORKSPACE/release-source"
+          python -B "$GITHUB_WORKSPACE/scripts/release.py" advertise-composed --repository microsoft/amplifier-unified --tag "v$RELEASE_VERSION" --revision "$RELEASE_REVISION" --delivery "$RUNNER_TEMP/delivery-result/delivery.json" --dist "$RUNNER_TEMP/delivery-evidence" > "$RUNNER_TEMP/delivery-result/legacy-advertisement.json"
+      - name: Record complete delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/release_delivery.py complete --delivery "$RUNNER_TEMP/delivery-result/delivery.json" --bridge "$RUNNER_TEMP/delivery-result/legacy-advertisement.json" --output "$RUNNER_TEMP/delivery-result/delivery-completion.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: delivery-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery-result/
+          if-no-files-found: ignore

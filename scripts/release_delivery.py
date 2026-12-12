@@ -1,0 +1,698 @@
+"""Deliver one published application using compatible, already public runtimes.
+
+GitHub runs this owner, never a maintainer's computer. The immutable plan fixes
+the source, runtime inputs and sequence before parallel work. Existing package,
+smoke and channel owners retain their checks; this module only connects them.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'scripts'))
+from amplifier_web import consumer_bundles as bundles, consumer_composition as composition
+from amplifier_web import release_channels as channels
+from scripts import post_release_checks as checks
+from scripts import promote_release_channel as promotion
+from scripts import smoke_composed_release as smoke_owner
+
+REPOSITORY = checks.REPOSITORY
+PLAN = 'release-delivery-plan.json'
+BRANCH = 'release-channels'
+
+
+def encoded(value):
+    return (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('xb') as stream:
+        stream.write(encoded(value))
+
+
+def read_json(path):
+    return channels.decode(Path(path).read_bytes(), limit=bundles.MAX_MANIFEST_BYTES)
+
+
+def git_head(root):
+    return subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+
+
+def trusted_tools(root=ROOT):
+    """Keep recovery tools on the accepted workflow source, not the old app."""
+    revision = os.environ.get('GITHUB_SHA')
+    if (os.environ.get('GITHUB_REPOSITORY') != REPOSITORY
+            or os.environ.get('GITHUB_REF') != 'refs/heads/main'
+            or not re.fullmatch(r'[a-f0-9]{40}', str(revision)) or git_head(root) != revision):
+        raise ValueError('Delivery tooling must be the exact canonical main workflow checkout.')
+    return revision
+
+
+def identity(repository, event_name, ref, event):
+    run = checks.resolve_publication(repository, event_name, ref, event)
+    result = {'publisher': {'id': run['id'], 'attempt': run['run_attempt']},
+              'publicationStatus': run['publication_status']}
+    if run['publication_status'] != 'published':
+        return result
+    candidate = checks.load_candidate(repository, run)
+    tag = 'v' + checks.stable_version(candidate.get('version'))
+    published = checks.gh('release', 'view', tag, '--repo', repository, '--json', checks.RELEASE_FIELDS)
+    return {**result, **checks.resolve_candidate(candidate, published, checks.published_revision(repository, tag))}
+
+
+def check_identity(value):
+    if not isinstance(value, dict) or value.get('publicationStatus') != 'published':
+        raise ValueError('Delivery requires an actually published successful application.')
+    composition._identity(value.get('version'), value.get('revision'))
+    if value.get('tag') != 'v' + value['version']:
+        raise ValueError('Delivery tag differs from the application.')
+    publisher = value.get('publisher', {})
+    if set(publisher) != {'id', 'attempt'}:
+        raise ValueError('Delivery requires an exact publisher attempt.')
+    for field in publisher.values():
+        checks.positive_id(field)
+    return value
+
+
+def asset(row):
+    checksum = row.get('digest', '')
+    if (row.get('state') != 'uploaded' or not isinstance(checksum, str)
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', checksum)):
+        raise ValueError('Published release asset has no confirmed SHA256.')
+    return composition.validate_artifact({'url': row.get('browser_download_url'),
+        'sha256': checksum[7:], 'size': row.get('size')})
+
+
+def inventory(tag):
+    record = checks.gh('api', f'repos/{REPOSITORY}/releases/tags/{tag}')
+    if (record.get('tag_name') != tag or record.get('draft') is not False
+            or record.get('prerelease') is not False):
+        raise ValueError('The application release is not publicly available.')
+    pages = checks.gh('api', '--paginate', '--slurp',
+        f'repos/{REPOSITORY}/releases/{checks.positive_id(record["id"])}/assets?per_page=100')
+    rows = [row for page in pages for row in page]
+    if len({row['name'] for row in rows}) != len(rows):
+        raise ValueError('The release contains ambiguous asset names.')
+    return {row['name']: row for row in rows}
+
+
+def read_asset(item, *, limit=channels.MAX_METADATA, read=channels.read_public):
+    item = composition.validate_artifact(item)
+    if item['size'] > limit:
+        raise ValueError('Selected release metadata exceeds its bound.')
+    raw = read(item['url'], limit=limit)
+    if len(raw) != item['size'] or digest(raw) != item['sha256']:
+        raise ValueError('Public metadata differs from its selected bytes.')
+    return raw
+
+
+def catalog_snapshot():
+    commit = checks.gh('api', f'repos/{REPOSITORY}/git/ref/heads/{BRANCH}')['object']['sha']
+    if not re.fullmatch(r'[a-f0-9]{40}', commit):
+        raise ValueError('Channel branch has no exact Git identity.')
+    record = checks.gh('api', f'repos/{REPOSITORY}/contents/channels.json?ref={commit}')
+    raw = base64.b64decode(record['content'], validate=False)
+    listing = channels.catalog(channels.decode(raw))
+    public = channels.read_public(channels.CATALOG_URL)
+    if public != raw:
+        raise ValueError('The ordinary public channel listing has not reached its Git commit; retry after propagation.')
+    return {'commit': commit, 'sha256': digest(raw), 'catalog': listing}
+
+
+def published_sequences(*, api=checks.gh, read=channels.read_public):
+    """Include unpromoted immutable recipes, not only today's channel pointers.
+
+    V2's canonical filename contains its sequence. Verify the highest named
+    candidates and every older V1 recipe, whose filename predates that field.
+    The bounded official listing makes this metadata-only, even as ZIPs grow.
+    """
+    rows, maximum, verify = [], 0, []
+    pattern = re.compile(r'amplifier-release-(\d+\.\d+\.\d+)-'
+                         r'((?:darwin|linux|windows)-(?:aarch64|x86_64))(?:-([1-9][0-9]*))?\.json')
+    for number in range(1, 101):
+        releases = api('api', f'repos/{REPOSITORY}/releases?per_page=100&page={number}')
+        if not isinstance(releases, list) or len(releases) > 100:
+            raise ValueError('Invalid published release inventory.')
+        for release in releases:
+            if release.get('draft') or release.get('prerelease') or not re.fullmatch(r'v\d+\.\d+\.\d+', str(release.get('tag_name'))):
+                continue
+            assets = release.get('assets')
+            if not isinstance(assets, list):
+                raise ValueError('Published release has no asset inventory.')
+            if len(assets) >= 100:
+                pages = api('api', '--paginate', '--slurp',
+                    f'repos/{REPOSITORY}/releases/{checks.positive_id(release["id"])}/assets?per_page=100')
+                if len(pages) > 20:
+                    raise ValueError('Published recipe inventory exceeds its supported bound.')
+                assets = [row for page in pages for row in page]
+            for row in assets:
+                name = row.get('name', '')
+                if not name.startswith('amplifier-release-'):
+                    continue
+                match = pattern.fullmatch(name)
+                if match is None or release['tag_name'] != 'v' + match[1]:
+                    raise ValueError('Published recipe has a noncanonical sequence name.')
+                item = asset(row)
+                rows.append(item)
+                sequence = int(match[3]) if match[3] is not None else None
+                if sequence is None:
+                    verify.append((item, match[2], name, None))
+                elif sequence >= maximum:
+                    if sequence > maximum:
+                        verify = [item for item in verify if item[3] is None]
+                        maximum = sequence
+                    verify.append((item, match[2], name, sequence))
+        if len(releases) < 100:
+            break
+    else:
+        raise ValueError('Release inventory exceeds its bounded sequence scan; no sequence was allocated.')
+    evidence = []
+    for item, target, name, named_sequence in verify:
+        recipe = composition.validate_recipe(channels.decode(read_asset(item, read=read)), target=target)
+        if composition.recipe_name(recipe) != name or (named_sequence is not None and recipe['sequence'] != named_sequence):
+            raise ValueError('Published recipe sequence differs from its immutable name.')
+        maximum = max(maximum, recipe['sequence'])
+        evidence.append({'artifact': item, 'sequence': recipe['sequence']})
+    return {'maximum': maximum, 'recipeCount': len(rows),
+            'inventorySha256': digest(encoded(sorted(rows, key=lambda row: row['url']))), 'verified': evidence}
+
+
+def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public):
+    """Freeze public selections once. A native installer is never silently dropped."""
+    selected = check_identity(selected)
+    targets = set(targets)
+    if not targets or targets - smoke_owner.RUNNERS.keys():
+        raise ValueError('Every declared target needs a native runner.')
+    listing = channels.catalog(snapshot['catalog'])
+    if set(listing['channels']['recommended']) != targets:
+        raise ValueError('Recommended must supply a qualified runtime for every declared target.')
+    if (not isinstance(sequences, dict) or type(sequences.get('maximum')) is not int
+            or sequences['maximum'] < 0 or not composition._sha(sequences.get('inventorySha256'))):
+        raise ValueError('Freeze the published recipe inventory before allocating a sequence.')
+    cache, maximum = {}, sequences['maximum']
+    for entries in listing['channels'].values():
+        for target, chosen in entries.items():
+            key = (target, chosen['sha256'])
+            if key not in cache:
+                cache[key] = composition.validate_recipe(channels.decode(read_asset(chosen, read=read)), target=target)
+            previous = cache[key]
+            if tuple(map(int, previous['version'].split('.'))) >= tuple(map(int, selected['version'].split('.'))):
+                raise ValueError('A channel already selects this or a newer version; inspect its existing delivery plan.')
+            maximum = max(maximum, previous['sequence'])
+    inputs = {}
+    for target in sorted(targets):
+        chosen = listing['channels']['recommended'][target]
+        recipe = cache[target, chosen['sha256']]
+        if recipe.get('native') is not None:
+            raise ValueError('This selection includes a native installer. Supply a newly bound native candidate before delivery.')
+        manifest = channels.decode(read_asset(recipe['manifest'], limit=bundles.MAX_MANIFEST_BYTES, read=read),
+                                   limit=bundles.MAX_MANIFEST_BYTES)
+        descriptor = manifest.get('composition', {})
+        if (manifest.get('version') != recipe['version'] or manifest.get('source') != recipe['revision']
+                or manifest.get('target') != target or descriptor.get('kind') != 'amplifier-composed-payload'
+                or not composition._sha(descriptor.get('runtimeInputSha256'))):
+            raise ValueError('The public runtime has no exact composed input closure.')
+        inputs[target] = {'origin': {'artifact': chosen, 'recipe': recipe},
+                          'runtimeInputSha256': descriptor['runtimeInputSha256']}
+    version = selected['version']
+    names = {'application': f'amplifier-application-{version}.zip',
+             'wheel': f'amplifier_unified-{version}-py3-none-any.whl',
+             'sdist': f'amplifier_unified-{version}.tar.gz'}
+    if any(re.fullmatch(r'amplifier-release-.*\.json', name) for name in assets):
+        raise ValueError('Recipes already exist without this delivery plan; inspect the original publisher before resuming.')
+    application = {key: asset(assets[name]) for key, name in names.items()}
+    if any(item['url'] != composition.RELEASE_URL + selected['tag'] + '/' + names[key]
+           for key, item in application.items()):
+        raise ValueError('Application assets belong to another release.')
+    return {'schemaVersion': 1, 'kind': 'hosted-application-delivery', **selected,
+            'runtimePolicy': 'retain-compatible-recommended', 'sequence': maximum + 1,
+            'publishedSequences': sequences, 'catalogBefore': snapshot, 'application': application, 'targets': inputs}
+
+
+def validate_plan(plan, *, selected=None, targets=None):
+    check_identity(plan)
+    if (plan.get('schemaVersion') != 1 or plan.get('kind') != 'hosted-application-delivery'
+            or plan.get('runtimePolicy') != 'retain-compatible-recommended'
+            or type(plan.get('sequence')) is not int or plan['sequence'] < 1
+            or not isinstance(plan.get('targets'), dict) or not plan['targets']
+            or set(plan['targets']) - smoke_owner.RUNNERS.keys()):
+        raise ValueError('Invalid frozen application delivery plan.')
+    if selected is not None and any(plan.get(key) != selected.get(key) for key in
+                                  ('version', 'revision', 'tag', 'publisher', 'publicationStatus')):
+        raise ValueError('The retained delivery plan belongs to a different publisher or source.')
+    if targets is not None and set(plan['targets']) != set(targets):
+        raise ValueError('The delivery plan differs from the source-declared platform set.')
+    before = plan['catalogBefore']
+    channels.catalog(before['catalog'])
+    if not re.fullmatch(r'[a-f0-9]{40}', str(before.get('commit'))) or not composition._sha(before.get('sha256')):
+        raise ValueError('The delivery plan has no exact channel parent.')
+    for item in plan['application'].values():
+        composition.validate_artifact(item)
+    for target, row in plan['targets'].items():
+        recipe = composition.validate_recipe(row['origin']['recipe'], target=target)
+        composition.validate_artifact(row['origin']['artifact'])
+        if (recipe.get('native') is not None or recipe['sequence'] >= plan['sequence']
+                or not composition._sha(row.get('runtimeInputSha256'))):
+            raise ValueError('The retained runtime selection is invalid.')
+    return plan
+
+
+def freeze_plan(selected, root, output):
+    from scripts.consumer_release_handoff import delivery_policy
+    selected = check_identity(selected)
+    if git_head(root) != selected['revision']:
+        raise ValueError('Plan must use the exact published source.')
+    targets, independent = delivery_policy(root)
+    if not independent:
+        raise ValueError('This source has not selected independent application delivery.')
+    assets = inventory(selected['tag'])
+    if PLAN in assets:
+        raw = read_asset(asset(assets[PLAN]))
+        value = validate_plan(channels.decode(raw), selected=selected, targets=targets)
+    else:
+        value = make_plan(selected, catalog_snapshot(), targets, assets, sequences=published_sequences())
+        value['preparedToolRevision'] = trusted_tools()
+        raw = encoded(value)
+        with tempfile.TemporaryDirectory(prefix='release-plan-') as temporary:
+            path = Path(temporary) / PLAN
+            path.write_bytes(raw)
+            # An uncertain upload is inspected once; no overwrite or second plan.
+            completed = subprocess.run(['gh', 'release', 'upload', selected['tag'], str(path), '--repo', REPOSITORY],
+                                       capture_output=True, text=True)
+            observed = inventory(selected['tag'])
+            if PLAN not in observed or read_asset(asset(observed[PLAN])) != raw:
+                raise RuntimeError('Frozen plan upload was not confirmed; inspect this delivery before retrying.')
+            if completed.returncode:
+                print('The original plan upload was confirmed after an uncertain response.')
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
+    with Path(output).open('xb') as stream:
+        stream.write(raw)
+    return value
+
+
+def bound_recipe(plan, target, recipe):
+    recipe = composition.validate_recipe(recipe, target=target)
+    if (any(recipe[key] != plan[key] for key in ('version', 'revision', 'sequence'))
+            or recipe['application'] != plan['application']['application']
+            or recipe['runtime'] != plan['targets'][target]['origin']['recipe']['runtime']
+            or recipe.get('native') is not None):
+        raise ValueError('Target recipe differs from the frozen application/runtime selection.')
+    return recipe
+
+
+def deliver_target(plan, target, output, *, root=ROOT):
+    """Compose and publish without executing any downloaded application code."""
+    from scripts import package_consumer_composition as producer
+    from scripts.package_consumer_archive import seal
+    from scripts.platform_release import publish_composition
+    from scripts import release
+    validate_plan(plan)
+    if target not in plan['targets'] or channels.target() != target or git_head(root) != plan['revision']:
+        raise ValueError('Delivery needs the selected source on its exact native runner.')
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    result = {'schemaVersion': 1, 'kind': 'hosted-application-target', 'status': 'failed',
+        'publisher': plan['publisher'], 'planSha256': digest(encoded(plan)),
+        **{key: plan[key] for key in ('version', 'revision', 'sequence')}, 'target': target,
+        'workflowRun': checks.positive_id(os.environ['GITHUB_RUN_ID']),
+        'workflowAttempt': checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT']),
+        'toolRevision': os.environ['GITHUB_SHA'],
+        'phase': 'download', 'runtimeRebuilt': False}
+    began = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix='delivery-') as temporary:
+            temporary = Path(temporary).resolve()
+            dist = temporary / 'dist'
+            dist.mkdir()
+            paths = {}
+            inputs = {**plan['application'], 'runtime': plan['targets'][target]['origin']['recipe']['runtime']}
+            for key, item in inputs.items():
+                paths[key] = dist / Path(urlsplit(item['url']).path).name
+                channels.fetch(item, paths[key])
+            result['phase'] = 'compose'
+            name = f'amplifier-unified-{plan["version"]}-{target}.manifest.json'
+            try:
+                composed = producer.release(paths['application'], paths['runtime'], dist,
+                    application_url=inputs['application']['url'], runtime_url=inputs['runtime']['url'],
+                    manifest_url=composition.RELEASE_URL + plan['tag'] + '/' + name,
+                    runtime_input_sha256=plan['targets'][target]['runtimeInputSha256'], sequence=plan['sequence'])
+            except ValueError as error:
+                raise ValueError('The selected runtime cannot be reused. Qualify and publish a compatible runtime '
+                                 'through the existing native producer before a new delivery plan.') from error
+            recipe_path, manifest_path = (Path(composed[key]['path']) for key in ('recipe', 'manifest'))
+            recipe = bound_recipe(plan, target, read_json(recipe_path))
+            payload = temporary / 'host'
+            composition.compose(paths['application'], paths['runtime'], manifest_path, payload, recipe=recipe)
+            result['phase'] = 'seal'
+            archive = seal(payload, temporary / 'sealed', expected_sha256=recipe['manifest']['sha256'], target=target)
+            sealed_path = Path(archive['archive'])
+            shutil.move(sealed_path, dist / sealed_path.name)
+            # Portable finite receipts still identify the same bytes. The
+            # canonical publisher resolves only basenames inside its dist.
+            for key in ('recipe', 'manifest'):
+                composed[key]['path'] = Path(composed[key]['path']).name
+            archive.update(archive=Path(archive['archive']).name, manifest=Path(archive['manifest']).name)
+            write(output / 'composition.json', composed)
+            write(output / 'archive.json', archive)
+            shutil.copyfile(recipe_path, output / 'recipe.json')
+            shutil.copyfile(manifest_path, output / 'manifest.json')
+            result['phase'] = 'publish'
+            published = publish_composition(root, REPOSITORY, plan['tag'], plan['revision'], dist,
+                owner=release, recipe_receipt=output / 'composition.json', host_archive_receipt=output / 'archive.json')
+            write(output / 'publication.json', published)
+            result['recipe'] = {'url': composition.RELEASE_URL + plan['tag'] + '/' + recipe_path.name,
+                                **{key: composed['recipe'][key] for key in ('sha256', 'size')}}
+            result['archive'] = {'url': composition.RELEASE_URL + plan['tag'] + '/' + archive['archive'],
+                                'sha256': archive['sha256'], 'size': (dist / archive['archive']).stat().st_size}
+            result.update(status='published', phase='awaiting-public-native-smoke')
+    except Exception as error:
+        result['errorType'] = type(error).__name__
+        raise
+    finally:
+        result['seconds'] = round(time.monotonic() - began, 3)
+        write(output / 'target.json', result)
+    return result
+
+
+def qualify_target(plan, target, output):
+    """A separate token-free step executes the existing isolated native probe."""
+    if os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN'):
+        raise ValueError('Run native package smoke in its separate step without a publication token.')
+    result_path = Path(output) / 'target.json'
+    result = read_json(result_path)
+    if (result.get('status') != 'published' or result.get('target') != target
+            or result.get('planSha256') != digest(encoded(validate_plan(plan)))
+            or result.get('workflowRun') != checks.positive_id(os.environ['GITHUB_RUN_ID'])
+            or result.get('workflowAttempt') != checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT'])
+            or result.get('toolRevision') != os.environ['GITHUB_SHA']):
+        raise ValueError('Native smoke requires this attempt\'s exact published composition.')
+    result.update(status='failed', phase='public-native-smoke')
+    try:
+        smoke = smoke_owner.smoke(result['recipe'])
+        write(Path(output) / 'smoke.json', smoke)
+        result.update(status='passed', phase='complete', smoke=smoke)
+    except Exception as error:
+        result['errorType'] = type(error).__name__
+        raise
+    finally:
+        temporary = result_path.with_suffix('.next.json')
+        write(temporary, result)
+        temporary.replace(result_path)
+    return result
+
+
+def target_results(plan, folder):
+    """A failed newer attempt cannot be hidden by an earlier passing artifact."""
+    validate_plan(plan)
+    grouped = {target: [] for target in plan['targets']}
+    run_id = checks.positive_id(os.environ['GITHUB_RUN_ID'])
+    for path in Path(folder).rglob('target.json'):
+        row = read_json(path)
+        if (row.get('target') not in grouped or row.get('kind') != 'hosted-application-target'
+                or row.get('publisher') != plan['publisher'] or row.get('workflowRun') != run_id
+                or row.get('toolRevision') != os.environ['GITHUB_SHA']
+                or row.get('planSha256') != digest(encoded(plan))):
+            raise ValueError('Target evidence belongs to another delivery.')
+        checks.positive_id(row.get('workflowAttempt'))
+        grouped[row['target']].append((row, path.parent))
+    selected = {}
+    for target, candidates in grouped.items():
+        if not candidates:
+            raise ValueError('A declared target has no original result: ' + target)
+        latest = max(row['workflowAttempt'] for row, _ in candidates)
+        matches = [(row, path) for row, path in candidates if row['workflowAttempt'] == latest]
+        if len(matches) != 1 or matches[0][0].get('status') != 'passed':
+            raise ValueError('The latest target result is not one complete success: ' + target)
+        row, path = matches[0]
+        recipe = bound_recipe(plan, target, read_json(path / 'recipe.json'))
+        if digest((path / 'recipe.json').read_bytes()) != row['recipe']['sha256']:
+            raise ValueError('Target recipe evidence changed.')
+        # Existing promotion owner checks exact native smoke binding below.
+        if read_json(path / 'smoke.json') != row['smoke']:
+            raise ValueError('Target smoke evidence changed.')
+        selected[target] = {'artifact': row['recipe'], 'recipe': recipe, 'smoke': row['smoke'],
+                            'archive': row['archive'], 'workflowAttempt': row['workflowAttempt'],
+                            'toolRevision': row['toolRevision']}
+    return selected
+
+
+def promoted_catalog(plan, selections):
+    if set(selections) != set(plan['targets']):
+        raise ValueError('Promotion requires every declared target together.')
+    result = plan['catalogBefore']['catalog']
+    for target in sorted(selections):
+        row = selections[target]
+        bound_recipe(plan, target, row['recipe'])
+        for chosen in channels.CHANNELS:
+            result = promotion.promote(result, row, chosen, smoke=row['smoke'], recommend=True)
+    return result
+
+
+def publish_catalog(plan, desired, *, api=checks.gh):
+    """One fast-forward Git update; uncertain writes are read, never replayed."""
+    prefix = f'repos/{REPOSITORY}'
+    current = api('api', prefix + f'/git/ref/heads/{BRANCH}')['object']['sha']
+    value = api('api', prefix + f'/contents/channels.json?ref={current}')
+    raw = base64.b64decode(value['content'])
+    if channels.catalog(channels.decode(raw)) == desired:
+        return current  # Exact completed retry, not permission to overwrite later selections.
+    before = plan['catalogBefore']
+    if current != before['commit'] or digest(raw) != before['sha256']:
+        raise ValueError('Channels changed after this release was selected. Inspect the competing delivery; no pointer changed.')
+    commit = api('api', prefix + '/git/commits/' + current)
+    tree = api('api', '--method', 'POST', prefix + '/git/trees', payload={
+        'base_tree': commit['tree']['sha'], 'tree': [{'path': 'channels.json', 'mode': '100644',
+        'type': 'blob', 'content': encoded(desired).decode()}]})
+    written = api('api', '--method', 'POST', prefix + '/git/commits', payload={
+        'message': f'Deliver Amplifier {plan["version"]} on all declared platforms',
+        'tree': tree['sha'], 'parents': [current]})['sha']
+    failure = None
+    try:
+        api('api', '--method', 'PATCH', prefix + f'/git/refs/heads/{BRANCH}',
+            payload={'sha': written, 'force': False})
+    except Exception as error:
+        failure = error
+    observed = api('api', prefix + f'/git/ref/heads/{BRANCH}')['object']['sha']
+    if observed != written:
+        raise RuntimeError('The single channel update was not confirmed; inspect its saved commit before retrying.') from failure
+    return written
+
+
+def public_readback(desired, *, read=channels.read_public, sleep=time.sleep, clock=time.monotonic, timeout=360):
+    deadline = clock() + timeout
+    while True:
+        raw = read(channels.CATALOG_URL)
+        if channels.catalog(channels.decode(raw)) == desired:
+            return {'url': channels.CATALOG_URL, 'sha256': digest(raw), 'catalog': desired}
+        if clock() >= deadline:
+            raise RuntimeError('Channel commit succeeded but ordinary public propagation is pending. Resume this delivery; do not republish.')
+        # Ordinary URL and cache semantics only; no cache-busting alternate URL.
+        sleep(min(15, max(0, deadline - clock())))
+
+
+def installed_smoke_record(plan, run, jobs, artifact, raw):
+    """Bind the existing smoke owner's actual install step and original artifact."""
+    if (run.get('event') != 'workflow_run' or run.get('path') != '.github/workflows/post-release.yml'
+            or run.get('head_branch') != 'main' or run.get('status') != 'completed'
+            or run.get('conclusion') != 'success'
+            or (run.get('repository') or {}).get('full_name') != REPOSITORY
+            or (run.get('head_repository') or {}).get('full_name') != REPOSITORY):
+        raise ValueError('Installed-package proof requires its successful original automatic owner.')
+    resolve = [job for job in jobs if job.get('name') == 'resolve']
+    if (len(resolve) != 1 or resolve[0].get('conclusion') != 'success'
+            or resolve[0].get('run_id') != run['id']
+            or resolve[0].get('run_attempt') != run['run_attempt']
+            or resolve[0].get('head_sha') != run['head_sha']):
+        raise ValueError('Installed-package owner job identity is unconfirmed.')
+    installed = [step for step in resolve[0].get('steps', [])
+                 if step.get('name') == 'Verify and install the published assets outside the checkout']
+    if len(installed) != 1 or installed[0].get('conclusion') != 'success':
+        raise ValueError('The original installed-package check has not passed.')
+    if (artifact.get('name') != 'published-asset-verification' or artifact.get('expired') is not False
+            or (artifact.get('workflow_run') or {}).get('id') != run['id']
+            or (artifact.get('workflow_run') or {}).get('head_sha') != run['head_sha']
+            or artifact.get('digest') != 'sha256:' + digest(raw)):
+        raise ValueError('Installed-package original artifact is not bound to its owner.')
+    from datetime import datetime
+    created = datetime.fromisoformat(artifact['created_at'])
+    if not datetime.fromisoformat(resolve[0]['started_at']) <= created <= datetime.fromisoformat(resolve[0]['completed_at']):
+        raise ValueError('Installed-package artifact belongs to a different attempt.')
+    with zipfile.ZipFile(io.BytesIO(raw)) as package:
+        if package.namelist() != ['verification.json'] or package.getinfo('verification.json').file_size > 64 * 1024:
+            raise ValueError('Installed-package artifact has unexpected members.')
+        result = channels.decode(package.read('verification.json'))
+    expected = {Path(urlsplit(item['url']).path).name: item['sha256'] for item in plan['application'].values()}
+    if (result.get('version') != plan['version'] or result.get('revision') != plan['revision']
+            or result.get('verified') is not True or result.get('commonApplicationVerified') is not True
+            or result.get('assets') != expected):
+        raise ValueError('Installed-package proof refers to different application bytes.')
+    return {'status': 'passed', 'runId': run['id'], 'attempt': run['run_attempt'],
+            'jobId': resolve[0]['id'], 'artifactId': artifact['id'], 'transportSha256': digest(raw),
+            'version': plan['version'], 'revision': plan['revision'], 'assets': expected}
+
+
+def await_installed_smoke(plan, *, timeout=900):
+    """Observe the already automatic smoke; never dispatch another verification."""
+    deadline, seen = time.monotonic() + timeout, set()
+    publisher = checks.gh('api', f'repos/{REPOSITORY}/actions/runs/{plan["publisher"]["id"]}'
+                         f'/attempts/{plan["publisher"]["attempt"]}')
+    while True:
+        runs = checks.gh('api', f'repos/{REPOSITORY}/actions/workflows/post-release.yml/runs'
+                         '?event=workflow_run&per_page=100')['workflow_runs']
+        for run in sorted(runs, key=lambda row: row['created_at']):
+            key = (run['id'], run['run_attempt'])
+            if run['created_at'] < publisher['created_at'] or run['status'] != 'completed' or key in seen:
+                continue
+            pages = checks.gh('api', '--paginate', '--slurp',
+                f'repos/{REPOSITORY}/actions/runs/{run["id"]}/artifacts?per_page=100')
+            candidates = [row for page in pages for row in page['artifacts']
+                          if row['name'] == 'published-asset-verification' and row.get('expired') is False]
+            for artifact in candidates:
+                if artifact.get('size_in_bytes', 0) > 128 * 1024:
+                    raise ValueError('Installed verification artifact exceeds its bound.')
+                raw = subprocess.check_output(['gh', 'api',
+                    f'repos/{REPOSITORY}/actions/artifacts/{checks.positive_id(artifact["id"])}/zip'])
+                if artifact.get('digest') != 'sha256:' + digest(raw):
+                    raise ValueError('Installed verification transport changed.')
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    if archive.namelist() != ['verification.json'] or archive.getinfo('verification.json').file_size > 64 * 1024:
+                        raise ValueError('Invalid original installed verification artifact.')
+                    value = channels.decode(archive.read('verification.json'))
+                if (value.get('version'), value.get('revision')) != (plan['version'], plan['revision']):
+                    continue
+                jobs = checks.gh('api', '--paginate', '--slurp',
+                    f'repos/{REPOSITORY}/actions/runs/{run["id"]}/attempts/{run["run_attempt"]}/jobs?per_page=100')
+                return installed_smoke_record(plan, run, [job for page in jobs for job in page['jobs']], artifact, raw)
+            seen.add(key)
+        if time.monotonic() >= deadline:
+            raise RuntimeError('The original automatic installed-package smoke is not confirmed. '
+                               'Inspect that owner before resuming delivery; no channels changed.')
+        time.sleep(15)
+
+
+def promote(plan, folder, output):
+    selections = target_results(plan, folder)
+    for target, selected in selections.items():
+        if smoke_owner.public_recipe(selected['artifact'], target, channels.read_public) != selected['recipe']:
+            raise ValueError('Public recipe changed since its native smoke.')
+    desired = promoted_catalog(plan, selections)
+    installed = await_installed_smoke(plan)
+    write(Path(output).with_name('installed-package-smoke.json'), installed)
+    commit = publish_catalog(plan, desired)
+    # This finite write survives a propagation timeout; it never says delivered.
+    write(Path(output).with_name('channel-write.json'), {'status': 'committed', 'commit': commit,
+        'publisher': plan['publisher'], 'version': plan['version'], 'revision': plan['revision']})
+    observed = public_readback(desired)
+    result = {'schemaVersion': 1, 'kind': 'hosted-application-delivery-result',
+        'status': 'channels-promoted', 'publisher': plan['publisher'],
+        'version': plan['version'], 'revision': plan['revision'], 'tag': plan['tag'],
+        'sequence': plan['sequence'], 'planSha256': digest(encoded(plan)),
+        'delivery': {'id': checks.positive_id(os.environ['GITHUB_RUN_ID']),
+                     'attempt': checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT']),
+                     'revision': os.environ['GITHUB_SHA']},
+        'catalogCommit': commit, 'publicReadback': observed, 'targets': selections,
+        'legacyAdvertisement': 'pending', 'installedPackageSmoke': installed}
+    write(output, result)
+    return result
+
+
+def complete(delivery, bridge, output):
+    if (delivery.get('status') != 'channels-promoted' or bridge.get('advertised') is not True
+            or bridge.get('tag') != delivery.get('tag') or bridge.get('source') != delivery.get('revision')
+            or bridge.get('packageAssetsUnchanged') is not True or bridge.get('provenance') != 'hosted-composition'
+            or set(bridge.get('targets', [])) != set(delivery.get('targets', {}))
+            or delivery.get('installedPackageSmoke', {}).get('status') != 'passed'):
+        raise ValueError('Delivery remains open until all platform, wheel, channel and legacy gates pass.')
+    result = {**delivery, 'status': 'delivered', 'legacyAdvertisement': bridge}
+    write(output, result)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with Path(summary).open('a') as stream:
+            stream.write(f'## Amplifier {result["version"]} delivered\n\n'
+                'The original application smoke, every declared native package, ordinary channel '
+                'readback and legacy availability passed. Compatible public runtimes were reused.\n\n'
+                'Installer journeys, broad nightly verification and live device adoption remain '
+                'separate operations. No personal machine was used.\n\n'
+                f'[Public release](https://github.com/{REPOSITORY}/releases/tag/{result["tag"]})\n')
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='operation', required=True)
+    resolved = commands.add_parser('resolve')
+    resolved.add_argument('--output', type=Path, required=True)
+    resolved.add_argument('--github-output', type=Path, required=True)
+    frozen = commands.add_parser('plan')
+    frozen.add_argument('--output', type=Path, required=True)
+    frozen.add_argument('--github-output', type=Path, required=True)
+    frozen.add_argument('--source-root', type=Path, required=True,
+                        help='Separate immutable application checkout; delivery tools stay on current main')
+    target = commands.add_parser('target')
+    target.add_argument('--target', choices=smoke_owner.RUNNERS, required=True)
+    target.add_argument('--plan', type=Path, required=True)
+    target.add_argument('--output', type=Path, required=True)
+    target.add_argument('--source-root', type=Path, required=True)
+    smoke = commands.add_parser('smoke')
+    smoke.add_argument('--target', choices=smoke_owner.RUNNERS, required=True)
+    smoke.add_argument('--plan', type=Path, required=True)
+    smoke.add_argument('--output', type=Path, required=True)
+    promoted = commands.add_parser('promote')
+    promoted.add_argument('--plan', type=Path, required=True)
+    promoted.add_argument('--evidence', type=Path, required=True)
+    promoted.add_argument('--output', type=Path, required=True)
+    completed = commands.add_parser('complete')
+    completed.add_argument('--delivery', type=Path, required=True)
+    completed.add_argument('--bridge', type=Path, required=True)
+    completed.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    trusted_tools()
+    if args.operation == 'resolve':
+        result = identity(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_EVENT_NAME'],
+                          os.environ['GITHUB_REF'], read_json(os.environ['GITHUB_EVENT_PATH']))
+        write(args.output, result)
+        with args.github_output.open('a') as output:
+            output.write('identity=' + json.dumps(result, separators=(',', ':')) + '\n')
+            output.write('status=' + result['publicationStatus'] + '\n')
+            for key in ('revision', 'version'):
+                if key in result:
+                    output.write(key + '=' + result[key] + '\n')
+    elif args.operation == 'plan':
+        result = freeze_plan(json.loads(os.environ['DELIVERY_IDENTITY']), args.source_root, args.output)
+        with args.github_output.open('a') as output:
+            output.write('matrix=' + json.dumps({'include': [{'target': target, 'runner': smoke_owner.RUNNERS[target]}
+                for target in sorted(result['targets'])]}, separators=(',', ':')) + '\n')
+    elif args.operation == 'target':
+        result = deliver_target(read_json(args.plan), args.target, args.output, root=args.source_root)
+    elif args.operation == 'smoke':
+        result = qualify_target(read_json(args.plan), args.target, args.output)
+    elif args.operation == 'complete':
+        result = complete(read_json(args.delivery), read_json(args.bridge), args.output)
+    else:
+        result = promote(read_json(args.plan), args.evidence, args.output)
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()
