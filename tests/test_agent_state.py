@@ -42,8 +42,6 @@ async def test_mounted_overview_budget_preserves_private_state_and_section_refer
                     if key not in {'revision', 'directoryRevision', 'sections'}}
         serialized = json.dumps(result, ensure_ascii=False).encode('utf-8')
         guidance_bytes = len(json.dumps(guidance, ensure_ascii=False).encode('utf-8'))
-        print(json.dumps({'overviewBytes': len(serialized), 'guidanceBytes': guidance_bytes,
-                          'stateAccessBytes': len(json.dumps(access).encode('utf-8'))}))
         assert guidance_bytes <= 1200
         assert 'list_actions' in access['note'] and 'unified-app' in access['note']
         assert 'user-requested' in access['drafts'] and 'clientId' in access['drafts']
