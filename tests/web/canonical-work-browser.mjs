@@ -32,11 +32,10 @@ try{
  const saved=page.locator('[data-group-id^="event-window:"]');
  const checkGroups=async expected=>{
   await page.waitForFunction(()=>{try{const receipt=JSON.parse(document.querySelector('.a-messages')?.dataset.workProjection);return receipt.status==='ready'&&receipt.current===true&&receipt.receipt?.scope==='recent-events'}catch{return false}});
-  await expect(saved).toHaveCount(1);
-  await expect(saved).toContainText('Recent saved work');
-  await expect(groups).toHaveCount(expected.length+1);
+  await expect(saved).toHaveCount(0);
+  await expect(groups).toHaveCount(expected.length);
   assert.deepEqual(await groups.evaluateAll(rows=>rows.map(n=>n.dataset.groupId).filter(id=>!id.startsWith('event-window:'))),expected);
-  assert.equal(await saved.locator('.a-execution-roots').count(),0,'The saved window stays collapsed until requested');
+  assert.equal(await saved.locator('.a-execution-roots').count(),0,'Unanchored saved activity is absent from ordinary conversation');
  };
  await checkGroups(['canonical@before','canonical@interim']);
  const order=()=>page.locator('.a-messages').evaluate(el=>[...el.children].map(n=>n.dataset.messageId||(n.dataset.groupId?.startsWith('canonical@')?n.dataset.groupId.split('@').at(-1):null)).filter(Boolean));

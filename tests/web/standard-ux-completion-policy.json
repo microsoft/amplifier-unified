@@ -1056,13 +1056,13 @@
         3
       ],
       "browserSteps": [
-        "Open View saved runtime history from retained web chat",
-        "Load explicit older source page",
-        "Return to latest and compare canonical messages/draft"
+        "Read one conversation scrollback without a separate runtime-history mode",
+        "Use the compact human-message navigator without opening raw runtime pages",
+        "Compare retained canonical web and voice messages, draft and source identity"
       ],
       "status": "requires-exact-ledger-claims",
       "limits": [
-        "Desktop synthetic140-row native transcript; display-only authority and unknown totals explicitly retained."
+        "Desktop synthetic140-row native transcript; retained web and voice rows stay authoritative and no raw runtime paging is requested."
       ]
     },
     {

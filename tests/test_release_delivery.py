@@ -1,0 +1,464 @@
+"""Hosted orchestration must preserve canonical package and publication owners."""
+import base64
+import copy
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import zipfile
+
+import pytest
+import yaml
+
+from scripts import release_delivery as delivery
+from scripts import package_consumer_composition as producer
+from test_consumer_composition import application, asset, complete_host
+
+
+@pytest.fixture
+def selected(tmp_path):
+    old = tmp_path / 'old'
+    old.mkdir()
+    old_app, old_descriptor = application(old)
+    current = tmp_path / 'new'
+    current.mkdir()
+    new_app, _ = application(current, version='1.1.0', revision='b' * 40)
+    final_app = current / 'amplifier-application-1.1.0.zip'
+    new_app.rename(final_app)
+    sdist = current / 'amplifier_unified-1.1.0.tar.gz'
+    sdist.write_bytes(b'fixture source; not an installed package')
+    files = [final_app, current / 'amplifier_unified-1.1.0-py3-none-any.whl', sdist]
+    assets = {path.name: {'name': path.name, 'state': 'uploaded', 'size': path.stat().st_size,
+                        'digest': 'sha256:' + delivery.digest(path.read_bytes()),
+                        'browser_download_url': delivery.composition.RELEASE_URL + 'v1.1.0/' + path.name}
+              for path in files}
+    listing = {'schemaVersion': 1, 'kind': 'amplifier-release-channels',
+               'channels': {name: {} for name in delivery.channels.CHANNELS}}
+    public = {row['browser_download_url']: path.read_bytes() for path, row in zip(files, assets.values())}
+    runtime_paths = {}
+    for target in ('linux-x86_64', 'linux-aarch64'):
+        host, manifest = complete_host(old, old_app, old_descriptor, target)
+        runtime = old / f'runtime-{target}.zip'
+        delivery.composition.package_runtime(host, old_app, runtime,
+            expected_manifest_sha256=delivery.digest((host / 'bundle.json').read_bytes()), target=target)
+        _, descriptor = delivery.composition._read_runtime_manifest(runtime)
+        folder = old / ('recipe-' + target)
+        receipt = producer.release(old_app, runtime, folder,
+            application_url=asset(old_app)['url'], runtime_url=asset(runtime)['url'],
+            manifest_url=delivery.composition.RELEASE_URL + 'v1.0.0/manifest-' + target + '.json',
+            runtime_input_sha256=descriptor['composition']['inputSha256'], sequence=5)
+        for path in (old_app, runtime, Path(receipt['manifest']['path']), Path(receipt['recipe']['path'])):
+            public[asset(path)['url']] = path.read_bytes()
+        chosen = asset(Path(receipt['recipe']['path']))
+        for entries in listing['channels'].values():
+            entries[target] = chosen
+        runtime_paths[target] = runtime
+    raw = delivery.encoded(listing)
+    snapshot = {'commit': 'c' * 40, 'sha256': delivery.digest(raw), 'catalog': listing}
+    identity = {'publicationStatus': 'published', 'publisher': {'id': 100, 'attempt': 1},
+                'version': '1.1.0', 'revision': 'b' * 40, 'tag': 'v1.1.0'}
+    def read(url, **kwargs):
+        return public[url]
+    sequences = {'maximum': 5, 'recipeCount': 2, 'inventorySha256': 'd' * 64, 'verified': []}
+    plan = delivery.make_plan(identity, snapshot, runtime_paths, assets, sequences=sequences, read=read)
+    return SimpleNamespace(plan=plan, identity=identity, snapshot=snapshot, public=public, read=read,
+                           assets=assets, application=final_app, runtimes=runtime_paths, sequences=sequences)
+
+
+def new_selections(selected, tmp_path):
+    rows = {}
+    for target, inputs in selected.plan['targets'].items():
+        folder = tmp_path / target
+        receipt = producer.release(selected.application, selected.runtimes[target], folder,
+            application_url=selected.plan['application']['application']['url'],
+            runtime_url=inputs['origin']['recipe']['runtime']['url'],
+            manifest_url=delivery.composition.RELEASE_URL + 'v1.1.0/manifest-' + target + '.json',
+            runtime_input_sha256=inputs['runtimeInputSha256'], sequence=selected.plan['sequence'])
+        recipe_path = Path(receipt['recipe']['path'])
+        recipe = json.loads(recipe_path.read_bytes())
+        chosen = asset(recipe_path, tag='v1.1.0')
+        smoke = {'schemaVersion': 1, 'scope': 'public-composed-package', 'status': 'passed',
+                 'recipeSha256': chosen['sha256'], **{key: recipe[key] for key in ('version', 'revision', 'target')}}
+        rows[target] = {'artifact': chosen, 'recipe': recipe, 'smoke': smoke}
+    return rows
+
+
+def test_plan_captures_all_targets_original_sources_and_one_sequence(selected):
+    plan = selected.plan
+    assert delivery.validate_plan(plan, selected=selected.identity, targets=selected.runtimes) == plan
+    assert plan['sequence'] == 6
+    assert plan['runtimePolicy'] == 'retain-compatible-recommended'
+    assert plan['catalogBefore'] == selected.snapshot
+    for target, row in plan['targets'].items():
+        assert row['origin']['recipe']['target'] == target
+        assert '/v1.0.0/' in row['origin']['recipe']['runtime']['url']
+        assert '/v1.1.0/' in plan['application']['application']['url']
+
+
+@pytest.mark.parametrize('changed', ['partial', 'newer', 'bytes', 'native', 'manifest', 'unplanned-recipe'])
+def test_plan_refuses_incomplete_or_changed_public_inputs(selected, changed):
+    snapshot, public, assets = copy.deepcopy(selected.snapshot), dict(selected.public), dict(selected.assets)
+    target = 'linux-x86_64'
+    chosen = snapshot['catalog']['channels']['recommended'][target]
+    recipe = json.loads(public[chosen['url']])
+    if changed == 'partial':
+        del snapshot['catalog']['channels']['recommended'][target]
+    elif changed == 'bytes':
+        public[chosen['url']] += b'changed'
+    elif changed in {'newer', 'native'}:
+        if changed == 'newer':
+            recipe['version'] = '1.2.0'
+        else:
+            from test_release_channels import linux_native_recipe
+            recipe['native'] = linux_native_recipe()['native']
+        raw = delivery.encoded(recipe)
+        public[chosen['url']] = raw
+        changed_artifact = {**chosen, 'sha256': delivery.digest(raw), 'size': len(raw)}
+        for entries in snapshot['catalog']['channels'].values():
+            entries[target] = changed_artifact
+    elif changed == 'manifest':
+        public[recipe['manifest']['url']] += b'changed'
+    else:
+        assets['amplifier-release-1.1.0-linux-x86_64-3.json'] = {}
+    with pytest.raises(ValueError):
+        delivery.make_plan(selected.identity, snapshot, selected.runtimes, assets,
+                           sequences=selected.sequences, read=lambda url, **kwargs: public[url])
+
+
+def test_unpublished_and_changed_publisher_never_recover_a_plan(selected):
+    with pytest.raises(ValueError, match='actually published'):
+        delivery.make_plan({**selected.identity, 'publicationStatus': 'not-published'},
+                           selected.snapshot, selected.runtimes, selected.assets)
+    with pytest.raises(ValueError, match='different publisher'):
+        delivery.validate_plan(selected.plan, selected={**selected.identity, 'publisher': {'id': 101, 'attempt': 1}})
+    with pytest.raises(ValueError, match='platform set'):
+        delivery.validate_plan(selected.plan, targets={'linux-x86_64'})
+
+
+def test_sequence_includes_unpromoted_recipes_from_older_releases(selected):
+    target = 'linux-x86_64'
+    recipe = copy.deepcopy(selected.plan['targets'][target]['origin']['recipe'])
+    recipe['sequence'] = 93
+    name = delivery.composition.recipe_name(recipe)
+    raw = delivery.encoded(recipe)
+    item = {'url': delivery.composition.RELEASE_URL + 'v1.0.0/' + name,
+            'sha256': delivery.digest(raw), 'size': len(raw)}
+    row = {'name': name, 'state': 'uploaded', 'digest': 'sha256:' + item['sha256'],
+           'browser_download_url': item['url'], 'size': item['size']}
+    def api(*args):
+        return [{'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False, 'assets': [row]}]
+    proof = delivery.published_sequences(api=api, read=lambda url, **kwargs: raw)
+    assert proof['maximum'] == 93 and proof['verified'] == [{'artifact': item, 'sequence': 93}]
+    plan = delivery.make_plan(selected.identity, selected.snapshot, selected.runtimes,
+                              selected.assets, sequences=proof, read=selected.read)
+    assert plan['sequence'] == 94
+
+
+def test_old_recipe_sequence_comes_from_verified_body_not_its_version(selected):
+    recipe = copy.deepcopy(selected.plan['targets']['linux-x86_64']['origin']['recipe'])
+    recipe.update(schemaVersion=1, sequence=105)
+    name = delivery.composition.recipe_name(recipe)
+    raw = delivery.encoded(recipe)
+    row = {'name': name, 'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw),
+           'browser_download_url': delivery.composition.RELEASE_URL + 'v1.0.0/' + name, 'size': len(raw)}
+    proof = delivery.published_sequences(api=lambda *args: [{'tag_name': 'v1.0.0', 'assets': [row]}],
+                                         read=lambda url, **kwargs: raw)
+    assert proof['maximum'] == 105
+    row['name'] = 'amplifier-release-1.0.0-linux-x86_64-106.json'
+    with pytest.raises(ValueError, match='differs from its immutable name'):
+        delivery.published_sequences(api=lambda *args: [{'tag_name': 'v1.0.0', 'assets': [row]}],
+                                      read=lambda url, **kwargs: raw)
+
+
+def test_persisted_plan_is_reused_without_recapturing_channels_or_allocating_sequence(selected, tmp_path, monkeypatch):
+    raw = delivery.encoded(selected.plan)
+    row = {'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw), 'size': len(raw),
+           'browser_download_url': delivery.composition.RELEASE_URL + 'v1.1.0/' + delivery.PLAN}
+    monkeypatch.setattr(delivery, 'inventory', lambda tag: {delivery.PLAN: row})
+    monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
+    monkeypatch.setattr(delivery, 'read_asset', lambda item: raw)
+    monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: pytest.fail('must not reselect on recovery'))
+    from scripts import consumer_release_handoff
+    monkeypatch.setattr(consumer_release_handoff, 'delivery_policy', lambda root: (set(selected.runtimes), True))
+    path = tmp_path / 'plan.json'
+    assert delivery.freeze_plan(selected.identity, tmp_path, path) == selected.plan
+    assert path.read_bytes() == raw
+
+
+def test_recovery_tools_and_immutable_application_source_have_distinct_verified_roots(selected, tmp_path, monkeypatch):
+    tools, source = tmp_path / 'tools', tmp_path / 'app'
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    monkeypatch.setenv('GITHUB_REPOSITORY', delivery.REPOSITORY)
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/main')
+    monkeypatch.setattr(delivery, 'git_head', lambda root: 'e' * 40 if root == tools else 'b' * 40)
+    assert delivery.trusted_tools(tools) == 'e' * 40
+    with pytest.raises(ValueError, match='exact canonical main'):
+        delivery.trusted_tools(source)
+    monkeypatch.setenv('GITHUB_REF', 'refs/heads/unreviewed-change')
+    with pytest.raises(ValueError, match='exact canonical main'):
+        delivery.trusted_tools(tools)
+    # Source identity remains independently bound, even if its old tooling is
+    # the reason a new accepted main workflow was dispatched for recovery.
+    assert delivery.validate_plan(selected.plan, selected=selected.identity)['revision'] == 'b' * 40
+
+
+def test_runtime_reuse_still_refuses_changed_application_contract(selected, tmp_path):
+    changed, _ = application(tmp_path, version='1.2.0', revision='d' * 40, requires=('worker==3.0.0',))
+    with pytest.raises(ValueError, match='different runtime'):
+        producer.release(changed, selected.runtimes['linux-x86_64'], tmp_path / 'out',
+            application_url=asset(changed, tag='v1.2.0')['url'],
+            runtime_url=asset(selected.runtimes['linux-x86_64'])['url'],
+            manifest_url=delivery.composition.RELEASE_URL + 'v1.2.0/manifest.json',
+            runtime_input_sha256=selected.plan['targets']['linux-x86_64']['runtimeInputSha256'], sequence=6)
+
+
+def test_all_channels_move_together_only_with_exact_complete_native_smoke(selected, tmp_path):
+    rows = new_selections(selected, tmp_path)
+    original = copy.deepcopy(selected.snapshot['catalog'])
+    next_catalog = delivery.promoted_catalog(selected.plan, rows)
+    assert selected.snapshot['catalog'] == original
+    assert all(entries == {target: row['artifact'] for target, row in rows.items()}
+               for entries in next_catalog['channels'].values())
+    with pytest.raises(ValueError, match='every declared target'):
+        delivery.promoted_catalog(selected.plan, {'linux-x86_64': rows['linux-x86_64']})
+    rows['linux-aarch64']['smoke']['recipeSha256'] = '0' * 64
+    with pytest.raises(ValueError, match='passed public-package smoke'):
+        delivery.promoted_catalog(selected.plan, rows)
+
+
+def api_catalog(selected, desired, *, change=None):
+    original = delivery.encoded(selected.snapshot['catalog'])
+    calls = []
+    state = {'commit': selected.snapshot['commit'], 'catalog': original}
+    if change == 'already-done':
+        state.update(commit='f' * 40, catalog=delivery.encoded(desired))
+    elif change == 'competing':
+        state['commit'] = 'e' * 40
+    def api(*args, payload=None):
+        calls.append((args, payload))
+        endpoint = args[-1]
+        if endpoint.endswith('/git/ref/heads/release-channels'):
+            return {'object': {'sha': state['commit']}}
+        if '/contents/channels.json?' in endpoint:
+            return {'content': base64.b64encode(state['catalog']).decode()}
+        if '/git/commits/' in endpoint:
+            return {'tree': {'sha': 'd' * 40}}
+        if endpoint.endswith('/git/trees'):
+            assert payload['base_tree'] == 'd' * 40
+            return {'sha': 'e' * 40}
+        if endpoint.endswith('/git/commits'):
+            assert payload['parents'] == [selected.snapshot['commit']]
+            return {'sha': 'f' * 40}
+        if endpoint.endswith('/git/refs/heads/release-channels'):
+            assert payload == {'sha': 'f' * 40, 'force': False}
+            if change == 'racing':
+                state['commit'] = 'a' * 40
+                raise RuntimeError('not a fast forward')
+            state.update(commit='f' * 40, catalog=delivery.encoded(desired))
+            if change == 'uncertain':
+                raise RuntimeError('response was lost')
+            return None
+        pytest.fail(str(args))
+    return api, calls
+
+
+@pytest.mark.parametrize('change', [None, 'already-done', 'uncertain', 'competing', 'racing'])
+def test_one_cas_update_handles_reentry_and_uncertain_write_without_force(selected, tmp_path, change):
+    desired = delivery.promoted_catalog(selected.plan, new_selections(selected, tmp_path))
+    api, calls = api_catalog(selected, desired, change=change)
+    if change in {'competing', 'racing'}:
+        with pytest.raises((ValueError, RuntimeError), match='changed|not confirmed'):
+            delivery.publish_catalog(selected.plan, desired, api=api)
+    else:
+        assert delivery.publish_catalog(selected.plan, desired, api=api) == 'f' * 40
+    writes = [payload for args, payload in calls if 'PATCH' in args]
+    assert len(writes) == (0 if change in {'already-done', 'competing'} else 1)
+
+
+def test_public_readback_waits_on_normal_url_and_leaves_propagation_explicit(selected):
+    desired = selected.snapshot['catalog']
+    stale = copy.deepcopy(desired)
+    stale['channels']['experimental'] = {}
+    clock = [0]
+    urls = []
+    def read(url):
+        urls.append(url)
+        return delivery.encoded(stale if clock[0] < 30 else desired)
+    def sleep(seconds):
+        clock[0] += seconds
+    result = delivery.public_readback(desired, read=read, sleep=sleep, clock=lambda: clock[0])
+    assert result['sha256'] == delivery.digest(delivery.encoded(desired))
+    assert clock[0] == 30 and set(urls) == {delivery.channels.CATALOG_URL}
+    with pytest.raises(RuntimeError, match='propagation is pending'):
+        delivery.public_readback(desired, read=lambda url: delivery.encoded(stale),
+                                 sleep=sleep, clock=lambda: clock[0], timeout=16)
+
+
+def test_newer_failed_target_cannot_be_replaced_by_older_success(selected, tmp_path, monkeypatch):
+    monkeypatch.setenv('GITHUB_RUN_ID', '200')
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    for target in selected.plan['targets']:
+        delivery.write(tmp_path / target / 'target.json', {'target': target,
+            'kind': 'hosted-application-target', 'publisher': selected.plan['publisher'], 'workflowRun': 200,
+            'planSha256': delivery.digest(delivery.encoded(selected.plan)), 'workflowAttempt': 1,
+            'toolRevision': 'e' * 40, 'status': 'passed'})
+        delivery.write(tmp_path / (target + '-2') / 'target.json', {'target': target,
+            'kind': 'hosted-application-target', 'publisher': selected.plan['publisher'], 'workflowRun': 200,
+            'planSha256': delivery.digest(delivery.encoded(selected.plan)), 'workflowAttempt': 2,
+            'toolRevision': 'e' * 40, 'status': 'failed'})
+    with pytest.raises(ValueError, match='latest target result'):
+        delivery.target_results(selected.plan, tmp_path)
+
+
+def smoke_fixture(plan):
+    value = {'version': plan['version'], 'revision': plan['revision'], 'verified': True,
+             'commonApplicationVerified': True,
+             'assets': {Path(row['url']).name: row['sha256'] for row in plan['application'].values()}}
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, 'w') as archive:
+        archive.writestr('verification.json', delivery.encoded(value))
+    raw = stream.getvalue()
+    run = {'id': 501, 'event': 'workflow_run', 'path': '.github/workflows/post-release.yml',
+           'status': 'completed', 'conclusion': 'success', 'head_branch': 'main', 'run_attempt': 1,
+           'head_sha': 'e' * 40, 'repository': {'full_name': delivery.REPOSITORY},
+           'head_repository': {'full_name': delivery.REPOSITORY}}
+    job = {'id': 502, 'name': 'resolve', 'conclusion': 'success', 'run_id': 501, 'run_attempt': 1,
+           'head_sha': run['head_sha'], 'started_at': '2026-12-12T00:00:00Z', 'completed_at': '2026-12-12T00:02:00Z',
+           'steps': [{'name': 'Verify and install the published assets outside the checkout', 'conclusion': 'success'}]}
+    artifact = {'id': 503, 'name': 'published-asset-verification', 'expired': False,
+                'digest': 'sha256:' + delivery.digest(raw), 'created_at': '2026-12-12T00:01:30Z',
+                'workflow_run': {'id': 501, 'head_sha': run['head_sha']}}
+    return run, [job], artifact, raw
+
+
+def test_original_wheel_smoke_binds_actual_successful_install_and_all_distribution_hashes(selected):
+    run, jobs, artifact, raw = smoke_fixture(selected.plan)
+    result = delivery.installed_smoke_record(selected.plan, run, jobs, artifact, raw)
+    assert result['status'] == 'passed' and result['runId'] == 501 and result['artifactId'] == 503
+    jobs[0]['steps'][0]['conclusion'] = 'failure'
+    with pytest.raises(ValueError, match='has not passed'):
+        delivery.installed_smoke_record(selected.plan, run, jobs, artifact, raw)
+    jobs[0]['steps'][0]['conclusion'] = 'success'
+    plan = copy.deepcopy(selected.plan)
+    plan['application']['wheel']['sha256'] = 'f' * 64
+    with pytest.raises(ValueError, match='different application bytes'):
+        delivery.installed_smoke_record(plan, run, jobs, artifact, raw)
+
+
+@pytest.mark.parametrize('change', ['manual', 'failed', 'attempt', 'artifact', 'time', 'transport'])
+def test_installed_smoke_rejects_wrong_owner_attempt_or_unverified_artifact(selected, change):
+    run, jobs, artifact, raw = smoke_fixture(selected.plan)
+    if change == 'manual':
+        run['event'] = 'workflow_dispatch'
+    elif change == 'failed':
+        run['conclusion'] = 'failure'
+    elif change == 'attempt':
+        jobs[0]['run_attempt'] = 2
+    elif change == 'artifact':
+        artifact['workflow_run']['id'] = 600
+    elif change == 'time':
+        artifact['created_at'] = '2026-12-11T00:00:00Z'
+    else:
+        raw += b'changed'
+    with pytest.raises(ValueError):
+        delivery.installed_smoke_record(selected.plan, run, jobs, artifact, raw)
+
+
+def test_native_probe_refuses_publication_token_before_executing_input(selected, tmp_path, monkeypatch):
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-publication-token')
+    monkeypatch.setattr(delivery.smoke_owner, 'smoke', lambda *a: pytest.fail('no executable input should run'))
+    with pytest.raises(ValueError, match='without a publication token'):
+        delivery.qualify_target(selected.plan, 'linux-x86_64', tmp_path)
+
+
+def test_hosted_target_uses_real_composition_and_seal_then_separate_native_owner(selected, tmp_path, monkeypatch):
+    from scripts import platform_release
+    target = 'linux-x86_64'
+    output = tmp_path / 'evidence'
+    monkeypatch.setenv('GITHUB_RUN_ID', '200')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-token')
+    monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
+    monkeypatch.setattr(delivery.channels, 'target', lambda: target)
+    published = {}
+    def fetch(item, destination):
+        raw = selected.public[item['url']]
+        assert len(raw) == item['size'] and delivery.digest(raw) == item['sha256']
+        destination.write_bytes(raw)
+        return destination
+    monkeypatch.setattr(delivery.channels, 'fetch', fetch)
+    def publish(root, repository, tag, revision, dist, **kwargs):
+        assert repository == delivery.REPOSITORY and tag == 'v1.1.0' and revision == selected.plan['revision']
+        receipt = delivery.read_json(kwargs['recipe_receipt'])
+        seal = delivery.read_json(kwargs['host_archive_receipt'])
+        published.update(recipe=delivery.read_json(dist / receipt['recipe']['path']), seal=seal)
+        archive = dist / seal['archive']
+        manifest = delivery.bundles.validate_archive(archive, expected_archive_sha256=seal['sha256'],
+            expected_sha256=seal['manifestSha256'], target=target)
+        assert manifest['composition']['runtimeInputSha256'] == selected.plan['targets'][target]['runtimeInputSha256']
+        assert manifest['version'] == '1.1.0' and manifest['source'] == 'b' * 40
+        return {'published': True, 'advertised': False, 'existingAssetsUnchanged': True}
+    monkeypatch.setattr(platform_release, 'publish_composition', publish)
+    def smoke(item):
+        assert not __import__('os').environ.get('GH_TOKEN')
+        assert item == asset(output / 'recipe.json', tag='v1.1.0') | {'url': item['url']}
+        return {'schemaVersion': 1, 'scope': 'public-composed-package', 'status': 'passed',
+                'recipeSha256': item['sha256'], 'version': '1.1.0', 'revision': 'b' * 40, 'target': target}
+    monkeypatch.setattr(delivery.smoke_owner, 'smoke', smoke)
+    result = delivery.deliver_target(selected.plan, target, output, root=tmp_path)
+    assert result['status'] == 'published' and result['runtimeRebuilt'] is False
+    assert result['revision'] == 'b' * 40 and result['toolRevision'] == 'e' * 40
+    assert not (output / 'smoke.json').exists()
+    assert delivery.read_json(output / 'archive.json') == published['seal']
+    monkeypatch.delenv('GH_TOKEN')
+    result = delivery.qualify_target(selected.plan, target, output)
+    assert result['status'] == 'passed' and result['phase'] == 'complete'
+    assert result['smoke'] == delivery.read_json(output / 'smoke.json')
+    assert {path.name for path in output.iterdir()} == {
+        'archive.json', 'composition.json', 'publication.json', 'recipe.json', 'manifest.json', 'smoke.json', 'target.json'}
+
+
+def test_completion_does_not_claim_legacy_or_wheel_success_from_channel_promotion(tmp_path):
+    value = {'status': 'channels-promoted', 'tag': 'v1.1.0', 'version': '1.1.0', 'revision': 'b' * 40,
+             'targets': {'linux-x86_64': {}}, 'installedPackageSmoke': {'status': 'passed'}}
+    bridge = {'advertised': True, 'tag': 'v1.1.0', 'source': 'b' * 40, 'packageAssetsUnchanged': True,
+              'provenance': 'hosted-composition', 'targets': ['linux-x86_64']}
+    with pytest.raises(ValueError, match='remains open'):
+        delivery.complete(value, {**bridge, 'advertised': False}, tmp_path / 'no.json')
+    with pytest.raises(ValueError, match='remains open'):
+        delivery.complete({**value, 'installedPackageSmoke': {'status': 'failed'}}, bridge, tmp_path / 'no.json')
+    result = delivery.complete(value, bridge, tmp_path / 'complete.json')
+    assert result['status'] == 'delivered' and result['legacyAdvertisement'] == bridge
+
+
+def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
+    path = Path(__file__).parents[1] / '.github/workflows/release-delivery.yml'
+    workflow = yaml.safe_load(path.read_text())
+    triggers = workflow.get('on', workflow.get(True))
+    assert triggers['workflow_run']['workflows'] == ['Publish application release']
+    assert triggers['workflow_dispatch']['inputs']['publication_run_id']['required']
+    assert workflow['concurrency']['cancel-in-progress'] is False
+    jobs = workflow['jobs']
+    native = jobs['deliver']
+    assert native['runs-on'] == '${{ matrix.runner }}'
+    assert native['strategy']['fail-fast'] is False
+    probe = next(step for step in native['steps'] if 'release_delivery.py smoke' in step.get('run', ''))
+    assert set(probe['env']) == {'DELIVERY_TARGET'}
+    assert 'env' not in native and 'env' not in workflow
+    for job in jobs.values():
+        checkouts = [step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@')]
+        assert checkouts[0]['with']['ref'] == '${{ github.sha }}'
+        assert all(step['with']['persist-credentials'] is False for step in checkouts)
+        if job is not jobs['resolve']:
+            assert len(checkouts) == 2
+            assert checkouts[1]['with']['ref'] == '${{ needs.resolve.outputs.revision }}'
+            assert checkouts[1]['with']['path'] == 'release-source'
+    assert jobs['promote']['needs'] == ['resolve', 'plan', 'deliver']
+    commands = [step['run'] for step in jobs['promote']['steps'] if 'run' in step]
+    assert 'release_delivery.py promote' in commands[0]
+    assert 'advertise-composed' in commands[1]
+    assert 'cd "$GITHUB_WORKSPACE/release-source"' in commands[1]
+    assert '"$GITHUB_WORKSPACE/scripts/release.py"' in commands[1]
+    assert 'release_delivery.py complete' in commands[2]
+    assert all('self-hosted' not in str(job) for job in jobs.values())

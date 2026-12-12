@@ -622,7 +622,15 @@ def check_advertisements(repository, bridge, paths, *, owner):
             matching_asset(repository, 'v' + bridge['version'], path, existing[path.name], owner=owner)
 
 
-def advertise(root, repository, tag, revision, dist, *, owner, paths):
+def advertise(root, repository, tag, revision, dist, *, owner, paths,
+              published_facts=None, append_readiness=False):
+    """Advertise only confirmed public bytes, with readiness uploaded first.
+
+    Composed delivery has already hashed and natively tested the large public
+    packages. Its admitted facts let this last step verify GitHub's digests
+    without fetching those packages again. The ordinary original-producer path
+    continues to verify its local files exactly as before.
+    """
     bridge = require_bridge(root, repository, tag[1:], owner=owner)
     ads = advertisements(dist, tag[1:], revision, bridge, paths)
     check_advertisements(repository, bridge, ads, owner=owner)
@@ -637,10 +645,36 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
     for path in paths:
         if path.name == availability.APPLICATION:
             expanded += [dist / name for name in load(path)['assets']]
+    pending = []
     for path in expanded:
         if path.name not in names:
+            if append_readiness and path in paths and path.name.endswith('.delivery.json'):
+                record = load(path)
+                target = record.get('hosts', [{}])[0].get('target')
+                availability.platform(record, tag[1:], revision, target, record.get('applicationWheelSha256'))
+                if path.name != availability.platform_name(tag[1:], target):
+                    raise ValueError('Noncanonical composed readiness name')
+                pending.append(path)
+                continue
             raise ValueError('Publication is incomplete; availability remains pending')
-        matching_asset(repository, tag, path, assets[names.index(path.name)], owner=owner)
+        item = assets[names.index(path.name)]
+        fact = (published_facts or {}).get(path.name)
+        if fact is None:
+            matching_asset(repository, tag, path, item, owner=owner)
+        elif (item.get('size') != fact['size'] or item.get('digest') != 'sha256:' + fact['sha256']
+              or item.get('state') != 'uploaded' or item.get('browser_download_url') != fact['url']):
+            raise ValueError('Public composed package differs from its admitted native evidence')
+    # Refuse every conflicting package/readiness/advertisement before the first
+    # write. A lost upload response leaves an immutable record for safe reentry.
+    for path in pending:
+        owner.run('gh', 'release', 'upload', tag, str(path), '--repo', repository)
+    if pending:
+        current = catalog_assets(repository, published['id'], owner=owner)
+        for path in pending:
+            matches = [item for item in current if item['name'] == path.name]
+            if len(matches) != 1:
+                raise ValueError('Readiness upload outcome is uncertain; inspect before retry')
+            matching_asset(repository, tag, path, matches[0], owner=owner)
     # All final platform files were observed before advertising any of them.
     existing = {a['name']: a for a in bridge['assets']}
     for path in ads:

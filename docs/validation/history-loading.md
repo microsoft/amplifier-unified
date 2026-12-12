@@ -250,3 +250,34 @@ for their earlier exact inputs, not a substitute for this qualification.
 The next unresolved performance question is shared-host work before handler
 entry, not expensive Work-check computation. No further measurement is implied
 by this record; both bounded experiment sequences are closed.
+
+## Compact human-message navigator (December 12, 2026)
+
+The existing conversation-navigation owner supplies IDs/ordinals, followed by
+on-demand preview or 60-message window reads. Native managed histories reuse
+Foundation's process-local transcript index. A warm index request decodes no
+message bodies; a preview decodes at most the selected input and one reply.
+Index and preview requests never read `events.jsonl`. The HTTP route avoids complete
+session/control hydration for the index and preview. Ordinary upward paging
+requests only messages. An explicit window jump retains existing voice/work
+grouping; its work projection can hydrate the saved execution graph.
+
+A synthetic local ARM64 sample over 10,000 rows (about 20 MB, warm OS file cache)
+measured the legacy cold saved-message index at 99.2 ms and warm at 5.2 ms;
+native cold index at 222.6 ms, warm at 1.1 ms and preview at 0.85 ms. These are
+individual observations, not latency percentiles or
+live-device qualification. Explicit jump/work reconstruction is a separate cost
+and these index measurements do not bound it. The existing native cold reader
+validates and then projects each transcript row; file replacement invalidates its cache. Legacy
+cold messages decode once on the owner loop; execution/control fields stay cold.
+Repeated warm queries scan compact descriptors or already-resident message
+metadata, not message bodies or event logs. No new persisted index is introduced.
+
+The rail DOM is bounded by its height. Message bodies still accumulate only as
+the person deliberately pages; this is not complete transcript virtualization.
+The focused checks are `tests/test_conversation_navigation.py`, existing native
+input/peer attribution checks, and the canonical client's conversation-navigation,
+history-scroll, conversation-detail and history-refresh checks. The native-index
+regression makes event history unreadable, counts warm body decodes and verifies
+that a canonical append only projects its new row. Original source IDs, reading
+anchors, drafts, reactions and explicit work-detail ownership remain intact.

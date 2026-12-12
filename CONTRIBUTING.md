@@ -55,10 +55,11 @@ It does not do these things:
 - The file does not act in a pytest run with `--noconftest`, or when you start
   product code yourself.
 
-These are development setup commands, not a per-release checklist. For releases,
-use the [Fast Release Guide](docs/validation/release-qualification.md): reuse the
-prepared environment and run `release.py prepare --build` once instead of adding
-another manual build. Refresh dependencies only when missing or stale.
+These are development setup commands, not a per-release checklist. Maintainers
+can [request a release entirely on GitHub](docs/RELEASING.md). The workflow uses
+the existing preparation/build owner; no local environment is needed. The
+[Fast Release Guide](docs/validation/release-qualification.md) retains the
+underlying qualification and exceptional recovery procedures.
 The canonical frontend
 build writes `amplifier_web/static`; keep that generated output committed for now.
 Do not edit minified assets. Follow the [release preparation and asset recovery
@@ -102,7 +103,7 @@ budget and semantic checks in the PR; distinguish source tests from installed or
 live evidence. Select checks for the changed risk under the
 [release policy](docs/validation/release-qualification.md#qualification-policy).
 
-For routine publication, follow the [Fast Release Guide](docs/validation/release-qualification.md).
+For routine publication, follow [Cut a release](docs/RELEASING.md).
 Use the [platform and first-use checklist](docs/validation/release-acceptance.md)
 when qualifying an affected platform or first-use change; it is not a mandatory
 campaign for every release.

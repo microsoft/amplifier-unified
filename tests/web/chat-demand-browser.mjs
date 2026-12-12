@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {showComposerOption} from './composer-options-helpers.mjs';
 // Packaged UI, real HTTP/state stream and synthetic discovery; no disabled effects.
 import './composer-test-helpers.mjs';
@@ -175,13 +175,13 @@ try{
  assert.equal(outputChunks.map(row=>row.value.value).join(''),fullOutput);
  evidence.retainedOutput={characters:fullOutput.length,chunks:outputChunks.length,exactSelector:true};
  await inspector.getByRole('button',{name:'Close step details',exact:true}).click();await expect(inspector).toHaveCount(0);
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+ await scrollEarlierConversation(page);
  await expect(page.locator('[data-message-id="1-m-1"]')).toBeAttached();
  await expect(page.locator('[data-message-id="1-m-0"]')).toHaveCount(0);
  await expect(page.locator('.a-recovery-group')).toHaveCount(0);
  const focused=await api('/api/conversation/navigation?sessionId='+meta.ids[1]+'&messageId=1-m-0&window=true');
  if(!measureOnly)assert.equal(focused.messages.find(m=>m.id==='1-m-0').recoveryWorker.id,'old-0');
- await page.getByRole('button',{name:'Return to latest',exact:true}).click();
+ await page.getByRole('button',{name:'End & follow',exact:true}).click();
  // Terminal jobs win over stale session progress in either observation order.
  for(const terminal of ['completed','error','cancelled'])for(const reverse of [false,true]){
   const changed=await api('/fixture/activity',{terminal,reverse});

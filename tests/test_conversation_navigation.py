@@ -104,3 +104,60 @@ def test_archived_delegate_delivery_is_visible_through_native_navigation_and_laz
     assert sync_work(session, continued['id'], {row['id']: row['detailVersion'] for row in detail['items']},
                      window_message_id=continued['windowMessageId'])['items'] == []
     assert session == before
+
+
+def test_navigation_indexes_human_inputs_not_peer_service_or_private_rows():
+    def row(identity, **fields):
+        return {'id': identity, 'role': 'user', 'text': 'same visible text', **fields}
+    messages = [row('legacy'), row('human', inputActor={'kind': 'human'}),
+                row('peer', via='peer'), row('agent', inputActor={'kind': 'agent'}),
+                row('service', metadata={'amplifier_input': {'version': 1, 'kind': 'service', 'source': 'tool'}}),
+                row('invalid', metadata={'amplifier_input': {}}), row('private', private=True),
+                row('human-marked', metadata={'amplifier_input': {'version': 1, 'kind': 'user', 'source': 'user', 'id': 'input'}}),
+                row('scheduled', scheduledRunId='schedule'), row('observation', observation=True)]
+    assert [turn['id'] for turn in query({'id': 'chat', 'messages': messages})['turns']] == ['legacy', 'human', 'human-marked']
+
+
+def test_message_navigation_index_and_preview_do_not_read_execution_or_control():
+    class MessagesOnly(dict):
+        def get(self, key, default=None):
+            assert key not in ('execution', 'runtime', 'queuedMessages', 'activeTurn'), key
+            return super().get(key, default)
+    session = MessagesOnly(id='chat', messages=[{'id': 'input', 'role': 'user', 'text': 'Question'},
+                                               {'id': 'reply', 'role': 'assistant', 'text': 'Answer'}])
+    assert query(session)['turns'][0]['id'] == 'input'
+    assert query(session, message_id='input')['reply'] == 'Answer'
+
+
+def test_native_warm_navigation_reuses_descriptor_index_and_reads_only_requested_bodies(tmp_path, monkeypatch):
+    from amplifier_foundation.session import history
+    from amplifier_web import automatic_history
+    root = tmp_path / 'session'; root.mkdir()
+    rows = [{'role': 'user' if i % 2 == 0 else 'assistant', 'content': 'message ' + str(i)} for i in range(300)]
+    transcript = root / 'transcript.jsonl'
+    transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    (root / 'events.jsonl').mkdir()  # Opening this as a file would fail.
+    monkeypatch.setattr(automatic_history, 'directory', lambda _: root)
+    original = history._decode
+    decoded = []
+    def decode(value):
+        decoded.append(len(value))
+        return original(value)
+    monkeypatch.setattr(history, '_decode', decode)
+    session = {'id': 'chat', 'nativeProject': 'project', 'historyManaged': True, 'messages': []}
+    first = query(session)
+    assert len(first['turns']) == 150
+    assert first['turns'][1]['byteOffset'] == len(''.join(json.dumps(row) + '\n' for row in rows[:2]).encode())
+    assert len(decoded) == 600  # Existing index validates, then projects each cold row.
+    decoded.clear()
+    assert query(session) == first
+    assert decoded == [], 'warm index never deserializes transcript bodies'
+    preview = query(session, message_id=first['turns'][1]['id'])
+    assert preview['text'] == 'message 2' and preview['reply'] == 'message 3'
+    assert len(decoded) == 2
+    decoded.clear()
+    from amplifier_foundation.session.jsonl import append_messages
+    assert append_messages(transcript, rows + [{'role': 'user', 'content': 'latest'}])
+    decoded.clear()
+    assert len(query(session)['turns']) == 151
+    assert len(decoded) == 1, 'canonical append projects only the added transcript row'

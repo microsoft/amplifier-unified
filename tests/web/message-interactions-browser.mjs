@@ -1,5 +1,5 @@
 import {readComposerDraft} from './composer-test-helpers.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -26,7 +26,7 @@ try{
  const loadOriginal=async()=>{
   for(let pages=0;pages<2&&await original.count()===0;pages++){
    const count=await page.locator('.a-message').count();
-   await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+   await scrollEarlierConversation(page);
    await expect.poll(()=>page.locator('.a-message').count()).toBeGreaterThan(count);
   }
   await expect(original).toHaveCount(1);
@@ -54,7 +54,7 @@ try{
  await page.waitForFunction(()=>document.activeElement?.dataset?.messageId&&document.activeElement.textContent.includes('Saved message 20:'));
  // Source navigation opens a bounded history window. Return normally before
  // interacting with the newer reply; it is not part of that older window.
- await page.getByRole('button',{name:'Return to latest',exact:true}).click();
+ await page.getByRole('button',{name:'End & follow',exact:true}).click();
  await expect(sent).toBeVisible();
  // Quote an assistant message at phone width and verify touch picker and draft removal.
  await page.setViewportSize({width:390,height:844});

@@ -6,6 +6,23 @@ from .browser_detail import MESSAGE_LIMIT, TEXT_LIMIT, compact, work_segments
 from .history_read_retry import retry_indexed_read
 
 
+def human_turn(row):
+    """Use input provenance; provider role alone also contains agent messages."""
+    if row.get('role') != 'user':
+        return False
+    from .suggestion_source import public_text, speaker
+    if not public_text(row):
+        return False
+    actor = speaker(row)['kind']
+    if actor != 'unknown':
+        return actor == 'human'
+    # Older saved user messages predate input markers. Preserve those, while
+    # an unrecognized explicit marker never becomes a human navigation tick.
+    return ((row.get('metadata') or {}).get('amplifier_input') is None
+            and not row.get('inputActor') and row.get('via') != 'peer'
+            and not row.get('attribution'))
+
+
 def source(session):
     if session.get('nativeProject') and session.get('historyManaged'):
         from amplifier_foundation.session.history import SessionHistoryStore
@@ -20,11 +37,12 @@ def source(session):
             public_identity = (display_identity(session, index, row['role'], row['text'])
                                if row and row.get('nativeMessageId') else None)
             return (row['id'] if row else None, internal['role'] if internal else None,
-                    not bool(row.get('observation')) if row else False, index,
-                    native_input_id(value), public_identity)
+                    (human_turn(value) if row['role'] == 'user' else not row.get('observation')) if row else False, index,
+                    native_input_id(value), public_identity,
+                    rows.rows[index].offset if isinstance(rows, TranscriptIndex) else None)
         # Cache only descriptors, including input identity multiplicity. A
         # duplicate outside the requested page must not qualify a native row.
-        facts = rows.project('unified-navigation-v7:'+session['id'], fact) if isinstance(rows, TranscriptIndex) else [fact(row,i) for i,row in enumerate(rows)]
+        facts = rows.project('unified-navigation-v9:'+session['id'], fact) if isinstance(rows, TranscriptIndex) else [fact(row,i) for i,row in enumerate(rows)]
         input_counts = Counter(row[4] for row in facts if row[4])
         visible = [row for row in facts if row[0]]
         def read(positions):
@@ -37,7 +55,7 @@ def source(session):
             return selected
         return visible, read
     rows = session.get('messages', [])
-    return [(row['id'], row.get('role'), not bool(row.get('observation')), i) for i,row in enumerate(rows)], lambda positions:[rows[i] for i in positions]
+    return [(row['id'], row.get('role'), human_turn(row) if row.get('role') == 'user' else not row.get('observation'), i) for i,row in enumerate(rows)], lambda positions:[rows[i] for i in positions]
 
 
 def with_window(session, messages):
@@ -79,7 +97,9 @@ def query(session, *, message_id=None, window=False, _raw_window=False):
     revision = sha256('\n'.join(row[0] for row in facts).encode()).hexdigest()
     if message_id is None:
         # Only IDs and ordinals travel here, never transcript or tool text.
-        return {'revision':revision, 'turns':[{'id':row[0],'position':row[3]} for row in facts if row[1]=='user' and row[2]], 'totalMessages':len(facts)}
+        return {'revision':revision, 'source':'native' if session.get('nativeProject') and session.get('historyManaged') else 'saved',
+                'turns':[{'id':row[0],'position':row[3], **({'byteOffset':row[6]} if len(row)>6 and row[6] is not None else {})}
+                         for row in facts if row[1]=='user' and row[2]], 'totalMessages':len(facts)}
     position = next((i for i,row in enumerate(facts) if row[0]==message_id), None)
     if position is None:
         raise ValueError('This message is no longer available. Refresh the chat navigator.')

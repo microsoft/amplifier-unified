@@ -611,6 +611,246 @@ def advertise(root, repository, tag, revision, dist):
             'supersededAdvertisementsRemoved': removed}
 
 
+def composed_original_documents(repository, artifact, dist):
+    """Read small original Actions evidence, never a caller-authored smoke pass."""
+    from amplifier_web import consumer_bundles as bundles, release_channels as channels
+    from post_release_checks import positive_id
+    import stat
+
+    limit = 32 * 1024 * 1024
+    expected = {'target.json', 'composition.json', 'archive.json', 'recipe.json',
+                'manifest.json', 'publication.json', 'smoke.json'}
+    identity = positive_id(artifact.get('id'))
+    if (artifact.get('expired') is not False or type(artifact.get('size_in_bytes')) is not int
+            or not 0 < artifact['size_in_bytes'] <= limit
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', str(artifact.get('digest')))):
+        raise ValueError('The original native delivery evidence is unavailable or unbound')
+    folder = dist / 'originals'
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / f'{identity}.zip'
+    if not archive.exists() and not archive.is_symlink():
+        with archive.open('xb') as output:
+            subprocess.run(['gh', 'api', f'repos/{repository}/actions/artifacts/{identity}/zip'],
+                           stdout=output, check=True, timeout=120)
+    if (bundles._regular(archive).st_size != artifact['size_in_bytes']
+            or bundles._digest(archive) != artifact['digest'][7:]):
+        raise ValueError('Original delivery evidence differs from GitHub; inspect before retry')
+    with zipfile.ZipFile(archive) as package:
+        rows = package.infolist()
+        if (len(rows) != len(expected) or {row.filename for row in rows} != expected
+                or sum(row.file_size for row in rows) > limit
+                or any(row.is_dir() or stat.S_IFMT(row.external_attr >> 16) not in (0, stat.S_IFREG)
+                       or row.file_size > bundles.MAX_MANIFEST_BYTES for row in rows)):
+            raise ValueError('Original delivery evidence has an unexpected shape')
+        return {row.filename: package.read(row) for row in rows}
+
+
+def advertise_composed(root, repository, tag, revision, dist, delivery):
+    """Expose complete composed payloads after their exact hosted native checks.
+
+    This is distinct provenance, not a claim that the retained runtime's native
+    producer built the new application. Only finite original evidence and public
+    metadata are fetched; the native jobs already sealed and tested the payloads.
+    """
+    # Recovery runs this accepted tool by absolute path with the immutable
+    # application checkout as CWD. Resolve code from the tool's own checkout.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from types import SimpleNamespace
+    from amplifier_web import consumer_bundles as bundles, consumer_composition as composition
+    from amplifier_web import release_availability as availability, release_channels as channels
+    from consumer_release_handoff import delivery_policy, load
+    from scripts import post_release_checks as checks, release_delivery as delivery_owner
+    import platform_release as platform
+
+    if (repository != checks.REPOSITORY or tag != 'v' + version_at(root)
+            or not re.fullmatch(r'[a-f0-9]{40}', str(revision))
+            or run('git', 'rev-parse', 'HEAD', cwd=root) != revision or not composition_source(root)):
+        raise ValueError('Composed advertisement requires the exact published source')
+    targets, independent = delivery_policy(root)
+    if not independent or targets != availability.TARGETS:
+        raise ValueError('Composed advertisement requires all six declared native targets')
+    record = load(delivery)
+    if (record.get('schemaVersion') != 1 or record.get('kind') != 'hosted-application-delivery-result'
+            or record.get('status') != 'channels-promoted' or record.get('version') != tag[1:]
+            or record.get('revision') != revision or record.get('tag') != tag
+            or not isinstance(record.get('targets'), dict) or set(record['targets']) != targets):
+        raise ValueError('Composed advertisement requires complete promoted delivery evidence')
+    remote = run('git', 'ls-remote', 'origin', 'refs/tags/' + tag, 'refs/tags/' + tag + '^{}', cwd=root)
+    rows = [line.split() for line in remote.splitlines()]
+    source = next((r[0] for r in rows if len(r) == 2 and r[1].endswith('^{}')),
+                  rows[0][0] if len(rows) == 1 and len(rows[0]) == 2 else None)
+    if source != revision:
+        raise ValueError('Composed advertisement tag differs from the selected source')
+
+    publisher = record.get('publisher', {})
+    publisher_id, publisher_attempt = (checks.positive_id(publisher.get(key)) for key in ('id', 'attempt'))
+    original = checks.gh('api', f'repos/{repository}/actions/runs/{publisher_id}/attempts/{publisher_attempt}')
+    checks.verify_publication_run(original, repository, publisher_id, publisher_attempt)
+    if (original['head_sha'] != revision
+            or checks.publication_status(original, checks.publisher_jobs(repository, original)) != 'published'):
+        raise ValueError('The original publisher did not publish this source')
+    native = record.get('delivery', {})
+    native_id, native_attempt = (checks.positive_id(native.get(key)) for key in ('id', 'attempt'))
+    native_run = checks.gh('api', f'repos/{repository}/actions/runs/{native_id}')
+    workflow = '.github/workflows/release-delivery.yml'
+    if (native_run.get('id') != native_id or native_run.get('run_attempt') != native_attempt
+            or native_run.get('head_sha') != native.get('revision')
+            or not re.fullmatch(r'[a-f0-9]{40}', str(native.get('revision')))
+            or native_run.get('path') != workflow or native_run.get('head_branch') != 'main'
+            or native_run.get('event') not in {'workflow_run', 'workflow_dispatch'}
+            or native_run.get('repository', {}).get('full_name') != repository
+            or native_run.get('head_repository', {}).get('full_name') != repository
+            or native_run.get('status') not in {'in_progress', 'completed'}
+            or native_run.get('conclusion') not in {None, 'success'}):
+        raise ValueError('The native evidence does not belong to the canonical delivery workflow')
+    # The canonical main workflow may contain a later accepted repair to the
+    # delivery tools. Bind the code actually executing here to that run, while
+    # root remains the separate immutable published application checkout above.
+    tooling_root = Path(__file__).resolve().parents[1]
+    if run('git', 'rev-parse', 'HEAD', cwd=tooling_root) != native['revision']:
+        raise ValueError('Executing delivery tools differ from the canonical main workflow source')
+    jobs = checks.publisher_jobs(repository, native_run)
+    pages = checks.gh('api', '--paginate', '--slurp',
+                     f'repos/{repository}/actions/runs/{native_id}/artifacts?per_page=100')
+    artifacts = [item for page in pages for item in page['artifacts']]
+
+    inventories = {}
+    def confirmed(artifact):
+        artifact = composition.validate_artifact(artifact)
+        selected_tag, name = artifact['url'][len(composition.RELEASE_URL):].split('/')
+        if selected_tag not in inventories:
+            inventories[selected_tag] = delivery_owner.inventory(selected_tag)
+        item = inventories[selected_tag].get(name)
+        if item is None or delivery_owner.asset(item) != artifact:
+            raise ValueError('Public package differs from its original native delivery evidence')
+        return artifact
+
+    inventories[tag] = delivery_owner.inventory(tag)
+    plan_asset = delivery_owner.asset(inventories[tag][delivery_owner.PLAN])
+    plan_raw = delivery_owner.read_asset(plan_asset)
+    plan = delivery_owner.validate_plan(channels.decode(plan_raw), targets=targets)
+    if (hashlib.sha256(plan_raw).hexdigest() != record.get('planSha256')
+            or any(plan.get(key) != record.get(key) for key in ('version', 'revision', 'tag', 'sequence', 'publisher'))):
+        raise ValueError('Delivery differs from its original frozen public plan')
+    app_asset = delivery_owner.asset(inventories[tag][availability.APPLICATION])
+    app_raw = delivery_owner.read_asset(app_asset)
+    app = channels.decode(app_raw)
+    wheel = availability.application(app, tag[1:], revision)
+    facts = {}
+    for key, artifact in plan['application'].items():
+        artifact = confirmed(artifact)
+        name = artifact['url'].rsplit('/', 1)[1]
+        if key in {'wheel', 'sdist'} and app['assets'].get(name) != artifact['sha256']:
+            raise ValueError('Application readiness differs from the original composition')
+        facts[name] = artifact
+    public_catalog_raw = channels.read_public(channels.CATALOG_URL)
+    public_catalog = channels.catalog(channels.decode(public_catalog_raw))
+    if (public_catalog != record.get('publicReadback', {}).get('catalog')
+            or hashlib.sha256(public_catalog_raw).hexdigest() != record['publicReadback'].get('sha256')):
+        raise ValueError('Public channels changed after promotion; advertisement remains pending')
+    catalog_read = lambda url: public_catalog_raw if url == channels.CATALOG_URL else channels.read_public(url)
+    readiness, original_evidence = [], {}
+    for target in sorted(targets):
+        candidates = [job for job in jobs if job.get('name') == f'deliver ({target})']
+        if not candidates or any(job.get('run_id') != native_id or job.get('head_sha') != native['revision']
+                or type(job.get('run_attempt')) is not int or not 0 < job['run_attempt'] <= native_attempt for job in candidates):
+            raise ValueError('The native target has no exact original job identity')
+        attempt = max(job['run_attempt'] for job in candidates)
+        latest = [job for job in candidates if job['run_attempt'] == attempt]
+        if len(latest) != 1 or latest[0].get('conclusion') != 'success':
+            raise ValueError('The latest native target job did not pass')
+        name = f'release-delivery-{native_id}-{target}-{attempt}'
+        matches = [item for item in artifacts if item.get('name') == name]
+        if (len(matches) != 1 or matches[0].get('workflow_run', {}).get('id') != native_id
+                or matches[0]['workflow_run'].get('head_sha') != native['revision']):
+            raise ValueError('The original native target artifact is missing or ambiguous')
+        documents = composed_original_documents(repository, matches[0], Path(dist))
+        values = {name: channels.decode(raw, limit=bundles.MAX_MANIFEST_BYTES) for name, raw in documents.items()}
+        observed, chosen = values['target.json'], record['targets'][target]
+        if (observed.get('kind') != 'hosted-application-target' or observed.get('status') != 'passed'
+                or observed.get('phase') != 'complete' or observed.get('target') != target
+                or observed.get('workflowRun') != native_id or observed.get('workflowAttempt') != attempt
+                or chosen.get('workflowAttempt') != attempt
+                or observed.get('toolRevision') != native['revision']
+                or chosen.get('toolRevision') != native['revision']
+                or any(observed.get(key) != record.get(key) for key in
+                       ('version', 'revision', 'sequence', 'publisher', 'planSha256'))
+                or any(observed.get(key) != chosen.get(field) for key, field in
+                       (('recipe', 'artifact'), ('archive', 'archive'), ('smoke', 'smoke')))):
+            raise ValueError('Caller delivery differs from the original native result')
+        recipe = delivery_owner.bound_recipe(plan, target, values['recipe.json'])
+        selected = channels.resolve('recommended', platform_target=target, read=catalog_read)
+        if recipe != chosen['recipe'] or selected != {'channel': 'recommended', 'artifact': chosen['artifact'], 'recipe': recipe}:
+            raise ValueError('Recommended does not select this exact native-qualified recipe')
+        for artifact in [chosen['artifact'], chosen['archive'], *(recipe[key] for key in channels.FILES)]:
+            confirmed(artifact)
+        if (hashlib.sha256(documents['recipe.json']).hexdigest() != chosen['artifact']['sha256']
+                or len(documents['recipe.json']) != chosen['artifact']['size']
+                or hashlib.sha256(documents['manifest.json']).hexdigest() != recipe['manifest']['sha256']
+                or len(documents['manifest.json']) != recipe['manifest']['size']):
+            raise ValueError('Original composed metadata differs from the public selection')
+        smoke, sealed = values['smoke.json'], values['archive.json']
+        if (smoke != chosen['smoke'] or smoke.get('schemaVersion') != 1
+                or smoke.get('scope') != 'public-composed-package' or smoke.get('status') != 'passed'
+                or smoke.get('recipe') != chosen['artifact'] or smoke.get('recipeSha256') != chosen['artifact']['sha256']
+                or any(smoke.get(key) != recipe[key] for key in ('version', 'revision', 'target', 'sequence'))
+                or smoke.get('temporaryFilesRemoved') is not True
+                or any(smoke.get('checks', {}).get(key) is not True for key in
+                       ('publicBytes', 'completeInventory', 'nativeImports', 'workerImports', 'payloadUnchanged'))):
+            raise ValueError('The original native package smoke did not qualify this recipe')
+        stem = f'amplifier-unified-{tag[1:]}-{target}'
+        if (any(sealed.get(key) != expected for key, expected in {
+                'version': tag[1:], 'source': revision, 'revision': revision, 'target': target,
+                'archive': stem + '.zip', 'manifest': stem + '.manifest.json',
+                'sha256': chosen['archive']['sha256'], 'manifestSha256': recipe['manifest']['sha256']}.items())
+                or chosen['archive']['url'] != composition.RELEASE_URL + tag + '/' + stem + '.zip'
+                or recipe['manifest']['url'] != composition.RELEASE_URL + tag + '/' + stem + '.manifest.json'):
+            raise ValueError('The complete archive is not the exact original sealed composition')
+        publication = values['publication.json']
+        if (publication.get('published') is not True or publication.get('tag') != tag
+                or publication.get('source') != revision or publication.get('existingAssetsUnchanged') is not True
+                or not {stem + '.zip', stem + '.manifest.json', composition.recipe_name(recipe)}
+                    <= set(publication.get('assets', []))):
+            raise ValueError('The original native job did not publish its complete composition')
+        manifest = values['manifest.json']
+        python = 'python/python.exe' if target.startswith('windows-') else 'python/bin/python3.13'
+        inventory = composition._inventory(manifest.get('files'), target=target, reserved=('bundle.json',))
+        if (any(manifest.get(key) != expected for key, expected in {'schema_version': 1,
+                'product': 'amplifier-unified', 'version': tag[1:], 'source': revision,
+                'target': target, 'python': python}.items()) or python not in inventory
+                or manifest.get('composition') != {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                    'runtimeInputSha256': plan['targets'][target]['runtimeInputSha256']}):
+            raise ValueError('The complete composition differs from its legacy-reader identity')
+        host = {'target': target, 'archive': stem + '.zip', 'manifest': stem + '.manifest.json',
+                'sha256': chosen['archive']['sha256'], 'manifestSha256': recipe['manifest']['sha256']}
+        # Readiness selects immutable bytes, so a later successful observation
+        # of those same bytes must not change it. Preserve exact Actions origins
+        # in this invocation's evidence instead of restamping the public record.
+        original_evidence[target] = {'runId': native_id, 'attempt': attempt, 'toolRevision': native['revision'],
+            'artifactId': matches[0]['id'], 'artifactSha256': matches[0]['digest'][7:]}
+        ready = {'schemaVersion': 1, 'kind': 'platform-release', 'version': tag[1:], 'source': revision,
+                 'applicationWheelSha256': wheel, 'hosts': [host], 'composedDelivery': {
+                     'publisher': publisher, 'recipe': chosen['artifact'], 'runtime': recipe['runtime'],
+                     'scope': 'public-composed-package'}}
+        availability.platform(ready, tag[1:], revision, target, wheel)
+        readiness.append((availability.platform_name(tag[1:], target), ready))
+        facts[stem + '.zip'], facts[stem + '.manifest.json'] = chosen['archive'], recipe['manifest']
+
+    # Every source, original attempt, native result and public selection passed.
+    # No package is uploaded here and no original producer claim is synthesized.
+    dist = Path(dist)
+    dist.mkdir(parents=True, exist_ok=True)
+    application = platform.write_record(dist / availability.APPLICATION, app)
+    paths = [application, *(platform.write_record(dist / name, value) for name, value in readiness),
+             *(dist / name for name in facts)]
+    removed = platform.advertise(root, repository, tag, revision, dist,
+        owner=SimpleNamespace(run=run), paths=paths, published_facts=facts, append_readiness=True)
+    return {'advertised': True, 'tag': tag, 'source': revision, 'packageAssetsUnchanged': True,
+            'provenance': 'hosted-composition', 'targets': sorted(targets),
+            'nativeEvidence': original_evidence,
+            'supersededAdvertisementsRemoved': removed}
+
+
 def publish(root, repository, tag, revision, dist, *, assets_only=False):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("Invalid release repository")
@@ -719,7 +959,7 @@ def main():
         '--version X.Y.Z --repository OWNER/REPO --revision FULL_COMMIT_SHA. '
         'The workflow verifies its candidate receipt before staging; the record is not publication proof.'
     ))
-    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-assets", "advertise", "publish-platform", "publish-composition"])
+    parser.add_argument("command", choices=["prepare", "import-dates", "plan", "stage-source", "verify", "publish", "publish-assets", "advertise", "advertise-composed", "publish-platform", "publish-composition"])
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--version")
     parser.add_argument("--notes-file", type=Path, help="One authored release entry as JSON (prepare only)")
@@ -740,6 +980,7 @@ def main():
     parser.add_argument("--bootstrap-receipt", type=Path, help="Original package_consumer_bootstrap build result (publish-composition)")
     parser.add_argument("--installer-receipt", type=Path, action="append", default=[], help="Original online installer result; repeat per target (publish-composition)")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--delivery", type=Path, help="All-target hosted delivery result (advertise-composed only)")
     args = parser.parse_args()
     root = Path.cwd()
     if args.command == "prepare":
@@ -788,6 +1029,10 @@ def main():
             bootstrap_receipt=args.bootstrap_receipt, installer_receipts=args.installer_receipt)))
     elif args.command == 'advertise':
         print(json.dumps(advertise(root, args.repository, args.tag, args.revision, args.dist)))
+    elif args.command == 'advertise-composed':
+        if args.delivery is None:
+            parser.error('advertise-composed requires --delivery')
+        print(json.dumps(advertise_composed(root, args.repository, args.tag, args.revision, args.dist, args.delivery)))
     else:
         publish(root, args.repository, args.tag, args.revision, args.dist,
                 assets_only=args.command == 'publish-assets')
