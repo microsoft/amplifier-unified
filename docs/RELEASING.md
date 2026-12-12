@@ -93,6 +93,14 @@ the normal Actions setting. The workflow never changes repository permissions,
 required checks, review rules or merge settings. Existing approvals still apply,
 and normal maintainer merge is the deliberate final source approval.
 
+If PR creation fails, inspect the run summary and check for an existing PR from
+its exact branch first. If none exists, use the summary's prepared-branch link
+and `maintainer-pr-body.md` in the request-result artifact to open it. Ordinary
+PR checks then start automatically. Keep the failed original; do not repeat the
+build or request a new version. A CLI/API error is not by itself proof that the
+repository setting is disabled; the retained failure includes the HTTP status
+when GitHub supplies one.
+
 ## Find the result or recover a stopped run
 
 The **Request release** summary links the prepared-source and request-result

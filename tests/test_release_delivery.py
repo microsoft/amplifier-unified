@@ -176,13 +176,70 @@ def test_persisted_plan_is_reused_without_recapturing_channels_or_allocating_seq
            'browser_download_url': delivery.composition.RELEASE_URL + 'v1.1.0/' + delivery.PLAN}
     monkeypatch.setattr(delivery, 'inventory', lambda tag: {delivery.PLAN: row})
     monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
-    monkeypatch.setattr(delivery, 'read_asset', lambda item: raw)
+    monkeypatch.setattr(delivery, 'read_asset', lambda item, **kwargs: raw)
     monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: pytest.fail('must not reselect on recovery'))
     from scripts import consumer_release_handoff
     monkeypatch.setattr(consumer_release_handoff, 'delivery_policy', lambda root: (set(selected.runtimes), True))
     path = tmp_path / 'plan.json'
     assert delivery.freeze_plan(selected.identity, tmp_path, path) == selected.plan
     assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_plan_inventory_over_single_metadata_limit_keeps_exact_bytes(selected, tmp_path, monkeypatch, existing):
+    plan = copy.deepcopy(selected.plan)
+    entry = {'artifact': plan['targets']['linux-x86_64']['origin']['artifact'], 'sequence': 5}
+    plan['publishedSequences']['verified'] = [entry] * 600
+    plan['preparedToolRevision'] = 'e' * 40
+    raw = delivery.encoded(plan)
+    assert delivery.channels.MAX_METADATA < len(raw) < delivery.MAX_PLAN_BYTES
+    row = {'state': 'uploaded', 'digest': 'sha256:' + delivery.digest(raw), 'size': len(raw),
+           'browser_download_url': delivery.composition.RELEASE_URL + 'v1.1.0/' + delivery.PLAN}
+    uploaded = []
+    monkeypatch.setattr(delivery, 'inventory', lambda tag: {delivery.PLAN: row} if existing or uploaded else {})
+    monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
+    monkeypatch.setattr(delivery, 'trusted_tools', lambda: 'e' * 40)
+    from scripts import consumer_release_handoff
+    monkeypatch.setattr(consumer_release_handoff, 'delivery_policy', lambda root: (set(selected.runtimes), True))
+    limits = []
+    def read(item, *, limit):
+        limits.append(limit)
+        return original_read(item, limit=limit, read=lambda url, **kwargs: raw)
+    original_read = delivery.read_asset
+    monkeypatch.setattr(delivery, 'read_asset', read)
+    def make(*args, **kwargs):
+        assert not existing, 'Recovery must not regenerate the plan'
+        return copy.deepcopy(plan)
+    monkeypatch.setattr(delivery, 'make_plan', make)
+    monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: selected.snapshot)
+    monkeypatch.setattr(delivery, 'published_sequences', lambda: selected.sequences)
+    def upload(command, **kwargs):
+        assert not existing, 'Recovery must not upload again'
+        uploaded.append(Path(command[4]).read_bytes())
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(delivery.subprocess, 'run', upload)
+    path = tmp_path / 'large-plan.json'
+    assert delivery.freeze_plan(selected.identity, tmp_path, path) == plan
+    assert path.read_bytes() == raw
+    assert limits == [delivery.MAX_PLAN_BYTES]
+    assert uploaded == ([] if existing else [raw])
+    with pytest.raises(ValueError, match='exceeds its bound'):
+        original_read(delivery.asset(row), read=lambda *args, **kwargs: pytest.fail('must refuse before reading'))
+
+
+def test_oversized_composite_plan_is_refused_before_upload(selected, tmp_path, monkeypatch):
+    from scripts import consumer_release_handoff
+    monkeypatch.setattr(consumer_release_handoff, 'delivery_policy', lambda root: (set(selected.runtimes), True))
+    monkeypatch.setattr(delivery, 'git_head', lambda root: selected.plan['revision'])
+    monkeypatch.setattr(delivery, 'inventory', lambda tag: {})
+    monkeypatch.setattr(delivery, 'catalog_snapshot', lambda: selected.snapshot)
+    monkeypatch.setattr(delivery, 'published_sequences', lambda: selected.sequences)
+    monkeypatch.setattr(delivery, 'make_plan', lambda *args, **kwargs: dict(selected.plan))
+    monkeypatch.setattr(delivery, 'trusted_tools', lambda: 'e' * 40)
+    monkeypatch.setattr(delivery, 'encoded', lambda value: b'x' * (delivery.MAX_PLAN_BYTES + 1))
+    monkeypatch.setattr(delivery.subprocess, 'run', lambda *args, **kwargs: pytest.fail('must not upload'))
+    with pytest.raises(ValueError, match='nothing was uploaded'):
+        delivery.freeze_plan(selected.identity, tmp_path, tmp_path / 'oversized.json')
 
 
 def test_recovery_tools_and_immutable_application_source_have_distinct_verified_roots(selected, tmp_path, monkeypatch):

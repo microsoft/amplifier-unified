@@ -34,6 +34,10 @@ from scripts import smoke_composed_release as smoke_owner
 REPOSITORY = checks.REPOSITORY
 PLAN = 'release-delivery-plan.json'
 BRANCH = 'release-channels'
+# A plan joins every target's metadata and the verified sequence inventory.
+# It uses the same composite-document bound as manifests, not the smaller
+# single catalog/recipe bound. Individual inputs retain their own limits.
+MAX_PLAN_BYTES = bundles.MAX_MANIFEST_BYTES
 
 
 def encoded(value):
@@ -288,12 +292,14 @@ def freeze_plan(selected, root, output):
         raise ValueError('This source has not selected independent application delivery.')
     assets = inventory(selected['tag'])
     if PLAN in assets:
-        raw = read_asset(asset(assets[PLAN]))
-        value = validate_plan(channels.decode(raw), selected=selected, targets=targets)
+        raw = read_asset(asset(assets[PLAN]), limit=MAX_PLAN_BYTES)
+        value = validate_plan(channels.decode(raw, limit=MAX_PLAN_BYTES), selected=selected, targets=targets)
     else:
         value = make_plan(selected, catalog_snapshot(), targets, assets, sequences=published_sequences())
         value['preparedToolRevision'] = trusted_tools()
         raw = encoded(value)
+        if len(raw) > MAX_PLAN_BYTES:
+            raise ValueError('The delivery plan exceeds its composite metadata bound; nothing was uploaded.')
         with tempfile.TemporaryDirectory(prefix='release-plan-') as temporary:
             path = Path(temporary) / PLAN
             path.write_bytes(raw)
@@ -301,7 +307,7 @@ def freeze_plan(selected, root, output):
             completed = subprocess.run(['gh', 'release', 'upload', selected['tag'], str(path), '--repo', REPOSITORY],
                                        capture_output=True, text=True)
             observed = inventory(selected['tag'])
-            if PLAN not in observed or read_asset(asset(observed[PLAN])) != raw:
+            if PLAN not in observed or read_asset(asset(observed[PLAN]), limit=MAX_PLAN_BYTES) != raw:
                 raise RuntimeError('Frozen plan upload was not confirmed; inspect this delivery before retrying.')
             if completed.returncode:
                 print('The original plan upload was confirmed after an uncertain response.')
