@@ -1167,7 +1167,10 @@ def test_native_owner_retains_request_artifacts_in_its_existing_output(tmp_path,
 def test_delegate_context_boundary_runs_in_existing_native_lane():
     native = checks.manifest()['lanes']['native']
     assert native['selectors'].count('tests/test_delegate_context_native.py') == 1
-    for path in ('tests/test_delegate_context_native.py', 'amplifier_web/host/children.py'):
+    assert native['selectors'].count(
+        'tests/test_mcp_skills_host.py::test_actual_delegate_formatted_context_installs_policy_before_child_effect') == 1
+    for path in ('tests/test_delegate_context_native.py', 'tests/test_mcp_skills_host.py',
+                 'amplifier_web/host/children.py', 'amplifier_web/host/mcp_skills.py'):
         assert checks.select_lanes([path]) == [{'lane': 'native', 'os': 'ubuntu-latest'}]
     assert 'native' in {row['lane'] for row in checks.select_lanes(['uv.lock'])}
 
