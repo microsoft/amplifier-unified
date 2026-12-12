@@ -183,11 +183,13 @@ it is not a generation/route choice. Exact duplicate receipts still reconcile af
 Stop. The bundled browser preserves this value across uncertain delivery.
 
 The bundled composer offers **Send now** and **Send after this turn** through
-`conversation.send`'s optional `deliveryMode` (`now` or `after_turn`). Send now
-steers a running generation with its mounted settings. A newer saved model,
-effort or bundle choice does not block that steering. Starting a new turn still
-validates the chosen settings. Existing callers without this field retain the
-ordinary conversation-addressed behavior above.
+`conversation.send`'s optional `deliveryMode` (`now` or `after_turn`). Send now uses
+the ordinary conversation-addressed owner above. A running owner uses its mounted
+settings; a newer saved model, effort or bundle choice does not block that input.
+An idle owner can return positive no-effect evidence for ordinary new-turn
+preparation with the same input identity. Starting a new turn validates the
+chosen settings and still respects an explicit update wait. Unknown delivery
+never falls back or replays.
 
 Send after this turn saves the message and its next-turn settings in the service's
 `session.queuedMessages`. Its receipt has `delivery: queued`; it has not entered
@@ -211,7 +213,9 @@ Only completed turns release waiting messages. Delegate waits and presentation
 idle reports do not. Stop holds the queue across reconnect/restart; changing
 settings cannot release it. Explicit Resume authorizes the still-waiting messages
 against the current Stop. Send now on one held item leaves the remaining queue
-held. Unknown delivery is never automatically requeued.
+held. It uses the same ordinary send path: active work keeps its mounted settings,
+while idle preparation uses that item's captured next-turn choices. Unknown
+delivery is never automatically requeued.
 
 Keep the same command ID and arguments after an uncertain transport failure.
 Persisted receipts deduplicate retries by client, action, arguments, and origin.

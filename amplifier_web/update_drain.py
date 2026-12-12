@@ -90,19 +90,25 @@ def wait_admission(service, action, args, origin, caller=None, command_id=None):
     if action == 'conversation.queue.sendNow' and sid:
         from .queued_delivery import active_generation
         if active_generation(service._session(sid, hydrate=False)):
-            return  # The queue owner sends this as steering, never a new turn.
+            return  # The native admission owner still fences a new idle turn.
     from .errors import AppError
     raise AppError('Amplifier is waiting to update. Existing work can finish; cancel the update wait to start new work.',
                    409, code='update_waiting_for_idle')
 
 
-def input_gate(service, sid=None, identity=None):
+def input_gate(service, sid=None, identity=None, *, new_turn=False):
     current = service.state.get('updates', {}).get('drain') or {}
     if (sid and identity and current.get('phase') == 'releasing'
             and current.get('releasingInput') == [sid, identity]):
         return
     if held(service):
         raise UpdateDeferred(service.state['updates']['drain']['attemptId'])
+    if new_turn:
+        from .safe_update import idle_wait
+        if idle_wait(service.state.get('updates', {})):
+            from .runtime import RuntimeStartupError
+            raise RuntimeStartupError('Amplifier is waiting to update. Existing work can finish; '
+                                      'cancel the update wait to start new work. Nothing was sent.')
 
 
 def retains_worker(service, runtime, sid):
@@ -116,7 +122,7 @@ def retains_worker(service, runtime, sid):
 def bind(service, runtime):
     if runtime is None:
         return
-    runtime.update_input_gate = lambda sid=None, identity=None: input_gate(service, sid, identity)
+    runtime.update_input_gate = lambda sid=None, identity=None, **kwargs: input_gate(service, sid, identity, **kwargs)
     def message_guard(sid, message):
         proof = message.get('updateAdmission')
         if proof and proof['interruptionRevision'] != service._session(sid).get('interruptionRevision', 0):

@@ -127,11 +127,12 @@ async def test_explicit_now_and_queued_send_now_keep_active_generation_and_deleg
     before = copy.deepcopy(session['workers'])
     now = await app.dispatch('conversation.send', {'sessionId': session['id'], 'text': 'Immediate correction',
         'deliveryMode': 'now', 'expectedConfigurationRevision': 0}, command_id='now')
-    assert now['steering']['generationId'] == 'original-generation'
+    assert now['delivery'] == 'accepted' and 'steering' not in now
     sent = await action(app, 'sendNow', itemId='queued-first')
-    assert sent['steering']['generationId'] == 'original-generation'
-    assert [row[2] for row in runtime.steered] == ['now', 'queued-first']
-    assert runtime.sent == runtime.started == runtime.stopped == []
+    assert sent['delivery'] == 'accepted' and 'steering' not in sent
+    assert [row[2] for row in runtime.sent] == ['now', 'queued-first']
+    assert all(not row[0]['messages'][-1].get('queuedTurnOnly') for row in runtime.sent)
+    assert runtime.steered == runtime.started == runtime.stopped == []
     assert session['workers'] == before
     assert session['collaborationGeneration']['id'] == 'original-generation'
     assert session['selection']['model'] == 'later'
@@ -139,26 +140,83 @@ async def test_explicit_now_and_queued_send_now_keep_active_generation_and_deleg
     assert 'snapshot' not in repr(sent)
 
 
+async def test_manual_send_now_uses_queued_choices_when_actual_owner_became_idle(active):
+    from amplifier_web.runtime import RuntimeManager
+
+    app, runtime, session = active
+    session.update(nextMessageRevision=2, selection={'instance': 'one', 'model': 'captured'},
+                   pendingModelSelection={'instance': 'one', 'model': 'captured'})
+    await app.dispatch('attachment.add', {'sessionId': session['id'], 'name': 'reference.txt', 'base64': 'aGVsbG8='})
+    attachment = copy.deepcopy(app.clients.attachments(session)[0])
+    await queued(app, attachmentIds=[attachment['id']])
+    session.update(nextMessageRevision=3, selection={'instance': 'one', 'model': 'later'},
+                   pendingModelSelection={'instance': 'one', 'model': 'later'})
+    manager = RuntimeManager()
+    ready = asyncio.get_running_loop().create_future()
+    ready.set_result(True)
+    manager.workers[session['id']] = {'process': SimpleNamespace(returncode=None), 'ready': ready,
+                                     'runtimeOwnerId': 'same-owner'}
+    manager._admit = AsyncMock(return_value=('row', 'rpc', 'future'))
+
+    async def idle_reply(*args, **kwargs):
+        session['collaborationGeneration'].update(terminal=True, completed=True)
+        return {'accepted': False, 'effect': 'none', 'configurationRequired': True}
+
+    async def prepare(snapshot, emit, *, admission_check):
+        admission_check()
+        assert snapshot['pendingModelSelection']['model'] == 'captured'
+        assert snapshot['nextMessageRevision'] == 2
+
+    admitted = []
+    async def request(sid, op, *, guard, **payload):
+        guard()
+        admitted.append(payload)
+        return {'accepted': True, 'inputId': payload['input_id']}
+
+    manager._reply = AsyncMock(side_effect=idle_reply)
+    manager._start_for_input = AsyncMock(side_effect=prepare)
+    manager._request = AsyncMock(side_effect=request)
+    app.runtime = manager
+    try:
+        result = await action(app, 'sendNow', itemId='queued-first')
+    finally:
+        app.runtime = runtime
+    assert result['delivery'] == 'accepted'
+    manager._admit.assert_awaited_once()
+    manager._start_for_input.assert_awaited_once()
+    assert manager._admit.call_args.args[2]['input_id'] == admitted[0]['input_id'] == 'queued-first'
+    assert manager._admit.call_args.args[2]['attachments'] == admitted[0]['attachments'] == [attachment]
+    assert len(admitted) == 1 and len(session['messages']) == 1
+    message = session['messages'][0]
+    assert message['inputId'] == 'queued-first' and message['attachments'] == [attachment]
+    assert 'steering' not in message and 'queuedTurnOnly' not in message
+    assert session['selection']['model'] == session['pendingModelSelection']['model'] == 'later'
+    assert session['nextMessageRevision'] == 3 and session['queuedMessages']['items'] == []
+
+
 @pytest.mark.parametrize('unknown', [False, True])
 async def test_send_now_receipt_replay_does_not_send_again_after_stop(active, unknown):
     app, runtime, session = active
     await queued(app)
     if unknown:
-        runtime.steer_failure = RuntimeOperationPending('steer')
+        runtime.send_result = RuntimeOperationPending('send')
     args = {'sessionId': session['id'], 'itemId': 'queued-first',
             'expectedQueueRevision': session['queuedMessages']['revision']}
-    result = await app.dispatch('conversation.queue.sendNow', args, command_id='send-queued-now')
-    assert result['steering']['generationId'] == 'original-generation'
+    if unknown:
+        with pytest.raises(RuntimeOperationPending):
+            await app.dispatch('conversation.queue.sendNow', args, command_id='send-queued-now')
+        result = receipt(app, 'send-queued-now')
+    else:
+        result = await app.dispatch('conversation.queue.sendNow', args, command_id='send-queued-now')
     assert result['delivery'] == ('unknown' if unknown else 'accepted')
-    assert len(runtime.steered) == 1
+    assert len(runtime.sent) == 1
     await app.dispatch('conversation.stop', {'sessionId': session['id']})
     stop = session['interruptionRevision']
     duplicate = await app.dispatch('conversation.queue.sendNow', args, command_id='send-queued-now')
     assert duplicate['duplicate']
     assert duplicate['delivery'] == result['delivery']
-    assert duplicate['steering'] == result['steering']
     assert receipt(app, 'send-queued-now')['delivery'] == result['delivery']
-    assert len(runtime.steered) == 1 and runtime.sent == []
+    assert len(runtime.sent) == 1 and runtime.steered == []
     assert session['interruptionRevision'] == stop
     assert session['queuedMessages']['status'] == 'held'
 
@@ -238,8 +296,8 @@ async def test_delayed_input_validates_canonical_history_before_materialization(
         await lifecycle(app, 'generation.finished')
     await settle(app)
     assert calls == [(session['id'], False)]
-    delivered = runtime.steered if manual else runtime.sent
-    assert [row[2] for row in delivered] == ['queued-first']
+    assert [row[2] for row in runtime.sent] == ['queued-first']
+    assert runtime.steered == []
     assert receipt(app, 'queued-first')['delivery'] == 'accepted'
 
 
@@ -543,7 +601,6 @@ async def test_public_send_now_wakes_real_delegate_wait_and_same_job_reports_onc
     from amplifier_core import AmplifierSession, ToolResult
     from amplifier_core.message_models import ChatResponse, TextBlock, ToolCall
     from amplifier_module_loop_live.runtime import Runtime, Input
-    from amplifier_web.conversation_steering import submit
 
     requests, responses = asyncio.Queue(), asyncio.Queue()
     started, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -572,12 +629,12 @@ async def test_public_send_now_wakes_real_delegate_wait_and_same_job_reports_onc
             return ToolResult(success=True, output={'result': 'DELEGATE-RESULT-5050'})
 
     class Adapter(NativeReceipts):
-        async def steer(self, snapshot, text, input_id, emit):
-            self.steered.append((copy.deepcopy(snapshot), text, input_id))
+        async def send(self, snapshot, text, input_id, emit):
+            self.sent.append((copy.deepcopy(snapshot), text, input_id))
             message = next(row for row in snapshot['messages'] if row.get('inputId') == input_id)
-            return await submit(SimpleNamespace(coordinator=native.coordinator), live,
-                {'text': text, 'inputId': input_id,
-                 'targetGenerationId': message['steering']['generationId']}, None, lambda: 0)
+            accepted = await live.submit(Input('user', text, id=input_id,
+                                               attachments=tuple(message.get('attachments', []))))
+            return {'accepted': True, 'inputId': accepted}
 
     adapter = Adapter()
     app = AppService(tmp_path / 'app', adapter, workspace=tmp_path)
@@ -624,7 +681,8 @@ async def test_public_send_now_wakes_real_delegate_wait_and_same_job_reports_onc
         assert result['delivery'] == 'queued' and requests.empty()
         assert job_task is control.loop.jobs[job_id]['task'] and not job_task.done()
         result = await action(app, 'sendNow', itemId='correction')
-        assert result['steering']['generationId'] == generation
+        assert result['delivery'] == 'accepted' and 'steering' not in result
+        assert [row[2] for row in adapter.sent] == ['correction'] and not adapter.steered
         request = await asyncio.wait_for(requests.get(), 5)
         assert str(request.messages).count('Acknowledge this while the same delegate continues.') == 1
         assert calls == ['original-child'] and not cancelled and not job_task.done()
@@ -645,7 +703,7 @@ async def test_public_send_now_wakes_real_delegate_wait_and_same_job_reports_onc
         assert len([e for e in live.events if e['type'] == 'job.returned' and e['job_id'] == job_id]) == 1
         assert len([e for e in live.events if e['type'] == 'generation.started']) == 1
         assert 'correction' in finished['input_ids']
-        assert adapter.sent == adapter.started == adapter.stopped == []
+        assert adapter.steered == adapter.started == adapter.stopped == []
         assert requests.empty()
     finally:
         release.set()

@@ -4,6 +4,12 @@ The browser clears the composer and shows a user bubble immediately. The draft b
 
 A server-side bubble can exist before the worker accepts input. `conversation.send` receipts and messages therefore distinguish `sending`, `accepted`, and `unknown`. Duplicate requests return the current recorded outcome without executing again. A lost reply shows **Check delivery**, using exactly the original ID and payload. A definite rejection shows **Retry**, which starts a new admission attempt. An unsent message can be edited before retry. Reload never resubmits automatically. A browser tab keeps its pending payloads in session storage; this is not a cross-device drafts store.
 
+Retry of a saved, positively unaccepted ordinary message keeps its input identity
+and payload, even when later messages are saved. The explicit action admits it
+now; it does not replace or reorder accepted history. Uncertain delivery retains
+its latest-input and confirmation checks. Retrying a previously accepted failed
+turn remains the separate history-revision operation.
+
 The new browser clears its scoped draft before submitting and sends `preserveDraft: true`, so a late acknowledgement cannot clear a newer draft containing the same text. Older clients keep their existing draft behavior. Message delivery and view changes have separate queues so a pending admission does not block typing or navigation.
 
 `message.edit` accepts `mode: current | fork`. The UI defaults to the current conversation, including the last user message. An explicit checkbox creates a new conversation instead. Omitted mode retains the legacy fork behavior for existing callers.
@@ -25,8 +31,8 @@ Validation covers delayed admission and identical newer drafts, duplicate delive
 
 ## Ordinary messages follow the conversation
 
-Ordinary `conversation.send` callers that omit `deliveryMode` and
-`expectedGenerationId` send a conversation-addressed message with its stable input
+Ordinary `conversation.send` callers that omit `expectedGenerationId` and either
+omit `deliveryMode` or select `now` send a conversation-addressed message with its stable input
 identity and payload. The host forwards it unclassified
 through the existing native inbox. After quote preparation, the native owner uses
 live provider steering when supported and actually ready (mid-step); otherwise it
@@ -35,12 +41,12 @@ inserts the input at the next model-request boundary within the current turn
 overtaken by later live input. No additional mailbox, delivery queue or poller is
 introduced.
 
-The bundled composer explicitly selects `deliveryMode`. For active work, **Send
-now** (`now`) captures the current generation and strictly targets it with its
-mounted settings; newer saved settings do not block steering. If that captured
-generation ends or changes before native admission, the input is refused instead
-of starting a later turn. When idle, Send now starts a new turn after validating
-its chosen settings. **Send after this turn**
+The bundled composer's **Send now** (`now`) uses that same ordinary owner. Active
+work receives the message with its mounted settings; newer saved settings do not
+block it. If the owner is idle, its explicit no-effect response permits ordinary
+preparation and admission with the same input identity. A lost acknowledgement
+never authorizes that fallback. When idle, Send now starts a new turn after
+validating its chosen settings. **Send after this turn**
 (`after_turn`) saves the message and its next-turn settings in
 `session.queuedMessages`. Its `delivery: queued` receipt does not mean runtime
 admission. See the [live-session wire contract](clients/live-sessions.md) for these
@@ -60,12 +66,14 @@ former `allowNextTurn` option and host/worker completion handoff are removed
 deliberately. Independent callers must choose ordinary conversation input or strict
 anchored input, not infer a route from displayed status.
 
-For ordinary input without `deliveryMode`, saved Next message settings do not
+For ordinary input, saved Next message settings do not
 interrupt guidance to active work. Where those choices require idle application,
 the existing worker's send admission decides under its lock: active input captures
 the mounted settings and leaves future choices saved; idle input returns explicit
 no-effect configuration readiness, then
-the host applies its existing preparation once before first admission. If normal
+the host applies its existing preparation once before first admission. An explicit
+update wait still blocks new-turn preparation and final admission, without
+blocking input to the active owner. If normal
 completion races an active admission, that input may begin the next turn with its
 captured mounted settings. This does not claim the saved future choices were
 applied. An accepted/unknown input never takes this no-effect path again.

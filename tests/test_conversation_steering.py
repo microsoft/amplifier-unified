@@ -317,7 +317,8 @@ async def test_manager_preserves_quote_attachments_and_target():
 
 
 @pytest.mark.parametrize('projected', ['active', 'completed', 'missing'])
-async def test_ordinary_message_never_uses_projected_generation(active, projected, monkeypatch):
+@pytest.mark.parametrize('delivery_mode', [None, 'now'])
+async def test_ordinary_message_never_uses_projected_generation(active, projected, delivery_mode, monkeypatch):
     app, runtime, session = active
     if projected == 'completed':
         session['collaborationGeneration'].update(terminal=True, completed=True)
@@ -332,6 +333,8 @@ async def test_ordinary_message_never_uses_projected_generation(active, projecte
         return {'accepted': True}
     runtime.send = send
     args = {'sessionId': session['id'], 'text': 'Continue the work'}
+    if delivery_mode is not None:
+        args['deliveryMode'] = delivery_mode
     result = await app.dispatch('conversation.send', args, command_id='ordinary')
     assert result['delivery'] == 'accepted' and not result.get('steering')
     assert len(runtime.sent) == 1 and runtime.sent[0][2] == 'ordinary'
@@ -424,14 +427,16 @@ async def test_delayed_owner_route_receipt_survives_projection_and_stop(active, 
     assert session['collaborationGeneration']['id'] == 'later'
 
 
-async def test_ordinary_lost_ack_does_not_use_strict_or_retry_alternate(active):
+@pytest.mark.parametrize('delivery_mode', [None, 'now'])
+async def test_ordinary_lost_ack_does_not_use_strict_or_retry_alternate(active, delivery_mode):
     app, runtime, session = active
     runtime.send = AsyncMock(side_effect=TimeoutError())
+    args = {'text': 'ordinary', **({'deliveryMode': delivery_mode} if delivery_mode else {})}
     with pytest.raises(TimeoutError):
-        await app.dispatch('conversation.send', {'text': 'ordinary'}, command_id='ordinary')
+        await app.dispatch('conversation.send', args, command_id='ordinary')
     assert session['messages'][-1]['delivery']['status'] == 'unknown'
     runtime.steer.assert_not_awaited()
-    duplicate = await app.dispatch('conversation.send', {'text': 'ordinary'}, command_id='ordinary')
+    duplicate = await app.dispatch('conversation.send', args, command_id='ordinary')
     assert duplicate['duplicate'] and duplicate['delivery'] == 'unknown'
     assert runtime.send.await_count == 1
 
