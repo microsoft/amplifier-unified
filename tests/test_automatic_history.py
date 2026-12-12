@@ -969,6 +969,42 @@ async def test_web_history_rewrite_reports_error_without_replacing_ui_rows(tmp_p
     assert session['messages'] == original
 
 
+async def test_reopened_history_reconciles_only_proven_previous_display_anchor(tmp_path, app_factory):
+    from amplifier_web.automatic_history import display_identity, revision
+
+    workspace = tmp_path / 'prior-display'
+    directory = native_session(workspace, 'saved-chat', [
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Saved answer'},
+                                         {'type': 'text', 'text': '', 'signature': 'seal'}]}])
+    files = files_snapshot(directory)
+    app = app_factory(workspace=workspace)
+    session = app._new_session({})
+    session.update(runtimeSessionId='saved-chat', nativeIdentity='saved-chat',
+                   nativeProject=project_slug(workspace), historyManaged=False, historyLoaded=True,
+                   draftAttachments=[{'id': 'keep-draft'}])
+    old_id = display_identity(session, 0, 'assistant', 'Saved answer\n')
+    session.update(nativeRevision=revision(session), nativeBoundary=0, nativeBoundaryId=old_id,
+                   messages=[{'id': 'original-ui-id', 'role': 'assistant', 'source': 'amplifier',
+                              'nativeIndex': 0, 'nativeMessageId': old_id, 'text': 'Saved answer',
+                              'attachments': [{'id': 'keep-image'}]}])
+    app.state['sessions'].append(session)
+    app.state['selectedSessionId'] = session['id']
+    app._publish()
+    await app.close()
+
+    resumed = app_factory(workspace=workspace)
+    restored = resumed._session()
+    assert restored['historyLoaded'] is False
+    await resumed.history.ensure_loaded(restored['id'])
+    assert restored['historyError'] is None and restored['historyLoaded']
+    assert restored['messages'] == [{**session['messages'][0],
+        'nativeMessageId': display_identity(restored, 0, 'assistant', 'Saved answer')}]
+    assert restored['draftAttachments'] == [{'id': 'keep-draft'}]
+    assert not resumed.runtime.started and not resumed.runtime.sent
+    after = files_snapshot(directory)
+    assert {name: after[name] for name in files} == files
+
+
 @pytest.mark.parametrize('trailing_boundary', [False, True])
 @pytest.mark.parametrize('internal_metadata', [
     {'ephemeral': True, 'persisted': True},

@@ -38,6 +38,33 @@ def text_content(row):
     return '\n'.join(text_blocks(row))
 
 
+def previous_text_projection(row, index, session):
+    """Prove the prior empty-block projection from this exact canonical row.
+
+    Display text no longer includes empty signed blocks. A saved display anchor
+    can still name that earlier projection; only its original raw record can
+    establish the old identity, never trimming a saved message or guessing a
+    newline. This transient proof is not another history or identity store.
+    """
+    content = row.get('content')
+    if not isinstance(content, list) or not any(
+            isinstance(block, dict) and block.get('type') in TEXT_BLOCK_TYPES
+            and block.get('text') == '' for block in content):
+        return None
+
+    def previous_text(blocks):
+        return '\n'.join(block['text'] for block in blocks
+                         if isinstance(block, dict) and block.get('type') in TEXT_BLOCK_TYPES
+                         and isinstance(block.get('text'), str))
+
+    raw = previous_text(content)
+    if raw == text_content(row):
+        return None
+    return {'id': display_identity(session, index, row.get('role'), raw),
+            'publicId': display_identity(session, index, row.get('role'),
+                previous_text(_public_blocks(row, text_only=True)['blocks']))}
+
+
 def message_time(row):
     value = (row.get('metadata') or {}).get('timestamp')
     try:
