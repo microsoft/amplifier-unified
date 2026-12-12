@@ -160,7 +160,10 @@ path. Do not provision a new environment, create a one-off harness or large evid
 archive, add another reviewer, or repeat unchanged feature checks by default.
 Review only remaining integration/version/notes/output risks while CI runs.
 Merge the exact reviewed head through authorized controls with required checks
-and reviews satisfied; never bypass failures or change protections for speed.
+satisfied; never bypass failing checks or change protections for speed. When
+the user explicitly requests an admin merge (e.g. `gh pr merge --admin`) after
+review, you are allowed to use GitHub's admin merge option with existing
+privileges without requiring an additional GitHub reviewer approval.
 
 The **total routine release target is five minutes or less**, from version/notes
 preparation through published-package smoke, including required CI and queues.
