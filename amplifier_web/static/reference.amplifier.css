@@ -965,6 +965,33 @@ body,
   gap: 8px;
 }
 
+#amp-one .a-model-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+#amp-one .a-model-head-actions .a-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--a-muted);
+}
+
+#amp-one .a-model-head-actions .a-icon:hover:not(:disabled) {
+  color: var(--a-ink);
+}
+
+#amp-one .a-model-head-actions .a-model-refresh svg {
+  width: 14px;
+  height: 14px;
+}
+
+#amp-one .a-model-select :is(select, input)[aria-busy="true"] {
+  opacity: 0.65;
+}
+
 #amp-one.a-chat-shell .a-model-popover p {
   margin: 8px 0;
 }

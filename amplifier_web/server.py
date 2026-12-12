@@ -93,7 +93,9 @@ async def boundaries(request, handler):
 
 
 async def create_app(data_dir, workspace=None, runtime=None, voice=True, background_updates=True,
-                     preload_providers=True, server_config=None, background_work=True, candidate_wheel=None):
+                     preload_providers=True, server_config=None, background_work=True, candidate_wheel=None,
+                     preload_draft_defaults=None):
+    real_runtime = runtime is None
     from .windows_proactor import install as install_socket_cleanup
     socket_cleanup = install_socket_cleanup()
     # Validate even with a supplied config. Resolving a Windows address first
@@ -180,8 +182,10 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     service.event_log_view.start()
     service.performance_diagnostics.start()
     if preload_providers:
+        warm_defaults = bool(background_work and real_runtime) if preload_draft_defaults is None else bool(preload_draft_defaults)
+        service.management.preload_draft_defaults = warm_defaults
         service.management.seed_cached_catalogs()
-        service.management.background(service.management.start_catalogs(periodic=background_work))
+        service.management.background(service.management.start_catalogs(periodic=background_work, warm_defaults=warm_defaults))
     from .updates import UpdateManager
     service.update_manager = UpdateManager(service)
     if candidate_wheel:

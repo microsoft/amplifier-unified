@@ -27,6 +27,8 @@ class Management:
         self.catalog_refresh_requested=False
         self.catalog_refresh_silent=True
         self.catalog_periodic_task=None
+        self.preload_draft_defaults=False
+        self.draft_defaults_cache_path=service.data_dir / "cache" / "draft-defaults.json"
         self.setup_manager=None
         self.global_setup_manager=None
         self.workspace_setup_managers={}
@@ -121,11 +123,80 @@ class Management:
         self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         return rows, enabled
 
+    def _draft_defaults_fingerprint(self, workspace, bundle, managed):
+        from .provider_catalog import fingerprint, generation_identity
+        scopes = ((self.settings.read(workspace, 'global'),) if managed else
+                  (self.settings.read(workspace, 'global'), self.settings.read(workspace, 'project'), self.settings.read(workspace, 'local')))
+        return fingerprint([
+            'draft-defaults-v1',
+            generation_identity(self.service.data_dir),
+            bool(managed),
+            bundle or '',
+            self.service.state.get('settings', {}).get('appBundle') or '',
+            scopes,
+        ])
+
+    def _load_draft_defaults_cache(self):
+        try:
+            data = json.loads(self.draft_defaults_cache_path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _save_draft_defaults_cache(self, key, workspace, bundle, managed, result):
+        from .host.config import write_private
+        try:
+            fp = self._draft_defaults_fingerprint(workspace, bundle, managed)
+            cache = self._load_draft_defaults_cache()
+            cache.pop(key, None)
+            cache[key] = {'fingerprint': fp, 'workspace': workspace, 'bundle': bundle or '',
+                          'managed': bool(managed), 'result': result}
+            while len(cache) > 16:
+                cache.pop(next(iter(cache)))
+            self.draft_defaults_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            write_private(self.draft_defaults_cache_path, json.dumps(cache))
+        except Exception:
+            pass
+
+    def _seed_cached_draft_defaults(self):
+        cache = self._load_draft_defaults_cache()
+        if not cache:
+            return
+        entries = self.service.state.setdefault('draftDefaults', {})
+        for key, item in cache.items():
+            if key in entries or not isinstance(item, dict):
+                continue
+            result = item.get('result')
+            if not isinstance(result, dict) or result.get('phase') != 'ready':
+                continue
+            try:
+                fp = self._draft_defaults_fingerprint(item.get('workspace', ''), item.get('bundle', ''), bool(item.get('managed')))
+            except Exception:
+                continue
+            if item.get('fingerprint') == fp:
+                entries[key] = result
+
+    async def warm_draft_defaults(self):
+        """Warm the default managed new-chat defaults in the background so New Chat opens instantly."""
+        from .setup import SetupManager
+        if not SetupManager(self.service.data_dir, global_only=True, allow_missing_workspace=True).config(str(self.service.data_dir)).configured_connections:
+            return
+        key = json.dumps(['', '', 'managed'], separators=(',', ':'), ensure_ascii=False)
+        if self.service.state.get('draftDefaults', {}).get(key, {}).get('phase') == 'ready':
+            return
+        try:
+            await self.perform('configuration.defaults', {'location': {'kind': 'managed'}})
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
     def seed_cached_catalogs(self):
         """Synchronously hydrate provider references and disk-cached catalogs before first client connect."""
         from .setup import SetupManager
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
+        self._seed_cached_draft_defaults()
         try:
             workspace = str(self.service.default_workspace)
             manager = SetupManager(self.service.data_dir, catalog=self.provider_catalog, allow_missing_workspace=True)
@@ -171,11 +242,13 @@ class Management:
             except Exception:
                 pass
 
-    async def start_catalogs(self, *, periodic=False):
+    async def start_catalogs(self, *, periodic=False, warm_defaults=False):
         """Startup publishes configured references, warms inventory, and schedules periodic checks."""
         self.seed_cached_catalogs()
         await self.refresh_service_catalog(silent=True)
         await self._warm_selected_session_catalog()
+        if warm_defaults:
+            await self.warm_draft_defaults()
         if periodic and self.catalog_refresh_interval > 0:
             if self.catalog_periodic_task is None or self.catalog_periodic_task.done():
                 self.catalog_periodic_task = asyncio.create_task(self._periodic_catalog_refresh())
@@ -1095,7 +1168,8 @@ class Management:
 
     async def invalidate_configuration(self,*,publish=True,warm=True,session_ids=None,write_policy_epochs=None):
         from .setup import SetupManager
-        if warm:self.background(self.refresh_service_catalog())
+        if warm:
+            self.background(self.refresh_service_catalog())
         claimed=[]
         changed=set()
         async with self.service.lock:
@@ -1125,6 +1199,8 @@ class Management:
                     if refresh:claimed.append(refresh)
             if publish:self.service._publish_changes(sessions=changed, globals={'configurationRevision','draftDefaults','setup','settings'})
             else:self.service._publish_progress(session_ids=changed, record_only=True, global_keys={'configurationRevision','draftDefaults','setup','settings'})
+        if warm and self.preload_draft_defaults:
+            self.background(self.warm_draft_defaults())
         # Reservations are already in the final save snapshot, so another
         # request cannot admit input to an idle worker being retired.
         async def retire():
@@ -1203,6 +1279,8 @@ class Management:
                         entries[key]=result
                         while len(entries)>32:entries.pop(next(iter(entries)))
                         self.service._publish_changes(globals={'draftDefaults'})
+                    if result.get('phase')=='ready':
+                        self._save_draft_defaults_cache(key,workspace,args.get('bundle'),managed,result)
                 # Multiple clients/retries share an in-flight probe, but never
                 # share across workspace, bundle, location or settings revision.
                 task=asyncio.create_task(load())
