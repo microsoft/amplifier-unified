@@ -20,7 +20,7 @@ async def transport(app, monkeypatch):
     queued_to = None
     monkeypatch.setattr(runtime_worker, 'publish', lambda data: queued_to.feed_data(json.dumps(data).encode() + b'\n'))
 
-    def connect(session, *, hold_reply=False):
+    def connect(session, *, hold_reply=False, skills_bridge=None):
         nonlocal queued_to
         worker = Worker()
         worker.runtime = SimpleNamespace(generation={'id': session['collaborationGeneration']['id']})
@@ -36,6 +36,10 @@ async def transport(app, monkeypatch):
                 assert sid == session['id']
                 assert args['_runtimeOwnerId'] == row['runtimeOwnerId'] == owner_id
                 bridge_owners.append(args['_runtimeOwnerId'])
+            if operation == 'mcp.skills' and skills_bridge is not None:
+                assert sid == session['id']
+                assert args['_runtimeOwnerId'] == row['runtimeOwnerId'] == owner_id
+                return await skills_bridge(args)
             return await app.app_bridge(operation, args, sid)
         manager = RuntimeManager(app_bridge=host_bridge)
         ready = asyncio.get_running_loop().create_future(); ready.set_result({})
@@ -219,3 +223,136 @@ async def test_missing_runtime_owner_fails_before_dispatch_instead_of_hanging(ap
     finally:
         if not request.done(): request.cancel()
         await asyncio.gather(request, return_exceptions=True)
+
+
+async def reader_barrier(row, stream):
+    """A real reply after the tested frame proves _read consumed it, not a sleep."""
+    identity = str(uuid.uuid4())
+    future = row['pending'][identity] = asyncio.get_running_loop().create_future()
+    stream.feed_data(json.dumps({'op': 'reply', 'id': identity, 'result': 'barrier'}).encode() + b'\n')
+    try:
+        assert await asyncio.wait_for(future, 5) == 'barrier'
+    finally:
+        row['pending'].pop(identity)
+
+
+@pytest.fixture
+async def skills_transport(app, transport):
+    """Finite host method only; Worker.bridge, _bridge and _read stay real."""
+    session = app.state['sessions'][0]
+    calls = []
+
+    async def dispatch(args):
+        call = next(call for call in calls if call.method == args['method'])
+        call.host = asyncio.current_task()
+        call.entered.set()
+        try:
+            await call.release.wait()
+        except asyncio.CancelledError:
+            call.cancelled = True
+            raise
+        call.completed = True
+        return {'method': call.method}
+
+    link = transport(session, skills_bridge=dispatch)
+
+    async def start(method):
+        call = SimpleNamespace(method=method, entered=asyncio.Event(), release=asyncio.Event(),
+                               host=None, cancelled=False, completed=False)
+        calls.append(call)
+        call.request = asyncio.create_task(link.worker.bridge('mcp.skills', {
+            'method': method, '_runtimeSessionId': session['id'],
+            '_runtimeOwnerId': 'not-the-host-owner'}))
+        await until_pending(call.entered.is_set, call.request, link.reader)
+        call.identity = next(identity for identity, task in link.row['skill_bridges'].items()
+                             if task is call.host)
+        assert call.identity in link.worker.bridges
+        return call
+
+    link.start = start
+    try:
+        yield link
+    finally:
+        # Join both endpoints even when an assertion fails before a reply.
+        for call in calls:
+            if not call.request.done():
+                call.request.cancel()
+        await asyncio.gather(*(call.request for call in calls), return_exceptions=True)
+        hosts = [call.host for call in calls if call.host is not None]
+        for task in hosts:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*hosts, return_exceptions=True)
+
+
+async def test_skills_worker_cancellation_cancels_only_owned_pending_call(skills_transport):
+    link = skills_transport
+    cancelled, other = await link.start('list'), await link.start('source')
+    cancelled.request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled.request
+    await reader_barrier(link.row, link.stream)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.shield(cancelled.host), 5)
+    assert cancelled.cancelled and not cancelled.completed
+    assert cancelled.identity not in link.row['skill_bridges']
+    assert cancelled.identity not in link.worker.bridges
+    assert not other.request.done() and not other.host.cancelling() and not other.cancelled
+    assert link.row['skill_bridges'] == {other.identity: other.host}
+    other.release.set()
+    assert await asyncio.wait_for(other.request, 5) == {'method': 'source'}
+    await reader_barrier(link.row, link.stream)
+    assert not link.worker.bridges and not link.row['skill_bridges']
+    assert link.row['process'].returncode is None and not link.reader.done()
+
+
+async def test_skills_receipt_clears_bookkeeping_and_late_cancel_leaves_other_call(skills_transport):
+    link = skills_transport
+    completed, other = await link.start('list'), await link.start('source')
+    completed.release.set()
+    assert await asyncio.wait_for(completed.request, 5) == {'method': 'list'}
+    await reader_barrier(link.row, link.stream)
+    assert completed.identity not in link.worker.bridges
+    assert link.row['skill_bridges'] == {other.identity: other.host}
+    link.stream.feed_data(json.dumps({'op': 'bridge.cancel', 'id': completed.identity}).encode() + b'\n')
+    await reader_barrier(link.row, link.stream)
+    assert completed.completed and not completed.cancelled and not completed.host.cancelling()
+    assert not other.request.done() and not other.host.cancelling() and not other.cancelled
+    other.release.set()
+    assert await asyncio.wait_for(other.request, 5) == {'method': 'source'}
+    await reader_barrier(link.row, link.stream)
+    assert not link.worker.bridges and not link.row['skill_bridges']
+    assert link.row['process'].returncode is None and not link.reader.done()
+
+
+@pytest.mark.parametrize('origin', ['unknown-id', 'foreign-row'])
+async def test_skills_unrelated_cancel_cannot_address_current_call(skills_transport, origin):
+    link = skills_transport
+    call = await link.start('list')
+    row, stream, reader = link.row, link.stream, None
+    identity = 'unknown-call'
+    if origin == 'foreign-row':
+        stream = asyncio.StreamReader()
+        row = {**link.row, 'runtime_id': 'foreign-worker', 'runtimeOwnerId': str(uuid.uuid4()),
+               'process': SimpleNamespace(stdout=stream, returncode=None),
+               'pending': {}, 'inflight': set(), 'bridge_tasks': set(),
+               'capacity_bridges': {}, 'skill_bridges': {}}
+        link.manager.workers['foreign-worker'] = row
+        reader = asyncio.create_task(link.manager._read('foreign-worker', row))
+        identity = call.identity
+    try:
+        stream.feed_data(json.dumps({'op': 'bridge.cancel', 'id': identity}).encode() + b'\n')
+        await reader_barrier(row, stream)
+        assert not call.request.done() and not call.host.cancelling() and not call.cancelled
+        assert link.row['skill_bridges'] == {call.identity: call.host}
+        call.release.set()
+        assert await asyncio.wait_for(call.request, 5) == {'method': 'list'}
+        await reader_barrier(link.row, link.stream)
+        assert call.completed and not call.cancelled
+        assert not link.worker.bridges and not link.row['skill_bridges']
+        assert link.row['process'].returncode is None and not link.reader.done()
+    finally:
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            link.manager.workers.pop('foreign-worker')

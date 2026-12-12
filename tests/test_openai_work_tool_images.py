@@ -198,16 +198,22 @@ async def test_actual_openai_work_first_read_ack_deleted_source_warm_cold(tmp_pa
         assert host.sealed and checks == []
         assert SDKRead.pixels(cold.image_sends()[-1]) == [("call-sdk-read", original)]
         assert all(request.messages == [] for request in cold.private)
-        # A newly unsupported actual route must fit an unmarked warning before
-        # any pixel read, not a marked F warning the provider must reject.
+        # This route has neither private-media support nor native input counting.
+        # Strict Work must refuse even a text warning, before hydration or send.
         cold.provider._client.base_url = "https://proxy.invalid/v1"
         monkeypatch.setattr(resumed.coordinator.get_capability("web.media.store"), "resolve_ref",
                             lambda *a, **k: pytest.fail("Unsupported route hydrated stored pixels"))
         start = len(cold.wire)
-        await resumed.execute("Continue with text on the unqualified route")
-        assert all(not SDKRead.pixels(body) for _, body in cold.wire[start:])
-        assert "Image unavailable" in json.dumps(cold.wire[start:])
+        with pytest.raises(RuntimeError, match=(
+                "RequestMeasurementUnavailable: No usable provider input count was returned")):
+            await resumed.execute("Continue with text on the unqualified route")
+        assert cold.wire[start:] == []  # Neither a count nor a generation was sent.
+        assert str(cold.provider._client.base_url) == "https://proxy.invalid/v1/"
+        assert checks == []
+        assert all(request.messages == [] for request in cold.private)
+        assert not resumed.coordinator.get_capability("web.media.request_only").requests
         bridge = resumed.coordinator.get_capability("web.media.construction").bridge
+        assert bridge.validate_receipt(bridge.graph_receipt)
         resumed.config["agents"]["context-intelligence:graph-analyst"]["provider_preferences"] = [
             {"provider": "openai", "model": "latest"}]
         assert not bridge.validate_receipt(bridge.graph_receipt)  # Whole-config F witness still fences it.
@@ -460,7 +466,10 @@ async def test_work_media_graph_refuses_changed_agent_configuration(tmp_path, mo
         await session.execute("Seal the ordinary Work construction")
         bridge = session.coordinator.get_capability("web.media.construction").bridge
         assert bridge.validate_receipt(bridge.graph_receipt)
-        session.config["agents"]["context-intelligence:graph-analyst"][field] = value
+        # Mutate a retained Work agent, not the retired computer controller.
+        agent = session.config["agents"]["context-intelligence:graph-analyst"]
+        assert agent.get(field) != value
+        agent[field] = value
         assert not bridge.validate_receipt(bridge.graph_receipt)
         # Invalid construction is terminal; restoring dictionaries must not be
         # used to resurrect the original receipt for later image sends.

@@ -24,6 +24,7 @@ on:
       - amplifier_web/consumer_recovery.py
       - amplifier_web/consumer_runtime.py
       - amplifier_web/consumer_updates.py
+      - amplifier_web/update_sequence.py
       - amplifier_web/release_availability.py
       - amplifier_web/installation_runtime.py
       - amplifier_web/runtime.py
@@ -38,6 +39,10 @@ on:
       - tests/test_consumer_update_lifecycle.py
       - tests/test_consumer_updates.py
       - tests/test_consumer_worker_selection.py
+      - tests/test_consumer_channel_runtime.py
+      - tests/test_consumer_update_inventory.py
+      - tests/test_consumer_composition.py
+      - tests/test_runtime_retention.py
       - tests/test_installation_packaged_runtime.py
       # Shared fixtures used by the complete-payload lifecycle and handoff cases.
       - tests/test_app_features.py
@@ -76,7 +81,7 @@ jobs:
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - run: uv sync --locked --group dev
       - run: >-
-          uv run --no-sync pytest -q -p no:cacheprovider
+          uv run --no-sync pytest -q -rs -p no:cacheprovider
           tests/test_update_stage_keys.py tests/test_update_stage_config.py tests/test_update_stage_config_removal.py
           tests/test_update_activation_states.py tests/test_update_retry_recheck.py tests/test_update_restart_windows.py
           tests/test_update_activation_retry.py tests/test_update_current_health.py tests/test_retired_optional_feature_probe.py
@@ -84,6 +89,7 @@ jobs:
           tests/test_consumer_recovery.py
           tests/test_runtime_retained_policy.py tests/test_consumer_runtime.py tests/test_consumer_update_lifecycle.py tests/test_consumer_updates.py
           tests/test_consumer_worker_selection.py tests/test_installation_packaged_runtime.py
+          tests/test_consumer_channel_runtime.py tests/test_consumer_update_inventory.py
   # The job name is kept; it now also runs the two forced-restart cases, the two cases of a
   # chat's own setup that failed, and the eleven cases of the removal of a stage's config copies.
   native-windows-private-stage-keys-no-skips:

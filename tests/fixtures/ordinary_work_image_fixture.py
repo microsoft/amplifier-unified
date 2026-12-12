@@ -47,10 +47,14 @@ WORK_AGENTS = {
 
 
 def assert_work_loads(evidence, provider_module="provider-openai"):
-    """Assert every current participant once, not a stale pre-retirement count."""
-    expected = Counter(("loop-live", "context-managed", provider_module, *WORK_TOOLS, *WORK_HOOKS))
-    assert Counter(row["module"] for row in evidence["loads"]) == expected
-    assert all(row["mounted"] for row in evidence["loads"])
+    # The current plan has 13 tools, 4 hooks, context, loop and one provider.
+    # The former 23 included three since-retired controller declarations. Check
+    # actual identities/mounts, not a stale count or merely a nonempty graph.
+    expected = Counter((*WORK_TOOLS, *WORK_HOOKS, "context-managed", "loop-live", provider_module))
+    observed = Counter(row["module"] for row in evidence["loads"])
+    assert observed == expected, (observed, expected)
+    assert all(row["mounted"] for row in evidence["loads"]), [
+        row["module"] for row in evidence["loads"] if not row["mounted"]]
 
 REPOSITORIES = {
     "amplifier-bundle-work": "work", "amplifier-foundation": "foundation",
@@ -139,7 +143,7 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
 async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, deny_work=False,
                     prepared_host=False, configuration_only=False, worker_observers=False,
                     provider_setup=None, live=False, provider_module="provider-openai",
-                    model="gpt-6.1-sol"):
+                    model="gpt-6.1-sol", selection=None, budget_observer=None):
     bundle, plan, roots = await compose_work(tmp_path, monkeypatch, actual_provider=provider is None,
                                            provider_module=provider_module, model=model)
     # Discovery sees the same selected public resources, mirrored offline. No
@@ -162,18 +166,34 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
             for key in ("skills", "search_paths"):
                 if key in config:
                     config[key] = [local(v) for v in config[key]]
+            if row["module"] == "hooks-routing":
+                # A wheel's __file__ is not its bundle repository root. Supply
+                # the selected real resources through the public search option.
+                config["custom_routing_dirs"] = [str(roots["routing"] / "routing")]
+            if row["module"] == "hooks-mode":
+                config.setdefault("search_paths", []).append(str(roots["modes"] / "modes"))
     store = store or SessionStore(tmp_path / "sessions")
     def initialize_media(session):
         session.coordinator.loader = WorkLoader(provider)
         media.bind_media(session, store)
     if prepared_host:
         from amplifier_foundation.bundle import PreparedBundle
+        from amplifier_web.host.mcp_skills import Installer
+        async def no_mcp_bridge(*args):
+            pytest.fail("Ordinary Work without an MCP source must not acquire an IPC dependency")
+        skills_installer = Installer(no_mcp_bridge, store, approvals=None)
         # Source exports/entry points are already selected above. The real
         # PreparedBundle lifecycle installs mentions, prompt factory and ready
         # metadata; no activator, installation or remote provider is required.
         prepared = PreparedBundle(plan, resolver=object(), bundle=bundle)
         async def before_initialize(session):
             initialize_media(session)
+            # Same media -> MCP installer ordering as the host. Work includes
+            # the named Skills tool behavior, not an unconditional MCP source.
+            await skills_installer.install(session)
+            assert skills_installer.policy is None
+            assert session.coordinator.get_capability("mcp.skills_policy") is None
+            assert session.coordinator.get_capability("web.mcp_skills.installer") is skills_installer
         session = await prepared.create_session(session_id="ordinary-work-media",
             session_cwd=tmp_path / "workspace", before_initialize=before_initialize)
     else:
@@ -199,8 +219,10 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
         assert cap is not None
         if provider is None:
             provider = coordinator.get("providers", provider_module.removeprefix("provider-"))
-            assert type(provider).__name__ == (
-                "OpenAIProvider" if provider_module == "provider-openai" else "AnthropicProvider")
+            assert type(provider).__name__ == {
+                "provider-openai": "OpenAIProvider", "provider-anthropic": "AnthropicProvider",
+                "provider-gemini": "GeminiProvider",
+            }[provider_module]
             provider_setup(provider)
         graph = coordinator.get_capability("web.media.construction").graph
         evidence = graph.participants_evidence()
@@ -265,6 +287,9 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
         await media.flush_adapters(coordinator)
         if post:
             media.registration_hooks(coordinator).register("tool:post", post, priority=900, name="ordinary-post")
+        if budget_observer:
+            media.registration_hooks(coordinator).register("orchestrator:provider_budget",
+                budget_observer, priority=900, name="ordinary-budget-observer")
         if worker_observers:
             class ObserverSourceHost(FiniteSourceHost):
                 """Finite test host; production Worker installers are not mocked.
@@ -280,10 +305,10 @@ async def work_root(tmp_path, monkeypatch, provider, *, store=None, post=None, d
                     await install_app_access(coordinator, app_bridge, execution_role="root")
                     await media.flush_adapters(coordinator)
                     return result
-            host = ObserverSourceHost(coordinator)
+            host = ObserverSourceHost(coordinator, selection=selection)
             host.worker, host.emitted = worker, emitted
         else:
-            host = FiniteSourceHost(coordinator)
+            host = FiniteSourceHost(coordinator, selection=selection)
         coordinator.register_capability("live.host", host)
         assert type(coordinator.get_capability("tools.dispatch")).__name__ == "BoundDispatch"
         return session, store, checkpoint, checks, host

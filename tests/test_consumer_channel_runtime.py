@@ -1,4 +1,4 @@
-"""Channel default selection against a real composed, admitted payload.
+"""Fresh-runtime selection against admitted complete-ZIP and composed payloads.
 
 Only candidate subprocess qualification and the worker transport are synthetic;
 composition, serving proof, source admission, startup, inventory and saved
@@ -6,8 +6,10 @@ execution binding use their ordinary owners. No model or live installation runs.
 """
 import asyncio
 import copy
+import hashlib
 import json
 import sys
+import zipfile
 from types import SimpleNamespace
 
 import pytest
@@ -15,14 +17,31 @@ import pytest
 from amplifier_web import consumer_updates, execution_suspension, update_sequence, updates
 from amplifier_web.host import config as configuration
 from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
-from test_consumer_composition import downloaded_delivery, staged_rows
+from test_consumer_composition import application, complete_host, downloaded_delivery, staged_rows
 from test_consumer_updates import fake_runner
 from test_runtime_retention import SCRIPT
 
 
-@pytest.fixture
-async def channel(tmp_path, monkeypatch):
-    downloads, delivery = downloaded_delivery(tmp_path)
+@pytest.fixture(params=['complete-zip', 'composed'])
+async def channel(tmp_path, monkeypatch, request):
+    if request.param == 'composed':
+        downloads, delivery = downloaded_delivery(tmp_path)
+    else:
+        # Archive the original complete host fixture, never a composed payload
+        # with its marker removed. Ordinary ZIP staging verifies these bytes.
+        from amplifier_web.consumer_bundles import manifest_digest
+        app, descriptor = application(tmp_path)
+        host, manifest = complete_host(tmp_path, app, descriptor, 'linux-x86_64')
+        assert 'composition' not in manifest
+        downloads = tmp_path / 'amplifier-unified-1.0.0-linux-x86_64.zip'
+        with zipfile.ZipFile(downloads, 'x') as archive:
+            for path in sorted(host.rglob('*')):
+                if path.is_file():
+                    archive.write(path, path.relative_to(host).as_posix())
+        delivery = {
+            'url': consumer_updates.artifacts.SOURCE + '/releases/download/v1.0.0/' + downloads.name,
+            'sha256': hashlib.sha256(downloads.read_bytes()).hexdigest(),
+            'manifestSha256': manifest_digest(host), 'target': manifest['target']}
     preview = tmp_path / 'preview'
     consumer_updates.stage_payload(downloads, preview, delivery)
     run, _ = fake_runner(staged_rows(preview))
@@ -30,6 +49,8 @@ async def channel(tmp_path, monkeypatch):
     candidate = await consumer_updates.stage_candidate(home, downloads, delivery=delivery,
         version='1.0.0', revision='a' * 40, target='linux-x86_64', run=run)
     runtime = consumer_updates.selected_runtime(candidate['folder'], candidate)
+    assert ('composition' in runtime.manifest) is (request.param == 'composed')
+    assert candidate['consumerBundle'] == delivery
     for key, value in runtime.environment().items():
         monkeypatch.setenv(key, value)
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
@@ -259,8 +280,10 @@ async def worker(channel, monkeypatch):
     monkeypatch.setattr('amplifier_web.runtime._WINDOWS', False)
     async def ensure(home, generation, session, **kwargs):
         preparations.append(generation)
-        return generation
+        pytest.fail('A fresh packaged chat entered component preparation')
     monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', ensure)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv',
+                        lambda: pytest.fail('A packaged worker attempted uv resolution'))
     original_command = manager._command
     def command(generation, **kwargs):
         if kwargs.get('packaged') is not None:
@@ -442,6 +465,7 @@ async def test_invalid_claimed_consumer_evidence_never_authorizes_online_prepara
 
 
 @pytest.mark.parametrize('composition', [None, {}, {'schemaVersion': 1}, 'unverified'])
+@pytest.mark.parametrize('channel', ['composed'], indirect=True)
 async def test_composed_delivery_cannot_fall_back_to_legacy_when_marker_is_missing_or_invalid(channel, composition):
     runtime = copy.copy(channel.runtime)
     runtime.manifest = copy.deepcopy(runtime.manifest)
@@ -578,6 +602,7 @@ async def test_repeated_channel_inventory_verifies_payload_once_but_custom_edits
     unchanged(channel)
 
 
+@pytest.mark.parametrize('channel', ['composed'], indirect=True)
 async def test_same_application_new_runtime_selects_new_captured_source(channel, tmp_path, monkeypatch):
     from amplifier_web import consumer_composition as composition, consumer_bundles as bundles
     from amplifier_web import update_inventory_index
@@ -641,13 +666,47 @@ async def test_fresh_channel_replacement_never_enters_retained_runtime(channel, 
     unchanged(channel)
 
 
+@pytest.mark.parametrize('damage', ['checksum', 'composition'])
+async def test_fresh_invalid_package_cannot_select_retained_generation(channel, worker, monkeypatch, damage):
+    if damage == 'checksum':
+        monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', '0' * 64)
+    else:
+        from amplifier_web.consumer_bundles import manifest_digest
+        path = channel.runtime.folder / 'bundle.json'
+        manifest = json.loads(path.read_bytes())
+        manifest['composition'] = {'schemaVersion': 1}
+        path.write_text(json.dumps(manifest))
+        # Give the loader the new exact manifest hash so the marker's own
+        # validation, not only a checksum mismatch, must refuse this claim.
+        monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', manifest_digest(channel.runtime.folder))
+    with pytest.raises(RuntimeStartupError):
+        await worker.manager.start(worker.session, worker.emit)
+    assert not worker.commands and not worker.preparations and not worker.manager.workers
+    assert updates.active_release(channel.home)['current'] == channel.old
+
+
+async def test_existing_packaged_worker_is_not_reselected(channel, worker, monkeypatch):
+    await worker.manager.start(worker.session, worker.emit)
+    row = worker.manager.workers['chat']
+    monkeypatch.setattr(worker.manager, '_consumer_runtime',
+                        lambda *a, **k: pytest.fail('Existing worker was reselected'))
+    await worker.manager.start(worker.session, worker.emit)
+    assert worker.manager.workers['chat'] is row and len(worker.commands) == 1
+    unchanged(channel)
+
+
 @pytest.mark.parametrize("tamper", [False, True])
-async def test_content_worker_and_own_paused_binding_keep_current_base(channel, worker, monkeypatch, tamper):
+@pytest.mark.parametrize("placement", ["behavior", "profile"])
+async def test_content_worker_and_own_paused_binding_keep_current_base(channel, worker, monkeypatch, tamper, placement):
     from pathlib import Path
     root = channel.home / "synthetic-local"
     root.mkdir()
     (root / "bundle.yaml").write_text("bundle: {name: synthetic-local, version: 1.0.0}\n")
-    channel.config.settings["bundle"] = {"app": [str(root)]}
+    if placement == "behavior":
+        channel.config.settings["bundle"] = {"app": [str(root)]}
+    else:
+        channel.config.settings["bundle"] = {"added": {"custom": str(root)}}
+        worker.session["bundle"] = "custom"
     await worker.manager.start(worker.session, worker.emit)
     row = worker.manager.workers["chat"]
     binding = row["execution_runtime"]

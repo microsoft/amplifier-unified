@@ -118,22 +118,34 @@ providers and enabled behaviors. An explicit source or pin can use that runtime
 only when the exact declaration and selected bytes are captured and verified.
 Changing model settings alone does not require another dependency environment.
 
-Custom **content** does not select an older executable environment. For a composed
-installation, new chats keep the current packaged interpreter and providers.
-Native composition may use selected local bundle content and exact, already
-acquired shared-store Git content in a private per-chat snapshot. Source identity,
-authored pins, namespace roots and content hashes remain bound to that snapshot;
-there is no first-chat download, package build or mutable import overlay. Unused
-registrations do not select a dependency graph. A source-less module
-configuration override keeps the normal composed module source.
+Custom **content** does not select an older executable environment. For both a
+complete-ZIP installation and a composed installation, new chats use the verified
+selected packaged interpreter and providers, even with an older component
+generation still selected. The older pointer and its receipts remain unchanged.
+Native composition may use selected local bundle content and acquire selected Git
+content through the ordinary shared source store, including transitive includes.
+It captures the resolved content in a private per-chat snapshot. Source identity,
+authored pins, namespace roots and content hashes remain bound to that snapshot.
+Content acquisition does not install executable dependencies, build packages or
+create a mutable import overlay. Unused registrations do not select a dependency
+graph. A source-less module configuration override keeps the normal composed
+module source.
 
 Content capture is not module qualification. Actual modules, including child and
 lazy activation, still require package-purpose admission from the selected
 runtime. An uncovered executable dependency refuses that chat explicitly; it
 does not silently run an older provider or prevent independent packaged-base
-status. Other chats and existing workers keep their own bindings. Missing content
-is not fetched by this path. A private executable extension still needs a
-separately qualified delivery; this content increment does not supply one.
+status. Other chats and existing workers keep their own bindings. Unavailable
+content refuses preparation; it does not authorize an older-runtime fallback.
+A private executable extension still needs a separately qualified delivery;
+this content increment does not supply one.
+
+**Compatibility change for complete-ZIP installations:** a fresh chat with an
+unsupported custom executable can now refuse preparation instead of falling back
+to an older component environment. Its exact source choices and pins are kept.
+Content-only extensions can use the current packaged base; existing workers and
+paused executions keep their original bindings. An invalid claimed package is an
+error, never a reason to select the old environment or install dependencies.
 
 When no qualified prebuilt runtime covers a retained execution, keep its
 qualified working environment and report that a compatible component update is
@@ -145,6 +157,13 @@ compatibility checks. Arbitrary and private extensions are not implicitly
 included in public packages; an incomplete public subset cannot qualify the
 person's complete configuration. The moving-source preparation rules below
 continue to apply to nonpackaged/script installations.
+
+For either payload format, component inventory and health describe the verified
+serving packaged base, not the versions loaded by every existing chat. Covered
+components do not query moving branches or package registries. Uncovered choices,
+pins, local changes and failures remain separate, as do Smart Tool updates.
+A complete ZIP is identified by its actual manifest digest; it does not acquire
+a composition marker or a fabricated runtime-input identity.
 
 Setup, updates and external repair share the same anonymous public HTTPS reader.
 A missing or invalid channel is a failed check, never "up to date" or permission

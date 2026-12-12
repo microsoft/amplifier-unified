@@ -11,8 +11,8 @@ from test_consumer_runtime import no_source_preparation
 from test_host_session_resume import mounted_host
 
 
-@pytest.fixture
-def selection(tmp_path, monkeypatch):
+@pytest.fixture(params=['complete-zip', 'composed'])
+def selection(tmp_path, monkeypatch, request):
     manager = RuntimeManager()
     manager.home = tmp_path
     payload = tmp_path / 'payload'
@@ -21,6 +21,9 @@ def selection(tmp_path, monkeypatch):
     (payload / 'bundle.json').write_text('{}', encoding='utf-8')
     runtime = PackagedRuntime(folder=payload, sha256='a' * 64, sources=(), local_roots=(),
         manifest={'python': 'python/bin/python3.13', 'runtime': {'profiles': ['work']}})
+    if request.param == 'composed':
+        runtime.manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                                           'runtimeInputSha256': 'c' * 64}
     calls = []
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(tmp_path / 'payload'))
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', 'a' * 64)
@@ -69,9 +72,9 @@ def test_invalid_payload_does_not_fall_back_to_uv(selection, monkeypatch):
         manager._command(None, home=manager.home)
 
 
-def test_nonchannel_component_generation_uses_its_own_preparation(selection):
-    manager, _, calls, _ = selection
-    assert manager._consumer_runtime('b' * 32, home=manager.home) is None
+def test_fresh_packaged_selection_takes_precedence_over_component_generation(selection):
+    manager, selected, calls, _ = selection
+    assert manager._consumer_runtime('b' * 32, home=manager.home) is selected
     assert calls == [(manager.home / 'payload', 'a' * 64)]
 
 
@@ -84,14 +87,9 @@ def test_standard_profile_allows_provider_settings_without_installation(selectio
 
 
 @pytest.mark.parametrize('placement', ['provider', 'unused-override'])
-@pytest.mark.parametrize('composed', [False, True])
-def test_included_connection_source_does_not_trigger_package_resolution(selection, placement, composed):
+def test_included_connection_source_does_not_trigger_package_resolution(selection, placement):
     manager, selected, _, config = selection
-    uri = 'git+https://example.invalid/provider-openai@main'
-    if composed:
-        uri = 'git+https://example.invalid/provider-openai@' + 'b'*40
-        selected.manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
-                                            'runtimeInputSha256': 'c'*64}
+    uri = 'git+https://example.invalid/provider-openai@' + 'b' * 40
     selected.sources = [{'uri': uri}]
     admitted = []
     selected.admit = lambda reference, **kw: admitted.append((reference, kw.get('purpose', 'source')))
@@ -101,10 +99,9 @@ def test_included_connection_source_does_not_trigger_package_resolution(selectio
         config.settings = {'sources': {'modules': {'provider-openai': uri}}}
     session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
     assert manager._consumer_runtime(None, home=manager.home, session=session) is selected
-    # Composed payloads select their base independently of unused registrations.
+    # Both payload formats select their base independently of unused registrations.
     # A used override is admitted by native preparation (covered below).
-    expected = [] if composed else [(uri, 'source')]
-    assert admitted == expected
+    assert admitted == []
 
 
 @pytest.mark.parametrize('override', ['included', 'different-pin', 'uncaptured-branch'])
@@ -167,23 +164,29 @@ async def test_used_module_override_keeps_exact_package_admission(tmp_path, monk
         sys.path[:] = path_before
 
 
-def test_damaged_included_connection_source_cannot_fall_back_to_network(selection):
-    manager, selected, _, config = selection
-    uri = 'git+https://example.invalid/provider-openai@main'
-    selected.sources = [{'uri': uri}]
-    def damaged(*a, **k):
-        raise ValueError('selected source bytes changed')
-    selected.admit = damaged
-    config.settings = {'config': {'providers': [{'module': 'provider-openai', 'source': uri}]}}
-    with pytest.raises(ValueError, match='source bytes changed'):
-        manager._consumer_runtime(None, home=manager.home,
-                                  session={'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'})
+async def test_damaged_included_connection_source_refuses_actual_preparation(tmp_path, no_source_preparation):
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    from amplifier_web.consumer_bundles import manifest_digest
+    from amplifier_web.consumer_runtime import load_runtime
+    from amplifier_web.host.components import prepare_bundle
+    from test_consumer_runtime import bundle
+
+    payload, uri = bundle(tmp_path)
+    selected = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    root = payload / selected.sources[0]['root']
+    (root / 'packaged_example/__init__.py').write_text('changed after verification')
+    loaded = Bundle(name='damaged-source', providers=[{'module': 'provider-example', 'source': uri}])
+    with source_resolution_policy(selected.admit), pytest.raises(SourceResolutionDenied, match='source'):
+        await prepare_bundle(loaded, strict=True, install_deps=False, cache_dir=tmp_path / 'absent-cache')
+    assert not (tmp_path / 'absent-cache').exists()
 
 
 @pytest.mark.parametrize('placement', ['root', 'child', 'nested'])
 @pytest.mark.parametrize('isolated', [False, True])
+@pytest.mark.parametrize('composed', [False, True])
 async def test_packaged_provider_refusal_reaches_native_isolation_without_installing(
-        tmp_path, monkeypatch, no_source_preparation, placement, isolated):
+        tmp_path, monkeypatch, no_source_preparation, placement, isolated, composed):
     from amplifier_core.module_sources import ModuleNotFoundError as CoreModuleNotFoundError
     from amplifier_foundation import Bundle
     from amplifier_foundation.sources.policy import source_resolution_policy, SourceResolutionDenied
@@ -196,11 +199,12 @@ async def test_packaged_provider_refusal_reaches_native_isolation_without_instal
     monkeypatch.setattr(sys, 'path', sys.path[:])
 
     payload, included = bundle(tmp_path)
-    manifest = json.loads((payload / 'bundle.json').read_text())
-    manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
-                               'runtimeInputSha256': 'c' * 64}
-    (payload / 'bundle.json').write_text(json.dumps(manifest))
-    reseal(payload)
+    if composed:
+        manifest = json.loads((payload / 'bundle.json').read_text())
+        manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                                   'runtimeInputSha256': 'c' * 64}
+        (payload / 'bundle.json').write_text(json.dumps(manifest))
+        reseal(payload)
     selected = load_runtime(payload, expected_sha256=manifest_digest(payload))
     unavailable = 'git+https://example.invalid/provider-other@main'
     rows = [{'module': 'provider-example', 'instance_id': 'healthy', 'source': included},
@@ -286,8 +290,9 @@ async def test_package_policy_still_refuses_non_provider_sources(
 
 
 @pytest.mark.parametrize('saved', ['malformed', 'not-object', 'large'])
-async def test_composed_selection_leaves_saved_plan_validation_to_session_owner(
-        mounted_host, monkeypatch, saved):
+@pytest.mark.parametrize('composed', [False, True])
+async def test_packaged_selection_leaves_saved_plan_validation_to_session_owner(
+        mounted_host, monkeypatch, saved, composed):
     h = mounted_host
     folder = h.home / 'sessions' / h.runtime.session_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -296,8 +301,10 @@ async def test_composed_selection_leaves_saved_plan_validation_to_session_owner(
     text = {'malformed': '{', 'not-object': '[]', 'large': json.dumps(plan)}[saved]
     (folder / 'configuration.json').write_text(text)
     selected = PackagedRuntime(folder=h.home, sha256='a' * 64, sources=(), local_roots=(),
-        manifest={'composition': {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
-                                  'runtimeInputSha256': 'b' * 64}})
+        manifest={})
+    if composed:
+        selected.manifest['composition'] = {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
+                                            'runtimeInputSha256': 'b' * 64}
     manager = RuntimeManager()
     monkeypatch.setattr(manager, '_load_consumer_runtime', lambda *a, **k: selected)
     monkeypatch.setenv('AMPLIFIER_CONSUMER_BUNDLE', str(h.home))
@@ -326,21 +333,25 @@ async def test_composed_selection_leaves_saved_plan_validation_to_session_owner(
     {'overrides': {'openai': {'source': 'git+https://example.invalid/custom@main'}}},
     {'bundle': {'app': ['/custom/behavior.yaml']}},
 ])
-def test_uncaptured_sources_do_not_select_the_packaged_worker(selection, settings):
-    manager, _, _, config = selection
+def test_uncaptured_sources_cannot_select_an_older_worker(selection, settings):
+    manager, selected, _, config = selection
     config.settings = settings
     session = {'id': 'chat', 'workspace': str(manager.home), 'bundle': 'work'}
-    assert manager._consumer_runtime(None, home=manager.home, session=session) is None
+    assert manager._consumer_runtime('b' * 32, home=manager.home, session=session) is selected
+    assert config.settings == settings
 
 
-def test_uncaptured_session_edit_does_not_select_the_packaged_worker(selection):
-    manager, _, _, _ = selection
+@pytest.mark.parametrize('ref', ['main', 'e' * 40])
+def test_uncaptured_session_edit_is_not_a_second_runtime_selector(selection, ref):
+    manager, selected, _, _ = selection
     folder = manager.home / 'sessions/chat'
     folder.mkdir(parents=True)
-    (folder / 'configuration.json').write_text(
-        '{"tools":[{"module":"custom","source":"git+https://example.invalid/custom@main"}]}')
+    (folder / 'configuration.json').write_text(json.dumps({
+        'tools': [{'module': 'custom', 'source': 'git+https://example.invalid/custom@' + ref}]}))
+    before = (folder / 'configuration.json').read_bytes()
     assert manager._consumer_runtime(None, home=manager.home,
-                                    session={'id': 'chat', 'workspace': str(manager.home)}) is None
+                                    session={'id': 'chat', 'workspace': str(manager.home)}) is selected
+    assert (folder / 'configuration.json').read_bytes() == before
 
 
 def test_saved_model_settings_keep_packaged_dependencies(selection):
@@ -358,4 +369,12 @@ def test_explicit_command_is_unchanged(selection):
     manager.command = ['own-worker', '--configured']
     assert manager._command() == manager.command
     assert manager._consumer_runtime(None) is None
+    assert calls == []
+
+
+def test_nonconsumer_selection_is_unchanged(selection, monkeypatch):
+    manager, _, calls, _ = selection
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE')
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+    assert manager._consumer_runtime('b' * 32, home=manager.home) is None
     assert calls == []

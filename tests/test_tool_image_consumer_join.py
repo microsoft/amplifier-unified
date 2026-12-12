@@ -47,7 +47,8 @@ class ScriptedReadProvider:
         self.counted = request
         if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
             self.capability.validate(request, purpose="count", request_options=request_options or {})
-        return {"estimated_input_tokens": 10, "input_limit_tokens": 10000, "context_token_budget": 9000}
+        return {"estimated_input_tokens": 10, "input_limit_tokens": 10000, "context_token_budget": 9000,
+                "measurement": {"kind": "provider_count", "source": "synthetic.read-fixture", "input_tokens": 10}}
 
     async def complete(self, request, **kwargs):
         if any(media.NAMESPACE in (m.metadata or {}) for m in request.messages):
@@ -76,8 +77,9 @@ class FiniteSourceHost(HostAdapter):
     This is a source integration fixture, not a substitute Worker harness.
     It invokes production app-access/Work wrappers and media registration gates.
     """
-    def __init__(self, native):
+    def __init__(self, native, *, selection=None):
         self.native = native
+        self.selection = selection
         self.sealed = False
 
     @contextmanager
@@ -92,7 +94,8 @@ class FiniteSourceHost(HostAdapter):
         from amplifier_web.host.session import SelectedProvider
         transform = self.native.get_capability("web.provider_transform")
         return self.native.get_capability("live.runtime"), {
-                      name: SelectedProvider(provider, {"model": provider.default_model}, transform)
+                      name: SelectedProvider(provider, dict(self.selection) if self.selection is not None
+                                             else {"model": provider.default_model}, transform)
                       for name, provider in providers.items()}, None
 
 

@@ -34,12 +34,15 @@ extends this boundary to explicitly declared supported configurations. Custom
 executable source choices and module-source edits are eligible only when the
 verified payload captures their exact declarations and complete dependencies.
 Provider model settings alone do not require another dependency environment.
-A composed channel release selects that verified environment for eligible new
-workers even when an old component pointer remains. It neither changes that
+A complete ZIP or composed channel release selects that verified environment for
+new workers even when an old component pointer remains. It neither changes that
 pointer nor switches an existing worker. Custom content does not select an older
-provider environment. Native composition captures selected local or exact
-already-acquired shared-store content into a private per-chat snapshot. Each
-binding records its original selector/location, owner and content digest. It is
+provider environment. Native composition captures selected local content or Git
+content resolved by the ordinary shared source store into a private per-chat
+snapshot. A missing selected Git source or transitive include may be acquired by
+that store; this is content acquisition, not executable dependency installation
+or package building. Each binding records its original selector/location, owner
+and content digest. It is
 not added to the payload's package sources or to Python import paths. Transitive
 includes and namespaces retain native composition; configuration-only module
 overrides retain their composed executable source. Discovery is not executable
@@ -55,6 +58,11 @@ is current. With no offered replacement or failed operation, that delivery limit
 does not require a configuration change or an attention badge. Current status
 still verifies the installed graph and preserves actual failures and unfinished
 effects independently.
+For complete-ZIP installations this is a deliberate compatibility change:
+unsupported custom executables can refuse a fresh chat instead of using an older
+component environment. Exact source choices and pins remain unchanged.
+Content-only extensions use the same capture path in both formats; neither
+selection nor content discovery admits unused executable declarations.
 Retained executions keep their original interpreter, lock and installed
 graph and runs with dependency installation disabled and without packaged-source
 flags. The packaged policy-version requirement applies only to a selected complete
@@ -70,13 +78,13 @@ change. Namespace/context and configured skill paths use the captured view;
 ordinary user/workspace instruction files keep their existing dynamic owner.
 Optional features come from the selected payload's declaration.
 
-Before the first independent component generation, update inventory recognizes
+Even with an older independent component generation, update inventory recognizes
 the verified serving payload as the included profiles' existing environment.
 Its base inventory is independent of extension readiness and uses the
 installation-bound, cached payload reader; a manifest's presence or the legacy
-setup health record alone is insufficient. Historical complete payloads keep their
-recorded source identities without local component preparation. For composed
-channel releases, covered components report
+setup health record alone is insufficient. Complete ZIPs and composed channel
+releases keep their recorded source identities without local component preparation.
+In both formats, covered components report
 the captured installed package/source versions, not the versions loaded by every
 existing worker, and do not independently query registries or
 moving branches. Uncovered packaged choices retain their authored sources, pins
@@ -87,8 +95,13 @@ inventory index even when only the runtime changes. Inventory neither rewrites
 prior failure evidence nor authorizes preparation, and source admission still
 verifies bytes when a chat loads them. Cold payload verification runs outside the
 host event loop; repeated inventory reads reuse the bounded verification cache.
-An unrelated component promotion does not retire a channel-bound worker; normal
-configuration revision and per-chat source/configuration checks still do.
+An unrelated component promotion does not retire a packaged worker in either
+format; normal configuration revision and per-chat source/configuration checks
+still do. The existing worker witness and inventory fields retain their names.
+Complete-ZIP environment rows use the actual manifest digest, not an invented
+`runtimeInputSha256`. A composition marker is optional only for a complete ZIP;
+when present it must validate at the verified-runtime reader. Claimed but invalid
+packages cannot borrow legacy generation/setup health or fall back to old code.
 
 [`consumer_updates`](../../amplifier_web/consumer_updates.py) qualifies a candidate's
 installed package, worker imports and exact component graph. Staging publishes no

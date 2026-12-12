@@ -204,11 +204,11 @@ def verify_app_selection(manager, rows, *, stage=None):
 
 
 def packaged_baseline(home, packages, sources):
-    observation = _packaged_observation(home, packages, sources)
-    return observation['sources'] if observation is not None and observation['covered'] else None
+    observation = _packaged_observation(home, packages)
+    return observation['sources'] if observation is not None else None
 
 
-def _packaged_observation(home, packages, sources):
+def _packaged_observation(home, packages):
     """Observe an admitted serving payload, never turn setup health into authority.
 
     The existing serving reader binds the interpreter and installation proof and
@@ -216,7 +216,6 @@ def _packaged_observation(home, packages, sources):
     or activation authority and does not supersede a retained update failure.
     """
     from .consumer_updates import running_runtime
-    from .consumer_runtime import channel_selected
     from .runtime_environment import package_name
     from .updates import source_key
 
@@ -226,13 +225,9 @@ def _packaged_observation(home, packages, sources):
     # Installed base inventory is independent of extension admission. In
     # particular, one custom source must not relabel unrelated packaged wheels.
     # This says nothing about the versions an existing worker has loaded.
-    channel = channel_selected(runtime)
-    covered = True
     wheels = {package_name(row['name']): row for row in runtime.manifest.get('build_inputs', {}).get('wheels', [])}
     if not packages <= wheels.keys():
-        if channel:
-            raise ValueError('The selected release runtime omits required application packages.')
-        covered = False
+        raise ValueError('The selected release runtime omits required application packages.')
     captured, declarations = {}, {}
     for row in runtime.sources:
         source = git_source(row['uri'])
@@ -242,12 +237,10 @@ def _packaged_observation(home, packages, sources):
     # The updater's ref identity deliberately maps omitted refs to main. If
     # two authored aliases captured different commits, neither is guessed.
     observed = {key: next(iter(revisions)) for key, revisions in captured.items() if len(revisions) == 1}
-    if channel and len(observed) != len(captured):
+    if len(observed) != len(captured):
         raise ValueError('The selected release runtime has ambiguous source identities.')
-    if not channel and any(source_key(row['url'], row['ref']) not in observed for row in sources):
-        covered = False
     return {'sources': observed, 'declarations': list(declarations.values()), 'wheels': wheels,
-            'channel': channel, 'covered': covered, 'sha256': runtime.sha256,
+            'sha256': runtime.sha256,
             'runtimeInputSha256': runtime.manifest.get('composition', {}).get('runtimeInputSha256')}
 
 
@@ -270,7 +263,7 @@ def _channel_rows(rows, observed):
         except ValueError:
             continue
         if row.get('kind') == 'runtime environment':
-            current = observed['runtimeInputSha256']
+            current = observed['runtimeInputSha256'] or observed['sha256']
         elif key in observed['sources']:
             current = observed['sources'][key]
         elif not key and row.get('package') in observed['wheels']:
@@ -324,16 +317,15 @@ def classify(home, rows, *, selection=None):
     project = project_path(home, generation)
     lock = receipt_directory(home, generation) / 'runtime.lock'
     environment = (project / 'uv.lock').exists() or lock.exists()
-    observation = _packaged_observation(home, packages, sources)
-    channel = observation if observation is not None and observation['channel'] else None
-    if channel:
+    observation = _packaged_observation(home, packages)
+    if observation is not None:
         # An older generation's qualified closure is retained evidence, not
-        # the selected channel's new default graph. Keep configured extensions
+        # the selected package's new default graph. Keep configured extensions
         # visible as independent rows rather than dropping them with that graph.
         sources = list({source_key(row['url'], row['ref']): row
-                        for row in [*channel['declarations'], *sources]}.values())
+                        for row in [*observation['declarations'], *sources]}.values())
     required = {source_key(row['url'], row['ref']) for row in sources}
-    packaged = observation['sources'] if observation is not None and observation['covered'] and (generation is None or channel) else None
+    packaged = observation['sources'] if observation is not None else None
     # With a worker environment and no component generation, a conversation
     # fetches a declared source itself at its first use. Until then the source
     # is absent, and no component update is needed to get it. A generation is
@@ -375,9 +367,10 @@ def classify(home, rows, *, selection=None):
                        'eligible': True, 'missing': True, 'current': None, 'latest': 'required',
                        **({'appSelection': selection['witness']} if selection is not None else {}),
                        'usage': 'configured', 'usageEvidence': ['Included worker components need installation']})
-    if channel:
-        rows = _channel_rows(rows, channel)
-    return hold_prebuilt_updates(rows, captured=bool(channel)) if observation is not None else rows
+    if observation is not None:
+        rows = _channel_rows(rows, observation)
+        return hold_prebuilt_updates(rows, captured=True)
+    return rows
 
 
 def summary(rows, *, checked=True):

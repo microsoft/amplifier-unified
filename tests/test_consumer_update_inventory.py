@@ -1,4 +1,4 @@
-"""Older sealed consumers keep their identities without online component builds.
+"""Both sealed payload formats report the verified base without component builds.
 
 The real archive validation, generation receipt and serving-runtime reader run
 here. Process qualification uses the existing synthetic candidate runner; this
@@ -14,7 +14,7 @@ import pytest
 
 from amplifier_web import consumer_updates, update_sequence, updates
 from amplifier_web.host import config as configuration
-from test_consumer_channel_runtime import channel, unchanged  # noqa: F401 -- real composed payload fixture
+from test_consumer_channel_runtime import channel, unchanged  # noqa: F401 -- both real payload formats
 from test_consumer_updates import stage
 
 
@@ -49,19 +49,19 @@ async def test_four_included_sources_have_their_installed_commits_and_no_missing
     assert len(rows) == 4
     assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
     assert all(row['kind'] == 'included source' and not row['eligible']
-               and row['status'] == 'unavailable' and not row.get('missing') for row in rows)
-    assert all(row['prebuiltUnavailable'] and not row.get('channelManaged') for row in rows)
+               and row['status'] == 'current' and not row.get('missing') for row in rows)
+    assert all(row['channelManaged'] and not row.get('prebuiltUnavailable') for row in rows)
     assert all(row['appSelection'] == 'f' * 64 and row['updateTier'] == 'included' for row in rows)
     assert not (packaged.home / 'runtime').exists()
     assert updates.active_release(packaged.home) == {}
 
 
 @pytest.mark.parametrize('custom', [False, True])
-async def test_legacy_sealed_check_does_not_query_component_branches_or_registries(packaged, monkeypatch, custom):
+async def test_complete_zip_check_does_not_query_component_branches_or_registries(packaged, monkeypatch, custom):
     from amplifier_web import app_updates
     from amplifier_web.service import AppService
-    # The older full-ZIP format does not become channel-current, but shares
-    # the packaged installation's no-online-component-preparation promise.
+    # The original full-ZIP receipt remains unchanged; its verified base is
+    # current independently of custom configuration and without local builds.
     if custom:
         packaged.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
     async def close():
@@ -82,10 +82,10 @@ async def test_legacy_sealed_check_does_not_query_component_branches_or_registri
     try:
         await manager.check()
         assert service.state['updates']['error'] is None
-        assert all(row['status'] == 'unavailable' and not row['eligible'] for row in manager.inventory)
+        assert all(row['status'] == 'current' and not row['eligible'] for row in manager.inventory)
         assert service.state['updates']['available'] == 0
         assert not service.state['updates'].get('pendingRelease')
-        assert 'No packaged update covers' in service.state['updates']['detail']
+        assert not any(row.get('prebuiltUnavailable') for row in manager.inventory)
     finally:
         await service.close()
 
@@ -112,10 +112,10 @@ async def test_custom_configuration_does_not_remove_installed_base_inventory(pac
     rows = classify(packaged)
     assert len(rows) == 4 and not any(row.get('missing') for row in rows)
     assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
-    assert all(row['status'] == 'unavailable' and not row['eligible'] for row in rows)
+    assert all(row['status'] == 'current' and not row['eligible'] for row in rows)
 
 
-async def test_selected_component_generation_is_not_reclassified_by_the_serving_payload(packaged, monkeypatch):
+async def test_complete_zip_inventory_uses_serving_payload_without_changing_retained_generation(packaged, monkeypatch):
     from amplifier_web.deployment import write_private
     from amplifier_web.runtime_environment import receipt_directory
     generation = 'a' * 32
@@ -124,8 +124,9 @@ async def test_selected_component_generation_is_not_reclassified_by_the_serving_
     write_private(receipt_directory(packaged.home, generation) / 'runtime.toml', '[project]\ndependencies=[]\n', owned_root=packaged.home)
     before = {path: path.read_bytes() for path in (packaged.home / 'updates').rglob('*') if path.is_file()}
     rows = classify(packaged)
-    assert len(rows) == 4 and all(row.get('missing') for row in rows)
-    assert not any(row.get('channelManaged') for row in rows)
+    assert len(rows) == 4 and not any(row.get('missing') for row in rows)
+    assert all(row.get('channelManaged') and row['status'] == 'current' for row in rows)
+    assert [row['current'] for row in rows] == [revision for _, revision in BINDINGS]
     assert all(path.read_bytes() == content for path, content in before.items())
 
 
@@ -153,31 +154,43 @@ async def test_unrepresented_declarations_refuse_online_preparation(packaged, mo
         sources[0]['ref'] = 'another-branch'
     monkeypatch.setattr(update_sequence, 'included_sources', lambda: (
         {'not-in-the-payload'} if missing == 'package' else {'amplifier-unified'}, sources))
-    rows = update_sequence.classify(packaged.home, [])
-    assert rows[0]['id'] == 'runtime:environment'
-    assert len(rows) == 5 and all(row.get('missing') for row in rows)
-    assert all(row['prebuiltUnavailable'] and not row['eligible'] for row in rows)
+    if missing == 'package':
+        with pytest.raises(ValueError, match='omits required application packages'):
+            update_sequence.classify(packaged.home, [])
+    else:
+        rows = update_sequence.classify(packaged.home, [])
+        assert len(rows) == 5
+        base = [row for row in rows if row.get('channelManaged')]
+        assert len(base) == 4 and all(row['status'] == 'current' for row in base)
+        extra = next(row for row in rows if row['ref'] == 'another-branch')
+        assert extra['prebuiltUnavailable'] and extra['missing'] and not extra['eligible']
+        assert not (packaged.home / 'runtime').exists()
 
 
-async def test_legacy_packaged_custom_start_and_update_refuse_before_resolver(packaged, monkeypatch):
+async def test_missing_custom_content_and_component_update_refuse_before_resolver(packaged, monkeypatch):
     from amplifier_web.consumer_runtime import prebuilt_required, PrebuiltRuntimeUnavailable
     from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
     from amplifier_web import runtime_environment
-    packaged.config.settings['sources'] = {'modules': {'custom': 'git+https://example.invalid/custom@main'}}
+    packaged.config.settings['bundle'] = {'app': [str(packaged.home / 'absent-custom-content')]}
+    before = copy.deepcopy(packaged.config.settings)
     assert prebuilt_required(packaged.home)
     async def forbidden(*args, **kwargs): pytest.fail('Packaged runtime attempted preparation or a worker spawn')
     monkeypatch.setattr(updates, 'process', forbidden)
     monkeypatch.setattr(runtime_environment, 'stage', forbidden)
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', forbidden)
+    monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', forbidden)
+    monkeypatch.setattr('amplifier_web.host_dependencies.require_uv',
+                        lambda: pytest.fail('Missing content attempted uv resolution'))
     with pytest.raises(PrebuiltRuntimeUnavailable):
         await updates.UpdateManager._validate(SimpleNamespace(home=packaged.home), packaged.home/'absent', 'b'*32)
     manager = RuntimeManager()
     manager.home = packaged.home
     async def emit(*args): pass
     try:
-        with pytest.raises(RuntimeStartupError, match='No packaged update covers'):
+        with pytest.raises(RuntimeStartupError, match='no older runtime was selected'):
             await manager.start({'id': 'custom', 'workspace': str(packaged.home), 'bundle': 'work'}, emit)
         assert not manager.workers and not (packaged.home/'runtime').exists()
+        assert packaged.config.settings == before
     finally:
         await manager.close()
 
@@ -189,6 +202,36 @@ async def test_existing_source_row_keeps_its_newer_revision_and_policy(packaged)
     assert len(rows) == 4
     assert rows[0] is row and row['current'] == 'a' * 40
     assert row['status'] == 'local_changes' and not row['eligible']
+
+
+async def test_complete_zip_ambiguous_source_identities_cannot_borrow_old_inventory(tmp_path, monkeypatch):
+    # Omitted refs and explicit main share the updater's key but must not guess
+    # between different captured commits. The original full ZIP is staged.
+    home, candidate, _, _ = await stage(tmp_path, source_bindings=[
+        *BINDINGS, (BINDINGS[0][0].removesuffix('@main'), 'e' * 40)])
+    runtime = consumer_updates.selected_runtime(candidate['folder'], candidate)
+    for name, value in runtime.environment().items():
+        monkeypatch.setenv(name, value)
+    # Optional-feature discovery reached through project_path uses the serving
+    # app home. Bind it to this fixture before testing source-key ambiguity.
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(home))
+    monkeypatch.setattr(consumer_updates.sys, 'prefix', str(candidate['prefix']))
+    assert consumer_updates.running_runtime().sha256 == runtime.sha256
+    monkeypatch.setattr(update_sequence, 'included_sources', lambda: ({'amplifier-unified'}, SOURCES))
+    with pytest.raises(ValueError, match='ambiguous source identities'):
+        update_sequence.classify(home, [])
+
+
+async def test_runtime_inventory_uses_real_payload_identity(channel):
+    row = {'id': 'runtime:environment', 'kind': 'runtime environment',
+           'current': 'old-environment', 'status': 'not_checked', 'eligible': True}
+    result = update_sequence.classify(channel.home, [row], selection={
+        'sources': [channel.source.copy()], 'witness': 'f' * 64})[0]
+    expected = (channel.runtime.manifest['composition']['runtimeInputSha256']
+                if 'composition' in channel.runtime.manifest else channel.runtime.sha256)
+    assert result['current'] == result['latest'] == expected
+    assert result['channelManaged'] and result['channelManifestSha256'] == channel.runtime.sha256
+    unchanged(channel)
 
 
 async def test_repeated_inventory_reuses_payload_proof_across_configuration_changes(packaged, monkeypatch):
@@ -436,6 +479,13 @@ async def test_channel_health_and_inventory_share_one_payload_verification(chann
         assert health.packaged_evidence(manager)['packagedRuntime']['bundleSha256'] == channel.runtime.sha256
     assert len(reads) == 1
     unchanged(channel)
+
+
+def test_nonconsumer_health_still_uses_generation_and_setup_owners(tmp_path, monkeypatch):
+    from amplifier_web import update_health as health
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE', raising=False)
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE_SHA256', raising=False)
+    assert health.packaged_evidence(SimpleNamespace(home=tmp_path)) is None
 
 
 async def test_channel_check_reports_extension_limit_without_freezing_base(channel, monkeypatch):

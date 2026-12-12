@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(os.environ.get('CHECK_SUITE') != 'gemini-media-n
 
 async def test_gemini_media_in_independent_prepared_guest(monkeypatch):
     await run_in_independent_prepared_guest(monkeypatch, name='gemini',
-        probe='python tests/fixtures/gemini_media_dtu_probe.py')
+        probe='python tests/fixtures/gemini_media_dtu_probe.py --scope mcp-composition')
 
 
 async def run_in_independent_prepared_guest(monkeypatch, *, name, probe):
