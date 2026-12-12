@@ -158,12 +158,12 @@ def suggestion_attempt(app, monkeypatch):
     app._message(target, 'user', 'Earlier human question.', inputOrigin='ui')
     earlier = app._message(target, 'assistant', 'Earlier complete answer.')
     host = app.prompt_suggestions
-    app._state['settings']['suggestedMessages'] = True
-    config = {'enabled': True, 'provider': 'saved', 'model': 'utility'}
-    monkeypatch.setattr(host, 'settings', lambda: (config, {'id': 'saved'}, 'crossing'))
-    complete = AsyncMock(return_value={'status': 'ready', 'suggestion': 'Check the new result.',
-                                      'usage': None, 'cost': None})
-    monkeypatch.setattr(host, 'complete', complete)
+    host.manager.store.update(app.data_dir, 'global', lambda settings: settings.update(config={
+        'providers': [{'id': 'saved', 'module': 'provider-openai',
+                       'config': {'api_key': 'synthetic', 'default_model': 'utility'}}]}))
+    complete = AsyncMock(return_value={'text': '{"suggestion": "Check the new result."}',
+                                      'model': 'utility', 'usage': None})
+    monkeypatch.setattr(host, '_complete', complete)
     app.clients.attach('suggestion-browser', kind='web')
     app.clients.records['suggestion-browser']['selectedSessionId'] = target['id']
 

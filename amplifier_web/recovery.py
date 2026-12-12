@@ -426,14 +426,8 @@ def _preference_snapshot(manager):
         identity = {'path': str(home), 'device': info.st_dev, 'inode': info.st_ino,
                     'mode': info.st_mode, 'uid': info.st_uid,
                     'databaseDevice': database.st_dev, 'databaseInode': database.st_ino}
-    settings = service.state['settings']
-    value, revision = settings.get('suggestedMessages', False), settings.get('suggestedMessagesRevision', 0)
-    if type(value) is not bool or type(revision) is not int or revision < 0:
-        raise ValueError('Suggested-message preferences are invalid. Nothing was reset.')
     return {'home': identity,
             'appearance': service.appearance.reset_snapshot(),
-            'suggestions': {'enabled': value, 'revision': revision,
-                'present': {key: key in settings for key in ('suggestedMessages', 'suggestedMessagesRevision')}},
             'notifications': manager.notifications.reset_snapshot()}
 
 
@@ -498,7 +492,7 @@ async def _reset_preferences(manager, args, command_id, source):
                       'before': snapshot}
             service.state['maintenance'] = {'resetPreview': {
                 'parts': ['preferences'], 'confirmationToken': review['token'],
-                'changes': ['Global appearance', 'Suggested messages', 'Notification presentation'],
+                'changes': ['Global appearance', 'Notification presentation'],
                 'retained': list(PREFERENCE_RETAINED)},
                 'detail': 'Restore everyday preferences. Chats, connections and installation settings will be kept.'}
             service._publish_changes(globals={'maintenance'})

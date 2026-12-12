@@ -50,11 +50,15 @@ class NamingBackfill:
         self.active = False  # Set at admission, before the task starts.
 
     async def _probe_complete(self, session, prompt):
+        from .chat_helpers import complete_helper
+        from .provider_catalog import ProviderCatalog
         from .setup import SetupManager
-        setup = SetupManager(self.service.data_dir)
+        catalog = getattr(getattr(self.service, 'management', None), 'provider_catalog', None)
+        if catalog is None:
+            catalog = ProviderCatalog(self.service.data_dir / 'cache' / 'provider-catalogs.json')
+        setup = SetupManager(self.service.data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
         workspace = session['workspace']
-        identity, model = await asyncio.to_thread(default_provider, setup, workspace)
-        result = await setup.probe('naming.complete', {'id': identity, 'model': model, 'prompt': prompt}, workspace)
+        result = await complete_helper(setup, workspace, prompt=prompt, max_output_tokens=1024, timeout=60)
         return result['text']
 
     @property

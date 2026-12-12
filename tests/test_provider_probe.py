@@ -370,30 +370,87 @@ async def test_provider_owns_default_all_custom_and_empty_filter_scopes():
     assert calls == [{}, {'filters':{}}, {'filters':{'include':['Custom*']}}, {'filters':{'include':[]}}]
 
 
-async def test_optional_purpose_ranking_uses_existing_metadata_transport_and_cache(tmp_path):
-    from types import SimpleNamespace
+async def test_fast_model_capabilities_use_existing_catalog_transport_and_cache(tmp_path):
     from amplifier_web.provider_catalog import ProviderCatalog, model_key
-    from amplifier_web.suggestion_settings import recommendation
     calls = []
-    info = {'version': 1, 'source': 'provider-api',
-            'purpose_recommendations': {'prompt-suggestions': ['Retired/ID', 'Company/Current']}}
+    info = {'version': 1, 'source': 'provider-api'}
     class Provider:
         def get_model_list_info(self): return info
         async def list_models(self):
             calls.append('list')
-            return [{'id': 'Company/Current'}]
+            return [
+                {'id': 'Company/Flagship', 'capabilities': ['reasoning', 'tools']},
+                {'id': 'Company/FastCheap', 'capabilities': ['fast', 'cheap', 'tools']},
+            ]
         async def complete(self, *args): raise AssertionError('Metadata never infers')
     result = await provider_probe.listed_models(Provider())
     assert calls == ['list'] and result['modelListInfo'] == info
     result['providerMetadata'] = {'module': 'provider-company', 'modelListInfo': result.pop('modelListInfo')}
-    cache = ProviderCatalog(tmp_path / 'purpose-catalog.json')
+    cache = ProviderCatalog(tmp_path / 'fast-catalog.json')
     key = model_key('exact-company-account')
     cache.put(key, result)
     restored = ProviderCatalog(cache.path)
-    row = {'enabled': True, 'module': 'provider-company', 'sharedCatalogKey': key[1]}
-    assert recommendation(SimpleNamespace(catalog=restored), row) == {
-        'model': 'Company/Current', 'provenance': 'provider-api', 'basis': 'provider-purpose'}
+    assert restored.fast_model(key, 'provider-company') == {
+        'model': 'Company/FastCheap', 'provenance': 'provider-api', 'basis': 'provider-fast'}
     assert calls == ['list']
+    await cache.close()
+    await restored.close()
+
+
+@pytest.mark.parametrize('auth_mode', [None, 'chatgpt_plan'])
+async def test_helper_complete_probe_supports_chatgpt_plan_strips_keys_and_skips_thinking(monkeypatch, auth_mode):
+    from types import SimpleNamespace
+    seen = []
+    constructed_configs = []
+
+    class Provider:
+        def __init__(self, config=None):
+            if config:
+                constructed_configs.append(dict(config))
+        def get_info(self):
+            defaults = {'auth_mode': auth_mode} if auth_mode else {}
+            return {'config_fields': [], 'defaults': defaults}
+        async def complete(self, request, **kwargs):
+            seen.append((request, kwargs))
+            return SimpleNamespace(
+                model=request.model,
+                content=[
+                    SimpleNamespace(type='thinking', text='private reasoning'),
+                    SimpleNamespace(type='text', text='{"suggestion":"Run the tests"}'),
+                ],
+                usage={'input_tokens': 10, 'output_tokens': 8, 'total_tokens': 18},
+            )
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(provider_probe, 'provider_class', lambda module: Provider)
+    config = {
+        'api_key': 'private',
+        'model': 'stale-chat-model',
+        'fallback_on_overload': True,
+        'refusal_fallback_enabled': True,
+        'fallback_retry_count': 3,
+        **({'auth_mode': auth_mode} if auth_mode else {}),
+    }
+    result = await provider_probe.query({
+        'module': 'provider-fixture',
+        'action': 'helper.complete',
+        'model': 'fast-model',
+        'effort': 'low',
+        'systemPrompt': 'Be concise.',
+        'prompt': 'Human:\nHello',
+        'config': config,
+    })
+    assert result['helper']['text'] == '{"suggestion":"Run the tests"}'
+    assert result['helper']['model'] == 'fast-model'
+    assert result['helper']['usage'] == {'input_tokens': 10, 'output_tokens': 8, 'total_tokens': 18}
+    assert constructed_configs and not ({'model', 'fallback_on_overload', 'refusal_fallback_enabled', 'fallback_retry_count'} & constructed_configs[0].keys())
+    request, kwargs = seen[0]
+    assert request.model == 'fast-model'
+    assert request.reasoning_effort == 'low'
+    assert kwargs == {'extended_thinking': False}
+    assert request.max_output_tokens == (None if auth_mode == 'chatgpt_plan' else 1024)
+    assert [m.role for m in request.messages] == ['system', 'user']
 
 
 async def test_selector_keyword_is_never_guessed_and_failures_keep_their_type():

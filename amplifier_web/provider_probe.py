@@ -104,10 +104,6 @@ async def query(request):
     except HostProbeFailure:
         raise
     except Exception as exc:
-        if request.get('action') == 'suggestion.complete':
-            from amplifier_web.suggestion_provider import failure, FAILURE_STAGES
-            stage = progress['stage']
-            return {'suggestion': failure(exc, stage if stage in FAILURE_STAGES else 'construction')}
         raise ProbeFailure(request.get('module'), progress['stage'], exc) from None
 
 
@@ -118,20 +114,9 @@ async def _query(request, progress, *, install_deps=True):
     from amplifier_web.provider_state_files import state_file_defaults
     state_files=state_file_defaults(request['module'])
     source=request.get('source')
-    if request['action'] == 'suggestion.complete':
-        # Utility requests use installed runtime providers only. Never clone,
-        # install or resolve a different source merely because a viewer polls.
-        if source and source != request.get('fallbackSource'):
-            return {'suggestion': {'status': 'unsupported', 'suggestion': None,
-                                   'usage': None, 'cost': None,
-                                   'reason': 'custom_source_not_prepared'}}
-        source = None
     if not source:
         try:provider_class(request['module'])
         except ImportError:
-            if request['action'] == 'suggestion.complete':
-                return {'suggestion': {'status': 'unsupported', 'suggestion': None,
-                                       'usage': None, 'cost': None}}
             source=request.get('fallbackSource')
     if source:
         progress['stage'] = 'preparation'
@@ -160,9 +145,9 @@ async def _query(request, progress, *, install_deps=True):
         return {'info':public(info),'configSchema':public(schema),'imageGeneration':public(image_info)}
     progress['stage'] = 'configuration'
     config = request.get('config', {})
-    if request['action'] == 'suggestion.complete':
-        from amplifier_web.suggestion_provider import utility_config
-        config = utility_config(config, request.get('model'), request.get('effort'))
+    if request['action'] in {'helper.complete', 'naming.complete'}:
+        config = {key: value for key, value in config.items()
+                  if key not in {'model', 'fallback_on_overload', 'refusal_fallback_enabled', 'fallback_retry_count'}}
     config=materialize_provider_config(config,schema)
     config={**state_files,**config}
     if request['module']=='provider-github-copilot' and config.get('github_token'):
@@ -176,24 +161,27 @@ async def _query(request, progress, *, install_deps=True):
         progress['stage'] = 'metadata'
         info=public(await invoke('get_info'))
         result={'info':info,'configSchema':public(schema),'imageGeneration':public(image_info)}
-        if request['action'] == 'suggestion.complete':
-            from amplifier_web.suggestion_provider import complete
-            # The host rechecks private client/source/config authority after all
-            # construction awaits and before this one completion dispatch.
-            if not callable(request.get('_admit')) or not await request['_admit']():
-                return {'suggestion': {'status': 'stale', 'suggestion': None, 'usage': None, 'cost': None}}
-            return {'suggestion': await complete(provider, config, request.get('model'),
-                                                 request['transcript'], info, progress=progress,
-                                                 effort=request.get('effort'),
-                                                 **({'prompt': request['prompt']} if 'prompt' in request else {}))}
         if request['action'] == 'providers.imageModels':
             supported = callable(getattr(provider, 'list_image_models', None)) and isinstance(image_info, dict)
             result['imageModelsSupported'] = supported
             result['imageModels'] = public(await invoke('list_image_models')) if supported else []
             return result
-        if request['action'] == 'naming.complete':
-            from amplifier_web.provider_test import naming_completion
-            result['naming'] = await naming_completion(provider, config, request.get('model'), request['prompt'])
+        if request['action'] in {'helper.complete', 'naming.complete'}:
+            from amplifier_web.provider_test import helper_completion
+            outcome = await helper_completion(
+                provider,
+                config,
+                request.get('model'),
+                request['prompt'],
+                system_prompt=request.get('systemPrompt'),
+                effort=request.get('effort'),
+                max_output_tokens=request.get('maxOutputTokens', 1024),
+                timeout=request.get('timeout', 60 if request['action'] == 'naming.complete' else 30),
+                info=info,
+            )
+            result['helper'] = outcome
+            if request['action'] == 'naming.complete':
+                result['naming'] = {'error': outcome['error']} if 'error' in outcome else {'text': outcome['text']}
             return result
         if request['action'] == 'providers.testMessage':
             from amplifier_web.provider_test import test_message
@@ -215,13 +203,6 @@ def main():
     os.dup2(sys.stderr.fileno(),sys.stdout.fileno());sys.stdout=sys.stderr
     try:
         request=json.loads(sys.stdin.readline())
-        if request.get('action') == 'suggestion.complete':
-            async def admit():
-                output.write('{"suggestionReady":true}\n')
-                output.flush()
-                raw = await asyncio.to_thread(sys.stdin.readline, 1024)
-                return json.loads(raw) == {'admitted': True}
-            request['_admit'] = admit
         from amplifier_web.probe_git import query as owned_query
         result=asyncio.run(owned_query(query(request)))
     except Exception as exc:

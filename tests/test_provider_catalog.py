@@ -248,32 +248,57 @@ async def test_failed_refresh_inside_ttl_is_stale_and_retains_success_timestamp(
     assert cache.entry(key)['models']==[]
 
 
-async def test_purpose_projection_rejects_failed_lazy_catalog_until_explicit_success(tmp_path):
+async def test_fast_model_prefers_fast_cheap_lowest_price_and_rejects_failed_lazy_catalog(tmp_path):
     now = [1000.]
     key = ('providers.models', 'exact-account')
     cache = ProviderCatalog(tmp_path / 'catalog.json', clock=lambda: now[0])
-    result = {'models': [{'id': 'Current/Exact', 'opaque': {'body': 'x' * 10000}}],
-              'modelsSupported': True, 'modelsProvenance': 'provider-api',
-              'providerMetadata': {'module': 'provider-company', 'modelListInfo': {
-                  'version': 1, 'source': 'provider-api',
-                  'purpose_recommendations': {'prompt-suggestions': ['Current/Exact']}}}}
+    result = {
+        'models': [
+            {'id': 'flagship', 'capabilities': ['reasoning', 'tools']},
+            {'id': 'fast-only', 'capabilities': ['fast', 'tools'],
+             'pricing': {'input_per_million': 1.0, 'output_per_million': 4.0}},
+            {'id': 'fast-cheap-higher', 'capabilities': ['fast', 'cheap'],
+             'pricing': {'input_per_million': 0.5, 'output_per_million': 2.0}},
+            {'id': 'fast-cheap-lowest', 'capabilities': ['fast', 'cheap'],
+             'pricing': {'input_per_million': 0.1, 'output_per_million': 0.4}},
+        ],
+        'modelsSupported': True,
+        'modelsProvenance': 'provider-api',
+        'providerMetadata': {'module': 'provider-company'},
+    }
     def hint(owner):
-        return owner.purpose_recommendation(key, 'provider-company', 'prompt-suggestions')
+        return owner.fast_model(key, 'provider-company')
     cache.put(key, result)
-    assert hint(cache)['model'] == 'Current/Exact'
+    assert hint(cache) == {'model': 'fast-cheap-lowest', 'provenance': 'provider-api', 'basis': 'provider-fast'}
+    assert cache.fast_model(key, 'provider-other') is None
+
+    # Preserves provider order when no pricing is provided.
+    unpriced_key = ('providers.models', 'unpriced-account')
+    cache.put(unpriced_key, {
+        'models': [
+            {'id': 'first-fast', 'capabilities': ['fast']},
+            {'id': 'second-fast', 'capabilities': ['fast']},
+        ],
+        'modelsSupported': True,
+        'modelsProvenance': 'static',
+        'providerMetadata': {'module': 'provider-company'},
+    })
+    assert cache.fast_model(unpriced_key, 'provider-company') == {
+        'model': 'first-fast', 'provenance': 'static', 'basis': 'provider-fast'}
+
     now[0] += 1
     async def fail():
         raise TimeoutError('synthetic')
     with pytest.raises(TimeoutError):
         await cache.get(key, fail, refresh=True)
     # Retained last-success bodies are still inspectable, but are not fresh
-    # recommendation evidence after a failed refresh, including after restart.
+    # fast-model evidence after a failed refresh, including after restart.
     assert cache.peek(key) == result
     assert hint(cache) is None
     restored = ProviderCatalog(cache.path, clock=lambda: now[0])
     assert hint(restored) is None and not restored.entries
     restored.put(key, result)
-    assert hint(restored)['model'] == 'Current/Exact'
+    assert hint(restored)['model'] == 'fast-cheap-lowest'
     assert cache.peek(key) == result
     await cache.close()
     await restored.close()

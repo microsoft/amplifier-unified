@@ -46,7 +46,6 @@ def nondefaults(app):
     app.appearance.update({'scope': 'shared', 'expectedRevision': app.appearance.shared()['revision'],
         'patch': {'scheme': 'dark', 'accent': '#123456', 'executionVisibility': {'step': False},
                   'density': 'compact'}}, None)
-    app.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=8)
     app.management.notifications.save({'preview': True, 'completionBadge': True, 'needsInput': True,
         'desktop': False, 'enabled': True, 'server': 'https://notify.example.com',
         'topic': 'keep-topic', 'token': 'keep-private-token'})
@@ -113,7 +112,7 @@ async def test_reset_scopes_preimages_and_preserves_running_work_and_other_owner
     assert await apply(app, await preview(app)) is True
     after = app.appearance.shared()['values']
     assert after == {**DEFAULTS, 'executionVisibility': {'step': True, 'turn': True, 'conversation': True}}
-    assert app.state['settings'] == {**old_settings, 'suggestedMessages': False, 'suggestedMessagesRevision': 9}
+    assert app.state['settings'] == old_settings
     notification = app.management.notifications.read()
     assert all(notification[key] == value for key, value in PRESENTATION_DEFAULTS.items())
     assert notification['enabled'] is True and notification['token'] == 'keep-private-token'
@@ -164,15 +163,13 @@ async def test_default_absence_is_retained(app):
     assert preimage['presentation'] == {key: {'present': False} for key in PRESENTATION_DEFAULTS}
 
 
-@pytest.mark.parametrize('change', ['appearance', 'suggestions', 'notifications', 'notification-absence',
+@pytest.mark.parametrize('change', ['appearance', 'notifications', 'notification-absence',
                                   'client', 'origin', 'caller', 'restart', 'home-mode', 'token', 'confirmation'])
 async def test_stale_or_unconfirmed_preview_refuses_before_recovery_creation(app, change):
     args = await preview(app)
     source = dict(SOURCE)
     if change == 'appearance':
         app.appearance.update({'scope': 'shared', 'expectedRevision': 0, 'patch': {'scheme': 'dark'}}, None)
-    elif change == 'suggestions':
-        app.state['settings']['suggestedMessagesRevision'] = 1
     elif change == 'notifications':
         app.management.notifications.save({'preview': True})
     elif change == 'notification-absence':
@@ -216,7 +213,6 @@ async def test_notification_write_failure_is_unknown_never_replayed(app, monkeyp
     assert row['preferenceEffect'] == 'started' and row['state'] == 'unresolved'
     assert app.state['maintenance']['phase'] == 'unknown'
     assert app.appearance.reset_snapshot() == old['appearance']
-    assert app.state['settings']['suggestedMessages'] is True
     with pytest.raises(ValueError, match='unverified outcome'):
         await apply(app, await preview(app))
     assert len(ledger(app)['operations']) == 1
@@ -239,12 +235,10 @@ async def test_database_failure_distinguishes_durable_outcome(app, monkeypatch, 
         assert await apply(app, args) is True
         assert durable(app, 'maintenance')['phase'] == 'ready'
         assert ledger(app)['operations'][app.state['maintenance']['operationId']]['state'] == 'successful'
-        assert app.state['settings']['suggestedMessages'] is False
     else:
         with pytest.raises(OSError, match='database/publication'):
             await apply(app, args)
         assert app.appearance.reset_snapshot() == old
-        assert app.state['settings']['suggestedMessages'] is True
         assert app.state['maintenance']['phase'] == 'unknown'
         assert durable(app, 'managementResults') is None or 'preference-reset' not in durable(app, 'managementResults')
         # A successful file participant is retained, not silently rolled back.
@@ -274,7 +268,7 @@ async def test_archive_await_rechecks_owner_inputs(app, monkeypatch):
     original = recovery._preference_archive
     def archive(*values):
         original(*values)
-        app.state['settings']['suggestedMessagesRevision'] = 8
+        app.management.notifications.save({'preview': True})
     monkeypatch.setattr(recovery, '_preference_archive', archive)
     with pytest.raises(ValueError, match='changed'):
         await apply(app, args)
@@ -409,7 +403,7 @@ async def test_second_snapshot_refusal_records_no_preference_effect(app, monkeyp
     original = recovery._preference_archive
     def archive(*values):
         original(*values)
-        app.state['settings']['suggestedMessagesRevision'] += 1
+        app.management.notifications.save({'preview': True})
     monkeypatch.setattr(recovery, '_preference_archive', archive)
     with app.clients.bind('one'):
         assert (await app.dispatch('maintenance.reset', args, command_id='stale-after-archive'))['accepted']

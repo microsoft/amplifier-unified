@@ -1,25 +1,114 @@
-"""One bounded utility request with explicit model and mounted-account identity."""
-import logging
+"""One bounded utility request routed through Chat helpers configuration."""
 import inspect
+import logging
+from pathlib import Path
 
 log = logging.getLogger('amplifier_module_hooks_session_naming')
 
 
+def _provider_priority(provider):
+    prio = getattr(provider, 'priority', None)
+    if prio is None:
+        config = getattr(provider, 'config', None) or {}
+        if isinstance(config, dict):
+            prio = config.get('priority', 100)
+    return prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 100
+
+
 def role_provider(providers, name):
+    """Match a role target against mounted provider instances, including custom instance names."""
     if name in providers:
         return name, providers[name]
-    # The public resolver can name a provider family, but not choose silently
-    # between two mounted accounts of that family.
-    matches = [(key, value) for key, value in providers.items()
-               if isinstance(name, str) and name and name.lower() in key.lower()]
-    if len(matches) != 1:
-        raise ValueError('Naming role must identify one mounted provider instance; choose an unambiguous naming connection.')
-    return matches[0]
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('Naming role must identify a mounted provider instance.')
+    target = name.strip().lower()
+    bare = target.removeprefix('provider-')
+    matches = []
+    for index, (key, value) in enumerate(providers.items()):
+        key_lower = str(key).lower()
+        prov_name = str(getattr(value, 'name', '') or '').lower()
+        prov_module = str(getattr(value, 'module', '') or '').lower()
+        if (target in key_lower or bare in key_lower
+                or prov_name in {target, bare} or prov_module in {target, 'provider-' + bare}):
+            matches.append((_provider_priority(value), index, key, value))
+    if not matches:
+        raise ValueError('Naming role must identify a mounted provider instance; choose an available naming connection.')
+    _, _, key, value = min(matches)
+    return key, value
+
+
+async def _call_mounted(hook, provider, prompt, *, model=None, effort=None):
+    from amplifier_core import ChatRequest, Message
+    stamped = hook._stamped_provider(provider)
+    if stamped is None:
+        raise ValueError('Naming cannot attribute the selected provider request; no call was sent.')
+    info = provider.get_info() if hasattr(provider, 'get_info') else None
+    if inspect.isawaitable(info):
+        info = await info
+    defaults = getattr(info, 'defaults', {}) or {}
+    config = getattr(provider, 'config', {}) or {}
+    auth_mode = defaults.get('auth_mode') or config.get('auth_mode')
+    extra = {'reasoning_effort': effort} if effort else {}
+    request = ChatRequest(
+        messages=[Message(role='user', content=prompt)],
+        model=model,
+        metadata={'stream': False},
+        max_output_tokens=None if auth_mode == 'chatgpt_plan' else 1024,
+        **extra,
+    )
+    # Deliberately do not copy the foreground output or reasoning selection.
+    reply = await stamped.complete(request, extended_thinking=False)
+    blocks = getattr(reply, 'content', None) or []
+    text = ''.join(
+        getattr(block, 'text', '') for block in blocks
+        if getattr(block, 'type', 'text') == 'text' and isinstance(getattr(block, 'text', None), str)
+    )
+    if not text:
+        log.warning('The naming provider returned no text; the current name was kept.')
+    return text or None
 
 
 async def complete(hook, prompt):
-    from amplifier_core import ChatRequest, Message
     providers = hook.coordinator.get('providers') or {}
+    home = getattr(hook, 'naming_home', None)
+    workspace = getattr(hook, 'naming_workspace', None)
+
+    # Prefer unified Chat helpers resolution when saved settings configure a provider.
+    if home is not None:
+        from ..chat_helpers import resolve_helper_model
+        from ..provider_catalog import ProviderCatalog
+        from ..setup import SetupManager
+        try:
+            catalog = ProviderCatalog(Path(home) / 'cache' / 'provider-catalogs.json')
+            setup = SetupManager(home, global_only=True, allow_missing_workspace=True, catalog=catalog)
+            resolved = resolve_helper_model(setup, workspace)
+        except (OSError, ValueError):
+            resolved = {'configured': False}
+        if resolved.get('configured') and resolved.get('provider'):
+            target_id = resolved['provider']
+            if target_id in providers:
+                return await _call_mounted(
+                    hook, providers[target_id], prompt,
+                    model=resolved.get('model'), effort=resolved.get('effort'),
+                )
+            result = await setup.probe(
+                'helper.complete',
+                {
+                    'id': target_id,
+                    'model': resolved.get('model'),
+                    'effort': resolved.get('effort'),
+                    'prompt': prompt,
+                    'maxOutputTokens': 1024,
+                    'timeout': 60,
+                },
+                str(workspace or home),
+            )
+            text = result.get('text') or ''
+            if not text:
+                log.warning('The naming helper returned no text; the current name was kept.')
+            return text or None
+
+    # Fallback when no saved global providers exist (e.g., isolated unit tests).
     name, provider = hook._select_session_provider(providers)
     if provider is None:
         raise ValueError('The selected naming provider is unavailable.')
@@ -29,29 +118,11 @@ async def complete(hook, prompt):
         if resolver is None and getattr(hook, 'explicit_role', False):
             raise ValueError('The explicit naming role needs a model-role resolver; no default connection was substituted.')
         if resolver is not None:
-            resolved = await resolver.resolve(hook.config.model_role)
-            if not resolved:
+            resolved_roles = await resolver.resolve(hook.config.model_role)
+            if not resolved_roles:
                 raise ValueError('The configured naming role has no available candidate; no other connection was used.')
-            name, provider = role_provider(providers, resolved[0].provider)
-            model = resolved[0].model
+            name, provider = role_provider(providers, resolved_roles[0].provider)
+            model = resolved_roles[0].model
             if not isinstance(model, str) or not model.strip():
                 raise ValueError('The configured naming role did not select a model.')
-    stamped = hook._stamped_provider(provider)
-    if stamped is None:
-        raise ValueError('Naming cannot attribute the selected provider request; no call was sent.')
-    info = provider.get_info() if hasattr(provider, 'get_info') else None
-    if inspect.isawaitable(info):
-        info = await info
-    defaults = getattr(info, 'defaults', {}) or {}
-    config = getattr(provider, 'config', {}) or {}
-    if defaults.get('auth_mode') == 'chatgpt_plan' or config.get('auth_mode') == 'chatgpt_plan':
-        raise ValueError('This connection cannot enforce the bounded naming output limit; the current name was kept.')
-    request = ChatRequest(messages=[Message(role='user', content=prompt)], model=model,
-                          metadata={'stream': False}, max_output_tokens=256)
-    # Deliberately do not copy the foreground output or reasoning selection.
-    reply = await stamped.complete(request, extended_thinking=False)
-    text = ''.join(getattr(block, 'text', '') for block in getattr(reply, 'content', None) or []
-                   if isinstance(getattr(block, 'text', None), str))
-    if not text:
-        log.warning('The naming provider returned no text; the current name was kept.')
-    return text or None
+    return await _call_mounted(hook, provider, prompt, model=model)

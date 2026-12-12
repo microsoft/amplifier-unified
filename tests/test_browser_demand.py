@@ -228,7 +228,7 @@ async def test_demand_is_client_scoped_and_full_reads_keep_evidence(live):
 
 
 @pytest.mark.parametrize('surface', ['modal', 'canvas'])
-@pytest.mark.parametrize('page', ['chat-input', 'suggestion-advanced'])
+@pytest.mark.parametrize('page', ['chat-input', 'chat-helpers'])
 async def test_selected_chat_suggestion_settings_share_catalog_without_visibility_demand(live, monkeypatch, surface, page):
     from amplifier_web.management import Management
     from amplifier_web.provider_catalog import model_key
@@ -261,7 +261,7 @@ async def test_selected_chat_suggestion_settings_share_catalog_without_visibilit
     # browser response or a separate catalog owner.
     while service.tasks:
         await asyncio.gather(*tuple(service.tasks))
-    roster = (await command(service, 'browser-a', 'providers.suggestionModels'))['result']['providers']
+    roster = (await command(service, 'browser-a', 'providers.chatHelpers'))['result']['providers']
     assert roster[0]['sharedCatalogKey'] == key
     service._session(first)['runtimeReport'] = {'provider_choices': [
         {'id': 'saved', 'sharedCatalogKey': key}]}
@@ -269,7 +269,7 @@ async def test_selected_chat_suggestion_settings_share_catalog_without_visibilit
     saved_settings = deepcopy(manager.store.read(workspace, 'global'))
     model_selection = deepcopy(service._session(first).get('selection'))
     config_revision = service._state.get('configurationRevision', 0)
-    paid_claims = list(service.db.execute('SELECT * FROM suggestion_requests'))
+    cached_suggestions = list(service.db.execute('SELECT * FROM suggestion_cache'))
 
     def assert_shared(client):
         closed = snapshot(service, client)
@@ -308,7 +308,7 @@ async def test_selected_chat_suggestion_settings_share_catalog_without_visibilit
     assert manager.store.read(workspace, 'global') == saved_settings
     assert service._session(first).get('selection') == model_selection
     assert service._state.get('configurationRevision', 0) == config_revision
-    assert list(service.db.execute('SELECT * FROM suggestion_requests')) == paid_claims
+    assert list(service.db.execute('SELECT * FROM suggestion_cache')) == cached_suggestions
     assert not service.runtime.started and not service.runtime.sent
 
 

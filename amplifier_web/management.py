@@ -309,8 +309,16 @@ class Management:
                 changed_configuration = True
                 return
             async with self.service.lock:
+                globals_changed = set()
                 if publish_catalogs(self, {current_key: self.provider_catalog.entry(model_key(current_key))}):
-                    self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'modelCatalogs'})
+                    globals_changed.add('modelCatalogs')
+                from .chat_helpers import describe as describe_chat_helpers
+                updated_helpers = describe_chat_helpers(self.service.prompt_suggestions.manager, str(self.service.data_dir))
+                if self.service.state['settings'].get('chatHelpers') != updated_helpers:
+                    self.service.state['settings']['chatHelpers'] = updated_helpers
+                    globals_changed.add('settings')
+                if globals_changed:
+                    self.service._publish_progress(session_ids=set(), record_only=True, global_keys=globals_changed)
         try:
             await asyncio.gather(*(load(*item) for item in pending))
             if changed_configuration and _retry:
@@ -423,7 +431,7 @@ class Management:
             return await self.list_bundles(args, command_id)
         if action == 'providers.list':
             return await self.list_providers(args, command_id)
-        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show'}
+        independent=(action in {'bundle.preview','configuration.defaults','providers.list','providers.decisionModels','providers.chatHelpers','providers.credentials','providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage','routing.list','routing.show'}
                      or action == 'runtime.control' and args.get('operation') == 'configuration.catalog'
                      or configuration_operation is None and bool((source or {}).get('continuation')))
         try:
@@ -1095,6 +1103,9 @@ class Management:
             # prevent an in-flight probe from restoring the old configuration.
             self.service.state['configurationRevision'] = self.service.state.get('configurationRevision', 0) + 1
             self.service.prompt_suggestions.invalidate()
+            from .chat_helpers import describe as describe_chat_helpers
+            self.service.state['settings']['chatHelpers'] = describe_chat_helpers(
+                self.service.prompt_suggestions.manager, str(self.service.data_dir))
             self.service.state['draftDefaults'] = {}
             self.service.state.setdefault('setup', {}).pop('providersRequestedWorkspace', None)
             for session in self.service.state['sessions']:
@@ -1112,8 +1123,8 @@ class Management:
                         session['configurationRefresh']={'phase':'pending','revision':self.service.state['configurationRevision']}
                     refresh=self.service._claim_configuration_refresh(session)
                     if refresh:claimed.append(refresh)
-            if publish:self.service._publish_changes(sessions=changed, globals={'configurationRevision','draftDefaults','setup'})
-            else:self.service._publish_progress(session_ids=changed, record_only=True, global_keys={'configurationRevision','draftDefaults','setup'})
+            if publish:self.service._publish_changes(sessions=changed, globals={'configurationRevision','draftDefaults','setup','settings'})
+            else:self.service._publish_progress(session_ids=changed, record_only=True, global_keys={'configurationRevision','draftDefaults','setup','settings'})
         # Reservations are already in the final save snapshot, so another
         # request cannot admit input to an idle worker being retired.
         async def retire():

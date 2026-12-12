@@ -59,26 +59,28 @@ def guarded(media, monkeypatch, tmp_path):
         restore()
 
 
-async def test_saved_suggestion_read_is_disabled_deterministic_and_has_no_probes(guarded):
+async def test_saved_chat_helpers_read_is_disabled_deterministic_and_has_no_probes(guarded):
     from amplifier_web.setup import SetupManager
-    from amplifier_web.suggestion_provider import INSTRUCTION
-    first = await SetupManager.perform(None, 'providers.suggestionModels', {})
-    expected = {'suggestionModels': {
-        'enabled': False, 'provider': None, 'model': None, 'effort': None,
-        'prompt': INSTRUCTION, 'defaultPrompt': INSTRUCTION,
-        'revision': hashlib.sha256(b'inline-media-disabled-suggestions-v1').hexdigest(),
-        'takesEffect': 'next_request',
+    from amplifier_web.chat_helpers import DEFAULT_SUGGESTION_PROMPT
+    first = await SetupManager.perform(None, 'providers.chatHelpers', {})
+    expected = {'chatHelpers': {
+        'autoName': True, 'continuousRenaming': False, 'suggestedMessages': False,
+        'mode': 'auto', 'provider': None, 'model': None, 'effort': None,
+        'suggestionPrompt': None, 'defaultSuggestionPrompt': DEFAULT_SUGGESTION_PROMPT,
+        'resolved': {'provider': None, 'providerDisplayName': None, 'model': None,
+                     'effort': None, 'basis': 'unconfigured', 'configured': False},
+        'revision': hashlib.sha256(b'inline-media-disabled-chat-helpers-v1').hexdigest(),
     }, 'providers': []}
     assert first == expected
-    first['suggestionModels']['enabled'] = True
-    assert await SetupManager.perform(None, 'providers.suggestionModels', {}) == expected
+    first['chatHelpers']['suggestedMessages'] = True
+    assert await SetupManager.perform(None, 'providers.chatHelpers', {}) == expected
     assert await SetupManager.perform(None, 'providers.list', {}) == {'providers': []}
-    assert guarded.COUNTERS == {'intercept:providers.suggestionModels': 2, 'intercept:providers.list': 1}
+    assert guarded.COUNTERS == {'intercept:providers.chatHelpers': 2, 'intercept:providers.list': 1}
     assert guarded.ERRORS == []
 
 
 @pytest.mark.parametrize('action', [
-    'providers.test', 'providers.models', 'providers.discover', 'providers.configureSuggestions',
+    'providers.test', 'providers.models', 'providers.discover', 'providers.configureChatHelpers',
     'providers.unknown', 'session.suggestion.request',
 ])
 async def test_other_setup_actions_still_fail_and_are_recorded(guarded, action):

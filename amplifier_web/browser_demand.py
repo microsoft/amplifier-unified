@@ -139,7 +139,7 @@ def project(result):
         result["smartTools"]["subscriptions"] = [
             {key: value for key, value in row.items() if key not in {"arguments", "configuration", "account"}}
             for row in subscriptions]
-    catalog_settings = page in {'ai-connections', 'overview', 'providers', 'routing', 'voice', 'defaults', 'desktop', 'chat-input', 'suggestion-advanced'}
+    catalog_settings = page in {'ai-connections', 'overview', 'providers', 'routing', 'voice', 'defaults', 'desktop', 'chat-input', 'chat-helpers'}
     from .model_catalogs import project as project_models
     project_models(result, settings=catalog_settings, runtime=runtime)
     # Setup operation receipts, matrices and diagnostic metadata are page resources.

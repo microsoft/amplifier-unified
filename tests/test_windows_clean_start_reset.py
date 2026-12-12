@@ -365,7 +365,6 @@ async def _combined_seed(served):
     from amplifier_web.message_queue import enqueue
     enqueue(service, row, {'text': 'kept held input'}, 'synthetic-held-input', 'ui')
     row['queuedMessages']['status'] = 'held'
-    service.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=2)
     service.state['settings']['updates'].update(autoCheck=False, autoInstall=False, channel='recommended')
     service._save_changes(sessions={row['id']}, globals={'settings'})
     # Named protected files are synthetic stored inputs, not a Task Scheduler
@@ -467,8 +466,7 @@ def test_combined_reset_order_preservation_and_sqlite_reopen(combined_home, monk
 
     async def exercise():
         expected = {'preferredVoice': 'gpt-live-1', 'voiceName': 'marin',
-                    'voiceInterruptions': True, 'bundle': 'work',
-                    'suggestedMessages': False, 'suggestedMessagesRevision': 3}
+                    'voiceInterruptions': True, 'bundle': 'work'}
         async with _combined_service(combined_home) as (served, _client):
             service = served['service']
             seeded = await _combined_seed(served)

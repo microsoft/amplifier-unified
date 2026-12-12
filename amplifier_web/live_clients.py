@@ -34,7 +34,7 @@ async def client_context(request, handler):
             raise AppError("Attach a client owned by this device.", 403)
     from .prompt_suggestions import BROWSER
     from .auth import SESSION_COOKIE, valid_session
-    from .suggestion_settings import digest
+    from .chat_helpers import digest
     cookie = request.cookies.get(SESSION_COOKIE)
     browser = (not request.headers.get('Authorization') and cookie
                and valid_session(request.app, cookie))
