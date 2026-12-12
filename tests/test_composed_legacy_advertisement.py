@@ -36,7 +36,7 @@ def encoded(value):
 
 
 @pytest.fixture
-def composed(tmp_path, monkeypatch):
+def composed(tmp_path, monkeypatch, request):
     version, source, tag = '1.1.0', 'b' * 40, 'v1.1.0'
     targets = sorted(availability.TARGETS)
     root, old, current, dist = (tmp_path / name for name in ('source', 'old', 'current', 'evidence'))
@@ -128,7 +128,14 @@ def composed(tmp_path, monkeypatch):
             entries[target] = recipe_asset
         jobs.append({'id': 1000 + index, 'name': f'deliver ({target})', 'run_id': 200,
                      'head_sha': source, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success'})
+    if getattr(request, 'param', None) == 'large-plan':
+        verified = [{'artifact': row['origin']['artifact'], 'sequence': 5}
+                    for row in plan['targets'].values()] * 100
+        plan['publishedSequences'] = {'maximum': 5, 'recipeCount': len(verified),
+            'inventorySha256': delivery.digest(delivery.encoded(verified)), 'verified': verified}
     plan_raw = delivery.encoded(plan)
+    if getattr(request, 'param', None) == 'large-plan':
+        assert channels.MAX_METADATA < len(plan_raw) < delivery.MAX_PLAN_BYTES
     public[tag][delivery.PLAN] = plan_raw
     plan_sha = delivery.digest(plan_raw)
     for index, target in enumerate(targets):
@@ -280,6 +287,7 @@ def test_tooling_recovery_requires_the_exact_canonical_main_execution(composed, 
     assert not any(row[:3] == ('gh', 'release', 'upload') for row in c.calls)
 
 
+@pytest.mark.parametrize('composed', ['small-plan', 'large-plan'], indirect=True)
 def test_original_composed_native_results_publish_readiness_then_advertisements_and_reenter(composed):
     c = composed
     before = dict(c.public[c.tag])
