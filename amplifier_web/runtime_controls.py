@@ -499,6 +499,9 @@ class RuntimeControls:
         args = args or {}
         if not isinstance(args, dict):
             raise ValueError("Control arguments must be an object")
+        if operation == 'sandbox.step':
+            from .sandbox_intelligence import model_step
+            return await model_step(self, args)
         if operation.startswith("execution."):
             owner = self.coordinator.get_capability("web.execution.suspension")
             if owner is None:

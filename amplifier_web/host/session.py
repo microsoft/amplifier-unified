@@ -96,6 +96,23 @@ class _SelectedRequest:
     foreground: object = None
 
 
+def auxiliary_provider(coordinator):
+    """Use this chat's existing account, model, effort and ordinary usage observer."""
+    loop = coordinator.get('orchestrator')
+    providers = coordinator.get('providers') or {}
+    provider = getattr(loop, 'root_provider', None) or loop._select_provider(providers)
+    if isinstance(provider, SelectedProvider):
+        # Keep the chosen model/effort/account while constraining a larger
+        # conversation output override for this auxiliary request only.
+        provider = SelectedProvider(provider.original, {**provider.selection,
+            'max_output_tokens': min(provider.selection.get('max_output_tokens') or 4096, 4096)},
+            execution_adapter=provider.execution_adapter)
+    observe = coordinator.get_capability('web.provider_observe')
+    if observe:
+        provider = observe(provider)
+    return provider
+
+
 class SelectedProvider:
     """Root-only model preference; worker routing remains bundle-owned."""
     def __init__(self, provider, selection, execution_adapter=None):

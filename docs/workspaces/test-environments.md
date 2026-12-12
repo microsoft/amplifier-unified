@@ -15,9 +15,9 @@ qualified by this implementation.
 The same environment actions and resource ledger can use the included Sandbox
 Computer library or an explicitly configured managed installation. This provider
 is separate from Docker and Incus: existing resources retain their original
-instance, owner, baseline and configuration. It calls the installed public Python library in the existing
-isolated helper, not engine commands or MCP, and adds no manager, scheduler or
-registry. Passive setup/readiness reads do not initialize the library, probe an
+instance, owner, baseline and configuration. POSIX lifecycle operations and
+direct commands call the installed public Python library in an isolated helper.
+The adapter adds no manager, scheduler or registry. Passive setup/readiness reads do not initialize the library, probe an
 engine, prepare an image or create a guest.
 
 The application dependency lock and native runtime composition select and include
@@ -109,6 +109,21 @@ agent's configured guest identity is unchanged; no host shell or credentials are
 forwarded. Guest-file transfer, automatic output export and an embedded desktop
 are not provided by this slice.
 
+For a running, prepared offline Linux automation guest, an agent can instead
+give `execute` an `objective`, such as “Check that the example program prints
+hello.” This option uses the included library only. The guest stays offline.
+The chat's selected AI connection receives the objective and excerpts from
+guest commands and output. Normal model charges and activity reporting apply.
+Use direct `argv` when output should stay out of these model calls.
+
+The included task runner works on the existing environment thread. Its model
+callback uses the chat worker without tools. No credentials enter the guest or
+the task runner. The library checks the guest and its generation, records the
+task and runs up to three steps with at most three guest commands each.
+Completion includes a summary assessed by the model. A cancelled chat cannot
+turn a late model reply into new work. Previously admitted guest commands can
+still take effect. An uncertain command stops further execution in that guest.
+
 Creation retains a stable acquire operation and resource-derived owner. Later
 calls bind the same instance, baseline revision and generation. A duplicate
 request returns its saved receipt; interruption or command timeout remains
@@ -140,7 +155,7 @@ The user interface and agents call the same host actions:
 | `workspace.environments.setup.cleanup` | Remove only verified disposable resources from interrupted setup. |
 | `workspace.environments.read` | Workspace and root conversation identity; bounded resources, availability, source location, current observation and retained results. |
 | `workspace.environments.start` | Resource preset and optional trusted relative `composeFile`, `offline` and `preserveSource` choices plus stable `requestId`; immutable source snapshot and one owned environment. |
-| `workspace.environments.execute` | Resource identity, exact revision, stable request identity and command; bounded stdout, stderr, exit code and truncation flags. |
+| `workspace.environments.execute` | Resource identity, exact revision, stable request identity and one of `command`, `argv` or `objective`. Commands return bounded output and exit details. Tasks return their identifier, outcome and counts, plus a summary on completion. |
 | `workspace.environments.stop` | Resource identity, exact revision and stable request identity; observed stopping outcome with data retained. |
 | `workspace.environments.exportArtifacts` | The same ownership and revision checks; a bounded verified `/artifacts` archive from a stopped environment, without executing commands, restarting or deleting it. |
 | `workspace.environments.finishCleanup` | Exact stopped owner and prior failed cleanup identity; bounded complete archive preservation and confirmed cleanup without replaying the test or original request. |

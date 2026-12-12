@@ -65,7 +65,16 @@ def definitions(schema, string):
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}},
             [*scope, 'id', 'expectedRevision'])),
         'workspace.environments.start': ('Create this task’s environment. Docker/Incus profiles copy the current Git working area; Sandbox uses its configured prepared baseline or disposable native Windows desktop without copying source or installing dependencies. No implicit host mounts or credentials. Keep requestId stable; unknown launches never replay.', schema({**request, 'profileId': {'enum': [*[item['id'] for item in profiles.catalog()], 'sandbox']}, **profiles.compose_fields(string)}, [*request, 'profileId'])),
-        'workspace.environments.execute': ('Run a command in this task’s environment, retaining bounded output. Use command for Docker/Incus or explicit argv for Sandbox’s existing guest agent. Sandbox does not copy source or install a guest agent. Keep requestId stable. Timeout means the command may still be running, not cancelled.', {**schema({**owned, 'command': {**string(16384), 'minLength': 1}, 'argv': {'type': 'array', 'items': string(8192), 'minItems': 1, 'maxItems': 128}, 'timeoutSeconds': {'type': 'integer', 'minimum': 1, 'maximum': profiles.MAX_SECONDS}}, list(owned)), 'oneOf': [{'required': ['command'], 'not': {'required': ['argv']}}, {'required': ['argv'], 'not': {'required': ['command']}}]}),
+        'workspace.environments.execute': (
+            'Run command for Docker/Incus or argv for a Sandbox guest. Alternatively, give an objective '
+            'for the included offline automation Sandbox. This uses the chat’s AI connection for up to '
+            'three model calls, sharing the objective and guest output excerpts. Completion is model-assessed. '
+            'Keep requestId stable. Timeout does not cancel a command.',
+            {**schema({**owned, 'command': {**string(16384), 'minLength': 1},
+                'argv': {'type': 'array', 'items': string(8192), 'minItems': 1, 'maxItems': 128},
+                'objective': {**string(16384), 'minLength': 1},
+                'timeoutSeconds': {'type': 'integer', 'minimum': 1, 'maximum': profiles.MAX_SECONDS}}, list(owned)),
+             'oneOf': [{'required': [key]} for key in ('command', 'argv', 'objective')]}),
         'workspace.environments.stop': ('Stop the selected environment. With workspace or app Full access, sessionId can identify the chat that created it. Keeps source, artifacts, containers and volumes; never implies removal.', schema(owned)),
         'workspace.environments.open': ('Open the exact task-owned native Windows desktop. Does not create, restart or resume a closed desktop.', schema(owned)),
         'workspace.environments.remove': ('Remove the selected stopped environment, including one created by another chat under workspace or app Full access. Docker/Incus preserve their selected evidence and source. Sandbox deletes its stopped guest disk; a native Windows desktop instead closes and discards its current contents. No guest files are exported; retained command output and receipts remain. Unknown teardown never replays.', schema({**owned, 'retentionMode': {'enum': ['files', 'full']}}, list(owned))),
@@ -1668,11 +1677,13 @@ async def dispatch(app, action, args, origin, caller, authority):
                 if native:
                     raise AppError('This disposable desktop can be opened, inspected, or closed and discarded. It cannot retain a stopped session or run guest commands.', 409)
                 raise AppError('This Sandbox supports creation, inspection, guest commands, normal stop and removal. Guest-file export is not yet available.', 409)
-            if operation == 'execute' and ('argv' not in args or args.get('timeoutSeconds', 60) > 60):
+            if operation == 'execute' and 'objective' in args:
+                sandbox_provider.require_task(config, args)
+            elif operation == 'execute' and ('argv' not in args or args.get('timeoutSeconds', 60) > 60):
                 raise AppError('Use explicit guest argv and a timeout of at most 60 seconds for Sandbox.', 409)
         elif operation == 'open':
             raise AppError('Open desktop is available only for native Windows desktops.', 409)
-        elif operation == 'execute' and 'argv' in args:
+        elif operation == 'execute' and ('argv' in args or 'objective' in args):
             raise AppError('Use command for this Docker or Incus environment.', 409)
         if action.endswith('.remove') and args.get('retentionMode') == 'full' and config.get('backend', 'docker') != 'incus':
             raise AppError('Full environment retention is available only for this environment’s original Incus backend.', 409)
@@ -1719,7 +1730,18 @@ async def dispatch(app, action, args, origin, caller, authority):
         except BaseException:
             app.operations.requests.finish(request, 'failed', message='Admission did not complete; no backend command was started.')
             raise
-        if action.endswith('.reconcile') and not sandbox:
+        if sandbox and operation == 'execute' and 'objective' in args:
+            async def complete(prompt, schema):
+                # Keep the same execution owner and authority through the model wait.
+                # In particular a cancelled turn cannot submit the resulting commands.
+                answer = await app.runtime.control(sid, 'sandbox.step',
+                    {'prompt': prompt, 'schema': schema}, guard=guard)
+                await locked_guard()
+                return answer
+            result = await app.worktrees.finish_thread(sandbox_provider.effect, app, row, operation,
+                args, config, request, admit, complete=lambda prompt, schema:
+                    asyncio.run_coroutine_threadsafe(complete(prompt, schema), loop))
+        elif action.endswith('.reconcile') and not sandbox:
             result = await app.worktrees.finish_thread(recovery.reconcile, app, row, args, config, request, admit)
         else:
             result = await app.worktrees.finish_thread(effect, app, row, action.rsplit('.', 1)[1], args, config, request, admit, policy_admit)

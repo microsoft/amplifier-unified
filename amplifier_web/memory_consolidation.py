@@ -236,20 +236,8 @@ async def generate(controls, args):
     prompt = args.get('prompt')
     if not isinstance(prompt, str) or len(prompt) > 31000:
         raise ValueError('Invalid bounded memory prompt')
-    coordinator = controls.coordinator
-    loop = coordinator.get('orchestrator')
-    providers = coordinator.get('providers') or {}
-    provider = getattr(loop, 'root_provider', None) or loop._select_provider(providers)
-    from .host.session import SelectedProvider
-    if isinstance(provider, SelectedProvider):
-        # Keep the chosen model/effort/account while constraining a larger
-        # conversation output override for this auxiliary request only.
-        provider = SelectedProvider(provider.original, {**provider.selection,
-            'max_output_tokens': min(provider.selection.get('max_output_tokens') or 4096, 4096)},
-            execution_adapter=provider.execution_adapter)
-    observe = coordinator.get_capability('web.provider_observe')
-    if observe:
-        provider = observe(provider)
+    from .host.session import auxiliary_provider
+    provider = auxiliary_provider(controls.coordinator)
     request = ChatRequest(messages=[Message(role='user', content=prompt)], tools=[],
                           max_output_tokens=4096, timeout=60)
     token = CALL_PURPOSE.set({'label': 'Memory consolidation', 'lifecycle': 'background'})

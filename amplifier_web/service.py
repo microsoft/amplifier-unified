@@ -2168,6 +2168,8 @@ class AppService:
             raise AppError('Use the shared schedule actions; direct scheduled input admission is internal.', 403)
         if action == 'runtime.control' and args.get('operation', '').startswith(('configuration.operation.', 'configuration.effect.')):
             raise AppError('Use the operation-bound configuration recovery actions.', 403)
+        if action == 'runtime.control' and args.get('operation') == 'sandbox.step':
+            raise AppError('Use a task in this chat’s Sandbox.', 403)
         if action == 'runtime.control' and args.get('operation', '').startswith('memory.'):
             raise AppError('Use the shared memory controls; model consolidation is internal.', 403)
         if action == 'runtime.control' and args.get('operation', '').startswith('execution.'):
