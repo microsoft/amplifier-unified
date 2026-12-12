@@ -14,6 +14,7 @@ import pytest
 
 from amplifier_web import consumer_updates, execution_suspension, update_sequence, updates
 from amplifier_web.host import config as configuration
+from amplifier_web.host.config import read_config
 from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
 from test_consumer_composition import downloaded_delivery, staged_rows
 from test_consumer_updates import fake_runner
@@ -55,6 +56,22 @@ async def channel(tmp_path, monkeypatch):
 
 def unchanged(channel):
     assert all(path.read_bytes() == content for path, content in channel.before.items())
+
+
+async def test_packaged_content_uses_base_registry_with_old_generation_retained(channel, monkeypatch):
+    monkeypatch.setattr(configuration, 'read_config', read_config)
+    monkeypatch.delenv('AMPLIFIER_UNIFIED_RELEASE', raising=False)
+    home = channel.home
+    assert read_config(home, home=home).registry_home == home / 'updates/releases' / channel.old / 'foundation'
+
+    async def capture(runtime, config, *args, **kwargs):
+        return config.registry_home
+
+    monkeypatch.setattr('amplifier_web.consumer_runtime.qualify_content', capture)
+    registry = await asyncio.to_thread(RuntimeManager()._consumer_content, channel.runtime, home,
+                                       {'id': 'chat', 'workspace': home}, check_cancelled=lambda: None)
+    assert registry == home / 'foundation'
+    unchanged(channel)
 
 
 @pytest.mark.parametrize('action', ['providers.models', 'providers.testMessage', 'providers.schema'])
