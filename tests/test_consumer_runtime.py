@@ -939,3 +939,47 @@ def test_native_provider_witness_requires_mounted_selected_implementation(tmp_pa
         assert result["providerSourceRevision"] == source["revision"]
         assert result["providerWheelSha256"] == package["wheel_sha256"]
         assert result["importedBytesVerified"] is False
+
+
+def test_admit_ignores_generated_pycache_but_rejects_orphan_pyc(tmp_path):
+    import py_compile
+    from amplifier_foundation.sources.policy import SourceResolutionDenied
+
+    payload, uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    module = payload / runtime.sources[0]["root"] / "packaged_example/__init__.py"
+    cache = module.parent / "__pycache__/__init__.cpython-313.pyc"
+    cache.parent.mkdir(exist_ok=True)
+    py_compile.compile(str(module), cfile=str(cache), doraise=True)
+
+    assert runtime.admit(uri, base_path=tmp_path).active_path == payload / runtime.sources[0]["root"]
+
+    orphan = module.parent / "__pycache__/orphan.cpython-313.pyc"
+    orphan.write_bytes(b"orphan")
+    with pytest.raises(SourceResolutionDenied, match="orphan.cpython-313.pyc"):
+        runtime.admit(uri, base_path=tmp_path)
+
+
+def test_source_scope_skips_full_bundle_rehash_but_verifies_manifest_and_sources(tmp_path, monkeypatch):
+    from amplifier_web import consumer_bundles
+
+    payload, uri = bundle(tmp_path)
+    digest = manifest_digest(payload)
+    runtime = load_runtime(payload, expected_sha256=digest)
+    for key, value in runtime.environment().items():
+        monkeypatch.setenv(key, value)
+
+    monkeypatch.setattr(
+        consumer_bundles,
+        "_verify_members",
+        lambda *a, **k: pytest.fail("source_scope must not re-hash the entire bundle on worker startup"),
+    )
+    with source_scope() as scoped:
+        assert scoped is not None
+        assert scoped.sha256 == digest
+        assert scoped.admit(uri, base_path=tmp_path).active_path == payload / runtime.sources[0]["root"]
+
+    (payload / "runtime/sources.json").write_text('{"schema_version": 1, "sources": []}')
+    with pytest.raises(ValueError, match="differs from its release inventory"):
+        with source_scope():
+            pytest.fail("Tampered runtime/sources.json entered worker")
