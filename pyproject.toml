@@ -150,7 +150,7 @@ dev = [
     "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8dd863ef73b1687717c8e0bd69e66a3acb40982a#subdirectory=modules/context-managed",
     "amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main",
     # Subscription handoff requires a confirmed response from this adapter.
-    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b",
+    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@285efc6d80af441db4f4b62bb03a05b8ff57881b",
     # Accepted cold-budget behavior and optional suggestion-model recommendations.
     "amplifier-module-provider-anthropic @ git+https://github.com/microsoft/amplifier-module-provider-anthropic@da3497908b220548550e8006696c3b64506b2977",
     # Same real QuickJS dispatcher used by the maintained native-check workflow.

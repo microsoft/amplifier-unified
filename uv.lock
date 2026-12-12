@@ -315,7 +315,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-provider-azure-openai"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-azure-openai?rev=main#dc47ad450da8395daf8a7909fb43c0db24ac7740" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-azure-openai?rev=main#f645a11dbe436b525dc260f14c9e7a6cbc524dc0" }
 dependencies = [
     { name = "azure-identity" },
     { name = "openai" },
@@ -347,7 +347,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-provider-openai"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#59ac059279788569160b6ef0972e54cd385c0b4a" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#657d3af695dd4870c0638413549bb73c241ff894" }
 dependencies = [
     { name = "httpx" },
     { name = "openai" },
@@ -365,7 +365,7 @@ native = [
 [[package]]
 name = "amplifier-module-provider-openai-chatgpt"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b#fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=285efc6d80af441db4f4b62bb03a05b8ff57881b#285efc6d80af441db4f4b62bb03a05b8ff57881b" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "filelock" },
@@ -626,7 +626,7 @@ dev = [
     { name = "amplifier-module-loop-live", git = "https://github.com/microsoft/amplifier-module-loop-live?rev=f4667005efb8a647c2e2de1dcc7e482f6af0d8fd" },
     { name = "amplifier-module-provider-anthropic", git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=da3497908b220548550e8006696c3b64506b2977" },
     { name = "amplifier-module-provider-openai", extras = ["native"], git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
-    { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=fdd6c1c8c186b2e9d655e327ec5f7d0e67ec0b2b" },
+    { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=285efc6d80af441db4f4b62bb03a05b8ff57881b" },
     { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=515599f0d0763a946aa96ed1d0110db723f5c386" },
     { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=de0953663b1f467f6a53eb209e7c282cd11fed59" },
     { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=f267548ccd1b38a236a46afb96252bb6dd474dcd" },
