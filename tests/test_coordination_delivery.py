@@ -169,6 +169,45 @@ def available_requirements():
             'coverage': {'complete': True, 'supportedInputIds': ['input-1'], 'unsupportedInputs': []}}
 
 
+@pytest.mark.parametrize('available', [False, True])
+async def test_observation_omits_permission_label_but_retains_private_proof(available):
+    from amplifier_web.request_refit import RequestFitChanged
+
+    required = available_requirements() if available else unavailable_requirements()
+    current = {'available': True, 'discovery': empty_discovery(), 'required': required}
+    before = copy.deepcopy(current)
+    revalidation = {'current': True, 'effectAuthorized': False, 'required': required}
+    calls = []
+    async def bridge(operation, args):
+        calls.append(operation)
+        if operation == 'coordination.current':
+            return {'work': current}
+        assert operation == 'work.invocation.revalidate'
+        return revalidation
+
+    delivery = CoordinationDelivery(Previous(), bridge)
+    prepared = await delivery.prepare(request(), None)
+    shown = observation(prepared)['work']['required']
+    assert 'effectAuthorized' not in shown
+    assert shown == {key: value for key, value in required.items()
+                     if key != 'effectAuthorized'}
+    assert current == before
+    binding = delivery.work_request(prepared)
+    assert binding['required'] == required
+    assert binding['required'] is not required
+    assert binding['required']['effectAuthorized'] is False
+    assert calls == ['coordination.current']
+    if available:
+        await delivery.revalidate_work(binding)
+        # Presentation changes must not weaken the existing producer check.
+        revalidation['effectAuthorized'] = True
+        with pytest.raises(RequestFitChanged):
+            await delivery.revalidate_work(binding)
+    else:
+        assert shown['status'] == 'unavailable'
+        assert shown['reason'] and shown['coverage']['complete'] is False
+
+
 @pytest.mark.parametrize('count', [0, 20, 21, 1000])
 async def test_registered_work_context_pages_cover_the_set_without_hydration(
         app, monkeypatch, count):
@@ -197,7 +236,7 @@ async def test_registered_work_context_pages_cover_the_set_without_hydration(
         # These ordinary fixture inputs have no typed commissioning association.
         # Even zero discovered work cannot assert complete invocation coverage.
         assert work['required']['status'] == 'unavailable'
-        assert work['required']['effectAuthorized'] is False
+        assert 'effectAuthorized' not in work['required']
         assert work['required']['coverage']['complete'] is False
         page = work['discovery']
         assert calls == ['coordination.current']  # One request-boundary observation.
@@ -278,7 +317,7 @@ async def test_missing_work_projection_is_not_an_empty_complete_set(work):
     assert projected['available'] is False
     assert projected['required']['status'] == 'unavailable'
     assert projected['required']['coverage']['complete'] is False
-    assert projected['required']['effectAuthorized'] is False
+    assert 'effectAuthorized' not in projected['required']
     assert projected['discovery'].get('total') is None
 
 
@@ -296,7 +335,7 @@ async def test_unbounded_or_body_bearing_work_projection_fails_closed():
     projected = observation(prepared)['work']
     assert projected['available'] is False
     assert projected['required']['status'] == 'unavailable'
-    assert projected['required']['effectAuthorized'] is False
+    assert 'effectAuthorized' not in projected['required']
     assert projected['discovery'].get('total') is None  # Failed projection is not trusted.
 
 
@@ -322,7 +361,7 @@ async def test_work_projection_rejects_invalid_semantics_even_below_byte_limit(c
     result = observation(value)['work']
     assert result['available'] is False
     assert result['required']['coverage']['complete'] is False
-    assert result['required']['effectAuthorized'] is False
+    assert 'effectAuthorized' not in result['required']
     assert 'SOURCE_BODY_SHOULD_NOT_BE_IN_PREFIX' not in value.model_dump_json()
 
 
@@ -359,7 +398,7 @@ async def test_work_dto_shape_and_read_handles_are_required_below_byte_bound(cha
     result = observation(prepared)['work']
     assert result['available'] is False
     assert result['required']['coverage']['complete'] is False
-    assert result['required']['effectAuthorized'] is False
+    assert 'effectAuthorized' not in result['required']
     assert 'HIDDEN_SOURCE_BODY' not in prepared.model_dump_json()
 
 

@@ -341,7 +341,11 @@ async def test_agent_and_ui_share_durable_explorer_controls_and_selection_scope(
     overview = await app.app_bridge('get_state', {}, first_chat)
     assert overview['workspaceExplorer']['path'] == str(tmp_path / 'other')
     assert overview['workspaceExplorer']['rows'][0]['path'] == str(second)
-    assert 'navWorkspacePath' in overview['_stateAccess']['history']
+    assert {'name': 'workspaceExplorer', 'path': '/workspaceExplorer'} in overview['_stateAccess']['sections']
+    page = await app.app_bridge('get_state', {'path': '/workspaceExplorer/path',
+        'revision': overview['revision']}, first_chat)
+    assert page['value'] == str(tmp_path / 'other')
+    assert page['revision'] == overview['revision']
     actions = await app.app_bridge('list_actions', {'prefix': 'view.'}, first_chat)
     assert 'navWorkspacePage' in actions['items'][0]['description']
     with pytest.raises(AppError):

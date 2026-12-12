@@ -140,8 +140,8 @@ dev = [
     # Offline native-input fixtures use the real loop/context, not a fake mount.
     # Accepted native continuation owner; Core stays on its published wheel.
     "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@f4667005efb8a647c2e2de1dcc7e482f6af0d8fd",
-    # Real finite/resumed/persistent custody checks use the selected Foundation tool.
-    "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@de0953663b1f467f6a53eb209e7c282cd11fed59#subdirectory=modules/tool-delegate",
+    # Candidate context projection / custody join; merge holds on Foundation #508.
+    "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@140afbfeea6b06c71bddb8235cb329dc13e52112#subdirectory=modules/tool-delegate",
     # Match context-managed's authored source; uv.lock records the exact test
     # revision without imposing a resolver-global runtime source override.
     "amplifier-module-context-simple @ git+https://github.com/microsoft/amplifier-module-context-simple@main",
