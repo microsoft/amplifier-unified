@@ -96,17 +96,11 @@ try{
  await expect(inspector).toContainText('This call’s request recording isn’t available here.');
  await expect(inspector).toContainText('Recording settings save automatically');
  assert.ok(!(await inspector.innerText()).includes('Save capture settings'));
- const savedParent=page.locator('.a-work-group').filter({has:page.locator(':scope > button', {hasText:'Saved work pages'})});
+ const savedParent=page.locator('.a-work-group').filter({has:page.locator(':scope > button', {hasText:'Recorded activity'})});
  const savedToggle=savedParent.locator(':scope > button');
- // The cursor can first return earlier resident groups before the older
- // event-log page. Advance while an earlier cursor is actually available.
- const earlier=page.getByRole('button',{name:'Load earlier conversation',exact:true});
- for(let count=0;count<8&&!await savedToggle.isVisible()&&await earlier.isVisible();count++){
-  await Promise.all([page.waitForResponse(response=>{const url=new URL(response.url());return url.pathname==='/api/conversation/detail'&&url.searchParams.has('before')}),earlier.click()]);
-  await expect(page.getByRole('button',{name:/Loading earlier conversation/})).toHaveCount(0);
- }
- await expect(savedToggle).toBeVisible();
- if(await savedToggle.getAttribute('aria-expanded')==='true')await savedToggle.click();
+ // Diagnostic event pages are opened explicitly from the selected model call,
+ // never fetched as a side effect of ordinary message scrolling. The original
+ // two-page assertions remain: the link must reach the retained recordings.
  await expect(page.locator('[data-group-id^="event-window:"]')).toHaveCount(0);
  await inspector.getByRole('button',{name:'Show saved recordings',exact:true}).click();
  await expect(savedToggle).toHaveAttribute('aria-expanded','true');

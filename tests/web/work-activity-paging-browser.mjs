@@ -1,3 +1,4 @@
+import {scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {fixturePython} from './fixture-python.mjs';
 // Production host and UI, synthetic retained deliveries; no provider work.
 import {spawn} from 'node:child_process';
@@ -35,8 +36,10 @@ try{
  await expect(work.locator('[data-node-id="latest-model"]')).toBeVisible();
  await page.reload();
  await expect(work).toBeVisible();
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).evaluate(el=>el.click());
- await expect(page.getByRole('button',{name:'Loading earlier conversation…',exact:true})).toHaveCount(0);
+ const earlier=page.waitForResponse(response=>{const url=new URL(response.url());return url.pathname==='/api/conversation/detail'&&url.searchParams.get('part')==='messages'&&url.searchParams.has('before')});
+ await scrollEarlierConversation(page);
+ assert.equal((await earlier).status(),200);
+ await expect(page.locator('.a-messages')).toHaveAttribute('aria-busy','false');
  await expect(work).toBeVisible();
  await expect(page.locator('.a-messages')).not.toContainText('16666m');
  assert.deepEqual(errors,[]);
