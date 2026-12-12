@@ -8,11 +8,12 @@
 // LAYOUT_PASS2_CHECKPOINTS=W03.tool-bodies.*,C02.details.reference.390 is NOT a regex:
 // only a final "*" is supported. Use exact IDs or prefixes ending "*".
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename,access} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
 import {chromium,expect} from '@playwright/test';
 import {ownFixture,finishFixture} from './fixture-lifecycle.mjs';
 import {showFixtureConversation,openChatAdvancedPage} from './browser-chat-pages.mjs';
@@ -478,10 +479,11 @@ async function verifyServed(){
  for(const asset of paths){
   const url=new URL(asset,current.base);assert.equal(url.origin,current.base);
   const relative=url.pathname==='/'?'index.html':decodeURIComponent(url.pathname).replace(/^\/(?:static\/)?/,'');
-  const expected=provenance.staticSha256[relative];assert.ok(expected,'No wheel static identity for '+relative);
+  const wheelExpected=provenance.staticSha256[relative];assert.ok(wheelExpected,'No wheel static identity for '+relative);
+  const expected=relative==='index.html'?current.indexIdentity.servedSha256:wheelExpected;
   const response=await context.request.get(url.href);assert.equal(response.status(),200);
   const observed=sha(await response.body());assert.equal(observed,expected,'Served bytes/wheel '+relative);
-  joins.push({path:url.pathname,installedStatic:relative,wheelPath:'amplifier_web/static/'+relative,expected,observed});
+  joins.push({path:url.pathname,installedStatic:relative,wheelPath:'amplifier_web/static/'+relative,wheelExpected,expected,observed});
  }
  assert.ok(joins.some(row=>row.path.endsWith('.js')));assert.ok(joins.some(row=>row.path.endsWith('.css')));
  await Promise.all(current.assetReadsPending);
@@ -490,7 +492,7 @@ async function verifyServed(){
   assert.ok(current.browserAssetReads.some(row=>row.path.endsWith(extension)&&row.matches),
    'Observe a browser-loaded '+extension+' response, not only a fresh APIRequestContext fetch');
  return {provenanceFile:current.provenanceFile,packageRoot:provenance.packageRoot,
-  wheelSha256:provenance.wheelSha256,wheelJoin:provenance.wheelJoin,served:joins,
+  wheelSha256:provenance.wheelSha256,wheelJoin:provenance.wheelJoin,indexIdentity:current.indexIdentity,served:joins,
   browserSelected:current.browserAssetReads.slice()};
 }
 function syntheticHierarchy(sid){
@@ -1246,18 +1248,30 @@ try{
    const token=name==='detail'?'fixture-detail-token':'fixture-browser-control-token';
    phase.context=await browser.newContext({viewport:{width:1440,height:1080},reducedMotion:'reduce',
     extraHTTPHeaders:{Authorization:'Bearer '+token},serviceWorkers:'allow'});
+   const stateResponse=await phase.context.request.get(phase.base+'/api/state');
+   assert.equal(stateResponse.status(),200);
+   const branding=(await stateResponse.json()).instanceBranding;
+   assert.ok(branding?.name&&branding?.revision,'Fixture listener branding snapshot');
+   const render=promisify(execFile)(process.env.AMPLIFIER_TEST_PYTHON,[
+    '-I','-B',join(root,'tests/fixtures/layout_pass2_work_server.py'),'--branded-index',
+   ],{env:{...process.env,PYTHONPATH:'',PYTHONHOME:'',PYTHONDONTWRITEBYTECODE:'1'},timeout:60000});
+   render.child.stdin.end(JSON.stringify(branding));
+   phase.indexIdentity=JSON.parse((await render).stdout);
+   assert.equal(phase.indexIdentity.rawSha256,phase.provenance.staticSha256['index.html']);
+   assert.deepEqual(phase.indexIdentity.branding,branding);
    await fenceLayoutServiceWorkers(phase.context);
    phase.context.setDefaultTimeout(8000);
    phase.context.on('response',response=>{
     const url=new URL(response.url());
     if(url.origin!==phase.base||!['document','script','stylesheet'].includes(response.request().resourceType()))return;
     const relative=url.pathname==='/'?'index.html':decodeURIComponent(url.pathname).replace(/^\/(?:static\/)?/,'');
-    const expected=phase.provenance.staticSha256[relative];
-    if(!expected)return; // API/sandbox documents have their own renderer boundary.
+    const wheelExpected=phase.provenance.staticSha256[relative];
+    if(!wheelExpected)return; // API/sandbox documents have their own renderer boundary.
+    const expected=relative==='index.html'?phase.indexIdentity.servedSha256:wheelExpected;
     const pending=(async()=>{
      const observed=sha(await response.body());
      const row={path:url.pathname,status:response.status(),wheelPath:'amplifier_web/static/'+relative,
-      expected,observed,matches:observed===expected};
+      wheelExpected,expected,observed,matches:observed===expected};
      phase.browserAssetReads.push(row);
      if(!row.matches||row.status!==200)phase.assetReadErrors.push(row);
     })().catch(error=>phase.assetReadErrors.push({path:url.pathname,error:errorRecord(error)}));
