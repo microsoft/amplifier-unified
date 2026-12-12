@@ -265,10 +265,27 @@ def test_token_pr_policy_refusal_keeps_original_branch_and_asks_no_new_token(can
     chosen = prepare(candidate)
     _, output, event, env, api = candidate
     api.refuse_pr = True
-    with pytest.raises(ValueError, match='administrator.*allow Actions'):
+    env['GITHUB_STEP_SUMMARY'] = str(output / 'summary.md')
+    with pytest.raises(ValueError, match='PR creation was not confirmed'):
         request.request(clean_writer(candidate), output, event, env, api, sleep=lambda _: None)
-    assert git(api.origin, 'rev-parse', chosen['branch'])
+    head = git(api.origin, 'rev-parse', chosen['branch'])
     assert not api.runs
+    failure = json.loads((output / 'pr-creation-failure.json').read_text())
+    assert failure['head'] == head and failure['branch'] == chosen['branch']
+    assert failure['error'] == 'GitHub refused'
+    summary = (output / 'summary.md').read_text()
+    assert head in summary and failure['compareUrl'] in summary
+    assert 'Check for an existing PR' in summary and 'do not repeat preparation' in summary
+    assert request.pr_state({'body': (output / 'maintainer-pr-body.md').read_text()})['head'] == head
+
+
+def test_command_failure_keeps_only_closed_http_status(monkeypatch):
+    monkeypatch.setattr(request.subprocess, 'run', lambda *args, **kwargs:
+        subprocess.CompletedProcess(args, 1, b'private stdout', b'gh: private credential (HTTP 403)'))
+    with pytest.raises(ValueError) as error:
+        request.run('gh', 'api', 'repos/example/repo/pulls')
+    assert 'HTTP 403' in str(error.value)
+    assert 'private' not in str(error.value) and 'credential' not in str(error.value)
 
 
 def test_changed_prepared_patch_cannot_publish(candidate):

@@ -30,7 +30,11 @@ def run(*args, root=None, data=None, env=None):
     completed = subprocess.run(args, cwd=root, input=data, capture_output=True,
                                env=env, timeout=120)
     if completed.returncode:
-        raise ValueError(f'{args[0]} {args[1]} failed; inspect this request before retrying')
+        # Keep a closed status code for diagnosis, never arbitrary CLI output
+        # that could include credentials or request data.
+        status = re.search(rb'\(HTTP ([1-5][0-9]{2})\)', completed.stderr or b'')
+        detail = f' (HTTP {status[1].decode()})' if status else ''
+        raise ValueError(f'{args[0]} {args[1]} failed{detail}; inspect this request before retrying')
     return completed.stdout
 
 
@@ -271,14 +275,29 @@ def request(root, directory, event, env, api, *, sleep=time.sleep):
             return {'status': 'existing-closed-request', 'pr': pr['html_url'], 'head': head}
     else:
         require_available(api, chosen['branch'], chosen['version'])
+        body = pr_body(root, chosen, state)
+        (directory / 'maintainer-pr-body.md').write_text(body, encoding='utf-8')
         try:
             pr = api.call('pulls', method='POST', value={
                 'title': f"Release {chosen['version']}: {chosen['notes']['title']}",
-                'head': chosen['branch'], 'base': 'main', 'draft': True, 'body': pr_body(root, chosen, state)})
+                'head': chosen['branch'], 'base': 'main', 'draft': True, 'body': body})
         except ValueError as error:
-            raise ValueError(f"Branch {chosen['branch']} is preserved, but GitHub refused PR creation. A repository administrator "
-                             'must allow Actions to create pull requests, or a maintainer can open this '
-                             'branch in GitHub. No token or protection was changed.') from error
+            compare = f"https://github.com/{api.repository}/compare/main...{chosen['branch']}?expand=1"
+            write(directory / 'pr-creation-failure.json', {
+                'branch': chosen['branch'], 'head': head, 'compareUrl': compare, 'error': str(error)})
+            if env.get('GITHUB_STEP_SUMMARY'):
+                with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                    summary.write('## Prepared release branch retained\n\n'
+                        f'PR creation was not confirmed: {error}\n\n'
+                        'Check for an existing PR from this branch before creating one. '
+                        f'If none exists, [open the prepared branch in GitHub]({compare}) '
+                        'and use `maintainer-pr-body.md` from the request-result artifact. '
+                        'Its ordinary PR checks start normally; do not repeat preparation.\n\n'
+                        f'Exact prepared head: `{head}`. No token or protection was changed.\n')
+            raise ValueError(f"Branch {chosen['branch']} is preserved, but PR creation was not confirmed: {error}. "
+                             'Inspect the run summary and retained result before retrying. '
+                             'A policy refusal may require an administrator to allow Actions to create PRs; '
+                             'a maintainer can instead open the prepared branch. No token or protection was changed.') from error
     result = {'status': 'draft-pr-created', 'pr': pr['html_url'], 'number': pr['number'],
               'head': head, 'tree': prepared['tree'], 'version': chosen['version']}
     write(directory / 'request-result.json', result)
