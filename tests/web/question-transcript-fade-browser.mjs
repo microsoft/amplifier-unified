@@ -251,7 +251,7 @@ const inspect=async(pane,questionId)=>pane.evaluate((el,id)=>{
     activity:layout('[data-part="activity"]'),composer:layout('[data-part="composer"]'),
     editor:editor?{box:box(editor),textLength:(editor.value??editor.textContent??'').length}:null,
     primaryAction:primary?{action:primary.dataset.action,label:primary.getAttribute('aria-label'),disabled:primary.disabled}:null,
-    notice:layout('.a-question-notice'),latest:layout('.a-chat-jump'),
+    latest:layout('.a-chat-jump'),
    },
    scrollTop:el.scrollTop,
    scrollHeight:el.scrollHeight,
@@ -429,7 +429,7 @@ try{
   let previous=null;
   // sent[] is recorded before the fixture emits idle. Require the browser's
   // terminal state AND unmounted activity, then compare frame-separated layout
-  // samples (including composer, question notice and Latest) within the existing
+  // samples (including composer and the shared question/follow button) within the existing
   // expect.poll budget. Do not substitute a delay or relax the insertion checks.
   await expect.poll(async()=>{
    await settled();
@@ -517,11 +517,9 @@ try{
  assert.ok(Math.abs(anchorAfter.scrollTop-anchorBefore.scrollTop)<=1,'Question insertion does not change the reader scroll position');
  assert.ok(afterQuestion.geometry.remaining>1,'Question card contributes real overflow to the same pane');
 
- // Question cards are rows of the transcript, and the pinned notice with its
- // "Review questions" button no longer exists. Bring the card into view with
+ // Question cards are rows of the transcript. Bring the card into view with
  // the wheel, as a reader does, and press its own text: the question section
- // (tabindex=-1) then has the passive, non-visible focus that the notice's
- // button used to give it.
+ // (tabindex=-1) receives passive focus, distinct from keyboard focus.
  for(let index=0;index<24;index++){
   const current=await readState(created.id);
   if(current.geometry.question.top<current.geometry.pane.bottom-160)break;

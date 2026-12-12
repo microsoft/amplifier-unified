@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import './composer-test-helpers.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -128,7 +128,7 @@ try{
  // The client saves its reading position when the page goes away. A reload
  // before the rows are rendered saves a row that the reloaded recent window no
  // longer holds; the client then keeps that reading position and opens the
- // history around the row ("Return to latest") instead of the latest messages.
+ // scrollback around the row instead of the latest messages.
  // Reload only after the page shows the new window and has noted a row of it.
  await expect(row('scrollback-94')).toHaveCount(1);await expect(row('voice-stream-user')).toHaveCount(0);
  await page.waitForFunction(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))));
@@ -148,15 +148,15 @@ try{
  await expect(row('backend-result')).toBeFocused();
  await expect(first.locator('[data-message-id="backend-result"]')).toHaveCount(1);
  await expect(row('backend-result')).toBeInViewport();
- const latest=page.getByRole('button',{name:'Return to latest',exact:true});
+ const latest=page.getByRole('button',{name:'End & follow',exact:true});
  await expect(latest).toBeVisible();await latest.click();await workReady();
  await expect(latest).toHaveCount(0);
  await expect(composer).toHaveDraft(privateDraft);
  await expect(row('voice-user')).toHaveCount(0);
  for(let attempt=0;attempt<5&&await row('voice-user').count()===0;attempt++){
-  const older=page.getByRole('button',{name:'Load earlier conversation',exact:true});
+  const older=()=>scrollEarlierConversation(page);
   await expect(pane).toHaveAttribute('aria-busy','false');
-  await Promise.all([page.waitForResponse(response=>new URL(response.url()).pathname==='/api/conversation/detail'&&response.ok()),older.click()]);
+  await Promise.all([page.waitForResponse(response=>new URL(response.url()).pathname==='/api/conversation/detail'&&response.ok()),older()]);
   await expect(pane).toHaveAttribute('aria-busy','false');
  }
  await expect(row('voice-user')).toHaveCount(1);

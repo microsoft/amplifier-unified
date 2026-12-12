@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {readComposerDraft} from './composer-test-helpers.mjs';
 // Uses the real chat UI and isolated runtime. No model or existing user data.
 // Vite serves source directly, so this regression does not rebuild static assets.
@@ -187,12 +187,12 @@ try{
   await expect(pane).toHaveAttribute('aria-busy','false');
   await Promise.all([
    page.waitForResponse(response=>{const url=new URL(response.url());return url.pathname==='/api/conversation/detail'&&url.searchParams.get('part')==='messages'&&response.ok()}),
-   page.getByRole('button',{name:'Load earlier conversation',exact:true}).click(),
+   scrollEarlierConversation(page),
   ]);
   await expect(pane).toHaveAttribute('aria-busy','false');
  };
  await expect.poll(historyIds).toEqual(allHistoryIds.slice(-20));
- await expect.poll(()=>marks.evaluateAll(rows=>rows.map(row=>row.dataset.turnId))).toEqual(allHistoryIds.slice(-20).filter((_,index)=>index%2===0));
+ await expect.poll(()=>marks.evaluateAll(rows=>rows.map(row=>row.dataset.turnId))).toEqual(allHistoryIds.filter((_,index)=>index%2===0));
  await loadEarlier();
  await expect.poll(historyIds).toEqual(allHistoryIds);
  await expect(marks).toHaveCount(15);
@@ -595,7 +595,7 @@ try{
  // The bookmark check deliberately loaded a frozen older page. Visibility
  // alone must not abandon that reading window. Explicitly return to the live
  // recent page before exercising foreground rendering of a new reply.
- const latest=page.getByRole('button',{name:'Return to latest',exact:true});
+ const latest=page.getByRole('button',{name:'End & follow',exact:true});
  await expect(latest).toBeVisible();await latest.click();
  await expect(latest).toHaveCount(0);await workReady();
  assert.equal(await readComposerDraft(input),'Keep this draft while I check another chat');
