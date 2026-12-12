@@ -166,7 +166,7 @@ wheels = [
 [[package]]
 name = "amplifier-app-tui"
 version = "0.4.0rc2"
-source = { git = "https://github.com/microsoft/amplifier-app-tui?rev=main#96b3d13867581e1450ca6cc21eec2cfad2357657" }
+source = { git = "https://github.com/microsoft/amplifier-app-tui?rev=main#88734c7687d38f80cc191d5625039d8f1f09719c" }
 dependencies = [
     { name = "aiohttp" },
 ]
@@ -174,7 +174,7 @@ dependencies = [
 [[package]]
 name = "amplifier-bundle-context-intelligence"
 version = "0.2.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?rev=main#a80ce69d0e96e9a343501f238dcd867350dd9aa2" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?rev=main#e46c09fa262136f96e648a4aa905ad3afd62b7ac" }
 dependencies = [
     { name = "azure-identity" },
 ]
@@ -207,7 +207,7 @@ wheels = [
 [[package]]
 name = "amplifier-foundation"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#471378ae5c49fe67e2d7422456e656e9acd5f954" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?rev=main#de0953663b1f467f6a53eb209e7c282cd11fed59" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "filelock" },
@@ -242,12 +242,12 @@ dependencies = [
 [[package]]
 name = "amplifier-module-context-simple"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-context-simple?rev=main#550af35c5b8e7648c73a4c5be7c850affecc96ee" }
+source = { git = "https://github.com/microsoft/amplifier-module-context-simple?rev=main#67b3170c47e63f490f5524a2a0ebd500cfd3a73c" }
 
 [[package]]
 name = "amplifier-module-hook-context-intelligence"
 version = "0.1.3"
-source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Fhook-context-intelligence&rev=a80ce69d0e96e9a343501f238dcd867350dd9aa2#a80ce69d0e96e9a343501f238dcd867350dd9aa2" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Fhook-context-intelligence&rev=e46c09fa262136f96e648a4aa905ad3afd62b7ac#e46c09fa262136f96e648a4aa905ad3afd62b7ac" }
 dependencies = [
     { name = "amplifier-bundle-context-intelligence" },
     { name = "httpx" },
@@ -263,7 +263,7 @@ source = { git = "https://github.com/microsoft/amplifier-module-hooks-approval?r
 [[package]]
 name = "amplifier-module-hooks-candidate-guard"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-converge?subdirectory=modules%2Fhooks-candidate-guard&rev=da7dd8878c9e7b672e86151b32d59c0cce68bcb6#da7dd8878c9e7b672e86151b32d59c0cce68bcb6" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-converge?subdirectory=modules%2Fhooks-candidate-guard&rev=13211667dee78c3ab9e1ec20bb432dea49a24ba3#13211667dee78c3ab9e1ec20bb432dea49a24ba3" }
 dependencies = [
     { name = "amplifier-core" },
 ]
@@ -279,7 +279,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-hooks-routing"
 version = "0.1.1"
-source = { git = "https://github.com/microsoft/amplifier-bundle-routing-matrix?subdirectory=modules%2Fhooks-routing&rev=9d9d1cb17ac958a011c99b80096034663fd245b3#9d9d1cb17ac958a011c99b80096034663fd245b3" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-routing-matrix?subdirectory=modules%2Fhooks-routing&rev=2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd#2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd" }
 dependencies = [
     { name = "amplifier-foundation" },
     { name = "pyyaml" },
@@ -288,7 +288,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-hooks-session-naming"
 version = "0.2.0"
-source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#471378ae5c49fe67e2d7422456e656e9acd5f954" }
+source = { git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Fhooks-session-naming&rev=main#de0953663b1f467f6a53eb209e7c282cd11fed59" }
 
 [[package]]
 name = "amplifier-module-loop-live"
@@ -307,7 +307,7 @@ source = { git = "https://github.com/microsoft/amplifier-module-loop-streaming?r
 [[package]]
 name = "amplifier-module-provider-anthropic"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=da3497908b220548550e8006696c3b64506b2977#da3497908b220548550e8006696c3b64506b2977" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=9a165b8a0743daf2896f9190b7faadb75cae919e#9a165b8a0743daf2896f9190b7faadb75cae919e" }
 dependencies = [
     { name = "anthropic" },
 ]
@@ -347,7 +347,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-provider-openai"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#657d3af695dd4870c0638413549bb73c241ff894" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main#430122024e2219b15c67fddc371a859b5759c8ee" }
 dependencies = [
     { name = "httpx" },
     { name = "openai" },
@@ -365,7 +365,7 @@ native = [
 [[package]]
 name = "amplifier-module-provider-openai-chatgpt"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=285efc6d80af441db4f4b62bb03a05b8ff57881b#285efc6d80af441db4f4b62bb03a05b8ff57881b" }
+source = { git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=a37b1595de1270b786b560b97aa4108391469597#a37b1595de1270b786b560b97aa4108391469597" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "filelock" },
@@ -376,7 +376,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-apply-patch"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=515599f0d0763a946aa96ed1d0110db723f5c386#515599f0d0763a946aa96ed1d0110db723f5c386" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=874b09a4a30f22102cd4926cab10b681700c6a8d#874b09a4a30f22102cd4926cab10b681700c6a8d" }
 
 [[package]]
 name = "amplifier-module-tool-bash"
@@ -390,7 +390,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-context-intelligence-set-filters"
 version = "0.1.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-set-filters&rev=main#a80ce69d0e96e9a343501f238dcd867350dd9aa2" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-set-filters&rev=main#e46c09fa262136f96e648a4aa905ad3afd62b7ac" }
 dependencies = [
     { name = "amplifier-bundle-context-intelligence" },
 ]
@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-context-intelligence-transcript"
 version = "0.1.1"
-source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-transcript&rev=main#a80ce69d0e96e9a343501f238dcd867350dd9aa2" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-transcript&rev=main#e46c09fa262136f96e648a4aa905ad3afd62b7ac" }
 dependencies = [
     { name = "amplifier-bundle-context-intelligence" },
 ]
@@ -414,7 +414,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-exec"
 version = "0.1.1"
-source = { git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=f267548ccd1b38a236a46afb96252bb6dd474dcd#f267548ccd1b38a236a46afb96252bb6dd474dcd" }
+source = { git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=1a0400af942f4c0c7864b04697678a7375eee592#1a0400af942f4c0c7864b04697678a7375eee592" }
 dependencies = [
     { name = "amplifier-core" },
     { name = "quickjs-ng" },
@@ -442,7 +442,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-tool-mcp"
 version = "0.3.1"
-source = { git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=920afed54b9c2741736190f3fbd09007dba4f1f4#920afed54b9c2741736190f3fbd09007dba4f1f4" }
+source = { git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=e7da386fb2d632793e4f92614a40647f53aeb880#e7da386fb2d632793e4f92614a40647f53aeb880" }
 dependencies = [
     { name = "jsonschema" },
     { name = "mcp" },
@@ -588,7 +588,7 @@ requires-dist = [
     { name = "amplifier-module-provider-jev", marker = "extra == 'decisions-jev'", git = "https://github.com/microsoft/amplifier-module-provider-jev?rev=main" },
     { name = "amplifier-module-provider-local-decisions", marker = "extra == 'decisions-local'", git = "https://github.com/microsoft/amplifier-module-provider-local-decisions?rev=main" },
     { name = "amplifier-module-provider-openai", extras = ["decisions"], marker = "extra == 'decisions-openai'", git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
-    { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=920afed54b9c2741736190f3fbd09007dba4f1f4" },
+    { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=e7da386fb2d632793e4f92614a40647f53aeb880" },
     { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=509cabe8bd4aa6c54c54ca9d99e6b5ff79180632" },
     { name = "certifi", specifier = ">=2025.1.31" },
     { name = "cryptography", specifier = ">=44,<51" },
@@ -601,7 +601,7 @@ requires-dist = [
     { name = "python-pam", specifier = ">=2.0.2,<3" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },
     { name = "qrcode", specifier = ">=8.2,<9" },
-    { name = "sandbox-computer", git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=1d9cbaedbfb24d53da33a2b9e3eb1a766007c834" },
+    { name = "sandbox-computer", git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=279280d91075ab67be3d84ba220f606398e8c4d1" },
     { name = "six", specifier = ">=1.16,<2" },
     { name = "tinycss2", specifier = ">=1.4,<2" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
@@ -621,15 +621,15 @@ artifacts = [
 dev = [
     { name = "amplifier-module-context-managed", git = "https://github.com/microsoft/amplifier-bundle-context-managed?subdirectory=modules%2Fcontext-managed&rev=8dd863ef73b1687717c8e0bd69e66a3acb40982a" },
     { name = "amplifier-module-context-simple", git = "https://github.com/microsoft/amplifier-module-context-simple?rev=main" },
-    { name = "amplifier-module-hook-context-intelligence", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Fhook-context-intelligence&rev=a80ce69d0e96e9a343501f238dcd867350dd9aa2" },
-    { name = "amplifier-module-hooks-candidate-guard", git = "https://github.com/microsoft/amplifier-bundle-converge?subdirectory=modules%2Fhooks-candidate-guard&rev=da7dd8878c9e7b672e86151b32d59c0cce68bcb6" },
+    { name = "amplifier-module-hook-context-intelligence", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Fhook-context-intelligence&rev=e46c09fa262136f96e648a4aa905ad3afd62b7ac" },
+    { name = "amplifier-module-hooks-candidate-guard", git = "https://github.com/microsoft/amplifier-bundle-converge?subdirectory=modules%2Fhooks-candidate-guard&rev=13211667dee78c3ab9e1ec20bb432dea49a24ba3" },
     { name = "amplifier-module-loop-live", git = "https://github.com/microsoft/amplifier-module-loop-live?rev=f4667005efb8a647c2e2de1dcc7e482f6af0d8fd" },
-    { name = "amplifier-module-provider-anthropic", git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=da3497908b220548550e8006696c3b64506b2977" },
+    { name = "amplifier-module-provider-anthropic", git = "https://github.com/microsoft/amplifier-module-provider-anthropic?rev=9a165b8a0743daf2896f9190b7faadb75cae919e" },
     { name = "amplifier-module-provider-openai", extras = ["native"], git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
-    { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=285efc6d80af441db4f4b62bb03a05b8ff57881b" },
-    { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=515599f0d0763a946aa96ed1d0110db723f5c386" },
+    { name = "amplifier-module-provider-openai-chatgpt", git = "https://github.com/microsoft/amplifier-module-provider-openai-chatgpt?rev=a37b1595de1270b786b560b97aa4108391469597" },
+    { name = "amplifier-module-tool-apply-patch", git = "https://github.com/microsoft/amplifier-bundle-filesystem?subdirectory=modules%2Ftool-apply-patch&rev=874b09a4a30f22102cd4926cab10b681700c6a8d" },
     { name = "amplifier-module-tool-delegate", git = "https://github.com/microsoft/amplifier-foundation?subdirectory=modules%2Ftool-delegate&rev=de0953663b1f467f6a53eb209e7c282cd11fed59" },
-    { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=f267548ccd1b38a236a46afb96252bb6dd474dcd" },
+    { name = "amplifier-module-tool-exec", git = "https://github.com/microsoft/amplifier-module-tool-exec?rev=1a0400af942f4c0c7864b04697678a7375eee592" },
     { name = "amplifier-module-tool-filesystem", git = "https://github.com/microsoft/amplifier-module-tool-filesystem?rev=29ab75b32a5a7c066bb366f43d2c0353a87e814b" },
     { name = "amplifier-module-tool-image", git = "https://github.com/microsoft/amplifier-bundle-imagegen?subdirectory=modules%2Ftool-image&rev=8acd3773102b77378c0d46da53a901f8297a38fc" },
     { name = "hatchling", specifier = ">=1.27" },
@@ -640,7 +640,7 @@ dev = [
 work-media = [
     { name = "amplifier-module-hooks-approval", git = "https://github.com/microsoft/amplifier-module-hooks-approval?rev=c149f1e09757567d0dfc82a83bf21ac274a2061d" },
     { name = "amplifier-module-hooks-mode", git = "https://github.com/microsoft/amplifier-bundle-modes?subdirectory=modules%2Fhooks-mode&rev=a29ebceb72f02f4340290346d5a4fe0cf486dfec" },
-    { name = "amplifier-module-hooks-routing", git = "https://github.com/microsoft/amplifier-bundle-routing-matrix?subdirectory=modules%2Fhooks-routing&rev=9d9d1cb17ac958a011c99b80096034663fd245b3" },
+    { name = "amplifier-module-hooks-routing", git = "https://github.com/microsoft/amplifier-bundle-routing-matrix?subdirectory=modules%2Fhooks-routing&rev=2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd" },
     { name = "amplifier-module-tool-bash", git = "https://github.com/microsoft/amplifier-module-tool-bash?rev=3ca72d04386d2035a4a0f163f1421fa39be8e02e" },
     { name = "amplifier-module-tool-context-intelligence-set-filters", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-set-filters&rev=main" },
     { name = "amplifier-module-tool-context-intelligence-transcript", git = "https://github.com/microsoft/amplifier-bundle-context-intelligence?subdirectory=modules%2Ftool-context-intelligence-transcript&rev=main" },
@@ -2501,7 +2501,7 @@ wheels = [
 [[package]]
 name = "sandbox-computer"
 version = "0.21.0"
-source = { git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=1d9cbaedbfb24d53da33a2b9e3eb1a766007c834#1d9cbaedbfb24d53da33a2b9e3eb1a766007c834" }
+source = { git = "https://github.com/bkrabach/amplifier-smart-tool-sandbox?rev=279280d91075ab67be3d84ba220f606398e8c4d1#279280d91075ab67be3d84ba220f606398e8c4d1" }
 dependencies = [
     { name = "pydantic" },
     { name = "pyyaml" },

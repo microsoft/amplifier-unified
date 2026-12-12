@@ -26,14 +26,14 @@ dependencies = [
     "watchfiles>=1.1,<2",
     "mcp>=2.3,<3",
     # Accepted shared SDK transport and modern capability owner.
-    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@920afed54b9c2741736190f3fbd09007dba4f1f4",
+    "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@e7da386fb2d632793e4f92614a40647f53aeb880",
     # Shared manifest and skill-scope policy also run in the host bridge.
     "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@509cabe8bd4aa6c54c54ca9d99e6b5ff79180632#subdirectory=modules/tool-skills",
     "httpx>=0.28,<1",
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.
     # Sandbox instances keep their resource identity across app/tool updates.
-    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@1d9cbaedbfb24d53da33a2b9e3eb1a766007c834",
+    "sandbox-computer @ git+https://github.com/bkrabach/amplifier-smart-tool-sandbox@279280d91075ab67be3d84ba220f606398e8c4d1",
     "amplifier-bundle-context-intelligence[client] @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main",
 ]
 
@@ -150,19 +150,19 @@ dev = [
     "amplifier-module-context-managed @ git+https://github.com/microsoft/amplifier-bundle-context-managed@8dd863ef73b1687717c8e0bd69e66a3acb40982a#subdirectory=modules/context-managed",
     "amplifier-module-provider-openai[native] @ git+https://github.com/microsoft/amplifier-module-provider-openai@main",
     # Subscription handoff requires a confirmed response from this adapter.
-    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@285efc6d80af441db4f4b62bb03a05b8ff57881b",
+    "amplifier-module-provider-openai-chatgpt @ git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@a37b1595de1270b786b560b97aa4108391469597",
     # Accepted cold-budget behavior and optional suggestion-model recommendations.
-    "amplifier-module-provider-anthropic @ git+https://github.com/microsoft/amplifier-module-provider-anthropic@da3497908b220548550e8006696c3b64506b2977",
+    "amplifier-module-provider-anthropic @ git+https://github.com/microsoft/amplifier-module-provider-anthropic@9a165b8a0743daf2896f9190b7faadb75cae919e",
     # Same real QuickJS dispatcher used by the maintained native-check workflow.
-    "amplifier-module-tool-exec @ git+https://github.com/microsoft/amplifier-module-tool-exec@f267548ccd1b38a236a46afb96252bb6dd474dcd",
+    "amplifier-module-tool-exec @ git+https://github.com/microsoft/amplifier-module-tool-exec@1a0400af942f4c0c7864b04697678a7375eee592",
     # Ordinary-root switch fixtures retain the real local capture hook offline.
-    "amplifier-module-hook-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@a80ce69d0e96e9a343501f238dcd867350dd9aa2#subdirectory=modules/hook-context-intelligence",
+    "amplifier-module-hook-context-intelligence @ git+https://github.com/microsoft/amplifier-bundle-context-intelligence@e46c09fa262136f96e648a4aa905ad3afd62b7ac#subdirectory=modules/hook-context-intelligence",
     # Published session image staging, including qualified static GIF/WebP.
     "amplifier-module-tool-filesystem @ git+https://github.com/microsoft/amplifier-module-tool-filesystem@29ab75b32a5a7c066bb366f43d2c0353a87e814b",
     # File-policy checks must execute the real patch engines, not skip at import.
-    "amplifier-module-tool-apply-patch @ git+https://github.com/microsoft/amplifier-bundle-filesystem@515599f0d0763a946aa96ed1d0110db723f5c386#subdirectory=modules/tool-apply-patch",
+    "amplifier-module-tool-apply-patch @ git+https://github.com/microsoft/amplifier-bundle-filesystem@874b09a4a30f22102cd4926cab10b681700c6a8d#subdirectory=modules/tool-apply-patch",
     "amplifier-module-tool-image @ git+https://github.com/microsoft/amplifier-bundle-imagegen@8acd3773102b77378c0d46da53a901f8297a38fc#subdirectory=modules/tool-image",
-    "amplifier-module-hooks-candidate-guard @ git+https://github.com/microsoft/amplifier-bundle-converge@da7dd8878c9e7b672e86151b32d59c0cce68bcb6#subdirectory=modules/hooks-candidate-guard",
+    "amplifier-module-hooks-candidate-guard @ git+https://github.com/microsoft/amplifier-bundle-converge@13211667dee78c3ab9e1ec20bb432dea49a24ba3#subdirectory=modules/hooks-candidate-guard",
 ]
 work-media = [
     # Opt-in, offline ordinary-Work composition tests mount every declared
@@ -176,7 +176,7 @@ work-media = [
     "amplifier-module-tool-mode @ git+https://github.com/microsoft/amplifier-bundle-modes@a29ebceb72f02f4340290346d5a4fe0cf486dfec#subdirectory=modules/tool-mode",
     "amplifier-module-hooks-mode @ git+https://github.com/microsoft/amplifier-bundle-modes@a29ebceb72f02f4340290346d5a4fe0cf486dfec#subdirectory=modules/hooks-mode",
     "amplifier-module-hooks-approval @ git+https://github.com/microsoft/amplifier-module-hooks-approval@c149f1e09757567d0dfc82a83bf21ac274a2061d",
-    "amplifier-module-hooks-routing @ git+https://github.com/microsoft/amplifier-bundle-routing-matrix@9d9d1cb17ac958a011c99b80096034663fd245b3#subdirectory=modules/hooks-routing",
+    "amplifier-module-hooks-routing @ git+https://github.com/microsoft/amplifier-bundle-routing-matrix@2d25dd3ac991790f0ac912a0eb5e5c3e14bb0dcd#subdirectory=modules/hooks-routing",
 ]
 artifacts = ["python-docx>=1.1,<2", "python-pptx>=1,<2", "openpyxl>=3.1,<4", "reportlab>=4,<5", "pypdf>=6,<7", "Pillow>=13,<14"]
 
