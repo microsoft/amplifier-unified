@@ -1078,12 +1078,6 @@ class Worker:
         try:
             publish({"type": "runtime.progress", "phase": "bundle-preparation",
                 "detail": "Loading your bundle and app behaviors; downloading or installing modules as needed."})
-            # Load only app code, never the outer host's site-packages metadata.
-            if __package__:
-                from .runtime_bootstrap import bootstrap_app_package
-            else:
-                from runtime_bootstrap import bootstrap_app_package
-            bootstrap_app_package()
             from amplifier_web.host.config import app_home
             from amplifier_web.worker_diagnostics import StartupCapture, StartupTimings
             startup_timing = StartupTimings(started=started)
@@ -2181,6 +2175,14 @@ class Worker:
             self.shutdown.set()
 
     async def run(self):
+        # A retained runtime can contain an older installed app. Bind this
+        # worker's app code before packaged preparation imports consumer_runtime,
+        # without exposing the host's dependencies or distribution metadata.
+        if __package__:
+            from .runtime_bootstrap import bootstrap_app_package
+        else:
+            from runtime_bootstrap import bootstrap_app_package
+        bootstrap_app_package()
         if __package__:
             from .runtime_preparation import preparation_scope
         else:

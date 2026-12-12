@@ -3923,8 +3923,7 @@ class AppService:
                 # Ordinary input is conversation-addressed. Only explicit
                 # anchored callers consult the host's observed generation.
                 target_generation = (steering_target(session, args.get('expectedGenerationId'))
-                    if not session.get('externalAgent') and (args.get('expectedGenerationId') is not None
-                        or args.get('deliveryMode') == 'now') else None)
+                    if not session.get('externalAgent') and args.get('expectedGenerationId') is not None else None)
                 from .external_conversation import is_shared
                 shared_room = is_shared(session)
                 input_id = command_id or str(uuid.uuid4())
@@ -3993,7 +3992,10 @@ class AppService:
                 else:
                     if message.get('delivery', {}).get('status') not in {'unknown', 'failed', 'sending'}:
                         raise AppError('This message is not awaiting delivery recovery.', 409)
-                    if message is not latest_user_input(session):
+                    # A positively unaccepted input can be deliberately sent
+                    # now without changing later history. Uncertain delivery
+                    # still keeps its ordering/confirmation boundary.
+                    if message['delivery']['status'] != 'failed' and message is not latest_user_input(session):
                         raise AppError('Only the latest unconfirmed message can be resent. Review later messages first.', 409)
                     if session['status'] in {'working', 'starting', 'running', 'stopping'} or message.get('delivery', {}).get('status') == 'sending':
                         raise AppError('Wait for the current delivery or work to settle before resending.', 409)

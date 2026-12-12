@@ -1190,6 +1190,42 @@ async def test_retry_preserves_message_attachments_draft_and_identity(recovery):
     assert len(runtime.retries) == 1
 
 
+@pytest.mark.parametrize('later_delivery', ['failed', 'accepted'])
+async def test_retry_known_unaccepted_input_keeps_identity_after_later_messages(held_post, later_delivery):
+    app, runtime, _ = held_post
+    session = app._session()
+    await app.dispatch('attachment.add', {'sessionId': session['id'], 'name': 'reference.txt', 'base64': 'aGVsbG8='})
+    attachment = copy.deepcopy(app.clients.attachments(session)[0])
+    task = await start_post(app, runtime, 'original', 'failed', attachmentIds=[attachment['id']])
+    runtime.release['original'].set()
+    with pytest.raises(AppError) as failure:
+        await task
+    assert failure.value.code == 'worker_startup_failed'
+    original = session['messages'][-1]
+    assert original['delivery']['status'] == 'failed'
+    before = copy.deepcopy(original)
+    later = app._message(session, 'user', 'Later saved input', 'chat', inputId='later',
+                         delivery={'status': later_delivery})
+    later_before = copy.deepcopy(later)
+    app.state['view']['draft'] = 'Newer unsent draft'
+    replacement = app.runtime = RecoveryRuntime()
+    args = {'sessionId': session['id'], 'inputId': 'original'}
+    result = await app.dispatch('conversation.retry', args, command_id='explicit-retry')
+    assert result['result'] == {'delivery': 'accepted', 'resent': True}
+    assert replacement.sent == [(session['id'], 'original', 'original')]
+    assert original['delivery']['status'] == 'accepted'
+    assert {key: original[key] for key in ('id', 'inputId', 'text', 'attachments')} == {
+        key: before[key] for key in ('id', 'inputId', 'text', 'attachments')}
+    assert [row['inputId'] for row in session['messages'] if row.get('role') == 'user'] == ['original', 'later']
+    assert later == later_before
+    sent = next(row for row in replacement.retries[0]['messages'] if row.get('inputId') == 'original')
+    assert sent['attachments'] == [attachment]
+    assert app.clients.attachments(session) == []
+    assert app.state['view']['draft'] == 'Newer unsent draft'
+    duplicate = await app.dispatch('conversation.retry', args, command_id='explicit-retry')
+    assert duplicate['result'] == result['result'] and len(replacement.sent) == 1
+
+
 async def test_concurrent_retry_is_admitted_once(recovery):
     app, runtime, _ = recovery
     entered, finish = asyncio.Event(), asyncio.Event()

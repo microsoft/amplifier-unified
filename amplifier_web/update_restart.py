@@ -37,19 +37,28 @@ def publish_targets(manager, *, blockers=None):
     blockers = (manager.app_blockers() if blockers is None else blockers) if available else []
     workers = getattr(manager.service.runtime, 'workers', {})
     # A session.ready event binds this capability to its live runtime owner;
-    # startup clears it. Other work and unknown capabilities cannot offer a
-    # promise to suspend. Pause still revalidates the native boundary itself.
+    # startup clears it. Finite native jobs and children belong to that same
+    # root owner. Pause still revalidates their native boundary itself.
     can_suspend = bool(available and blockers and all(
-        row.get('kind') == 'conversation'
+        row.get('kind') in {'conversation', 'worker'}
         and workers.get(row.get('sessionId'), {}).get('executionSuspensionSupported') is True
         and workers.get(row.get('sessionId'), {}).get('runtimeOwnerId')
         for row in blockers))
     if can_suspend:
         # Reuse the session owner's index only for these current blockers, not
         # another full-history mapping on every update-status publication.
+        from .update_blockers import _worker_working
         sessions = manager.service.projections.sessions(manager.service.state).by_id
         can_suspend = all(row.get('sessionId') in sessions
-            and not sessions[row['sessionId']].get('externalAgent') for row in blockers)
+            and not sessions[row['sessionId']].get('externalAgent')
+            and (row['kind'] != 'worker' or (
+                sessions[row['sessionId']].get('status') == 'working'
+                # Persistent children have no native continuation route. Do
+                # not borrow the root's finite-work capability for them.
+                and not any(worker.get('persistent') and (
+                    _worker_working(worker) or worker.get('status') == 'idle')
+                    for worker in sessions[row['sessionId']].get('workers', []))))
+            for row in blockers)
     cancellation = cancel_target(manager)
     state['updateAction'] = {
         'target': prepared, 'impact': 'host-restart',

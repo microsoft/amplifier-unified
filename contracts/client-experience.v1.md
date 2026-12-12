@@ -46,8 +46,11 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
 3. **CX3 — Give controls the same meaning.** Send, queue, steer, cancel,
    answer, detach and takeover remain distinct. Clients expose only supported semantics;
    pending questions are answerable once and conflicts refresh the shared result.
-   In the bundled chat client, Send now steers active work with its existing settings;
-   saving future settings cannot block that steering. Send after this turn retains an
+   In the bundled chat client, Send now follows the conversation: active work uses
+   its existing settings; an idle owner starts the next turn with the chosen settings.
+   A finishing run does not require the person to choose another delivery mode.
+   Saving future settings cannot block active input, and uncertain delivery never
+   authorizes automatic resend. Send after this turn retains an
    editable, cancellable, reorderable message until a completed turn permits admission.
    Delegate waiting is not completion. Cancel ends the response. System maintenance
    uses pause/resume internally; the bundled chat UI offers no manual Pause/Resume
