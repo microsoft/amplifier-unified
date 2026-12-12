@@ -229,7 +229,20 @@ async function guardContext(context,phase){
    const configRead=phase.name==='workspace-config'&&
     ['providers.list','routing.list','routing.show','modules.list','sources.list','modules.diagnostics'].includes(action)&&
     args.configurationTarget?.kind==='workspace'&&['local','project'].includes(args.scope);
-   let allowed=safeActions.has(action)||index>=0||artifactObservation||configRead;
+   let questionRead=false;
+   if(phase.name==='questions'&&action==='question.attachment.list'&&
+    Object.keys(args).sort().join(',')==='contentRevision,questionId,sessionId'&&
+    args.sessionId===phase.ready.sessionId&&typeof args.questionId==='string'&&
+    Number.isSafeInteger(args.contentRevision)&&args.contentRevision>0){
+    // Read only the exact pending question held by this synthetic fixture,
+    // including /fixture/reviews additions. Uploads and answers stay refused.
+    const response=await context.request.get(phase.base+'/fixture/check');
+    assert.equal(response.status(),200,'Synthetic question snapshot is available');
+    const snapshot=await response.json();
+    questionRead=snapshot.questions.some(row=>row.id===args.questionId&&row.sessionId===args.sessionId&&
+     row.status==='pending'&&(row.contentRevision||1)===args.contentRevision);
+   }
+   let allowed=safeActions.has(action)||index>=0||artifactObservation||configRead||questionRead;
    // Never let a navigation click silently turn into a reset/executing reload.
    if(action==='canvas.select'&&args.resetPreview)allowed=false;
    if(index>=0)permits.splice(index,1);
@@ -979,7 +992,7 @@ async function questionScenes(){
    const card=page.locator(`[data-question-id="${ready.required}"]`);
    await openDetails(card,'Write a different answer');
    await expect(card.getByText('Question context',{exact:true})).toHaveCount(0);
-   await expect(card.locator('textarea')).toBeVisible();
+   await expect(card.getByRole('textbox',{name:/^Your answer: /})).toBeVisible();
    return {shots:[await capture('alternative-answer',card,`[data-question-id="${ready.required}"]`)],
     answered:false,skipped:false};
   });

@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 // Ordinary conversation never switches its saved web rows into raw runtime history.
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -20,6 +20,7 @@ try{
  await page.goto(ready.url);await showFixtureConversation(page,{navPinned:true});await expect(page.getByRole('button',{name:'Close panel',exact:true})).toBeVisible();await page.getByRole('button',{name:'Close panel',exact:true}).click();
  const composer=page.getByRole('textbox',{name:'Message Amplifier',exact:true});await expect(composer).toBeEditable();await composer.fill('Keep private alternate-history draft');
  const original=await inspect(),messages=page.locator('article[data-message-id]');
+ await scrollEarlierConversation(page);
  await expect.poll(()=>messages.evaluateAll(rows=>rows.map(row=>row.dataset.messageId))).toEqual(original.messageIds);
  assert.equal(original.messageIds.length,21);assert.ok(original.messageIds.includes('voice'));assert.deepEqual(original.runtimeCalls,[]);
  await expect(page.getByRole('button',{name:'View saved runtime history',exact:true})).toHaveCount(0);
