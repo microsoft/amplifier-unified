@@ -1,6 +1,6 @@
 """Sandbox provider for the existing task resource and operation owners.
 
-POSIX calls use the isolated worker; native desktops use the trusted included
+POSIX lifecycle and argv use the isolated worker. Native desktops and AI tasks use the included
 library on the settled task thread. Passive reads never install or create guests.
 """
 from __future__ import annotations
@@ -341,7 +341,16 @@ def project(home, row, request):
     return owner.save(home, row, **changes)
 
 
-def effect(app, row, action, args, config, request, admit):
+def require_task(config, args):
+    selected = config['sandbox']
+    if ('sandboxPackage' not in config or selected['profile'] != 'automation'
+            or selected['network'] != 'none' or selected.get('kind') == 'windows-desktop'):
+        raise ValueError('Choose an included offline automation Sandbox for AI tasks.')
+    if not args['objective'].strip() or 'timeoutSeconds' in args:
+        raise ValueError('Give a nonempty objective without a command timeout.')
+
+
+def effect(app, row, action, args, config, request, admit, *, complete=None):
     from . import task_environments as owner
     from . import task_resources as storage
     home, sid = app.data_dir, row['sessionId']
@@ -391,7 +400,11 @@ def effect(app, row, action, args, config, request, admit):
                          and 'sandboxEnginePrefix' not in row else {})
             row = owner.save(home, row, pendingRequest=request['requestId'], backendAdmitted=True, **candidate)
             dispatched = True
-            result = owner.invoke(config, home, row, action, args)
+            if complete is not None:
+                from .sandbox_intelligence import run
+                result = run(config, row, args, complete)
+            else:
+                result = owner.invoke(config, home, row, action, args)
         state = ('completed' if result.get('ok') else 'failed' if result.get('effectAdmitted') is False
                  or result.get('commandCompleted') else 'outcome_unknown')
         request = app.operations.requests.finish(request, state, resourceId=row['id'], result=result,
