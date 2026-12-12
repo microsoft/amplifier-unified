@@ -180,7 +180,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     service.event_log_view.start()
     service.performance_diagnostics.start()
     if preload_providers:
-        service.management.background(service.management.start_catalogs())
+        service.management.seed_cached_catalogs()
+        service.management.background(service.management.start_catalogs(periodic=background_work))
     from .updates import UpdateManager
     service.update_manager = UpdateManager(service)
     if candidate_wheel:
