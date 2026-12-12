@@ -95,8 +95,20 @@ def acquire_sources(selection, cache, sources, target, record=None):
     sources.mkdir(parents=True, exist_ok=True)
     excluded = {(v['source'], v['path']): v['target'] for v in selection['excludedSourceLinks']}
     for row in rows:
+        # GNU's rotating mirror can redirect to a host with a broken TLS
+        # chain. Use its canonical archive for this already-pinned source,
+        # never an unverified retry or a different content selection.
+        download_url = {
+            'https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz':
+                'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz',
+        }.get(row['url'], row['url'])
+        acquisition = {'source': row['name'], 'url': row['url'], 'downloadUrl': download_url,
+                       'sha256': row['sha256'], 'size': row['size']}
+        record.setdefault('acquisitionSources', []).append(acquisition)
         record['acquisition'] = {'stage': 'download', 'source': row['name'], 'url': row['url']}
-        archive = support.download({'filename': row['archive'], 'url': row['url'],
+        if download_url != row['url']:
+            record['acquisition']['downloadUrl'] = download_url
+        archive = support.download({'filename': row['archive'], 'url': download_url,
                                     'sha256': row['sha256'], 'size': row['size']}, cache)
         record['acquisition']['stage'] = 'extract'
         source = sources / row['directory']
