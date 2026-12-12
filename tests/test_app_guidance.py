@@ -41,6 +41,9 @@ async def test_guidance_requires_trusted_role_and_installs_once(role):
     assert execution_guidance(role) in injection
     assert surface_hint in injection and memory_hint in injection
     assert READ_GUIDE not in injection and USE_GUIDE not in injection
+    # Measure the assembled host orientation, not only one source constant.
+    # This is a maintenance bound; no user instruction is truncated at runtime.
+    assert len(injection.encode('utf-8')) < 9000
     bridge.assert_not_awaited()
 
 

@@ -3711,7 +3711,7 @@ def test_qualify_host_dependencies_preserves_authored_commit_pins(tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     pyproject = tmp_path / 'pyproject.toml'
-    pin_a = '920afed54b9c2741736190f3fbd09007dba4f1f4'
+    pin_a = 'e7da386fb2d632793e4f92614a40647f53aeb880'
     pin_b = '509cabe8bd4aa6c54c54ca9d99e6b5ff79180632'
     pyproject.write_text(
         '[project]\n'

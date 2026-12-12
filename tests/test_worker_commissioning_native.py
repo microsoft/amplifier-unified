@@ -17,7 +17,7 @@ from amplifier_web.management import Management
 from fixtures.collaboration_native_probe import ScriptedProvider, tool_output
 from test_completed_peer_native import NativeHost
 from test_collaborative_workspaces import app, until
-from test_peer_creation_operation import commission, plan, initial_accepted
+from test_peer_creation_operation import commission, located_manager, initial_accepted
 from test_worktrees import repository
 
 
@@ -48,6 +48,7 @@ class Member(ScriptedProvider):
             assert NATIVE_CHILD_GUIDANCE not in text
             row = self.host.app._session(receipt['sessionId'])
             assert row.get('sessionKind', 'root') == 'root'
+            assert row.get('location', {}).get('kind', 'workspace') == self.location_kind
             import os
             if artifacts := os.environ.get('AMPLIFIER_TEST_ARTIFACTS'):
                 Path(artifacts, 'commissioned-root-provider-request.json').write_text(request.model_dump_json())
@@ -71,20 +72,21 @@ class Member(ScriptedProvider):
 
 
 @pytest.mark.parametrize('binding', ['sourceRevision', 'expectedCommit'])
-async def test_native_first_request_sees_isolated_placement_and_saved_objective(app, tmp_path, monkeypatch, binding):
+@pytest.mark.parametrize('kind', ['managed', 'workspace'])
+async def test_native_first_request_sees_isolated_placement_and_saved_objective(app, tmp_path, monkeypatch, binding, kind):
     host = app.runtime = CommissioningHost()
     host.app = app
     host.provider = Member()
     host.provider.host = host
+    host.provider.location_kind = kind
     host.paths = {name: Path(importlib.util.find_spec('amplifier_module_' + name.replace('-', '_')).origin).parent
                   for name in ('loop-live', 'context-simple')}
     monkeypatch.setattr(runtime_worker, 'publish', host.publish)
     monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(app.data_dir))
     app.management = Management(app)
     host.pump = asyncio.create_task(host.route_events())
-    source = app.state['sessions'][0]
-    plan(app, source)
-    root = repository(tmp_path)
+    source = await located_manager(app, tmp_path, kind)
+    root = repository(Path(source['workspace']))
     if binding == 'expectedCommit':
         from amplifier_worktrees.git import MAX_BYTES
         with (root / 'retained-evidence.bin').open('wb') as stream:

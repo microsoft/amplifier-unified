@@ -74,6 +74,155 @@ async def test_root_is_published_at_captured_placement_before_preparation_resume
     await initial_accepted(app, created['initialInputId'])
 
 
+async def located_manager(app, tmp_path, kind):
+    """Use public creation, including a real managed allocation record."""
+    created = await app.dispatch('session.create', {
+        'title': 'Location manager', 'location': {'kind': kind}, 'select': False,
+        **({'workspace': str(tmp_path / 'chosen-workspace')} if kind == 'workspace' else {}),
+    }, origin='ui', command_id='location-manager', include_state=False)
+    source = app._session(created['sessionId'])
+    plan(app, source)
+    await generation(app, source, 'location-manager-generation', ['manager-input'])
+    return source
+
+
+@pytest.mark.parametrize('kind', ['managed', 'workspace'])
+async def test_commissioned_location_is_correct_at_root_creation(app, tmp_path, monkeypatch, kind):
+    from amplifier_web.peer_scope import location
+
+    source = await located_manager(app, tmp_path, kind)
+    checkout = tmp_path / 'captured-execution'
+    checkout.mkdir()
+    source['workingDirectory'] = str(checkout)
+    dispatch = app.dispatch
+    observed = []
+
+    async def observe(action, *args, **kwargs):
+        result = await dispatch(action, *args, **kwargs)
+        if action == 'session.create':
+            target = app._session(result['sessionId'])
+            observed.append(location(target))
+            assert target['workspace'] == source['workspace']
+            assert target['workingDirectory'] == str(checkout)
+        return result
+
+    monkeypatch.setattr(app, 'dispatch', observe)
+    request = await commission(app, source, returnNotification=False)
+    await initial_accepted(app, request['initialInputId'])
+    assert observed == [location(source)]
+    assert not (app.data_dir / 'chats' / request['sessionId']).exists()
+    assert app.collaboration.receipt(request['initialInputId'])['recipientLocation'] == location(source)
+    assert (await commission(app, source, returnNotification=False))['duplicate']
+    assert len(app.runtime.inputs) == 1
+
+
+@pytest.mark.parametrize('kind', ['managed', 'workspace'])
+@pytest.mark.parametrize('cold', [False, True], ids=['resident', 'cold'])
+async def test_commissioned_request_survives_catalog_refresh(app, tmp_path, kind, cold):
+    from amplifier_web.host.storage import SessionStore
+    from amplifier_web.peer_scope import location
+
+    source = await located_manager(app, tmp_path, kind)
+    request = await commission(app, source, returnNotification=False)
+    initial = request['initialInputId']
+    await initial_accepted(app, initial)
+    target = app._session(request['sessionId'])
+    frozen = copy.deepcopy(app.collaboration.receipt(initial))
+    expected = location(source)
+    envelope = copy.deepcopy(next(row['peerEnvelope'] for row in target['messages']
+                                  if row.get('inputId') == initial))
+    # Scripted runtime admission does not write native history. Use its real
+    # storage owner so refresh observes the actual path and allocation marker.
+    SessionStore.for_app(app.data_dir, target['workspace']).save(
+        target['id'], [{'role': 'user', 'content': 'Check the candidate once'}],
+        {'working_dir': target['workspace'], 'session_id': target['id']})
+    service = app
+    if cold:
+        await app.on_runtime_event('runtime.status', {'sessionId': target['id'], 'status': 'idle'})
+        app._save()
+        await app.close()
+        runtime = Runtime()
+        service = runtime.app = AppService(app.data_dir, runtime, workspace=app.default_workspace)
+    try:
+        if cold:
+            assert target['id'] not in {row['id'] for row in service.state['sessions']}
+        for _ in range(64):
+            await service.history.refresh()
+            current = service.directory.resolve(target['id'])
+            if service.directory.native_counts([target['id']]).get(target['id']) == 1:
+                break
+        assert service.directory.native_counts([target['id']]) == {target['id']: 1}
+        assert location(current) == expected
+        if cold:
+            assert target['id'] not in {row['id'] for row in service.state['sessions']}
+            assert not service.runtime.inputs
+        assert service.collaboration.receipt(initial)['target'] == frozen['target']
+        assert service.collaboration.receipt(initial)['recipientLocation'] == frozen['recipientLocation']
+        target = service._session(target['id'])
+        source = service._session(source['id'])
+        await generation(service, target, 'recipient-' + initial, [initial])
+        reply = await agent_action(service, target, 'coordination.reply', {
+            'requestId': initial, 'kind': 'result', 'outcome': 'success',
+            'text': 'The retained candidate was checked.', 'references': ['urn:fixture:placement'],
+        }, 'location-reply')
+        assert reply['result']['status'] == 'staged'
+        await finish(service, target, initial)
+        before_read = len(service.runtime.inputs)
+        for reader in (source, target):
+            read = await agent_action(service, reader, 'coordination.result',
+                                      {'requestId': request['requestId']}, 'location-read-' + reader['id'])
+            assert read['result']['qualified']
+            assert read['result']['initialRequest']['requestId'] == initial
+        assert len(service.runtime.inputs) == before_read
+        assert frozen['recipientLocation'] == frozen['senderLocation'] == expected
+        if kind == 'managed':
+            assert source['workspace'] not in json.dumps(envelope)
+        assert not (service.data_dir / 'chats' / target['id']).exists()
+    finally:
+        if cold:
+            await service.close()
+
+
+@pytest.mark.parametrize('changed', ['sender-workspace', 'recipient-workspace', 'sender-kind',
+                                   'recipient-kind', 'foreign', 'revoked-observer'])
+async def test_managed_commission_still_refuses_changed_participants(app, tmp_path, changed):
+    source = await located_manager(app, tmp_path, 'managed')
+    request = await commission(app, source, returnNotification=False)
+    initial = request['initialInputId']
+    await initial_accepted(app, initial)
+    target = app._session(request['sessionId'])
+    await generation(app, target, 'recipient-' + initial, [initial])
+    frozen = copy.deepcopy(app.collaboration.receipt(initial))
+    reader, producer = source, target
+    if changed in {'foreign', 'revoked-observer'}:
+        reader = producer = next(row for row in app.state['sessions']
+                                 if row['id'] not in {source['id'], target['id']})
+        await generation(app, producer, 'foreign-generation', ['foreign-input'])
+        if changed == 'revoked-observer':
+            from test_access_mode import save
+            await save(app, reader)
+            observed = await agent_action(app, reader, 'coordination.result',
+                {'requestId': initial, 'scope': 'all'}, 'authorized-observation')
+            assert observed['result']['receipt']['requestId'] == initial
+            await save(app, reader, mode='ask')
+    else:
+        participant = source if changed.startswith('sender') else target
+        if changed.endswith('workspace'):
+            participant['workspace'] += '/relocated'
+        else:
+            participant['location'] = {'kind': 'workspace'}
+    with pytest.raises(AppError, match='location changed|exact delivered request'):
+        await agent_action(app, producer, 'coordination.reply', {
+            'requestId': initial, 'kind': 'result', 'outcome': 'success',
+            'text': 'Must not be accepted.',
+        }, 'refused-location-reply')
+    with pytest.raises(AppError, match='scope'):
+        await agent_action(app, reader, 'coordination.result',
+                           {'requestId': initial, 'scope': 'all'}, 'refused-location-read')
+    assert app.collaboration.receipt(initial) == frozen
+    assert len(app.runtime.inputs) == 1
+
+
 @pytest.mark.parametrize('outcome', ['success', 'failed', 'declined'])
 async def test_creation_handle_resolves_exact_outcome_and_returns_once(app, outcome):
     source = app.state['sessions'][0]

@@ -1122,15 +1122,19 @@ def test_role_guidance_regressions_have_a_focused_native_execution_owner():
         'tests/test_assignment_brief.py::test_child_principal_and_internal_caller_cannot_borrow_brief',
         'tests/test_native_generation_producer.py::test_nested_child_keeps_original_assignment_when_installed_during_later_root_work',
         'tests/test_loaded_provenance.py::test_worker_ready_does_not_wait_for_slow_provenance_hashing',
+        'tests/test_delegate_context_native.py',
+        'tests/test_mcp_skills_host.py::test_actual_delegate_formatted_context_installs_policy_before_child_effect',
     ]
     for selector in selectors:
         assert native['selectors'].count(selector) == 1
         assert checks.select_lanes([selector.split('::')[0]]) == [
             {'lane': 'native', 'os': 'ubuntu-latest'}]
     for path in ('amplifier_web/coordination_guidance.py',
+                 'amplifier_web/host/children.py', 'amplifier_web/host/mcp_skills.py',
                  'tests/fixtures/canvas_runtime_probe.py',
                  'tests/fixtures/collaboration_native_probe.py'):
         assert checks.select_lanes([path]) == [{'lane': 'native', 'os': 'ubuntu-latest'}]
+    assert 'native' in {row['lane'] for row in checks.select_lanes(['uv.lock'])}
     # Keep publication qualification and its frozen baseline separate; do not
     # trade the existing release owner for an automatic-only source assertion.
     assert selectors[2] in coverage['lanes']['release-runtime']['selectors']

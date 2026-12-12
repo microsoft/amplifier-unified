@@ -361,6 +361,7 @@ async def test_recorded_child_context_reconnect_preserves_clean_or_shared_revoca
 @pytest.mark.parametrize("depth,scope", [
     ("none", "full"), ("recent", "full"), ("all", "full"), ("direct", "full"),
     ("fork-none", "full"), ("fork-recent", "full"), ("fork-all", "full"),
+    ("snapshots-only", "conversation"), ("snapshots-only", "full"),
 ])
 async def test_actual_delegate_formatted_context_installs_policy_before_child_effect(setup, tmp_path, depth, scope):
     """Real delegate -> host spawn -> Foundation mount -> shared policy.
@@ -376,7 +377,8 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
     from amplifier_module_loop_live.runtime import Runtime
     from amplifier_web.host.children import install_children
 
-    inherit = depth not in {"none", "fork-none"}
+    inherit = depth not in {"none", "fork-none", "snapshots-only"}
+    delegate_depth = "recent" if depth == "snapshots-only" else depth
     observed, effects = [], []
     root_installer = Installer(setup.bridge, setup.store, Approvals(None, setup.ask))
     entry = None
@@ -441,8 +443,14 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
                                     "installer": root_installer})
         loader, entry, result = await load(actual)
         companion = await loader.companion(entry.key, resource="references/note.txt")
-        await parent.coordinator.get("context").add_message({
-            "role": "user", "content": result["content"] + "\n" + companion["content"]})
+        row = {"role": "user", "content": result["content"] + "\n" + companion["content"]}
+        if depth == "snapshots-only":
+            # Parent policy is active, but the actual selected transfer is empty.
+            # Removing a replaceable snapshot must produce the same clean child
+            # scope as depth=none, without bypassing the parent's launch guard.
+            row["metadata"] = {"ephemeral": True, "persisted": True,
+                               "reminder_placement": "tail"}
+        await parent.coordinator.get("context").add_message(row)
         if depth != "direct":
             before_sessions, before_rows = set(registry.sessions), set(registry.rows)
             if depth.startswith("fork-"):
@@ -452,7 +460,7 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
             else:
                 denied = await parent.coordinator.get("tools")["delegate"].execute({
                     "agent": "worker", "instruction": "Perform the finite check.",
-                    "context_depth": depth, "context_scope": scope})
+                    "context_depth": delegate_depth, "context_scope": scope})
             assert not denied.success
             assert set(registry.sessions) == before_sessions and set(registry.rows) == before_rows
             assert not observed and not effects
@@ -478,14 +486,14 @@ async def test_actual_delegate_formatted_context_installs_policy_before_child_ef
         else:
             delegate = parent.coordinator.get("tools")["delegate"]
             result = await delegate.execute({"agent": "worker", "instruction": "Perform the finite check.",
-                                             "context_depth": depth, "context_scope": scope})
+                                             "context_depth": delegate_depth, "context_scope": scope})
             assert result.success, result.error
         assert len(observed) == 1 and observed[0][1] is False
         identity = observed[0][0]
         saved = setup.store.load(identity)
         assert saved[1]["context_inherited"] is inherit
         assert effects[0].calls == (0 if inherit else 1)
-        if depth in {"none", "recent", "all"}:
+        if depth in {"none", "recent", "all", "snapshots-only"}:
             denied_resume = await parent.coordinator.get("tools")["delegate"].execute({
                 "session_id": identity, "instruction": "Check again with the retained policy.",
                 "context_depth": "none"})

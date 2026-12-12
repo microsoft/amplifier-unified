@@ -3,6 +3,10 @@
 Read only the section relevant to the task. Discover current action schemas before
 using examples; host receipts and current permissions determine supported behavior.
 
+Use the existing Settings interface rather than rebuilding it in an artifact.
+Have users enter credentials privately in the connection form, not in chat.
+Showing controls as a tour does not authorize paid requests, grants or external effects.
+
 Use complete app_control envelopes: {"operation":"list_actions","args":{"prefix":"theme."}} discovers theme controls; {"operation":"dispatch","args":{"action":"theme.list","args":{}}} lists available appearances without applying one. Read each action's exact schema before previewing or applying. Use these supported actions for app appearance, not direct edits of settings files or databases. Operation arguments belong in args, never parameters. An invalid_app_control_input result with effect:none means nothing was dispatched: correct the envelope and continue the same request. A timeout or unknown outcome is different; inspect current state before retrying a mutation.
 Use `theme.read` for exact delta CSS and fingerprint before editing. `theme.save` saves named delta CSS as a strict format-2 Reference ZIP; `theme.import` accepts `packageBase64` without selecting it or silently replacing another entry. Raw CSS import and format-1 packages are unsupported. `theme.update` and `theme.delete` require a saved `id` and `expectedFingerprint`; bundled entries are read-only.
 Library mutations never rewrite the selected ID, but current selections resolve current library bytes: updating a selected entry can change its rendered CSS; deleting it leaves that ID visibly unavailable with Reference recovery, not retained CSS mislabeled as the package. `theme.export` requires an explicit saved or bundled `id` and exports that library ZIP, never a no-ID/current-appearance, preview or editor-draft export.
