@@ -150,7 +150,7 @@ async def test_default_selected_model_keeps_utility_envelope(native_home, commun
         await namer.suggest()
         [(request, kwargs)] = calls
         assert request.model == 'selected-model'
-        assert request.max_output_tokens == 256
+        assert request.max_output_tokens == 1024
         assert request.metadata['stream'] is False
         assert request.reasoning_effort != 'high'
         assert kwargs.get('reasoning_effort') != 'high'
@@ -215,14 +215,28 @@ async def test_clarification_refines_once_across_restart_not_every_input(native_
             host.context.messages.append({'role': 'user', 'content': text})
             await turn(namer, number)
         assert len(calls) == 2
+        # Default continuous_renaming=False settles after clarification (turn 5 does not call).
         host.context.messages.append({'role': 'user', 'content': 'Check the finished fix.'})
         await turn(namer, 5)
+        assert len(calls) == 2
+        # Opting into continuous_renaming re-enables turn-interval checks.
+        import yaml
+        settings_path = native_home / '.amplifier' / 'settings.yaml'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
+        for number in range(6, 11):
+            host.context.messages.append({'role': 'user', 'content': f'Follow-up phase {number}.'})
+            await turn(namer, number)
         assert len(calls) == 3
     finally:
         await namer.close()
 
 
 async def test_stable_update_has_keep_contract_and_does_not_write_or_publish(native_home, community):
+    import yaml
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
     host = await mounted(community, native_home, 'stable', count=0)
     host.metadata.set_name('Fix Atlas OAuth callback', source='generated', description='Remove the redirect loop.')
     keep = {'action': 'keep', 'name': 'Misleading new title', 'description': 'Must not be saved.'}
@@ -331,26 +345,33 @@ async def test_explicit_naming_role_overrides_selected_model_without_borrowing(n
         await namer.close()
 
 
-@pytest.mark.parametrize('target', ['missing', 'fixture'])
-async def test_explicit_role_refuses_missing_or_ambiguous_instance(native_home, community, target):
-    host = await mounted(community, native_home, 'role-refusal')
+async def test_explicit_role_refuses_missing_and_resolves_multi_account_or_custom_instance(native_home, community):
+    host = await mounted(community, native_home, 'role-resolution')
     host.co.config['hooks'][0]['config']['model_role'] = 'fast'
-    calls = recorder(host, [{'action': 'set', 'name': 'Should not run'}])
-    # Two accounts from the same provider family are not interchangeable.
-    providers = {'fixture-personal': host.provider, 'fixture-work': host.provider}
-
-    class Resolver:
+    calls = recorder(host, [{'action': 'set', 'name': 'Resolved by priority'}])
+    # Missing provider still raises.
+    class MissingResolver:
         async def resolve(self, role):
-            return [SimpleNamespace(provider=target, model='role-model', config={})]
-
-    host.co.register_capability('model_role_resolver', Resolver())
+            return [SimpleNamespace(provider='missing', model='role-model', config={})]
+    host.co.register_capability('model_role_resolver', MissingResolver())
     original_get = host.co.get
+    other = SimpleNamespace(name='fixture', priority=10)
+    host.provider.priority = 1
+    providers = {'custom-low': host.provider, 'custom-high': other}
     host.co.get = lambda key: providers if key == 'providers' else original_get(key)
     namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
     try:
         with pytest.raises(ValueError):
             await namer.suggest()
         assert not calls
+        # Matching by provider.name resolves custom instance names and picks lowest priority.
+        class CustomResolver:
+            async def resolve(self, role):
+                return [SimpleNamespace(provider='fixture', model='role-model', config={})]
+        host.co.register_capability('model_role_resolver', CustomResolver())
+        result = await namer.suggest()
+        assert result['name'] == 'Resolved by priority'
+        assert len(calls) == 1 and calls[0][0].model == 'role-model'
     finally:
         await namer.close()
 
@@ -428,6 +449,15 @@ async def test_delayed_first_title_arms_refinement_at_accepted_count(native_home
         assert len(calls) == call_count
         host.context.messages.append({'role': 'user', 'content': 'Run the regression test.'})
         await turn(namer, 5)
+        # Default continuous_renaming=False settles after clarification.
+        assert len(calls) == call_count
+        import yaml
+        settings_path = native_home / '.amplifier' / 'settings.yaml'
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
+        for number in range(6, 11):
+            host.context.messages.append({'role': 'user', 'content': f'Follow-up {number}.'})
+            await turn(namer, number)
         assert len(calls) == call_count + 1
         assert 'periodic review' in prompt_text(calls[-1])
     finally:
@@ -508,27 +538,24 @@ def test_sampler_negative_control_exposes_old_injected_and_structured_payload(co
     assert 'Repair the OAuth callback.' in new
 
 
-@pytest.mark.parametrize('failure', ['empty-role', 'resolver-error', 'missing-resolver', 'bounded-transport'])
+@pytest.mark.parametrize('failure', ['empty-role', 'resolver-error', 'missing-resolver'])
 async def test_unavailable_explicit_route_never_falls_back(native_home, community, failure):
     host = await mounted(community, native_home, 'route-failure', count=0)
     calls = recorder(host,[{'action':'set','name':'Must not run'}])
-    if failure == 'bounded-transport':
-        host.provider.config = {'auth_mode':'chatgpt_plan'}
-    else:
-        # An explicit role must not silently become an expensive/default call.
-        host.co.config['hooks'] = [{'module':'hooks-session-naming','config':{'model_role':'fast'}}]
-        async def handler(event, data):
-            from amplifier_core import HookResult
-            return HookResult()
-        host.co.hooks.register('prompt:complete',handler,name='session-naming')
-        host.co.hooks.register('session:end',handler,name='session-naming-drain')
-        if failure != 'missing-resolver':
-            class Resolver:
-                async def resolve(self, role):
-                    if failure == 'resolver-error':
-                        raise ValueError('Synthetic resolver unavailable')
-                    return []
-            host.co.register_capability('model_role_resolver',Resolver())
+    # An explicit role must not silently become an expensive/default call.
+    host.co.config['hooks'] = [{'module':'hooks-session-naming','config':{'model_role':'fast'}}]
+    async def handler(event, data):
+        from amplifier_core import HookResult
+        return HookResult()
+    host.co.hooks.register('prompt:complete',handler,name='session-naming')
+    host.co.hooks.register('session:end',handler,name='session-naming-drain')
+    if failure != 'missing-resolver':
+        class Resolver:
+            async def resolve(self, role):
+                if failure == 'resolver-error':
+                    raise ValueError('Synthetic resolver unavailable')
+                return []
+        host.co.register_capability('model_role_resolver',Resolver())
     namer = LiveSessionNaming(host.co,native_home/'app',lambda _:None)
     try:
         with pytest.raises(ValueError):
@@ -538,7 +565,85 @@ async def test_unavailable_explicit_route_never_falls_back(native_home, communit
         await namer.close()
 
 
+async def test_chatgpt_plan_naming_omits_max_output_tokens_and_succeeds(native_home, community):
+    host = await mounted(community, native_home, 'plan-naming', count=0)
+    host.provider.config = {'auth_mode': 'chatgpt_plan'}
+    calls = recorder(host, [{'action': 'set', 'name': 'ChatGPT plan title'}])
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        result = await namer.suggest()
+        assert result['name'] == 'ChatGPT plan title'
+        assert len(calls) == 1
+        assert calls[0][0].max_output_tokens is None
+    finally:
+        await namer.close()
+
+
+async def test_global_auto_name_off_suppresses_automatic_naming_but_allows_manual_suggest(native_home, community):
+    import yaml
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({'chat_helpers': {'auto_name': False}}))
+    host = await mounted(community, native_home, 'global-off', count=0)
+    calls = recorder(host, [{'action': 'set', 'name': 'Manual title'}])
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        await turn(namer, 1)
+        assert not calls
+        result = await namer.suggest()
+        assert result['name'] == 'Manual title' and len(calls) == 1
+    finally:
+        await namer.close()
+
+
+async def test_live_naming_uses_configured_chat_helpers_model_independent_of_chat_model(native_home, community, monkeypatch):
+    import yaml
+    from amplifier_web.setup import SetupManager
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {
+            'providers': [
+                {'id': 'chat-provider', 'module': 'provider-gemini', 'config': {'api_key': 'k1', 'default_model': 'gemini-4-neon', 'priority': 1}},
+                {'id': 'helper-provider', 'module': 'provider-openai', 'config': {'api_key': 'k2', 'default_model': 'fast-helper', 'priority': 2}},
+            ]
+        },
+        'chat_helpers': {
+            'mode': 'custom',
+            'provider': 'helper-provider',
+            'model': 'fast-helper',
+            'effort': 'low',
+        },
+    }))
+    host = await mounted(community, native_home, 'helper-routed', count=0)
+    chat_calls = recorder(host, [{'action': 'set', 'name': 'Should not use chat model'}])
+    probe_calls = []
+
+    async def fake_probe(self, action, args, workspace):
+        probe_calls.append((action, args))
+        return {'text': json.dumps({'action': 'set', 'name': 'Helper named chat', 'description': 'From helper'})}
+
+    monkeypatch.setattr(SetupManager, 'probe', fake_probe)
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        await turn(namer, 1)
+        assert not chat_calls
+        assert len(probe_calls) == 1
+        assert probe_calls[0][0] == 'helper.complete'
+        assert probe_calls[0][1]['id'] == 'helper-provider'
+        assert probe_calls[0][1]['model'] == 'fast-helper'
+        assert probe_calls[0][1]['effort'] == 'low'
+        assert probe_calls[0][1]['maxOutputTokens'] == 1024
+        assert read(namer.directory)['name'] == 'Helper named chat'
+    finally:
+        await namer.close()
+
+
 async def test_explicit_goal_change_updates_title_description_and_manual_choice_wins(native_home, community):
+    import yaml
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
     host = await mounted(community,native_home,'goal-change',count=0)
     host.metadata.set_name('Debug cache expiry',source='generated',description='Find the Redis expiry issue.')
     calls = recorder(host,[{'action':'set','name':'Plan database migration',

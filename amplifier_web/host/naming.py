@@ -63,8 +63,10 @@ def claim_root_lifecycle(coordinator):
 class LiveSessionNaming:
     def __init__(self,coordinator,home,publish,completed_inputs=()):
         self.coordinator=coordinator
+        self.home=Path(home)
         from .storage import SessionStore
         workspace=getattr(coordinator, "get_capability", lambda _: None)("web.history_workspace") or coordinator.config.get("project_dir") or coordinator.config.get("working_dir") or Path.cwd()
+        self.workspace=str(workspace)
         self.store=SessionStore.for_app(home, workspace)
         self.directory=self.store.directory(coordinator.session_id)
         self.publish=publish
@@ -154,12 +156,17 @@ class LiveSessionNaming:
         except (ImportError,AttributeError,TypeError,ValueError):
             log.warning('Configured session naming is unavailable; the conversation can continue.',exc_info=True)
 
+    def _helper_settings(self):
+        from ..chat_helpers import read_settings
+        return read_settings(self.home, self.workspace)
+
     def observe(self,event):
         if not self.hook or self.closed:return
         kind=event.get('type')
+        continuous=self._helper_settings()['continuous_renaming']
         if kind in {'generation.started', 'input.delivered'}:
             self.active=True
-            if self.timer is None:
+            if continuous and self.timer is None:
                 self.timer=asyncio.create_task(self._periodic())
         elif kind in {'generation.failed', 'generation.detached', 'session.idle', 'session.closed'}:
             self.active=False
@@ -167,7 +174,7 @@ class LiveSessionNaming:
             if event.get('input_id'):self.delivered.add(event['input_id'])
         if kind=='generation.finished':
             self.active=bool(event.get('active_job_ids'))
-        if not self.active and self.timer:
+        if (not self.active or not continuous) and self.timer:
             self.timer.cancel()
             self.timer=None
         if kind!='generation.finished':return
@@ -179,9 +186,12 @@ class LiveSessionNaming:
         self.schedule()
 
     async def _periodic(self):
-        """Check ongoing work only; unchanged snapshots never spend a model call."""
+        """Check ongoing work only when continuous renaming is enabled."""
         while not self.closed:
             await asyncio.sleep(self.refresh_seconds)
+            if not self._helper_settings()['continuous_renaming']:
+                self.timer=None
+                return
             if self.active:
                 self.schedule(periodic=True)
 
@@ -189,6 +199,12 @@ class LiveSessionNaming:
         if self.closed or (self.pending and not self.pending.done()):return
         count=len(self.completed)
         if not periodic and count<=self.last_attempt:return
+        helpers=self._helper_settings()
+        if not helpers['auto_name']:
+            self.last_attempt=count
+            return
+        continuous=helpers['continuous_renaming']
+        if periodic and not continuous:return
         metadata=self.hook._load_metadata(self.directory)
         if not automatic_metadata(metadata):
             self.last_attempt=count
@@ -196,11 +212,16 @@ class LiveSessionNaming:
         named=has_generated_or_manual_name(metadata)
         config=self.hook.config
         initial=not named and count>=config.initial_trigger_turn and self.hook._defer_counts.get(self.coordinator.session_id,0)<config.max_retries
-        update=named and count>=config.initial_trigger_turn and (periodic or (count>=config.update_interval_turns and count//config.update_interval_turns>self.last_attempt//config.update_interval_turns))
+        update=(continuous and named and count>=config.initial_trigger_turn
+                and (periodic or (count>=config.update_interval_turns
+                                  and count//config.update_interval_turns>self.last_attempt//config.update_interval_turns)))
         marker=metadata.get('naming_refinement') or {}
         early=(not periodic and named and marker.get('status')=='pending'
                and count>marker.get('completed',count))
-        if not (initial or update or early):return
+        if not (initial or update or early):
+            if not periodic and named and not continuous:
+                self.last_attempt=count
+            return
         self.last_attempt=count
         async def generate():
             try:
@@ -242,6 +263,8 @@ class LiveSessionNaming:
             for row in self.coordinator.config.get('hooks',[]))
         hook.base_metadata=dict(metadata)
         hook.early_refinement=False
+        hook.naming_home=self.home
+        hook.naming_workspace=self.workspace
         context_manager=self.coordinator.get('context') if callable(getattr(self.coordinator,'get',None)) else None
         if context_manager is None:
             context_manager=getattr(self.coordinator,'mount_points',{}).get('context')

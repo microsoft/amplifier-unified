@@ -1929,7 +1929,7 @@ class RuntimeManager:
             await self.start(session, emit)
 
     async def send(self, session, text, input_id, emit, *, admission_check=None):
-        update_gate = getattr(self, 'update_input_gate', lambda *args: None)
+        update_gate = getattr(self, 'update_input_gate', lambda *args, **kwargs: None)
         def current_input():
             current = self._check_execution(session['id'], session)
             if current is not None and current.get('interruptionRevision', 0) != session.get('interruptionRevision', 0):
@@ -1945,6 +1945,9 @@ class RuntimeManager:
             getattr(self, 'update_message_guard', lambda sid, message: None)(session['id'], message)
             if configuration_guard:
                 configuration_guard()
+        def start_guard():
+            current_input()
+            update_gate(session['id'], input_id, new_turn=True)
         message = next((m for m in session.get("messages", []) if m.get("inputId") == input_id), {})
         arguments = dict(text=text, input_id=input_id,
             reply_context=message.get("replyTo"),
@@ -1952,7 +1955,7 @@ class RuntimeManager:
             attachments=message.get("attachments", []))
         if message.get('queuedTurnOnly'):
             def idle_guard():
-                current_input()
+                start_guard()
                 current = self._check_execution(session['id'], session)
                 if current is not None and current.get('activeGenerationId'):
                     raise QueuedTurnDeferred()
@@ -1994,13 +1997,17 @@ class RuntimeManager:
                     return result  # Accepted/unknown/failed input is never resubmitted.
         if session.get('fileAccessPending'):
             raise RuntimeStartupError('File permissions are awaiting application. No input was sent.')
+        start_guard()
         from .next_message_configuration import saved_fork_choice
         fork_choice = saved_fork_choice(session, message)
-        configuration_guard = await self._start_for_input(session, emit, admission_check=current_input,
+        configuration_guard = await self._start_for_input(session, emit, admission_check=start_guard,
             **({'fork_choice': fork_choice} if fork_choice else {}))
         if fork_choice and fork_choice.get('connection'):
             arguments['applied_fork_choice'] = fork_choice
-        return await self._request(session["id"], "send", guard=guard, **arguments)
+        def new_turn_guard():
+            start_guard()
+            guard()
+        return await self._request(session["id"], "send", guard=new_turn_guard, **arguments)
 
     async def steer(self, session, text, input_id, emit):
         """Target the existing worker only; steering can never start a worker."""

@@ -552,7 +552,7 @@ def test_traversal_failure_settles_earlier_read_and_keeps_serial_error_order(tmp
         release.set()
         caller.join(timeout=5)
     assert not caller.is_alive()
-    expected = "first member failed" if reader_fails else "Bundle contains an unlisted file"
+    expected = "first member failed" if reader_fails else "Bundle contains an unlisted file: unlisted"
     assert len(errors) == 1 and str(errors[0]) == expected
 
 
@@ -789,3 +789,92 @@ def test_archive_cancellation_joins_real_readers_before_waiting_for_owned_cleanu
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == archive_hash
     assert {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()} == source_before
     assert kept.read_bytes() == b"unrelated installation"
+
+
+def test_validate_bundle_ignores_generated_pycache_for_listed_python_sources(tmp_path):
+    import py_compile
+
+    source, value, _ = fixture_bundle(tmp_path)
+    module = source / "python/lib/python3.13/encodings/utf_8.py"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    body = b"VALUE = 'utf-8'\n"
+    module.write_bytes(body)
+    module.chmod(0o644)
+    value["files"].append({
+        "path": module.relative_to(source).as_posix(),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "size": len(body),
+        "mode": 0o644,
+    })
+    (source / bundles.MANIFEST).write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+
+    cache = module.parent / "__pycache__/utf_8.cpython-313.pyc"
+    cache.parent.mkdir(exist_ok=True)
+    py_compile.compile(str(module), cfile=str(cache), doraise=True)
+    opt_cache = module.parent / "__pycache__/utf_8.cpython-313.opt-1.pyc"
+    opt_cache.write_bytes(cache.read_bytes())
+
+    assert bundles.validate_bundle(source, expected_sha256=digest) == value
+    assert bundles.repair_snapshot(source, expected_sha256=digest, target=value["target"])["files"] == len(value["files"])
+
+
+@pytest.mark.parametrize("relative", [
+    "unexpected.pyc",
+    "python/lib/python3.13/encodings/__pycache__/old.pyc",
+    "python/lib/python3.13/encodings/__pycache__/orphan.cpython-313.pyc",
+    "python/lib/python3.13/encodings/extra.txt",
+])
+def test_validate_bundle_rejects_non_matching_unlisted_files_and_names_path(tmp_path, relative):
+    source, value, _ = fixture_bundle(tmp_path)
+    module = source / "python/lib/python3.13/encodings/utf_8.py"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    body = b"VALUE = 'utf-8'\n"
+    module.write_bytes(body)
+    module.chmod(0o644)
+    value["files"].append({
+        "path": module.relative_to(source).as_posix(),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "size": len(body),
+        "mode": 0o644,
+    })
+    (source / bundles.MANIFEST).write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+
+    extra = source / relative
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_bytes(b"unlisted")
+    with pytest.raises(ValueError, match=f"Bundle contains an unlisted file: {relative}"):
+        bundles.validate_bundle(source, expected_sha256=digest)
+
+
+@pytest.mark.parametrize("link", ["symbolic", "hard"])
+def test_validate_bundle_rejects_linked_pycache_file(tmp_path, link):
+    source, value, _ = fixture_bundle(tmp_path)
+    module = source / "python/lib/python3.13/encodings/utf_8.py"
+    module.parent.mkdir(parents=True, exist_ok=True)
+    body = b"VALUE = 'utf-8'\n"
+    module.write_bytes(body)
+    module.chmod(0o644)
+    value["files"].append({
+        "path": module.relative_to(source).as_posix(),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "size": len(body),
+        "mode": 0o644,
+    })
+    (source / bundles.MANIFEST).write_text(json.dumps(value))
+    digest = bundles.manifest_digest(source)
+
+    outside = tmp_path / "outside.pyc"
+    outside.write_bytes(b"outside")
+    cache = module.parent / "__pycache__/utf_8.cpython-313.pyc"
+    cache.parent.mkdir(exist_ok=True)
+    try:
+        if link == "symbolic":
+            cache.symlink_to(outside)
+        else:
+            os.link(outside, cache)
+    except OSError:
+        pytest.skip("filesystem does not permit fixture link creation")
+    with pytest.raises(ValueError, match="regular, unlinked"):
+        bundles.validate_bundle(source, expected_sha256=digest)

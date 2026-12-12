@@ -487,7 +487,7 @@ class SetupManager:
                 failure.diagnostic = {**diagnostic, 'connection': args.get('id')}
                 raise failure from None
         try:
-            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation)
+            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation, silent=bool(args.get('silent')))
         except CatalogInvalidated:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing
@@ -542,37 +542,7 @@ class SetupManager:
         snapshot=self.probe_snapshot(action,args,workspace)
         module,raw,config,env=(snapshot[name] for name in ('module','raw','config','env'))
         credential_generation=snapshot['credentialGeneration']
-        if action == 'suggestion.complete' and self.probe_command is None:
-            from .updates import active_release
-            from .runtime_environment import project_path, receipt_directory
-            from .suggestion_provider import qualified_source_matches
-            generation_id = active_release(self.home).get('current')
-            receipts = receipt_directory(self.home, generation_id)
-            if not (receipts / 'runtime-project.json').is_file():
-                return {'status': 'unsupported', 'suggestion': None, 'usage': None, 'cost': None,
-                        'reason': 'runtime_not_prepared'}
-            project = project_path(self.home, generation_id)
-            executable = project / '.venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-            if not executable.is_file():
-                return {'status': 'unsupported', 'suggestion': None, 'usage': None, 'cost': None,
-                        'reason': 'runtime_not_prepared'}
-            if snapshot['source']:
-                try:
-                    matches = qualified_source_matches(module, snapshot['source'],
-                        json.loads((receipts / 'runtime-installed.json').read_text()),
-                        json.loads((receipts / 'runtime-sources.json').read_text()),
-                        (receipts / 'runtime.toml').read_bytes())
-                except (OSError, ValueError, TypeError):
-                    matches = False
-                if not matches:
-                    return {'status': 'unsupported', 'suggestion': None, 'usage': None, 'cost': None,
-                            'reason': 'qualified_source_mismatch'}
-            # Already qualified interpreter and matching installed source only:
-            # unlike the setup command, this cannot run uv sync or prepare files.
-            command = [str(executable), str(Path(__file__).with_name('provider_probe.py'))]
-            snapshot['source'] = None
-        else:
-            command=self.probe_command or RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('provider_probe.py'))]
+        command=self.probe_command or RuntimeManager()._command()[:-1]+[str(Path(__file__).with_name('provider_probe.py'))]
         probe_workspace=Path(workspace)
         while not probe_workspace.is_dir() and probe_workspace.parent!=probe_workspace:
             probe_workspace=probe_workspace.parent
@@ -582,26 +552,24 @@ class SetupManager:
         stderr_task=asyncio.create_task(stderr_tail(process.stderr))
         try:
             try:
-                if action == 'suggestion.complete' and not args['_admit']():
-                    raise ValueError('Suggestion source changed before provider preparation.')
-                payload = json.dumps({'action':action,'model':args.get('model'),**({'prompt':args['prompt']} if action=='naming.complete' else {}),**({'transcript':args['transcript'], 'effort':args.get('effort'), **({'prompt':args['prompt']} if 'prompt' in args else {})} if action=='suggestion.complete' else {}),'module':module,'config':config,'source':snapshot['source'],'fallbackSource':KNOWN_PROVIDER_SOURCES.get(module),'registryHome':snapshot['registryHome']}).encode()
-                if action == 'suggestion.complete':
-                    # Keep stdin open for the final currentness handshake. No
-                    # provider call is authorized by the preparation payload.
-                    process.stdin.write(payload + b'\n')
-                    await process.stdin.drain()
-                    ready = await process.stdout.readline()
-                    if ready == b'{"suggestionReady":true}\n':
-                        output, stderr = await asyncio.gather(
-                            communicate(process, json.dumps({'admitted': bool(args['_admit']())}).encode() + b'\n'),
-                            stderr_task)
-                    else:
-                        # Unsupported setup can finish without requesting a
-                        # transport grant. Preserve its terminal typed result.
-                        remainder, stderr = await asyncio.gather(communicate(process, b''), stderr_task)
-                        output = ready + remainder
-                else:
-                    output,stderr=await asyncio.wait_for(asyncio.gather(communicate(process,payload),stderr_task),90)
+                payload_data = {
+                    'action': action,
+                    'model': args.get('model'),
+                    'module': module,
+                    'config': config,
+                    'source': snapshot['source'],
+                    'fallbackSource': KNOWN_PROVIDER_SOURCES.get(module),
+                    'registryHome': snapshot['registryHome'],
+                }
+                if action in {'helper.complete', 'naming.complete'}:
+                    payload_data['prompt'] = args['prompt']
+                    for field in ('systemPrompt', 'effort', 'maxOutputTokens', 'timeout'):
+                        if args.get(field) is not None:
+                            payload_data[field] = args[field]
+                payload = json.dumps(payload_data).encode()
+                wait_limit = (max(10, min(120, int(args.get('timeout') or 60) + 30))
+                              if action in {'helper.complete', 'naming.complete'} else 90)
+                output,stderr=await asyncio.wait_for(asyncio.gather(communicate(process,payload),stderr_task),wait_limit)
             except TimeoutError:
                 raise HostProbeFailure('timeout') from None
             try:result=json.loads(output)
@@ -609,9 +577,9 @@ class SetupManager:
                 raise ProbeProcessFailure(process.returncode, stderr) from None
             if action!='providers.schema' and generation(module,raw)==credential_generation:
                 api_observation = action!='providers.models' or result.get('modelsProvenance')=='provider-api'
-                if action == 'suggestion.complete':
-                    # A typed utility failure is not an authenticated success.
-                    api_observation = result.get('suggestion', {}).get('status') in {'ready', 'empty'}
+                if action in {'helper.complete', 'naming.complete'}:
+                    helper_result = result.get('helper') or result.get('naming') or {}
+                    api_observation = bool(helper_result.get('text')) and not helper_result.get('error')
                 if (not result.get('error') and api_observation) or result.get('authenticationRequired') is True:
                     record(self.home,args['id'],credential_generation,authentication_required=result.get('authenticationRequired') is True)
             if result.get('error'):
@@ -621,11 +589,13 @@ class SetupManager:
                 error.diagnostic = result.get('diagnostic', {'stage':'probe','category':'ProviderError'})
                 raise error
             if process.returncode:raise ProbeProcessFailure(process.returncode, stderr)
-            if action=='suggestion.complete':
-                return result['suggestion']
-            if action=='naming.complete':
-                if result.get('naming',{}).get('error'):raise ValueError(result['naming']['error'])
-                return {'text':result.get('naming',{}).get('text','')}
+            if action in {'helper.complete', 'naming.complete'}:
+                helper = result.get('helper') or result.get('naming') or {}
+                if helper.get('error'):
+                    raise ValueError(helper['error'])
+                if action == 'naming.complete':
+                    return {'text': helper.get('text', '')}
+                return {'text': helper.get('text', ''), 'model': helper.get('model'), 'usage': helper.get('usage')}
             metadata={'module':module,'info':result['info'],'configSchema':result['configSchema'],'imageGeneration':result.get('imageGeneration'),'supports':result.get('supports',{})}
             if action=='providers.models':
                 metadata['modelListInfo']=result.get('modelListInfo')
@@ -950,17 +920,16 @@ class SetupManager:
             from .decision_settings import describe
             effective = self.config(workspace)
             return {'decisionModels': describe(effective.settings, effective.providers), 'decisionModelsError': None}
-        if action=='providers.suggestionModels':
-            from .suggestion_settings import describe, recommendation
+        if action=='providers.chatHelpers':
+            from .chat_helpers import describe
             with self.read_snapshot(workspace):
                 rows = self.provider_rows(workspace, ordinary_only=True)
                 for row in rows:
                     row['sharedCatalogKey'] = self.catalog_key({'id': row['id']}, workspace)
-                    row['suggestionRecommendation'] = recommendation(self, row)
-                return {'suggestionModels': describe(self, workspace), 'providers': rows}
-        if action=='providers.configureSuggestions':
-            from .suggestion_settings import configure
-            return configure(self, args, workspace, scope)
+                return {'chatHelpers': describe(self, workspace), 'providers': rows}
+        if action=='providers.configureChatHelpers':
+            from .chat_helpers import configure
+            return configure(self, args, workspace)
         if action=='providers.list':
             return {'providers':self.provider_rows(workspace),'providersWorkspace':str(workspace),'providersLoadedAt':time.time()}
         if action in {'providers.schema','providers.models','providers.imageModels','providers.test','providers.testMessage'}:

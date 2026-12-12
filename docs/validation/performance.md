@@ -136,6 +136,34 @@ extraction directory; work still grows with compressed and expanded bytes. This
 also removes the producer's temporary-directory prefix from Windows path limits.
 The actual install and repair still validate their staged payloads separately.
 
+Hosted release delivery carries the sealer's completed extraction validation
+directly to the publisher in the same invocation. The publisher still hashes the
+complete ZIP and checks its manifest, target, source and version; it need not
+decompress and hash every member again. Serialized receipts carry no such reuse:
+an independent publisher performs full member validation. Mutation, substituted
+receipts and immutable public-name conflicts still refuse, and token-free public
+native smoke remains independent. This removes one expanded-member pass per
+target; measured workflow time also includes composition, compression, network,
+runner queues and native smoke.
+
+New sealed host ZIPs use explicit per-member deflate level 1. Setting only the
+ZipFile level does not affect this streamed ZipInfo path. A bounded comparison
+of 485 public CPython files (31.8 MB, Linux ARM, CPython 3.13.12/zlib 1.3.1) measured
+66% less compression time and a 9.5% larger ZIP than level 6; decompressed
+bytes/modes and repeated same-level archive hashes matched. Whole-release and
+Windows timings remain to be measured on the normal delivery path. Reuse already
+published archives unchanged; a different compression does not authorize replacing
+immutable assets or their original receipts.
+
+Fresh release planning likewise retains already verified recipe metadata only
+for that invocation's channel selections, keyed by target, URL, digest and size.
+It reads each selected recipe once instead of twice when that recipe also
+establishes the published sequence ceiling. Complete release inventory and old
+unpromoted sequence checks, manifest reads, frozen-plan readback and channel race
+checks remain. The six-target regression reduces recipe requests from twelve to
+six and total selected-metadata/readback requests from nineteen to thirteen;
+this is a request-count bound, not a production wall-clock measurement.
+
 Consumer generation launch uses the interpreter from its existing graph
 verification, reducing complete inventories from three to two: one before the
 graph probe and one afterward. Focused cases count those reads and still refuse

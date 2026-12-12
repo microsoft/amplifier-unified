@@ -8,7 +8,7 @@ are tracked separately. This note refines the [update policy](../UPDATES.md) and
 
 | Channel | Selected packages |
 | --- | --- |
-| Recommended | Manually selected for ordinary use after validation and experience |
+| Recommended | Selected for ordinary use by the release owner after applicable qualification |
 | Preview | Exact public packages whose declared post-publication checks passed |
 | Experimental | New releases after required publication checks; later checks may be pending |
 
@@ -31,6 +31,17 @@ may differ: reuse each platform's compatible, qualified runtime without rebuildi
 it for an unchanged dependency set. A failed lookup is explicit; neither GitHub's
 Latest marker nor another channel is a fallback. End users need no GitHub account,
 CLI, API access or package-registry connection.
+
+For the [hosted application release](../RELEASING.md), merging the authored
+release request expresses that recommendation conditional on all declared
+platform checks and the original installed-package smoke passing. The hosted
+owner publishes immutable compositions first, checks their exact public recipes
+on native runners, then advances all three channels in one catalog commit. It
+retains the original catalog parent and refuses a competing write. This removes
+an unnecessary intermediate Experimental promotion from the routine app path;
+explicit native/installer trials can still use the staged promotion path. Runtime
+compatibility and installed native replacement evidence remain required where
+their inputs change.
 
 The recipe binds the declared supported runtime as well as the application. A new
 runtime can retain the same application. Custom sources and authored pins keep
@@ -298,3 +309,11 @@ copy or second restart. A real incompatible or security-sensitive bootstrap
 change uses the existing installer/launcher owner, separately from ordinary app
 selection. Existing unfinished transition records keep their exact recovery
 meaning.
+
+A complete archive assembled by the canonical composition owner can supply this
+bridge without a new native runtime build. Its distinct evidence binds the
+retained qualified runtime, common application, full manifest inventory, sealed
+archive, public bytes, native package smoke and Recommended selection. Keep that
+provenance instead of fabricating an original native producer receipt. Legacy
+manifest acceptance and current package smoke do not themselves claim actual
+old-host adoption; that remains an assigned installed trial.

@@ -9,20 +9,11 @@ from pathlib import Path
 
 from .host.config import write_private
 from .host.storage import SessionStore
-from .native_message_projection import message_time
+from .native_message_projection import message_time, native_input_id as _input_identity, text_content
 
 
 class _BoundaryUnavailable(ValueError):
     """No boundary evidence exists, rather than conflicting saved evidence."""
-
-
-def text_content(row):
-    content = row.get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") in {"text", "output_text"})
-    return ""
 
 
 def context_digest(messages):
@@ -67,21 +58,6 @@ def matches_user(row, visible):
     return bool(visible.get('attachments') and isinstance(content, list) and content
                 and isinstance(content[0], dict) and content[0].get('type') == 'text'
                 and content[0].get('text') == text)
-
-
-def _input_identity(row):
-    """Canonical input boundary, including messages sent during active work.
-
-    Steering is a delivery kind, not evidence of a different transcript. This
-    identity proves a saved boundary; edit authorization remains with the host.
-    Service observations still cannot establish a user-input boundary.
-    """
-    marker = (row.get('metadata') or {}).get('amplifier_input')
-    if (row.get('role') == 'user' and isinstance(marker, dict)
-            and marker.get('version') == 1 and marker.get('kind') in ('user', 'steer')
-            and isinstance(marker.get('id'), str) and 0 < len(marker['id']) <= 200):
-        return marker['id']
-    return None
 
 
 def _native_anchor(messages, visible, source=None):

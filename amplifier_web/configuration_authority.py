@@ -23,7 +23,7 @@ EFFECTS = {
 PERSISTENT = {
     **dict.fromkeys(('permissions.save', 'permissions.reset'), 'file_access'),
     **dict.fromkeys(('providers.save', 'providers.remove', 'providers.move', 'providers.reorder', 'providers.login'), 'connections'),
-    **dict.fromkeys(('providers.finishSetup', 'providers.configureSuggestions', 'routing.use', 'routing.save'), 'model_defaults'),
+    **dict.fromkeys(('providers.finishSetup', 'providers.configureChatHelpers', 'routing.use', 'routing.save'), 'model_defaults'),
     **dict.fromkeys(('modules.save', 'modules.remove', 'modules.validate', 'modules.reconcile', 'sources.save', 'sources.remove', 'sources.validate'), 'modules'),
 }
 BUNDLE_GLOBAL = {'bundles.add', 'bundles.toggle', 'bundles.remove', 'bundles.move', 'bundles.reorder'}
@@ -64,6 +64,8 @@ def requirement(action, args):
         return 'test_host_setup', 'global'
     # Routine managed tests use the workspace's task authority. Their adapter
     # still checks root ownership, Stop, source placement and backend identity.
+    if action == 'providers.configureChatHelpers':
+        return 'model_defaults', args.get('scope', 'global')
     if action in PERSISTENT:
         if 'scope' not in args:
             raise ValueError('Choose an explicit configuration scope: session, local, project, or global. No settings were changed.')

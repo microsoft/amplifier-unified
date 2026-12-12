@@ -1,5 +1,5 @@
 import {fixturePython} from './fixture-python.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -155,7 +155,7 @@ try{
  const deliveredDelegate=deliveredGroup.locator('[data-part="work-stream"]');
  await expect(deliveredDelegate.getByRole('region',{name:'Reply',exact:true})).toContainText('The exact delivered async answer.');
  await expect(page.getByText('Pre-delivery tool record',{exact:true})).toHaveCount(0);
- // The rail contains loaded messages only. Demand the older page before
+ // The rail includes unloaded human messages. Demand the older page before
  // jumping to its question, then read the exact retained root-event record.
  // This does not reconstruct historical nested delegate exchanges.
  await control({op:'patch',sessions:{[alpha]:{messages:[...messages,reportMessage,...Array.from({length:100},(_,i)=>({
@@ -166,16 +166,26 @@ try{
  await page.reload();
  await expect(page.locator('[data-message-id="later-99"]')).toBeVisible();
  await expect(page.locator('[data-message-id="question"]')).toHaveCount(0);
- await expect(page.locator('.a-rail-mark[data-turn-id="question"]')).toHaveCount(0);
+ // The compact navigator may already include this unloaded human message.
  const focusedReads=[];page.on('request',r=>{if(r.url().includes('/api/conversation/detail?'))focusedReads.push(new URL(r.url()).searchParams)});
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+ await scrollEarlierConversation(page);
  await expect(page.locator('[data-message-id="question"]')).toBeVisible();
  await page.locator('.a-rail-mark[data-turn-id="question"]').click();
  await expect(page.locator('[data-message-id="question"]')).toBeInViewport();
  // Historical records are explicit partial observations. Do not invent the
  // full child tree, turn association, or accounting from this root-event page.
  const saved=page.locator('[data-group-id^="event-window:"]');
- await saved.getByRole('button',{name:/^Recent saved work/}).click();
+ await expect(saved).toHaveCount(0);
+ // Recorded execution remains accessible by explicit diagnostics, never as an
+ // automatic preamble to the person's message history.
+ await page.evaluate(async()=>{
+  const session=window.amplifier.getState().sessions.find(row=>row.id===window.amplifier.getState().selectedSessionId);
+  const turns=[...(session.execution?.turns||[]),...(session.execution?.segments||[])].filter(row=>row.observationWindow);
+  if(!turns.length)throw Error('Fixture recorded event page missing');
+  const result=await window.amplifier.dispatch('view.update',{patch:{executionExpanded:turns.map(row=>'turn:'+row.id)}});
+  if(!result.accepted)throw Error('Could not open recorded activity');
+ });
+ await expect(saved).toContainText('Recorded activity');
  await expect(saved).toContainText('Full conversation totals and earlier activity are not included.');
  const recorded=saved.getByRole('region',{name:'Recorded reply',exact:true});
  await expect(recorded).toContainText('The exact delivered async answer.');
@@ -185,7 +195,7 @@ try{
  const coverage=await page.evaluate(()=>{const state=window.amplifier.getState();return state.sessions.find(row=>row.id===state.selectedSessionId).executionWindow.coverage});
  assert.equal(coverage.sourceCount,1);assert.equal(coverage.historyComplete,false);
  assert.ok(focusedReads.some(args=>args.get('part')==='messages'&&args.get('before')),'Older transcript requires explicit bounded page demand');
- assert.ok(focusedReads.some(args=>args.get('group')?.startsWith('event-window:')),'Recorded work is read on disclosure');
+ assert.ok(focusedReads.some(args=>args.get('group')?.startsWith('event-window:')),'Recorded work is read only after explicit diagnostic disclosure');
  const header=page.locator('.a-work-header');
  await expect(header.getByRole('button',{name:'Chat overview',exact:true})).toHaveCount(0);
  // Assert the current public menu, not a superseded icon implementation.

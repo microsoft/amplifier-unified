@@ -44,15 +44,17 @@ async def readonly_setup(self, action, args):
     COUNTERS['intercept:' + action] += 1
     if action == 'providers.list':
         return {'providers': []}
-    if action == 'providers.suggestionModels':
+    if action == 'providers.chatHelpers':
         # This is a saved-settings read, not discovery or inference. Keep an
         # exact, disabled response instead of admitting the providers namespace.
-        from amplifier_web.suggestion_provider import INSTRUCTION
-        return {'suggestionModels': {
-            'enabled': False, 'provider': None, 'model': None, 'effort': None,
-            'prompt': INSTRUCTION, 'defaultPrompt': INSTRUCTION,
-            'revision': hashlib.sha256(b'inline-media-disabled-suggestions-v1').hexdigest(),
-            'takesEffect': 'next_request',
+        from amplifier_web.chat_helpers import DEFAULT_SUGGESTION_PROMPT
+        return {'chatHelpers': {
+            'autoName': True, 'continuousRenaming': False, 'suggestedMessages': False,
+            'mode': 'auto', 'provider': None, 'model': None, 'effort': None,
+            'suggestionPrompt': None, 'defaultSuggestionPrompt': DEFAULT_SUGGESTION_PROMPT,
+            'resolved': {'provider': None, 'providerDisplayName': None, 'model': None,
+                         'effort': None, 'basis': 'unconfigured', 'configured': False},
+            'revision': hashlib.sha256(b'inline-media-disabled-chat-helpers-v1').hexdigest(),
         }, 'providers': []}
     return forbidden('provider-operation:' + action)
 

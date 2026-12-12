@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -11,6 +12,65 @@ from pathlib import Path
 
 
 _UNQUALIFIED_GENERATION = uuid.uuid4().hex
+CATALOG_REFRESH_INTERVAL_SECONDS = 4 * 3600
+
+
+def _packaged_runtime_info(home):
+    """Return (sources_json_path, runtime_digest) for an active composed/packaged app, or None."""
+    if home is None:
+        return None
+    try:
+        from .consumer_updates import running_runtime
+        runtime = running_runtime(home)
+        if runtime is not None:
+            sources_path = Path(runtime.folder) / 'runtime' / 'sources.json'
+            if sources_path.is_file():
+                return sources_path, runtime.sha256
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        from .application_generations import active
+        current = active(home)
+        if current and current.get('consumerBundle'):
+            sources_path = Path(current['folder']) / 'payload' / 'runtime' / 'sources.json'
+            if sources_path.is_file():
+                digest = current['consumerBundle'].get('manifestSha256') or current.get('generation')
+                return sources_path, digest
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+@lru_cache(maxsize=16)
+def _packaged_provider_rows(path, signature):
+    """Extract per-provider witnesses and source URIs from packaged runtime/sources.json."""
+    data = json.loads(Path(path).read_text())
+    witnesses, primary_sources, all_uris = {}, {}, {}
+    for entry in data.get('sources', []):
+        if not isinstance(entry, dict):
+            continue
+        uri = entry.get('uri')
+        revision = entry.get('revision')
+        for pkg in entry.get('packages', ()):
+            if not isinstance(pkg, dict):
+                continue
+            name = str(pkg.get('name', ''))
+            if not name.startswith('amplifier-module-provider-'):
+                continue
+            module = name.removeprefix('amplifier-module-')
+            evidence = {
+                'name': name,
+                'version': pkg.get('version'),
+                'revision': revision,
+                'wheel_sha256': pkg.get('wheel_sha256'),
+            }
+            witnesses[name] = fingerprint(evidence)
+            if isinstance(uri, str) and uri:
+                all_uris.setdefault(module, set()).add(uri)
+                # Prefer a branch/moving URI (e.g. @main) as the canonical qualified source.
+                if module not in primary_sources or (revision and '@' + str(revision) not in uri):
+                    primary_sources[module] = uri
+    return witnesses, primary_sources, {k: frozenset(v) for k, v in all_uris.items()}
 
 class CatalogInvalidated(ValueError):
     """Captured configuration changed; no result or failure may be retained."""
@@ -44,6 +104,15 @@ def _receipt_digest(path,signature):
 
 def generation_identity(home):
     """Read-only identity of the qualified component generation and its graph."""
+    packaged = _packaged_runtime_info(home)
+    if packaged is not None:
+        sources_path, manifest_digest = packaged
+        try:
+            info = sources_path.stat()
+            signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            return fingerprint(['packaged-runtime-v1', manifest_digest, _receipt_digest(str(sources_path), signature)])
+        except OSError:
+            pass
     from .updates import active_release
     from .runtime_environment import receipt_directory
     generation=active_release(home).get('current')
@@ -64,6 +133,16 @@ def generation_identity(home):
 @lru_cache(maxsize=16)
 def _qualified_provider_sources(home,identity):
     """Only installed provenance can equate an implicit import with a source."""
+    packaged = _packaged_runtime_info(home)
+    if packaged is not None:
+        sources_path, _ = packaged
+        try:
+            info = sources_path.stat()
+            signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            _, primary_sources, _ = _packaged_provider_rows(str(sources_path), signature)
+            return dict(primary_sources)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}
     from .updates import active_release
     from .runtime_environment import receipt_directory
     receipt=receipt_directory(home,active_release(home).get('current'))
@@ -295,6 +374,19 @@ def _implementation_rows(path, signature):
 
 def implementation_identity(home, module, source=None):
     """Private freshness witness for one provider, independent of worker graph."""
+    packaged = _packaged_runtime_info(home)
+    if packaged is not None:
+        sources_path, _ = packaged
+        try:
+            info = sources_path.stat()
+            signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            witnesses, _, all_uris = _packaged_provider_rows(str(sources_path), signature)
+            witness = witnesses['amplifier-module-' + module]
+            if source and source not in all_uris.get(module, ()):
+                witness = generation_identity(home)
+        except (OSError, ValueError, TypeError, KeyError):
+            witness = generation_identity(home)
+        return fingerprint(['provider-implementation-v1', source, witness])
     from .updates import active_release
     from .runtime_environment import receipt_directory
     path = receipt_directory(home, active_release(home).get('current')) / 'runtime-installed.json'
@@ -443,6 +535,7 @@ class ProviderCatalog:
         self.failed_at = {}
         self.pending = {}
         self.pending_revisions = {}
+        self.silent_pending = set()
         self.load_limit = asyncio.Semaphore(3)
         self.path = Path(path) if path else None
         self.ttl, self.retry_after, self.clock = ttl, retry_after, clock
@@ -540,12 +633,13 @@ class ProviderCatalog:
     def _fresh_record(self, loaded, failed):
         return failed is None and loaded is not None and (self.ttl is None or 0 <= self.clock() - loaded < self.ttl)
 
-    def purpose_recommendation(self, key, module, purpose):
-        """Return one detached scalar hint, not a copy of the model inventory.
+    def fast_model(self, key, module):
+        """Return one fast/cheap model hint from a fresh cached catalog.
 
-        Roster reads grow with configured connections, not model body bytes.
-        Inspect optional metadata before walking IDs. Retained disk results can
-        be projected without hydrating/copying/encoding the full catalog again.
+        Filters models whose ``capabilities`` contain ``"fast"``, prefers models
+        that also advertise ``"cheap"``, and breaks ties by lowest combined
+        numeric pricing (``input_per_million + output_per_million``), else
+        preserves provider order.
         """
         value, error, loaded, failed = self._retained_record(key)
         if (error or not self._fresh_record(loaded, failed) or not isinstance(value, dict)
@@ -555,51 +649,43 @@ class ProviderCatalog:
         metadata = value.get('providerMetadata') or {}
         if not isinstance(metadata, dict) or metadata.get('module') != module:
             return None
-        info = metadata.get('modelListInfo') or {}
-        provenance = value['modelsProvenance']
-        if (not isinstance(info, dict) or type(info.get('version')) is not int or info['version'] != 1
-                or info.get('source') != provenance):
-            return None
-        purposes = info.get('purpose_recommendations')
-        ranked = purposes.get(purpose) if isinstance(purposes, dict) else None
-        if (not isinstance(ranked, list) or not 1 <= len(ranked) <= 32
-                or any(not isinstance(model, str) or not model.strip() or len(model) > 200
-                       for model in ranked) or len(set(ranked)) != len(ranked)):
-            return None
         models = value.get('models') or []
         if not isinstance(models, list):
             return None
-        # Count only the bounded ranked IDs. Never copy model bodies or infer
-        # aliases, family, suitability or ranking from other catalog fields.
-        counts = dict.fromkeys(ranked, 0)
-        for model in models:
-            identity = model.get('id') if isinstance(model, dict) else None
-            if isinstance(identity, str) and identity in counts:
-                counts[identity] += 1
-        model = next((model for model in ranked if counts[model] == 1), None)
-        return ({'model': model, 'provenance': provenance, 'basis': 'provider-purpose'}
-                if model is not None else None)
-
-    def suggestion_model_limits(self, key, module, model):
-        """Borrow only exact cached model limits, never defaults for another model."""
-        value, error, loaded, failed = self._retained_record(key)
-        if (error or not self._fresh_record(loaded, failed) or not isinstance(value, dict)
-                or not value.get('modelsSupported')
-                or value.get('modelsProvenance') not in {'provider-api', 'configured', 'static'}):
-            return None, None
-        metadata, models = value.get('providerMetadata'), value.get('models')
-        if not isinstance(metadata, dict) or metadata.get('module') != module or not isinstance(models, list):
-            return None, None
-        match = None
-        for row in models:
-            if isinstance(row, dict) and row.get('id') == model:
-                if match is not None:
-                    return None, None
-                match = row
-        if match is None:
-            return None, None
-        return tuple(number if type(number) is int and number > 0 else None
-                     for number in (match.get('context_window'), match.get('max_input_tokens')))
+        candidates = []
+        for index, model in enumerate(models):
+            if not isinstance(model, dict):
+                continue
+            identity = model.get('id')
+            if not isinstance(identity, str) or not identity.strip():
+                continue
+            caps = model.get('capabilities')
+            if not isinstance(caps, list):
+                continue
+            cap_set = {cap for cap in caps if isinstance(cap, str)}
+            if 'fast' not in cap_set:
+                continue
+            is_cheap = 'cheap' in cap_set
+            pricing = model.get('pricing')
+            price_sum = None
+            if isinstance(pricing, dict):
+                inp = pricing.get('input_per_million')
+                out = pricing.get('output_per_million')
+                if (isinstance(inp, (int, float)) and not isinstance(inp, bool)
+                        and isinstance(out, (int, float)) and not isinstance(out, bool)
+                        and math.isfinite(inp) and math.isfinite(out)):
+                    price_sum = float(inp) + float(out)
+            candidates.append((
+                0 if is_cheap else 1,
+                0 if price_sum is not None else 1,
+                price_sum if price_sum is not None else 0.0,
+                index,
+                identity,
+            ))
+        if not candidates:
+            return None
+        best = min(candidates)
+        return {'model': best[4], 'provenance': value['modelsProvenance'], 'basis': 'provider-fast'}
 
     def discard(self, key):
         self._forget(key)
@@ -626,7 +712,7 @@ class ProviderCatalog:
         except OSError:
             pass  # A read-only cache must never prevent using a provider.
 
-    async def get(self, key, loader, refresh=False, *, revision=None):
+    async def get(self, key, loader, refresh=False, *, revision=None, silent=False):
         self.peek(key)
         same_revision = revision is None or self.revision(key) == revision
         if not refresh and same_revision:
@@ -642,8 +728,15 @@ class ProviderCatalog:
                 await asyncio.shield(self.pending[key])
             except Exception:
                 pass
-            return await self.get(key, loader, refresh=refresh, revision=revision)
+            return await self.get(key, loader, refresh=refresh, revision=revision, silent=silent)
+        if key in self.pending and not silent:
+            # An explicit caller joined a silent background refresh: surface progress.
+            self.silent_pending.discard(key)
         if key not in self.pending:
+            has_cached = key in self.loaded_at
+            is_silent = bool(silent and has_cached)
+            if is_silent:
+                self.silent_pending.add(key)
             async def load():
                 try:
                     async with self.load_limit:
@@ -654,6 +747,9 @@ class ProviderCatalog:
                     self.discard(key)
                     raise
                 except Exception as exc:
+                    if key in self.silent_pending and key in self.loaded_at:
+                        # Silent background refresh failure keeps the valid cached entry clean.
+                        raise
                     message, diagnostic = public_failure(exc)
                     self.entries[key] = (self.peek(key), message)
                     self.failed_at[key] = self.clock()
@@ -670,6 +766,7 @@ class ProviderCatalog:
                 finally:
                     self.pending.pop(key, None)
                     self.pending_revisions.pop(key, None)
+                    self.silent_pending.discard(key)
             self.pending_revisions[key] = revision
             self.pending[key] = asyncio.create_task(load())
         return copy.deepcopy(await asyncio.shield(self.pending[key]))
@@ -678,6 +775,7 @@ class ProviderCatalog:
         """One presentation shape for Settings, new chats and existing chats."""
         value = self.peek(key) or {}
         error = self.entries.get(key, (None, None))[1]
+        active = key in self.pending and key not in self.silent_pending
         return {
             'sharedCatalogKey': key[1], 'models': value.get('models', []),
             'metadata': value.get('providerMetadata'),
@@ -687,7 +785,7 @@ class ProviderCatalog:
             'loadedAt': self.loaded_at.get(key), 'failedAt': self.failed_at.get(key),
             'stale': key in self.loaded_at and not self._fresh(key),
             'phase': 'ready' if key in self.loaded_at else 'error' if error else 'working' if key in self.pending else 'unloaded',
-            'refreshing': key in self.pending,
+            'refreshing': active,
             **({'refreshError' if key in self.loaded_at else 'error': error} if error else {}),
         }
 

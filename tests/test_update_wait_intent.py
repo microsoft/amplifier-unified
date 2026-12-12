@@ -217,6 +217,24 @@ async def test_projection_binds_suspension_to_every_current_live_owner(prepared)
     assert app.state['updates']['updateAction']['canSuspend'] is False
 
 
+@pytest.mark.parametrize('status', ['running', 'idle'])
+async def test_persistent_worker_does_not_borrow_root_suspension_support(prepared, status):
+    app, manager = prepared, prepared.update_manager
+    session = app._session()
+    app.runtime.workers[session['id']] = {'runtimeOwnerId': 'original'}
+    await app.on_runtime_event('runtime.status', {'sessionId': session['id'],
+        'runtimeOwnerId': 'original', 'executionSuspensionSupported': True, 'status': 'working'})
+    await app.on_runtime_event('worker.updated', {'sessionId': session['id'],
+        'runtimeOwnerId': 'original', 'id': 'persistent-child', 'kind': 'session',
+        'persistent': True, 'status': status})
+    assert {row['kind'] for row in manager.app_blockers()} == {'conversation', 'worker'}
+    publish_targets(manager)
+    action = app.browser_state()['updates']['updateAction']
+    assert action['canWait'] is True
+    assert action['canSuspend'] is False
+    assert not app.state['updates'].get('drain')
+
+
 async def test_publication_reuses_blockers_and_index_without_another_history_pass(prepared, monkeypatch):
     app, manager = prepared, prepared.update_manager
     session = app._session()
@@ -358,7 +376,7 @@ async def test_wait_refuses_new_queued_turn_without_consuming_or_unholding(prepa
     assert app.db.execute('SELECT 1 FROM commands WHERE id=?', ('release-queue',)).fetchone() is None
 
 
-async def test_wait_allows_queued_steering_of_the_same_active_generation(prepared):
+async def test_wait_allows_queued_input_to_the_existing_owner(prepared):
     app, session = prepared, prepared._session()
     session.update(status='working', collaborationGeneration={'id': 'original', 'terminal': False})
     await app.dispatch('conversation.send', {'sessionId': session['id'], 'text': 'Correction',
@@ -367,9 +385,79 @@ async def test_wait_allows_queued_steering_of_the_same_active_generation(prepare
     result = await app.dispatch('conversation.queue.sendNow', {'sessionId': session['id'],
         'itemId': 'queued-before-wait', 'expectedQueueRevision': session['queuedMessages']['revision']},
         command_id='steer-queue')
-    assert result['steering']['generationId'] == 'original'
-    app.runtime.steer.assert_awaited_once()
-    assert not app.runtime.sent and session['queuedMessages']['items'] == []
+    assert result['delivery'] == 'accepted' and 'steering' not in result
+    app.runtime.steer.assert_not_awaited()
+    assert app.runtime.sent == [(session['id'], 'Correction', 'queued-before-wait')]
+    assert session['queuedMessages']['items'] == []
+
+
+@pytest.mark.parametrize('phase', ['before-preparation', 'during-preparation', 'before-admission'])
+async def test_idle_owner_cannot_start_a_turn_across_update_wait(prepared, phase):
+    import asyncio
+    from types import SimpleNamespace
+    from amplifier_web.runtime import RuntimeManager, RuntimeStartupError
+
+    app, manager = prepared, RuntimeManager()
+    session = app._session()
+    session.update(status='working', collaborationGeneration={'id': 'original', 'terminal': False})
+    update_drain.bind(app, manager)
+    ready = asyncio.get_running_loop().create_future()
+    ready.set_result(True)
+    manager.workers[session['id']] = {'process': SimpleNamespace(returncode=None), 'ready': ready}
+    manager._admit = AsyncMock(return_value=('row', 'rpc', 'future'))
+    manager._reply = AsyncMock(return_value={
+        'accepted': False, 'effect': 'none', 'configurationRequired': True})
+    admitted = []
+
+    async def prepare(snapshot, emit, *, admission_check):
+        if phase == 'during-preparation':
+            await wait(app)
+        admission_check()
+
+    async def request(sid, op, *, guard, **payload):
+        if phase == 'before-admission':
+            await wait(app)
+        guard()
+        admitted.append(payload)
+
+    manager._start_for_input = AsyncMock(side_effect=prepare)
+    manager._request = AsyncMock(side_effect=request)
+    if phase == 'before-preparation':
+        await wait(app)
+    snapshot = copy.deepcopy(session)
+    with pytest.raises(RuntimeStartupError, match='waiting to update'):
+        await manager.send(snapshot, 'Saved input', 'same-input', AsyncMock())
+    assert not admitted and snapshot == session
+    manager._admit.assert_awaited_once()
+    assert manager._admit.call_args.args[2]['input_id'] == 'same-input'
+    assert manager._start_for_input.await_count == (phase != 'before-preparation')
+
+
+@pytest.mark.parametrize('result', [
+    {'accepted': True, 'inputId': 'same-input'},
+    {'accepted': False, 'disposition': 'unknown'},
+])
+async def test_update_wait_does_not_replay_active_or_uncertain_input(prepared, result):
+    import asyncio
+    from types import SimpleNamespace
+    from amplifier_web.runtime import RuntimeManager
+
+    app, manager = prepared, RuntimeManager()
+    session = app._session()
+    session.update(status='working', collaborationGeneration={'id': 'original', 'terminal': False})
+    await wait(app)
+    update_drain.bind(app, manager)
+    ready = asyncio.get_running_loop().create_future()
+    ready.set_result(True)
+    manager.workers[session['id']] = {'process': SimpleNamespace(returncode=None), 'ready': ready}
+    manager._admit = AsyncMock(return_value=('row', 'rpc', 'future'))
+    manager._reply = AsyncMock(return_value=result)
+    manager._start_for_input = AsyncMock()
+    manager._request = AsyncMock()
+    assert await manager.send(copy.deepcopy(session), 'Saved input', 'same-input', AsyncMock()) == result
+    manager._admit.assert_awaited_once()
+    manager._start_for_input.assert_not_awaited()
+    manager._request.assert_not_awaited()
 
 
 async def test_queue_rechecks_wait_and_generation_after_history_read(prepared, monkeypatch):

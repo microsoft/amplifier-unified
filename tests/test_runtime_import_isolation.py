@@ -64,8 +64,14 @@ def test_apply_settings_does_not_require_server_dependencies():
     assert result.returncode == 0, result.stderr + result.stdout
 
 
-@pytest.mark.parametrize("entrypoint,refresh", [("update_probe.py", False), ("update_probe.py", True), ("runtime_worker.py", False)])
-def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, refresh):
+@pytest.mark.parametrize("entrypoint,refresh,packaged,preloaded", [
+    ("update_probe.py", False, False, False),
+    ("update_probe.py", True, False, False),
+    ("runtime_worker.py", False, False, False),
+    pytest.param("runtime_worker.py", False, True, False, id="retained-package"),
+    pytest.param("runtime_worker.py", False, True, True, id="foreign-package-already-loaded"),
+])
+def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, refresh, packaged, preloaded):
     outer = tmp_path / "host-site-packages"
     package = outer / "amplifier_web"
     package.mkdir(parents=True)
@@ -86,7 +92,7 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
     (foundation / "transcript_guard.py").write_text(
         "class NativeTranscriptGuard: pass\nclass NativeTranscriptConflict(RuntimeError): pass\n"
     )
-    for name in (entrypoint, "runtime_protocol.py", "shell_tool_containment.py", "message_delivery.py", "response_completion.py", "ownership.py", "__init__.py", "runtime_bootstrap.py", "update_diagnostics.py", "runtime_qualification.py", "runtime_environment.py"):
+    for name in (entrypoint, "runtime_protocol.py", "shell_tool_containment.py", "message_delivery.py", "response_completion.py", "ownership.py", "__init__.py", "runtime_bootstrap.py", "runtime_preparation.py", "update_diagnostics.py", "runtime_qualification.py", "runtime_environment.py"):
         if (PACKAGE / name).exists():
             shutil.copy2(PACKAGE / name, package / name)
     shutil.copytree(PACKAGE.parent / "amplifier_operations", outer / "amplifier_operations")
@@ -112,6 +118,42 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
         else:
             raise AssertionError("host distribution metadata leaked")
     """)
+    if packaged:
+        # A paused packaged worker keeps its old interpreter and dependencies,
+        # whose site-packages also contain the previous application. The new
+        # worker script must bind its own app before the packaged policy imports
+        # consumer_runtime. The real startup/preparation entry uses fixture
+        # dependency policy and payload loaders; no model or installer runs.
+        (foundation.parent / "modules.py").write_text(textwrap.dedent("""
+            from contextlib import contextmanager
+            active = False
+            class DependencyInstallationDenied(Exception): pass
+            @contextmanager
+            def dependency_installation_policy(allowed):
+                global active
+                assert allowed is False
+                active = True
+                try:
+                    yield
+                finally:
+                    active = False
+        """))
+        scope = textwrap.dedent("""
+            from contextlib import contextmanager
+            from types import SimpleNamespace
+            import os
+            @contextmanager
+            def source_scope():
+                from amplifier_foundation import modules
+                assert modules.active
+                yield SimpleNamespace(sha256=os.environ['AMPLIFIER_CONSUMER_BUNDLE_SHA256'],
+                                      sources=(), content=())
+        """)
+        (package / "consumer_runtime.py").write_text(checks + scope)
+        old_package = runtime / "amplifier_web"
+        old_package.mkdir()
+        (old_package / "__init__.py").write_text("VERSION = 'retained-app'\n")
+        (old_package / "consumer_runtime.py").write_text(scope)
     (package / "host").mkdir()
     (package / "host" / "__init__.py").write_text("")
     (package / "host" / "session.py").write_text(
@@ -132,12 +174,21 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
     # Add only the runtime's
     # dependency path and the script directory, never the host site-packages root.
     runner = textwrap.dedent("""
-        import asyncio, runpy, sys
+        import asyncio, os, runpy, sys
         from pathlib import Path
         script = Path(sys.argv[1])
         sys.path.insert(0, sys.argv[2])
         sys.path.insert(0, str(script.parent))
         refresh = sys.argv[3] == "refresh"
+        packaged, preloaded = sys.argv[4:6]
+        if packaged == "yes":
+            os.environ.update(AMPLIFIER_RUNTIME_IMMUTABLE="1",
+                AMPLIFIER_CONSUMER_BUNDLE=sys.argv[2],
+                AMPLIFIER_CONSUMER_BUNDLE_SHA256="a" * 64)
+        else:
+            for key in ("AMPLIFIER_RUNTIME_IMMUTABLE", "AMPLIFIER_CONSUMER_BUNDLE",
+                        "AMPLIFIER_CONSUMER_BUNDLE_SHA256"):
+                os.environ.pop(key, None)
         sys.argv = [str(script), "/unused", "anchors"] + (["--refresh-dependencies"] if refresh else [])
         if script.name == "update_probe.py":
             runpy.run_path(str(script), run_name="__main__")
@@ -148,18 +199,54 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
             # bootstrap. It must use only direct sibling/stdlib imports here.
             assert "amplifier_web" not in sys.modules
             worker.start.__func__.__globals__["publish"] = lambda event: print(event)
-            asyncio.run(worker.start({"id": "test"}))
+            async def start():
+                if packaged == "yes":
+                    assert worker.preparation_report == {"runtimePreparation": {
+                        "version": 1, "immutable": True, "dependencyInstallation": False,
+                        "policy": "foundation-dependency-installation",
+                        "sourceResolution": "packaged", "bundleSha256": "a" * 64,
+                        "sourceCount": 0}}
+                await worker.start({"id": "test"}, raise_errors=True)
+            # Exercise the production bootstrap/policy order, before any work,
+            # without starting a model or opening conversation state.
+            worker._run = start
+            if preloaded == "yes":
+                import amplifier_web
+                assert amplifier_web.VERSION == "retained-app"
+                before = set(sys.modules)
+                try:
+                    asyncio.run(worker.run())
+                except ImportError as error:
+                    assert str(error) == "A different amplifier_web package is already loaded"
+                else:
+                    raise AssertionError("Already-loaded foreign app was accepted")
+                assert sys.modules["amplifier_web"] is amplifier_web
+                assert worker.preparation_report == {}
+                assert "amplifier_web.consumer_runtime" not in sys.modules
+                assert "amplifier_foundation.modules" not in sys.modules
+                assert not (set(sys.modules) - before) & {"amplifier_operations", "amplifier_kernels"}
+                print("PRELOADED_REFUSED")
+            else:
+                asyncio.run(worker.run())
     """)
+    retained = {path.relative_to(runtime): path.read_bytes()
+                for path in runtime.rglob("*") if path.is_file()}
     result = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", runner, str(package / entrypoint), str(runtime), "refresh" if refresh else "ordinary"],
+        [sys.executable, "-I", "-S", "-B", "-c", runner, str(package / entrypoint), str(runtime),
+         "refresh" if refresh else "ordinary", "yes" if packaged else "no", "yes" if preloaded else "no"],
         capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == 0, result.stderr + result.stdout
+    assert {path.relative_to(runtime): path.read_bytes()
+            for path in runtime.rglob("*") if path.is_file()} == retained
     if entrypoint == "update_probe.py":
         assert '"ok": true' in result.stdout, result.stdout
         if refresh:
             assert '"dependenciesPrepared": true' in result.stdout
             assert '"standalone"' not in result.stdout and '"providersPresent"' not in result.stdout
+    elif preloaded:
+        assert "PRELOADED_REFUSED" in result.stdout, result.stdout
+        assert "ISOLATED" not in result.stdout, result.stdout
     else:
         assert "ISOLATED" in result.stdout, result.stdout
 

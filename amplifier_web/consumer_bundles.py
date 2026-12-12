@@ -24,6 +24,19 @@ TARGETS = frozenset(f"{system}-{arch}" for system in ("darwin", "linux", "window
 MANIFEST = "bundle.json"
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_FILES = 200_000
+_PYCACHE_RE = re.compile(r"(.+)\.cpython-\d+(?:\.opt-[12])?\.pyc")
+
+
+def is_generated_bytecode(relative, listed):
+    """Return True for a PEP 3147 __pycache__/*.pyc file belonging to a listed .py file."""
+    path = PurePosixPath(relative)
+    if path.parent.name != "__pycache__":
+        return False
+    match = _PYCACHE_RE.fullmatch(path.name)
+    if match is None:
+        return False
+    source = (path.parent.parent / f"{match.group(1)}.py").as_posix()
+    return source in listed
 
 
 def _io_path(path):
@@ -137,10 +150,34 @@ def repair_snapshot(folder, *, expected_sha256, target):
     return {"sha256": hashlib.sha256(raw).hexdigest(), "files": len(observed), "bytes": total}
 
 
+def load_manifest(folder, *, expected_sha256=None, target=None, check_cancelled=None):
+    """Verify the bundle directory, manifest digest and inventory schema without hashing payload files."""
+    folder = Path(folder).absolute()
+    if _io_path(folder).is_symlink() or not _io_path(folder).is_dir():
+        raise ValueError("Bundle must be a real directory")
+    manifest = folder / MANIFEST
+    if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
+        raise ValueError("Bundle manifest is too large")
+    raw = _io_path(manifest).read_bytes()
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256):
+            raise ValueError("Invalid selected bundle digest")
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("Bundle differs from the selected release")
+    value = json.loads(raw, object_pairs_hook=_object)
+    wanted = _bundle_inventory(value, target=target, check_cancelled=check_cancelled)
+    return value, wanted
+
+
 def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelled=None):
     """Check the full inventory, platform, interpreter and supplied release hash."""
-    return _validate_bundle(folder, expected_sha256=expected_sha256, target=target,
-                            check_cancelled=check_cancelled)
+    folder = Path(folder).absolute()
+    value, wanted = load_manifest(folder, expected_sha256=expected_sha256, target=target,
+                                  check_cancelled=check_cancelled)
+    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
+    if seen != wanted.keys():
+        raise ValueError("Bundle is missing release files")
+    return value
 
 
 def _members(folder, wanted):
@@ -157,7 +194,10 @@ def _members(folder, wanted):
                 continue
             entry = wanted.get(relative)
             if entry is None:
-                raise ValueError("Bundle contains an unlisted file")
+                if is_generated_bytecode(relative, wanted):
+                    _regular(folder / relative)
+                    continue
+                raise ValueError(f"Bundle contains an unlisted file: {relative}")
             yield relative, folder / relative, entry
 
 
@@ -204,29 +244,7 @@ def _verify_members(folder, wanted, *, check_cancelled=None):
     return seen
 
 
-def _validate_bundle(folder, *, expected_sha256=None, target=None, extra_files=(), check_cancelled=None):
-    """Internal recovery check of exact extra facts; public validation stays strict."""
-    folder = Path(folder).absolute()
-    if _io_path(folder).is_symlink() or not _io_path(folder).is_dir():
-        raise ValueError("Bundle must be a real directory")
-    manifest = folder / MANIFEST
-    if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
-        raise ValueError("Bundle manifest is too large")
-    raw = _io_path(manifest).read_bytes()
-    if expected_sha256 is not None:
-        if not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256):
-            raise ValueError("Invalid selected bundle digest")
-        if hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise ValueError("Bundle differs from the selected release")
-    value = json.loads(raw, object_pairs_hook=_object)
-    wanted = _bundle_inventory(value, target=target, extra_files=extra_files, check_cancelled=check_cancelled)
-    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
-    if seen != wanted.keys():
-        raise ValueError("Bundle is missing release files")
-    return value
-
-
-def _bundle_inventory(value, *, target=None, extra_files=(), check_cancelled=None):
+def _bundle_inventory(value, *, target=None, check_cancelled=None):
     """Validate identity and member declarations without reading payload bytes."""
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
             or value["schema_version"] != 1 or value.get("product") != "amplifier-unified"
@@ -248,7 +266,7 @@ def _bundle_inventory(value, *, target=None, extra_files=(), check_cancelled=Non
     # volumes, irrespective of the system that is validating the package.
     member_key = (lambda name: name) if value["target"].startswith("linux-") else str.casefold
     wanted, identities = {}, set()
-    for entry in [*files, *extra_files]:
+    for entry in files:
         if check_cancelled is not None:
             check_cancelled()
         if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size", "mode"}:

@@ -365,7 +365,6 @@ async def _combined_seed(served):
     from amplifier_web.message_queue import enqueue
     enqueue(service, row, {'text': 'kept held input'}, 'synthetic-held-input', 'ui')
     row['queuedMessages']['status'] = 'held'
-    service.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=2)
     service.state['settings']['updates'].update(autoCheck=False, autoInstall=False, channel='recommended')
     service._save_changes(sessions={row['id']}, globals={'settings'})
     # Named protected files are synthetic stored inputs, not a Task Scheduler
@@ -467,8 +466,7 @@ def test_combined_reset_order_preservation_and_sqlite_reopen(combined_home, monk
 
     async def exercise():
         expected = {'preferredVoice': 'gpt-live-1', 'voiceName': 'marin',
-                    'voiceInterruptions': True, 'bundle': 'work',
-                    'suggestedMessages': False, 'suggestedMessagesRevision': 3}
+                    'voiceInterruptions': True, 'bundle': 'work'}
         async with _combined_service(combined_home) as (served, _client):
             service = served['service']
             seeded = await _combined_seed(served)
@@ -1455,7 +1453,7 @@ def _settings_owner(case):
                     if row['name'] == 'amplifier-foundation')
     distribution = metadata.distribution('amplifier-foundation')
     original = json.loads(distribution.read_text('direct_url.json'))
-    assert selected == original['vcs_info']['commit_id'] == '471378ae5c49fe67e2d7422456e656e9acd5f954'
+    assert selected == original['vcs_info']['commit_id'] == 'de0953663b1f467f6a53eb209e7c282cd11fed59'
     # Git on native runners may materialize CRLF. Compare the immutable Python
     # source's Git line endings, not an incidental checkout setting.
     digest = hashlib.sha256(Path(settings.__file__).read_bytes().replace(b'\r\n', b'\n')).hexdigest()

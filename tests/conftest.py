@@ -46,6 +46,7 @@ SERVICE_VARIABLES = (
     'AMPLIFIER_RUNTIME_IMMUTABLE',  # runtime_preparation.preparation_scope
     'AMPLIFIER_CONSUMER_BUNDLE',  # consumer_runtime.source_scope, runtime selection
     'AMPLIFIER_CONSUMER_BUNDLE_SHA256',  # consumer_runtime.source_scope, runtime selection
+    'AMPLIFIER_RUNTIME_CONTENT',  # consumer_runtime.source_scope
     'AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH',  # session_files.capture_sessions_dir
     'OPENAI_BASE_URL',  # native_provider._official_endpoint
     'INVOCATION_ID',  # deployment_service.current_process_is_unit_managed

@@ -4,6 +4,12 @@
 verify automatic publication and installed-package smoke → compose, check and
 promote the same app version for every declared platform.
 
+Maintainers use [Cut a release](../RELEASING.md): **Request release** prepares
+the PR on GitHub, and **Deliver application release** owns all-platform delivery
+after normal merge/publication. No contributor's machine is part of that path.
+The detailed commands below remain the canonical owners and exceptional repair
+procedures, not additional manual steps for the hosted workflow.
+
 **Target:** five minutes or less from routine version/notes preparation through
 published-package smoke, once behavior is qualified. Include required CI and runner
 queues. Record setup, orchestration, queue and required-check overruns separately;
@@ -31,6 +37,13 @@ their inputs changed. Preserve authored source when resolving generated-asset
 conflicts; rebuild once for the selected version rather than merging bundles by hand.
 
 ## Routine release
+
+Use the hosted entry in [Cut a release](../RELEASING.md) for already-merged work.
+Supply the authored notes and notice assessment, inspect the generated draft and
+ordinary Fast result, then mark ready and merge through repository rules. The
+remaining steps run on GitHub. The workflow does not bypass required approval,
+alter permissions, or solicit a reviewer. When preparing an existing change PR
+or repairing an exceptional producer failure, the equivalent owner steps are:
 
 1. Choose the version and author the entry below, outside the source checkout.
 2. In the owned prepared isolated environment, run the single preparation/build
@@ -77,6 +90,17 @@ Intel Mac, Linux ARM64, Linux x64 (also WSL), Windows x64 and Windows ARM64. Run
 per-target recipe sequences need not match. An OS-specific app fix still receives
 a recipe and native smoke on every target; compatible runtime packages keep their
 exact existing bytes and signing proof.
+
+The routine hosted delivery freezes its public runtime selections and sequence
+once, publishes the six compositions, and runs the same native package checks
+against their exact public recipes before changing any channel. Its merged
+release request is the release owner's conditional recommendation. On all-target
+and original installed-package smoke success, it updates Experimental, Preview
+and Recommended together in one fast-forward and verifies ordinary public
+readback. This removes an intermediate partial Experimental transition from the
+routine path. The following staged path remains useful for an explicitly scoped
+native/installer qualification or a diagnostic; those effects are not repeated
+by the hosted routine.
 
 1. Run the existing `package_consumer_composition.py release` for every declared
    target, selecting each qualified runtime and its input digest. Publish their
@@ -182,6 +206,13 @@ Advertise the new application only when every declared target has its verified
 Recommended recipe and the bridge is complete. The installed bootstrap must read the selected candidate; a compatible bootstrap
 can launch it directly without a second copy-back or restart. Package assets,
 channel promotion and installer readiness remain separate receipts.
+
+For reused runtimes, `release.py advertise-composed` validates the complete
+archives through their distinct composition, public-byte, native-smoke and
+Recommended-selection evidence. It does not manufacture a new original native
+producer receipt. The hosted delivery invokes this existing advertisement owner
+last; an unconfirmed bridge keeps its final completion open. The original
+`advertise` path for original complete native producers remains unchanged.
 
 Fence a channel write with its exact Git parent and retained catalog. Do not
 refresh the ordinary public URL solely to recheck an unchanged parent immediately

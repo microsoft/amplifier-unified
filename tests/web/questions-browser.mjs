@@ -355,9 +355,8 @@ try{
   if(output)await page.screenshot({path:join(output,`question-choice-collapsed-${width}.png`)});
  }
  await page.setViewportSize({width:1280,height:900});
- await card(ready.required).getByText('Question context',{exact:true}).click();
- await expect(card(ready.required).getByText('This step waits for your answer. Other work can continue.')).toBeVisible();
- await card(ready.required).getByText('Question context',{exact:true}).click();
+ await expect(card(ready.required).getByText('Question context',{exact:true})).toHaveCount(0);
+ await expect(page.getByRole('button',{name:'3 questions waiting',exact:true})).toBeVisible();
  assert.equal(await card(ready.required).getByRole('button',{name:'Skip question'}).count(),0);
  // A neighboring handoff must not reuse the questions component identity.
  // Keep the strict, unscoped question selectors: duplicate cards are a defect.

@@ -24,10 +24,8 @@ def install(coordinator):
               and data.get('status') not in {'error', 'cancelled'}):
             messages = await coordinator.get('context').get_messages()
             last = messages[-1] if messages else {}
-            response = last.get('content', '') if last.get('role') == 'assistant' and not last.get('tool_calls') else ''
-            if isinstance(response, list):
-                response = ''.join(block.get('text', '') for block in response
-                                   if isinstance(block, dict) and block.get('type') in {'text', 'output_text'})
+            from ..native_message_projection import text_blocks
+            response = ''.join(text_blocks(last)) if last.get('role') == 'assistant' and not last.get('tool_calls') else ''
             current['completed'] = True
             # Completion hooks may ask the mounted provider to evaluate the
             # response. Their output is auxiliary, while usage stays observable.

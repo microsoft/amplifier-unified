@@ -304,7 +304,8 @@ def test_native_navigation_keeps_index_wide_input_ambiguity_without_body_scan(st
     monkeypatch.setattr(TranscriptIndex, "read_positions", read)
     index = query(session)
     assert reads == [] and "text" not in json.dumps(index)
-    identity = index["turns"][0]["id"]
+    assert index["turns"] == [], "peer and unclassified marked input is not a human navigation tick"
+    identity = automatic_history.display_message(native, 0, session)["id"]
     focused = query(session, message_id=identity, window=True, _raw_window=True)
     assert reads == [list(range(MESSAGE_LIMIT))]
     native_row = focused["messages"][0]

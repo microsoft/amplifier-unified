@@ -95,8 +95,9 @@ class Operations:
         # History supplies native identity hints, never present activity. Only
         # this host's observations and actual ownership checks can delay updates.
         self._activity = {}
-        self._activity_unknown = set()
-        self._unrecorded_native = set()
+        # One exact observation owns both its uncertainty and native hint.
+        # A later terminal result must release both, even with a warm worker.
+        self._unobserved = {}
         self._native_blockers = set()
         self._restore_native_hints()
         self.adapters = {}
@@ -106,7 +107,7 @@ class Operations:
         return ({row['sessionId'] for row in self._activity.values()
                  if row['current'] and not self._released(row)}
                 | {row['sessionId'] for row in self.pending.values() if row['current']}
-                | {key[0] for key in self._activity_unknown})
+                | {key[0] for key, current in self._unobserved.items() if current})
 
     def _current_dependency(self, sid):
         runtime = getattr(self.service, 'runtime', None)
@@ -116,7 +117,7 @@ class Operations:
                 or not callable(getattr(runtime, 'stopped_boundary', None))
                 or sid in workers or sid in preparations
                 or any(row['current'] and row['sessionId'] == sid for row in self.pending.values())
-                or any(key[0] == sid for key in self._activity_unknown))
+                or any(key[0] == sid and current for key, current in self._unobserved.items()))
 
     def native_dependency_holds(self):
         """Exact old native IDs to check, not a claim that work is still running."""
@@ -125,8 +126,8 @@ class Operations:
             if not self._released(row) and (not row['current'] or
                     row['state'] == 'outcome_unknown' and row.get('controlAvailable') is False):
                 result.setdefault(sid, set()).add(row['runtimeSessionId'])
-        for sid, native in self._unrecorded_native:
-            result.setdefault(sid, set()).add(native)
+        for key in self._unobserved:
+            result.setdefault(key[0], set()).add(key[3])
         current = self.active_session_ids()
         for sid in tuple(result):
             if sid in current or self._current_dependency(sid):
@@ -204,8 +205,13 @@ class Operations:
     @staticmethod
     def _activity_row(value, *, current=True):
         return {'current': current, **{name: value.get(name) for name in (
-            'sessionId', 'runtimeSessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease',
-            'controlAvailable')}}
+            'sessionId', 'id', 'runtimeSessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease',
+            'controlAvailable', 'ownerId', 'producer', 'kind')}}
+
+    @staticmethod
+    def _observation_key(value):
+        return tuple(value.get(name) if isinstance(value.get(name), str) else None for name in (
+            'sessionId', 'id', 'hostRuntimeOwnerId', 'runtimeSessionId', 'ownerId', 'producer', 'kind'))
 
     def _restore_native_hints(self, session_id=None, runtime_owner_id=None):
         """Keep original child IDs without resurrecting historical activity."""
@@ -287,6 +293,9 @@ class Operations:
         identity = event.get('operationId')
         observation = {'sessionId': session_id, 'id': identity if isinstance(identity, str) else None,
                        'runtimeOwnerId': runtime_owner_id, 'current': True, 'ended': False}
+        binding = self._observation_key({**observation, 'hostRuntimeOwnerId': runtime_owner_id,
+            'runtimeSessionId': runtime_session_id, 'ownerId': event.get('ownerId'),
+            'producer': event.get('source'), 'kind': event.get('kind')})
         def ingest():
             # Only proved containment release invalidates a queued observer.
             # Root exit alone must retain an unknown receipt even if its first
@@ -295,8 +304,15 @@ class Operations:
                 if not observation['current']:
                     raise ValueError('The operation runtime ended before observation')
                 prior = self.journal.db.execute(
-                    "SELECT json_extract(value,'$.hostRuntimeOwnerId') FROM operations WHERE id=?",
+                    "SELECT json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.state'), "
+                    "session_id, id, json_extract(value,'$.runtimeSessionId'), json_extract(value,'$.ownerId'), "
+                    "json_extract(value,'$.producer'), json_extract(value,'$.kind') FROM operations WHERE id=?",
                     (event.get('operationId'),)).fetchone()
+                # A rejected delayed/duplicate event cannot resurrect the same
+                # finished operation. Read only this record's fixed metadata,
+                # in the journal's existing lock, never output or event history.
+                observation['released'] = bool(prior and prior[1] in SETTLED
+                    and (prior[2], prior[3], prior[0], *prior[4:]) == binding)
                 if prior and prior[0] and prior[0] != runtime_owner_id:
                     raise ValueError('Operation observation runtime owner changed')
                 value, changed = self.journal.ingest(session_id, runtime_session_id, event, **retention)
@@ -330,11 +346,13 @@ class Operations:
             key = (session_id, observation['id'])
             if observation['current']:
                 if failed:
-                    # Missing observation is not completion. The original
-                    # runtime-end owner, not this projection, releases it.
-                    self._unrecorded_native.add((session_id, runtime_session_id))
-                    if not observation['ended']:
-                        self._activity_unknown.add((*key, runtime_owner_id))
+                    # Keep genuinely missing observations. A newer terminal
+                    # result releases an older failure, in either callback order.
+                    previous = self._activity.get(key)
+                    completed = (previous is not None and self._released(previous)
+                                 and self._observation_key(previous) == binding)
+                    if not observation.get('released') and not completed:
+                        self._unobserved[binding] = not observation['ended']
                 else:
                     value, _ = done.result()
                     key = (session_id, value['id'])
@@ -342,13 +360,13 @@ class Operations:
                     if previous is None or previous['revision'] < value['revision']:
                         self._activity[key] = self._activity_row(value, current=not observation['ended'])
                     if self._released(self._activity[key]):
-                        self._activity_unknown.discard((*key, runtime_owner_id))
-                    # Keep a terminal revision only while an earlier observer
-                    # can still return. A late callback cannot revive old work.
-                    if (self._released(self._activity[key]) and not any(
-                            row['current'] and (row['sessionId'], row['id']) == key
-                            for row in self.pending.values())):
-                        self._activity.pop(key)
+                        self._unobserved.pop(self._observation_key(self._activity[key]), None)
+                # Keep a terminal revision only while an earlier observer
+                # can still return. A late failed callback also ends this hold.
+                if (key in self._activity and self._released(self._activity[key]) and not any(
+                        row['current'] and (row['sessionId'], row['id']) == key
+                        for row in self.pending.values())):
+                    self._activity.pop(key)
             if failed or event.get('phase') != 'output':
                 self._wake_update()
             self.notify()
@@ -768,8 +786,9 @@ class Operations:
                             after = identity
             # The old observer no longer keeps this host busy. Its uncertain
             # effects stay in history; native ownership is checked separately.
-            self._activity_unknown = {key for key in self._activity_unknown
-                                      if key[0] != session_id or runtime_owner_id and key[2] != runtime_owner_id}
+            for key in self._unobserved:
+                if key[0] == session_id and (runtime_owner_id is None or key[2] == runtime_owner_id):
+                    self._unobserved[key] = False
             self._restore_native_hints(session_id, runtime_owner_id)
         self._wake_update()
         self.notify()

@@ -10,21 +10,11 @@ import os
 from pathlib import Path
 import sys
 
+# Absolute import: runtime.py invokes this file directly as a standalone script.
+from amplifier_web.native_message_projection import text_content
+
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_MESSAGES = 100
-
-
-def text_content(message):
-    content = message.get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            block.get("text", "") for block in content
-            if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
-            and isinstance(block.get("text"), str)
-        )
-    return ""
 
 
 def query(request):

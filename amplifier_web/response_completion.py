@@ -61,12 +61,9 @@ class ResponseBlocks:
         if (not self.valid or self.generation != generation or len(self.blocks) != self.total
                 or row.get("role") != "assistant" or row.get("tool_calls")):
             return None
-        content = row.get("content")
-        texts = ([content] if isinstance(content, str) else
-                 [block.get("text") for block in content if isinstance(block, dict)
-                  and block.get("type") in {"text", "output_text"}]
-                 if isinstance(content, list) else [])
-        texts = [text for text in texts if isinstance(text, str) and text]
+        # Absolute import: runtime_worker loads response_completion without a parent package.
+        from amplifier_web.native_message_projection import text_blocks
+        texts = text_blocks(row)
         public = [block for block in self.blocks.values() if block["text"]]
         if not texts or texts != [block["text"] for block in public]:
             return None

@@ -39,8 +39,10 @@ def test_worker_naming_protocol_drops_unrelated_payloads():
 
 async def test_live_naming_schedule_dedupes_service_turns_resumes_and_updates(monkeypatch,tmp_path):
     import sys
+    import yaml
     from amplifier_web.host.naming import LiveSessionNaming
     from amplifier_web.naming import persist
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / '.amplifier'))
     calls=[]
     class Config:
         initial_trigger_turn=2;update_interval_turns=5;max_retries=3
@@ -60,19 +62,21 @@ async def test_live_naming_schedule_dedupes_service_turns_resumes_and_updates(mo
         event={'type':'generation.finished','input_ids':[str(n)]}
         namer.observe(event);namer.observe(event)
         if namer.pending:await namer.pending
-    # Unified names after the first completed reply, even when the bundle's
-    # hook would default to its second turn.
+    # Default: settles after initial name without periodic turn-5 renames.
     await turn(1);assert calls==[False]
-    await turn(2);assert calls==[False]
-    for n in range(3,6):await turn(n)
-    assert calls==[False,False]
+    for n in range(2,6):await turn(n)
+    assert calls==[False]
+    # Enabling continuous_renaming re-enables turn-interval refreshes.
+    settings_path = tmp_path / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
     namer.observe({'type':'input.delivered','input_id':'service','source':'amplifier-child'})
     namer.observe({'type':'generation.finished','input_ids':['service']})
     assert len(namer.completed)==5
     namer=LiveSessionNaming(coordinator,tmp_path,lambda e:None,completed_inputs=list(namer.completed))
     for n in range(6,10):await turn(n)
-    assert calls==[False,False]
-    await turn(10);assert calls==[False,False,False]
+    assert calls==[False]
+    await turn(10);assert calls==[False,False]
 
 
 @pytest.mark.parametrize('foreground_status',['idle','stopped','error'])

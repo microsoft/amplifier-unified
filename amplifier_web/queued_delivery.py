@@ -66,7 +66,6 @@ def materialize(service, session, item, captured, *, manual=False):
     from .chat_navigation import prepare_human_post, promote_human_post, recent_activity
     from .next_message_configuration import _startup_inputs
     identity = item['id']
-    generation = active_generation(session) if manual else None
     previous = recent_activity(session)
     if session.get('title') in {'New chat', 'New conversation', 'A new conversation', 'Untitled conversation'}:
         from .naming import fallback_title
@@ -80,24 +79,24 @@ def materialize(service, session, item, captured, *, manual=False):
         attachments=copy.deepcopy(item.get('attachments', [])),
         **({'replyTo': copy.deepcopy(item['replyTo'])} if item.get('replyTo') else {}),
         delivery={'status': 'sending'}, interruptionRevision=session.get('interruptionRevision', 0),
-        **({'steering': {'generationId': generation, 'disposition': 'sending'}} if generation else
-           {'queuedTurnOnly': True}))
+        **({'queuedTurnOnly': True} if not manual else {}))
     promote_human_post(session, message, post)
-    if not generation:
+    if not manual:
         from .execution import ensure_turn
         ensure_turn(session, identity, item['text'])
-        session['status'] = 'working'
-        service._activity(session, 'processing', 'Preparing your message')
+    service._activity(session, 'processing', 'Preparing your message',
+                      reset=session['status'] not in {'working', 'starting'})
+    session['status'] = 'working'
     snapshot = copy.deepcopy(session)
-    if not generation:
-        # The queued choice belongs to this input. Later picker edits remain
-        # saved on the conversation for subsequent messages.
-        for key in _startup_inputs(session):
-            if key not in {'messages', 'id', 'interruptionRevision'}:
-                snapshot.pop(key, None)
-        snapshot.update({key: copy.deepcopy(value) for key, value in captured.items()
-                         if key != 'messages' and not key.startswith('queue')})
-        snapshot['interruptionRevision'] = session.get('interruptionRevision', 0)
+    # The native owner admits manual Send now into active work with its mounted
+    # settings. If idle, ordinary preparation uses this input's queued choices;
+    # later picker edits remain saved for subsequent messages.
+    for key in _startup_inputs(session):
+        if key not in {'messages', 'id', 'interruptionRevision'}:
+            snapshot.pop(key, None)
+    snapshot.update({key: copy.deepcopy(value) for key, value in captured.items()
+                     if key != 'messages' and not key.startswith('queue')})
+    snapshot['interruptionRevision'] = session.get('interruptionRevision', 0)
     row = service.db.execute('SELECT receipt FROM commands WHERE id=?', (identity,)).fetchone()
     if row:
         receipt = json.loads(row[0])

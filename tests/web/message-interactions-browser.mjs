@@ -1,5 +1,5 @@
 import {readComposerDraft} from './composer-test-helpers.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -11,12 +11,14 @@ const reservation=createServer();await new Promise(r=>reservation.listen(0,'127.
 const url=`http://127.0.0.1:${port}`;
 const proof=process.env.AMPLIFIER_PROOF_DIR;if(proof)mkdirSync(proof,{recursive:true});
 const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||fileURLToPath(new URL('../../.venv/bin/python',import.meta.url)),[fileURLToPath(new URL('../../tests/fixtures/message_interactions_ui_server.py',import.meta.url)),String(port)],{stdio:'inherit'});
-const browser=await chromium.launch({headless:true}),context=await browser.newContext({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}}),page=await context.newPage(),errors=[];
-page.on('pageerror',e=>errors.push(e.message));
+let browser,context,page;const errors=[];
 const state=()=>page.evaluate(()=>window.amplifier.getState());
 const control=async(op)=>{const response=await page.request.post(url+'/fixture/reactions',{data:{op}});assert.equal(response.status(),200);return response.json()};
 const pendingRoutes=new Set(),measurements=[];
 try{
+ browser=await chromium.launch({headless:true,args:process.env.DTU_CHROMIUM_SINGLE_PROCESS?['--no-zygote','--single-process','--disable-gpu']:[]});
+ context=await browser.newContext({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});page=await context.newPage();
+ page.on('pageerror',e=>errors.push(e.message));
  for(let i=0;i<100;i++){try{if((await fetch(url+'/api/health')).ok)break}catch{}await new Promise(r=>setTimeout(r,100))}
  await page.goto(url);await page.waitForSelector('#amp-one');await showFixtureConversation(page);
  const draft=page.getByRole('textbox',{name:'Message Amplifier'});await draft.fill('Preserve this draft');
@@ -26,7 +28,7 @@ try{
  const loadOriginal=async()=>{
   for(let pages=0;pages<2&&await original.count()===0;pages++){
    const count=await page.locator('.a-message').count();
-   await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+   await scrollEarlierConversation(page);
    await expect.poll(()=>page.locator('.a-message').count()).toBeGreaterThan(count);
   }
   await expect(original).toHaveCount(1);
@@ -54,7 +56,7 @@ try{
  await page.waitForFunction(()=>document.activeElement?.dataset?.messageId&&document.activeElement.textContent.includes('Saved message 20:'));
  // Source navigation opens a bounded history window. Return normally before
  // interacting with the newer reply; it is not part of that older window.
- await page.getByRole('button',{name:'Return to latest',exact:true}).click();
+ await page.getByRole('button',{name:'End & follow',exact:true}).click();
  await expect(sent).toBeVisible();
  // Quote an assistant message at phone width and verify touch picker and draft removal.
  await page.setViewportSize({width:390,height:844});
@@ -232,8 +234,11 @@ try{
  await page.waitForFunction(()=>{const s=window.amplifier.getState();return s.sessions.find(row=>row.id===s.selectedSessionId)?.status==='idle'});
  assert.deepEqual(errors,[]);console.log('Verified: quoted draft preservation/reload/removal/send, source navigation, assistant replies, persistent cross-client emoji add/remove, mobile affordances.');
 }finally{
- if(proof)writeFileSync(join(proof,'reaction-latency.json'),JSON.stringify(measurements,null,2));
- for(const route of pendingRoutes)await route.abort().catch(()=>{});
- await control('release').catch(()=>{});
- await browser.close();fixture.kill();
+ try{
+  if(proof)writeFileSync(join(proof,'reaction-latency.json'),JSON.stringify(measurements,null,2));
+  for(const route of pendingRoutes)await route.abort().catch(()=>{});
+  if(page)await control('release').catch(()=>{});
+ }finally{
+  try{await browser?.close()}finally{fixture.kill()}
+ }
 }

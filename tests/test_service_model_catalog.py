@@ -286,3 +286,228 @@ async def test_authentication_event_refreshes_current_account_without_waking_cha
     # Repeated browser reads, including the old refresh argument, stay passive.
     await service.management.command('providers.list',{'sessionId':failed,'refresh':True})
     assert calls=={'one':3,'two':2}
+
+
+def test_composed_runtime_sources_invalidate_only_changed_provider(tmp_path, monkeypatch):
+    from amplifier_web.provider_catalog import configuration_key, generation_identity
+    monkeypatch.delenv('AMPLIFIER_CONSUMER_BUNDLE', raising=False)
+    # Write a stale legacy updates/active.json to prove composed application-active.json wins.
+    legacy = tmp_path / 'updates/legacy-gen'
+    legacy.mkdir(parents=True)
+    (tmp_path / 'updates/active.json').write_text(json.dumps({'current': 'legacy-gen'}))
+    (legacy / 'runtime-installed.json').write_text(json.dumps([
+        {'name': 'amplifier-module-provider-openai', 'version': '0.1', 'origin': {'url': 'git+https://example.invalid/openai@main', 'commit': 'old-legacy'}},
+    ]))
+
+    def write_app_gen(rev_hex, gen_hex, openai_rev, openai_sha, anthropic_rev='anth-1', anthropic_sha='sha-anth-1'):
+        folder = tmp_path / 'updates/applications' / rev_hex / gen_hex
+        rt = folder / 'payload/runtime'
+        rt.mkdir(parents=True, exist_ok=True)
+        sources = {
+            'sources': [
+                {
+                    'uri': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main',
+                    'revision': openai_rev,
+                    'packages': [{'name': 'amplifier-module-provider-openai', 'version': '1.0.0', 'wheel_sha256': openai_sha}],
+                },
+                {
+                    'uri': f'git+https://github.com/microsoft/amplifier-module-provider-openai@{openai_rev}',
+                    'revision': openai_rev,
+                    'packages': [{'name': 'amplifier-module-provider-openai', 'version': '1.0.0', 'wheel_sha256': openai_sha}],
+                },
+                {
+                    'uri': 'git+https://github.com/microsoft/amplifier-module-provider-anthropic@main',
+                    'revision': anthropic_rev,
+                    'packages': [{'name': 'amplifier-module-provider-anthropic', 'version': '1.0.0', 'wheel_sha256': anthropic_sha}],
+                },
+            ]
+        }
+        (rt / 'sources.json').write_text(json.dumps(sources))
+        record = {
+            'schema': 1,
+            'revision': rev_hex,
+            'generation': gen_hex,
+            'version': '0.143.2',
+            'componentDigest': f'digest-{gen_hex}',
+            'consumerBundle': {'manifestSha256': f'manifest-{gen_hex}'},
+        }
+        (folder / 'validated.json').write_text(json.dumps(record))
+        (tmp_path / 'updates/application-active.json').write_text(json.dumps(record))
+
+    write_app_gen('a' * 40, '1' * 32, 'rev-1', 'sha-1')
+    openai_src = 'git+https://github.com/microsoft/amplifier-module-provider-openai@main'
+    anthropic_src = 'git+https://github.com/microsoft/amplifier-module-provider-anthropic@main'
+    openai_v1 = implementation_identity(tmp_path, 'provider-openai', openai_src)
+    anthropic_v1 = implementation_identity(tmp_path, 'provider-anthropic', anthropic_src)
+    openai_key_v1 = configuration_key(tmp_path, 'provider-openai', {}, openai_src, home=tmp_path)
+    gen_v1 = generation_identity(tmp_path)
+
+    # New composed release bumps only provider-openai.
+    write_app_gen('b' * 40, '2' * 32, 'rev-2', 'sha-2')
+    assert generation_identity(tmp_path) != gen_v1
+    assert implementation_identity(tmp_path, 'provider-openai', openai_src) != openai_v1
+    assert implementation_identity(tmp_path, 'provider-anthropic', anthropic_src) == anthropic_v1
+    # Public cache key stays stable across provider upgrades.
+    assert configuration_key(tmp_path, 'provider-openai', {}, openai_src, home=tmp_path) == openai_key_v1
+
+
+async def test_startup_seeding_hydrates_disk_cache_synchronously_before_probes(tmp_path, monkeypatch):
+    from amplifier_web.server import create_app
+    from amplifier_web.provider_catalog import ProviderCatalog, model_key
+    data_dir, workspace = tmp_path / 'data', tmp_path / 'ws'
+    workspace.mkdir()
+    SettingsStore(data_dir).update(workspace, 'global', lambda values: values.setdefault('config', {}).update(providers=[
+        {'module': 'provider-openai', 'instance_id': 'one', 'config': {'default_model': 'gpt-6.2-astra', 'api_key': 'k1'}},
+    ]))
+    # Seed provider-catalogs.json as if populated by a previous run.
+    disk = ProviderCatalog(data_dir / 'cache' / 'provider-catalogs.json')
+    manager = SetupManager(data_dir, catalog=disk)
+    key = manager.catalog_key({'id': 'one'}, workspace)
+    rev = manager.catalog_revision({'id': 'one'}, workspace)
+    disk.put(model_key(key), {'models': ['gpt-6.2-astra', 'gpt-6.3-astra'], 'modelsSupported': True}, revision=rev)
+
+    probes = []
+    async def never_needed(self, action, args, ws):
+        probes.append(args['id'])
+        return {'models': ['gpt-6.3-astra'], 'modelsSupported': True}
+    monkeypatch.setattr(SetupManager, 'probe', never_needed)
+
+    app = await create_app(data_dir, workspace=workspace, voice=False, background_updates=False, background_work=False, preload_providers=True)
+    try:
+        state = app['service'].state
+        # Immediately present right after create_app, before awaiting any background task!
+        assert [p['id'] for p in state['setup']['providers']] == ['one']
+        assert state['modelCatalogs'][key]['phase'] == 'ready'
+        assert state['modelCatalogs'][key]['models'] == ['gpt-6.2-astra', 'gpt-6.3-astra']
+        await asyncio.gather(*tuple(app['service'].tasks))
+        assert probes == []
+    finally:
+        await app['service'].close()
+
+
+async def test_silent_periodic_refresh_updates_stale_entries_and_hides_transient_errors(catalog, monkeypatch):
+    service, calls, _, _ = catalog
+    now = [1_000_000.0]
+    service.management.provider_catalog.clock = lambda: now[0]
+    service.management.provider_catalog.ttl = 4 * 3600
+    await service.management.refresh_service_catalog()
+    assert calls == {'one': 1, 'two': 1}
+    manager = SetupManager(service.data_dir, catalog=service.management.provider_catalog)
+    k1 = manager.catalog_key({'id': 'one'}, service.default_workspace)
+    initial_models = service.state['modelCatalogs'][k1]['models']
+    assert initial_models and initial_models[0]['id'] == 'Exact/one'
+
+    # Advance past 4 hours: silent refresh fails transiently -> existing ready models stay clean.
+    now[0] += 4 * 3600 + 60
+    observed_refreshing = []
+    async def failing_probe(self, action, args, workspace):
+        observed_refreshing.append(service.management.provider_catalog.entry(('providers.models', self.catalog_key(args, workspace)))['refreshing'])
+        raise RuntimeError('offline while laptop asleep')
+    monkeypatch.setattr(SetupManager, 'probe', failing_probe)
+    await service.management.refresh_service_catalog(silent=True)
+    assert observed_refreshing and all(flag is False for flag in observed_refreshing)
+    assert service.state['modelCatalogs'][k1]['phase'] == 'ready'
+    assert service.state['modelCatalogs'][k1]['models'] == initial_models
+    assert 'refreshError' not in service.state['modelCatalogs'][k1]
+
+    # Next silent tick succeeds -> models silently update to v2.
+    async def fresh_probe(self, action, args, workspace):
+        return {'models': [f"{args['id']}-m2"], 'modelsSupported': True}
+    monkeypatch.setattr(SetupManager, 'probe', fresh_probe)
+    await service.management.refresh_service_catalog(silent=True)
+    assert service.state['modelCatalogs'][k1]['phase'] == 'ready'
+    assert service.state['modelCatalogs'][k1]['models'] == ['one-m2']
+    assert service.state['modelCatalogs'][k1]['refreshing'] is False
+
+
+async def test_cross_workspace_chat_refresh_publishes_global_model_catalog(catalog, monkeypatch):
+    service, calls, _, _ = catalog
+    await service.management.command('providers.list', {})
+    await service.management.refresh_service_catalog()
+    other_ws = Path(service.default_workspace).parent / 'other-ws'
+    other_ws.mkdir()
+    await service.dispatch('session.create', {'title': 'Other workspace chat', 'workspace': str(other_ws)})
+    sid = service.state['selectedSessionId']
+    # Settings still points at default_workspace, NOT other_ws.
+    assert service.state['setup']['providersWorkspace'] != str(other_ws)
+    manager = SetupManager(service.data_dir, catalog=service.management.provider_catalog)
+    k1 = manager.catalog_key({'id': 'one'}, other_ws)
+    async def updated_probe(self, action, args, workspace):
+        calls[args['id']] += 1
+        return {'models': ['one-fresh'], 'modelsSupported': True}
+    monkeypatch.setattr(SetupManager, 'probe', updated_probe)
+    await service.management.command('providers.models', {'id': 'one', 'sessionId': sid, 'refresh': True})
+    assert calls['one'] == 2
+    assert service.state['modelCatalogs'][k1]['models'] == ['one-fresh']
+    assert service.state['modelCatalogs'][k1]['refreshing'] is False
+
+
+async def test_session_select_prepopulates_configuration_catalog_passively(catalog):
+    service, calls, _, _ = catalog
+    await service.management.refresh_service_catalog()
+    assert calls == {'one': 1, 'two': 1}
+    await service.dispatch('session.create', {'title': 'Chat A'})
+    sid_a = service.state['selectedSessionId']
+    await service.dispatch('session.create', {'title': 'Chat B'})
+    service.state.setdefault('runtimeControl', {}).pop(sid_a, None)
+    await service.dispatch('session.select', {'id': sid_a})
+    while service.tasks:
+        await asyncio.gather(*tuple(service.tasks))
+    assert 'configuration.catalog' in service.state['runtimeControl'].get(sid_a, {})
+    assert calls == {'one': 1, 'two': 1}  # Purely passive; zero provider probes.
+
+
+async def test_draft_defaults_warm_on_startup_persist_to_disk_and_invalidate_on_change(tmp_path, monkeypatch):
+    from amplifier_web import draft_defaults
+    from amplifier_web.server import create_app
+    data_dir, workspace = tmp_path / 'data', tmp_path / 'ws'
+    workspace.mkdir()
+    SettingsStore(data_dir).update(workspace, 'global', lambda values: values.setdefault('config', {}).update(providers=[
+        {'module': 'provider-openai', 'instance_id': 'one', 'config': {'default_model': 'gpt-6.3-astra', 'api_key': 'k1'}},
+    ]))
+    async def stub_probe(self, action, args, ws):
+        return {'models': ['gpt-6.3-astra'], 'modelsSupported': True}
+    monkeypatch.setattr(SetupManager, 'probe', stub_probe)
+
+    default_calls = []
+    async def stub_defaults(home, ws, bundle=None, app_bundle=None, **kwargs):
+        default_calls.append((ws, bundle, kwargs.get('global_only')))
+        return {
+            'bundle': 'work',
+            'globalOnly': bool(kwargs.get('global_only')),
+            'providers': [{'id': 'one', 'module': 'provider-openai', 'priority': 1}],
+            'effective': {'instance': 'one', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+        }
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', stub_defaults)
+
+    managed_key = json.dumps(['', '', 'managed'], separators=(',', ':'))
+    # 1. First startup with preload_draft_defaults=True warms managed draft defaults and writes disk cache.
+    app1 = await create_app(data_dir, workspace=workspace, voice=False, background_updates=False,
+                            background_work=False, preload_providers=True, preload_draft_defaults=True)
+    try:
+        while app1['service'].tasks:
+            await asyncio.gather(*tuple(app1['service'].tasks))
+        assert len(default_calls) == 1
+        assert app1['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+        assert app1['service'].state['draftDefaults'][managed_key]['effective']['model'] == 'gpt-6.3-astra'
+    finally:
+        await app1['service'].close()
+
+    # 2. Restart with unchanged config/generation: synchronously hydrated from disk with ZERO probe!
+    app2 = await create_app(data_dir, workspace=workspace, voice=False, background_updates=False,
+                            background_work=False, preload_providers=True, preload_draft_defaults=True)
+    try:
+        assert app2['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+        assert app2['service'].state['draftDefaults'][managed_key]['effective']['model'] == 'gpt-6.3-astra'
+        while app2['service'].tasks:
+            await asyncio.gather(*tuple(app2['service'].tasks))
+        assert len(default_calls) == 1  # Zero extra draft_defaults_probe calls!
+        # 3. Settings change + invalidate_configuration(warm=True) re-warms managed defaults automatically.
+        SettingsStore(data_dir).update(workspace, 'global', lambda values: values['config']['providers'][0]['config'].update(default_model='gpt-6.4-astra'))
+        await app2['service'].management.invalidate_configuration(warm=True)
+        while app2['service'].tasks:
+            await asyncio.gather(*tuple(app2['service'].tasks))
+        assert len(default_calls) == 2
+        assert app2['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+    finally:
+        await app2['service'].close()

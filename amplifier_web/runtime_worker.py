@@ -801,15 +801,12 @@ class Worker:
             # these rows; context indexes are not necessarily native indexes.
             rows = result if isinstance(result, list) else []
             if rows and rows[-1].get("role") == "assistant" and not rows[-1].get("tool_calls"):
-                from amplifier_web.native_message_projection import display_message
+                from amplifier_web.native_message_projection import display_message, text_blocks
                 from amplifier_operations.coordination import fingerprint
                 native = display_message(rows[-1], len(rows) - 1, {"id": coordinator.session_id})
                 generation = self.runtime.generation or {}
                 if native and generation.get("id"):
-                    content = rows[-1].get("content", "")
-                    terminal_text = content if isinstance(content, str) else "".join(
-                        block.get("text", "") for block in content if isinstance(block, dict)
-                        and block.get("type") in {"text", "output_text"}) if isinstance(content, list) else ""
+                    terminal_text = "".join(text_blocks(rows[-1]))
                     self.collaboration_terminal = {"messageId": native["id"], "nativeIndex": native["nativeIndex"],
                         "rootSessionId": coordinator.session_id, "generationId": generation["id"],
                         "nativeText": native["text"], "textDigest": fingerprint(terminal_text)}
@@ -1081,12 +1078,6 @@ class Worker:
         try:
             publish({"type": "runtime.progress", "phase": "bundle-preparation",
                 "detail": "Loading your bundle and app behaviors; downloading or installing modules as needed."})
-            # Load only app code, never the outer host's site-packages metadata.
-            if __package__:
-                from .runtime_bootstrap import bootstrap_app_package
-            else:
-                from runtime_bootstrap import bootstrap_app_package
-            bootstrap_app_package()
             from amplifier_web.host.config import app_home
             from amplifier_web.worker_diagnostics import StartupCapture, StartupTimings
             startup_timing = StartupTimings(started=started)
@@ -2184,6 +2175,14 @@ class Worker:
             self.shutdown.set()
 
     async def run(self):
+        # A retained runtime can contain an older installed app. Bind this
+        # worker's app code before packaged preparation imports consumer_runtime,
+        # without exposing the host's dependencies or distribution metadata.
+        if __package__:
+            from .runtime_bootstrap import bootstrap_app_package
+        else:
+            from runtime_bootstrap import bootstrap_app_package
+        bootstrap_app_package()
         if __package__:
             from .runtime_preparation import preparation_scope
         else:

@@ -365,7 +365,7 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
     return recipe_path, recipe, paths, tags
 
 
-def _composed_host_archive(dist, receipt, recipe):
+def _composed_host_archive(dist, receipt, recipe, *, sealed_archive=None):
     """Bind a sealed complete ZIP to the already verified app/runtime recipe."""
     from amplifier_web.consumer_bundles import validate_archive
     value = load(receipt)
@@ -379,14 +379,23 @@ def _composed_host_archive(dist, receipt, recipe):
                                          ('manifest', name + '.manifest.json')))):
         raise ValueError('Sealed host archive differs from the selected composition')
     archive = _original_file(dist, {'sha256': value.get('sha256')}, name=name + '.zip')
-    validate_archive(archive, expected_archive_sha256=value['sha256'],
-                     expected_sha256=recipe['manifest']['sha256'], target=recipe['target'])
+    if sealed_archive is None:
+        validate_archive(archive, expected_archive_sha256=value['sha256'],
+                         expected_sha256=recipe['manifest']['sha256'], target=recipe['target'])
+    else:
+        from scripts.package_consumer_archive import _SealedArchive
+        # _original_file still verifies the complete ZIP hash and regular-file
+        # identity. Only the sealer's live extraction result avoids decompressing
+        # and hashing all members a second time; a JSON receipt never does.
+        if type(sealed_archive) is not _SealedArchive or not sealed_archive.matches(value):
+            raise ValueError('Sealed archive validation differs from the selected bytes')
     return archive
 
 
 def publish_composition(root, repository, tag, revision, dist, *, owner,
                         recipe_receipt=None, native_original=None, runtime_origin_recipe=None,
-                        bootstrap_receipt=None, installer_receipts=(), host_archive_receipt=None):
+                        bootstrap_receipt=None, installer_receipts=(), host_archive_receipt=None,
+                        sealed_archive=None):
     """Append named original composition/installer assets; never select a channel.
 
     Uses the same sole publication owner as publish-platform. Recipes become
@@ -396,6 +405,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
     from amplifier_web import consumer_composition as composition
     if host_archive_receipt is not None and recipe_receipt is None:
         raise ValueError('A sealed host archive requires its exact composition receipt')
+    if sealed_archive is not None and host_archive_receipt is None:
+        raise ValueError('In-process archive validation requires its exact archive receipt')
     if runtime_origin_recipe is not None and (native_original is not None or recipe_receipt is None):
         raise ValueError('Select a composition receipt and exactly one runtime provenance source')
     if (repository != 'microsoft/amplifier-unified' or not re.fullmatch(r'[a-f0-9]{40}', revision or '')
@@ -452,7 +463,8 @@ def publish_composition(root, repository, tag, revision, dist, *, owner,
             raise ValueError('Recipe must use the original public common application')
         confirmed(paths['runtime'], tags['runtime'], required=tags['runtime'] != tag)
         if host_archive_receipt is not None:
-            payloads.append(_composed_host_archive(dist, host_archive_receipt, recipe))
+            payloads.append(_composed_host_archive(dist, host_archive_receipt, recipe,
+                                                   sealed_archive=sealed_archive))
         payloads += [paths['manifest']]
         if tags['runtime'] == tag:
             payloads.insert(0, paths['runtime'])
@@ -622,7 +634,15 @@ def check_advertisements(repository, bridge, paths, *, owner):
             matching_asset(repository, 'v' + bridge['version'], path, existing[path.name], owner=owner)
 
 
-def advertise(root, repository, tag, revision, dist, *, owner, paths):
+def advertise(root, repository, tag, revision, dist, *, owner, paths,
+              published_facts=None, append_readiness=False):
+    """Advertise only confirmed public bytes, with readiness uploaded first.
+
+    Composed delivery has already hashed and natively tested the large public
+    packages. Its admitted facts let this last step verify GitHub's digests
+    without fetching those packages again. The ordinary original-producer path
+    continues to verify its local files exactly as before.
+    """
     bridge = require_bridge(root, repository, tag[1:], owner=owner)
     ads = advertisements(dist, tag[1:], revision, bridge, paths)
     check_advertisements(repository, bridge, ads, owner=owner)
@@ -637,10 +657,36 @@ def advertise(root, repository, tag, revision, dist, *, owner, paths):
     for path in paths:
         if path.name == availability.APPLICATION:
             expanded += [dist / name for name in load(path)['assets']]
+    pending = []
     for path in expanded:
         if path.name not in names:
+            if append_readiness and path in paths and path.name.endswith('.delivery.json'):
+                record = load(path)
+                target = record.get('hosts', [{}])[0].get('target')
+                availability.platform(record, tag[1:], revision, target, record.get('applicationWheelSha256'))
+                if path.name != availability.platform_name(tag[1:], target):
+                    raise ValueError('Noncanonical composed readiness name')
+                pending.append(path)
+                continue
             raise ValueError('Publication is incomplete; availability remains pending')
-        matching_asset(repository, tag, path, assets[names.index(path.name)], owner=owner)
+        item = assets[names.index(path.name)]
+        fact = (published_facts or {}).get(path.name)
+        if fact is None:
+            matching_asset(repository, tag, path, item, owner=owner)
+        elif (item.get('size') != fact['size'] or item.get('digest') != 'sha256:' + fact['sha256']
+              or item.get('state') != 'uploaded' or item.get('browser_download_url') != fact['url']):
+            raise ValueError('Public composed package differs from its admitted native evidence')
+    # Refuse every conflicting package/readiness/advertisement before the first
+    # write. A lost upload response leaves an immutable record for safe reentry.
+    for path in pending:
+        owner.run('gh', 'release', 'upload', tag, str(path), '--repo', repository)
+    if pending:
+        current = catalog_assets(repository, published['id'], owner=owner)
+        for path in pending:
+            matches = [item for item in current if item['name'] == path.name]
+            if len(matches) != 1:
+                raise ValueError('Readiness upload outcome is uncertain; inspect before retry')
+            matching_asset(repository, tag, path, matches[0], owner=owner)
     # All final platform files were observed before advertising any of them.
     existing = {a['name']: a for a in bridge['assets']}
     for path in ads:

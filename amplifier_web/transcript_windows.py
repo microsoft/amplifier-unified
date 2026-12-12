@@ -26,20 +26,14 @@ def _source(session):
 
 
 def _visible(value):
-    from .shared_state_probe import text_content
-    metadata = value.get('metadata') or {}
-    return (value.get('role') in {'user', 'assistant'}
-            and isinstance(metadata, dict)
-            and not any(metadata.get(key) for key in
-                        ('ephemeral', 'amplifier_visible_reference', 'amplifier_recovery_reference'))
-            and bool(text_content(value)))
+    from .native_message_projection import _public_row, text_content
+    return _public_row(value) and bool(text_content(value))
 
 
 def _native_page(reader, source, before, limit, *, public_only=False, utility=False):
     from collections import Counter
-    from .automatic_history import directory, native_input_id
-    from .shared_state_probe import text_content
-    from .session_store import message_time
+    from .automatic_history import directory
+    from .native_message_projection import message_time, native_input_id, text_content
     counts = Counter()
     def visible(value):
         exact_input = native_input_id(value)
@@ -70,7 +64,7 @@ def _native_page(reader, source, before, limit, *, public_only=False, utility=Fa
         if public_only:
             from .native_message_projection import _public_blocks
             from .voice_input_projection import public_input
-            from .suggestion_source import public_text, speaker
+            from .chat_helpers import public_text, speaker
             metadata = value.get('metadata') or {}
             provenance = metadata.get('amplifier_input') or {}
             visible_text = public_text(value)
@@ -364,13 +358,13 @@ class TranscriptWindows:
             'nativeId': source.get('nativeIdentity') or source.get('runtimeSessionId') or source['id']})
         for page, _ in reversed(self.pages.values()):
             if (page.get('_publicUtility') and page.get('_owner') == source
-                    and page.get('revision') == revision and page.get('_suggestionTail')):
+                    and page.get('revision') == revision):
                 return page
         page = _native_page(self.reader, source, None, RAW_LIMIT, public_only=True, utility=True)
         if page['revision'] != revision:
             raise ValueError('The public transcript source changed during reading.')
-        page.update(_publicUtility=True, _suggestionTail=True)
-        page['windowKey'] = _digest([page['windowKey'], 'suggestion-tail'])
+        page.update(_publicUtility=True)
+        page['windowKey'] = _digest([page['windowKey'], 'public-utility'])
         size = len(json.dumps(page, ensure_ascii=False, separators=(',', ':')).encode())
         self._retain(session['id'], page, size)
         return page

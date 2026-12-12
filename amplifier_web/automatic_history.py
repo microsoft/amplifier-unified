@@ -16,7 +16,7 @@ from .session_files import amplifier_home, project_slug
 from .managed_chats import catalog_locations
 from amplifier_foundation.session.history import SessionHistoryStore
 from .native_message_projection import (
-    display_identity, display_message, native_input_id,
+    display_identity, display_message, native_input_id, projection_key, previous_text_projection,
     _public_row, _private_block, _public_blocks, _public_text,
 )
 
@@ -127,7 +127,7 @@ def read_transcript(session, *, before=None, limit=100, diagnostics=None, includ
                 value.get('role'), native_input_id(value))
 
     with measure(service, 'history.transcript.facts', synchronous=True, session_id=session['id']):
-        facts = (messages.project('unified-display-v6:' + str(native_id), project)
+        facts = (messages.project(projection_key('unified-display', 7, native_id), project)
                  if isinstance(messages, TranscriptIndex)
                  else [project(value, index) for index, value in enumerate(messages)])
     input_counts = Counter(fact[3] for fact in facts if fact[3])
@@ -152,12 +152,14 @@ def read_transcript(session, *, before=None, limit=100, diagnostics=None, includ
     selected = [row[2] for row in rows]
     bodies = messages.read_positions(selected) if isinstance(messages, TranscriptIndex) else [messages[i] for i in selected]
     visible = [display_message(value, index, session) for index, value in zip(selected, bodies)]
+    previous = {index: proof for index, value in zip(selected, bodies)
+                if (proof := previous_text_projection(value, index, session)) is not None}
     for row in visible:
         if input_counts[row.get('nativeInputId')] > 1:
             row['nativeInputAmbiguous'] = True
     result = {'messages': visible, 'offset': rows[0][0] if rows else 0,
               'userOffset': rows[0][1] if rows else 0, 'total': total, 'revision': start,
-              'hiddenMessages': hidden}
+              'hiddenMessages': hidden, **({'previousProjections': previous} if previous else {})}
     if include_activity:
         from .native_activity import activity_page
         with measure(service, 'history.activity', synchronous=True, session_id=session['id']):
@@ -188,6 +190,45 @@ def remove_internal_copies(session, hidden):
         session.pop('nativeBoundaryId', None)
 
 
+def _unique_input_pairs(current, incoming, *, peer_only=False, strict=False):
+    """Yield exact, unambiguous (web_position, web_row, native_row) input matches.
+
+    All user inputs participate in uniqueness checks before any peer-only filter.
+    Envelope-bearing peer inputs must also match their expanded native body.
+    """
+    from .peer_attribution import input_identity
+    native_by_input = {}
+    web_by_input = {}
+    for row in incoming:
+        identity = input_identity({'nativeInputId': row.get('nativeInputId')})
+        if identity is not None:
+            native_by_input.setdefault(identity, []).append(row)
+    for position, row in enumerate(current):
+        identity = input_identity({'inputId': row.get('inputId')})
+        if row.get('role') == 'user' and identity is not None and row.get('source') != 'native':
+            web_by_input.setdefault(identity, []).append(position)
+    for identity, positions in web_by_input.items():
+        natives = native_by_input.get(identity, [])
+        if len(positions) != 1 or len(natives) != 1 or natives[0].get('nativeInputAmbiguous'):
+            continue
+        position, native = positions[0], natives[0]
+        message = current[position]
+        envelope = message.get('peerEnvelope')
+        if peer_only and not isinstance(envelope, dict):
+            continue
+        if 'peerEnvelope' in message:
+            from amplifier_operations.coordination import peer_input
+            if (not isinstance(envelope, dict)
+                    or native.get('text') != peer_input(envelope, message.get('text', ''))):
+                continue
+        if ((message.get('nativeIndex') is not None and message['nativeIndex'] != native['nativeIndex'])
+                or (message.get('nativeMessageId') and message['nativeMessageId'] != native['id'])):
+            if strict:
+                raise ValueError('The saved conversation was rewritten; existing web messages were kept.')
+            continue
+        yield position, message, native
+
+
 def align_expanded_inputs(current, incoming, *, peer_only=False):
     """Use canonical input metadata, never an expanded-text prefix.
 
@@ -198,37 +239,12 @@ def align_expanded_inputs(current, incoming, *, peer_only=False):
     Passive peer repair leaves unrelated mention/attachment export policy alone;
     all inputs still participate in uniqueness checks before that filter.
     """
-    from .peer_attribution import input_identity
-    native_by_input = {}
-    web_by_input = {}
     cached_by_index = {}
-    for row in incoming:
-        identity = input_identity({'nativeInputId': row.get('nativeInputId')})
-        if identity is not None:
-            native_by_input.setdefault(identity, []).append(row)
     for position, row in enumerate(current):
-        identity = input_identity({'inputId': row.get('inputId')})
-        if row.get('role') == 'user' and identity is not None and row.get('source') != 'native':
-            web_by_input.setdefault(identity, []).append(position)
         if row.get('source') == 'native':
             cached_by_index.setdefault(row.get('nativeIndex'), []).append(position)
     replacements, copies = {}, set()
-    for identity, positions in web_by_input.items():
-        natives = native_by_input.get(identity, [])
-        if len(positions) != 1 or len(natives) != 1 or natives[0].get('nativeInputAmbiguous'):
-            continue
-        position, native = positions[0], natives[0]
-        message = current[position]
-        if peer_only and not isinstance(message.get('peerEnvelope'), dict):
-            continue
-        if 'peerEnvelope' in message:
-            from amplifier_operations.coordination import peer_input
-            if (not isinstance(message['peerEnvelope'], dict)
-                    or native.get('text') != peer_input(message['peerEnvelope'], message.get('text', ''))):
-                continue
-        if ((message.get('nativeIndex') is not None and message['nativeIndex'] != native['nativeIndex'])
-                or (message.get('nativeMessageId') and message['nativeMessageId'] != native['id'])):
-            raise ValueError('The saved conversation was rewritten; existing web messages were kept.')
+    for position, message, native in _unique_input_pairs(current, incoming, peer_only=peer_only, strict=True):
         replacements[position] = {**message, 'nativeMessageId': native['id']}
         for number in cached_by_index.get(native['nativeIndex'], []):
             saved = current[number]
@@ -250,34 +266,10 @@ def alias_input_originals(session, native, *, peer_only=False):
     No role/text multiplicity can transfer an input's identity. Export may keep
     its existing peer-only policy; passive retrieval retains ordinary originals.
     """
-    from amplifier_operations.coordination import peer_input
-    from .peer_attribution import input_identity
-    by_input, web = {}, {}
-    for row in native:
-        identity = input_identity({'nativeInputId': row.get('nativeInputId')})
-        if identity is not None:
-            by_input.setdefault(identity, []).append(row)
-    for row in session.get('messages', []):
-        identity = input_identity({'inputId': row.get('inputId')})
-        if row.get('role') == 'user' and row.get('source') != 'native' and identity is not None:
-            web.setdefault(identity, []).append(row)
-    replacements = {}
-    for identity, candidates in by_input.items():
-        if len(candidates) != 1 or len(web.get(identity, [])) != 1:
-            continue
-        original, saved = web[identity][0], candidates[0]
-        envelope = original.get('peerEnvelope')
-        if peer_only and not isinstance(envelope, dict):
-            continue
-        if ('peerEnvelope' in original and (not isinstance(envelope, dict)
-                or saved['text'] != peer_input(envelope, original.get('text', '')))):
-            continue
-        if (saved.get('nativeInputAmbiguous')
-                or original.get('nativeMessageId') not in (None, saved['id'])
-                or original.get('nativeIndex') not in (None, saved['nativeIndex'])):
-            continue
-        replacements[saved['id']] = {**original, 'nativeIndex': saved['nativeIndex'],
-                                     'nativeMessageId': saved['id']}
+    replacements = {
+        saved['id']: {**original, 'nativeIndex': saved['nativeIndex'], 'nativeMessageId': saved['id']}
+        for _, original, saved in _unique_input_pairs(session.get('messages', []), native, peer_only=peer_only)
+    }
     return [replacements.get(row['id'], row) for row in native]
 
 
@@ -296,7 +288,43 @@ def same_native_message(native, visible, *, infer_index=False):
     return native.get('text') == visible.get('text')
 
 
-def merge_web_history(session, incoming):
+def _reconcile_projection_anchors(session, current, incoming, previous):
+    """Rebind only an exact prior projection, leaving live IDs and data intact."""
+    boundary, boundary_id = session.get('nativeBoundary'), session.get('nativeBoundaryId')
+    native_by_index, saved_by_index = {}, {}
+    for row in incoming:
+        native_by_index.setdefault(row.get('nativeIndex'), []).append(row)
+    for number, row in enumerate(current):
+        if type(row.get('nativeIndex')) is int:
+            saved_by_index.setdefault(row['nativeIndex'], []).append((number, row))
+    replacements = {}
+    for index, proof in previous.items():
+        native = native_by_index.get(index, ())
+        if len(native) != 1:
+            continue  # The ordinary boundary/row guard still refuses missing anchors.
+        native = native[0]
+        claims = [(number, row) for number, row in saved_by_index.get(index, ())
+                  if (row.get('nativeMessageId') == proof['id'] if row.get('nativeMessageId')
+                      else row.get('id') == proof['id'] if row.get('source') == 'native'
+                      else display_identity(session, index, row.get('role'), row.get('text', '')) == proof['id'])]
+        if not claims:
+            continue
+        if len(claims) != 1:
+            raise ValueError('The saved conversation was rewritten; existing web messages were kept.')
+        number, row = claims[0]
+        if (row.get('role') != native['role']
+                or row.get('source') == 'native' and display_identity(
+                    session, index, row.get('role'), row.get('text', '')) != proof['publicId']):
+            raise ValueError('The saved conversation was rewritten; existing web messages were kept.')
+        replacements[number] = {**row, 'nativeMessageId': native['id']}
+        if row.get('source') == 'native':
+            replacements[number]['text'] = native['text']
+        if boundary == index and boundary_id == proof['id']:
+            boundary_id = native['id']
+    return [replacements.get(number, row) for number, row in enumerate(current)], boundary_id
+
+
+def merge_web_history(session, incoming, *, previous=None):
     """Append native messages after an ordered boundary, preserving web IDs.
 
     Native indexes disambiguate repeated prompts. Initial alignment is ordered,
@@ -308,10 +336,12 @@ def merge_web_history(session, incoming):
     """
     from .voice_input_projection import align as align_voice_inputs
     current, _ = align_voice_inputs(session, incoming)
+    boundary_id = session.get('nativeBoundaryId')
+    if previous:
+        current, boundary_id = _reconcile_projection_anchors(session, current, incoming, previous)
     current = align_expanded_inputs(current, incoming)
     indexed = {message['nativeIndex']: (number, message) for number, message in enumerate(incoming)}
     boundary = session.get('nativeBoundary')
-    boundary_id = session.get('nativeBoundaryId')
     cursor = start = 0
     if boundary is None:
         # A just-promoted native chat already has stable native indexes.
@@ -1036,7 +1066,7 @@ class AutomaticHistory:
                                 else:
                                     # Preserve web-owned message IDs, execution anchors,
                                     # voice-only bubbles, attachments and draft state.
-                                    merge_web_history(session, result['messages'])
+                                    merge_web_history(session, result['messages'], previous=result.get('previousProjections'))
                                 session['nativeRevision'] = result['revision']
                         from .native_activity import apply_activity
                         from .execution_working_set import native_refresh

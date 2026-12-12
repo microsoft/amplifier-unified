@@ -219,6 +219,32 @@ async def test_queue_continuation_keeps_peer_shape_and_ordinary_idle_mode(bounda
     b.capability["submit"].assert_not_awaited()
 
 
+@pytest.mark.parametrize("when", [1, 2])
+@pytest.mark.parametrize("busy", ["generation", "queued_inputs"])
+async def test_queue_native_busy_race_waits_without_submitting(boundary, when, busy):
+    from amplifier_web.runtime_controls import RuntimeControls
+
+    b = boundary
+    b.runtime.generation, b.runtime.queued_inputs = None, 0
+    b.controls.runtime = b.runtime
+    b.controls.coordinator.get = lambda name: None
+    b.controls.require_idle = lambda: RuntimeControls.require_idle(b.controls)
+    calls = 0
+    async def authorize(args):
+        nonlocal calls
+        calls += 1
+        if calls == when:
+            setattr(b.runtime, busy, {"id": "notification"} if busy == "generation" else 1)
+        return b.permission
+    result = await admit(b.controls, b.runtime, b.args, b.activation, authorize,
+                         stop_epoch=lambda: b.epoch[0])
+    assert result["accepted"] is False and result["effect"] == "none"
+    assert result["waitingForBoundary"] is True
+    assert calls == when
+    b.runtime.submit.assert_not_awaited()
+    b.capability["submit"].assert_not_awaited()
+
+
 @pytest.mark.parametrize("change", ["none", "forged", "revoked", "stop", "budget", "revision", "oversize"])
 async def test_blocked_peer_permission_is_host_bound_rechecked_and_charged(boundary, input_type, change):
     b = boundary
@@ -274,6 +300,7 @@ async def test_queue_final_boundary_cannot_bypass_stop_budget_or_task(boundary, 
     result = await admit(b.controls, b.runtime, b.args, b.activation, authorize,
                          stop_epoch=lambda: b.epoch[0])
     assert not result["accepted"]
+    assert (result.get("waitingForBoundary") is True) is (change == "busy")
     b.runtime.submit.assert_not_awaited()
 
 

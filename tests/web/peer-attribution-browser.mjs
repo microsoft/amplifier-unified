@@ -1,5 +1,5 @@
 // ROOT-only execution: real receiving UI, NoModel fixture, no paid provider.
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,writeFileSync} from 'node:fs';
@@ -247,7 +247,7 @@ try{
  // Deliberately read the oldest peer through the maintained paging control.
  // Save its anchor after the extension has reached the UI, so a live latest-
  // window update cannot race the reading position that reload must restore.
- await page.getByRole('button',{name:'Load earlier conversation',exact:true}).click();
+ await scrollEarlierConversation(page);
  const olderPeer=article(facts.older);
  const readingPosition=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('amplifier.chat-reading.v1')||'{}').receiving);
  const previousSeenAt=(await readingPosition())?.seenAt;
@@ -276,7 +276,7 @@ try{
  const anchorOffset=()=>olderPeer.evaluate(node=>node.getBoundingClientRect().top-node.closest('.a-messages').getBoundingClientRect().top);
  await expect.poll(async()=>Math.abs(await anchorOffset()-savedReading.offset),{message:'Older peer reading offset restored'}).toBeLessThan(3);
  await expect(summary).toHaveCount(0);
- const returnToLatest=page.getByRole('button',{name:'Return to latest',exact:true});
+ const returnToLatest=page.getByRole('button',{name:'End & follow',exact:true});
  await expect(returnToLatest).toBeEnabled();
  const historyTransition={savedReading,restored:{messageIds:restoredIds,anchorOffset:await anchorOffset()}};
  console.log('PEER_OLDER_RESTORED '+JSON.stringify(historyTransition));

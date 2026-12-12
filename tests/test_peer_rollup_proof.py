@@ -186,10 +186,10 @@ async def test_long_pages_keep_cursor_order_and_immediate_preview(app, count):
 
 @pytest.mark.parametrize('count', [21, 100, 101])
 async def test_suggestion_capture_preserves_peer_windows_across_cooling(app, count, monkeypatch):
+    from amplifier_web.chat_helpers import configure
     from amplifier_web.cold_display import load
     from amplifier_web.prompt_suggestions import BROWSER
     from amplifier_web.state_records import load_owner
-    from amplifier_web.suggestion_settings import configure
 
     service, source, receiving, mid = app
     sid = receiving['id']
@@ -221,12 +221,11 @@ async def test_suggestion_capture_preserves_peer_windows_across_cooling(app, cou
     manager.store.update(service.data_dir, 'global', lambda settings: settings.update(config={
         'providers': [{'id': 'saved', 'module': 'provider-openai',
                        'config': {'api_key': 'synthetic'}}]}))
-    configure(manager, {'enabled': True, 'shareRecentConversation': True,
-                        'provider': 'saved', 'model': 'utility'}, service.data_dir, 'global')
-    service._state['settings']['suggestedMessages'] = True
+    configure(manager, {'suggestedMessages': True, 'mode': 'custom',
+                        'provider': 'saved', 'model': 'utility'}, service.data_dir)
     service.clients.records['preview-client']['selectedSessionId'] = sid
-    probe = AsyncMock(return_value={'status': 'ready', 'suggestion': 'Check the next result.',
-                                   'usage': None, 'cost': None})
+    probe = AsyncMock(return_value={'text': '{"suggestion": "Check the next result."}',
+                                   'model': 'utility', 'usage': None})
     monkeypatch.setattr(manager, 'probe', probe)
     token = BROWSER.set({'principal': 'cookie', 'valid': lambda: True})
 
@@ -255,8 +254,9 @@ async def test_suggestion_capture_preserves_peer_windows_across_cooling(app, cou
                 first = await request('resident-capture')
             assert first['status'] == 'ready'
             assert probe.await_count == 1
-            assert probe.call_args.args[1]['transcript'] == (
+            assert probe.call_args.args[1]['prompt'] == (
                 'Human:\nCheck the next step.\n\nAssistant:\nThe complete answer.')
+            assert 'PRIVATE PAYLOAD' not in probe.call_args.args[1]['prompt']
             assert windows.project(receiving) == before
             assert (await windows.read(sid))['items'] == page['items']
             assert (await service.peer_preview.read({'proof': proof}))['page']['items']

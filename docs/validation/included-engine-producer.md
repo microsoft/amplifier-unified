@@ -8,6 +8,12 @@ acquire and hash these fixed official archives; the compiler build stays offline
 Keep the original archives available as corresponding source alongside the
 producer receipt.
 
+For the pinned xorriso 1.5.8.pl02 archive, acquisition uses GNU's canonical
+`https://ftp.gnu.org/gnu/xorriso/` endpoint instead of the rotating `ftpmirror`
+redirector. The receipt retains both URLs and the unchanged selected size and
+hash. TLS verification remains enabled, and a certificate failure is not retried
+through an insecure connection. The original application's selection is unchanged.
+
 The existing `consumer-host-candidates.yml` native job first checks the original
 application wheel and compares its bounded engine selection byte for byte with
 the producer selection. A mismatch stops before acquisition or compilation.

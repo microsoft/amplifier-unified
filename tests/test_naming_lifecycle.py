@@ -323,7 +323,8 @@ def test_naming_dependency_is_in_both_app_and_worker_manifests():
     assert not any('amplifier-app-cli' in value for value in app['project']['dependencies'] + worker['project']['dependencies'])
 
 
-async def test_first_exchange_and_periodic_refresh_change_titles_without_idle_calls(native_home, community):
+async def test_first_exchange_settles_by_default_and_periodic_refresh_runs_when_enabled(native_home, community):
+    import yaml
     host = await mounted(community, native_home, 'cadence', count=0)
     namer = LiveSessionNaming(host.co, native_home / 'app', lambda event: None)
     host.release.set()
@@ -336,15 +337,26 @@ async def test_first_exchange_and_periodic_refresh_change_titles_without_idle_ca
     assert len(host.calls) == 1
     assert host.metadata.read()['name'] == 'Generated project'
     host.provider.response_name = 'Expanded project'
+    # Default continuous_renaming=False: allows 1 early clarification, then settles!
     for number in range(2, 6): await turn(number)
-    assert len(host.calls) == 3  # Initial, early refinement, then interval review.
+    assert len(host.calls) == 2  # Initial + 1 early clarification; turn 5 does NOT rename.
     assert host.metadata.read()['name'] == 'Expanded project'
     assert 'early clarification' in str(host.calls[1])
-    assert 'periodic review' in str(host.calls[2])
     assert '"keep"' in str(host.calls[1])
-    before = len(host.calls)
     namer.refresh_seconds = .01
     namer.observe({'type': 'generation.started'})
+    assert namer.timer is None  # No periodic timer when continuous_renaming is False.
+
+    # Opting into continuous_renaming enables periodic review and turn-interval refreshes.
+    settings_path = native_home / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({'chat_helpers': {'continuous_renaming': True}}))
+    namer.observe({'type': 'generation.started'})
+    assert namer.timer is not None
+    await asyncio.sleep(.04)
+    assert len(host.calls) == 3  # catches up once for turns 3-5 accumulated while settled
+    assert 'periodic review' in str(host.calls[-1])
+    before = len(host.calls)
     await asyncio.sleep(.04)
     assert len(host.calls) == before  # unchanged sample, no paid polling
     host.context.messages.append({'role': 'assistant', 'content': 'A new design emerged'})

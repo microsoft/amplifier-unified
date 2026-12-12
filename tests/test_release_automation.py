@@ -1106,6 +1106,32 @@ def test_invalid_package_never_creates_a_tag_or_release(repository,monkeypatch):
     assert calls==[('git','rev-parse','HEAD'), ('git','rev-parse','HEAD')]
 
 
+def test_release_notes_preserve_unicode_with_non_utf8_default(repository, monkeypatch):
+    path = repository / 'amplifier_web/release-notes.json'
+    entry = {
+        'version': '1.2.3', 'title': 'Clearer “Updates”',
+        'changes': ['Keep café names — and 日本語 — intact.'],
+        'notices': [{'id': 'settings', 'title': 'Check “Settings”',
+                     'detail': 'Your résumé stays unchanged.', 'action': 'Choose “Continue”.'}],
+    }
+    path.write_text(json.dumps({'schemaVersion': 1, 'releases': [entry]}, ensure_ascii=False),
+                    encoding='utf-8')
+    authored = path.read_bytes()
+    read_text = Path.read_text
+
+    def windows_read_text(self, encoding=None, errors=None, **kwargs):
+        # Decode real bytes as Windows does when the caller omits an encoding.
+        return read_text(self, encoding=encoding or 'cp1252', errors=errors, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', windows_read_text)
+    assert release.release_notes(repository, '1.2.3') == (
+        '## Clearer “Updates”\n\n### High-impact changes\n\n**Check “Settings”**\n\n'
+        'Your résumé stays unchanged.\n\n**What to do:** Choose “Continue”.\n\n'
+        '### Changes\n\n- Keep café names — and 日本語 — intact.\n'
+    )
+    assert path.read_bytes() == authored
+
+
 def test_release_requires_notes_for_exact_version_before_any_mutation(repository,monkeypatch):
     dist=distributions(repository);revision=git(repository,'rev-parse','HEAD');calls=[]
     path=repository/'amplifier_web/release-notes.json'

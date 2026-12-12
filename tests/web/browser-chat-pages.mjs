@@ -34,3 +34,11 @@ export async function openChatAdvancedPage(page,title){
  await page.getByRole('navigation',{name:'Advanced chat options'}).getByRole('button',{name:new RegExp('^'+title.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))}).click();
  await current.waitFor({state:'visible'});
 }
+
+// Older messages use the conversation's ordinary scroll surface. One upward
+// gesture at its boundary requests one bounded page, including a short page.
+export async function scrollEarlierConversation(page){
+ const pane=page.locator('.a-messages');
+ await pane.evaluate(node=>{node.scrollTop=0;node.dispatchEvent(new Event('scroll'))});
+ await pane.hover();await page.mouse.wheel(0,-180);
+}

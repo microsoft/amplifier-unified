@@ -18,7 +18,9 @@ import stat
 import tomllib
 from urllib.parse import unquote, urlsplit
 
-from .consumer_bundles import _object, _path, _regular, validate_bundle
+from .consumer_bundles import (
+    _object, _path, _regular, _verify_member, is_generated_bytecode, load_manifest, validate_bundle,
+)
 
 _selected_content_runtime = ContextVar("unified_content_runtime", default=None)
 
@@ -625,8 +627,12 @@ class PackagedRuntime:
             name = path.relative_to(self.folder).as_posix()
             row = wanted.get(name)
             info = _regular(path)
-            if row is None or row["size"] != info.st_size:
-                raise ValueError("Packaged runtime source inventory changed")
+            if row is None:
+                if is_generated_bytecode(name, wanted):
+                    continue
+                raise ValueError(f"Packaged runtime source inventory changed: {name}")
+            if row["size"] != info.st_size:
+                raise ValueError(f"Packaged runtime source inventory changed: {name}")
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             if digest != row["sha256"]:
@@ -755,6 +761,21 @@ def load_runtime(folder: Path, *, expected_sha256: str, check_cancelled=None) ->
     return _from_verified_manifest(folder, manifest, expected_sha256, check_cancelled=check_cancelled)
 
 
+def _load_runtime_for_worker(folder: Path, *, expected_sha256: str) -> PackagedRuntime:
+    """Bind a worker to an already-staged bundle without re-hashing every file on startup.
+
+    Verifies bundle.json against expected_sha256 and runtime/sources.json against its
+    manifest entry; admit() verifies each admitted source tree on demand.
+    """
+    folder = Path(folder).absolute()
+    manifest, wanted = load_manifest(folder, expected_sha256=expected_sha256)
+    sources_entry = wanted.get("runtime/sources.json")
+    if sources_entry is None:
+        raise ValueError("Consumer bundle has no complete runtime source descriptor")
+    _verify_member(folder / "runtime/sources.json", sources_entry)
+    return _from_verified_manifest(folder, manifest, expected_sha256)
+
+
 def _from_verified_manifest(folder, manifest, expected_sha256, *, check_cancelled=None):
     """Finish the same synchronous verification; never reuse across a probe or wait."""
     descriptor = manifest.get("runtime")
@@ -826,7 +847,7 @@ def source_scope():
     from amplifier_foundation.sources.policy import SOURCE_RESOLUTION_POLICY_VERSION, source_resolution_policy
     if SOURCE_RESOLUTION_POLICY_VERSION != 2:
         raise RuntimeError("Packaged runtime requires compatible Foundation source policy")
-    runtime = load_runtime(Path(folder), expected_sha256=digest)
+    runtime = _load_runtime_for_worker(Path(folder), expected_sha256=digest)
     content = os.environ.get("AMPLIFIER_RUNTIME_CONTENT")
     if content:
         if len(content.encode()) > 16384:

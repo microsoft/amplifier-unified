@@ -93,7 +93,9 @@ async def boundaries(request, handler):
 
 
 async def create_app(data_dir, workspace=None, runtime=None, voice=True, background_updates=True,
-                     preload_providers=True, server_config=None, background_work=True, candidate_wheel=None):
+                     preload_providers=True, server_config=None, background_work=True, candidate_wheel=None,
+                     preload_draft_defaults=None):
+    real_runtime = runtime is None
     from .windows_proactor import install as install_socket_cleanup
     socket_cleanup = install_socket_cleanup()
     # Validate even with a supplied config. Resolving a Windows address first
@@ -180,7 +182,10 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     service.event_log_view.start()
     service.performance_diagnostics.start()
     if preload_providers:
-        service.management.background(service.management.start_catalogs())
+        warm_defaults = bool(background_work and real_runtime) if preload_draft_defaults is None else bool(preload_draft_defaults)
+        service.management.preload_draft_defaults = warm_defaults
+        service.management.seed_cached_catalogs()
+        service.management.background(service.management.start_catalogs(periodic=background_work, warm_defaults=warm_defaults))
     from .updates import UpdateManager
     service.update_manager = UpdateManager(service)
     if candidate_wheel:
@@ -328,9 +333,16 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
 
     async def conversation_navigation(request):
         from .conversation_navigation import query
-        session = service._session(request.query.get('sessionId'))
+        window = request.query.get('window') == 'true'
+        session = service._session(request.query.get('sessionId'), hydrate=window)
+        # The navigator needs saved message identities, never execution bodies
+        # or runtime controls. Native history uses its existing transcript index;
+        # legacy app-owned messages are the only cold field needed here. An explicit
+        # jump retains the existing hydrated work/voice grouping semantics.
+        if not (session.get('nativeProject') and session.get('historyManaged')):
+            session.get('messages', [])
         result = await asyncio.to_thread(query, session,
-            message_id=request.query.get('messageId'), window=request.query.get('window') == 'true',
+            message_id=request.query.get('messageId'), window=window,
             _raw_window=True)
         if 'messages' in result:
             # SQLite belongs to this event loop, not the transcript-read worker.

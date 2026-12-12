@@ -59,7 +59,10 @@ async def admit(controls, runtime, args, activation, authorize, stop_epoch=lambd
     try:
         controls.require_idle()
     except ValueError as exc:
-        return {"accepted": False, "reason": str(exc)}
+        # The host's idle observation can lag another native admission. This
+        # guard precedes submit, so keep the original queue for its next boundary.
+        return {"accepted": False, "effect": "none", "waitingForBoundary": True,
+                "reason": str(exc)}
     # Recheck after awaiting the boundary and use the host's saved original,
     # never a caller-provided envelope/text.
     permission = await authorize(args)
@@ -75,7 +78,8 @@ async def admit(controls, runtime, args, activation, authorize, stop_epoch=lambd
     try:
         controls.require_idle()
     except ValueError as exc:
-        return {"accepted": False, "reason": str(exc)}
+        return {"accepted": False, "effect": "none", "waitingForBoundary": True,
+                "reason": str(exc)}
     message = permission["message"]
     text = peer_input(message["peerEnvelope"], message["text"])
     if len(text) > runtime.max_input_chars:

@@ -101,33 +101,33 @@ try{
  await showFixtureConversation(page,{navPinned:false});
  await page.getByRole('button',{name:/^Close (panel|settings)$/i}).click();
  const sid=first.ready.seed.sessions.ready;
- // A snapshot may show working before the HTTP deferral arrives. Assistance
- // is correctly hidden then; prove the receipt, not transient waiting copy.
- await expect.poll(async()=>requests(await facts(),sid)[0]?.receipt?.status,{timeout:15000}).toBe('deferred');
+ // A snapshot may show working before the HTTP idle refusal arrives. Assistance
+ // is correctly hidden then with zero helper probes.
+ await expect.poll(async()=>requests(await facts(),sid)[0]?.receipt?.status,{timeout:15000}).toBe('idle');
  let info=await facts();const held=requests(info,sid)[0];
- assert.equal(held.receipt.status,'deferred');assert.equal(held.receipt.dispatchState,'not_started');
- assert.equal(held.receipt.reason,'conversation_busy');assert.equal(info.claims,0);assert.equal(probes(info).length,0);
+ assert.equal(held.receipt.status,'idle');assert.equal(info.saved,0);assert.equal(probes(info).length,0);
  report.readinessReceipt=held.receipt;
  const selected=info.settings,savedPreferences=info.savedPreferences,selectionBinding=info.selectionBinding;
  await busyIdle('ready',sid);
+ await page.reload();await showFixtureConversation(page,{navPinned:false});
  const ghost=()=>page.getByRole('button',{name:'Use suggested message'});
  await expect(ghost()).toBeVisible();
  info=await facts();const ready=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
  assert(ready);assert.equal(probes(info,sid).length,1);assert.equal(requests(info,sid).length,2);
  assert.notEqual(requests(info,sid)[1].args.requestId,held.args.requestId);
  assert.equal(info.saved,1);assert.deepEqual(info.settings,selected);assert(info.settingsUnchanged);
- report.cases.readiness={reason:held.receipt.reason,dispatchState:held.receipt.dispatchState,recovered:true,completionCount:1,selectionUnchanged:true};
+ report.cases.readiness={status:held.receipt.status,recovered:true,completionCount:1,selectionUnchanged:true};
  await page.screenshot({path:join(out,'ready.png')});
 
  const paid=first.ready.seed.sessions.paid;
  await act('session.select',{id:paid});await showFixtureConversation(page,{navPinned:false});
- const failed=await settledReceipt(paid);assert.equal(failed.dispatchState,'claimed');assert.notEqual(failed.status,'deferred');
+ const failed=await settledReceipt(paid);assert.equal(failed.status,'failed');
  assert.equal(probes(await facts(),paid).length,1);
  await busyIdle('paid',paid);
  await act('session.select',{id:sid});await act('session.select',{id:paid});
  info=await facts();assert.equal(probes(info,paid).length,1);
  assert.equal(requests(info,paid).length,1,'A known provider outcome cannot acquire readiness retry authority');
- report.cases.paidOutcome={status:failed.status,dispatchState:failed.dispatchState,completionAttempts:1};
+ report.cases.paidOutcome={status:failed.status,completionAttempts:1};
 
  dropUnknown=true;
  await act('session.select',{id:unknownId});await showFixtureConversation(page,{navPinned:false});
@@ -151,7 +151,7 @@ try{
  await page.goto(origin);await showFixtureConversation(page,{navPinned:false});
  await act('session.select',{id:sid});await expect(ghost()).toBeVisible();
  info=await facts();const restored=info.records.find(row=>row.sessionId===sid&&row.status==='ready');
- assert.equal(restored.generationId,ready.generationId);assert.equal(restored.suggestion,ready.suggestion);
+ assert.equal(restored.sourceKey,ready.sourceKey);assert.equal(restored.suggestion,ready.suggestion);assert.equal(restored.reused,true);
  assert.equal(probes(info).length,3,'Actual restart/cache restoration must not dispatch another completion');
  // Discovery revisions bind this process's catalog and may change on restart.
  // Compare actual saved intent and stable configured connection instead.

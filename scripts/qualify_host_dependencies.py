@@ -10,9 +10,39 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
+
+from packaging.requirements import Requirement
+
+
+def pinned_project_revisions(pyproject_path: Path) -> dict[str, str]:
+    """Return authored 40-char Git commit pins from [project].dependencies."""
+    data = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
+    pins: dict[str, str] = {}
+    for raw in data.get('project', {}).get('dependencies', ()):
+        req = Requirement(raw)
+        if not req.url or not req.url.startswith('git+'):
+            continue
+        spec = req.url[4:].split('#', 1)[0]
+        if '@' not in spec:
+            continue
+        ref = spec.rsplit('@', 1)[1]
+        if re.fullmatch(r'[a-f0-9]{40}', ref):
+            name = re.sub(r'[-_.]+', '-', req.name.lower())
+            pins[name] = ref
+    return pins
+
+
+def refresh_component_specs(components: list[dict], pinned: dict[str, str]) -> list[dict]:
+    """Keep authored immutable commit pins; float unpinned Git components to main."""
+    return [
+        {**item, 'revision': pinned.get(item['name'], 'main')} if item.get('url') else item
+        for item in components
+    ]
 
 
 def main():
@@ -44,6 +74,7 @@ def main():
     uv = shutil.which('uv')
     if not uv:
         raise RuntimeError('uv is required for release dependency qualification.')
+    pinned = pinned_project_revisions(root / 'pyproject.toml')
     try:
         refreshed = set()
         for _ in range(8):
@@ -52,9 +83,10 @@ def main():
             names = {item['name'] for item in components}
             if not names - refreshed:
                 break
-            current = [{**item, 'revision': 'main'} if item.get('url') else item for item in components]
-            # Registry components follow their published channel; Git components
-            # follow canonical main. Exact constraints are written only afterward.
+            current = refresh_component_specs(components, pinned)
+            # Registry components follow their published channel; unpinned Git
+            # components follow canonical main while authored 40-char pins stay
+            # at their declared commit. Exact constraints are written afterward.
             requested = [line.replace('==', '>=', 1) for line in requirements(current).splitlines()]
             flags = [value for name in sorted(names) for value in ('--upgrade-package', name, '--refresh-package', name)]
             subprocess.run([uv, 'pip', 'install', '--python', sys.executable, *flags, *requested], check=True)

@@ -227,6 +227,45 @@ def test_selected_mac_floor_is_required_before_acquisition(tmp_path, monkeypatch
     assert json.loads(args.preparation_receipt.read_bytes())['macosDeploymentTarget'] == '26.0'
 
 
+@pytest.mark.parametrize('refused', [False, True])
+def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(tmp_path, monkeypatch, refused):
+    import package_consumer_host
+    import ssl
+    selection, cache, sources, source, archive = source_fixture(tmp_path)
+    row = selection['sources'][0]
+    row['url'] = 'https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz'
+    original = json.loads(json.dumps(selection))
+    payload = archive.read_bytes()
+    archive.unlink()
+    support = package_consumer_host.python_support()
+    monkeypatch.setattr(package_consumer_host, 'python_support', lambda: support)
+    calls = []
+
+    def open_url(request, **kwargs):
+        calls.append((request.full_url, kwargs))
+        assert request.full_url == 'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz'
+        assert kwargs == {'timeout': 120}  # Keep urllib's verifying TLS default.
+        if refused:
+            raise ssl.SSLCertVerificationError('fixture: certificate refused')
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(support.urllib.request, 'urlopen', open_url)
+    record = {}
+    if refused:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            engines.acquire_sources(selection, cache, sources, 'linux-aarch64', record)
+        assert not archive.exists() and not list(cache.glob('.download-*'))
+    else:
+        engines.acquire_sources(selection, cache, sources, 'linux-aarch64', record)
+        assert archive.read_bytes() == payload
+        assert engines.verify_sources(selection, cache, sources, 'linux-aarch64')
+    assert len(calls) == 1 and selection == original
+    assert record['acquisitionSources'] == [{
+        'source': row['name'], 'url': row['url'],
+        'downloadUrl': 'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz',
+        'sha256': row['sha256'], 'size': row['size']}]
+
+
 def test_original_cached_archives_use_existing_verifier_then_safe_extraction(tmp_path, monkeypatch):
     import package_consumer_host
     args, selection, bound = application_preparation(tmp_path, monkeypatch)

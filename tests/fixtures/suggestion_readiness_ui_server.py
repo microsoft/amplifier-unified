@@ -23,11 +23,11 @@ if not INSTALLED:
 sys.path.insert(0, str(ROOT / 'tests/fixtures'))
 from configured_browser import synthetic_discovery, PROVIDER_ID, PROVIDER_MODULE, MODEL_ID
 from aiohttp import web
-from amplifier_core.message_models import TextBlock
 from amplifier_web import server
+from amplifier_web.chat_helpers import DEFAULT_SUGGESTION_PROMPT, describe as describe_chat_helpers
+from amplifier_web.prompt_suggestions import _wire as wire_suggestion
 from amplifier_web.setup import SetupManager
 from amplifier_web.provider_catalog import model_key
-from amplifier_web.suggestion_provider import complete, INSTRUCTION
 
 SUGGESTION = 'Please review the next step.'
 
@@ -98,10 +98,9 @@ async def main():
         external_probe = SetupManager.probe
 
         async def probe(manager, action, args, probe_workspace):
-            if action != 'suggestion.complete':
+            if action != 'helper.complete':
                 return await external_probe(manager, action, args, probe_workspace)
             assert args['id'] == PROVIDER_ID and args['model'] == MODEL_ID
-            assert callable(args['_admit']) and args['_admit']()
             records = [row for row in service.prompt_suggestions.records.values()
                        if row.get('task') is asyncio.current_task()]
             assert len(records) == 1
@@ -109,10 +108,8 @@ async def main():
             sid = record['sessionId']
             assert PHASE == 'bootstrap', 'Reopen must restore without inference'
             assert not any(row['event'] == 'probe' and row['sessionId'] == sid for row in events())
-            assert service.db.execute('SELECT source FROM suggestion_requests WHERE identity=?',
-                                      (record['identity'],)).fetchone() == (record['_inputSource'],)
             assert not service.db.in_transaction
-            journal('probe', sessionId=sid, requestId=record['requestId'], dispatchState=record['dispatchState'])
+            journal('probe', sessionId=sid, requestId=record['requestId'])
             if sid == seed['sessions']['unknown']:
                 await release_unknown.wait()
                 # Transport started, but no result is known. The real host owns
@@ -120,16 +117,9 @@ async def main():
                 raise ConnectionError('Scripted transport outcome unavailable')
             if sid == seed['sessions']['paid']:
                 raise RuntimeError('Scripted provider failure after admission')
-
-            class ScriptedProvider:
-                async def complete(self, request, **options):
-                    assert request.model == MODEL_ID and request.tools == []
-                    assert args['transcript'] == 'Human:\nPlan the next step.\n\nAssistant:\nThe plan is ready.'
-                    journal('completion', sessionId=sid)
-                    return SimpleNamespace(content=[TextBlock(text=json.dumps({'suggestion': SUGGESTION}))], usage=None)
-
-            return await complete(ScriptedProvider(), {}, MODEL_ID, args['transcript'], {},
-                                  effort=args.get('effort'), prompt=args.get('prompt', INSTRUCTION))
+            assert args['prompt'] == 'Human:\nPlan the next step.\n\nAssistant:\nThe plan is ready.'
+            journal('completion', sessionId=sid)
+            return {'text': json.dumps({'suggestion': SUGGESTION})}
 
         stack.enter_context(patch.object(SetupManager, 'probe', probe))
         stack.enter_context(patch('amplifier_web.auth.authenticate_pam',
@@ -143,7 +133,7 @@ async def main():
                 body = await request.json()
                 row = {'action': body.get('action'), 'args': body.get('args')}
                 requests.append(row)
-                if row['action'] in {'providers.configureSuggestions', 'providers.configure', 'settings.update',
+                if row['action'] in {'providers.configureChatHelpers', 'providers.configure', 'settings.update',
                                      'conversation.configure', 'conversation.send', 'session.create'}:
                     writes.append(row)
                     raise AssertionError('No setup or conversation mutation in the browser journey')
@@ -176,9 +166,10 @@ async def main():
                 manager.store.update(home/'app', 'global', lambda settings: settings.update(
                     config={'providers': [{'id': PROVIDER_ID, 'module': PROVIDER_MODULE,
                                            'config': {'default_model': MODEL_ID}}]},
-                    prompt_suggestions={'enabled': True, 'provider': PROVIDER_ID, 'model': MODEL_ID,
-                                        'prompt': INSTRUCTION, 'effort': None, 'shareRecentConversation': True}))
-                await service.dispatch('settings.update', {'patch': {'suggestedMessages': True}}, include_state=False)
+                    chat_helpers={'auto_name': True, 'continuous_renaming': False, 'suggested_messages': True,
+                                  'mode': 'custom', 'provider': PROVIDER_ID, 'model': MODEL_ID,
+                                  'effort': None, 'suggestion_prompt': DEFAULT_SUGGESTION_PROMPT}))
+                service.state['settings']['chatHelpers'] = describe_chat_helpers(manager, str(home/'app'))
                 seed['sessions'] = {}
                 for name in ('ready', 'paid', 'unknown'):
                     await service.dispatch('session.create', {'title': 'Suggestions '+name,
@@ -198,17 +189,17 @@ async def main():
                 service._save()
                 (RUN/'seed.json').write_text(json.dumps(seed))
             manager.catalog.put(model_key(manager.catalog_key({'id': PROVIDER_ID}, str(home/'app'))), copy.deepcopy(catalog))
-            settings_before = service.prompt_suggestions.settings()[0]
+            settings_before = describe_chat_helpers(manager, str(home/'app'))
 
             def facts():
+                current_settings = describe_chat_helpers(manager, str(home/'app'))
                 return {'seed': seed, 'events': events(), 'requests': requests, 'writes': writes,
-                        'runtimeEffects': runtime.effects, 'settings': service.prompt_suggestions.settings()[0],
-                        'savedPreferences': manager.config(str(home/'app')).settings.get('prompt_suggestions'),
+                        'runtimeEffects': runtime.effects, 'settings': current_settings,
+                        'savedPreferences': manager.config(str(home/'app')).settings.get('chat_helpers'),
                         'selectionBinding': manager.catalog_key({'id': PROVIDER_ID}, str(home/'app'), binding=True),
-                        'settingsUnchanged': settings_before == service.prompt_suggestions.settings()[0],
-                        'records': [service.prompt_suggestions.wire(row) for row in service.prompt_suggestions.records.values()],
-                        'claims': service.db.execute('SELECT COUNT(*) FROM suggestion_requests').fetchone()[0],
-                        'saved': service.db.execute('SELECT COUNT(*) FROM suggestion_success_cache').fetchone()[0]}
+                        'settingsUnchanged': settings_before == current_settings,
+                        'records': [wire_suggestion(row) for row in service.prompt_suggestions.records.values()],
+                        'saved': service.db.execute('SELECT COUNT(*) FROM suggestion_cache').fetchone()[0]}
 
             async def info(request):
                 return web.json_response(facts())

@@ -32,11 +32,10 @@ try{
  const saved=page.locator('[data-group-id^="event-window:"]');
  const checkGroups=async expected=>{
   await page.waitForFunction(()=>{try{const receipt=JSON.parse(document.querySelector('.a-messages')?.dataset.workProjection);return receipt.status==='ready'&&receipt.current===true&&receipt.receipt?.scope==='recent-events'}catch{return false}});
-  await expect(saved).toHaveCount(1);
-  await expect(saved).toContainText('Recent saved work');
-  await expect(groups).toHaveCount(expected.length+1);
+  await expect(saved).toHaveCount(0);
+  await expect(groups).toHaveCount(expected.length);
   assert.deepEqual(await groups.evaluateAll(rows=>rows.map(n=>n.dataset.groupId).filter(id=>!id.startsWith('event-window:'))),expected);
-  assert.equal(await saved.locator('.a-execution-roots').count(),0,'The saved window stays collapsed until requested');
+  assert.equal(await saved.locator('.a-execution-roots').count(),0,'Unanchored saved activity is absent from ordinary conversation');
  };
  await checkGroups(['canonical@before','canonical@interim']);
  const order=()=>page.locator('.a-messages').evaluate(el=>[...el.children].map(n=>n.dataset.messageId||(n.dataset.groupId?.startsWith('canonical@')?n.dataset.groupId.split('@').at(-1):null)).filter(Boolean));
@@ -132,9 +131,16 @@ try{
  await model.locator('button.a-execution-action-line').click();await model.locator('button.a-execution-action-line').click();assert.equal(requestReads.length,2);
  await expect(inspector.getByRole('button',{name:/^View request/})).toBeVisible();assert.equal(responseReads.length,1);
  const noRequest=interim.locator('[data-kind="llm"]');await noRequest.locator('button.a-execution-action-line').click();assert.match(await inspector.innerText(),/This call’s request recording isn’t available here/);
- const priorWindow=await saved.getAttribute('data-group-id');
+ const workProjection=async()=>JSON.parse(await page.locator('.a-messages').getAttribute('data-work-projection'));
+ const priorProjection=await workProjection();
  await control({op:'canonical-append'});
- await expect(saved).not.toHaveAttribute('data-group-id',priorWindow,{timeout:15000});
+ await expect.poll(async()=>{
+  const projection=await workProjection();
+  return projection.status==='ready'&&projection.current===true&&projection.receipt?.scope==='recent-events'&&
+   projection.hostInstanceId===priorProjection.hostInstanceId&&projection.sessionId===priorProjection.sessionId&&
+   projection.receipt.generation>priorProjection.receipt.generation&&
+   typeof projection.receipt.windowKey==='string'&&projection.receipt.windowKey!==priorProjection.receipt.windowKey;
+ },{timeout:15000}).toBe(true);
  await checkGroups(['canonical@before','canonical@interim','canonical@final']);
  assert.deepEqual(await order(),['before','before','interim','interim','final','final']);
  const finalGroup=page.locator('[data-group-id$="@final"]'),finalToggle=finalGroup.locator('button.a-execution-turn-line');
