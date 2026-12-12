@@ -10,7 +10,7 @@ def human_turn(row):
     """Use input provenance; provider role alone also contains agent messages."""
     if row.get('role') != 'user':
         return False
-    from .suggestion_source import public_text, speaker
+    from .chat_helpers import public_text, speaker
     if not public_text(row):
         return False
     actor = speaker(row)['kind']

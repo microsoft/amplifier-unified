@@ -156,18 +156,26 @@ async def test_backfill_action_is_a_chat_management_permission():
 
 
 async def test_naming_completion_uses_one_bounded_non_streaming_call():
-    from amplifier_web.provider_test import naming_completion
+    from amplifier_web.provider_test import naming_completion, helper_completion
     seen = []
 
     class Provider:
         async def complete(self, request, **kwargs):
             seen.append((request, kwargs))
-            return SimpleNamespace(content=[SimpleNamespace(type='text', text='{"action": "defer"}')])
+            return SimpleNamespace(content=[
+                SimpleNamespace(type='thinking', text='internal thought'),
+                SimpleNamespace(type='text', text='{"action": "defer"}'),
+            ])
 
     assert await naming_completion(Provider(), {'default_model': 'm'}, None, 'prompt') == {'text': '{"action": "defer"}'}
     request, kwargs = seen[0]
-    assert request.model == 'm' and request.max_output_tokens == 256
+    assert request.model == 'm' and request.max_output_tokens == 1024
     assert request.metadata == {'stream': False} and kwargs == {'extended_thinking': False}
+
+    # chatgpt_plan omits max_output_tokens instead of refusing.
+    plan_result = await helper_completion(Provider(), {'default_model': 'm', 'auth_mode': 'chatgpt_plan'}, None, 'prompt')
+    assert plan_result['text'] == '{"action": "defer"}'
+    assert seen[1][0].max_output_tokens is None
 
     class Failing:
         async def complete(self, request, **kwargs):

@@ -109,9 +109,11 @@ try{
  await page.goto(meta.url);await showFixtureConversation(page);const composer=page.getByRole('textbox',{name:'Message Amplifier'});await composer.waitFor();
  const action=(name,args={})=>page.evaluate(([n,a])=>window.amplifier.dispatch(n,a),[name,args]);
  const settle=async()=>{await expect.poll(async()=>{const m=await api('/fixture/demand');return m.pending+m.catalogPending+pending.size+(performance.now()-lastRequest<500?1:0)},{timeout:30000}).toBe(0)};
+ const helpersReceipt=await action('providers.chatHelpers',{});
+ assert.equal(helpersReceipt.accepted,true,'Exercise the ordinary-provider Chat helpers inventory without 500');
  await settle();
  const startupActions=await Promise.all(actionResponses);
- assert.ok(startupActions.some(row=>row.action==='providers.suggestionModels'),'Exercise the ordinary-provider suggestion inventory that previously returned500');
+ assert.ok(startupActions.some(row=>row.action==='providers.chatHelpers'),'Exercise the ordinary-provider Chat helpers inventory');
  assert.ok(startupActions.every(row=>row.status===200&&row.accepted===true),JSON.stringify(startupActions));
  await page.waitForFunction(transport=>demandFrames.some(f=>f.name==='state'&&f.transport===transport),expectedTransport);
  evidence.initialTransport=await page.evaluate(()=>demandStreams.at(-1).demandIdentity);

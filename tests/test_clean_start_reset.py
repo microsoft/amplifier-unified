@@ -72,8 +72,7 @@ def setup_values(app, monkeypatch):
     from amplifier_web.host.config import _load_keys
     _load_keys(store.shared_home / 'keys.env')
     app.management.notifications.save({'enabled': True, 'topic': 'private-topic', 'token': 'private-delivery-secret'})
-    app.state['settings'].update(suggestedMessages=True, suggestedMessagesRevision=2,
-                                 updates={'autoCheck': False}, workspace='keep-workspace')
+    app.state['settings'].update(updates={'autoCheck': False}, workspace='keep-workspace')
     return settings
 
 

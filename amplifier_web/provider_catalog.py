@@ -4,6 +4,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -632,12 +633,13 @@ class ProviderCatalog:
     def _fresh_record(self, loaded, failed):
         return failed is None and loaded is not None and (self.ttl is None or 0 <= self.clock() - loaded < self.ttl)
 
-    def purpose_recommendation(self, key, module, purpose):
-        """Return one detached scalar hint, not a copy of the model inventory.
+    def fast_model(self, key, module):
+        """Return one fast/cheap model hint from a fresh cached catalog.
 
-        Roster reads grow with configured connections, not model body bytes.
-        Inspect optional metadata before walking IDs. Retained disk results can
-        be projected without hydrating/copying/encoding the full catalog again.
+        Filters models whose ``capabilities`` contain ``"fast"``, prefers models
+        that also advertise ``"cheap"``, and breaks ties by lowest combined
+        numeric pricing (``input_per_million + output_per_million``), else
+        preserves provider order.
         """
         value, error, loaded, failed = self._retained_record(key)
         if (error or not self._fresh_record(loaded, failed) or not isinstance(value, dict)
@@ -647,51 +649,43 @@ class ProviderCatalog:
         metadata = value.get('providerMetadata') or {}
         if not isinstance(metadata, dict) or metadata.get('module') != module:
             return None
-        info = metadata.get('modelListInfo') or {}
-        provenance = value['modelsProvenance']
-        if (not isinstance(info, dict) or type(info.get('version')) is not int or info['version'] != 1
-                or info.get('source') != provenance):
-            return None
-        purposes = info.get('purpose_recommendations')
-        ranked = purposes.get(purpose) if isinstance(purposes, dict) else None
-        if (not isinstance(ranked, list) or not 1 <= len(ranked) <= 32
-                or any(not isinstance(model, str) or not model.strip() or len(model) > 200
-                       for model in ranked) or len(set(ranked)) != len(ranked)):
-            return None
         models = value.get('models') or []
         if not isinstance(models, list):
             return None
-        # Count only the bounded ranked IDs. Never copy model bodies or infer
-        # aliases, family, suitability or ranking from other catalog fields.
-        counts = dict.fromkeys(ranked, 0)
-        for model in models:
-            identity = model.get('id') if isinstance(model, dict) else None
-            if isinstance(identity, str) and identity in counts:
-                counts[identity] += 1
-        model = next((model for model in ranked if counts[model] == 1), None)
-        return ({'model': model, 'provenance': provenance, 'basis': 'provider-purpose'}
-                if model is not None else None)
-
-    def suggestion_model_limits(self, key, module, model):
-        """Borrow only exact cached model limits, never defaults for another model."""
-        value, error, loaded, failed = self._retained_record(key)
-        if (error or not self._fresh_record(loaded, failed) or not isinstance(value, dict)
-                or not value.get('modelsSupported')
-                or value.get('modelsProvenance') not in {'provider-api', 'configured', 'static'}):
-            return None, None
-        metadata, models = value.get('providerMetadata'), value.get('models')
-        if not isinstance(metadata, dict) or metadata.get('module') != module or not isinstance(models, list):
-            return None, None
-        match = None
-        for row in models:
-            if isinstance(row, dict) and row.get('id') == model:
-                if match is not None:
-                    return None, None
-                match = row
-        if match is None:
-            return None, None
-        return tuple(number if type(number) is int and number > 0 else None
-                     for number in (match.get('context_window'), match.get('max_input_tokens')))
+        candidates = []
+        for index, model in enumerate(models):
+            if not isinstance(model, dict):
+                continue
+            identity = model.get('id')
+            if not isinstance(identity, str) or not identity.strip():
+                continue
+            caps = model.get('capabilities')
+            if not isinstance(caps, list):
+                continue
+            cap_set = {cap for cap in caps if isinstance(cap, str)}
+            if 'fast' not in cap_set:
+                continue
+            is_cheap = 'cheap' in cap_set
+            pricing = model.get('pricing')
+            price_sum = None
+            if isinstance(pricing, dict):
+                inp = pricing.get('input_per_million')
+                out = pricing.get('output_per_million')
+                if (isinstance(inp, (int, float)) and not isinstance(inp, bool)
+                        and isinstance(out, (int, float)) and not isinstance(out, bool)
+                        and math.isfinite(inp) and math.isfinite(out)):
+                    price_sum = float(inp) + float(out)
+            candidates.append((
+                0 if is_cheap else 1,
+                0 if price_sum is not None else 1,
+                price_sum if price_sum is not None else 0.0,
+                index,
+                identity,
+            ))
+        if not candidates:
+            return None
+        best = min(candidates)
+        return {'model': best[4], 'provenance': value['modelsProvenance'], 'basis': 'provider-fast'}
 
     def discard(self, key):
         self._forget(key)

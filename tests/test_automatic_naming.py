@@ -299,3 +299,27 @@ async def test_attempt_receipts_stay_in_sql_and_only_requested_owner_changes(app
     assert restored.attempts.get('new-owner') == 'new source'
     assert restored.attempts.get('old-24') is None
     assert restored.attempts.get('old-25') == '[25, 0]'
+
+
+async def test_automatic_naming_respects_global_auto_name_and_uses_chat_helpers_provider_ready(app_factory, tmp_path, monkeypatch):
+    import yaml
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / '.amplifier'))
+    app = app_factory()
+    naming = AutomaticNaming(app)
+    session = {'workspace': str(tmp_path)}
+    assert await naming._provider_ready(session) is False
+    settings_path = tmp_path / '.amplifier' / 'settings.yaml'
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(yaml.safe_dump({
+        'config': {'providers': [{'id': 'p1', 'module': 'provider-openai', 'config': {'api_key': 'k', 'default_model': 'fast-1'}}]},
+        'chat_helpers': {'auto_name': False},
+    }))
+    assert await naming._provider_ready(session) is True
+
+    called = []
+    async def forbidden(*args, **kwargs):
+        called.append(True)
+        return []
+    monkeypatch.setattr('amplifier_web.automatic_naming_query.read_candidates', forbidden)
+    await naming.schedule()
+    assert not called

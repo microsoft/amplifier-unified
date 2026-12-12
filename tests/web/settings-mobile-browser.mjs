@@ -25,15 +25,6 @@ try{
  // behind every earlier write. This returns when the host has confirmed them all.
  const settled=async()=>{let timer;try{const receipt=await Promise.race([page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{}})),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Earlier Settings writes were not confirmed within 60 seconds')),60000)})]);assert.equal(receipt.accepted,true)}finally{clearTimeout(timer)}};
  const back=async()=>{const before=await root.getAttribute('data-settings-route');await page.locator('.a-settings-mobile-head button').first().click();await page.waitForFunction(previous=>document.querySelector('.a-settings-experience')?.dataset.settingsRoute!==previous,before);};
- // Chat & input offers "Suggested messages · Advanced settings" through its
- // "Advanced settings" button. That button names no destination, so the client's
- // openSettingsPage finds no control for it there. Take the button a person takes.
- const openDestination=async destination=>{
-  if(destination!=='suggestion-advanced')return openSettingsPage(page,destination);
-  await openSettingsPage(page,'chat-input');
-  await page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Advanced settings',exact:true}).click();
-  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','suggestion-advanced');
- };
  await page.goto(base);await page.waitForSelector('#amp-one');await openSettingsDialog(page);await route('index');
  assert.equal(await page.locator('.a-dialog-head').isVisible(),false);assert.equal(await root.locator('.a-settings-sidebar>button').count(),settingsSections.length);
  await expect(page.getByRole('button',{name:'Close settings',exact:true})).toBeVisible();await page.screenshot({animations:'disabled',path:join(evidence,'settings-mobile-index.png')});
@@ -144,7 +135,7 @@ try{
  for(const width of [320,390,736,960,1280]){
   await page.setViewportSize({width,height:844});await expect(root).toHaveAttribute('data-compact',String(width<960));
   for(const section of settingsSections)for(const [destination]of section.pages){
-   await openDestination(destination);
+   await openSettingsPage(page,destination);
    assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Horizontal overflow: '+width+' '+destination);
   }
  }

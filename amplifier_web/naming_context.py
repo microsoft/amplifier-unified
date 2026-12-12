@@ -188,11 +188,14 @@ Current title: {name}
 Current description: {description}
 Update reason: {reason}
 
-Return action "keep" for routine implementation progress, minor tangents, greetings,
-or wording changes that do not improve recognition. Keep the established title.
-Return action "set" when new human evidence materially changes what identifies this
-chat: an early clarification supplies the actual task/project, or the main goal has
-meaningfully changed. Early specificity improvement does not require a new goal.
+Once a conversation has an established title, strongly prefer keeping it.
+Return action "keep" for routine implementation progress, debugging steps, follow-up
+questions, minor tangents, greetings, or wording polish that does not improve recognition.
+Return action "set" ONLY when:
+- the update reason is "early clarification" and new human input clarifies the actual
+  task/project beyond a vague opening, OR
+- the user's primary goal or project has fundamentally and permanently shifted to a
+  completely different topic.
 Do not invent a goal from a generic greeting. Use 2-6 specific, human-friendly words
 and a concise description. Preserve the main goal rather than recent tool chatter.
 

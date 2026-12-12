@@ -5,6 +5,7 @@ tools sends them and a service or a model can refuse a request for that reason.
 The tool is never run.
 """
 import asyncio
+import math
 import os
 import re
 import time
@@ -95,23 +96,63 @@ async def test_message(provider, config, model, info=None):
     return result
 
 
-async def naming_completion(provider, config, model, prompt):
-    """One bounded naming call: no tools, no streaming, no extended thinking.
+async def helper_completion(provider, config, model, prompt, *, system_prompt=None,
+                            effort=None, max_output_tokens=1024, timeout=30, info=None):
+    """One bounded Chat helpers completion: no tools, no streaming, no extended thinking.
 
-    Mirrors hooks-session-naming's own request so a backfilled name is made
-    the same way as a live one. Returns {'text'} or a redacted {'error'}.
+    Shared by automatic naming and suggested messages. Omits ``max_output_tokens`` on
+    ``chatgpt_plan`` (which rejects output limits) and defaults to 1024 tokens so
+    mandatory-thinking models (e.g. Gemini 3/4) are not starved of public text output.
+    Returns ``{'text', 'model', 'usage'}`` or a redacted ``{'error'}``.
     """
     from amplifier_core.message_models import ChatRequest, Message
     model = model or config.get('default_model') or config.get('model') or None
+    auth_mode = ((info or {}).get('defaults') or {}).get('auth_mode') or config.get('auth_mode')
+    messages = []
+    if system_prompt:
+        messages.append(Message(role='system', content=system_prompt))
+    messages.append(Message(role='user', content=prompt))
+    extra = {'reasoning_effort': effort} if effort else {}
     try:
-        request = ChatRequest(model=model, messages=[Message(role='user', content=prompt)],
-                              metadata={'stream': False}, max_output_tokens=256)
-        reply = await asyncio.wait_for(provider.complete(request, extended_thinking=False), 60)
-        text = ''.join(getattr(block, 'text', '') for block in getattr(reply, 'content', None) or []
-                       if isinstance(getattr(block, 'text', None), str))
+        request = ChatRequest(
+            model=model,
+            messages=messages,
+            tools=[],
+            metadata={'stream': False},
+            max_output_tokens=None if auth_mode == 'chatgpt_plan' else max_output_tokens,
+            **extra,
+        )
+        reply = await asyncio.wait_for(provider.complete(request, extended_thinking=False), timeout)
+        blocks = getattr(reply, 'content', None) or []
+        text = ''.join(
+            getattr(block, 'text', '') for block in blocks
+            if getattr(block, 'type', 'text') == 'text' and isinstance(getattr(block, 'text', None), str)
+        )
         if not text.strip():
-            return {'error': 'The naming model returned no text.'}
-        return {'text': text}
+            return {'error': 'The helper model returned no text.'}
+        usage = getattr(reply, 'usage', None)
+        if hasattr(usage, 'model_dump'):
+            usage = usage.model_dump()
+        usage = (
+            {k: v for k, v in usage.items()
+             if k in {'input_tokens', 'output_tokens', 'total_tokens',
+                      'cache_read_input_tokens', 'cache_creation_input_tokens'}
+             and isinstance(v, (int, float)) and not isinstance(v, bool)
+             and math.isfinite(v) and v >= 0}
+            if isinstance(usage, dict) else None
+        )
+        return {
+            'text': text,
+            'model': getattr(reply, 'model', None) or model,
+            'usage': usage or None,
+        }
     except Exception as exc:
-        return {'error': safe_text('The naming model did not respond within 60 seconds.'
-                                   if isinstance(exc, TimeoutError) else exc, config)}
+        return {'error': safe_text(
+            f'The helper model did not respond within {timeout} seconds.'
+            if isinstance(exc, TimeoutError) else exc, config)}
+
+
+async def naming_completion(provider, config, model, prompt):
+    """Alias for bounded naming completion through the unified helper path."""
+    outcome = await helper_completion(provider, config, model, prompt, max_output_tokens=1024, timeout=60)
+    return {'error': outcome['error']} if 'error' in outcome else {'text': outcome['text']}

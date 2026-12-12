@@ -59,14 +59,23 @@ class AutomaticNaming:
         service.db.commit()
 
     async def _provider_ready(self, session):
+        from .chat_helpers import resolve_helper_model
+        from .provider_catalog import ProviderCatalog
         from .setup import SetupManager
         try:
-            await asyncio.to_thread(default_provider, SetupManager(self.service.data_dir), session['workspace'])
-            return True
+            catalog = getattr(getattr(self.service, 'management', None), 'provider_catalog', None)
+            if catalog is None:
+                catalog = ProviderCatalog(self.service.data_dir / 'cache' / 'provider-catalogs.json')
+            setup = SetupManager(self.service.data_dir, global_only=True, allow_missing_workspace=True, catalog=catalog)
+            resolved = await asyncio.to_thread(resolve_helper_model, setup, session['workspace'])
+            return bool(resolved['configured'])
         except (OSError, ValueError):
             return False  # Account setup can make this eligible on a later pass.
 
     async def schedule(self):
+        from .chat_helpers import read_settings
+        if not read_settings(self.service.data_dir)['auto_name']:
+            return
         if self.scanning or self.clock() < self.next_scan or not idle(self.service):
             return
         self.scanning = True
