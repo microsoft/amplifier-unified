@@ -392,7 +392,7 @@ def release_notes(root, expected):
     if not path.is_file():
         raise ValueError('Release notes module is required')
     module = notes_module(root)
-    entries = module.parse((root / 'amplifier_web/release-notes.json').read_text(), expected)
+    entries = module.parse((root / 'amplifier_web/release-notes.json').read_text(encoding='utf-8'), expected)
     return module.markdown(entries, expected)
 
 
@@ -727,8 +727,7 @@ def advertise_composed(root, repository, tag, revision, dist, delivery):
 
     inventories[tag] = delivery_owner.inventory(tag)
     plan_asset = delivery_owner.asset(inventories[tag][delivery_owner.PLAN])
-    plan_raw = delivery_owner.read_asset(plan_asset)
-    plan = delivery_owner.validate_plan(channels.decode(plan_raw), targets=targets)
+    plan_raw, plan = delivery_owner.read_plan(plan_asset, targets=targets)
     if (hashlib.sha256(plan_raw).hexdigest() != record.get('planSha256')
             or any(plan.get(key) != record.get(key) for key in ('version', 'revision', 'tag', 'sequence', 'publisher'))):
         raise ValueError('Delivery differs from its original frozen public plan')
