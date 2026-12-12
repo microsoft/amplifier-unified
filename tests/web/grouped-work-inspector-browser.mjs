@@ -90,7 +90,9 @@ try{
  await expect(group()).toHaveCount(1);
  await expect(group()).toHaveAttribute('data-running','true');
  await expect(peer()).toContainText('3 updates');
- await expect(page.getByRole('button',{name:'Load earlier conversation',exact:true})).toBeVisible();
+ // The partial transcript still advertises earlier messages; no paging button
+ // or provider payload is needed to inspect its current work metadata.
+ assert.equal(await page.evaluate(()=>{const state=window.amplifier.getState();return state.sessions.find(row=>row.id===state.selectedSessionId).messageWindow.hasEarlier}),true);
  await checkList();await model().scrollIntoViewIfNeeded();await screenshot('working');checks.push('Live partial transcript shows local steps, peer count and model metrics before payload reads');
  await model().locator('button.a-execution-action-line').click();
  await expect(inspector()).toBeVisible();assert.equal(reads.length,0);
