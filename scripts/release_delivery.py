@@ -282,6 +282,12 @@ def validate_plan(plan, *, selected=None, targets=None):
     return plan
 
 
+def read_plan(item, *, selected=None, targets=None):
+    """Read the exact composite plan with its shared size and identity checks."""
+    raw = read_asset(item, limit=MAX_PLAN_BYTES)
+    return raw, validate_plan(channels.decode(raw, limit=MAX_PLAN_BYTES), selected=selected, targets=targets)
+
+
 def freeze_plan(selected, root, output):
     from scripts.consumer_release_handoff import delivery_policy
     selected = check_identity(selected)
@@ -292,8 +298,7 @@ def freeze_plan(selected, root, output):
         raise ValueError('This source has not selected independent application delivery.')
     assets = inventory(selected['tag'])
     if PLAN in assets:
-        raw = read_asset(asset(assets[PLAN]), limit=MAX_PLAN_BYTES)
-        value = validate_plan(channels.decode(raw, limit=MAX_PLAN_BYTES), selected=selected, targets=targets)
+        raw, value = read_plan(asset(assets[PLAN]), selected=selected, targets=targets)
     else:
         value = make_plan(selected, catalog_snapshot(), targets, assets, sequences=published_sequences())
         value['preparedToolRevision'] = trusted_tools()
@@ -307,7 +312,8 @@ def freeze_plan(selected, root, output):
             completed = subprocess.run(['gh', 'release', 'upload', selected['tag'], str(path), '--repo', REPOSITORY],
                                        capture_output=True, text=True)
             observed = inventory(selected['tag'])
-            if PLAN not in observed or read_asset(asset(observed[PLAN]), limit=MAX_PLAN_BYTES) != raw:
+            if (PLAN not in observed
+                    or read_plan(asset(observed[PLAN]), selected=selected, targets=targets)[0] != raw):
                 raise RuntimeError('Frozen plan upload was not confirmed; inspect this delivery before retrying.')
             if completed.returncode:
                 print('The original plan upload was confirmed after an uncertain response.')

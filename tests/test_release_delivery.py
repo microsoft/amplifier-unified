@@ -185,6 +185,40 @@ def test_persisted_plan_is_reused_without_recapturing_channels_or_allocating_seq
     assert path.read_bytes() == raw
 
 
+@pytest.mark.parametrize('damage, message', [
+    ('bytes', 'differs from its selected bytes'),
+    ('schema', 'Invalid frozen application delivery plan'),
+    ('publisher', 'different publisher or source'),
+    ('targets', 'source-declared platform set'),
+    ('ceiling', 'exceeds its bound'),
+])
+def test_shared_plan_reader_preserves_exact_bytes_schema_identity_and_ceiling(selected, monkeypatch, damage, message):
+    plan = copy.deepcopy(selected.plan)
+    identity, targets = selected.identity, set(selected.runtimes)
+    if damage == 'schema':
+        plan['schemaVersion'] = 2
+    elif damage == 'publisher':
+        identity = {**identity, 'publisher': {'id': 101, 'attempt': 1}}
+    elif damage == 'targets':
+        targets = {'linux-x86_64'}
+    raw = delivery.encoded(plan)
+    item = {'url': delivery.composition.RELEASE_URL + 'v1.1.0/' + delivery.PLAN,
+            'sha256': delivery.digest(raw), 'size': len(raw)}
+    if damage == 'bytes':
+        raw = raw[:-1] + b' '  # A same-length valid JSON edit still breaks the selected digest.
+    elif damage == 'ceiling':
+        item['size'] = delivery.MAX_PLAN_BYTES + 1
+    reads = []
+    def read(url, *, limit):
+        reads.append((url, limit))
+        return raw
+    original_read = delivery.read_asset
+    monkeypatch.setattr(delivery, 'read_asset', lambda item, **kwargs: original_read(item, read=read, **kwargs))
+    with pytest.raises(ValueError, match=message):
+        delivery.read_plan(item, selected=identity, targets=targets)
+    assert reads == ([] if damage == 'ceiling' else [(item['url'], delivery.MAX_PLAN_BYTES)])
+
+
 @pytest.mark.parametrize('existing', [False, True])
 def test_plan_inventory_over_single_metadata_limit_keeps_exact_bytes(selected, tmp_path, monkeypatch, existing):
     plan = copy.deepcopy(selected.plan)
