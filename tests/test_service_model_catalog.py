@@ -455,3 +455,59 @@ async def test_session_select_prepopulates_configuration_catalog_passively(catal
         await asyncio.gather(*tuple(service.tasks))
     assert 'configuration.catalog' in service.state['runtimeControl'].get(sid_a, {})
     assert calls == {'one': 1, 'two': 1}  # Purely passive; zero provider probes.
+
+
+async def test_draft_defaults_warm_on_startup_persist_to_disk_and_invalidate_on_change(tmp_path, monkeypatch):
+    from amplifier_web import draft_defaults
+    from amplifier_web.server import create_app
+    data_dir, workspace = tmp_path / 'data', tmp_path / 'ws'
+    workspace.mkdir()
+    SettingsStore(data_dir).update(workspace, 'global', lambda values: values.setdefault('config', {}).update(providers=[
+        {'module': 'provider-openai', 'instance_id': 'one', 'config': {'default_model': 'gpt-6.3-astra', 'api_key': 'k1'}},
+    ]))
+    async def stub_probe(self, action, args, ws):
+        return {'models': ['gpt-6.3-astra'], 'modelsSupported': True}
+    monkeypatch.setattr(SetupManager, 'probe', stub_probe)
+
+    default_calls = []
+    async def stub_defaults(home, ws, bundle=None, app_bundle=None, **kwargs):
+        default_calls.append((ws, bundle, kwargs.get('global_only')))
+        return {
+            'bundle': 'work',
+            'globalOnly': bool(kwargs.get('global_only')),
+            'providers': [{'id': 'one', 'module': 'provider-openai', 'priority': 1}],
+            'effective': {'instance': 'one', 'model': 'gpt-6.3-astra', 'effort': 'high'},
+        }
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', stub_defaults)
+
+    managed_key = json.dumps(['', '', 'managed'], separators=(',', ':'))
+    # 1. First startup with preload_draft_defaults=True warms managed draft defaults and writes disk cache.
+    app1 = await create_app(data_dir, workspace=workspace, voice=False, background_updates=False,
+                            background_work=False, preload_providers=True, preload_draft_defaults=True)
+    try:
+        while app1['service'].tasks:
+            await asyncio.gather(*tuple(app1['service'].tasks))
+        assert len(default_calls) == 1
+        assert app1['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+        assert app1['service'].state['draftDefaults'][managed_key]['effective']['model'] == 'gpt-6.3-astra'
+    finally:
+        await app1['service'].close()
+
+    # 2. Restart with unchanged config/generation: synchronously hydrated from disk with ZERO probe!
+    app2 = await create_app(data_dir, workspace=workspace, voice=False, background_updates=False,
+                            background_work=False, preload_providers=True, preload_draft_defaults=True)
+    try:
+        assert app2['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+        assert app2['service'].state['draftDefaults'][managed_key]['effective']['model'] == 'gpt-6.3-astra'
+        while app2['service'].tasks:
+            await asyncio.gather(*tuple(app2['service'].tasks))
+        assert len(default_calls) == 1  # Zero extra draft_defaults_probe calls!
+        # 3. Settings change + invalidate_configuration(warm=True) re-warms managed defaults automatically.
+        SettingsStore(data_dir).update(workspace, 'global', lambda values: values['config']['providers'][0]['config'].update(default_model='gpt-6.4-astra'))
+        await app2['service'].management.invalidate_configuration(warm=True)
+        while app2['service'].tasks:
+            await asyncio.gather(*tuple(app2['service'].tasks))
+        assert len(default_calls) == 2
+        assert app2['service'].state['draftDefaults'][managed_key]['phase'] == 'ready'
+    finally:
+        await app2['service'].close()
