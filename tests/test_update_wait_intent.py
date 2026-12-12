@@ -217,6 +217,24 @@ async def test_projection_binds_suspension_to_every_current_live_owner(prepared)
     assert app.state['updates']['updateAction']['canSuspend'] is False
 
 
+@pytest.mark.parametrize('status', ['running', 'idle'])
+async def test_persistent_worker_does_not_borrow_root_suspension_support(prepared, status):
+    app, manager = prepared, prepared.update_manager
+    session = app._session()
+    app.runtime.workers[session['id']] = {'runtimeOwnerId': 'original'}
+    await app.on_runtime_event('runtime.status', {'sessionId': session['id'],
+        'runtimeOwnerId': 'original', 'executionSuspensionSupported': True, 'status': 'working'})
+    await app.on_runtime_event('worker.updated', {'sessionId': session['id'],
+        'runtimeOwnerId': 'original', 'id': 'persistent-child', 'kind': 'session',
+        'persistent': True, 'status': status})
+    assert {row['kind'] for row in manager.app_blockers()} == {'conversation', 'worker'}
+    publish_targets(manager)
+    action = app.browser_state()['updates']['updateAction']
+    assert action['canWait'] is True
+    assert action['canSuspend'] is False
+    assert not app.state['updates'].get('drain')
+
+
 async def test_publication_reuses_blockers_and_index_without_another_history_pass(prepared, monkeypatch):
     app, manager = prepared, prepared.update_manager
     session = app._session()

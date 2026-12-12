@@ -242,9 +242,11 @@ qualify the native/provider path; they do not qualify an installed generation.
 Published-package smoke and live installed adoption remain separate evidence.
 
 The between-turn adapter checks also drive the ordinary safe-update caller
-through an actual worker process: it discovers remaining child work, requests
-pause, confirms release, and explicitly resumes after the fixture's replacement
-health proof. This qualifies continuity, not an installed application update.
+through an actual worker process and public update action: the host projects the
+finite jobs and children under their existing root, offers its supported pause,
+confirms release, and explicitly resumes after the fixture's replacement health
+proof. Persistent children remain excluded because their native continuation is
+not supported. This qualifies continuity, not an installed application update.
 Status, pause and planned-resume failures retain bounded internal cause facts in
 ordinary logs; no exception prose or persistent consumer warning is introduced.
 

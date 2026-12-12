@@ -14,7 +14,7 @@ import pytest
 from amplifier_web import safe_update, update_drain as drain
 from amplifier_web.service import AppService, AppError
 from amplifier_web.updates import UpdateManager
-from amplifier_web.update_restart import target
+from amplifier_web.update_restart import publish_targets, target
 from test_service import Runtime
 
 
@@ -60,7 +60,7 @@ class Pausable(Runtime):
 
 
 @pytest.fixture
-async def waiting(tmp_path):
+async def waiting(tmp_path, request):
     app = AppService(tmp_path/'app', Pausable(), workspace=tmp_path)
     await app.dispatch('session.create', {'title': 'Original work'})
     app.update_manager = UpdateManager(app)
@@ -72,7 +72,8 @@ async def waiting(tmp_path):
     session = app._session()
     session['status'] = 'working'
     app.runtime.workers[session['id']] = {'runtimeOwnerId': 'original'}
-    safe_update.start(app.update_manager, target(app.update_manager), 'user')
+    if getattr(request, 'param', True):
+        safe_update.start(app.update_manager, target(app.update_manager), 'user')
     yield app
     await app.close()
 
@@ -109,6 +110,7 @@ async def test_no_task_needed_one_pause_and_no_global_steering_gate(waiting):
     assert app.db.execute("SELECT count(*) FROM commands WHERE json_extract(receipt,'$.commandAction') IN ('task.waitForUpdate','updates.app')").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize('waiting', [False], indirect=True, ids=['public-action'])
 async def test_safe_update_calls_actual_between_turn_child_pause_release_and_resume(waiting):
     """Real maintenance caller and process transport; staged app health is fixture evidence."""
     import sys
@@ -135,6 +137,7 @@ async def test_safe_update_calls_actual_between_turn_child_pause_release_and_res
     drain.bind(app, runtime)
     events = []
     async def emit(kind, payload):
+        await app.on_runtime_event(kind, payload)
         events.append((kind, payload))
     async def until(predicate):
         async with asyncio.timeout(5):
@@ -164,6 +167,18 @@ async def test_safe_update_calls_actual_between_turn_child_pause_release_and_res
                                for kind, event in events))
         status = await runtime.control(sid, 'execution.status')
         assert status['canPause'] and not status['quiescent']
+        assert original['executionSuspensionSupported'] is True
+        blockers = app.update_manager.app_blockers()
+        assert {row['kind'] for row in blockers} == {'conversation', 'worker'}
+        assert {row['sessionId'] for row in blockers} == {sid}
+        assert {row['kind'] for row in session['workers']} == {'job', 'session'}
+        assert all(not row.get('persistent') for row in session['workers'])
+        publish_targets(app.update_manager)
+        action = app.browser_state()['updates']['updateAction']
+        assert action['canWait'] and action['phase'] == 'ready'
+        assert action['canSuspend'] is True
+        receipt = await app.dispatch('updates.safeResume', action['target'], command_id='update-with-child')
+        assert receipt['accepted'] and receipt['requestId'] == 'update-with-child'
         await safe_update.enroll(app.update_manager)
         row = app.state['updates']['drain']['workers'][sid]
         assert row['pauseRequested'] and not row.get('naturalFinish') and not row.get('unknown')
@@ -171,6 +186,7 @@ async def test_safe_update_calls_actual_between_turn_child_pause_release_and_res
         await until(lambda: saved.read(home, sid)['state'] == 'paused')
         await drain.observe_waiters(app.update_manager)
         assert row['ready'] and row['state'] == 'paused' and sid not in runtime.workers
+        assert not app.update_manager.app_blockers()
         assert original['process'].returncode == 0
         assert saved.read(home, sid)['envelope']['generation'] is None
         assert json.loads((home / 'effects.json').read_text()) == []
