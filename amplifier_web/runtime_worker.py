@@ -166,6 +166,11 @@ class Worker:
         if operation == "dispatch" and (args.get("action") == "computers.call" or
                 args.get("action") == "smartTools.call" and args.get("args", {}).get("name", "").startswith("amplifier_reach_")):
             timeout = None
+        if (operation in {'dispatch', 'action.dispatch'} and args.get('action') == 'workspace.environments.execute'
+                and isinstance(args.get('args'), dict) and 'objective' in args['args']):
+            # The task already bounds each model call and guest command. A shorter
+            # transport deadline could lose the receipt while they still run.
+            timeout = None
         if operation == "capacity.admit" and args.get('waitForCapacity'):
             # The host owns the configurable wait deadline; default waits
             # until capacity or cancellation. Teardown cancels this future.
@@ -1684,7 +1689,8 @@ class Worker:
                     # resumes normal persistence; observations never change it.
                     self.controls.preserve_configuration = placement_control
                 token = self.bind_activation()
-                detached_cancel = memory_control or naming_control or op == "control" and (data.get("operation", "").startswith(("operations.", "kernels.")))
+                detached_cancel = memory_control or naming_control or op == "control" and (
+                    data.get("operation") == "sandbox.step" or data.get("operation", "").startswith(("operations.", "kernels.")))
                 if detached_cancel:
                     self.operation_controls += 1
                     if memory_control:
