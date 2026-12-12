@@ -561,3 +561,22 @@ the microphone on supported desktop browsers and hides it on iOS and Android.
 This is a platform heuristic: browsers cannot reliably report whether a keyboard
 has dictation. Show and Hide override the default, but cannot add speech support
 to a browser that lacks it. The browser may use an online speech service.
+
+### Reading a conversation
+
+A conversation has one scrollback. Scrolling near its top requests the next
+older message page and preserves the visible reading position. A directional
+scroll at an already reached boundary also works for a short page. A distant
+message jump loads a bounded window and can continue in either direction.
+**End & follow** is the one route back to current messages; there is no separate
+runtime-history mode or page toolbar. Unanchored saved execution windows stay
+out of ordinary conversation. Deliberately opened activity details remain
+available without automatically paging the event history alongside messages.
+
+On a wide screen, the message rail indexes the conversation's human inputs,
+including inputs outside the currently displayed page. Agent, peer and service
+inputs are not ticks. Only visible ticks mount; faded ends indicate more. Hover
+loads one short preview when the message is not already displayed. A click loads
+the selected message's window, not every intervening page. Native transcript
+page identities stay intact; exact source offsets associate a loaded page with
+its existing navigation descriptor.

@@ -92,7 +92,7 @@ for(const [title,id] of advanced)for(const width of screens)
  plan(`P03.${id}.${width}`,'detail',['components/web-client/src/chat-pages.jsx:103-110',
   'tests/web/browser-chat-pages.mjs:18-35']);
 for(const look of looks)for(const width of screens){
- for(const id of ['W12.question-alternative-context','W13.question-original','C08.question-artifacts'])
+ for(const id of ['W12.question-alternative','W13.question-original','C08.question-artifacts'])
   plan(`${id}.${slug(look.id)}.${width}`,'questions',['tests/fixtures/questions_ui_server.py:64-141',
    'components/web-client/src/questions.jsx:95-131']);
  plan(`W14.approval-review-cancel.${slug(look.id)}.${width}`,'approvals',[
@@ -972,12 +972,13 @@ async function detailScenes(){
 async function questionScenes(){
  const {page,ready}=current;
  for(const look of looks)for(const width of screens){
-  await checkpoint(`W12.question-alternative-context.${slug(look.id)}.${width}`,async()=>{
+  await checkpoint(`W12.question-alternative.${slug(look.id)}.${width}`,async()=>{
    await action('session.select',{id:ready.sessionId});await lookAt(look);await size(width);
    const card=page.locator(`[data-question-id="${ready.required}"]`);
-   await openDetails(card,'Write a different answer');await openDetails(card,'Question context');
+   await openDetails(card,'Write a different answer');
+   await expect(card.getByText('Question context',{exact:true})).toHaveCount(0);
    await expect(card.locator('textarea')).toBeVisible();
-   return {shots:[await capture('alternative-and-context',card,`[data-question-id="${ready.required}"]`)],
+   return {shots:[await capture('alternative-answer',card,`[data-question-id="${ready.required}"]`)],
     answered:false,skipped:false};
   });
   await checkpoint(`W13.question-original.${slug(look.id)}.${width}`,async()=>{

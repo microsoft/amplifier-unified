@@ -328,9 +328,16 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
 
     async def conversation_navigation(request):
         from .conversation_navigation import query
-        session = service._session(request.query.get('sessionId'))
+        window = request.query.get('window') == 'true'
+        session = service._session(request.query.get('sessionId'), hydrate=window)
+        # The navigator needs saved message identities, never execution bodies
+        # or runtime controls. Native history uses its existing transcript index;
+        # legacy app-owned messages are the only cold field needed here. An explicit
+        # jump retains the existing hydrated work/voice grouping semantics.
+        if not (session.get('nativeProject') and session.get('historyManaged')):
+            session.get('messages', [])
         result = await asyncio.to_thread(query, session,
-            message_id=request.query.get('messageId'), window=request.query.get('window') == 'true',
+            message_id=request.query.get('messageId'), window=window,
             _raw_window=True)
         if 'messages' in result:
             # SQLite belongs to this event loop, not the transcript-read worker.
