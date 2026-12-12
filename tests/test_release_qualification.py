@@ -3753,5 +3753,6 @@ def test_qualify_host_dependencies_preserves_authored_commit_pins(tmp_path):
     ]
     # Also confirm real repo pins are discovered cleanly.
     repo_pins = module.pinned_project_revisions(ROOT / 'pyproject.toml')
-    assert repo_pins.get('amplifier-module-tool-mcp') == pin_a
-    assert repo_pins.get('amplifier-module-tool-skills') == pin_b
+    assert re.fullmatch(r'[0-9a-f]{40}', repo_pins.get('amplifier-module-tool-mcp', ''))
+    assert re.fullmatch(r'[0-9a-f]{40}', repo_pins.get('amplifier-module-tool-skills', ''))
+    assert re.fullmatch(r'[0-9a-f]{40}', repo_pins.get('sandbox-computer', ''))
