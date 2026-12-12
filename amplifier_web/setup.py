@@ -487,7 +487,7 @@ class SetupManager:
                 failure.diagnostic = {**diagnostic, 'connection': args.get('id')}
                 raise failure from None
         try:
-            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation)
+            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation, silent=bool(args.get('silent')))
         except CatalogInvalidated:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing

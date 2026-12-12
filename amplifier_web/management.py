@@ -18,12 +18,15 @@ class Management:
         from .notifications import Notifications
         self.notifications=Notifications(service.data_dir)
         service.state["notificationSettings"]=self.notifications.public()
-        from .provider_catalog import ProviderCatalog
-        self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json")
+        from .provider_catalog import CATALOG_REFRESH_INTERVAL_SECONDS, ProviderCatalog
+        self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json", ttl=CATALOG_REFRESH_INTERVAL_SECONDS)
+        self.catalog_refresh_interval=CATALOG_REFRESH_INTERVAL_SECONDS
         self.catalog_limit=asyncio.Semaphore(3)
         self.catalog_rosters={}
         self.catalog_refresh_task=None
         self.catalog_refresh_requested=False
+        self.catalog_refresh_silent=True
+        self.catalog_periodic_task=None
         self.setup_manager=None
         self.global_setup_manager=None
         self.workspace_setup_managers={}
@@ -118,25 +121,85 @@ class Management:
         self.catalog_rosters[scope] = {row['sharedCatalogKey'] for row in enabled}
         return rows, enabled
 
-    async def start_catalogs(self):
-        """Startup publishes configured references, then warms their inventory."""
-        await self.command('providers.list', {})
-        await self.refresh_service_catalog()
+    def seed_cached_catalogs(self):
+        """Synchronously hydrate provider references and disk-cached catalogs before first client connect."""
+        from .setup import SetupManager
+        from .provider_catalog import model_key
+        from .conversation_models import publish_catalogs
+        try:
+            workspace = str(self.service.default_workspace)
+            manager = SetupManager(self.service.data_dir, catalog=self.provider_catalog, allow_missing_workspace=True)
+            rows, enabled = self.catalog_roster(manager, workspace)
+        except Exception:
+            return
+        entries = {}
+        for row in enabled:
+            key = row['sharedCatalogKey']
+            if row.get('authenticationRequired'):
+                entries[key] = {'sharedCatalogKey': key, 'models': [], 'phase': 'invalidated', 'supported': False,
+                                'error': 'This connection needs sign-in. Cached models are unavailable until it is reconnected.'}
+                continue
+            entry = self.provider_catalog.entry(model_key(key))
+            if entry.get('loadedAt') is not None:
+                entries[key] = entry
+        setup = self.service.state.setdefault('setup', {})
+        if not setup.get('providers'):
+            setup.update(providers=rows, providersWorkspace=workspace,
+                         providersRequestedWorkspace=workspace,
+                         providersLocation={'kind': 'workspace'},
+                         providersLoadedAt=time.time())
+        if entries:
+            publish_catalogs(self, entries)
 
-    async def refresh_service_catalog(self):
-        """Coalesce startup and relevant configuration/adoption refresh events."""
+    async def _warm_selected_session_catalog(self):
+        sid = self.service.state.get('selectedSessionId')
+        if not sid:
+            return
+        session = next((row for row in self.service.state.get('sessions', []) if row.get('id') == sid), None)
+        if not session or session.get('externalAgent'):
+            return
+        from .conversation_models import request_browse
+        await request_browse(self, session)
+
+    async def _periodic_catalog_refresh(self):
+        while True:
+            await asyncio.sleep(self.catalog_refresh_interval)
+            try:
+                await self.refresh_service_catalog(silent=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    async def start_catalogs(self, *, periodic=False):
+        """Startup publishes configured references, warms inventory, and schedules periodic checks."""
+        self.seed_cached_catalogs()
+        await self.refresh_service_catalog(silent=True)
+        await self._warm_selected_session_catalog()
+        if periodic and self.catalog_refresh_interval > 0:
+            if self.catalog_periodic_task is None or self.catalog_periodic_task.done():
+                self.catalog_periodic_task = asyncio.create_task(self._periodic_catalog_refresh())
+                self.service.tasks.add(self.catalog_periodic_task)
+                self.catalog_periodic_task.add_done_callback(self.service.tasks.discard)
+
+    async def refresh_service_catalog(self, *, silent=False):
+        """Coalesce startup, periodic, and configuration/adoption refresh events."""
         self.catalog_refresh_requested = True
+        if not silent:
+            self.catalog_refresh_silent = False
         if self.catalog_refresh_task is None or self.catalog_refresh_task.done():
             async def refresh():
                 while self.catalog_refresh_requested:
                     self.catalog_refresh_requested = False
-                    await self._refresh_service_catalog()
+                    run_silent = self.catalog_refresh_silent
+                    self.catalog_refresh_silent = True
+                    await self._refresh_service_catalog(silent=run_silent)
             self.catalog_refresh_task = asyncio.create_task(refresh())
             self.service.tasks.add(self.catalog_refresh_task)
             self.catalog_refresh_task.add_done_callback(self.service.tasks.discard)
         await asyncio.shield(self.catalog_refresh_task)
 
-    async def _refresh_service_catalog(self):
+    async def _refresh_service_catalog(self, *, silent=False):
         from .setup import SetupManager
         from .shared_settings import read_yaml, settings_paths
         # Metadata-only registered folders; never enumerate native histories or
@@ -176,7 +239,7 @@ class Management:
         for stale in self.catalog_rosters.keys() - scopes:
             self.catalog_rosters.pop(stale, None)
         await asyncio.gather(*(self.warm_providers(SetupManager(self.service.data_dir,
-            catalog=self.provider_catalog, global_only=global_only, allow_missing_workspace=True), workspace)
+            catalog=self.provider_catalog, global_only=global_only, allow_missing_workspace=True), workspace, silent=silent)
             for workspace, global_only in scopes))
 
     def publish_catalog_roster(self, manager, workspace, rows):
@@ -192,8 +255,8 @@ class Management:
             setup.pop(key, None)
         return before != rows
 
-    async def warm_providers(self, manager, workspace, *, refresh=False, _retry=True):
-        """One service inventory, refreshed by startup/configuration/explicit action."""
+    async def warm_providers(self, manager, workspace, *, refresh=False, silent=False, _retry=True):
+        """One service inventory, refreshed by startup/periodic/configuration/explicit action."""
         from .provider_catalog import model_key
         from .conversation_models import publish_catalogs
         rows, enabled = self.catalog_roster(manager, workspace)
@@ -216,8 +279,10 @@ class Management:
                     known = not refresh and self.provider_catalog.revision(cache_key) == revision and (
                         self.provider_catalog.fresh(cache_key) or cache_key in self.provider_catalog.failed_at)
                     if not known:
-                        entry.update(refreshing=True, phase='ready' if entry.get('loadedAt') is not None else 'working')
-                        pending.append((row, revision))
+                        quiet = silent and entry.get('loadedAt') is not None
+                        if not quiet:
+                            entry.update(refreshing=True, phase='ready' if entry.get('loadedAt') is not None else 'working')
+                        pending.append((row, revision, quiet))
                 entries[key] = entry
             roster_changed = self.publish_catalog_roster(manager, workspace, rows)
             changed = publish_catalogs(self, entries)
@@ -227,9 +292,9 @@ class Management:
             return
         await asyncio.sleep(0)
         changed_configuration = False
-        async def load(row, revision):
+        async def load(row, revision, quiet):
             nonlocal changed_configuration
-            args = {'id': row['id'], 'workspace': workspace, 'refresh': refresh}
+            args = {'id': row['id'], 'workspace': workspace, 'refresh': refresh, **({'silent': True} if quiet else {})}
             async with self.catalog_limit:
                 try:
                     await manager.perform('providers.models', args)
@@ -244,14 +309,14 @@ class Management:
                 changed_configuration = True
                 return
             async with self.service.lock:
-                publish_catalogs(self, {current_key: self.provider_catalog.entry(model_key(current_key))})
-                self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'modelCatalogs'})
+                if publish_catalogs(self, {current_key: self.provider_catalog.entry(model_key(current_key))}):
+                    self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'modelCatalogs'})
         try:
             await asyncio.gather(*(load(*item) for item in pending))
             if changed_configuration and _retry:
                 # A read-only probe may renew credentials. Recompute references;
                 # never retag its old result as another account's catalog.
-                await self.warm_providers(manager, workspace, _retry=False)
+                await self.warm_providers(manager, workspace, silent=silent, _retry=False)
         finally:
             await self.service._flush_pending_progress()
 
@@ -1223,8 +1288,15 @@ class Management:
                 result['providersLocation']={'kind':'managed' if managed_draft else 'workspace'}
             if probe_key and probe_key!=manager.catalog_key(args,session['workspace']):return
             async with self.service.lock:
+                if 'models' in result and probe_key:
+                    from .conversation_models import publish_catalogs
+                    entry=self.provider_catalog.entry(('providers.models',probe_key))
+                    publish_catalogs(self,{probe_key:entry})
                 setup=self.service.state.setdefault('setup',{})
-                if not target and action in {'providers.models','providers.imageModels','providers.schema'} and (setup.get('providersWorkspace') not in {None,session['workspace']} or (setup.get('providersLocation',{}).get('kind')=='managed')!=managed_draft):return
+                if not target and action in {'providers.models','providers.imageModels','providers.schema'} and (setup.get('providersWorkspace') not in {None,session['workspace']} or (setup.get('providersLocation',{}).get('kind')=='managed')!=managed_draft):
+                    if 'models' in result and probe_key:
+                        self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'modelCatalogs'})
+                    return
                 if command_id and action.startswith('providers.'):
                     key=action+':'+(args.get('module') if action in {'providers.credentials','providers.schema'} else args.get('id','') or '')
                     from .configuration_target import operation_key

@@ -3564,6 +3564,9 @@ class AppService:
                 self.state["view"]["draft"] = session.get('draft', '')
                 if not session.get('externalAgent') and (session.get('nativeProject') or bundled):
                     pending.append((self.history.refresh_session, (session['id'],)))
+                if not session.get('externalAgent') and getattr(self, 'management', None) is not None:
+                    from .conversation_models import request_browse
+                    pending.append((request_browse, (self.management, session)))
             elif action == "session.warm":
                 session = self._session(args['id'])
                 if not session.get('externalAgent'):
