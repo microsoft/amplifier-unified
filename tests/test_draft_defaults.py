@@ -357,6 +357,74 @@ async def test_composed_catalog_shares_connection_models_across_workspaces(tmp_p
     assert 'never-export' not in str(first)
     assert not (tmp_path/'one').exists() and not (tmp_path/'two').exists()
 
+
+async def test_native_browser_discovery_populates_borrowed_catalog_and_keeps_its_tasks(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from amplifier_web import draft_defaults
+    from amplifier_web.preferences import SettingsStore
+    from amplifier_web.provider_catalog import ProviderCatalog, model_key
+    from amplifier_web.setup import SetupManager
+
+    fixture_path = Path(__file__).parent / 'fixtures/next_message_native_probe.py'
+    monkeypatch.syspath_prepend(str(fixture_path.parents[2]))
+    spec = importlib.util.spec_from_file_location('next_message_catalog_fixture', fixture_path)
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    package = tmp_path / 'provider/amplifier_module_provider_openai'
+    package.mkdir(parents=True)
+    (package / '__init__.py').write_text('# Synthetic metadata only.\n')
+    calls = []
+
+    class Metadata:
+        def get_info(self):
+            return {'id': 'fixture', 'defaults': {'model': 'first'}}
+        def get_config_schema(self):
+            return {'fields': [{'id': 'reasoning_effort', 'field_type': 'choice',
+                                'choices': ['low', 'high']}]}
+        async def list_models(self):
+            calls.append('models')
+            return [{'id': 'first'}, {'id': 'second'}]
+
+    module = types.ModuleType(package.name)
+    module.__file__, module.FixtureProvider = str(package / '__init__.py'), Metadata
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    home, workspace = tmp_path / 'app', tmp_path / 'workspace'
+    workspace.mkdir()
+    SettingsStore(home).update(str(workspace), 'global', lambda values: values.update(config={'providers':[
+        {'id': 'fixture', 'module': 'provider-openai', 'source': str(package.parent),
+         'config': {'api_key': 'synthetic-fixture-only'}}]}))
+    cache = ProviderCatalog()
+    started, finish = asyncio.Event(), asyncio.Event()
+    async def other_discovery():
+        started.set()
+        await finish.wait()
+        return {'models': [{'id': 'other'}]}
+    pending = asyncio.create_task(cache.get(model_key('other-connection'), other_discovery))
+    original_probe = SetupManager.probe
+    # The fixture owns this process-wide replacement; pytest restores it after the case.
+    monkeypatch.setattr(draft_defaults, 'resolve_defaults', draft_defaults.resolve_defaults)
+    fixture.offline_discovery(tmp_path, binding=True)
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        first = await draft_defaults.resolve_defaults(
+            home, str(workspace), catalog=True, catalog_cache=cache)
+        key = first['providers'][0]['sharedCatalogKey']
+        entry = cache.entry(model_key(key))
+        assert entry['phase'] == 'ready'
+        assert entry == first['catalogs'][key]
+        assert entry['models'] == [{'id': 'first'}, {'id': 'second'}]
+        assert entry['metadata']['configSchema']['fields'][0]['id'] == 'reasoning_effort'
+        second = await draft_defaults.resolve_defaults(
+            home, str(workspace), catalog=True, catalog_cache=cache)
+        assert second['catalogs'][key] == entry and calls == ['models']
+        assert not pending.done(), 'A borrowed catalog belongs to the live host, not this discovery'
+        assert SetupManager.probe is original_probe, 'The offline probe must remain instance-scoped'
+    finally:
+        finish.set()
+        await cache.close()
+        await asyncio.gather(pending, return_exceptions=True)
+
 async def test_duplicate_draft_reads_share_probe_but_new_revision_does_not(tmp_path, monkeypatch):
     import json
     from amplifier_web.server import create_app
