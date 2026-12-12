@@ -1,5 +1,5 @@
 import {fixturePython} from './fixture-python.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 // Private canonical JSONL history, real browser/host; no external provider.
 import './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
@@ -21,14 +21,22 @@ try{
  const annotationReads=[];page.on('request',r=>{if(new URL(r.url()).pathname==='/api/conversation/annotations')annotationReads.push(r.postDataJSON())});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));const state=()=>page.evaluate(()=>window.amplifier.getState());
  const click=(label,target)=>evidence.action(label,()=>target.click());
+ const loadEarlierUntil=async(reader,target,label)=>{
+  for(let pages=0;pages<3&&await target.count()===0;pages++){
+   const before=await reader.locator('[data-message-id]').count();
+   await evidence.action(label,()=>scrollEarlierConversation(reader));
+   await expect.poll(()=>reader.locator('[data-message-id]').count()).toBeGreaterThan(before);
+  }
+  await expect(target).toHaveCount(1);
+ };
  const probe=async(id,flows,fn)=>{const result=await evidence.probe(id,flows,async()=>{await fn();return {variant:'desktop-pointer',...await evidence.snapshot(page,id,'#amp-one')}});if(result.status!=='passed')throw Error('Dependent flow stopped after '+id)};
  const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
  let targetId,sourceId,detached,canonicalBeforeReactions;
  await probe('native-older-page',['messages.rail'],async()=>{
-  await page.goto(base);await showFixtureConversation(page,{navPinned:true});await expect(page.locator('[data-message-id]')).toHaveCount(100);sourceId=(await state()).selectedSessionId;
+  await page.goto(base);await showFixtureConversation(page,{navPinned:true});await expect(page.locator('[data-message-id]')).toHaveCount(20);sourceId=(await state()).selectedSessionId;
   await page.getByRole('textbox',{name:'Message Amplifier'}).fill('Keep this old-page draft');
-  await click('Load earlier saved messages',page.getByRole('button',{name:'Load earlier conversation',exact:true}));
-  const target=page.locator('[data-message-id]').filter({hasText:/^Saved message 150\b/});await expect(target).toHaveCount(1);targetId=await target.getAttribute('data-message-id');
+  const target=page.locator('[data-message-id]').filter({hasText:/^Saved message 150\b/});
+  await loadEarlierUntil(page,target,'Scroll to earlier saved messages');targetId=await target.getAttribute('data-message-id');
   evidence.assertion('Target outside the resident latest page',initial.state.sessions.find(s=>s.id===sourceId).messages.some(m=>m.id===targetId),false);
   evidence.assertion('Older paging never activates runtime',(await control({op:'inspect'})).runtimeStarts,initial.runtimeStarts);
  });
@@ -44,10 +52,12 @@ try{
   const prepared=await control({op:'heavy',messages:305,otherMessages:4,chars:80});
   const canonical=prepared.state.sessions.find(s=>s.id===prepared.alpha);await control({op:'patch',view:{}});
   await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),canonical.id);sourceId=canonical.id;
-  await expect(page.locator('[data-message-id]')).toHaveCount(100);
+  await expect(page.locator('[data-message-id]').first()).toBeAttached();
+  const initialRows=(await state()).sessions.find(row=>row.id===sourceId).messages;
+  await expect(page.locator('[data-message-id]')).toHaveCount(initialRows.length);
+  evidence.assertion('Canonical startup remains bounded',initialRows.length>0&&initialRows.length<=100);
   await page.getByRole('textbox',{name:'Message Amplifier'}).fill('Keep this old-page draft');
-  await click('Load earlier canonical web messages',page.getByRole('button',{name:'Load earlier conversation',exact:true}));
-  targetId=sourceId+'-m-150';await expect(target()).toHaveCount(1);
+  targetId=sourceId+'-m-150';await loadEarlierUntil(page,target(),'Scroll to earlier canonical web messages');
   detached=await page.evaluate(id=>{const row=window.amplifier.getState().sessions.find(s=>s.id===id);window.auditDetached=structuredClone(row);return JSON.stringify(window.auditDetached)},sourceId);
  });
  await probe('canonical-older-quote',['messages.reply'],async()=>{
@@ -76,7 +86,7 @@ try{
  });
  await probe('cross-client-older-reaction',['messages.reaction'],async()=>{
   peerBrowser=await chromium.launch({headless:true,args:['--single-process','--no-zygote','--disable-gpu']});const peer=await peerBrowser.newPage({viewport:{width:1400,height:1000},extraHTTPHeaders:headers});await peer.goto(base);await peer.waitForFunction(()=>window.amplifier?.getState());await peer.evaluate(id=>window.amplifier.dispatch('session.select',{id}),sourceId);
-  await peer.getByRole('button',{name:'Load earlier conversation',exact:true}).click();const other=peer.locator(`[data-message-id="${targetId}"]`);await expect(other).toHaveCount(1);
+  const other=peer.locator(`[data-message-id="${targetId}"]`);await loadEarlierUntil(peer,other,'Scroll the independent reader to the same older message');
   await other.getByRole('button',{name:'React to message',exact:true}).click();await other.getByRole('button',{name:'Heart',exact:true}).click();await expect(target().getByRole('button',{name:'Remove Heart reaction',exact:true})).toBeVisible();
   await other.getByRole('button',{name:'Remove Heart reaction',exact:true}).click();await expect(target().getByRole('button',{name:'Remove Heart reaction',exact:true})).toHaveCount(0);
   evidence.assertion('Every annotation request is bounded to explicit IDs',annotationReads.every(row=>row.sessionId===sourceId&&row.messageIds.length<=100&&row.messageIds.length>0));
@@ -90,8 +100,8 @@ try{
   evidence.assertion('Navigation and reactions never replay input',(await control({op:'inspect'})).runtimeSends,initial.runtimeSends+1);
   // Ordinary latest rows use their authoritative scalar revision, not a sticky
   // local receipt. A later peer removal must replace this client's own add.
-  await page.getByRole('button',{name:'Jump to latest messages',exact:true}).click();
-  await peer.getByRole('button',{name:'Jump to latest messages',exact:true}).click();
+  await page.getByRole('button',{name:'End & follow',exact:true}).click();
+  await peer.getByRole('button',{name:'End & follow',exact:true}).click();
   const latestId=sourceId+'-m-304',ownLatest=page.locator(`[data-message-id="${latestId}"]`),peerLatest=peer.locator(`[data-message-id="${latestId}"]`);
   await expect(ownLatest).toBeVisible();await expect(peerLatest).toBeVisible();
   await ownLatest.getByRole('button',{name:'React to message',exact:true}).click();await ownLatest.getByRole('button',{name:'Heart',exact:true}).click();

@@ -8,11 +8,12 @@
 // LAYOUT_PASS2_CHECKPOINTS=W03.tool-bodies.*,C02.details.reference.390 is NOT a regex:
 // only a final "*" is supported. Use exact IDs or prefixes ending "*".
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename,access} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {promisify} from 'node:util';
 import {chromium,expect} from '@playwright/test';
 import {ownFixture,finishFixture} from './fixture-lifecycle.mjs';
 import {showFixtureConversation,openChatAdvancedPage} from './browser-chat-pages.mjs';
@@ -228,7 +229,20 @@ async function guardContext(context,phase){
    const configRead=phase.name==='workspace-config'&&
     ['providers.list','routing.list','routing.show','modules.list','sources.list','modules.diagnostics'].includes(action)&&
     args.configurationTarget?.kind==='workspace'&&['local','project'].includes(args.scope);
-   let allowed=safeActions.has(action)||index>=0||artifactObservation||configRead;
+   let questionRead=false;
+   if(phase.name==='questions'&&action==='question.attachment.list'&&
+    Object.keys(args).sort().join(',')==='contentRevision,questionId,sessionId'&&
+    args.sessionId===phase.ready.sessionId&&typeof args.questionId==='string'&&
+    Number.isSafeInteger(args.contentRevision)&&args.contentRevision>0){
+    // Read only the exact pending question held by this synthetic fixture,
+    // including /fixture/reviews additions. Uploads and answers stay refused.
+    const response=await context.request.get(phase.base+'/fixture/check');
+    assert.equal(response.status(),200,'Synthetic question snapshot is available');
+    const snapshot=await response.json();
+    questionRead=snapshot.questions.some(row=>row.id===args.questionId&&row.sessionId===args.sessionId&&
+     row.status==='pending'&&(row.contentRevision||1)===args.contentRevision);
+   }
+   let allowed=safeActions.has(action)||index>=0||artifactObservation||configRead||questionRead;
    // Never let a navigation click silently turn into a reset/executing reload.
    if(action==='canvas.select'&&args.resetPreview)allowed=false;
    if(index>=0)permits.splice(index,1);
@@ -478,10 +492,11 @@ async function verifyServed(){
  for(const asset of paths){
   const url=new URL(asset,current.base);assert.equal(url.origin,current.base);
   const relative=url.pathname==='/'?'index.html':decodeURIComponent(url.pathname).replace(/^\/(?:static\/)?/,'');
-  const expected=provenance.staticSha256[relative];assert.ok(expected,'No wheel static identity for '+relative);
+  const wheelExpected=provenance.staticSha256[relative];assert.ok(wheelExpected,'No wheel static identity for '+relative);
+  const expected=relative==='index.html'?current.indexIdentity.servedSha256:wheelExpected;
   const response=await context.request.get(url.href);assert.equal(response.status(),200);
   const observed=sha(await response.body());assert.equal(observed,expected,'Served bytes/wheel '+relative);
-  joins.push({path:url.pathname,installedStatic:relative,wheelPath:'amplifier_web/static/'+relative,expected,observed});
+  joins.push({path:url.pathname,installedStatic:relative,wheelPath:'amplifier_web/static/'+relative,wheelExpected,expected,observed});
  }
  assert.ok(joins.some(row=>row.path.endsWith('.js')));assert.ok(joins.some(row=>row.path.endsWith('.css')));
  await Promise.all(current.assetReadsPending);
@@ -490,7 +505,7 @@ async function verifyServed(){
   assert.ok(current.browserAssetReads.some(row=>row.path.endsWith(extension)&&row.matches),
    'Observe a browser-loaded '+extension+' response, not only a fresh APIRequestContext fetch');
  return {provenanceFile:current.provenanceFile,packageRoot:provenance.packageRoot,
-  wheelSha256:provenance.wheelSha256,wheelJoin:provenance.wheelJoin,served:joins,
+  wheelSha256:provenance.wheelSha256,wheelJoin:provenance.wheelJoin,indexIdentity:current.indexIdentity,served:joins,
   browserSelected:current.browserAssetReads.slice()};
 }
 function syntheticHierarchy(sid){
@@ -977,7 +992,7 @@ async function questionScenes(){
    const card=page.locator(`[data-question-id="${ready.required}"]`);
    await openDetails(card,'Write a different answer');
    await expect(card.getByText('Question context',{exact:true})).toHaveCount(0);
-   await expect(card.locator('textarea')).toBeVisible();
+   await expect(card.getByRole('textbox',{name:/^Your answer: /})).toBeVisible();
    return {shots:[await capture('alternative-answer',card,`[data-question-id="${ready.required}"]`)],
     answered:false,skipped:false};
   });
@@ -1246,18 +1261,30 @@ try{
    const token=name==='detail'?'fixture-detail-token':'fixture-browser-control-token';
    phase.context=await browser.newContext({viewport:{width:1440,height:1080},reducedMotion:'reduce',
     extraHTTPHeaders:{Authorization:'Bearer '+token},serviceWorkers:'allow'});
+   const stateResponse=await phase.context.request.get(phase.base+'/api/state');
+   assert.equal(stateResponse.status(),200);
+   const branding=(await stateResponse.json()).instanceBranding;
+   assert.ok(branding?.name&&branding?.revision,'Fixture listener branding snapshot');
+   const render=promisify(execFile)(process.env.AMPLIFIER_TEST_PYTHON,[
+    '-I','-B',join(root,'tests/fixtures/layout_pass2_work_server.py'),'--branded-index',
+   ],{env:{...process.env,PYTHONPATH:'',PYTHONHOME:'',PYTHONDONTWRITEBYTECODE:'1'},timeout:60000});
+   render.child.stdin.end(JSON.stringify(branding));
+   phase.indexIdentity=JSON.parse((await render).stdout);
+   assert.equal(phase.indexIdentity.rawSha256,phase.provenance.staticSha256['index.html']);
+   assert.deepEqual(phase.indexIdentity.branding,branding);
    await fenceLayoutServiceWorkers(phase.context);
    phase.context.setDefaultTimeout(8000);
    phase.context.on('response',response=>{
     const url=new URL(response.url());
     if(url.origin!==phase.base||!['document','script','stylesheet'].includes(response.request().resourceType()))return;
     const relative=url.pathname==='/'?'index.html':decodeURIComponent(url.pathname).replace(/^\/(?:static\/)?/,'');
-    const expected=phase.provenance.staticSha256[relative];
-    if(!expected)return; // API/sandbox documents have their own renderer boundary.
+    const wheelExpected=phase.provenance.staticSha256[relative];
+    if(!wheelExpected)return; // API/sandbox documents have their own renderer boundary.
+    const expected=relative==='index.html'?phase.indexIdentity.servedSha256:wheelExpected;
     const pending=(async()=>{
      const observed=sha(await response.body());
      const row={path:url.pathname,status:response.status(),wheelPath:'amplifier_web/static/'+relative,
-      expected,observed,matches:observed===expected};
+      wheelExpected,expected,observed,matches:observed===expected};
      phase.browserAssetReads.push(row);
      if(!row.matches||row.status!==200)phase.assetReadErrors.push(row);
     })().catch(error=>phase.assetReadErrors.push({path:url.pathname,error:errorRecord(error)}));
