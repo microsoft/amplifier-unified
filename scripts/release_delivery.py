@@ -196,11 +196,22 @@ def published_sequences(*, api=checks.gh, read=channels.read_public, recipes=Non
             break
     else:
         raise ValueError('Release inventory exceeds its bounded sequence scan; no sequence was allocated.')
-    evidence = []
-    for item, target, name, named_sequence in verify:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def verify_one(entry):
+        item, target, name, named_sequence = entry
         recipe = composition.validate_recipe(channels.decode(read_asset(item, read=read)), target=target)
         if composition.recipe_name(recipe) != name or (named_sequence is not None and recipe['sequence'] != named_sequence):
             raise ValueError('Published recipe sequence differs from its immutable name.')
+        return item, target, recipe
+
+    evidence = []
+    if len(verify) > 1:
+        with ThreadPoolExecutor(max_workers=min(16, len(verify))) as pool:
+            verified_rows = list(pool.map(verify_one, verify))
+    else:
+        verified_rows = [verify_one(entry) for entry in verify]
+    for item, target, recipe in verified_rows:
         key = _recipe_key(item, target)
         if recipes is not None and key in recipes:
             # Retain only this invocation's selected channel recipes, not every
@@ -353,7 +364,7 @@ def bound_recipe(plan, target, recipe):
 def deliver_target(plan, target, output, *, root=ROOT):
     """Compose and publish without executing any downloaded application code."""
     from scripts import package_consumer_composition as producer
-    from scripts.package_consumer_archive import seal
+    from scripts.package_consumer_archive import seal_composed
     from scripts.platform_release import publish_composition
     from scripts import release
     validate_plan(plan)
@@ -391,10 +402,9 @@ def deliver_target(plan, target, output, *, root=ROOT):
                                  'through the existing native producer before a new delivery plan.') from error
             recipe_path, manifest_path = (Path(composed[key]['path']) for key in ('recipe', 'manifest'))
             recipe = bound_recipe(plan, target, read_json(recipe_path))
-            payload = temporary / 'host'
-            composition.compose(paths['application'], paths['runtime'], manifest_path, payload, recipe=recipe)
             result['phase'] = 'seal'
-            archive = seal(payload, temporary / 'sealed', expected_sha256=recipe['manifest']['sha256'], target=target)
+            archive = seal_composed(paths['application'], paths['runtime'], manifest_path,
+                                    temporary / 'sealed', recipe=recipe)
             sealed_path = Path(archive['archive'])
             shutil.move(sealed_path, dist / sealed_path.name)
             # Portable finite receipts still identify the same bytes. The
@@ -538,7 +548,7 @@ def public_readback(desired, *, read=channels.read_public, sleep=time.sleep, clo
         if clock() >= deadline:
             raise RuntimeError('Channel commit succeeded but ordinary public propagation is pending. Resume this delivery; do not republish.')
         # Ordinary URL and cache semantics only; no cache-busting alternate URL.
-        sleep(min(15, max(0, deadline - clock())))
+        sleep(min(3, max(0, deadline - clock())))
 
 
 def installed_smoke_record(plan, run, jobs, artifact, raw):
