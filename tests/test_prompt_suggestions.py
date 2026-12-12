@@ -370,3 +370,34 @@ async def test_complete_helper_uses_standard_runtime_probe_without_stale_venv(tm
     assert probe_calls[0][1]['id'] == 'primary'
     assert probe_calls[0][1]['model'] == 'fast-1'
     assert probe_calls[0][1]['maxOutputTokens'] == 1024
+
+
+def test_chat_helpers_handles_single_arg_provider_rows_and_acl_errors(tmp_path, monkeypatch):
+    from amplifier_web.chat_helpers import _provider_inventory, describe, resolve_helper_model
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / '.amplifier'))
+    manager = SetupManager(tmp_path / 'app', global_only=True, allow_missing_workspace=True)
+    # 1-arg monkeypatched provider_rows (no ordinary_only kwarg)
+    monkeypatch.setattr(
+        manager,
+        'provider_rows',
+        lambda workspace: [
+            {'id': 'stub', 'module': 'provider-openai', 'enabled': True, 'config': {'default_model': 'stub-fast'}},
+        ],
+    )
+    resolved = resolve_helper_model(manager, str(tmp_path))
+    assert resolved['configured'] is True
+    assert resolved['provider'] == 'stub'
+    assert resolved['model'] == 'stub-fast'
+    assert len(_provider_inventory(manager, str(tmp_path))) == 1
+
+    # PermissionError during read_snapshot (e.g. unhardened Windows test tmp_path)
+    def denied_snapshot(workspace):
+        raise PermissionError('Windows private ACL required')
+
+    monkeypatch.setattr(manager, 'read_snapshot', denied_snapshot)
+    fallback = describe(manager, str(tmp_path))
+    assert fallback['autoName'] is True
+    assert fallback['suggestedMessages'] is True
+    assert fallback['resolved']['configured'] is False
+    assert resolve_helper_model(manager, str(tmp_path))['configured'] is False

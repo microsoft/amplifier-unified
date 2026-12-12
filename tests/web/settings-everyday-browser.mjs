@@ -150,19 +150,10 @@ try{
  // be open on return. The client's helper opens only what is closed.
  await openPhoneNotificationSettings(page);assert.equal(await page.getByLabel(/^Access token/).inputValue(),'notification-private-fixture');assert.ok(!JSON.stringify(await state()).includes('notification-private-fixture'));
  let layouts=0;
- // Chat & input offers "Suggested messages · Advanced settings" through its
- // "Advanced settings" button. That button names no destination, so the client's
- // openSettingsPage finds no control for it there. Take the button a person takes.
- const openDestination=async destination=>{
-  if(destination!=='suggestion-advanced')return openSettingsPage(page,destination);
-  await openSettingsPage(page,'chat-input');
-  await page.locator('.a-settings-page-content:not([hidden])').getByRole('button',{name:'Advanced settings',exact:true}).click();
-  await expect(page.locator('.a-settings-experience')).toHaveAttribute('data-settings-page','suggestion-advanced');
- };
  for(const width of [320,390,736,1280]){
   await page.setViewportSize({width,height:920});
   for(const section of settingsSections)for(const [id] of section.pages){
-   await openDestination(id);
+   await openSettingsPage(page,id);
    await expect(page.locator('.a-settings-page-content:not([hidden])')).toBeVisible();
    assert.ok(await page.locator('.a-settings-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} overflow at ${width}`);
    assert.ok(await page.locator('.a-dialog').evaluate(el=>el.scrollWidth<=el.clientWidth+1),`${id} dialog overflow at ${width}`);layouts++;

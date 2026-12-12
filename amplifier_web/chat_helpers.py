@@ -162,6 +162,31 @@ def read_settings(manager_or_settings, workspace=None):
     return _normalize_settings(saved)
 
 
+def _ordinary_provider_rows(manager, workspace):
+    try:
+        return manager.provider_rows(workspace, ordinary_only=True)
+    except TypeError:
+        return manager.provider_rows(workspace)
+
+
+def _catalog_key(manager, provider_id, workspace):
+    fn = getattr(manager, 'catalog_key', None)
+    return fn({'id': provider_id}, workspace) if callable(fn) else None
+
+
+def _unconfigured_resolution(cfg):
+    return {
+        'mode': cfg['mode'],
+        'provider': cfg['provider'] if cfg['mode'] == 'custom' else None,
+        'providerDisplayName': None,
+        'module': None,
+        'model': cfg['model'] if cfg['mode'] == 'custom' else None,
+        'effort': cfg['effort'],
+        'basis': 'unconfigured',
+        'configured': False,
+    }
+
+
 def resolve_helper_model(manager, workspace=None):
     """Resolve the active Chat helpers provider/model using provider-advertised capabilities.
 
@@ -175,88 +200,91 @@ def resolve_helper_model(manager, workspace=None):
     from .provider_catalog import model_key
 
     ws = str(workspace or manager.home)
-    with manager.read_snapshot(ws):
-        cfg = read_settings(manager, ws)
-        rows = manager.provider_rows(ws, ordinary_only=True)
-        enabled = [row for row in rows if row.get('enabled')]
+    try:
+        with manager.read_snapshot(ws):
+            cfg = read_settings(manager, ws)
+            rows = _ordinary_provider_rows(manager, ws)
+            enabled = [row for row in rows if row.get('enabled')]
 
-        if cfg['mode'] == 'custom':
-            row = next((r for r in enabled if r['id'] == cfg['provider']), None)
-            if row and cfg['model']:
+            if cfg['mode'] == 'custom':
+                row = next((r for r in enabled if r['id'] == cfg['provider']), None)
+                if row and cfg['model']:
+                    return {
+                        'mode': 'custom',
+                        'provider': row['id'],
+                        'providerDisplayName': row.get('displayName') or row['id'],
+                        'module': row['module'],
+                        'model': cfg['model'],
+                        'effort': cfg['effort'],
+                        'basis': 'custom',
+                        'configured': True,
+                    }
                 return {
                     'mode': 'custom',
-                    'provider': row['id'],
-                    'providerDisplayName': row.get('displayName') or row['id'],
-                    'module': row['module'],
+                    'provider': cfg['provider'],
+                    'providerDisplayName': row.get('displayName') if row else None,
+                    'module': row['module'] if row else None,
                     'model': cfg['model'],
                     'effort': cfg['effort'],
-                    'basis': 'custom',
+                    'basis': 'unconfigured',
+                    'configured': False,
+                }
+
+            if not enabled:
+                return _unconfigured_resolution(cfg)
+
+            def priority_key(item):
+                index, row = item
+                prio = (row.get('config') or {}).get('priority', 100)
+                return (prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 100, index)
+
+            _, chosen = min(enumerate(enabled), key=priority_key)
+            shared_catalog_key = _catalog_key(manager, chosen['id'], ws)
+            catalog = getattr(manager, 'catalog', None)
+            fast = (
+                catalog.fast_model(model_key(shared_catalog_key), chosen['module'])
+                if shared_catalog_key is not None and catalog is not None and hasattr(catalog, 'fast_model')
+                else None
+            )
+            if fast is not None:
+                return {
+                    'mode': 'auto',
+                    'provider': chosen['id'],
+                    'providerDisplayName': chosen.get('displayName') or chosen['id'],
+                    'module': chosen['module'],
+                    'model': fast['model'],
+                    'effort': cfg['effort'],
+                    'basis': 'provider-fast',
                     'configured': True,
                 }
-            return {
-                'mode': 'custom',
-                'provider': cfg['provider'],
-                'providerDisplayName': row.get('displayName') if row else None,
-                'module': row['module'] if row else None,
-                'model': cfg['model'],
-                'effort': cfg['effort'],
-                'basis': 'unconfigured',
-                'configured': False,
-            }
 
-        if not enabled:
-            return {
-                'mode': 'auto',
-                'provider': None,
-                'providerDisplayName': None,
-                'module': None,
-                'model': None,
-                'effort': cfg['effort'],
-                'basis': 'unconfigured',
-                'configured': False,
-            }
-
-        def priority_key(item):
-            index, row = item
-            prio = (row.get('config') or {}).get('priority', 100)
-            return (prio if isinstance(prio, (int, float)) and not isinstance(prio, bool) else 100, index)
-
-        _, chosen = min(enumerate(enabled), key=priority_key)
-        shared_catalog_key = manager.catalog_key({'id': chosen['id']}, ws)
-        fast = manager.catalog.fast_model(model_key(shared_catalog_key), chosen['module'])
-        if fast is not None:
+            raw_cfg = chosen.get('config') or {}
+            fallback = raw_cfg.get('default_model') or raw_cfg.get('model')
+            model = fallback.strip() if isinstance(fallback, str) and fallback.strip() else None
             return {
                 'mode': 'auto',
                 'provider': chosen['id'],
                 'providerDisplayName': chosen.get('displayName') or chosen['id'],
                 'module': chosen['module'],
-                'model': fast['model'],
+                'model': model,
                 'effort': cfg['effort'],
-                'basis': 'provider-fast',
+                'basis': 'provider-default',
                 'configured': True,
             }
-
-        raw_cfg = chosen.get('config') or {}
-        fallback = raw_cfg.get('default_model') or raw_cfg.get('model')
-        model = fallback.strip() if isinstance(fallback, str) and fallback.strip() else None
-        return {
-            'mode': 'auto',
-            'provider': chosen['id'],
-            'providerDisplayName': chosen.get('displayName') or chosen['id'],
-            'module': chosen['module'],
-            'model': model,
-            'effort': cfg['effort'],
-            'basis': 'provider-default',
-            'configured': True,
-        }
+    except (OSError, ValueError):
+        return _unconfigured_resolution(_normalize_settings(None))
 
 
 def describe(manager, workspace=None):
     """Public UI/state description of global Chat helpers settings and resolved model."""
     ws = str(workspace or manager.home)
-    with manager.read_snapshot(ws):
-        cfg = read_settings(manager, ws)
-        resolved = resolve_helper_model(manager, ws)
+    try:
+        with manager.read_snapshot(ws):
+            cfg = read_settings(manager, ws)
+            resolved = resolve_helper_model(manager, ws)
+    except (OSError, ValueError):
+        cfg = _normalize_settings(None)
+        resolved = _unconfigured_resolution(cfg)
     revision = digest(['chat-helpers-v1', cfg, resolved])
     return {
         'autoName': cfg['auto_name'],
@@ -300,9 +328,11 @@ def _validate_prompt(prompt):
 
 
 def _provider_inventory(manager, workspace):
-    rows = manager.provider_rows(workspace, ordinary_only=True)
+    rows = _ordinary_provider_rows(manager, workspace)
     for row in rows:
-        row['sharedCatalogKey'] = manager.catalog_key({'id': row['id']}, workspace)
+        key = _catalog_key(manager, row['id'], workspace)
+        if key is not None:
+            row['sharedCatalogKey'] = key
     return rows
 
 
@@ -367,7 +397,7 @@ def configure(manager, args, workspace=None):
                     updated['suggestion_prompt'] = _validate_prompt(args['suggestionPrompt'])
 
                 if updated['mode'] == 'custom':
-                    rows = manager.provider_rows(ws, ordinary_only=True)
+                    rows = _ordinary_provider_rows(manager, ws)
                     if not any(r['id'] == updated['provider'] and r['enabled'] for r in rows):
                         raise ValueError('Choose an enabled saved connection for Chat helpers.')
                     if not updated['model']:
