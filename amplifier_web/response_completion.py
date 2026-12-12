@@ -61,7 +61,8 @@ class ResponseBlocks:
         if (not self.valid or self.generation != generation or len(self.blocks) != self.total
                 or row.get("role") != "assistant" or row.get("tool_calls")):
             return None
-        from .native_message_projection import text_blocks
+        # Absolute import: runtime_worker loads response_completion without a parent package.
+        from amplifier_web.native_message_projection import text_blocks
         texts = text_blocks(row)
         public = [block for block in self.blocks.values() if block["text"]]
         if not texts or texts != [block["text"] for block in public]:

@@ -243,3 +243,16 @@ async def test_folding_preference_is_boolean_and_not_a_new_browser_default(tmp_p
         if queue is not None:
             app.unsubscribe(queue)
         await app.close()
+
+
+def test_response_blocks_terminal_works_when_loaded_without_parent_package():
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+    import amplifier_web.response_completion as packaged
+
+    spec = spec_from_file_location("standalone_response_completion", Path(packaged.__file__))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tracker = module.ResponseBlocks()
+    final = blocks(tracker, ["verified"])
+    assert tracker.terminal(final, "g") == {"version": 1, "generationId": "g", "sequences": [10]}
