@@ -56,6 +56,58 @@ def matches_native_terminal(session, event, native):
         and event["nativeTerminal"].get("textDigest") == fingerprint(event.get("text", "")))
 
 
+def terminal_aliases(session, native, current, *, events=None, require_refs=True):
+    """Join a single final block only at its exact persisted checkpoint and event sequence."""
+    from collections import Counter, defaultdict
+    by_receipt = defaultdict(list)
+    for row in current:
+        receipt = row.get("runtimeMessage")
+        seq = receipt.get("sequence") if isinstance(receipt, dict) else None
+        if row.get("role") == "assistant" and type(seq) is int and isinstance(row.get("generationId"), str):
+            by_receipt[(row["generationId"], seq)].append(row)
+    events_by_native = defaultdict(list)
+    for event in (session.get("generations", ()) if events is None else events):
+        if not isinstance(event, dict):
+            continue
+        message_id = (event.get("nativeTerminal") or {}).get("messageId")
+        if isinstance(message_id, str):
+            events_by_native[message_id].append(event)
+    aliases = {}
+    for saved in native:
+        matched_events = events_by_native.get(saved.get("id"), ())
+        if saved.get("role") != "assistant" or len(matched_events) != 1:
+            continue
+        event = matched_events[0]
+        if not matches_native_terminal(session, event, saved):
+            continue
+        gen = event.get("generation_id")
+        inputs = event.get("input_ids")
+        if not isinstance(gen, str) or not isinstance(inputs, list):
+            continue
+        refs = event.get("finalMessageRefs")
+        if isinstance(refs, dict):
+            sequences = refs.get("sequences")
+            if (refs.get("version") != 1 or refs.get("generationId") != gen
+                    or not isinstance(sequences, list) or len(sequences) != 1
+                    or type(sequences[0]) is not int):
+                continue
+            candidates = by_receipt.get((gen, sequences[0]), [])
+        elif require_refs:
+            continue
+        else:
+            candidates = [row for row in current if row.get("role") == "assistant"
+                          and row.get("generationId") == gen]
+        matches = [row for row in candidates
+                   if row.get("inputId") and row["inputId"] in inputs
+                   and row.get("text") == saved["text"]
+                   and row.get("nativeIndex") in (None, saved["nativeIndex"])
+                   and row.get("nativeMessageId") in (None, saved["id"])]
+        if len(matches) == 1:
+            aliases[saved["id"]] = matches[0]
+    claims = Counter(row["id"] for row in aliases.values())
+    return {key: row for key, row in aliases.items() if claims[row["id"]] == 1}
+
+
 def reconcile_native_reveal(session, native):
     """Attach a canonical alias only to an exact index or observed generation."""
     from .errors import AppError
@@ -63,13 +115,17 @@ def reconcile_native_reveal(session, native):
     if indexed:
         candidates = indexed
     else:
-        terminal = next((event for event in reversed(session.get("generations", []))
-                         if matches_native_terminal(session, event, native)), None)
-        candidates = [row for row in session["messages"] if terminal
-            and row.get("nativeIndex") is None and row.get("role") == "assistant"
-            and row.get("generationId") == terminal["generation_id"]
-            and row.get("inputId") in terminal.get("input_ids", [])
-            and row.get("text") == native["text"]]
+        unindexed = [row for row in session["messages"] if row.get("nativeIndex") is None]
+        alias = terminal_aliases(session, [native], unindexed, require_refs=False).get(native["id"])
+        candidates = [alias] if alias is not None else []
+        if not candidates:
+            terminal = next((event for event in reversed(session.get("generations", []))
+                             if matches_native_terminal(session, event, native)), None)
+            if terminal and not isinstance(terminal.get("finalMessageRefs"), dict):
+                candidates = [row for row in unindexed if row.get("role") == "assistant"
+                    and row.get("generationId") == terminal["generation_id"]
+                    and row.get("inputId") in terminal.get("input_ids", [])
+                    and row.get("text") == native["text"]]
     if candidates:
         if len(candidates) != 1 or (candidates[0].get("role"), candidates[0].get("text")) != (native["role"], native["text"]):
             raise AppError("The exact saved message cannot be reconciled unambiguously; refresh its history.", 409)

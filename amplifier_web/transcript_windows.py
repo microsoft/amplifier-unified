@@ -26,20 +26,14 @@ def _source(session):
 
 
 def _visible(value):
-    from .shared_state_probe import text_content
-    metadata = value.get('metadata') or {}
-    return (value.get('role') in {'user', 'assistant'}
-            and isinstance(metadata, dict)
-            and not any(metadata.get(key) for key in
-                        ('ephemeral', 'amplifier_visible_reference', 'amplifier_recovery_reference'))
-            and bool(text_content(value)))
+    from .native_message_projection import _public_row, text_content
+    return _public_row(value) and bool(text_content(value))
 
 
 def _native_page(reader, source, before, limit, *, public_only=False, utility=False):
     from collections import Counter
-    from .automatic_history import directory, native_input_id
-    from .shared_state_probe import text_content
-    from .session_store import message_time
+    from .automatic_history import directory
+    from .native_message_projection import message_time, native_input_id, text_content
     counts = Counter()
     def visible(value):
         exact_input = native_input_id(value)

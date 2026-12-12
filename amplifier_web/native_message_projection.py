@@ -9,7 +9,33 @@ from datetime import datetime
 import hashlib
 import json
 
-from .shared_state_probe import text_content
+TEXT_BLOCK_TYPES = frozenset({'text', 'output_text'})
+# Bump when shared projection rules (text extraction, visibility, identity) change
+# so all TranscriptIndex caches derived from this module invalidate together.
+PROJECTION_VERSION = 1
+
+
+def projection_key(namespace, version, scope):
+    """Compose a TranscriptIndex cache key tied to shared projection semantics."""
+    return f'{namespace}-p{PROJECTION_VERSION}-v{version}:{scope}'
+
+
+def text_blocks(row):
+    """Return ordered non-empty displayable text values from a transcript row."""
+    content = row.get('content', '')
+    if isinstance(content, str):
+        return [content] if content else []
+    if isinstance(content, list):
+        return [
+            block['text'] for block in content
+            if isinstance(block, dict) and block.get('type') in TEXT_BLOCK_TYPES
+            and isinstance(block.get('text'), str) and block['text']
+        ]
+    return []
+
+
+def text_content(row):
+    return '\n'.join(text_blocks(row))
 
 
 def message_time(row):
@@ -26,8 +52,11 @@ def display_identity(session, index, role, text):
 
 
 def _public_row(row):
-    return (isinstance(row, dict) and row.get('role') in {'user', 'assistant'}
-            and not any((row.get('metadata') or {}).get(key) for key in
+    if not isinstance(row, dict) or row.get('role') not in {'user', 'assistant'}:
+        return False
+    metadata = row.get('metadata') or {}
+    return (isinstance(metadata, dict)
+            and not any(metadata.get(key) for key in
                         ('ephemeral', 'amplifier_visible_reference', 'amplifier_recovery_reference')))
 
 
@@ -56,7 +85,7 @@ def _public_blocks(row, *, text_only=False):
         if _private_block(block):
             continue
         kind = block.get('type') if isinstance(block, dict) else None
-        if kind in ('text', 'output_text') and isinstance(block.get('text'), str):
+        if kind in TEXT_BLOCK_TYPES and isinstance(block.get('text'), str):
             result['blocks'].append(block)
         elif text_only or kind in ('thinking', 'redacted_thinking', 'reasoning',
                                    'tool_call', 'tool_use', 'tool_result'):
@@ -126,3 +155,46 @@ def display_message(row, index, session, *, include_internal=False):
             'createdAt': message_time(row) or session.get('createdAt', 0), 'timestampKnown': message_time(row) is not None,
             **({'nativeMessageId': identity} if text != raw_text else {}),
             **input_identity, **observation, **voice_fields}
+
+
+def alias_anchored_messages(native, current):
+    """Alias unique live rows already anchored to an exact native index and body.
+
+    Never guesses by text alone: a live row must already carry a verified
+    nativeIndex matching one canonical row's index, role, text, and optional
+    nativeMessageId. Ambiguous index or ID claims are left unaliased.
+    """
+    by_index = {}
+    current_ids = set()
+    for row in current:
+        row_id = row.get('id')
+        if isinstance(row_id, str) and row_id:
+            current_ids.add(row_id)
+        index = row.get('nativeIndex')
+        if row.get('source') == 'native' or type(index) is not int:
+            continue
+        by_index.setdefault(index, []).append(row)
+    aliases, id_counts = {}, {}
+    for saved in native:
+        if saved.get('id') in current_ids:
+            continue
+        index = saved.get('nativeIndex')
+        candidates = by_index.get(index)
+        if not candidates or len(candidates) != 1:
+            continue
+        row = candidates[0]
+        if (row.get('role') != saved.get('role')
+                or row.get('text') != saved.get('text')
+                or row.get('nativeMessageId') not in (None, saved.get('id'))):
+            continue
+        if row.get('role') == 'user':
+            # User inputs with native markers or peer envelopes are bound by
+            # exact input-original alignment, never by index alone.
+            if row.get('peerEnvelope') or row.get('via') == 'peer' or saved.get('nativeInputId'):
+                continue
+        row_id = row.get('id')
+        if not isinstance(row_id, str) or not row_id:
+            continue
+        aliases[saved['id']] = row
+        id_counts[row_id] = id_counts.get(row_id, 0) + 1
+    return {key: row for key, row in aliases.items() if id_counts[row['id']] == 1}

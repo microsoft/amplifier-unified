@@ -5,7 +5,7 @@ import re
 import stat
 
 from .naming import directory_for, request_text
-from .shared_state_probe import text_content
+from .native_message_projection import text_content
 
 MAX_BYTES = 256 * 1024
 MAX_LINES = 128

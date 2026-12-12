@@ -628,14 +628,14 @@ def recovery_context(messages):
     are rebuilt from the selected bundle. Images and private provider blocks
     stay in the original, never passed off as usable screenshots in the copy.
     """
-    from .session_store import text_content
+    from .native_message_projection import text_blocks, text_content
     result, positions = [], {}
     for index, row in enumerate(messages):
         if row.get('role') in {'system', 'developer'}:
             continue
         text = text_content(row)
         content = row.get('content')
-        plain = content if isinstance(content, str) else [dict(type='text', text=block['text']) for block in content or [] if isinstance(block, dict) and block.get('type') in {'text', 'output_text'} and isinstance(block.get('text'), str)]
+        plain = content if isinstance(content, str) else [{'type': 'text', 'text': item} for item in text_blocks(row)]
         calls = row.get('tool_calls') or []
         if isinstance(content, list):
             calls = [*calls, *(block for block in content if isinstance(block, dict) and block.get('type') in {'tool_call', 'tool_use'})]
