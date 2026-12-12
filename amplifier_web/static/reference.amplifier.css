@@ -1250,20 +1250,6 @@ body,
   border-block-start: 1px solid var(--a-line);
 }
 
-#amp-one .a-table-scroll {
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-#amp-one .a-markdown table {
-  border-collapse: collapse;
-  max-width: 100%;
-  /* Unlike anywhere, normal wrapping preserves word-sized min-content widths.
-     Truly unbreakable content belongs in the local scroll viewport. */
-  overflow-wrap: normal;
-  word-break: normal;
-}
-
 #amp-one .a-markdown :where(th, td) {
   padding: 0.55em 0.75em;
   border-block-end: 1px solid var(--a-line);
