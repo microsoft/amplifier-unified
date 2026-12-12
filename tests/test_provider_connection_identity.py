@@ -273,7 +273,7 @@ def process_identity(tmp_path, mode, **args):
            'AMPLIFIER_HOME':str(tmp_path/'shared'),
            'AMPLIFIER_WEB_HOME':str(tmp_path/'app'),
            'AMPLIFIER_SESSION_STATE_HOME':str(tmp_path/'session-state')}
-    completed = subprocess.run([sys.executable, '-c', _PROCESS], env=env,
+    completed = subprocess.run([sys.executable, '-B', '-c', _PROCESS], env=env,
         input=json.dumps({'mode':mode,'home':str(tmp_path/'app'),
                           'workspace':str(tmp_path),**args}),
         text=True, capture_output=True, timeout=30)

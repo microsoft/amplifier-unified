@@ -51,6 +51,7 @@ SERVICE_VALUES = {
     'AMPLIFIER_UNIFIED_RELEASE': '5e11e5e11e5e11e5e11e5e11e5e11e50',
     'AMPLIFIER_RUNTIME_IMMUTABLE': '1',
     'AMPLIFIER_CONSUMER_BUNDLE_SHA256': 'c' * 64,
+    'AMPLIFIER_RUNTIME_CONTENT': '[]',
     'OPENAI_BASE_URL': 'http://127.0.0.1:9/made-up/v1',
     'INVOCATION_ID': 'feedfacefeedfacefeedfacefeedface',
 }

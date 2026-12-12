@@ -273,7 +273,7 @@ build.install(root, package)
         import os
         import signal
         import sys
-        process = subprocess.run([sys.executable, '-I', '-c', script,
+        process = subprocess.run([sys.executable, '-B', '-I', '-c', script,
                                   str(ROOT / 'scripts'), str(self.root), str(package), seam],
                                  capture_output=True, text=True, timeout=30)
         self.assertEqual(process.returncode, 81 if os.name == 'nt' else -signal.SIGKILL,
