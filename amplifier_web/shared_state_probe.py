@@ -22,7 +22,7 @@ def text_content(message):
         return "\n".join(
             block.get("text", "") for block in content
             if isinstance(block, dict) and block.get("type") in {"text", "output_text"}
-            and isinstance(block.get("text"), str)
+            and isinstance(block.get("text"), str) and block.get("text")
         )
     return ""
 

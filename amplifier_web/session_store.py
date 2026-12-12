@@ -10,19 +10,11 @@ from pathlib import Path
 from .host.config import write_private
 from .host.storage import SessionStore
 from .native_message_projection import message_time
+from .shared_state_probe import text_content
 
 
 class _BoundaryUnavailable(ValueError):
     """No boundary evidence exists, rather than conflicting saved evidence."""
-
-
-def text_content(row):
-    content = row.get("content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") in {"text", "output_text"})
-    return ""
 
 
 def context_digest(messages):

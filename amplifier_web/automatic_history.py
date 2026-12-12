@@ -127,7 +127,7 @@ def read_transcript(session, *, before=None, limit=100, diagnostics=None, includ
                 value.get('role'), native_input_id(value))
 
     with measure(service, 'history.transcript.facts', synchronous=True, session_id=session['id']):
-        facts = (messages.project('unified-display-v6:' + str(native_id), project)
+        facts = (messages.project('unified-display-v7:' + str(native_id), project)
                  if isinstance(messages, TranscriptIndex)
                  else [project(value, index) for index, value in enumerate(messages)])
     input_counts = Counter(fact[3] for fact in facts if fact[3])

@@ -235,3 +235,60 @@ def test_unchanged_text_keeps_existing_fast_path(monkeypatch):
     literal = 'Literal {"visibility":"internal"}'
     for content, expected in [(literal, literal), ([{'type': 'text', 'text': 'Plain'}], 'Plain')]:
         assert display_message({'role': 'user', 'content': content}, 0, {'id': 'conversation'})['text'] == expected
+
+
+def test_trailing_empty_signed_text_block_does_not_duplicate_reply_on_merge(tmp_path, monkeypatch):
+    from amplifier_foundation.session.history import SessionHistoryStore
+    from amplifier_web.automatic_history import display_identity, merge_web_history
+    from amplifier_web.conversation_navigation import source
+    from amplifier_web.session_store import text_content as store_text_content
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path))
+    directory = tmp_path / 'projects/project/sessions/native'
+    directory.mkdir(parents=True)
+    raw = [
+        {'role': 'user', 'content': 'Good morning'},
+        {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': 'Planning reply', 'visibility': 'internal', 'signature': 'sig0'},
+            {'type': 'text', 'text': 'Here is the final answer.'},
+            {'type': 'text', 'text': '', 'signature': 'sig1'},
+        ]},
+    ]
+    (directory / 'transcript.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in raw))
+    assert store_text_content(raw[1]) == 'Here is the final answer.'
+
+    session = {
+        'id': 'conversation', 'nativeIdentity': 'native', 'nativeProject': 'project',
+        'historyManaged': False,
+        'messages': [
+            {'id': 'user-1', 'role': 'user', 'text': 'Good morning', 'inputId': 'in-1'},
+            {'id': 'asst-1', 'role': 'assistant', 'text': 'Here is the final answer.',
+             'source': 'amplifier', 'inputId': 'in-1', 'generationId': 'gen-1',
+             'runtimeMessage': {'sequence': 1}},
+        ],
+    }
+    # Seed stale v6/v9 projection caches that included the phantom trailing newline.
+    index = SessionHistoryStore(directory).indexed_messages()
+    stale_id = display_identity(session, 1, 'assistant', 'Here is the final answer.\n')
+    index.project('unified-display-v6:native', lambda row, number: (
+        stale_id if number == 1 else display_identity(session, number, row['role'], 'Good morning'),
+        stale_id if number == 1 else display_identity(session, number, row['role'], 'Good morning'),
+        row['role'], None))
+    index.project('unified-navigation-v9:conversation', lambda row, number: (
+        stale_id if number == 1 else display_identity(session, number, row['role'], 'Good morning'),
+        row['role'], True, number, None, None, None))
+
+    page = read_transcript(session, include_activity=False)
+    assert [row['text'] for row in page['messages']] == ['Good morning', 'Here is the final answer.']
+    assert page['messages'][1]['id'] != stale_id
+
+    merge_web_history(session, page['messages'])
+    assert [(row['id'], row['role'], row['text'], row.get('nativeIndex')) for row in session['messages']] == [
+        ('user-1', 'user', 'Good morning', 0),
+        ('asst-1', 'assistant', 'Here is the final answer.', 1),
+    ]
+    assert _native_anchor(raw, session['messages'][1], session) == 1
+
+    nav_facts, nav_read = source({**session, 'historyManaged': True})
+    assert [fact[0] for fact in nav_facts] == [row['id'] for row in page['messages']]
+    assert nav_read([1])[0]['text'] == 'Here is the final answer.'
