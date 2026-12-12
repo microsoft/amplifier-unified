@@ -53,6 +53,16 @@ try{
  assert.equal(seeded.ok(),true,await seeded.text());
  await page.reload();
  await showFixtureConversation(page);
+ let legacyRecordingGroup;
+ page.on('response',async response=>{
+  const url=new URL(response.url());
+  if(!['/api/conversation/detail','/api/conversation/work-sync'].includes(url.pathname)||!response.ok())return;
+  try{
+   const body=await response.json();
+   const legacy=body.items?.find(row=>row.id==='llm:legacy'&&row.recordingsGroup);
+   if(legacy)legacyRecordingGroup=legacy.recordingsGroup;
+  }catch(error){if(!page.isClosed())errors.push('Recording response: '+error.message)}
+ });
  const live=page.locator('[data-group-id$="@recording-question"]');
  await live.locator('button.a-execution-turn-line').click();
  await expect(live.getByRole('button',{name:'Load earlier steps',exact:true})).toBeVisible();
@@ -96,18 +106,27 @@ try{
  await expect(inspector).toContainText('This call’s request recording isn’t available here.');
  await expect(inspector).toContainText('Recording settings save automatically');
  assert.ok(!(await inspector.innerText()).includes('Save capture settings'));
- const savedParent=page.locator('.a-work-group').filter({has:page.locator(':scope > button', {hasText:'Recorded activity'})});
- const savedToggle=savedParent.locator(':scope > button');
- // Diagnostic event pages are opened explicitly from the selected model call,
- // never fetched as a side effect of ordinary message scrolling. The original
- // two-page assertions remain: the link must reach the retained recordings.
+ await expect.poll(()=>legacyRecordingGroup).toMatch(/^event-window:/);
+ const requestedGroup=legacyRecordingGroup;
+ const exactSaved=page.locator(`[data-group-id=${JSON.stringify(requestedGroup)}]`);
+ const savedToggle=exactSaved.locator(':scope > button.a-execution-turn-line');
+ const diagnosticReads=[];
+ page.on('request',request=>{
+  const url=new URL(request.url());
+  if(url.pathname==='/api/conversation/detail'&&(url.searchParams.get('part')==='groups'||url.searchParams.get('group')?.startsWith('event-window:')))
+   diagnosticReads.push({part:url.searchParams.get('part'),group:url.searchParams.get('group')});
+ });
+ // The explicit link opens its exact retained page. Older unrelated tool
+ // events used to force a second page through coupled message/work paging;
+ // ordinary message scrolling no longer reads those diagnostic events.
  await expect(page.locator('[data-group-id^="event-window:"]')).toHaveCount(0);
  await inspector.getByRole('button',{name:'Show saved recordings',exact:true}).click();
  await expect(savedToggle).toHaveAttribute('aria-expanded','true');
- await expect(savedParent.locator('[data-group-id^="event-window:"]')).toHaveCount(2);
- const saved=savedParent.locator('[data-group-id^="event-window:"]').filter({hasText:'legacy-recording'});
- await expect(saved).toBeInViewport();
- const request=saved.locator('[data-kind="llm"]').filter({hasText:'legacy-recording'}).filter({hasText:'Provider request'});
+ await expect(page.locator('[data-group-id^="event-window:"]')).toHaveCount(1);
+ await expect(exactSaved).toContainText('legacy-recording');
+ await expect(exactSaved).toBeInViewport();
+ assert.deepEqual(diagnosticReads,[{part:'nodes',group:requestedGroup}],'one exact bounded recording lookup, no earlier event-page scan');
+ const request=exactSaved.locator('[data-kind="llm"]').filter({hasText:'legacy-recording'}).filter({hasText:'Provider request'});
  await request.locator('button.a-execution-action-line').click();
  await expect(inspector).toContainText('Recorded');
  await expect(inspector).toContainText(new Date().getFullYear().toString());
@@ -115,7 +134,7 @@ try{
  await inspector.getByRole('button',{name:/^Request Object/}).click();
  await expect(inspector).toContainText('LEGACY-REQUEST');
  // The same full download must work from an independent saved observation.
- const canonical=saved.locator('[data-kind="llm"]').filter({hasText:'bounded-recording'}).filter({hasText:'Provider request'});
+ const canonical=exactSaved.locator('[data-kind="llm"]').filter({hasText:'bounded-recording'}).filter({hasText:'Provider request'});
  await canonical.locator('button.a-execution-action-line').click();
  await fullDownload(inspector);
  await closeInspector();
@@ -125,10 +144,10 @@ try{
  await legacy.locator('button.a-execution-action-line').click();
  await inspector.getByRole('button',{name:'Show saved recordings',exact:true}).click();
  await expect(savedToggle).toHaveAttribute('aria-expanded','true');
- await expect(saved).toBeInViewport();
+ await expect(exactSaved).toBeInViewport();
  // Runtime diagnostics separately retain a summary-only completion event.
  // Open both valid observations; only the provider attempt has raw bytes.
- const responses=saved.locator('[data-kind="llm"]').filter({hasText:'legacy-recording'}).filter({hasText:'Provider response'});
+ const responses=exactSaved.locator('[data-kind="llm"]').filter({hasText:'legacy-recording'}).filter({hasText:'Provider response'});
  await expect(responses).toHaveCount(2);
  let summaries=0,recordings=0;
  for(const row of await responses.all()){
@@ -151,7 +170,7 @@ try{
  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
  await page.screenshot({path:'/tmp/unified-provider-recording-window-mobile.png'});
  assert.deepEqual(errors,[]);
- console.log('Provider recording: autosave, 107 paged live steps, delayed exact capture without execution events, explicit disclosure, full downloads from linked and independent windows, legacy request/response navigation through two collapsed saved pages with timestamps, and narrow viewport passed.');
+ console.log('Provider recording: autosave, 107 paged live steps, delayed exact capture without execution events, explicit disclosure, full downloads from linked and independent windows, one exact saved recording page with timestamps and no earlier event-page scan, and narrow viewport passed.');
 }finally{
  await browser?.close();fixture.kill();
 }
