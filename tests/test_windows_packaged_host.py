@@ -704,3 +704,50 @@ async def test_complete_failed_payload_is_recorded_for_retention_without_early_d
     assert proof['kind'] == 'unused-launcher'
     assert native.repair_snapshot(unused, expected_sha256=proof['manifestSha256']) == proof['snapshot']
     assert refresh.unfinished(t.home) is None
+
+
+def test_candidate_first_chat_passes_owned_qualified_home(native_fixture, monkeypatch, tmp_path):
+    subject = native_fixture.load('candidate_first_chat_fixture',
+                                  native_fixture.ROOT / 'tests/fixtures/windows_packaged_update_native.py')
+    digest, source = 'a' * 64, 'b' * 40
+    monkeypatch.setattr(native, 'read', lambda root: {'delivery': {'manifestSha256': digest}, 'revision': source})
+    calls = []
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+
+    def record(argv, **options):
+        calls.append((argv, options))
+        out = Path(argv[argv.index('--output') + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / 'first-chat-result.json').write_text(json.dumps({
+            'ok': True, 'workersExited': True, 'payloadUnchanged': True,
+            'completedGenerations': 1, 'source': source, 'events': [], 'workerStderr': {},
+        }))
+        return ''
+
+    monkeypatch.setattr(native_fixture, 'call', record)
+    result = subject.candidate_first_chat(tmp_path, evidence, 'AmplifierPackaged-test', native_fixture)
+    assert result['ok'] is True and len(calls) == 1
+    argv, options = calls[0]
+    assert options == {'cwd': tmp_path, 'timeout': 420}
+    assert argv[argv.index('--qualified-home') + 1] == tmp_path / 'app'
+    assert argv[argv.index('--output') + 1] == tmp_path / 'updated-first-chat-proof'
+
+
+def test_windows_packaged_host_fixture_passes_qualified_home_to_first_chat(native_fixture):
+    import ast
+    source = (native_fixture.ROOT / 'tests/fixtures/windows_packaged_host_native.py').read_text()
+    tree = ast.parse(source)
+    invocations = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.List)
+        and any(isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                and 'consumer_first_chat.py' in elt.value for elt in ast.walk(node))
+    ]
+    assert len(invocations) == 1
+    strings = [elt.value for elt in invocations[0].elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+    assert '--qualified-home' in strings
+    qualified_arg = invocations[0].elts[invocations[0].elts.index(
+        next(e for e in invocations[0].elts if isinstance(e, ast.Constant) and e.value == '--qualified-home')
+    ) + 1]
+    assert isinstance(qualified_arg, ast.Name) and qualified_arg.id == 'home'

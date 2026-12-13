@@ -313,7 +313,8 @@ def candidate_first_chat(root, evidence, group, fixture):
         fixture.call([root / 'host/python/python.exe', '-B', '-I',
             ROOT / 'tests/fixtures/consumer_first_chat.py', '--payload', root / 'host',
             '--manifest-sha256', native.read(root)['delivery']['manifestSha256'],
-            '--output', output, '--windows-firewall-group', group], cwd=root, timeout=420)
+            '--output', output, '--qualified-home', root / 'app',
+            '--windows-firewall-group', group], cwd=root, timeout=420)
     finally:
         path = output / 'first-chat-result.json'
         if path.is_file():

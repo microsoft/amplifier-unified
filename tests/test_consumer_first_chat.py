@@ -190,6 +190,16 @@ def test_bare_posix_home_refused_before_isolation_or_output(probe, tmp_path):
     assert not args.output.exists()
 
 
+def test_bare_windows_home_refused_before_isolation_or_output(probe, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    args = probe['arguments'](['--payload', str(tmp_path / 'payload'),
+        '--manifest-sha256', 'a' * 64, '--output', str(tmp_path / 'output'),
+        '--windows-firewall-group', 'AmplifierPackaged-test'])
+    with pytest.raises(ValueError, match='owned qualified home'):
+        probe['packaged_main'](args)
+    assert not args.output.exists()
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX canonical installation owner')
 @pytest.mark.parametrize('fault', [None, 'missing-binding', 'changed-launcher', 'foreign-payload', 'output-in-home'])
 async def test_posix_qualified_home_uses_actual_setup_owner(probe, tmp_path, delivery, fault):
