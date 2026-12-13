@@ -250,14 +250,39 @@ def test_the_setting_case_sends_the_requests_that_the_bundled_page_sends():
     changed = ("The bundled page sends this request in another way now. Read the new form, and change the "
                "request of the native case (page_request in the fixture) together with this case.")
     # The switch, turned off: only `autoInstall: false`, as a patch of the update settings.
-    switch = re.search(r'onChange:([\w$]+)=>([\w$]+)\(\1\.target\.checked\?\{autoCheck:!0,autoInstall:!0\}:'
-                       r'\{autoInstall:!1\}\)\}\),"Keep Amplifier up to date"', script)
-    assert switch, changed
-    assert re.search(r'(?<![\w$])' + re.escape(switch.group(2))
-                     + r'=([\w$]+)=>[\w$]+\("settings\.update",\{patch:\{updates:\1\}\}\)', script), changed
+    inline_switch = re.search(
+        r'onChange:([\w$]+)=>([\w$]+)\(\1\.target\.checked\?\{autoCheck:!0,autoInstall:!0\}:'
+        r'\{autoInstall:!1\}\)\}\),"Keep Amplifier up to date"', script)
+    if inline_switch:
+        switch_end, patcher = inline_switch.start(), inline_switch.group(2)
+    else:
+        helper_switch = re.search(
+            r'onChange:([\w$]+)=>([\w$]+)\(\1\.target\.checked\)\}\),"Keep Amplifier up to date"', script)
+        assert helper_switch, changed
+        helper_defs = list(re.finditer(
+            r'function ' + re.escape(helper_switch.group(2))
+            + r'\(([\w$]+)\)\{([\w$]+)\(\1\?\{autoCheck:!0,autoInstall:!0\}:\{autoInstall:!1\}\)',
+            script[:helper_switch.start()]))
+        assert helper_defs, changed
+        switch_end, patcher = helper_defs[-1].start(), helper_defs[-1].group(2)
+    assert re.search(r'(?<![\w$])' + re.escape(patcher)
+                     + r'=([\w$]+)=>[\w$]+\("settings\.update",\{patch:\{updates:\1\}\}\)',
+                     script[:switch_end]), changed
     # The install button: the action alone, with no argument. The host reads a request
     # with no arguments as one with empty arguments, which is what the native case sends.
-    assert re.search(r'"data-action":"updates\.install",onClick:\(\)=>[\w$]+\("updates\.install"\)', script), changed
+    inline_install = re.search(r'"data-action":"updates\.install",onClick:\(\)=>[\w$]+\("updates\.install"\)', script)
+    if not inline_install:
+        helper_install = re.search(r'"data-action":"updates\.install",onClick:([\w$]+)', script)
+        assert helper_install, changed
+        matches = list(re.finditer(
+            r'function ' + re.escape(helper_install.group(1)) + r'\(\)\{', script[:helper_install.start()]))
+        assert matches, changed
+        match = matches[-1]
+        depth, end = 1, match.end()
+        while end < len(script) and depth:
+            depth += (script[end] == "{") - (script[end] == "}")
+            end += 1
+        assert depth == 0 and re.search(r'[\w$]+\("updates\.install"\)', script[match.end():end - 1]), changed
     assert 'payload.get("args", {})' in (Path(amplifier_web.__file__).parent / "server.py").read_text(encoding="utf-8")
     source = FIXTURE.read_text(encoding="utf-8")
     assert 'page_request("settings.update", {"patch": {"updates": {"autoInstall": False}}})' in source
