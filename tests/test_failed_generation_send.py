@@ -145,9 +145,12 @@ async def test_invalid_input_cannot_settle_generation(failed):
 async def test_reader_failure_settles_only_confirmed_process_exit(exited):
     manager = RuntimeManager()
     process = await asyncio.create_subprocess_exec(sys.executable, '-c',
-        'pass' if exited else 'import time; time.sleep(30)', stdout=asyncio.subprocess.PIPE)
+        'pass' if exited else 'import time; time.sleep(30)', stdout=asyncio.subprocess.PIPE,
+        start_new_session=True)
     events = []
     async def emit(kind, payload):
+        if kind == 'runtime.ended':
+            assert process.returncode is not None  # Reader containment must reap first.
         events.append((kind, payload))
     ready = asyncio.get_running_loop().create_future()
     ready.set_result({})
@@ -161,14 +164,11 @@ async def test_reader_failure_settles_only_confirmed_process_exit(exited):
         assert events[0][0] == 'runtime.error'
         assert events[0][1]['errorType'] == 'WorkerCommunicationError'
         ended = [payload for kind, payload in events if kind == 'runtime.ended']
-        assert bool(ended) is exited
-        if exited:
-            assert ended == [{'sessionId': 'root', 'status': 'interrupted',
-                'runtimeOwnerId': 'exact-owner', 'backgroundCallIds': ['call']}]
-            await manager._execution_ended('root', row, 'interrupted')
-            assert len(events) == 2
-        else:
-            assert process.returncode is None and not row.get('executionEnded')
+        assert process.returncode is not None
+        assert ended == [{'sessionId': 'root', 'status': 'interrupted',
+            'runtimeOwnerId': 'exact-owner', 'backgroundCallIds': ['call']}]
+        await manager._execution_ended('root', row, 'interrupted')
+        assert len(events) == 2
     finally:
         if process.returncode is None:
             process.kill()

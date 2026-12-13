@@ -2,6 +2,8 @@
 import asyncio
 import copy
 import json
+import os
+import signal
 import sys
 import time
 from types import SimpleNamespace
@@ -93,6 +95,166 @@ async def test_exit_settles_owned_rows_only_after_process_is_reaped(tmp_path, re
     finally:
         release.touch()
         await service.close()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX process-group cleanup')
+@pytest.mark.parametrize('cleanup_fails', [False, True])
+@pytest.mark.parametrize('stopping', [False, True])
+async def test_reader_failure_reaps_posix_worker_and_releases_update_blockers(
+        tmp_path, monkeypatch, cleanup_fails, stopping):
+    from amplifier_web import runtime as runtime_module
+    from amplifier_web.worker_diagnostics import runtime_failure_witness
+    from test_operations import event
+
+    fixture, release = tmp_path / 'worker.py', tmp_path / 'release'
+    fixture.write_text(FIXTURE)
+    runtime = RuntimeManager(command=[sys.executable, str(fixture), str(release)])
+    service = AppService(tmp_path / 'app', runtime, workspace=tmp_path)
+    session = service._new_session({'title': 'Lost worker pipe'})
+    service.state['sessions'] = [session]
+    sid, events = session['id'], []
+    async def emit(kind, payload):
+        if kind == 'runtime.ended':
+            assert row['process'].returncode is not None
+            assert runtime.workers[sid] is row  # Settlement still has its exact owner.
+        events.append((kind, payload))
+        await service.on_runtime_event(kind, payload)
+    try:
+        await runtime.start(session, emit)
+        row = runtime.workers[sid]
+        process = row['process']
+        assert not row.get('windows_owner')
+        assert os.getpgid(process.pid) == process.pid
+        await runtime.control(sid, 'fixture.delegate')
+        await service.operations.observe(sid, sid, event(), runtime_owner_id=row['runtimeOwnerId'])
+        assert service.operations.status(sid, 'p1')['state'] == 'running'
+        assert any(item['kind'] == 'worker' for item in blockers(service))
+        lease = tmp_path / 'generation-lease.json'
+        lease.touch()
+        row['generation_lease'] = lease
+        bridge = asyncio.create_task(asyncio.Event().wait())
+        row['bridge_tasks'].add(bridge)
+        pending = asyncio.get_running_loop().create_future()
+        row['pending']['lost-reply'] = pending
+        if stopping:
+            row.update(closing=True, stop_reason='stopped')
+        signals = []
+        killpg = os.killpg
+        cleanup_error = PermissionError('Synthetic group termination refused')
+        def terminate_group(pid, sig):
+            assert pid == process.pid
+            signals.append(sig)
+            if cleanup_fails:
+                raise cleanup_error
+            killpg(pid, sig)
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime_module.os, 'killpg', terminate_group)
+            wait = AsyncMock(wraps=process.wait)
+            patch.setattr(process, 'wait', wait)
+            process.stdout.set_exception(OSError('Synthetic stdout failure'))
+            if cleanup_fails:
+                with pytest.raises(PermissionError) as caught:
+                    await asyncio.wait_for(asyncio.shield(row['reader']), 3)
+                assert caught.value is cleanup_error
+                assert process.returncode is None and not row.get('executionEnded')
+                assert runtime.workers[sid] is row and lease.exists()
+                assert not any(kind == 'runtime.ended' for kind, _ in events)
+                assert any(worker['status'] == 'running' for worker in session['workers'])
+                assert service.operations.status(sid, 'p1')['state'] == 'running'
+                assert blockers(service)
+                wait.assert_not_awaited()
+            else:
+                await asyncio.wait_for(asyncio.shield(row['reader']), 3)
+                wait.assert_awaited_once()
+                assert process.returncode == -signal.SIGTERM
+                assert row['executionEnded']
+                ended = [data for kind, data in events if kind == 'runtime.ended']
+                assert len(ended) == 1
+                assert ended[0]['status'] == ('stopped' if stopping else 'interrupted')
+                assert {worker['status'] for worker in session['workers']} == {'interrupted'}
+                assert service.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
+                assert not service.operations.active_session_ids()
+                assert sid not in runtime.workers and not lease.exists()
+                assert bridge.cancelled()
+                assert all(row[key].done() for key in ('stderr_task', 'heartbeat'))
+                assert blockers(service) == []
+            assert signals == [signal.SIGTERM]
+        if not stopping:
+            error = next(data for kind, data in events if kind == 'runtime.error')
+            assert error['errorType'] == 'WorkerCommunicationError'
+            assert ('POSIX worker cleanup is unconfirmed' in error['error']) is cleanup_fails
+        with pytest.raises(RuntimeError, match='Amplifier worker disconnected') as caught:
+            await pending
+        witness = runtime_failure_witness(caught.value)
+        assert witness['errors'][0]['class'] == 'OSError'
+        # The forced exit is cleanup, never retroactive evidence for the lost reply.
+        assert witness['reader']['exitObserved'] is False
+        assert witness['reader']['exitCode'] is None
+        assert witness['reader']['cleanup'] == ('failed' if cleanup_fails else 'confirmed')
+    finally:
+        release.touch()
+        if sid in runtime.workers:
+            row = runtime.workers[sid]
+            if row['process'].returncode is None:
+                row['process'].kill()
+                await row['process'].wait()
+            row['closing'] = True  # Preserve the intentionally failed reader as evidence.
+        await service.close()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX process-group cleanup')
+@pytest.mark.parametrize('failure', ['wait', 'missing_wait', 'unconfirmed'])
+async def test_reader_cleanup_failure_never_invents_process_exit(tmp_path, monkeypatch, failure):
+    from amplifier_web import runtime as runtime_module
+    from amplifier_web.worker_diagnostics import runtime_failure_witness
+
+    stdout = asyncio.StreamReader()
+    stdout.set_exception(OSError('Synthetic stdout failure'))
+    process = SimpleNamespace(pid=123456789, stdout=stdout, returncode=None)
+    if failure != 'missing_wait':
+        process.wait = AsyncMock(side_effect=OSError('Synthetic wait failure')
+                                 if failure == 'wait' else None)
+    signals = []
+    monkeypatch.setattr(runtime_module.os, 'killpg', lambda pid, sig: signals.append((pid, sig)))
+    runtime = RuntimeManager()
+    ready = asyncio.get_running_loop().create_future()
+    ready.set_result({})
+    pending = asyncio.get_running_loop().create_future()
+    lease = tmp_path / 'generation-lease.json'
+    lease.touch()
+    row = {'process': process, 'emit': AsyncMock(), 'ready': ready, 'closing': False,
+           'pending': {'reply': pending}, 'generation_lease': lease}
+    runtime.workers['root'] = row
+    expected = {'wait': OSError, 'missing_wait': AttributeError, 'unconfirmed': RuntimeError}[failure]
+    with pytest.raises(expected):
+        await runtime._read('root', row)
+    assert signals == [(process.pid, signal.SIGTERM)]
+    assert process.returncode is None and not row.get('executionEnded')
+    assert runtime.workers['root'] is row and lease.exists()
+    assert all(call.args[0] != 'runtime.ended' for call in row['emit'].await_args_list)
+    with pytest.raises(RuntimeError) as caught:
+        await pending
+    witness = runtime_failure_witness(caught.value)
+    assert witness['errors'][0]['class'] == 'OSError'
+    assert witness['reader']['cleanup'] == 'failed' and not witness['reader']['exitObserved']
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX process-group cleanup')
+async def test_posix_worker_cleanup_escalates_and_reaps(monkeypatch):
+    from amplifier_web import runtime as runtime_module
+
+    process = SimpleNamespace(pid=123456789, returncode=None)
+    async def wait():
+        if process.wait.await_count == 1:
+            raise TimeoutError
+        process.returncode = -signal.SIGKILL
+        return process.returncode
+    process.wait = AsyncMock(side_effect=wait)
+    signals = []
+    monkeypatch.setattr(runtime_module.os, 'killpg', lambda pid, sig: signals.append((pid, sig)))
+    await runtime_module._terminate_worker_process(process)
+    assert signals == [(process.pid, signal.SIGTERM), (process.pid, signal.SIGKILL)]
+    assert process.wait.await_count == 2 and process.returncode == -signal.SIGKILL
 
 
 @pytest.mark.parametrize('ending', [{'backgroundOnly': True}, {'sessionId': 'other-root'}])
