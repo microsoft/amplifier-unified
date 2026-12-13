@@ -54,7 +54,12 @@ certificate before signing in. Ubuntu may ask for your administrator password.
 Save any work, then quit and reopen **Amplifier** from the app menu.
 
 You can also install the package from a terminal with
-`sudo apt install ./<downloaded-file>.deb`, then follow the app-menu steps above.
+`sudo apt install ./<downloaded-file>.deb`. Installing the `.deb` places the
+setup package on the system without changing your account's running service:
+for a new desktop install, open **Amplifier** from the app menu; from a
+terminal or over SSH, run `amplifier-setup` as your regular account without
+`sudo` (use `amplifier-setup --repair` to update or repair an existing
+installation, and add `--no-open` when there is no local browser).
 For shell-only use, choose the [installation script](#script-installation).
 For access from another computer,
 see the [network setup guide](DEPLOYMENT.md).

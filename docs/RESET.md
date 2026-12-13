@@ -9,8 +9,12 @@ first.
    Ubuntu distribution.
 3. Accept the offer to repair or update Amplifier, then open it as usual.
 
-On Ubuntu, open **Set up Amplifier** after installing the downloaded package.
-On WSL, run `amplifier-setup` inside Ubuntu.
+On Ubuntu, installing the `.deb` updates the setup package only — it does not
+update or restart your account's running service by itself. After installing
+the `.deb`, run `amplifier-setup --repair` in a terminal as your regular
+account without `sudo` (add `--no-open` over SSH or on a headless machine).
+On WSL, run `amplifier-setup --repair` inside Ubuntu (or rerun `install.sh`
+with `--repair --adopt-existing` if installed with the shell script).
 
 ## If it still won't open
 

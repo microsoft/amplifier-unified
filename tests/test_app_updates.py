@@ -839,6 +839,11 @@ async def test_release_check_keeps_closed_failure_boundary_and_recovery(error,re
     assert result['status']=='check_failed'
     assert result['checkStage']=='release_metadata' and result['checkReason']==reason
     assert 'No update was installed' in result['detail']
+    if reason == 'invalid_response':
+        assert 'Repair or reinstall' in result['detail']
+        assert 'Check the connection' not in result['detail']
+    else:
+        assert 'Check the connection' in result['detail']
     assert 'SECRET' not in json.dumps(result)
     failing=False
     result=await app_updates.check()
