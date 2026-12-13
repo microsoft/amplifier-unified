@@ -4,12 +4,26 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.27</title>
-            <pubDate>Sat, 12 Dec 2026 04:56:11 +0000</pubDate>
-            <sparkle:version>28</sparkle:version>
-            <sparkle:shortVersionString>0.1.27</sparkle:shortVersionString>
+            <title>0.1.28</title>
+            <pubDate>Sun, 13 Dec 2026 16:57:31 +0000</pubDate>
+            <sparkle:version>29</sparkle:version>
+            <sparkle:shortVersionString>0.1.28</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.27
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.28
+
+Checking for updates from the app menu or inside Settings now probes desktop
+app updates silently without showing a native "You're up to date!" dialog.
+When a desktop update is available, Amplifier shows an in-app update button
+and opens the native installer only when you choose to install.
+
+Opening the menubar menu keeps your last confirmed service status visible
+instead of flashing "checking service…" while refreshing quietly in the
+background.
+
+This release includes the shared Settings assets from Amplifier 0.143.12.
+Your existing settings and connections stay in place.
+
+# Amplifier for Mac 0.1.27
 
 Choosing **Check for Updates…** from the app menu now opens Updates & repair
 and starts the check for this Mac's installed service and desktop app.
@@ -400,10 +414,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.27/Amplifier-macOS-full-darwin-aarch64.zip" length="709204972" type="application/octet-stream" sparkle:edSignature="nuYllgM4QK3fZFNwGEJnubOlKOqcBHb3BKnn+8xOQd3jBX+u79uvIZr1Iwjw9OQuMaMKJYNEJ6Jxo+qvG15BDg=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.28/Amplifier-macOS-full-darwin-aarch64.zip" length="709206601" type="application/octet-stream" sparkle:edSignature="KOV9HcztpjgXMLwjrvd5aYnTZQxo+ZH5QVbCPFrJUOl8ocgr9KG8797jiE+JhVOA8kfm1hzWInNeR7GcFGhYBg=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: jCZ7Yu+TdNyMr/BY75ppu7kmAetQGacPtnTYNhzO4qIxjMGZPcQ0dPBq7mrRoEmGBYWCWibfZyixYESnw58VBg==
-length: 20979
+edSignature: G3rhmV9lrhetsRLR8Q5CPXSB1FzWuRtIH/f5aHt7uW1UnNcrUGjDwt2BWfGH/+Wu8EalDC90IF58ZTjNHq/uDg==
+length: 21590
 -->
