@@ -89,6 +89,30 @@
       ]
     },
     {
+      "name": "amplifier-bundle-python-dev",
+      "commit": "d30c8bdd3763b26bef8935a25785c77b317ea3eb",
+      "packages": [
+        ".",
+        "modules/hooks-python-check"
+      ]
+    },
+    {
+      "name": "amplifier-bundle-ts-dev",
+      "commit": "f0cf408bdc492eaa3676e4f910fe19fc2e663772",
+      "packages": [
+        ".",
+        "modules/hooks-ts-check"
+      ]
+    },
+    {
+      "name": "amplifier-bundle-rust-dev",
+      "commit": "2d1891fb5667811b4f44538856cf37e3bdf1c7f7",
+      "packages": [
+        ".",
+        "modules/hooks-rust-check"
+      ]
+    },
+    {
       "name": "amplifier-bundle-skills",
       "commit": "2f58408a879535df36da5c92d2b073f49271ade4",
       "packages": [
