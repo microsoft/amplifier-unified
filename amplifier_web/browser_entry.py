@@ -917,9 +917,22 @@ _WITH_PASSWORD = (_PASSWORD_FORM
                   + '<p id="password-help">Type your Amplifier username and password. '
                   'If you set no username, it is the name of the Windows account that runs Amplifier on the PC. '
                   'A sign-in key also goes in the Password field. It needs the same username.</p>\n')
-_WITHOUT_PASSWORD = ('<p id="password-help">No Amplifier password is set. '
-                     "On the PC that runs Amplifier, open __SETTINGS_PATH__ to set a username and password. "
-                     "Or open a new terminal window there and run: amplifier browsers password.</p>\n")
+_WITHOUT_PASSWORD_TEMPLATE = (
+    '<p id="password-help">No Amplifier password is set. '
+    'On the PC that runs Amplifier, open __SETTINGS_PATH__ to set a username and password. '
+    'Or open a new terminal window there and run: amplifier browsers password.</p>\n'
+)
+
+
+def __getattr__(name: str):
+    if name == "SETTINGS_PATH":
+        return f"Open {resolve_breadcrumb('sign-in-password')}."
+    if name == "_WITHOUT_PASSWORD":
+        import html
+        return _WITHOUT_PASSWORD_TEMPLATE.replace(
+            "__SETTINGS_PATH__", html.escape(resolve_breadcrumb("sign-in-password"))
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 _NO_USERNAME = ('<p id="password-help">No Amplifier username is set. On the PC that runs Amplifier, '
                 'open a new terminal window and run: amplifier browsers password --username NAME.</p>\n')
 _SETTINGS_NOT_READ = ('<p id="password-help">Amplifier could not read the sign-in settings. '
@@ -975,7 +988,7 @@ def remote_login_page(request):
     else:
         error = ""
     forms = _WITH_PASSWORD if with_password else {
-        "none": _WITHOUT_PASSWORD, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
+        "none": _WITHOUT_PASSWORD_TEMPLATE, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
     forms = forms.replace('__SETTINGS_PATH__', html.escape(resolve_breadcrumb('sign-in-password')))
     if with_password:
         try:

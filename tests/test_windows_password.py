@@ -70,11 +70,7 @@ def test_same_form_only_with_a_saved_password_and_no_reflected_secrets(host, add
         return call(host, '/login' + query, method='GET', at=address, origin=None)
     empty = page()
     assert 'autocomplete="username"' not in empty.text and 'type="password"' not in empty.text
-    import html
-    from amplifier_web.settings_navigation import resolve_breadcrumb
-    expected_help = entry._WITHOUT_PASSWORD.replace(
-        '__SETTINGS_PATH__', html.escape(resolve_breadcrumb('sign-in-password')))
-    assert expected_help in empty.text
+    assert entry._WITHOUT_PASSWORD in empty.text
     entry.set_password(host['service'].data_dir, PASSWORD)
     shown = page()
     assert 'autocomplete="username"' in shown.text and 'autocomplete="current-password"' in shown.text
