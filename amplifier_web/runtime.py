@@ -154,32 +154,39 @@ class RuntimePreparationCancelled(asyncio.CancelledError):
     """The outer task was cancelled before native input admission."""
 
 
+async def _terminate_worker_process(proc, *, timeout=5):
+    """Terminate the worker's owned process group and reap its root process."""
+    if proc.returncode is not None:
+        return
+    try:
+        if os.name != 'nt':
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout)
+    except TimeoutError:
+        try:
+            if os.name != 'nt':
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+    if proc.returncode is None:
+        raise RuntimeError('Worker process cleanup is unconfirmed; ownership retained')
+
+
 async def _terminate_unregistered(proc, windows_owner=None):
     """Reap a spawned preparation process before releasing its cleanup owner."""
     async def stop():
         if windows_owner is not None:
             await windows_owner.close()
-            return
-        if proc.returncode is not None:
-            return
-        try:
-            if os.name != 'nt':
-                os.killpg(proc.pid, signal.SIGTERM)
-            else:
-                proc.terminate()
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), 2)
-        except TimeoutError:
-            try:
-                if os.name != 'nt':
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+        else:
+            await _terminate_worker_process(proc, timeout=2)
     task = asyncio.create_task(stop())
     cancelled = False
     while not task.done():
@@ -1711,9 +1718,20 @@ class RuntimeManager:
                 except Exception as cleanup:
                     reader_cleanup = 'failed'
                     cleanup_error = cleanup
+            elif row['process'].returncode is None:
+                # POSIX workers own a new session/process group too. Once their
+                # only event reader fails, no work on that pipe is observable.
+                reader_cleanup = 'unconfirmed'
+                try:
+                    await _terminate_worker_process(row['process'])
+                    reader_cleanup = 'confirmed'
+                except Exception as cleanup:
+                    reader_cleanup = 'failed'
+                    cleanup_error = cleanup
             error = f'Amplifier worker communication failed ({type(exc).__name__}). Work was not replayed.'
             if cleanup_error is not None:
-                error += ' Windows worker cleanup is unconfirmed; ownership is retained.'
+                platform = 'Windows' if row.get('windows_owner') else 'POSIX'
+                error += f' {platform} worker cleanup is unconfirmed; ownership is retained.'
             if not row['closing'] and not row.get('startup_failure_reported'):
                 await row['emit']('runtime.error', {'sessionId':sid,'error':error,'errorType':'WorkerCommunicationError' if row['ready'].done() else 'RuntimeStartupError',
                     **({'phase': 'worker_startup'} if not row['ready'].done() else {})})
@@ -1723,13 +1741,27 @@ class RuntimeManager:
                 raise cleanup_error
             # A reader/publication failure can skip the normal EOF path even
             # after the exact process has exited. Settle its routing authority
-            # through the same owner-bound event; an exception alone is not
-            # process-death evidence and must never terminate surviving work.
+            # through the same owner-bound event. An exception alone is not
+            # process-death evidence: termination must confirm exit first.
             # The Windows observation publishes a returncode only after its
             # owner proves zero processes AND finalized I/O; failed cleanup
             # above must never reach this boundary.
             if row['process'].returncode is not None:
                 await self._execution_ended(sid, row, 'stopped' if row['closing'] else 'interrupted')
+                if not row.get('windows_owner'):
+                    # No future EOF can release this failed reader's row. Keep
+                    # the owner mounted through settlement and bridge teardown,
+                    # then release only this exact dead worker and its lease.
+                    tasks = [task for task in (row.get('stderr_task'), row.get('heartbeat'),
+                                              *row.get('bridge_tasks', ())) if task is not None]
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    if self.workers.get(sid) is row:
+                        self.workers.pop(sid)
+                        if row.get('generation_lease'):
+                            row['generation_lease'].unlink(missing_ok=True)
         finally:
             try:
                 await finish_owned(lines.close())
@@ -2972,19 +3004,7 @@ class RuntimeManager:
                 await self._write(row, command)
                 await asyncio.wait_for(proc.wait(), 15)
             except (TimeoutError, BrokenPipeError, ConnectionResetError):
-                if proc.returncode is None:
-                    if os.name != "nt":
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), 5)
-                    except TimeoutError:
-                        if os.name != "nt":
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        else:
-                            proc.kill()
-                        await proc.wait()
+                await _terminate_worker_process(proc)
         if pause:
             # OS exit can precede consumption of session.closed(paused). Read
             # the original terminal proof before cancelling transport readers.
