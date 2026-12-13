@@ -8,7 +8,7 @@ import json
 import time
 import uuid
 
-from .acp_participant import ACPParticipant, ProjectWorkspaceError
+from .acp_participant import ACPParticipant, ProjectWorkspaceError, runtime_meta, stop_reason_notice
 from .errors import AppError
 
 
@@ -354,12 +354,16 @@ class SharedConversations:
                       'otherwise write the public reply directly, not a decision JSON object. Do not repeat completed work.\n'
                       + json.dumps({**context, 'coverage': coverage}, ensure_ascii=False))
             response = await turn.participant.prompt(prompt, metadata=metadata)
+            meta = runtime_meta(response)
+            raw_cause = meta.get('stopCause')
+            stop_cause = raw_cause.strip() if isinstance(raw_cause, str) and raw_cause.strip() else None
             async with self.service.lock:
                 session = self.service._session(sid)
                 valid = self._valid(session, turn)
                 state = ('accepted' if response.stop_reason == 'end_turn' and valid else
                          'cancelled' if response.stop_reason == 'cancelled' or not valid else 'unknown')
-                self._settle(session, turn, state, publish=state == 'accepted')
+                self._settle(session, turn, state, publish=state == 'accepted',
+                             stop_reason=response.stop_reason, stop_cause=stop_cause)
         except asyncio.CancelledError:
             turn.stop = turn.retiring = True
             async with self.service.lock:
@@ -388,7 +392,7 @@ class SharedConversations:
                     self._schedule(session)
                     self.service._publish_changes(sessions={sid})
 
-    def _settle(self, session, turn, state, *, publish=False, error=None):
+    def _settle(self, session, turn, state, *, publish=False, error=None, stop_reason=None, stop_cause=None):
         self.owner.approvals.expire(session, turn=turn, terminal=True)
         binding = self.participant(session, turn.agent_id)
         delivery = self._delivery(session, turn)
@@ -404,9 +408,16 @@ class SharedConversations:
                         session, message, turn, delivery)
                 self.capture(session, message)
         self._record(session, delivery, state)
+        if stop_reason:
+            binding['stopReason'] = stop_reason
+        if stop_cause:
+            binding['stopCause'] = stop_cause
+        else:
+            binding.pop('stopCause', None)
+        notice = stop_reason_notice(stop_reason, stop_cause)
         binding['status'] = 'unknown' if state == 'unknown' else 'error' if state == 'failed' else 'idle'
         if state in {'unknown', 'failed'}:
-            binding['error'] = ('The participant outcome could not be confirmed. Its source and execution identity were preserved; work was not replayed.' if state == 'unknown' else error or 'The participant could not connect or resume. Nothing was sent; its binding was preserved.')
+            binding['error'] = (notice or ('The participant outcome could not be confirmed. Its source and execution identity were preserved; work was not replayed.' if state == 'unknown' else error or 'The participant could not connect or resume. Nothing was sent; its binding was preserved.'))
         self.service._publish_changes(sessions={session['id']})
 
     async def _update(self, sid, identity, update):
