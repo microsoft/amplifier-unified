@@ -204,13 +204,17 @@ def _assignment(value):
 def _definition(raw):
     if sys.platform == "darwin":
         value = plistlib.loads(raw)
-        allowed = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
-                   "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
-        if (set(value) != allowed or value.get("Label") != services.LAUNCHD_LABEL
+        required = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
+                    "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
+        optional = {"AssociatedBundleIdentifiers"}
+        associated = value.get("AssociatedBundleIdentifiers")
+        if (not required.issubset(value) or (set(value) - required - optional)
+                or (associated is not None and associated != [services.MACOS_APP_BUNDLE_ID])
+                or value.get("Label") != services.LAUNCHD_LABEL
                 or value.get("AmplifierUnifiedMarker") != services.LAUNCHD_MARKER
                 or value.get("RunAtLoad") is not True or value.get("KeepAlive") is not True):
             raise ValueError("The existing launch agent is customized.")
-        command = value["ProgramArguments"]
+        command = services.unwrap_macos_service_helper(value["ProgramArguments"])
         environment = value["EnvironmentVariables"]
         if not isinstance(environment, dict) or environment.get("AMPLIFIER_UNIFIED_LAUNCHD_LABEL") != services.LAUNCHD_LABEL:
             raise ValueError("The existing launch agent environment is ambiguous.")

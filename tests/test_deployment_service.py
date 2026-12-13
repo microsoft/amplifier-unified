@@ -18,6 +18,7 @@ def isolated_service_backend(tmp_path, monkeypatch):
     # These cases default to systemd; macOS cases select Darwin explicitly.
     # Never let the machine running the tests choose a real service manager.
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", "")
     monkeypatch.setattr(deployment_service, "unit_path", lambda: tmp_path / "unit.service")
     monkeypatch.setattr(deployment_service, "launchd_path", lambda: tmp_path / "agent.plist")
     def unexpected(*args, **kwargs):
@@ -624,3 +625,59 @@ def test_windows_dispatch_never_falls_through_to_systemd_or_launchd(tmp_path, mo
     assert deployment_service.managed_restart_command() == ("owned-restart",)
     assert calls == [("install", (tmp_path, tmp_path), {"replace": True}),
                      ("command", ("stop", tmp_path)), ("uninstall", (tmp_path,))]
+
+
+def test_macos_launchd_wraps_with_service_helper_app_when_installed(tmp_path, monkeypatch):
+    from amplifier_web import consumer_setup_discovery
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(deployment_service, "_launchctl",
+                        lambda *a, **kw: SimpleNamespace(returncode=1 if a[0] == "print" else 0, stdout="", stderr=""))
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/fixture/bin/amplifier-unified")
+    helper = tmp_path / "Applications" / deployment_service.MACOS_SERVICE_HELPER_RELATIVE
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", str(helper))
+
+    data_dir, workspace = tmp_path / "data", tmp_path / "workspace"
+    data_dir.mkdir(); workspace.mkdir()
+    result = deployment_service.install(data_dir, workspace)
+    assert result["status"] == "installed"
+
+    plist_bytes = (tmp_path / "agent.plist").read_bytes()
+    plist = plistlib.loads(plist_bytes)
+    expected_inner = ["/fixture/bin/amplifier-unified", "--no-open", "--data-dir",
+                      str(data_dir.resolve()), "--workspace", str(workspace.resolve()), "serve"]
+    assert plist["ProgramArguments"] == [str(helper), *expected_inner]
+    assert plist["AssociatedBundleIdentifiers"] == [deployment_service.MACOS_APP_BUNDLE_ID]
+    assert deployment_service.managed_launchd(data_dir)
+    assert deployment_service.registration_targets(
+        plist_bytes, home=data_dir.resolve(), launcher="/fixture/bin/amplifier-unified",
+        workspace=workspace.resolve(),
+        ownership=plist["EnvironmentVariables"]["AMPLIFIER_SESSION_STATE_HOME"],
+    )
+    discovered_command, discovered = consumer_setup_discovery._definition(plist_bytes)
+    assert discovered["home"] == data_dir.resolve()
+    assert discovered["workspace"] == workspace.resolve()
+    assert discovered_command == expected_inner
+
+    forged_assoc = dict(plist, AssociatedBundleIdentifiers=["com.example.other"])
+    with pytest.raises(ValueError, match="customized"):
+        consumer_setup_discovery._definition(plistlib.dumps(forged_assoc))
+    forged_wrapper = dict(plist, ProgramArguments=["/tmp/evil-wrapper", *expected_inner])
+    with pytest.raises(ValueError, match="different launcher"):
+        consumer_setup_discovery._definition(plistlib.dumps(forged_wrapper))
+
+
+def test_macos_launchd_headless_install_omits_service_helper_when_absent(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(deployment_service, "_launchctl",
+                        lambda *a, **kw: SimpleNamespace(returncode=1 if a[0] == "print" else 0, stdout="", stderr=""))
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/fixture/bin/amplifier-unified")
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", "")
+
+    data_dir, workspace = tmp_path / "data", tmp_path / "workspace"
+    deployment_service.install(data_dir, workspace)
+    plist = plistlib.loads((tmp_path / "agent.plist").read_bytes())
+    assert plist["ProgramArguments"][0] == "/fixture/bin/amplifier-unified"
+    assert "AssociatedBundleIdentifiers" not in plist
