@@ -60,6 +60,12 @@ necessary mechanisms too; remove superseded code, tests and guidance together.
 Judge fewer independent decisions and failure paths, not just line count. Keep
 unrelated rewrites out of the delivery path.
 
+Proactively strip down PoC-era over-engineering as you touch nearby code—especially
+whole-snapshot passing, hashing, serialization/deserialization, redundant round-trips,
+and duplicated allowlists/state. Prefer narrow, direct state ownership over bolting
+workarounds onto oversized payloads. Guest-editing agents are expected to play an
+active role in leaving touched paths simpler, faster, and cleaner.
+
 Apply [continuity's current-dependency rule](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md#commitments)
 to recovery: identify why the new action depends on an earlier failure before
 letting that failure block it. Qualify forward progress and the remaining real
