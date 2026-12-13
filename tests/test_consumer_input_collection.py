@@ -17,9 +17,9 @@ from packaging.tags import Tag
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
-from collect_consumer_inputs import (collect_provider_aliases, configuration_coverage, configuration_settings,
-                                    freeze_sources, git_spec, observe_sources, prepare_project, read_configuration, sha256,
-                                    validate_configuration, validate_overrides)
+from collect_consumer_inputs import (collect_provider_aliases, collect_unversioned_main_aliases, configuration_coverage,
+                                    configuration_settings, freeze_sources, git_spec, observe_sources, prepare_project,
+                                    read_configuration, sha256, validate_configuration, validate_overrides)
 from materialize_consumer_inputs import acquire_checkout, binding_inputs, download_wheel, materialize, native_wheel, select_packages
 
 SHA = 'a' * 40
@@ -726,3 +726,80 @@ def test_posix_collection_keeps_existing_output_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(module.sys, 'platform', 'linux')
     assert module.collection_state(tmp_path) == tuple(tmp_path / name for name in ('state', 'shared', 'workspace'))
     assert not (tmp_path / 'private-state.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_unversioned_main_alias_binds_only_verified_matching_commit(tmp_path, monkeypatch):
+    resolver = pytest.importorskip('amplifier_foundation.sources.resolver')
+    unversioned = 'git+' + URL
+    main_uri = 'git+' + URL + '@main'
+    checkout_same = tmp_path / 'same'
+    checkout_same.mkdir()
+    (checkout_same / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': SHA, 'git_url': URL}))
+    checkout_other = tmp_path / 'other'
+    checkout_other.mkdir()
+    (checkout_other / '.amplifier_cache_meta.json').write_text(json.dumps({'commit': 'b' * 40, 'git_url': URL}))
+
+    calls = []
+    mode = {'target': checkout_same, 'fail': False}
+
+    async def resolve(self, uri):
+        calls.append(uri)
+        if mode['fail']:
+            raise RuntimeError('Branch main does not exist')
+        return SimpleNamespace(source_root=mode['target'])
+
+    monkeypatch.setattr(resolver.SimpleSourceResolver, 'resolve', resolve)
+    cfg = SimpleNamespace(registry_home=tmp_path)
+
+    # 1. Matching @main commit is verified and bound alongside the unversioned selector.
+    observed = {unversioned: {'uri': unversioned, 'revision': SHA, 'checkout': str(checkout_same)}}
+    with observe_sources({}, observed):
+        aliases = await collect_unversioned_main_aliases(cfg, observed, {}, frozen=False)
+    assert calls == [main_uri]
+    assert aliases == [{'source': unversioned, 'uri': main_uri, 'revision': SHA}]
+    assert observed[main_uri]['revision'] == SHA
+    receipts = {'amplifier-module-hooks-approval': {
+        'sha256': 'f' * 64, 'revision': SHA, 'repository': URL, 'subdirectory': ''}}
+    collection = {'profiles': ['work'], 'authored_sources': list(observed.values())}
+    bindings, sources = binding_inputs(collection, receipts, [], [], {(URL, SHA): checkout_same})
+    assert bindings[unversioned] == bindings[main_uri] == {'wheel_sha256': 'f' * 64, 'resolved_commit': SHA}
+    assert {row['uri'] for row in sources['sources']} >= {unversioned, main_uri}
+
+    # 2. Divergent @main commit is never bound.
+    calls.clear()
+    mode['target'] = checkout_other
+    divergent = {unversioned: {'uri': unversioned, 'revision': SHA, 'checkout': str(checkout_same)}}
+    with observe_sources({}, divergent):
+        aliases = await collect_unversioned_main_aliases(cfg, divergent, {}, frozen=False)
+    assert aliases == []
+    assert main_uri not in divergent
+
+    # 3. Missing @main branch is skipped cleanly without error.
+    calls.clear()
+    mode['fail'] = True
+    missing_main = {unversioned: {'uri': unversioned, 'revision': SHA, 'checkout': str(checkout_same)}}
+    with observe_sources({}, missing_main):
+        aliases = await collect_unversioned_main_aliases(cfg, missing_main, {}, frozen=False)
+    assert aliases == []
+    assert main_uri not in missing_main
+
+    # 4. Frozen collection respects override boundary: skips absent @main, binds frozen @main.
+    calls.clear()
+    mode.update(target=checkout_same, fail=False)
+    frozen_only_unversioned = validate_overrides([{'uri': unversioned, 'revision': SHA, 'reason': 'Frozen'}])
+    frozen_obs = {unversioned: {'uri': unversioned, 'revision': SHA, 'checkout': str(checkout_same)}}
+    with observe_sources(frozen_only_unversioned, frozen_obs, frozen=True):
+        aliases = await collect_unversioned_main_aliases(cfg, frozen_obs, frozen_only_unversioned, frozen=True)
+    assert calls == [] and aliases == [] and main_uri not in frozen_obs
+
+    frozen_both = validate_overrides([
+        {'uri': unversioned, 'revision': SHA, 'reason': 'Frozen'},
+        {'uri': main_uri, 'revision': SHA, 'reason': 'Frozen verified main alias'},
+    ])
+    frozen_obs2 = {unversioned: {'uri': unversioned, 'revision': SHA, 'checkout': str(checkout_same)}}
+    with observe_sources(frozen_both, frozen_obs2, frozen=True):
+        aliases = await collect_unversioned_main_aliases(cfg, frozen_obs2, frozen_both, frozen=True)
+    assert calls == ['git+' + URL + '@' + SHA]
+    assert aliases == [{'source': unversioned, 'uri': main_uri, 'revision': SHA}]
+    assert frozen_obs2[main_uri]['revision'] == SHA

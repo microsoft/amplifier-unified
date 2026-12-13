@@ -93,7 +93,7 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
         for key in ('providers', 'tools', 'hooks', 'session', 'spawn', 'agents'):
             if key in plan:
                 setattr(bundle, key, plan[key])
-    from amplifier_foundation.sources.policy import admitted_source, source_resolution_restricted
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, admitted_source, source_resolution_restricted
     if physical or source_resolution_restricted():
         resolve = kwargs.get('source_resolver')
         def source_resolver(module, source):
@@ -102,7 +102,14 @@ async def prepare_bundle(bundle, *, source_home=None, **kwargs):
             # Use Foundation's source-resolution failure boundary: provider
             # failures retain account identity; other module failures abort.
             # Activation still verifies package integrity before importing.
-            admitted_source(selected, base_path=getattr(bundle, 'base_path', None) or Path.cwd(), purpose='package')
+            try:
+                admitted_source(selected, base_path=getattr(bundle, 'base_path', None) or Path.cwd(), purpose='package')
+            except SourceResolutionDenied as error:
+                if isinstance(module, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', module):
+                    raise SourceResolutionDenied(
+                        f"Module '{module}' cannot be activated (purpose=package): {error}"
+                    ) from None
+                raise
             return selected
         kwargs['source_resolver'] = source_resolver
     projected = copy.copy(bundle)

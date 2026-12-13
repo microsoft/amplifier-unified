@@ -290,9 +290,10 @@ def _admit_content(row, active, purpose, verified):
     from amplifier_foundation.paths.resolution import ResolvedSource
     root = Path(row["root"])
     active = Path(active)
-    if (purpose != "source" or not active.is_relative_to(root)
-            or active.resolve(strict=True) != active):
-        raise ValueError("Extension content cannot activate a package or change after qualification")
+    if purpose != "source":
+        raise ValueError("Extension content cannot activate an executable package")
+    if not active.is_relative_to(root) or active.resolve(strict=True) != active:
+        raise ValueError("Extension content changed or escaped after qualification")
     witness = content_digest(root, witness=True)
     if verified.get(str(root)) != (row["sha256"], witness):
         if content_digest(root) != row["sha256"] or content_digest(root, witness=True) != witness:
@@ -650,19 +651,21 @@ class PackagedRuntime:
             if purpose not in ("source", "package"):
                 raise ValueError("Unknown packaged source admission purpose")
             if self.content and not self.covers(uri, base_path=base_path):
+                row = active = None
                 if uri.startswith("git+"):
                     base, suffix = source_identity(uri)
                     row = next((row for row in self.content if row["uri"] == base), None)
                     active = Path(row["root"]) / suffix if row else None
-                else:
+                elif purpose == "source" or parse_uri(uri).is_file:
                     active = _content_path(uri, base_path, existing=False)
                     row = next((row for row in self.content if any(
                         active.is_relative_to(Path(row[key])) for key in ("root", "origin"))), None)
                     if row and active.is_relative_to(Path(row["origin"])):
                         active = Path(row["root"]) / active.relative_to(Path(row["origin"]))
-                if row is None:
+                if row is not None:
+                    return _admit_content(row, active, purpose, self._content_verified)
+                if purpose == "source":
                     raise ValueError("Source is outside the selected extension content")
-                return _admit_content(row, active, purpose, self._content_verified)
             selected = None
             if uri.startswith("git+"):
                 base, suffix = source_identity(uri)

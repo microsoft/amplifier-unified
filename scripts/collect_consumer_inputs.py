@@ -214,6 +214,41 @@ async def collect_provider_aliases(catalog, configuration, config, observed):
     return aliases
 
 
+async def collect_unversioned_main_aliases(config, observed, overrides, *, frozen=False):
+    """Verify @main for unversioned Git sources at build time without runtime inference.
+
+    Some authored behaviors omit @main (for example hooks-approval), while user
+    source overrides commonly specify @main. Resolve @main inside observe_sources
+    and bind it only when Git proves it resolves to the exact same commit.
+    """
+    from amplifier_foundation.sources.resolver import SimpleSourceResolver
+    resolver = SimpleSourceResolver(cache_dir=config.registry_home / 'cache')
+    existing = {source_parts(uri)[0] for uri in observed}
+    checked, aliases = set(), []
+    for row in list(observed.values()):
+        base, repository, ref, _sub = source_parts(row['uri'])
+        if ref is not None or base in checked:
+            continue
+        checked.add(base)
+        main_uri = 'git+' + repository + '@main'
+        if main_uri in existing:
+            continue
+        if frozen and main_uri not in overrides:
+            continue
+        try:
+            await resolver.resolve(main_uri)
+        except Exception:
+            observed.pop(main_uri, None)
+            continue
+        resolved = observed.get(main_uri)
+        if not resolved or resolved.get('revision') != row['revision']:
+            observed.pop(main_uri, None)
+            continue
+        existing.add(main_uri)
+        aliases.append({'source': base, 'uri': main_uri, 'revision': row['revision']})
+    return aliases
+
+
 def validate_overrides(document):
     if not isinstance(document, list):
         raise ValueError('Source overrides must be an explicit list')
@@ -407,6 +442,8 @@ async def _collect(*, app_wheel, source, target, output, profile=None, configura
                     raise ValueError('Declared profile was not prepared as a complete supported profile: ' + profile)
             provider_aliases = await collect_provider_aliases(provider_catalog, configuration,
                 load_config(workspace, global_only=True), observed)
+            await collect_unversioned_main_aliases(
+                load_config(workspace, global_only=True), observed, override_rows, frozen=frozen)
         report = await collector.report(batch, load_config(workspace, global_only=True), allow_generated=True)
         if batch.installed or batch.install_count:
             raise ValueError('Collection unexpectedly installed dependencies')

@@ -983,3 +983,156 @@ def test_source_scope_skips_full_bundle_rehash_but_verifies_manifest_and_sources
     with pytest.raises(ValueError, match="differs from its release inventory"):
         with source_scope():
             pytest.fail("Tampered runtime/sources.json entered worker")
+
+
+async def test_prepare_bundle_attributes_uncovered_module_source_even_with_extension_content(tmp_path):
+    """Uncovered @main overrides report release absence and module identity, not content scope."""
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.host.session import module_source, required_components
+    from amplifier_web.session_health import failure_details
+    from amplifier_web.worker_diagnostics import _startup_exception_facts
+
+    payload, unversioned_uri = bundle(tmp_path, unversioned=True)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    config, _content_root = content_fixture(tmp_path, runtime, unversioned_uri)
+    selected = await owner.qualify_content(runtime, config, "work", "chat")
+    assert selected.content
+
+    overridden = HostConfig(
+        config.home,
+        tmp_path,
+        {"sources": {"modules": {"hooks-approval": unversioned_uri + "@main"}}},
+        config.registry_home,
+    )
+    components = required_components()
+    failing = Bundle(
+        name="work-amp-dev",
+        version="1.0.0",
+        hooks=[{"module": "hooks-approval", "source": unversioned_uri}],
+    )
+    with source_resolution_policy(selected.admit):
+        with pytest.raises(SourceResolutionDenied) as excinfo:
+            await prepare_bundle(
+                failing,
+                install_deps=False,
+                source_resolver=lambda module, source: module_source(overridden, False, module, source, components),
+            )
+    message = str(excinfo.value)
+    assert "hooks-approval" in message
+    assert "purpose=package" in message
+    assert "not included in the selected release" in message
+    assert "outside the selected extension content" not in message
+    assert unversioned_uri not in message
+
+    detail = failure_details(f"SourceResolutionDenied: {message}", "SourceResolutionDenied")
+    assert detail["category"] == "bundle_configuration"
+    assert detail["errorType"] == "SourceResolutionDenied"
+    assert "hooks-approval" in detail["summary"]
+    assert "sources.modules" in detail["guidance"]
+    assert _startup_exception_facts(excinfo.value) == {
+        "errors": [{"class": "SourceResolutionDenied"}],
+        "truncated": False,
+    }
+
+    # Without the @main override, the packaged unversioned declaration prepares cleanly.
+    ordinary = HostConfig(config.home, tmp_path, {}, config.registry_home)
+    supported = Bundle(
+        name="work-amp-dev",
+        version="1.0.0",
+        hooks=[{"module": "hooks-approval", "source": unversioned_uri}],
+    )
+    with source_resolution_policy(selected.admit):
+        prepared = await prepare_bundle(
+            supported,
+            install_deps=False,
+            source_resolver=lambda module, source: module_source(ordinary, False, module, source, components),
+        )
+    assert prepared.mount_plan["hooks"][0]["module"] == "hooks-approval"
+
+
+async def test_extension_content_cannot_activate_executable_hook_package(tmp_path):
+    """A captured content tree declaring a Python hook is refused with module attribution."""
+    from amplifier_foundation import Bundle
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    from amplifier_web import consumer_runtime as owner
+    from amplifier_web.host.components import prepare_bundle
+    from amplifier_web.host.config import HostConfig
+    from amplifier_web.host.session import module_source, required_components
+    from amplifier_web.session_health import failure_details
+
+    tmp_path = tmp_path.resolve()
+    payload, packaged_uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    home = tmp_path / "home"
+    home.mkdir()
+    extension = tmp_path / "wayfinder-ext"
+    (extension / "behaviors").mkdir(parents=True)
+    (extension / "behaviors/wayfinder.yaml").write_text(
+        "bundle:\n  name: wayfinder-behavior\n  version: 0.1.0\n"
+        "hooks:\n  - module: hooks-wayfinder\n    source: ../modules/hooks-wayfinder\n"
+    )
+    hook_dir = extension / "modules/hooks-wayfinder"
+    (hook_dir / "amplifier_module_hooks_wayfinder").mkdir(parents=True)
+    (hook_dir / "pyproject.toml").write_text(
+        '[project]\nname="amplifier-module-hooks-wayfinder"\nversion="0.1.0"\ndependencies=[]\n'
+    )
+    (hook_dir / "amplifier_module_hooks_wayfinder/__init__.py").write_text(
+        "def mount(*args, **kwargs):\n    raise AssertionError('Extension hook must never run')\n"
+    )
+    (extension / "bundle.yaml").write_text(
+        "bundle:\n  name: wayfinder\n  version: 0.1.0\n"
+        "includes:\n  - bundle: wayfinder:behaviors/wayfinder.yaml\n"
+    )
+    config = HostConfig(home, tmp_path, {"bundle": {"app": [str(extension)]}}, home / "foundation")
+    selected = await owner.qualify_content(runtime, config, "work", "chat")
+    captured_hook = Path(selected.content[0]["root"]) / "modules/hooks-wayfinder"
+    assert captured_hook.is_dir()
+
+    original_sys_path = sys.path[:]
+    components = required_components()
+    with_hook = Bundle(
+        name="work-amp-dev",
+        version="1.0.0",
+        hooks=[
+            {"module": "hooks-approval", "source": packaged_uri},
+            {"module": "hooks-wayfinder", "source": str(captured_hook)},
+        ],
+    )
+    with source_resolution_policy(selected.admit):
+        with pytest.raises(SourceResolutionDenied) as excinfo:
+            await prepare_bundle(
+                with_hook,
+                install_deps=False,
+                source_resolver=lambda module, source: module_source(config, False, module, source, components),
+            )
+    assert sys.path == original_sys_path
+    message = str(excinfo.value)
+    assert "hooks-wayfinder" in message
+    assert "purpose=package" in message
+    assert "Extension content cannot activate an executable package" in message
+    assert str(captured_hook) not in message
+
+    detail = failure_details(f"SourceResolutionDenied: {message}", "SourceResolutionDenied")
+    assert detail["category"] == "bundle_configuration"
+    assert detail["errorType"] == "SourceResolutionDenied"
+    assert "hooks-wayfinder" in detail["summary"]
+    assert "extension content" in detail["summary"].lower()
+    assert "Disable this module" in detail["guidance"]
+
+    # Content-only bundle (with hooks-wayfinder omitted/disabled) prepares cleanly.
+    content_only = Bundle(
+        name="work-amp-dev",
+        version="1.0.0",
+        hooks=[{"module": "hooks-approval", "source": packaged_uri}],
+    )
+    with source_resolution_policy(selected.admit):
+        prepared = await prepare_bundle(
+            content_only,
+            install_deps=False,
+            source_resolver=lambda module, source: module_source(config, False, module, source, components),
+        )
+    assert [row["module"] for row in prepared.mount_plan["hooks"]] == ["hooks-approval"]
