@@ -23,7 +23,7 @@ try{
   if(initialSetup){await expect(setup).toBeVisible();await setup.getByRole('button',{name:'Close panel',exact:true}).click();await expect(setup).toHaveCount(0)}
   const workspace=await target.evaluate(()=>{const state=window.amplifier.getState();return state.sessions.find(session=>session.id===state.selectedSessionId).workspace});
   await target.getByRole('region',{name:'Workspaces',exact:true}).getByRole('button',{name:'Open chats in '+workspace,exact:true}).click();
-  await target.getByRole('group',{name:'Workspace view',exact:true}).getByRole('button',{name:'Details',exact:true}).click();
+  await target.getByRole('tablist',{name:'Workspace sections',exact:true}).getByRole('tab',{name:'Settings',exact:true}).click();
   await target.getByText('Managed resources',{exact:true}).click();
  };
  const initial=await facts();
