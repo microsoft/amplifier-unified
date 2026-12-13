@@ -39,6 +39,7 @@ WORK_TOOLS = (
 WORK_HOOKS = (
     "hooks-mode", "hooks-approval",
     "hook-context-intelligence", "hooks-routing",
+    "hooks-python-check", "hooks-ts-check", "hooks-rust-check",
 )
 WORK_AGENTS = {
     "context-intelligence:graph-analyst",
@@ -58,6 +59,9 @@ REPOSITORIES = {
     "amplifier-bundle-imagegen": "imagegen", "amplifier-bundle-computer-use": "computer_use",
     "amplifier-bundle-context-intelligence": "context_intelligence",
     "amplifier-bundle-routing-matrix": "routing", "amplifier-bundle-modes": "modes",
+    "amplifier-bundle-python-dev": "python_dev",
+    "amplifier-bundle-ts-dev": "ts_dev",
+    "amplifier-bundle-rust-dev": "rust_dev",
 }
 
 
@@ -98,7 +102,11 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
     monkeypatch.chdir(workspace)
-    async def resolve(resolver, uri):
+    async def resolve(resolver, uri, **kwargs):
+        from amplifier_foundation.sources.policy import admitted_source
+        scoped = admitted_source(uri, base_path=resolver.base_path, **kwargs)
+        if scoped is not None:
+            return scoped
         if uri.startswith("git+https://github.com/microsoft/"):
             parsed = urlsplit(uri.removeprefix("git+"))
             repo = parsed.path.rsplit("/", 1)[-1].split("@", 1)[0].removesuffix(".git")
@@ -106,9 +114,9 @@ async def compose_work(tmp_path, monkeypatch, *, actual_provider=False,
             root = roots[REPOSITORIES[repo]]
             relative = parse_qs(parsed.fragment).get("subdirectory", [""])[0]
             path = root / relative
-        elif uri.startswith("file:"):
+        elif uri.startswith("file:") or Path(uri).is_absolute():
             parsed = urlsplit(uri)
-            path = Path(parsed.path)
+            path = Path(uri) if Path(uri).is_absolute() else Path(parsed.path)
             root = next((p for p in (*roots.values(), Path(__file__).resolve().parents[2])
                          if path.is_relative_to(p)), None)
             assert root is not None, uri
