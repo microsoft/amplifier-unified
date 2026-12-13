@@ -15,7 +15,10 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from .update_diagnostics import ERROR_TYPES, RECOVERY_REASONS, RESOLUTION_FIELDS, PROBE_PREFIX, probe_record
+from .update_diagnostics import (
+    ERROR_TYPES, PROBE_PREFIX, RECOVERY_REASONS, RESOLUTION_FIELDS,
+    failure_guidance, failure_location, probe_record,
+)
 
 
 def scalar(value, pattern):
@@ -72,6 +75,11 @@ def event(row):
             result[key] = row[key]
     if scalar(row.get('package'), r'amplifier-[a-z0-9-]{1,120}'):
         result['package'] = row['package']
+    if failure_location(row.get('failureLocation')):
+        result['failureLocation'] = row['failureLocation']
+    import errno
+    if row.get('osError') in errno.errorcode.values():
+        result['osError'] = row['osError']
     if isinstance(row.get('resolutionMismatches'), list):
         fields = sorted({value for value in row['resolutionMismatches']
                          if isinstance(value, str) and value in RESOLUTION_FIELDS})
@@ -202,6 +210,20 @@ async def collect(manager):
     proof = cached_evidence(manager)
     health = projection(manager, state=state, evidence=proof)
     report['selectedFailure'] = health.get('selectedFailure', {})
+    failure_focus = report['selectedFailure'] or report['lastFailure']
+    if failure_focus:
+        summary = {key: failure_focus[key] for key in ('phase', 'kind', 'status', 'reason', 'errorType', 'failureLocation', 'osError', 'package') if key in failure_focus}
+        guidance = failure_guidance(failure_focus)
+        if guidance:
+            summary['guidance'] = guidance
+        application_meta = state.get('application') or {}
+        if scalar(application_meta.get('latest'), r'v?\d+\.\d+\.\d+'):
+            summary['targetVersion'] = application_meta['latest'].removeprefix('v')
+        # Keep summary near the top of the serialized JSON so support/users
+        # immediately see the root cause without scrolling past package lists.
+        head = {key: report[key] for key in ('schema', 'capturedAt', 'application', 'privacy')}
+        tail = {key: value for key, value in report.items() if key not in head}
+        report = {**head, 'summary': summary, **tail}
     # Legacy groups and review receipts are retained history in this deliberate
     # report only. They never select current health; omission is not resolution.
     active = diagnostics.get('activeFailures', {})
