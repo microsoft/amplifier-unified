@@ -222,7 +222,8 @@ def child(root, output, cleanup=False, firewall_group=None):
             try:
                 call([sys.executable, '-B', '-I', ROOT / 'tests/fixtures/consumer_first_chat.py',
                       '--payload', root / 'host', '--manifest-sha256', native.read(root)['delivery']['manifestSha256'],
-                      '--output', first_chat, '--windows-firewall-group', firewall_group], cwd=root, timeout=420)
+                      '--output', first_chat, '--qualified-home', home,
+                      '--windows-firewall-group', firewall_group], cwd=root, timeout=420)
             finally:
                 chat_receipt = first_chat / 'first-chat-result.json'
                 if chat_receipt.is_file():

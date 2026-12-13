@@ -561,6 +561,8 @@ def packaged_main(args):
         raise ValueError('Lifecycle payload and output paths must not contain links or aliases')
     if sys.platform in {'linux','darwin'} and not (args.qualified_home or getattr(args,'archive',None)):
         raise ValueError('POSIX Work proof requires canonical preparation or an installed qualified home')
+    if sys.platform=='win32' and not args.qualified_home:
+        raise ValueError('Windows Work proof requires an existing owned qualified home')
     # Prove the maintained platform boundary, not just one failed website request.
     # Linux uses a fresh namespace; Mac uses a process-tree Seatbelt policy.
     # Windows proves active rules for every shipped executable and states that
