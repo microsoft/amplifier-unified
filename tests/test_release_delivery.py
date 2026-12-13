@@ -701,3 +701,257 @@ def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
     assert '"$GITHUB_WORKSPACE/scripts/release.py"' in commands[1]
     assert 'release_delivery.py complete' in commands[2]
     assert all('self-hosted' not in str(job) for job in jobs.values())
+    assert triggers['workflow_dispatch']['inputs']['native_candidates']['required'] is False
+    plan_step = next(step for step in jobs['plan']['steps'] if 'release_delivery.py plan' in step.get('run', ''))
+    assert 'DELIVERY_NATIVE_CANDIDATES' in plan_step['env'] and 'ARTIFACTS_READ_TOKEN' in plan_step['env']
+    target_step = next(step for step in native['steps'] if 'release_delivery.py target' in step.get('run', ''))
+    assert 'ARTIFACTS_READ_TOKEN' in target_step['env']
+
+
+def _fake_native_candidate(target, *, run_id=9001, attempt=1, artifact_id=5001, sha='c' * 64):
+    repo, workflow, artifact_name = delivery.NATIVE_PRODUCERS[target]
+    return {
+        'repository': repo,
+        'workflow': workflow,
+        'runId': run_id,
+        'attempt': attempt,
+        'headSha': 'd' * 40,
+        'artifact': {'id': artifact_id, 'name': artifact_name, 'size': 123456, 'sha256': sha},
+    }
+
+
+def test_parse_and_resolve_native_candidates_enforces_canonical_producers():
+    parsed = delivery.parse_native_candidates(json.dumps({
+        'linux-x86_64': {'run_id': 101},
+        'darwin-aarch64': {'run_id': 202, 'attempt': 2},
+    }))
+    assert parsed['linux-x86_64']['repository'] == delivery.REPOSITORY
+    assert parsed['linux-x86_64']['artifactName'] == 'consumer-host-linux-x86_64'
+    assert parsed['darwin-aarch64']['repository'] == delivery.MACOS_SIGNING_REPOSITORY
+    assert parsed['darwin-aarch64']['artifactName'] == 'amplifier-unified-signed-host-darwin-aarch64'
+    # Unsigned darwin candidate from amplifier-unified must be refused.
+    with pytest.raises(ValueError, match=delivery.MACOS_SIGNING_REPOSITORY):
+        delivery.parse_native_candidates(json.dumps({
+            'darwin-aarch64': {'run_id': 101, 'repository': delivery.REPOSITORY},
+        }))
+    with pytest.raises(ValueError, match='Unsupported native candidate target'):
+        delivery.parse_native_candidates(json.dumps({'freebsd-x86_64': {'run_id': 101}}))
+    with pytest.raises(ValueError, match='must be'):
+        delivery.parse_native_candidates(json.dumps({
+            'linux-x86_64': {'run_id': 101, 'artifact': 'wrong-artifact'},
+        }))
+
+    def api(*args):
+        endpoint = args[-1]
+        if endpoint == f'repos/{delivery.REPOSITORY}/actions/runs/101':
+            return {'id': 101, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1,
+                    'path': '.github/workflows/consumer-host-candidates.yml',
+                    'repository': {'full_name': delivery.REPOSITORY}, 'head_sha': 'a' * 40}
+        if endpoint == f'repos/{delivery.REPOSITORY}/actions/runs/101/artifacts?per_page=100':
+            return [{'artifacts': [{'id': 701, 'name': 'consumer-host-linux-x86_64', 'expired': False,
+                                    'size_in_bytes': 4096, 'digest': 'sha256:' + '1' * 64}]}]
+        if endpoint == f'repos/{delivery.MACOS_SIGNING_REPOSITORY}/actions/runs/202/attempts/2':
+            return {'id': 202, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 2,
+                    'path': '.github/workflows/signed-host-candidate.yml',
+                    'repository': {'full_name': delivery.MACOS_SIGNING_REPOSITORY}, 'head_sha': 'b' * 40}
+        if endpoint == f'repos/{delivery.MACOS_SIGNING_REPOSITORY}/actions/runs/202/artifacts?per_page=100':
+            return [{'artifacts': [{'id': 702, 'name': 'amplifier-unified-signed-host-darwin-aarch64',
+                                    'expired': False, 'size_in_bytes': 8192, 'digest': 'sha256:' + '2' * 64}]}]
+        raise AssertionError(f'Unexpected API call: {args}')
+
+    resolved = delivery.resolve_native_candidates(parsed, api=api)
+    assert resolved['linux-x86_64']['artifact'] == {
+        'id': 701, 'name': 'consumer-host-linux-x86_64', 'size': 4096, 'sha256': '1' * 64}
+    assert resolved['darwin-aarch64']['attempt'] == 2
+    assert resolved['darwin-aarch64']['artifact']['id'] == 702
+
+    # Non-success or expired artifact must fail loudly.
+    def failed_api(*args):
+        if args[-1].endswith('/runs/101'):
+            return {'id': 101, 'status': 'completed', 'conclusion': 'failure', 'run_attempt': 1,
+                    'path': '.github/workflows/consumer-host-candidates.yml',
+                    'repository': {'full_name': delivery.REPOSITORY}, 'head_sha': 'a' * 40}
+        raise AssertionError(args)
+
+    with pytest.raises(ValueError, match='not a successful'):
+        delivery.resolve_native_candidates({'linux-x86_64': parsed['linux-x86_64']}, api=failed_api)
+
+
+def test_plan_supports_selected_native_candidates_all_or_mixed(selected):
+    # Mixed plan: one target uses a fresh native candidate, the other retains recommended.
+    target = 'linux-x86_64'
+    other = next(t for t in sorted(selected.runtimes) if t != target)
+    mixed_candidates = {target: _fake_native_candidate(target)}
+    mixed = delivery.make_plan(
+        selected.identity, selected.snapshot, selected.runtimes, selected.assets,
+        sequences=selected.sequences, read=selected.read, native_candidates=mixed_candidates,
+    )
+    assert mixed['runtimePolicy'] == 'selected-native-candidates'
+    assert mixed['targets'][target] == {'nativeCandidate': mixed_candidates[target]}
+    assert 'origin' in mixed['targets'][other]
+    assert delivery.validate_plan(mixed, selected=selected.identity, targets=selected.runtimes) == mixed
+
+    # All-targets fresh native candidates plan.
+    all_candidates = {target: _fake_native_candidate(target, run_id=9000 + i)
+                      for i, target in enumerate(sorted(selected.runtimes))}
+    full = delivery.make_plan(
+        selected.identity, selected.snapshot, selected.runtimes, selected.assets,
+        sequences=selected.sequences, read=selected.read, native_candidates=all_candidates,
+    )
+    assert full['runtimePolicy'] == 'selected-native-candidates'
+    assert all('nativeCandidate' in row for row in full['targets'].values())
+    assert delivery.validate_plan(full, selected=selected.identity, targets=selected.runtimes) == full
+
+    # Invalid policy mismatch is refused.
+    bad = json.loads(delivery.encoded(mixed))
+    bad['runtimePolicy'] = 'retain-compatible-recommended'
+    with pytest.raises(ValueError, match='selected-native-candidates'):
+        delivery.validate_plan(bad)
+
+
+def test_hosted_target_with_native_candidate_publishes_and_binds_evidence(selected, tmp_path, monkeypatch):
+    from scripts import platform_release
+    target = 'linux-x86_64'
+    candidate = _fake_native_candidate(target)
+    plan = delivery.make_plan(
+        selected.identity, selected.snapshot, selected.runtimes, selected.assets,
+        sequences=selected.sequences, read=selected.read, native_candidates={target: candidate},
+    )
+    output = tmp_path / 'evidence'
+    monkeypatch.setenv('GITHUB_RUN_ID', '200')
+    monkeypatch.setenv('GITHUB_RUN_ATTEMPT', '1')
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-token')
+    monkeypatch.setattr(delivery, 'git_head', lambda root: plan['revision'])
+    monkeypatch.setattr(delivery.channels, 'target', lambda: target)
+
+    def fetch(item, destination):
+        raw = selected.public[item['url']]
+        assert len(raw) == item['size'] and delivery.digest(raw) == item['sha256']
+        destination.write_bytes(raw)
+        return destination
+
+    monkeypatch.setattr(delivery.channels, 'fetch', fetch)
+
+    # Supply a realistic extracted native candidate directory containing the split runtime.
+    old_runtime_item = selected.plan['targets'][target]['origin']['recipe']['runtime']
+    old_runtime_bytes = selected.public[old_runtime_item['url']]
+    runtime_name = f'amplifier-runtime-1.1.0-{target}.zip'
+
+    def fake_download(cand, dest):
+        assert cand == candidate
+        dest = Path(dest)
+        (dest / 'composition').mkdir(parents=True)
+        (dest / 'composition' / runtime_name).write_bytes(old_runtime_bytes)
+        (dest / 'composition/inputs.json').write_text(json.dumps({
+            'runtime': {
+                'name': runtime_name,
+                'sha256': delivery.digest(old_runtime_bytes),
+                'size': len(old_runtime_bytes),
+                'inputSha256': selected.plan['targets'][target]['runtimeInputSha256'],
+            }
+        }))
+        return dest
+
+    seen_native_original = []
+
+    def publish(root, repository, tag, revision, dist, **kwargs):
+        seen_native_original.append(kwargs['native_original'])
+        if kwargs['native_original'] is not None:
+            assert (dist / runtime_name).read_bytes() == old_runtime_bytes
+        return {'published': True, 'advertised': False, 'existingAssetsUnchanged': True}
+
+    monkeypatch.setattr(platform_release, 'publish_composition', publish)
+
+    result = delivery.deliver_target(plan, target, output, root=tmp_path, download_native=fake_download)
+    assert result['status'] == 'published' and result['runtimeRebuilt'] is True
+    assert result['nativeCandidate'] == candidate
+    assert len(seen_native_original) == 1 and seen_native_original[0] is not None
+    recipe = delivery.read_json(output / 'recipe.json')
+    assert recipe['runtime']['url'] == delivery.composition.RELEASE_URL + 'v1.1.0/' + runtime_name
+    assert delivery.bound_recipe(plan, target, recipe) == recipe
+
+    # Verify target_results refuses tampered nativeCandidate provenance.
+    monkeypatch.delenv('GH_TOKEN')
+    monkeypatch.setattr(delivery.smoke_owner, 'smoke', lambda item: {
+        'schemaVersion': 1, 'scope': 'public-composed-package', 'status': 'passed',
+        'recipeSha256': item['sha256'], 'version': '1.1.0', 'revision': 'b' * 40, 'target': target,
+    })
+    delivery.qualify_target(plan, target, output)
+    # Build matching evidence for the retained target too so target_results runs end-to-end.
+    other = next(t for t in sorted(selected.runtimes) if t != target)
+    other_dir = tmp_path / 'evidence-other'
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-token')
+    monkeypatch.setattr(delivery.channels, 'target', lambda: other)
+    delivery.deliver_target(plan, other, other_dir, root=tmp_path)
+    monkeypatch.delenv('GH_TOKEN')
+    monkeypatch.setattr(delivery.smoke_owner, 'smoke', lambda item: {
+        'schemaVersion': 1, 'scope': 'public-composed-package', 'status': 'passed',
+        'recipeSha256': item['sha256'], 'version': '1.1.0', 'revision': 'b' * 40, 'target': other,
+    })
+    delivery.qualify_target(plan, other, other_dir)
+
+    import shutil
+    all_evidence = tmp_path / 'all-evidence'
+    shutil.copytree(output, all_evidence / target)
+    shutil.copytree(other_dir, all_evidence / other)
+    collected = delivery.target_results(plan, all_evidence)
+    assert set(collected) == {target, other}
+
+    # Tampering nativeCandidate in target.json must fail target_results.
+    tampered = delivery.read_json(all_evidence / target / 'target.json')
+    tampered['nativeCandidate']['runId'] = 999999
+    (all_evidence / target / 'target.json').write_bytes(delivery.encoded(tampered))
+    with pytest.raises(ValueError, match='native candidate evidence differs'):
+        delivery.target_results(plan, all_evidence)
+
+
+def test_download_native_artifact_verifies_digest_and_extracts_safely(tmp_path, monkeypatch):
+    import http.server
+    import threading
+
+    archive_bytes = io.BytesIO()
+    with zipfile.ZipFile(archive_bytes, 'w') as zf:
+        zf.writestr('composition/inputs.json', '{"ok":true}')
+    payload = archive_bytes.getvalue()
+    candidate = _fake_native_candidate('linux-x86_64', sha=delivery.digest(payload))
+    candidate['artifact']['size'] = len(payload)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        blob_url = f'http://127.0.0.1:{server.server_port}/blob.zip'
+
+        class FakeOpener:
+            def open(self, req, timeout=60):
+                assert req.headers['Authorization'] == 'Bearer tok-123'
+                raise delivery.urllib.error.HTTPError(
+                    req.full_url, 302, 'Found', {'Location': blob_url}, None)
+
+        real_build = delivery.urllib.request.build_opener
+        monkeypatch.setattr(
+            delivery.urllib.request, 'build_opener',
+            lambda *a: FakeOpener() if a else real_build(),
+        )
+        extracted = delivery.download_native_artifact(candidate, tmp_path / 'native', token='tok-123')
+        assert (extracted / 'composition/inputs.json').read_text() == '{"ok":true}'
+        assert not (tmp_path / 'native.zip').exists()
+
+        bad = json.loads(delivery.encoded(candidate))
+        bad['artifact']['sha256'] = '0' * 64
+        with pytest.raises(ValueError, match='differs from its frozen SHA256'):
+            delivery.download_native_artifact(bad, tmp_path / 'native-bad', token='tok-123')
+    finally:
+        server.shutdown()
+        server.server_close()

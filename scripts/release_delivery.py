@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from urllib.parse import urlsplit
 
@@ -32,12 +34,24 @@ from scripts import promote_release_channel as promotion
 from scripts import smoke_composed_release as smoke_owner
 
 REPOSITORY = checks.REPOSITORY
+MACOS_SIGNING_REPOSITORY = 'microsoft/amplifier-client-macos'
 PLAN = 'release-delivery-plan.json'
 BRANCH = 'release-channels'
 # A plan joins every target's metadata and the verified sequence inventory.
 # It uses the same composite-document bound as manifests, not the smaller
 # single catalog/recipe bound. Individual inputs retain their own limits.
 MAX_PLAN_BYTES = bundles.MAX_MANIFEST_BYTES
+NATIVE_PRODUCERS = {
+    'darwin-aarch64': (MACOS_SIGNING_REPOSITORY, '.github/workflows/signed-host-candidate.yml',
+                       'amplifier-unified-signed-host-darwin-aarch64'),
+    'darwin-x86_64': (MACOS_SIGNING_REPOSITORY, '.github/workflows/signed-host-candidate.yml',
+                      'amplifier-unified-signed-host-darwin-x86_64'),
+    'linux-aarch64': (REPOSITORY, '.github/workflows/consumer-host-candidates.yml', 'consumer-host-linux-aarch64'),
+    'linux-x86_64': (REPOSITORY, '.github/workflows/consumer-host-candidates.yml', 'consumer-host-linux-x86_64'),
+    'windows-aarch64': (REPOSITORY, '.github/workflows/consumer-host-candidates.yml', 'consumer-host-windows-aarch64'),
+    'windows-x86_64': (REPOSITORY, '.github/workflows/consumer-host-candidates.yml', 'consumer-host-windows-x86_64'),
+}
+RUNTIME_POLICIES = {'retain-compatible-recommended', 'selected-native-candidates'}
 
 
 def encoded(value):
@@ -223,12 +237,197 @@ def published_sequences(*, api=checks.gh, read=channels.read_public, recipes=Non
             'inventorySha256': digest(encoded(sorted(rows, key=lambda row: row['url']))), 'verified': evidence}
 
 
-def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public, recipes=None):
+def _artifacts_api(*args):
+    token = os.environ.get('ARTIFACTS_READ_TOKEN') or os.environ.get('GH_TOKEN')
+    env = {**os.environ, 'GH_TOKEN': token} if token else None
+    result = subprocess.run(['gh', *args], capture_output=True, text=True, env=env)
+    if result.returncode:
+        raise RuntimeError(f'GitHub API failed ({args[0]} {args[1]}): {result.stderr.strip()}')
+    return json.loads(result.stdout)
+
+
+def parse_native_candidates(text, *, targets=None):
+    """Parse optional workflow_dispatch native_candidates JSON strictly."""
+    if not text or not str(text).strip():
+        return {}
+    raw = str(text).encode()
+    if len(raw) > channels.MAX_METADATA:
+        raise ValueError('Native candidate selection exceeds its metadata bound.')
+    value = channels.decode(raw)
+    if not isinstance(value, dict) or not value:
+        raise ValueError('Native candidate selection must be a non-empty JSON object keyed by target.')
+    allowed = set(NATIVE_PRODUCERS) if targets is None else set(targets)
+    parsed = {}
+    for target, row in value.items():
+        if target not in NATIVE_PRODUCERS or target not in allowed:
+            raise ValueError('Unsupported native candidate target: ' + str(target))
+        if not isinstance(row, dict) or not set(row) <= {'run_id', 'attempt', 'repository', 'artifact'}:
+            raise ValueError('Invalid native candidate specification for ' + target)
+        expected_repo, expected_workflow, expected_artifact = NATIVE_PRODUCERS[target]
+        repo = row.get('repository', expected_repo)
+        artifact = row.get('artifact', expected_artifact)
+        if repo != expected_repo:
+            raise ValueError(f'Native candidate for {target} must come from {expected_repo}.')
+        if artifact != expected_artifact:
+            raise ValueError(f'Native candidate artifact for {target} must be {expected_artifact}.')
+        run_id = checks.positive_id(row.get('run_id'))
+        attempt = checks.positive_id(row['attempt']) if row.get('attempt') is not None else None
+        parsed[target] = {'repository': repo, 'workflow': expected_workflow,
+                          'runId': run_id, 'attempt': attempt, 'artifactName': artifact}
+    return parsed
+
+
+def validate_native_candidate(candidate, target):
+    if target not in NATIVE_PRODUCERS or not isinstance(candidate, dict):
+        raise ValueError('Invalid native candidate binding.')
+    expected_repo, expected_workflow, expected_artifact = NATIVE_PRODUCERS[target]
+    if (set(candidate) != {'repository', 'workflow', 'runId', 'attempt', 'headSha', 'artifact'}
+            or candidate['repository'] != expected_repo
+            or candidate['workflow'] != expected_workflow
+            or not re.fullmatch(r'[a-f0-9]{40}', str(candidate.get('headSha')))):
+        raise ValueError('Native candidate producer identity is invalid for ' + target)
+    checks.positive_id(candidate['runId'])
+    checks.positive_id(candidate['attempt'])
+    art = candidate['artifact']
+    if (not isinstance(art, dict) or set(art) != {'id', 'name', 'size', 'sha256'}
+            or art['name'] != expected_artifact
+            or type(art.get('size')) is not int or art['size'] <= 0
+            or not composition._sha(art.get('sha256'))):
+        raise ValueError('Native candidate artifact binding is invalid for ' + target)
+    checks.positive_id(art['id'])
+    return candidate
+
+
+def resolve_native_candidates(parsed, *, api=_artifacts_api):
+    """Bind each requested native candidate to its exact completed run and artifact digest."""
+    resolved = {}
+    for target, spec in sorted(parsed.items()):
+        repo, run_id, attempt = spec['repository'], spec['runId'], spec['attempt']
+        endpoint = (f'repos/{repo}/actions/runs/{run_id}/attempts/{attempt}'
+                    if attempt is not None else f'repos/{repo}/actions/runs/{run_id}')
+        run = api('api', endpoint)
+        if (run.get('id') != run_id or run.get('status') != 'completed'
+                or run.get('conclusion') != 'success'
+                or run.get('path') != spec['workflow']
+                or (run.get('repository') or {}).get('full_name') != repo
+                or not re.fullmatch(r'[a-f0-9]{40}', str(run.get('head_sha')))):
+            raise ValueError(f'Native candidate run {repo}#{run_id} for {target} is not a successful {spec["workflow"]} run.')
+        resolved_attempt = checks.positive_id(run.get('run_attempt'))
+        if attempt is not None and resolved_attempt != attempt:
+            raise ValueError(f'Native candidate attempt mismatch for {target}.')
+        pages = api('api', '--paginate', '--slurp', f'repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100')
+        matches = [row for page in pages for row in page.get('artifacts', [])
+                   if row.get('name') == spec['artifactName'] and row.get('expired') is False]
+        if len(matches) != 1:
+            raise ValueError(f'Expected one non-expired {spec["artifactName"]} artifact on {repo}#{run_id}, found {len(matches)}.')
+        row = matches[0]
+        checksum = row.get('digest', '')
+        if not isinstance(checksum, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', checksum):
+            raise ValueError(f'Native candidate artifact {spec["artifactName"]} has no confirmed SHA256 digest.')
+        resolved[target] = validate_native_candidate({
+            'repository': repo,
+            'workflow': spec['workflow'],
+            'runId': run_id,
+            'attempt': resolved_attempt,
+            'headSha': run['head_sha'],
+            'artifact': {
+                'id': checks.positive_id(row['id']),
+                'name': row['name'],
+                'size': row['size_in_bytes'],
+                'sha256': checksum[7:],
+            },
+        }, target)
+    return resolved
+
+
+def download_native_artifact(candidate, destination, *, token=None, retries=4):
+    """Stream-download a verified GitHub Actions artifact ZIP and unpack it safely."""
+    art = candidate['artifact']
+    token = token or os.environ.get('ARTIFACTS_READ_TOKEN') or os.environ.get('GH_TOKEN')
+    if not token:
+        raise ValueError('Downloading a native candidate artifact requires a GitHub token.')
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    api_url = f'https://api.github.com/repos/{candidate["repository"]}/actions/artifacts/{art["id"]}/zip'
+    req = urllib.request.Request(api_url, headers={
+        'Authorization': f'Bearer {token}',
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'amplifier-release-delivery',
+    })
+    redirect_url = None
+    try:
+        with opener.open(req, timeout=60) as resp:
+            redirect_url = resp.headers.get('Location')
+    except urllib.error.HTTPError as err:
+        if err.code in {301, 302, 303, 307, 308}:
+            redirect_url = err.headers.get('Location')
+        else:
+            raise RuntimeError(f'Failed to resolve artifact download URL ({err.code}) for {art["name"]}.') from err
+    if not redirect_url:
+        raise RuntimeError(f'GitHub API did not return a download redirect for {art["name"]}.')
+
+    archive_path = Path(destination).with_suffix('.zip')
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, retries + 1):
+        downloaded = archive_path.stat().st_size if archive_path.exists() else 0
+        if downloaded >= art['size']:
+            break
+        headers = {'User-Agent': 'amplifier-release-delivery'}
+        if downloaded:
+            headers['Range'] = f'bytes={downloaded}-'
+        dl_req = urllib.request.Request(redirect_url, headers=headers)
+        try:
+            with urllib.request.urlopen(dl_req, timeout=120) as resp:
+                mode = 'ab' if (downloaded and resp.status == 206) else 'wb'
+                with archive_path.open(mode) as stream:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        stream.write(chunk)
+        except OSError:
+            if attempt == retries:
+                raise
+            time.sleep(min(5, attempt * 2))
+            continue
+        break
+
+    if archive_path.stat().st_size != art['size'] or bundles._digest(archive_path) != art['sha256']:
+        raise ValueError(f'Downloaded native artifact {art["name"]} differs from its frozen SHA256/size.')
+
+    dest = Path(destination).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member = bundles._path(info.filename)
+            target_path = (dest / member).resolve()
+            if not target_path.is_relative_to(dest):
+                raise ValueError('Native artifact member escapes destination.')
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as incoming, target_path.open('wb') as outgoing:
+                shutil.copyfileobj(incoming, outgoing, 1024 * 1024)
+    archive_path.unlink(missing_ok=True)
+    return dest
+
+
+def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=channels.read_public,
+              recipes=None, native_candidates=None):
     """Freeze public selections once. A native installer is never silently dropped."""
     selected = check_identity(selected)
     targets = set(targets)
     if not targets or targets - smoke_owner.RUNNERS.keys():
         raise ValueError('Every declared target needs a native runner.')
+    native_candidates = dict(native_candidates or {})
+    if set(native_candidates) - targets:
+        raise ValueError('Native candidates include an undeclared target.')
+    for target, cand in native_candidates.items():
+        validate_native_candidate(cand, target)
     listing = channels.catalog(snapshot['catalog'])
     if set(listing['channels']['recommended']) != targets:
         raise ValueError('Recommended must supply a qualified runtime for every declared target.')
@@ -247,6 +446,9 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=chann
             maximum = max(maximum, previous['sequence'])
     inputs = {}
     for target in sorted(targets):
+        if target in native_candidates:
+            inputs[target] = {'nativeCandidate': native_candidates[target]}
+            continue
         chosen = listing['channels']['recommended'][target]
         recipe = cache[_recipe_key(chosen, target)]
         if recipe.get('native') is not None:
@@ -270,15 +472,17 @@ def make_plan(selected, snapshot, targets, assets, *, sequences=None, read=chann
     if any(item['url'] != composition.RELEASE_URL + selected['tag'] + '/' + names[key]
            for key, item in application.items()):
         raise ValueError('Application assets belong to another release.')
+    policy = 'selected-native-candidates' if native_candidates else 'retain-compatible-recommended'
     return {'schemaVersion': 1, 'kind': 'hosted-application-delivery', **selected,
-            'runtimePolicy': 'retain-compatible-recommended', 'sequence': maximum + 1,
+            'runtimePolicy': policy, 'sequence': maximum + 1,
             'publishedSequences': sequences, 'catalogBefore': snapshot, 'application': application, 'targets': inputs}
 
 
 def validate_plan(plan, *, selected=None, targets=None):
     check_identity(plan)
+    policy = plan.get('runtimePolicy')
     if (plan.get('schemaVersion') != 1 or plan.get('kind') != 'hosted-application-delivery'
-            or plan.get('runtimePolicy') != 'retain-compatible-recommended'
+            or policy not in RUNTIME_POLICIES
             or type(plan.get('sequence')) is not int or plan['sequence'] < 1
             or not isinstance(plan.get('targets'), dict) or not plan['targets']
             or set(plan['targets']) - smoke_owner.RUNNERS.keys()):
@@ -294,12 +498,23 @@ def validate_plan(plan, *, selected=None, targets=None):
         raise ValueError('The delivery plan has no exact channel parent.')
     for item in plan['application'].values():
         composition.validate_artifact(item)
+    native_count = 0
     for target, row in plan['targets'].items():
-        recipe = composition.validate_recipe(row['origin']['recipe'], target=target)
-        composition.validate_artifact(row['origin']['artifact'])
-        if (recipe.get('native') is not None or recipe['sequence'] >= plan['sequence']
-                or not composition._sha(row.get('runtimeInputSha256'))):
-            raise ValueError('The retained runtime selection is invalid.')
+        if not isinstance(row, dict):
+            raise ValueError('Invalid target plan entry.')
+        if 'nativeCandidate' in row:
+            if policy != 'selected-native-candidates' or set(row) != {'nativeCandidate'}:
+                raise ValueError('Native candidate entry is only allowed under selected-native-candidates policy.')
+            validate_native_candidate(row['nativeCandidate'], target)
+            native_count += 1
+        else:
+            recipe = composition.validate_recipe(row['origin']['recipe'], target=target)
+            composition.validate_artifact(row['origin']['artifact'])
+            if (recipe.get('native') is not None or recipe['sequence'] >= plan['sequence']
+                    or not composition._sha(row.get('runtimeInputSha256'))):
+                raise ValueError('The retained runtime selection is invalid.')
+    if policy == 'selected-native-candidates' and native_count == 0:
+        raise ValueError('selected-native-candidates policy requires at least one bound native candidate.')
     return plan
 
 
@@ -309,7 +524,7 @@ def read_plan(item, *, selected=None, targets=None):
     return raw, validate_plan(channels.decode(raw, limit=MAX_PLAN_BYTES), selected=selected, targets=targets)
 
 
-def freeze_plan(selected, root, output):
+def freeze_plan(selected, root, output, *, native_candidates_text=''):
     from scripts.consumer_release_handoff import delivery_policy
     selected = check_identity(selected)
     if git_head(root) != selected['revision']:
@@ -317,9 +532,18 @@ def freeze_plan(selected, root, output):
     targets, independent = delivery_policy(root)
     if not independent:
         raise ValueError('This source has not selected independent application delivery.')
+    parsed_candidates = parse_native_candidates(native_candidates_text, targets=targets)
     assets = inventory(selected['tag'])
     if PLAN in assets:
         raw, value = read_plan(asset(assets[PLAN]), selected=selected, targets=targets)
+        if parsed_candidates:
+            existing_runs = {
+                t: (row['nativeCandidate']['repository'], row['nativeCandidate']['runId'])
+                for t, row in value['targets'].items() if 'nativeCandidate' in row
+            }
+            requested_runs = {t: (spec['repository'], spec['runId']) for t, spec in parsed_candidates.items()}
+            if existing_runs != requested_runs:
+                raise ValueError('An existing frozen plan has different native candidates; inspect it before resuming.')
     else:
         snapshot = catalog_snapshot()
         # Share exact immutable metadata only until this fresh plan is complete.
@@ -328,7 +552,9 @@ def freeze_plan(selected, root, output):
                    for entries in channels.catalog(snapshot['catalog'])['channels'].values()
                    for target, chosen in entries.items()}
         sequences = published_sequences(recipes=recipes)
-        value = make_plan(selected, snapshot, targets, assets, sequences=sequences, recipes=recipes)
+        resolved_candidates = resolve_native_candidates(parsed_candidates) if parsed_candidates else None
+        value = make_plan(selected, snapshot, targets, assets, sequences=sequences, recipes=recipes,
+                          native_candidates=resolved_candidates)
         value['preparedToolRevision'] = trusted_tools()
         raw = encoded(value)
         if len(raw) > MAX_PLAN_BYTES:
@@ -353,15 +579,22 @@ def freeze_plan(selected, root, output):
 
 def bound_recipe(plan, target, recipe):
     recipe = composition.validate_recipe(recipe, target=target)
+    target_plan = plan['targets'][target]
     if (any(recipe[key] != plan[key] for key in ('version', 'revision', 'sequence'))
             or recipe['application'] != plan['application']['application']
-            or recipe['runtime'] != plan['targets'][target]['origin']['recipe']['runtime']
             or recipe.get('native') is not None):
+        raise ValueError('Target recipe differs from the frozen application/runtime selection.')
+    if 'nativeCandidate' in target_plan:
+        url = recipe['runtime']['url']
+        prefix = composition.RELEASE_URL + plan['tag'] + '/amplifier-runtime-'
+        if not url.startswith(prefix) or not url.endswith(f'-{target}.zip'):
+            raise ValueError('Native candidate recipe must bind its published runtime asset on this release tag.')
+    elif recipe['runtime'] != target_plan['origin']['recipe']['runtime']:
         raise ValueError('Target recipe differs from the frozen application/runtime selection.')
     return recipe
 
 
-def deliver_target(plan, target, output, *, root=ROOT):
+def deliver_target(plan, target, output, *, root=ROOT, download_native=download_native_artifact):
     """Compose and publish without executing any downloaded application code."""
     from scripts import package_consumer_composition as producer
     from scripts.package_consumer_archive import seal_composed
@@ -372,13 +605,17 @@ def deliver_target(plan, target, output, *, root=ROOT):
         raise ValueError('Delivery needs the selected source on its exact native runner.')
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
+    target_plan = plan['targets'][target]
+    native_candidate = target_plan.get('nativeCandidate')
     result = {'schemaVersion': 1, 'kind': 'hosted-application-target', 'status': 'failed',
         'publisher': plan['publisher'], 'planSha256': digest(encoded(plan)),
         **{key: plan[key] for key in ('version', 'revision', 'sequence')}, 'target': target,
         'workflowRun': checks.positive_id(os.environ['GITHUB_RUN_ID']),
         'workflowAttempt': checks.positive_id(os.environ['GITHUB_RUN_ATTEMPT']),
         'toolRevision': os.environ['GITHUB_SHA'],
-        'phase': 'download', 'runtimeRebuilt': False}
+        'phase': 'download', 'runtimeRebuilt': native_candidate is not None}
+    if native_candidate is not None:
+        result['nativeCandidate'] = native_candidate
     began = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix='delivery-') as temporary:
@@ -386,17 +623,37 @@ def deliver_target(plan, target, output, *, root=ROOT):
             dist = temporary / 'dist'
             dist.mkdir()
             paths = {}
-            inputs = {**plan['application'], 'runtime': plan['targets'][target]['origin']['recipe']['runtime']}
-            for key, item in inputs.items():
-                paths[key] = dist / Path(urlsplit(item['url']).path).name
-                channels.fetch(item, paths[key])
+            native_dir = None
+            if native_candidate is not None:
+                for key, item in plan['application'].items():
+                    paths[key] = dist / Path(urlsplit(item['url']).path).name
+                    channels.fetch(item, paths[key])
+                native_dir = download_native(native_candidate, temporary / 'native')
+                comp_inputs = read_json(native_dir / 'composition/inputs.json')
+                runtime_meta = comp_inputs.get('runtime', {})
+                runtime_name = runtime_meta.get('name', '')
+                if not isinstance(runtime_name, str) or not re.fullmatch(
+                        rf'amplifier-runtime-[0-9]+\.[0-9]+\.[0-9]+-{re.escape(target)}\.zip', runtime_name):
+                    raise ValueError('Native candidate composition inputs do not name a valid runtime archive.')
+                source_runtime = native_dir / 'composition' / runtime_name
+                paths['runtime'] = dist / runtime_name
+                shutil.copyfile(source_runtime, paths['runtime'])
+                runtime_url = composition.RELEASE_URL + plan['tag'] + '/' + runtime_name
+                runtime_input_sha256 = runtime_meta.get('inputSha256')
+            else:
+                inputs = {**plan['application'], 'runtime': target_plan['origin']['recipe']['runtime']}
+                for key, item in inputs.items():
+                    paths[key] = dist / Path(urlsplit(item['url']).path).name
+                    channels.fetch(item, paths[key])
+                runtime_url = inputs['runtime']['url']
+                runtime_input_sha256 = target_plan['runtimeInputSha256']
             result['phase'] = 'compose'
             name = f'amplifier-unified-{plan["version"]}-{target}.manifest.json'
             try:
                 composed = producer.release(paths['application'], paths['runtime'], dist,
-                    application_url=inputs['application']['url'], runtime_url=inputs['runtime']['url'],
+                    application_url=plan['application']['application']['url'], runtime_url=runtime_url,
                     manifest_url=composition.RELEASE_URL + plan['tag'] + '/' + name,
-                    runtime_input_sha256=plan['targets'][target]['runtimeInputSha256'], sequence=plan['sequence'])
+                    runtime_input_sha256=runtime_input_sha256, sequence=plan['sequence'])
             except ValueError as error:
                 raise ValueError('The selected runtime cannot be reused. Qualify and publish a compatible runtime '
                                  'through the existing native producer before a new delivery plan.') from error
@@ -419,6 +676,7 @@ def deliver_target(plan, target, output, *, root=ROOT):
             result['phase'] = 'publish'
             published = publish_composition(root, REPOSITORY, plan['tag'], plan['revision'], dist,
                 owner=release, recipe_receipt=output / 'composition.json',
+                native_original=native_dir,
                 host_archive_receipt=output / 'archive.json', sealed_archive=archive)
             write(output / 'publication.json', published)
             result['recipe'] = {'url': composition.RELEASE_URL + plan['tag'] + '/' + recipe_path.name,
@@ -485,6 +743,8 @@ def target_results(plan, folder):
         if len(matches) != 1 or matches[0][0].get('status') != 'passed':
             raise ValueError('The latest target result is not one complete success: ' + target)
         row, path = matches[0]
+        if row.get('nativeCandidate') != plan['targets'][target].get('nativeCandidate'):
+            raise ValueError('Target native candidate evidence differs from the frozen plan: ' + target)
         recipe = bound_recipe(plan, target, read_json(path / 'recipe.json'))
         if digest((path / 'recipe.json').read_bytes()) != row['recipe']['sha256']:
             raise ValueError('Target recipe evidence changed.')
@@ -719,7 +979,10 @@ def main(argv=None):
                 if key in result:
                     output.write(key + '=' + result[key] + '\n')
     elif args.operation == 'plan':
-        result = freeze_plan(json.loads(os.environ['DELIVERY_IDENTITY']), args.source_root, args.output)
+        result = freeze_plan(
+            json.loads(os.environ['DELIVERY_IDENTITY']), args.source_root, args.output,
+            native_candidates_text=os.environ.get('DELIVERY_NATIVE_CANDIDATES', ''),
+        )
         with args.github_output.open('a') as output:
             output.write('matrix=' + json.dumps({'include': [{'target': target, 'runner': smoke_owner.RUNNERS[target]}
                 for target in sorted(result['targets'])]}, separators=(',', ':')) + '\n')
