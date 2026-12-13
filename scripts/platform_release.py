@@ -278,7 +278,7 @@ def _verify_runtime_origin(runtime, origin_recipe, *, version, target, confirmed
     # application/source, every runtime file and final native signing facts;
     # the new asset name does not claim a new native build or signing operation.
     with tempfile.TemporaryDirectory(prefix='composition-origin-') as temporary:
-        host = Path(temporary) / 'host'
+        host = Path(temporary).resolve() / 'host'
         composition.compose(paths['application'], paths['runtime'], paths['manifest'], host, recipe=origin)
         composition.verify_runtime(host, paths['application'], runtime,
             expected_manifest_sha256=origin['manifest']['sha256'], target=target)
@@ -355,13 +355,11 @@ def _composition_assets(dist, receipt, native_original, *, version, revision, ow
                 raise ValueError('Runtime differs from its final signed composition receipt')
         archive = original / 'archive' / f'amplifier-unified-{original_version}-{recipe["target"]}.zip'
         # Existing canonical readers verify the complete original and unchanged
-        # split, including native signatures in its final inventory. Nothing runs.
-        with tempfile.TemporaryDirectory(prefix='composition-original-') as temporary:
-            host = Path(temporary) / 'host'
-            composition.bundles.stage_archive(archive, host, expected_archive_sha256=candidate['sha256'],
-                expected_sha256=candidate['manifestSha256'], target=recipe['target'])
-            composition.verify_runtime(host, original_app, paths['runtime'],
-                expected_manifest_sha256=candidate['manifestSha256'], target=recipe['target'])
+        # split directly from their ZIPs, including native signatures in its
+        # final inventory. Nothing runs and no temp disk unpack is needed.
+        composition.verify_runtime_archive(archive, original_app, paths['runtime'],
+            expected_archive_sha256=candidate['sha256'],
+            expected_manifest_sha256=candidate['manifestSha256'], target=recipe['target'])
     return recipe_path, recipe, paths, tags
 
 

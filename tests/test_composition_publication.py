@@ -837,3 +837,11 @@ def test_cli_selects_public_runtime_origin_instead_of_native_original(monkeypatc
     with pytest.raises(SystemExit) as refusal:
         release.main()
     assert refusal.value.code == 2 and len(calls) == 1
+
+
+def test_new_native_runtime_publication_verifies_complete_archive_in_memory(publication, monkeypatch):
+    from amplifier_web import consumer_bundles as bundles
+    monkeypatch.setattr(bundles, 'stage_archive',
+                        lambda *args, **kwargs: pytest.fail('publish_composition should verify archives in memory'))
+    result = publish(publication)
+    assert result['published'] is True and publication.recipe_path.name in result['uploaded']

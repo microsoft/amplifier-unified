@@ -670,10 +670,8 @@ def write_manifest(application_archive, runtime_archive, output, *, expected_run
     return value
 
 
-def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, target):
-    """Derive the exact reusable inventory from the final complete host."""
-    host = Path(host)
-    original = bundles.validate_bundle(host, expected_sha256=expected_manifest_sha256, target=target)
+def _runtime_from_manifest(original, read_member, application_archive, *, target):
+    """Derive the exact reusable inventory from an already verified complete host."""
     package, application = _application_archive(application_archive)
     with package:
         if (original["version"] != application["version"] or original["source"] != application["revision"]):
@@ -684,7 +682,7 @@ def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, t
         files = {row["path"]: row for row in original["files"]}
         if record_name not in files:
             raise ValueError("Native host has no application installation RECORD")
-        removed = _record_paths((host / record_name).read_bytes(), prefix)
+        removed = _record_paths(read_member(record_name), prefix)
         if not removed or not removed <= files.keys():
             raise ValueError("Application RECORD does not match the native host inventory")
         if any(name.startswith(prefix + "/" + metadata_root + "/") and name not in removed for name in files):
@@ -697,10 +695,10 @@ def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, t
         reverse_application_dependency = False
         for name in files:
             if name.endswith(".dist-info/RECORD") and name != record_name and name.startswith(prefix + "/"):
-                if removed & _record_paths((host / name).read_bytes(), prefix):
+                if removed & _record_paths(read_member(name), prefix):
                     raise ValueError("Application and runtime distributions share an installed file")
             if name.endswith(".dist-info/METADATA") and name not in removed and name.startswith(prefix + "/"):
-                metadata = BytesParser().parsebytes((host / name).read_bytes())
+                metadata = BytesParser().parsebytes(read_member(name))
                 # Bootstrap does not resolve dependencies. A reverse dependency
                 # retains its already-qualified exact application version.
                 # Match the entire normalized distribution name: the separate
@@ -724,15 +722,15 @@ def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, t
     return result
 
 
-def verify_runtime(host, application_archive, runtime_archive, *, expected_manifest_sha256, target):
-    """Verify an existing split against final signed bytes, without rebuilding it.
+def _runtime_from_host(host, application_archive, *, expected_manifest_sha256, target):
+    """Derive the exact reusable inventory from an unpacked complete host."""
+    host = Path(host)
+    original = bundles.validate_bundle(host, expected_sha256=expected_manifest_sha256, target=target)
+    return _runtime_from_manifest(original, lambda name: (host / name).read_bytes(),
+                                  application_archive, target=target)
 
-    Signing/notary owners call this after their last operation. The same
-    extraction rules as package_runtime bind every retained file and signing
-    fact to the full host; streaming the ZIP avoids another large stage.
-    """
-    expected = _runtime_from_host(host, application_archive,
-                                  expected_manifest_sha256=expected_manifest_sha256, target=target)
+
+def _verify_runtime_split(expected, runtime_archive):
     runtime_archive = Path(runtime_archive)
     bundles._regular(runtime_archive)
     raw, value = _read_runtime_manifest(runtime_archive)
@@ -757,15 +755,42 @@ def verify_runtime(host, application_archive, runtime_archive, *, expected_manif
     return value
 
 
+def verify_runtime(host, application_archive, runtime_archive, *, expected_manifest_sha256, target):
+    """Verify an existing split against final signed bytes, without rebuilding it.
+
+    Signing/notary owners call this after their last operation. The same
+    extraction rules as package_runtime bind every retained file and signing
+    fact to the full host; streaming the ZIP avoids another large stage.
+    """
+    expected = _runtime_from_host(host, application_archive,
+                                  expected_manifest_sha256=expected_manifest_sha256, target=target)
+    return _verify_runtime_split(expected, runtime_archive)
+
+
+def verify_runtime_archive(host_archive, application_archive, runtime_archive, *,
+                           expected_archive_sha256, expected_manifest_sha256, target):
+    """Verify an existing split directly against its sealed complete-host ZIP.
+
+    Streaming both ZIPs keeps the exact member-hash, mode and inventory checks
+    of stage_archive + verify_runtime without unpacking thousands of files or
+    failing on case-insensitive filesystems (e.g. Linux terminfo on macOS).
+    """
+    original = bundles.validate_archive(
+        host_archive, expected_archive_sha256=expected_archive_sha256,
+        expected_sha256=expected_manifest_sha256, target=target)
+    with zipfile.ZipFile(host_archive) as host_zip:
+        expected = _runtime_from_manifest(original, host_zip.read, application_archive, target=target)
+    return _verify_runtime_split(expected, runtime_archive)
+
+
 def package_runtime(host, application_archive, output, *, expected_manifest_sha256, target):
     """Split an already qualified native host; never modify its signed bytes."""
     host, output = Path(host), Path(output)
     result = _runtime_from_host(host, application_archive,
                                 expected_manifest_sha256=expected_manifest_sha256, target=target)
     _write_zip(output, {row["path"]: host / row["path"] for row in result["files"]}, bundles.MANIFEST, result)
-    # Reuse the normal safe archive reader and its full byte/mode checks. This
-    # checks copied bytes, not merely the earlier source inventory.
-    with tempfile.TemporaryDirectory(prefix=".runtime-check-", dir=output.parent) as temporary:
-        bundles.stage_archive(output, Path(temporary) / "payload", expected_archive_sha256=bundles._digest(output),
-                              expected_sha256=hashlib.sha256(_json(result)).hexdigest(), target=target)
+    # Reuse the normal safe archive reader and its full byte/mode checks without
+    # unpacking the copied archive a second time onto temp disk.
+    bundles.validate_archive(output, expected_archive_sha256=bundles._digest(output),
+                             expected_sha256=hashlib.sha256(_json(result)).hexdigest(), target=target)
     return result

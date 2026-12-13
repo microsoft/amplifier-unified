@@ -285,6 +285,68 @@ def test_final_runtime_verification_checks_actual_archived_members(tmp_path, cha
             expected_manifest_sha256=bundles.manifest_digest(host), target="darwin-aarch64")
 
 
+def test_verify_runtime_archive_checks_linux_case_distinct_members_without_extracting(tmp_path, monkeypatch):
+    app, runtime, _, _, host, original = selected(tmp_path, target="linux-x86_64")
+    # Add case-distinct Linux terminfo entries (e.g. 2621a vs 2621A) directly inside
+    # the sealed ZIPs so verification works even on case-insensitive macOS APFS.
+    extra = {
+        "python/share/terminfo/2/2621a": b"lower-terminfo",
+        "python/share/terminfo/2/2621A": b"upper-terminfo",
+    }
+    host_manifest = copy.deepcopy(original)
+    for rel, body in extra.items():
+        host_manifest["files"].append(composition._facts(rel, body, 0o644))
+    host_manifest["files"].sort(key=lambda row: row["path"])
+    host_manifest_raw = composition._json(host_manifest)
+    host_manifest_sha = hashlib.sha256(host_manifest_raw).hexdigest()
+
+    host_archive = tmp_path / "complete-host-linux.zip"
+    with zipfile.ZipFile(host_archive, "x") as zf:
+        for row in host_manifest["files"]:
+            body = extra[row["path"]] if row["path"] in extra else (host / row["path"]).read_bytes()
+            info = zipfile.ZipInfo(row["path"], date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = (stat.S_IFREG | row["mode"]) << 16
+            zf.writestr(info, body)
+        info = zipfile.ZipInfo(bundles.MANIFEST, date_time=(1980, 1, 1, 0, 0, 0))
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        zf.writestr(info, host_manifest_raw)
+
+    # Rebuild runtime ZIP with the same two extra terminfo entries.
+    _, rt_manifest = composition._read_runtime_manifest(runtime)
+    rt_manifest["files"].extend(composition._facts(rel, body, 0o644) for rel, body in extra.items())
+    rt_manifest["files"].sort(key=lambda row: row["path"])
+    rt_manifest["composition"]["inputSha256"] = composition.runtime_input_digest(
+        rt_manifest, rt_manifest["composition"]["applicationContract"],
+        application_version=rt_manifest["composition"]["applicationVersion"])
+    rt_manifest_raw = composition._json(rt_manifest)
+    rt_archive = tmp_path / "runtime-linux.zip"
+    with zipfile.ZipFile(rt_archive, "x") as zf:
+        for row in rt_manifest["files"]:
+            body = extra[row["path"]] if row["path"] in extra else (host / row["path"]).read_bytes()
+            info = zipfile.ZipInfo(row["path"], date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = (stat.S_IFREG | row["mode"]) << 16
+            zf.writestr(info, body)
+        info = zipfile.ZipInfo(bundles.MANIFEST, date_time=(1980, 1, 1, 0, 0, 0))
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        zf.writestr(info, rt_manifest_raw)
+
+    monkeypatch.setattr(bundles, "stage_archive", lambda *a, **k: pytest.fail("must verify in memory"))
+    verified = composition.verify_runtime_archive(
+        host_archive, app, rt_archive,
+        expected_archive_sha256=bundles._digest(host_archive),
+        expected_manifest_sha256=host_manifest_sha,
+        target="linux-x86_64",
+    )
+    assert verified == rt_manifest
+    with pytest.raises(ValueError, match="archive differs"):
+        composition.verify_runtime_archive(
+            host_archive, app, rt_archive,
+            expected_archive_sha256="0" * 64,
+            expected_manifest_sha256=host_manifest_sha,
+            target="linux-x86_64",
+        )
+
+
 def test_new_app_reuses_old_runtime_without_changing_its_files_or_signatures(tmp_path):
     old_app, runtime, _, _, host, original = selected(tmp_path, target="darwin-aarch64")
     native_before = runtime.read_bytes()
