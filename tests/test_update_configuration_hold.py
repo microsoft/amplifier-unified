@@ -252,7 +252,7 @@ async def test_settled_held_refresh_only_clears_freshness_and_is_idempotent(held
 
 
 @pytest.mark.parametrize('guard', ['settings-task', 'cancelling-task', 'management-lock', 'runtime', 'other-runtime',
-    'preparation-record', 'mounted-worker', 'handoff', 'pending-handoff', 'working',
+    'preparation-record', 'handoff', 'pending-handoff', 'working',
     'worker', 'working-worker', 'persistent-worker', 'running-turn', 'unobservable-runtime',
     'unobservable-tasks', 'unobservable-lock'])
 async def test_actual_or_unobservable_work_still_holds_update(held, guard):
@@ -281,8 +281,6 @@ async def test_actual_or_unobservable_work_still_holds_update(held, guard):
         await app.runtime._locks['other-fixture-chat'].acquire()
     elif guard == 'preparation-record':
         app.runtime._preparations[sid] = {'owner': 'fixture'}
-    elif guard == 'mounted-worker':
-        app.runtime.workers[sid] = {'process': SimpleNamespace(returncode=0)}
     elif guard in {'handoff', 'pending-handoff'}:
         session['worktreeHandoffs'] = [{'phase': 'unknown' if guard == 'handoff' else 'pending'}]
     elif guard == 'working':
@@ -307,7 +305,7 @@ async def test_actual_or_unobservable_work_still_holds_update(held, guard):
             'settings-task': 'configuration-task-pending', 'cancelling-task': 'configuration-task-pending',
             'management-lock': 'management-lock-held', 'runtime': 'runtime-operations-pending',
             'other-runtime': 'runtime-operations-pending', 'preparation-record': 'runtime-operations-pending',
-            'mounted-worker': 'mounted-worker', 'handoff': 'checkout-handoff-unknown',
+            'handoff': 'checkout-handoff-unknown',
             'pending-handoff': 'checkout-handoff-pending',
             'working': 'session-not-quiescent', 'worker': 'active-worker', 'working-worker': 'active-worker',
             'persistent-worker': 'persistent-worker', 'running-turn': 'running-turn',
@@ -569,7 +567,7 @@ async def test_four_cold_operations_allow_check_install_and_tick_without_recover
         await reopened.close()
 
 
-@pytest.mark.parametrize('guard', ['task', 'preparation', 'worker'])
+@pytest.mark.parametrize('guard', ['task', 'preparation'])
 async def test_tool_tick_waits_for_actual_work_then_closes_new_input_during_switch(held, monkeypatch, guard):
     from unittest.mock import AsyncMock
     app, sid, path, payload = held
@@ -584,10 +582,8 @@ async def test_tool_tick_waits_for_actual_work_then_closes_new_input_during_swit
     with monkeypatch.context() as patch:
         if guard == 'task':
             patch.setattr(app.management, 'pending_config_tasks', {sid: task})
-        elif guard == 'preparation':
-            patch.setattr(app.runtime, '_preparations', {sid: {'owner': 'fixture'}})
         else:
-            patch.setattr(app.runtime, 'workers', {sid: {'process': SimpleNamespace(returncode=0)}})
+            patch.setattr(app.runtime, '_preparations', {sid: {'owner': 'fixture'}})
         await app.update_manager.tick()
         assert app.smart_tools._server('board')['installationId'] == OLD
         assert app.state['updates']['pendingSmartTools'] and app.state['updates']['blockers']

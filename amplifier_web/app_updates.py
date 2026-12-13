@@ -1,7 +1,6 @@
 """Public GitHub release channel; candidate tool installation is isolated."""
 import asyncio
 import copy
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -790,13 +789,6 @@ async def _stage_consumer(manager, release, extras):
 
 
 async def _publish_staged(manager, release):
-    # Historical unknown outcomes are not evidence of running work. Observe
-    # their current owners before the first prepared-state publication; final
-    # activation still rechecks and retains native ownership through replacement.
-    operations = getattr(manager.service, 'operations', None)
-    if operations is not None:
-        async with manager.service.lock:
-            operations.reconcile_app_dependencies()
     from .update_health import PREPARED_WAITING
     await manager.publish(phase='app-staged', pendingApp=release, detail=PREPARED_WAITING)
 
@@ -830,12 +822,11 @@ async def _activate_serialized(manager, *, force=None):
                 return
             selected = pending.get('featureSelection')
             try:
-                with ExitStack() as holds:
-                    try:
-                        await _activate(manager, force=force, holds=holds)
-                    finally:
-                        # Before the handlers below wait for anything.
-                        revoked = _end_replacement(manager)
+                try:
+                    await _activate(manager, force=force)
+                finally:
+                    # Before the handlers below wait for anything.
+                    revoked = _end_replacement(manager)
             except Exception as error:
                 from .update_restart import RestartRejected
                 if isinstance(error, RestartRejected):
@@ -960,7 +951,7 @@ async def installed_target():
         pass
     return uv,str(public_launcher),python,previous
 
-async def _activate(manager, *, force=None, holds=None):
+async def _activate(manager, *, force=None):
     review_mode.require_public_host(__version__)
     release=manager.service.state['updates'].get('pendingApp')
     if not release:return
@@ -1081,8 +1072,6 @@ async def _activate(manager, *, force=None, holds=None):
         from .update_drain import prepare
         if not await prepare(manager, release):
             return
-        from .update_blockers import operation_holds
-        held_configuration = operation_holds(manager.service)
     manager.diagnostics.begin('application',revision,validated.get('attemptId') or release.get('attemptId'),
                               application_extras=validated.get('extras'))
     uv,executable,installed_python,previous=await manager.diagnostics.run('target-discovery',installed_target)
@@ -1178,16 +1167,6 @@ async def _activate(manager, *, force=None, holds=None):
         if state.get('pendingApp') != release or state.get('applicationIntent') != intent:
             return  # External validation did not qualify a replacement target/intent.
         _require_channel(manager, release)
-        if force is None:
-            from .update_blockers import retain_operation_holds
-            try:
-                retain_operation_holds(manager.service, held_configuration, holds)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-                state['error'] = ('Automatic restart is paused because Amplifier cannot confirm earlier work has finished. '
-                                  'The current app is kept.')
-                manager._derive_state()
-                manager.service._publish_changes(globals={'updates'})
-                return  # No recovery, interruption, candidate discard or effect.
         if selected:
             # Candidate and target probes await external processes. Recheck the
             # serving baseline after those waits, at final activation admission.

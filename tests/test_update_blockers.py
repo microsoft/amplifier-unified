@@ -30,8 +30,7 @@ def test_operation_warning_links_independent_fork_or_delegated_parent(classifica
             {'id': 'parent', 'title': 'Completed parent', 'status': 'idle'},
             {'id': 'fork', 'title': 'Independent fork', 'parentId': 'parent',
              'status': 'idle', **classification}]},
-        operations=SimpleNamespace(active_session_ids=lambda: {'fork'},
-                                   native_blocked_session_ids=lambda: set()))
+        operations=SimpleNamespace(active_session_ids=lambda: {'fork'}))
     rows = blockers(service)
     assert rows == [{'kind': 'operation', 'label': 'Background command or computation has not finished',
                      'sessionId': target,
@@ -448,3 +447,13 @@ def test_update_metadata_then_changed_save_keeps_paged_history(cold_execution, m
         assert read_bytes < 32 * 1024
         assert not resident
     assert measurements[0][0] == measurements[1][0]
+
+
+def test_warm_idle_worker_under_saved_configuration_hold_does_not_block_update():
+    from amplifier_web.update_blockers import assess
+    service = legacy_service()
+    service.runtime.workers['old-chat'] = {'process': SimpleNamespace(returncode=None)}
+    observed = assess(service, session_id='old-chat')
+    assert observed['blockers'] == []
+    assert observed['selectedHold']['quiescent'] is True
+    assert observed['selectedHold']['reasonCode'] == 'idle-configuration-hold'
