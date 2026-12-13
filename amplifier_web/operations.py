@@ -7,7 +7,6 @@ import copy
 import hashlib
 import json
 import time
-from contextlib import ExitStack
 
 from amplifier_operations import OperationJournal
 from amplifier_operations.journal import ACTIVE, SETTLED
@@ -92,107 +91,15 @@ class Operations:
         self.changed = asyncio.Event()
         self.closed = False
         self.pending = {}
-        # History supplies native identity hints, never present activity. Only
-        # this host's observations and actual ownership checks can delay updates.
+        # Track only currently active operations observed by this host.
+        # Historical outcome_unknown receipts stay in SQLite and never block updates.
         self._activity = {}
-        # One exact observation owns both its uncertainty and native hint.
-        # A later terminal result must release both, even with a warm worker.
-        self._unobserved = {}
-        self._native_blockers = set()
-        self._restore_native_hints()
         self.adapters = {}
 
     def active_session_ids(self):
-        """Only current observations, equally for app and component updates."""
-        return ({row['sessionId'] for row in self._activity.values()
-                 if row['current'] and not self._released(row)}
-                | {row['sessionId'] for row in self.pending.values() if row['current']}
-                | {key[0] for key, current in self._unobserved.items() if current})
-
-    def _current_dependency(self, sid):
-        runtime = getattr(self.service, 'runtime', None)
-        workers = getattr(runtime, 'workers', None)
-        preparations = getattr(runtime, '_preparations', None)
-        return (not isinstance(workers, dict) or not isinstance(preparations, dict)
-                or not callable(getattr(runtime, 'stopped_boundary', None))
-                or sid in workers or sid in preparations
-                or any(row['current'] and row['sessionId'] == sid for row in self.pending.values())
-                or any(key[0] == sid and current for key, current in self._unobserved.items()))
-
-    def native_dependency_holds(self):
-        """Exact old native IDs to check, not a claim that work is still running."""
-        result = {}
-        for (sid, _), row in self._activity.items():
-            if not self._released(row) and (not row['current'] or
-                    row['state'] == 'outcome_unknown' and row.get('controlAvailable') is False):
-                result.setdefault(sid, set()).add(row['runtimeSessionId'])
-        for key in self._unobserved:
-            result.setdefault(key[0], set()).add(key[3])
-        current = self.active_session_ids()
-        for sid in tuple(result):
-            if sid in current or self._current_dependency(sid):
-                continue
-            try:
-                self.service._session(sid, hydrate=False)
-            except AppError as error:
-                if error.status == 404:
-                    # A retained command does not resurrect a removed chat.
-                    # Current observers and runtime owners still block above.
-                    result.pop(sid)
-        return {sid: sorted(natives) for sid, natives in result.items()}
-
-    def native_blocked_session_ids(self):
-        """The last actual ownership refusals, without journal reads in display."""
-        # A withdrawn app replacement no longer depends on this sample. A new
-        # stage samples again, and actual activation always takes the locks.
-        return self._native_blockers.copy() if self.service.state.get('updates', {}).get('pendingApp') else set()
-
-    def reconcile_app_dependencies(self):
-        """Observe current native writers, never settle historical command effects.
-
-        Called under the service lock before staging or app replacement. The
-        retained outcome does not decide whether a writer is still present.
-        Current observers and original/current native ownership do; that ownership
-        is reacquired at final activation across asynchronous candidate checks.
-        """
-        candidates = self.native_dependency_holds()
-        current_unknown = {}
-        for row in self._activity.values():
-            if (row['current'] and row['state'] == 'outcome_unknown'
-                    and row.get('controlAvailable') is False):
-                current_unknown.setdefault(row['sessionId'], []).append(row)
-        self._native_blockers.intersection_update(candidates)
-        # Only an observed current refusal is a blocker. Final admission checks
-        # every retained identity again while it holds the mutation lock.
-        for sid, natives in list(candidates.items())[:128]:
-            if self._current_dependency(sid):
-                self._native_blockers.add(sid)
-                continue
-            try:
-                session = self.service._session(sid, hydrate=False)
-                if session['id'] != sid:
-                    continue
-                # Child runtime identities come from the authenticated bridge,
-                # not tool metadata. Observe both those and today's native ID.
-                native_ids = set(natives)
-                native_ids.add(session.get('runtimeSessionId') or session.get('nativeIdentity') or sid)
-                if len(native_ids) > 128:
-                    raise ValueError('Native ownership check exceeds its bound')
-                from .session_files import validate_id
-                for native_id in native_ids:
-                    validate_id(native_id)
-                with ExitStack() as holds:
-                    for native_id in sorted(native_ids):
-                        holds.enter_context(self.service.runtime.stopped_boundary(
-                            {**session, 'runtimeSessionId': native_id}, retained_workspace=True))
-                    # A lost observer can remain in this host's projection
-                    # after its process ended. Actual absence ends only that
-                    # current dependency, never its historical outcome.
-                    for row in current_unknown.get(sid, ()):
-                        row['current'] = False
-                self._native_blockers.discard(sid)
-            except (AppError, OSError, ValueError, KeyError, TypeError, RuntimeError):
-                self._native_blockers.add(sid)
+        """Only currently active operations observed by this host."""
+        return ({row['sessionId'] for row in self._activity.values() if row['state'] in ACTIVE}
+                | {row['sessionId'] for row in self.pending.values() if row['current']})
 
     @staticmethod
     def _released(value):
@@ -203,52 +110,10 @@ class Operations:
                 'runtimeOwnerId': value['hostRuntimeOwnerId'], 'kind': 'windows-job-settled'})
 
     @staticmethod
-    def _activity_row(value, *, current=True):
-        return {'current': current, **{name: value.get(name) for name in (
+    def _activity_row(value):
+        return {name: value.get(name) for name in (
             'sessionId', 'id', 'runtimeSessionId', 'revision', 'state', 'hostRuntimeOwnerId', 'hostLifecycleRelease',
-            'controlAvailable', 'ownerId', 'producer', 'kind')}}
-
-    @staticmethod
-    def _observation_key(value):
-        return tuple(value.get(name) if isinstance(value.get(name), str) else None for name in (
-            'sessionId', 'id', 'hostRuntimeOwnerId', 'runtimeSessionId', 'ownerId', 'producer', 'kind'))
-
-    def _restore_native_hints(self, session_id=None, runtime_owner_id=None):
-        """Keep original child IDs without resurrecting historical activity."""
-        with self.journal.lock:
-            previous = self._activity
-            if session_id is not None:
-                self._activity = {key: row for key, row in self._activity.items() if key[0] != session_id}
-            rows = self.journal.db.execute(
-                "SELECT id, session_id, json_extract(value,'$.revision'), json_extract(value,'$.state'), "
-                "json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.hostLifecycleRelease'), "
-                "json_extract(value,'$.controlAvailable'), "
-                "json_extract(value,'$.runtimeSessionId') "
-                "FROM operations WHERE json_extract(value,'$.state') NOT IN ('completed','failed','cancelled')"
-                + (' AND session_id=?' if session_id is not None else ''),
-                (session_id,) if session_id is not None else ())
-            while page := rows.fetchmany(128):
-                for identity, sid, revision, state, owner, release, controls, native in page:
-                    value = {'sessionId': sid, 'runtimeSessionId': native, 'revision': revision, 'state': state,
-                             'hostRuntimeOwnerId': owner,
-                             'hostLifecycleRelease': json.loads(release) if release else None,
-                             'controlAvailable': bool(controls) if controls is not None else None,
-                             'current': bool(runtime_owner_id and owner != runtime_owner_id
-                                             and previous.get((sid, identity), {}).get('current'))}
-                    if not self._released(value):
-                        self._activity[(sid, identity)] = value
-            if session_id is not None:
-                # Earlier callbacks may still hold an old running revision.
-                # Keep the actual terminal revision until those callbacks end.
-                for observation in self.pending.values():
-                    if observation['current'] and observation['sessionId'] == session_id:
-                        found = self.journal.db.execute(
-                            "SELECT value FROM operations WHERE session_id=? AND id=?",
-                            (session_id, observation['id'])).fetchone()
-                        if found:
-                            value = json.loads(found[0])
-                            self._activity[(session_id, value['id'])] = self._activity_row(
-                                value, current=not observation['ended'])
+            'controlAvailable', 'ownerId', 'producer', 'kind')}
 
     def _wake_update(self):
         manager = getattr(self.service, 'update_manager', None)
@@ -293,26 +158,13 @@ class Operations:
         identity = event.get('operationId')
         observation = {'sessionId': session_id, 'id': identity if isinstance(identity, str) else None,
                        'runtimeOwnerId': runtime_owner_id, 'current': True, 'ended': False}
-        binding = self._observation_key({**observation, 'hostRuntimeOwnerId': runtime_owner_id,
-            'runtimeSessionId': runtime_session_id, 'ownerId': event.get('ownerId'),
-            'producer': event.get('source'), 'kind': event.get('kind')})
         def ingest():
-            # Only proved containment release invalidates a queued observer.
-            # Root exit alone must retain an unknown receipt even if its first
-            # observer was still waiting for the journal lock.
             with self.journal.lock:
                 if not observation['current']:
                     raise ValueError('The operation runtime ended before observation')
                 prior = self.journal.db.execute(
-                    "SELECT json_extract(value,'$.hostRuntimeOwnerId'), json_extract(value,'$.state'), "
-                    "session_id, id, json_extract(value,'$.runtimeSessionId'), json_extract(value,'$.ownerId'), "
-                    "json_extract(value,'$.producer'), json_extract(value,'$.kind') FROM operations WHERE id=?",
+                    "SELECT json_extract(value,'$.hostRuntimeOwnerId') FROM operations WHERE id=?",
                     (event.get('operationId'),)).fetchone()
-                # A rejected delayed/duplicate event cannot resurrect the same
-                # finished operation. Read only this record's fixed metadata,
-                # in the journal's existing lock, never output or event history.
-                observation['released'] = bool(prior and prior[1] in SETTLED
-                    and (prior[2], prior[3], prior[0], *prior[4:]) == binding)
                 if prior and prior[0] and prior[0] != runtime_owner_id:
                     raise ValueError('Operation observation runtime owner changed')
                 value, changed = self.journal.ingest(session_id, runtime_session_id, event, **retention)
@@ -320,8 +172,6 @@ class Operations:
                 ended = observation['ended'] and value['state'] in ACTIVE
                 if bind or ended:
                     with self.journal.db:
-                        # Host bridge identity, never event/metadata supplied by
-                        # the tool. Older unbound evidence stays unbound.
                         if bind:
                             value['hostRuntimeOwnerId'] = runtime_owner_id
                         if ended:
@@ -340,33 +190,21 @@ class Operations:
 
         def settled(done):
             self.pending.pop(done, None)
-            # A timed-out producer may have stopped awaiting this shielded write.
-            # Retrieve its exception without logging command output or secrets.
             failed = done.cancelled() or done.exception() is not None
             key = (session_id, observation['id'])
-            if observation['current']:
-                if failed:
-                    # Keep genuinely missing observations. A newer terminal
-                    # result releases an older failure, in either callback order.
-                    previous = self._activity.get(key)
-                    completed = (previous is not None and self._released(previous)
-                                 and self._observation_key(previous) == binding)
-                    if not observation.get('released') and not completed:
-                        self._unobserved[binding] = not observation['ended']
-                else:
-                    value, _ = done.result()
-                    key = (session_id, value['id'])
-                    previous = self._activity.get(key)
-                    if previous is None or previous['revision'] < value['revision']:
-                        self._activity[key] = self._activity_row(value, current=not observation['ended'])
-                    if self._released(self._activity[key]):
-                        self._unobserved.pop(self._observation_key(self._activity[key]), None)
-                # Keep a terminal revision only while an earlier observer
-                # can still return. A late failed callback also ends this hold.
-                if (key in self._activity and self._released(self._activity[key]) and not any(
-                        row['current'] and (row['sessionId'], row['id']) == key
-                        for row in self.pending.values())):
-                    self._activity.pop(key)
+            if observation['current'] and not failed:
+                value, _ = done.result()
+                key = (session_id, value['id'])
+                previous = self._activity.get(key)
+                if previous is None or previous['revision'] < value['revision']:
+                    row = self._activity_row(value)
+                    if observation['ended'] and row['state'] in ACTIVE:
+                        row['state'] = 'outcome_unknown'
+                    self._activity[key] = row
+            if (key in self._activity and self._activity[key]['state'] not in ACTIVE and not any(
+                    row['current'] and (row['sessionId'], row['id']) == key
+                    for row in self.pending.values())):
+                self._activity.pop(key)
             if failed or event.get('phase') != 'output':
                 self._wake_update()
             self.notify()
@@ -784,12 +622,18 @@ class Operations:
                                 value['revision'] += 1
                                 self.journal._save(value)
                             after = identity
-            # The old observer no longer keeps this host busy. Its uncertain
-            # effects stay in history; native ownership is checked separately.
-            for key in self._unobserved:
-                if key[0] == session_id and (runtime_owner_id is None or key[2] == runtime_owner_id):
-                    self._unobserved[key] = False
-            self._restore_native_hints(session_id, runtime_owner_id)
+            # The ended observer no longer blocks updates; its outcome_unknown
+            # receipt stays in SQLite history. Keep any terminal revision in
+            # _activity only while an earlier in-flight observer for that key
+            # is still pending so a stale start callback cannot revive it.
+            in_flight = {(row['sessionId'], row['id']) for row in self.pending.values() if row['current']}
+            for key in list(self._activity):
+                row = self._activity[key]
+                if key[0] == session_id and (runtime_owner_id is None or row.get('hostRuntimeOwnerId') == runtime_owner_id):
+                    if key in in_flight:
+                        row['state'] = 'outcome_unknown'
+                    else:
+                        self._activity.pop(key, None)
         self._wake_update()
         self.notify()
 

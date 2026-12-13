@@ -11,60 +11,11 @@ def _hold(reason, label, scope='session', *, quiescent=False):
     return {'quiescent': quiescent, 'reasonCode': reason, 'label': label, 'scope': scope}
 
 
-def _hold_binding(session):
-    """Small in-memory binding across validation awaits, never recovery proof.
-
-    App replacement does not consume the operation's outcome. Do not read its
-    request, payload, saved plan, native receipts or history here.
-    """
-    pending = session.get('pendingConfiguration') or {}
-    return {
-        'operationId': pending.get('operationId'), 'revision': pending.get('revision'),
-        'fence': session.get('configurationOperationFence'),
-        'refresh': {key: session.get('configurationRefresh', {}).get(key) for key in ('phase', 'revision')},
-        'nativeSessionId': session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'],
-        **{key: session.get(key) for key in (
-            'workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision',
-            'configurationPendingRevision')},
-    }
-
-
-def operation_holds(service):
-    """Capture held owners, not a second account of their historical effects."""
-    holds = {row['id']: _hold_binding(row) for row in service.state.get('sessions', [])
-             if _configuration_owner(row)}
-    operations = getattr(service, 'operations', None)
-    if operations is not None:
-        for sid, natives in operations.native_dependency_holds().items():
-            holds.setdefault(sid, _hold_binding(service._session(sid, hydrate=False)))
-            holds[sid]['operationNativeIds'] = natives
-    return holds
-
-
 def _configuration_owner(session):
     """Saved adoption and unresolved operations need writer exclusion, not recovery."""
     return bool(session.get('configurationBusy') or session.get('configurationPending')
         or session.get('configurationOperationFence')
         or session.get('pendingConfiguration', {}).get('phase') in {'queued', 'applying', 'error'})
-
-
-def retain_operation_holds(service, expected, stack):
-    """Under final activation lock, keep absent native writers absent until handoff."""
-    if operation_holds(service) != expected:
-        raise ValueError('The held configuration changed during activation.')
-    held = set()
-    for sid, binding in expected.items():
-        session = service._session(sid, hydrate=False)
-        natives = {binding['nativeSessionId']}
-        natives.update(binding.get('operationNativeIds', ()))
-        for native in sorted(natives):
-            key = (session['workspace'], native)
-            if key not in held:
-                options = {'retained_workspace': True} if binding.get('operationNativeIds') else {}
-                stack.enter_context(service.runtime.stopped_boundary(
-                    {**session, 'runtimeSessionId': native}, **options))
-                held.add(key)
-    # No yield occurred: the service lock still owns these same bindings.
 
 
 def _configuration_activity(service, runtime_observation):
@@ -117,8 +68,6 @@ def _settings_hold(service, session, *, activity=None):
         return work
     if activity:
         return activity
-    if session['id'] in service.runtime.workers:
-        return _hold('mounted-worker', 'Conversation runtime has not settled')
     return _hold('idle-configuration-hold',
                  'Configuration recovery remains held; no configuration work is executing', quiescent=True)
 
@@ -219,8 +168,6 @@ def assess(service, *, session_id=None):
     if operation_owner is not None:
         for sid in sorted(operation_owner.active_session_ids()):
             add('operation', 'Background command or computation has not finished', sid)
-        for sid in sorted(operation_owner.native_blocked_session_ids()):
-            add('runtime-owner', 'Waiting for access to this conversation', sid)
     activity = _configuration_activity(service, runtime_observation) if any(
         _configuration_owner(row) for row in sessions.values()) else None
     operations = [op for op in state.get('smartTools', {}).get('operations', []) if op.get('status') in {'queued', 'running'}]

@@ -99,7 +99,7 @@ async def test_recovery_first_failure_and_saved_availability(terminal, monkeypat
 
 
 @pytest.mark.parametrize('fault,code', [
-    ('freshness', None), ('refresh', None), ('worker', 'mounted-worker'),
+    ('freshness', None), ('refresh', None), ('worker', None),
     ('unknown', None), ('binding', None), ('attempts', None)])
 async def test_update_quiescence_is_independent_canonical_observation(terminal, fault, code):
     f = terminal

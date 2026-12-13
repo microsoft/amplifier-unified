@@ -29,8 +29,7 @@ try{
  const blockers=updates.locator('[data-part="update-blockers"]');
  for(const [mode,label,code,linked] of [
   ['management-hold','Update waits for global configuration management to settle','management-lock-held',false],
-  ['unobservable-hold','Update cannot verify global runtime activity','runtime-observer-unavailable',false],
-  ['mounted-worker-hold','Conversation runtime has not settled','mounted-worker',true]]){
+  ['unobservable-hold','Update cannot verify global runtime activity','runtime-observer-unavailable',false]]){
   await receipt(mode);await expect(blockers).toContainText(label);
   await expect(blockers).not.toContainText('Conversation settings are being applied');
   await expect(blockers.getByRole('button',{name:'Settings test',exact:true})).toHaveCount(linked?1:0);

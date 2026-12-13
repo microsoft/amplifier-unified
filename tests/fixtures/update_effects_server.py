@@ -77,7 +77,7 @@ async def serve():
                     available = {**application, 'latest': '99.0.1', 'revision': 'c'*40}
                 elif mode == 'offline':
                     available = {'status': 'check_failed'}
-                elif mode in {'management-hold', 'unobservable-hold', 'mounted-worker-hold', 'hold-clear'}:
+                elif mode in {'management-hold', 'unobservable-hold', 'hold-clear'}:
                     # Synthetic predicate inputs, real gate/public projection.
                     if manager.service.management.lock.locked():
                         manager.service.management.lock.release()
@@ -90,11 +90,6 @@ async def serve():
                         await service.management.lock.acquire()
                     elif mode == 'unobservable-hold':
                         service.runtime.has_pending_operations = None
-                    elif mode == 'mounted-worker-hold':
-                        # A historical operation ID alone no longer blocks an
-                        # app update. Model actual unquiesced runtime ownership.
-                        session['pendingConfiguration']['operationId'] = 'PRIVATE_OPERATION_SENTINEL'
-                        runtime.workers[session['id']] = object()
                     else:
                         session.update(status='working', configurationBusy=False, pendingConfiguration={})
                     await manager.publish()

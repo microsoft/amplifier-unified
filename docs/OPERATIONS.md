@@ -151,17 +151,11 @@ Update admission uses current activity, not the saved outcome of an earlier
 operation. Restoring `outcome_unknown` history never makes a conversation active
 or blocks app or component updates. Current observations still protect running
 commands, computations and callbacks. An ended observer releases that current
-dependency without claiming that its external effects completed.
-
-Old records supply only exact original native identities, including child
-runtimes. Before app replacement the existing operation owner checks those and
-the current identity through the native ownership boundary. Only an actually held
-or unobservable current owner delays the update. Final activation checks and holds
-that exclusion again after candidate validation. The receipt, output and unknown
-outcome remain unchanged; replacement neither repeats the command nor claims
-completion. No acknowledgment or age-based expiry of historical operations is
-required from the person. Component hot promotion continues to retain live
-workers on their existing leased generation.
+dependency without claiming that its external effects completed. The receipt,
+output and unknown outcome remain unchanged; replacement neither repeats the
+command nor claims completion. No acknowledgment or age-based expiry of
+historical operations is required from the person. Component hot promotion
+continues to retain live workers on their existing leased generation.
 
 Output completeness has three separate fields:
 

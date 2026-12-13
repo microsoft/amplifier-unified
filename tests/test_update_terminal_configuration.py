@@ -260,32 +260,6 @@ async def test_app_gate_presentation_and_idle_notification_use_same_assessment(t
     assert f.manager.wakeup.is_set() and not f.manager.busy() and not f.manager.app_busy()
 
 
-@pytest.mark.parametrize('outcome', ['pass', 'failure', 'cancel'])
-async def test_writer_exclusion_covers_replacement_await_and_releases_on_every_exit(terminal, monkeypatch, outcome):
-    f = terminal
-    from amplifier_foundation.session import SharedSessionStore, SessionBusyError
-    store = SharedSessionStore(f.session['workspace'], f.session['id'])
-    async def replacement(*args, **kwargs):
-        with pytest.raises(SessionBusyError):
-            store.acquire(app='competing-during-replacement')
-        await asyncio.sleep(0)
-        if outcome == 'failure': raise RuntimeError('Synthetic replacement failure')
-        if outcome == 'cancel': raise asyncio.CancelledError()
-        return '99.0.0'
-    monkeypatch.setattr(app_updates, 'process', replacement)
-    if outcome == 'cancel':
-        with pytest.raises(asyncio.CancelledError):
-            await app_updates.activate(f.manager)
-    else:
-        await app_updates.activate(f.manager)
-    acquired = store.acquire(app='after-boundary')
-    acquired.release()
-    assert f.session['configurationBusy']
-    if outcome == 'cancel':
-        assert f.app.state['updates']['pendingReplacement']
-        assert f.app.state['updates']['phase'] == 'interrupted'
-
-
 @pytest.mark.parametrize('size', [1, 128])
 async def test_app_status_cost_excludes_recovery_files_and_native_history(terminal, monkeypatch, size):
     from unittest.mock import Mock
@@ -302,41 +276,6 @@ async def test_app_status_cost_excludes_recovery_files_and_native_history(termin
             assert not f.manager.app_busy()
         assert observe.call_count == 3  # One observation, not one per hold/predicate.
     assert originals(f) == before
-
-
-async def test_legacy_and_modern_holds_both_retain_native_exclusion_and_unwind_partial_acquisition(terminal, monkeypatch):
-    from amplifier_foundation.session import SharedSessionStore, SessionBusyError
-    f = terminal
-    await f.app.dispatch('session.create', {})
-    legacy = f.app._session()
-    legacy.update(status='error', configurationBusy=True,
-                  pendingConfiguration={'phase': 'error', 'recoveryRequired': True})
-    first = SharedSessionStore(f.session['workspace'], f.session['id'])
-    second = SharedSessionStore(legacy['workspace'], legacy['id'])
-    held = second.acquire(app='competing-legacy-writer')
-    try:
-        await app_updates.activate(f.manager)
-        f.process.assert_not_awaited()
-        f.restart.assert_not_awaited()
-        assert not f.app.state['updates'].get('pendingReplacement')
-        assert f.app.state['updates']['currentStatus']['actionRequired']
-        assert 'cannot confirm earlier work' in f.app.state['updates']['currentStatus']['detail']
-        acquired = first.acquire(app='partial-boundary-released')
-        acquired.release()
-    finally:
-        held.release()
-    async def replacement(*a, **kw):
-        for store in (first, second):
-            with pytest.raises(SessionBusyError):
-                store.acquire(app='competing-during-replacement')
-        return '99.0.0'
-    monkeypatch.setattr(app_updates, 'process', replacement)
-    await app_updates.activate(f.manager)
-    f.restart.assert_awaited_once()
-    assert f.session['configurationBusy'] and legacy['configurationBusy']
-    for store in (first, second):
-        acquired = store.acquire(app='all-boundaries-released')
-        acquired.release()
 
 
 async def test_cancel_before_admission_does_not_close_input_or_replace(terminal, monkeypatch):
@@ -423,20 +362,15 @@ async def test_repeated_app_readiness_keeps_persisted_configuration_hold_and_no_
         await app.close()
 
 
-@pytest.mark.parametrize('fault', ['working', 'refresh', 'child', 'worker',
+@pytest.mark.parametrize('fault', ['working', 'child',
     'observer-unknown', 'observer-error', 'management', 'pending-task', 'preparation'])
 async def test_active_or_unobservable_operation_stays_blocked(terminal, monkeypatch, fault):
     f = terminal
     app, session = f.app, f.session
-    receipt = receipt_path(f.attempt, home=app.data_dir)
     release = asyncio.Event()
     task = None
     if fault == 'working': session['status'] = 'working'
-    elif fault == 'refresh':
-        session['configurationRefresh'] = {'phase': 'applying'}
-        app.runtime.workers[session['id']] = {'process': SimpleNamespace(returncode=0)}
     elif fault == 'child': session['workers'] = [{'status': 'working'}]
-    elif fault == 'worker': app.runtime.workers[session['id']] = {'process': SimpleNamespace(returncode=0)}
     elif fault == 'observer-unknown': monkeypatch.setattr(app.runtime, 'has_pending_operations', lambda: None)
     elif fault == 'observer-error':
         def unavailable(): raise RuntimeError('private error')
@@ -460,7 +394,6 @@ async def test_active_or_unobservable_operation_stays_blocked(terminal, monkeypa
         if task: await task
         if fault == 'management': app.management.lock.release()
         if fault == 'preparation': app.runtime._locks[session['id']].release()
-        if fault in {'worker', 'refresh'}: app.runtime.workers.clear()
 
 
 @pytest.mark.parametrize('fault', ['missing', 'forged', 'unknown', 'partial', 'wrong-session', 'stale-attempt',
@@ -493,24 +426,16 @@ async def test_historical_evidence_is_not_app_activity_or_recovery(terminal, mon
     assert originals(f) == before and not f.transport.inputs and not f.transport.calls
 
 
-@pytest.mark.parametrize('change', ['revision', 'stop', 'native', 'workspace', 'execution', 'target',
-    'intent', 'writer', 'preparation', 'task', 'cancelling-task', 'active', 'lock'])
+@pytest.mark.parametrize('change', ['target', 'intent', 'preparation', 'task', 'cancelling-task', 'active', 'lock'])
 async def test_activation_rechecks_same_hold_after_target_discovery(terminal, monkeypatch, change):
     f = terminal
     original = app_updates.installed_target
-    held = None
     task = None
     release = asyncio.Event()
     async def discover():
-        nonlocal held, task
+        nonlocal task
         value = await original()
-        if change == 'revision':
-            f.app.management.configuration_transition(f.session, f.attempt['operationId'], error='Changed error')
-        elif change == 'stop': f.session['interruptionRevision'] = f.session.get('interruptionRevision', 0) + 1
-        elif change == 'native': f.session['runtimeSessionId'] = 'foreign'
-        elif change == 'workspace': f.session['workspace'] = str(Path(f.session['workspace']) / 'foreign')
-        elif change == 'execution': f.session['executionRevision'] = f.session.get('executionRevision', 0) + 1
-        elif change == 'target': f.app.state['updates']['pendingApp']['attemptId'] = 'e' * 32
+        if change == 'target': f.app.state['updates']['pendingApp']['attemptId'] = 'e' * 32
         elif change == 'intent': f.app.state['updates']['applicationIntent'] = {'id': 'new', 'scope': 'whole'}
         elif change == 'preparation': f.app.runtime._preparations[f.session['id']] = {'owner': 'retained'}
         elif change == 'active': f.session['status'] = 'working'
@@ -525,9 +450,6 @@ async def test_activation_rechecks_same_hold_after_target_discovery(terminal, mo
             if change == 'cancelling-task':
                 task.cancel()
                 await asyncio.sleep(0)
-        elif change == 'writer':
-            from amplifier_foundation.session import SharedSessionStore
-            held = SharedSessionStore(f.session['workspace'], f.session['id']).acquire(app='foreign-writer')
         return value
     monkeypatch.setattr(app_updates, 'installed_target', discover)
     try:
@@ -536,12 +458,11 @@ async def test_activation_rechecks_same_hold_after_target_discovery(terminal, mo
         f.restart.assert_not_awaited()
         assert not f.app.state['updates'].get('pendingRestart')
     finally:
-        if held: held.release()
         release.set()
         if task: await task
         f.app.runtime._preparations.clear()
         if change == 'lock': f.app.management.lock.release()
-    if change in {'writer', 'preparation', 'task', 'cancelling-task', 'lock'}:
+    if change in {'preparation', 'task', 'cancelling-task', 'lock'}:
         # Settled work wakes the SAME ordinary target; no force/recovery action.
         monkeypatch.setattr(app_updates, 'installed_target', original)
         await app_updates.activate(f.manager)
@@ -586,25 +507,6 @@ async def test_four_stopped_configuration_records_do_not_block_unrelated_app_rep
     start.assert_not_awaited()
     drain.assert_not_awaited()
     assert not f.transport.calls and not f.transport.inputs
-
-
-@pytest.mark.parametrize('phase', ['queued', 'applying'])
-async def test_saved_configuration_without_busy_still_retains_native_writer_exclusion(terminal, monkeypatch, phase):
-    from amplifier_foundation.session import SharedSessionStore, SessionBusyError
-    f = terminal
-    f.session.update(configurationBusy=False, configurationPending=True)
-    f.session['pendingConfiguration']['phase'] = phase
-    f.session.pop('configurationOperationFence', None)
-    store = SharedSessionStore(f.session['workspace'], f.session['id'])
-    async def replace(*args, **kwargs):
-        with pytest.raises(SessionBusyError):
-            store.acquire(app='independent-writer')
-        return '99.0.0'
-    monkeypatch.setattr(app_updates, 'process', replace)
-    await app_updates.activate(f.manager)
-    f.restart.assert_awaited_once()
-    lease = store.acquire(app='after-replacement')
-    lease.release()
 
 
 @pytest.mark.parametrize('terminal', ['none'], indirect=True)

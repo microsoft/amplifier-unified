@@ -278,7 +278,6 @@ async def test_historical_operations_never_report_current_update_activity(
     assert report['activationGate']['blockerCounts'] == {}
 
     async with app.lock:
-        app.operations.reconcile_app_dependencies()
         manager._derive_state()
     before = copy.deepcopy(state)
     report = await update_report.collect(manager)
