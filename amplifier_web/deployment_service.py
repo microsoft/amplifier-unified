@@ -18,6 +18,38 @@ MARKER = "# Managed by amplifier-unified; do not edit."
 UNIT_NAME = "amplifier-unified.service"
 LAUNCHD_LABEL = "com.microsoft.amplifier-unified"
 LAUNCHD_MARKER = "amplifier-unified launch agent v1"
+MACOS_APP_BUNDLE_ID = "com.microsoft.amplifier.macos"
+MACOS_SERVICE_HELPER_RELATIVE = Path(
+    "Amplifier.app/Contents/Helpers/Amplifier Service.app/Contents/MacOS/AmplifierService"
+)
+
+
+def macos_service_helper() -> Path | None:
+    """Return the signed Amplifier Service.app supervisor when installed on macOS."""
+    if sys.platform != "darwin":
+        return None
+    override = os.environ.get("AMPLIFIER_MACOS_SERVICE_HELPER")
+    if override is not None:
+        if not override:
+            return None
+        candidate = Path(override)
+        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    for base in (Path("/Applications"), Path.home() / "Applications"):
+        candidate = base / MACOS_SERVICE_HELPER_RELATIVE
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def unwrap_macos_service_helper(command: list[str]) -> list[str]:
+    """Strip a trusted Amplifier Service.app wrapper prefix from ProgramArguments."""
+    suffix = "/" + MACOS_SERVICE_HELPER_RELATIVE.as_posix()
+    if (isinstance(command, list) and len(command) >= 2
+            and isinstance(command[0], str)
+            and Path(command[0]).is_absolute()
+            and command[0].endswith(suffix)):
+        return command[1:]
+    return command
 
 
 def unit_path() -> Path:
@@ -334,10 +366,12 @@ def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: b
         previous = None
     _expected_registration(previous, expected_registration_sha256)
     stdout, stderr = data_dir / "logs/launchd.out.log", data_dir / "logs/launchd.err.log"
+    helper = macos_service_helper()
+    program_arguments = [str(helper), *command] if helper is not None else command
     contents = {
         "Label": LAUNCHD_LABEL,
         "AmplifierUnifiedMarker": LAUNCHD_MARKER,
-        "ProgramArguments": command,
+        "ProgramArguments": program_arguments,
         "WorkingDirectory": str(workspace),
         "EnvironmentVariables": {
             "PATH": service_path,
@@ -349,6 +383,8 @@ def _install_launchd(data_dir: Path, workspace: str | Path | None, *, replace: b
         "StandardOutPath": str(stdout),
         "StandardErrorPath": str(stderr),
     }
+    if helper is not None:
+        contents["AssociatedBundleIdentifiers"] = [MACOS_APP_BUNDLE_ID]
     current = None
     if previous is not None:
         try:
@@ -436,8 +472,12 @@ def registration_targets(contents, *, home, launcher, workspace, ownership):
         except (ValueError, plistlib.InvalidFileException):
             return False
         environment = value.get("EnvironmentVariables", {})
+        associated = value.get("AssociatedBundleIdentifiers")
+        valid_associated = associated is None or associated == [MACOS_APP_BUNDLE_ID]
         return (value.get("Label") == LAUNCHD_LABEL and value.get("AmplifierUnifiedMarker") == LAUNCHD_MARKER
-                and value.get("ProgramArguments") == command and value.get("WorkingDirectory") == str(workspace)
+                and valid_associated
+                and unwrap_macos_service_helper(value.get("ProgramArguments", [])) == command
+                and value.get("WorkingDirectory") == str(workspace)
                 and environment.get("AMPLIFIER_SESSION_STATE_HOME") == str(ownership)
                 and not set(environment) - {"PATH", "AMPLIFIER_SESSION_STATE_HOME",
                                            "AMPLIFIER_UNIFIED_LAUNCHD_LABEL", "AMPLIFIER_GITHUB_ACCESS"})
