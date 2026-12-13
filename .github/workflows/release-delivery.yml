@@ -9,6 +9,10 @@ on:
         description: Successful original application publisher to resume (reuses its frozen plan)
         type: string
         required: true
+      native_candidates:
+        description: Optional JSON map of target -> {run_id, attempt?, repository?, artifact?} for fresh native runtimes
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -78,7 +82,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACTS_READ_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates != '' && secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           DELIVERY_IDENTITY: ${{ needs.resolve.outputs.identity }}
+          DELIVERY_NATIVE_CANDIDATES: ${{ github.event_name == 'workflow_dispatch' && inputs.native_candidates || '' }}
         run: |
           python -B scripts/release_delivery.py plan --source-root "$GITHUB_WORKSPACE/release-source" --output "$RUNNER_TEMP/release-delivery-plan.json" --github-output "$GITHUB_OUTPUT"
           echo "artifact=delivery-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
@@ -122,6 +128,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACTS_READ_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
           DELIVERY_TARGET: ${{ matrix.target }}
         run: python -B scripts/release_delivery.py target --source-root "$GITHUB_WORKSPACE/release-source" --plan "$RUNNER_TEMP/delivery-plan/release-delivery-plan.json" --target "$DELIVERY_TARGET" --output "$RUNNER_TEMP/delivery-target"
       # No publication token, checkout credentials, service, account or model
