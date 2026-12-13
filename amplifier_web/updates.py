@@ -29,6 +29,7 @@ CHECK_INTERVAL_HOURS = (1, 4, 8, 24)
 # at that moment. The timed check above is unchanged; a PC that restarts does
 # not wait the rest of an interval for a release that came out meanwhile.
 HOST_START_CHECK_AFTER_HOURS = 1
+BACKGROUND_CHECK_RETRY_SECONDS = 10 * 60
 
 
 def work_paused(state):
@@ -1077,7 +1078,10 @@ class UpdateManager:
             ttl = self.service.state['settings']['updates'].get('intervalHours', DEFAULT_CHECK_INTERVAL_HOURS) * 3600
             started = time.monotonic()
             started_at = time.time()
-            async with checking(self.check_cache, fresh=fresh, ttl=ttl):
+            # A retry must reach the channel, not reuse a successful response
+            # from before a fresh startup check found the network unavailable.
+            retry = tier == 'application' and bool(state.get('checkRetry'))
+            async with checking(self.check_cache, fresh=fresh or retry, ttl=ttl):
                 await self._check(tier=tier, install=install, fresh=fresh, automatic=automatic)
             timing = {'startedAt': started_at, 'finishedAt': time.time(),
                       'elapsedMs': round((time.monotonic()-started)*1000), **self.check_cache.stats}
@@ -1124,7 +1128,10 @@ class UpdateManager:
                          'included': summary([], checked=False), 'other': summary([], checked=False)}
                         if tier == 'application' else {**state.get('sequence', {}), 'stage': tier, 'install': install})
             sequence.pop('nextStage', None)
+            previous_check = {'sequence': state.get('sequence', {}), **{
+                key: state.get(key) for key in ('phase', 'applicationIntent', 'error', 'detail')}}
             await self.publish(phase='checking', sequence=sequence, applicationIntent=None,
+                               **({'checkRetry': None} if tier == 'application' else {}),
                                lastAttempt=time.time(),
                                detail='Checking the application release…' if tier == 'application' else 'Checking included components…' if tier == 'included' else 'Checking other components…', error=None)
             try:
@@ -1137,6 +1144,22 @@ class UpdateManager:
                     if checked_channel != selected_channel(self.service):
                         raise ValueError('The update channel changed. Check for updates again.')
                     previous=self.service.state['updates'].get('application',{})
+                    if (automatic and application.get('status') == 'check_failed'
+                            and application.get('checkStage') == 'release_metadata'
+                            and application.get('checkReason') in {'unavailable', 'timeout'}):
+                        # An unattended offline wake is not repair work. Keep
+                        # the last known app/component outcomes and inventory;
+                        # do not turn a failed lookup into "up to date" either.
+                        now = time.time()
+                        retry = {
+                            'at': now, 'after': now + BACKGROUND_CHECK_RETRY_SECONDS,
+                            'reason': application['checkReason']}
+                        if previous.get('status') != 'check_failed':
+                            await self.publish(**previous_check, checkRetry=retry)
+                            return
+                        # Existing failed checks keep their independent component
+                        # recovery path instead of borrowing this quiet shortcut.
+                        await self.publish(checkRetry=retry)
                     from .app_updates import observe_native_update, native_application
                     if await observe_native_update(self):
                         # Completion can arrive after this check read native
@@ -2087,8 +2110,9 @@ class UpdateManager:
         """Why the update owner checks by itself now: 'start', 'timed' or None.
 
         The one rule for a check that time causes. tick() asks only where a
-        timed check is allowed, so a host start adds no other place and no
-        retry. A check that continues an update sequence, and the new check of
+        timed check is allowed. An offline channel lookup retries after its
+        short backoff without repeating the start reason. A check that continues
+        an update sequence, and the new check of
         a selection that changed, have their own rules and do not ask here.
         'start': when this host started, the last check or attempt was at least
         HOST_START_CHECK_AFTER_HOURS old, and no check has passed its admission
@@ -2102,6 +2126,9 @@ class UpdateManager:
         if not settings.get('autoCheck', True):
             return None
         state = self.service.state['updates']
+        retry = state.get('checkRetry')
+        if retry:
+            return 'timed' if time.time() >= retry['after'] else None
         last = max(state.get('lastCheck') or 0, state.get('lastAttempt') or 0)
         if (getattr(self, '_start_check_open', False)
                 and self._host_started - last >= HOST_START_CHECK_AFTER_HOURS * 3600):

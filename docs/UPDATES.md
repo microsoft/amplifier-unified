@@ -494,7 +494,34 @@ Available updates are listed immediately at the top of Settings. The application
 
 Automatic update checks default to every **4 hours**. Under **Update preferences**, choose every **1 hour**, **4 hours**, **8 hours**, or **daily**. Existing saved schedules remain unchanged on upgrade, including the previous daily default and older 6-hour or weekly choices. Older choices are shown with an explanation until replaced. Resetting app settings restores the 4-hour check interval while leaving automatic installation off.
 
-A host start adds one check. When the host starts and its last check, or its last attempt to check, is **1 hour** old or more, the update owner checks soon after the start and does not wait for the rest of the interval. This check asks again; it does not reuse saved availability results. That holds for every such start, also when the timed interval has passed as well. Everything else is as for a timed check: it follows **Keep Amplifier up to date**, it interrupts no running work, and it retries no failed update. The first check that is admitted after the start ends this reason: the owner's own check, a person's check, and also a check that fails. The owner then follows the timed interval again, counted as before from the newest saved check or attempt. A check saves the time of its attempt before it looks. So a start check that fails, for example because the network is not up yet, is not repeated; the next automatic check is one interval later, as after any failed check. When a part of the old interval remained at the start, that next automatic check is later than it was before this rule, and no completed check lies between: without the start check, the timed check ran when the rest of the old interval had passed. A person's **Check for updates** does not wait for the interval. Like every check, it is refused in some states, for example while a prepared component update waits for its activation or while a restart is pending. A clock that is set back after the start brings no second start check. A start with a younger last check or attempt starts no check. With automatic checks off, the owner starts neither a timed check nor a check at a host start; an update sequence that has already begun still continues with its next check. The two numbers are `DEFAULT_CHECK_INTERVAL_HOURS` and `HOST_START_CHECK_AFTER_HOURS` in `amplifier_web/updates.py`. `UpdateManager.check_due` is the one rule for a check that time causes: the timed check and the check at a host start. A check that continues an update sequence, and the new check of a selection that changed, are not caused by time and do not use it. When a host starts while an update sequence waits for its next component check, and the sequence is not stopped at an error or an interruption, the owner asks for that check before a check that time causes, unless a state that the owner's pass handles earlier is present (for example a staged application or an unresolved preparation). When that check is admitted, it ends the start reason, although it looks only at components. The owner's next check that time causes, with its look for an application release, then follows the timed interval.
+A host start adds one check when its last check or attempt is **1 hour** old or
+more. It asks again rather than reusing saved availability results, follows
+**Keep Amplifier up to date**, interrupts no running work and retries no failed
+installation. The first admitted check ends this start reason, including a
+person's check, a component continuation or a failed check. A corrected clock
+does not bring another start check. Other checks normally follow the chosen
+interval, counted from the newest check or attempt.
+
+An automatic application-channel check that cannot connect or times out keeps
+the last known application and component results (or the initial unchecked
+state), without a new error badge. Its `checkRetry` record retains the attempt
+time, closed reason and retry time. The owner retries after **10 minutes**, using
+a fresh lookup; continued outages repeat that bounded delay, and recovery clears
+it. This does not claim that an unreachable channel is current. Manual
+**Check for updates** ignores the retry delay and reports connection failures
+immediately. Invalid channel responses and other failures still need attention.
+An already-failed application check keeps its normal independent component
+recovery path; this quiet shortcut does not hide an existing failure.
+Automatic checks being off disables these timed retries too.
+
+`UpdateManager.check_due` owns time-caused checks and the short offline retry.
+Checks continuing an update sequence or responding to a changed selection have
+their existing admission rules; pending activation or restart can still refuse
+a check. An already-started sequence continues even when automatic checks are
+off. When a sequence awaits its next component check and is not in error or
+interrupted, the owner continues it before starting another time-caused check,
+unless an earlier state such as a staged app or unresolved preparation owns the
+pass.
 
 Release qualification starts an ordinary worker from the installed candidate wheel in the prepared
 conversation interpreter. It reopens a synthetic saved conversation using both current tool

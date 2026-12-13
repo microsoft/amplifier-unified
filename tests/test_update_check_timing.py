@@ -15,11 +15,12 @@ import time
 
 import pytest
 
-from amplifier_web import app_updates, update_checks, updates
+from amplifier_web import app_updates, release_channels, update_checks, updates
+from amplifier_web.app_updates import check as channel_check
 from amplifier_web.updates import (DEFAULT_CHECK_INTERVAL_HOURS, HOST_START_CHECK_AFTER_HOURS, UpdateManager,
                                    work_paused)
 from test_pending_app_updates import waiting  # noqa: F401  (fixture)
-from test_update_ai_connection import PROVIDER, manager, providers  # noqa: F401  (fixture)
+from test_update_ai_connection import PROVIDER, manager, providers, update_attention  # noqa: F401  (fixture)
 
 HOUR = 3600
 START_LIMIT = HOST_START_CHECK_AFTER_HOURS * HOUR
@@ -65,6 +66,144 @@ async def nothing_newer(manager):
     state = manager.service.state['updates']
     assert (state['phase'], state['available'], state['sequence']['stage']) == ('checked', 0, 'complete')
     return state
+
+
+@pytest.mark.parametrize("failure", [OSError, TimeoutError])
+@pytest.mark.parametrize("previous", ["healthy", "unchecked"])
+@pytest.mark.parametrize("trigger", ["start", "timed"])
+async def test_offline_background_channel_check_is_quiet_and_retries_soon(
+        manager, clock, monkeypatch, failure, previous, trigger):
+    if previous == "healthy":
+        state = await nothing_newer(manager)
+    else:
+        state = manager.service.state['updates']
+    clock(2 * HOUR if trigger == "start" else INTERVAL)
+    owner = await host_start(manager) if trigger == "start" else manager
+    # This test owns connectivity, not native health qualification.
+    owner._update_health_initial = False
+    owner._active_update_evidence = {'setupRecord': True}
+    await owner.publish()
+    before = copy.deepcopy(state)
+    inventory = copy.deepcopy(owner.inventory)
+    calls = []
+    def offline(*args, **kwargs):
+        calls.append(time.time())
+        raise failure("Network is unreachable")
+    monkeypatch.setattr(app_updates, "check", channel_check)
+    monkeypatch.setattr(release_channels, "resolve", offline)
+    await owner.tick()
+    reason = "timeout" if failure is TimeoutError else "unavailable"
+    assert state["checkRetry"]["reason"] == reason
+    assert state["checkRetry"]["after"] - state["checkRetry"]["at"] == 600
+    assert state.get("application") == before.get("application")
+    assert state.get("items") == before.get("items")
+    assert state.get("sequence") == before.get("sequence", {})
+    assert state.get("lastCheck") == before.get("lastCheck")
+    assert owner.inventory == inventory
+    assert not state["currentStatus"]["actionRequired"]
+    assert not update_attention(owner.service.state)
+    for _ in range(3):
+        await owner.tick()
+    assert len(calls) == 1 and owner.check_due() is None
+    clock(599)
+    await owner.tick()
+    assert len(calls) == 1
+    clock(2)
+    await owner.tick()
+    assert len(calls) == 2  # Still offline: one bounded retry, not a tight loop.
+    assert owner.check_due() is None
+    # Recovery uses the same owner and clears the backoff.
+    async def current(*, channel):
+        return {"id": "application", "kind": "app", "status": "current"}
+    monkeypatch.setattr(app_updates, "check", current)
+    owner.installed = INSTALLED
+    clock(601)
+    await owner.tick()
+    assert state["checkRetry"] is None
+    assert state["application"]["status"] == "current"
+    assert owner.check_due() is None
+
+
+@pytest.mark.parametrize("failure,automatic", [
+    (OSError, False), (TimeoutError, False), (ValueError, False), (ValueError, True)])
+async def test_manual_offline_and_any_invalid_channel_response_still_need_attention(
+        manager, monkeypatch, failure, automatic):
+    state = await nothing_newer(manager)
+    state["checkRetry"] = {"after": time.time() + 600, "at": time.time(), "reason": "unavailable"}
+    def unavailable(*args, **kwargs):
+        raise failure("Cannot read the channel")
+    monkeypatch.setattr(app_updates, "check", channel_check)
+    monkeypatch.setattr(release_channels, "resolve", unavailable)
+    await manager.check(automatic=automatic)
+    assert state["application"]["status"] == "check_failed"
+    assert state["application"]["checkReason"] == {
+        OSError: "unavailable", TimeoutError: "timeout", ValueError: "invalid_response"}[failure]
+    assert state["currentStatus"]["actionRequired"]
+    assert update_attention(manager.service.state)
+    assert state["checkRetry"] is None
+
+
+async def test_quiet_retry_survives_owner_restart_and_respects_automatic_checks_off(manager, clock):
+    state = manager.service.state['updates']
+    state['lastAttempt'] = time.time()
+    retry = {'at': time.time(), 'after': time.time() + 600, 'reason': 'unavailable'}
+    state['checkRetry'] = dict(retry)
+    new = await host_start(manager)
+    assert state['checkRetry'] == retry and new.check_due() is None
+    clock(601)
+    new.service.state['settings']['updates']['autoCheck'] = False
+    assert new.check_due() is None
+    new.service.state['settings']['updates']['autoCheck'] = True
+    assert new.check_due() == 'timed'
+
+
+@pytest.mark.parametrize("failure", [OSError, TimeoutError])
+async def test_background_retry_preserves_existing_manual_failure_and_component_checks(
+        manager, monkeypatch, failure):
+    await nothing_newer(manager)
+    def offline(*args, **kwargs):
+        raise failure("Offline")
+    monkeypatch.setattr(app_updates, "check", channel_check)
+    monkeypatch.setattr(release_channels, "resolve", offline)
+    await manager.check()  # The person must see this failure immediately.
+    inventory = []
+    original = manager.inventory_sources
+    async def checked(**kwargs):
+        inventory.append(kwargs)
+        return await original(**kwargs)
+    monkeypatch.setattr(manager, "inventory_sources", checked)
+    await manager.check(automatic=True)
+    state = manager.service.state['updates']
+    assert state["application"]["status"] == "check_failed"
+    assert state["checkRetry"]["after"] - state["checkRetry"]["at"] == 600
+    assert inventory == [{"indexed": True}]
+    assert state["currentStatus"]["actionRequired"]
+
+
+async def test_quiet_retry_does_not_reuse_cached_availability_from_before_offline_start(
+        manager, clock, monkeypatch):
+    calls, online = [], [True]
+    async def read():
+        calls.append(time.time())
+        if not online[0]:
+            raise OSError('Offline')
+        return {'status': 'current'}
+    async def check(*, channel):
+        try:
+            result = await update_checks.cached(['fixture-channel'], read)
+            return {'id': 'application', 'kind': 'app', **result}
+        except OSError:
+            return {'id': 'application', 'kind': 'app', 'status': 'check_failed',
+                    'checkStage': 'release_metadata', 'checkReason': 'unavailable'}
+    monkeypatch.setattr(app_updates, 'check', check)
+    await nothing_newer(manager)  # A still-young success is in this owner's cache.
+    clock(2 * HOUR)
+    online[0] = False
+    await manager.check(fresh=True, automatic=True)
+    assert manager.service.state['updates']['checkRetry'] and len(calls) == 2
+    clock(601)
+    await manager.check(fresh=False, automatic=True)
+    assert len(calls) == 3
 
 
 async def host_start(manager):
@@ -335,9 +474,9 @@ async def test_a_sequence_that_has_begun_continues_with_automatic_checks_off(man
 @pytest.mark.parametrize('failure', ['raises', 'reports'])
 async def test_a_start_check_that_fails_is_not_repeated_and_the_next_check_is_one_interval_later(
         manager, clock, monkeypatch, failure):
-    """For example the network is not up yet at the host start. docs/UPDATES.md states this limit.
+    """Unclassified failures still follow the ordinary interval.
 
-    'reports': the look for a release reports that it failed. The real look does that when the network is down.
+    'reports': the look for a release reports a failure without a transient connectivity reason.
     'raises': an error inside the check itself. The owner then publishes the phase 'error'.
     """
     state = await nothing_newer(manager)
@@ -349,7 +488,7 @@ async def test_a_start_check_that_fails_is_not_repeated_and_the_next_check_is_on
         assert channel == 'recommended'
         looks.append(time.time())
         if failure == 'raises':
-            raise OSError('Network is unreachable')
+            raise RuntimeError('Unexpected failure inside the check')
         return {'id': 'application', 'kind': 'app', 'status': 'check_failed'}
     monkeypatch.setattr(app_updates, 'check', no_network)
     asked = requests(new)

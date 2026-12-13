@@ -21,8 +21,8 @@ import sys
 
 from filelock import FileLock
 
-from .consumer_bundles import _object
-from .consumer_runtime import load_runtime
+from .consumer_bundles import _object, _regular
+from .consumer_runtime import _load_runtime_for_worker, load_runtime
 
 RECORD = "consumer-installation.json"
 BINDING = "config/consumer-installation.json"
@@ -494,15 +494,24 @@ def restore_repair(root, operation, repair):
             "message": "The previous program files were restored and remain stopped. Your chats were kept."}
 
 
-def baseline_runtime(home):
-    """Read the baseline from setup evidence, never from environment alone."""
+def baseline_runtime(home, *, verify_files=True):
+    """Read the baseline from setup evidence, never from environment alone.
+
+    Read-only status can use the same manifest/source binding as a warm worker.
+    Starting or changing software retains complete payload verification.
+    """
     value = record(home)
-    runtime = load_runtime(Path(value.get("payload", Path(value["root"]) / "bootstrap")),
-                           expected_sha256=value["delivery"]["manifestSha256"])
+    load = load_runtime if verify_files else _load_runtime_for_worker
+    runtime = load(Path(value.get("payload", Path(value["root"]) / "bootstrap")),
+                   expected_sha256=value["delivery"]["manifestSha256"])
     if any(runtime.manifest[key] != value[key] for key in ("version", "target")):
         raise ValueError("The baseline differs from its installation record.")
     if runtime.manifest["source"] != value["revision"]:
         raise ValueError("The baseline source differs from its installation record.")
+    if not verify_files:
+        _regular(runtime.python)
+        if not os.access(runtime.python, os.X_OK):
+            raise ValueError("The baseline Python executable is unavailable.")
     return runtime
 
 
@@ -612,7 +621,8 @@ def launch(root, args):
     home = installation_home(root)
     value = record(home)
     locations = paths(root, value)
-    runtime = baseline_runtime(home)
+    runtime = (baseline_runtime(home, verify_files=False) if args == ["--consumer-setup-observe"]
+               else baseline_runtime(home))
     if (Path(sys.prefix).resolve() != Path(value["bootstrap"])
             or not Path(__file__).resolve().is_relative_to(Path(value["bootstrap"]))):
         raise ValueError("Open Amplifier using this installation's launcher.")
@@ -663,9 +673,9 @@ def launch(root, args):
         # uses the verified bootstrap and the ordinary service/readiness owners.
         import asyncio
         from .consumer_setup import start_installed, _observe_installed
-        # This invocation has just checked the complete payload, launcher and
-        # executing prefix. A status read needs the existing health owner next,
-        # not a second inventory of the same installation before its first await.
+        # Status checks only the installed manifest/source binding, launcher and
+        # executing prefix, then authenticates current service health. Commands
+        # that start or modify software still verify the complete payload.
         operation = (_observe_installed(root, home, value) if args == ["--consumer-setup-observe"]
                      else start_installed(root))
         print(json.dumps(asyncio.run(operation), sort_keys=True))

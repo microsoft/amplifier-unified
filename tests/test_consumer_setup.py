@@ -244,7 +244,7 @@ async def test_observation_reuses_newer_active_generation_without_replacing_it(
 
 
 @pytest.mark.parametrize("healthy", [False, True])
-def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_later_changes(
+def test_launcher_observation_checks_binding_without_full_payload_scan(
         tmp_path, delivery, monkeypatch, capsys, healthy):
     root, value = asyncio.run(install(tmp_path, delivery))
     from amplifier_web import installation_health
@@ -253,7 +253,7 @@ def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_lat
     monkeypatch.setattr(setup.os, "environ", dict(os.environ))
     before = (root / setup.RECORD).read_bytes()
     reads, probes = [], []
-    load_runtime = setup.load_runtime
+    load_runtime = setup._load_runtime_for_worker
 
     def load(*args, **kwargs):
         reads.append(args[0])
@@ -263,7 +263,8 @@ def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_lat
         probes.append((home, wait))
         return {"ok": healthy, "service": "running" if healthy else "stopped"}
 
-    monkeypatch.setattr(setup, "load_runtime", load)
+    monkeypatch.setattr(setup, "_load_runtime_for_worker", load)
+    monkeypatch.setattr(setup, "load_runtime", lambda *a, **k: pytest.fail("No full payload scan for status"))
     monkeypatch.setattr(installation_health, "status", health)
     monkeypatch.setattr(service, "managed", lambda home: True)
     monkeypatch.setattr(service, "command", lambda *a, **k: pytest.fail("Observation must not start or stop"))
@@ -276,10 +277,10 @@ def test_launcher_observation_checks_payload_once_per_invocation_and_rejects_lat
     assert probes == [(root / "app", 0)]
     assert (root / setup.RECORD).read_bytes() == before
 
-    # Reuse ends with this invocation: a later read still checks actual bytes.
-    python = root / "bootstrap/python/bin/python3.13"
-    raw = python.read_bytes()
-    python.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    # No cross-invocation cache: the small descriptor is checked every time.
+    sources = root / "bootstrap/runtime/sources.json"
+    raw = sources.read_bytes()
+    sources.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
     with pytest.raises(ValueError, match="inventory"):
         setup.launch(root, ["--consumer-setup-observe"])
     assert reads == [root / "bootstrap"] * 2
@@ -294,7 +295,7 @@ def test_launcher_observation_refuses_installation_change_during_payload_read(
     monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
     monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
     monkeypatch.setattr(setup.os, "environ", dict(os.environ))
-    load_runtime = setup.load_runtime
+    load_runtime = setup._load_runtime_for_worker
 
     def changed(*args, **kwargs):
         runtime = load_runtime(*args, **kwargs)
@@ -302,7 +303,50 @@ def test_launcher_observation_refuses_installation_change_during_payload_read(
         setup._write(root / setup.RECORD, {**current, "revision": "d" * 40})
         return runtime
 
-    monkeypatch.setattr(setup, "load_runtime", changed)
+    monkeypatch.setattr(setup, "_load_runtime_for_worker", changed)
     monkeypatch.setattr(installation_health, "status", lambda *a, **k: pytest.fail("Changed installation"))
     with pytest.raises(ValueError, match="installation changed"):
         setup.launch(root, ["--consumer-setup-observe"])
+
+
+@pytest.mark.parametrize("changed", ["manifest", "sources", "version", "source", "target", "python", "executable"])
+def test_fast_observation_refuses_changed_binding_before_health(tmp_path, delivery, monkeypatch, changed):
+    root, value = asyncio.run(install(tmp_path, delivery))
+    from amplifier_web import installation_health
+    from amplifier_web.consumer_bundles import manifest_digest
+    monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
+    monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
+    monkeypatch.setattr(setup.os, "environ", dict(os.environ))
+    monkeypatch.setattr(installation_health, "status", lambda *a, **k: pytest.fail("Changed binding"))
+    manifest_path = root / "bootstrap/bundle.json"
+    if changed in {"version", "source", "target"}:
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest[changed] = {"version": "99.0.1", "source": "f" * 40, "target": "linux-x86_64"}[changed]
+        manifest_path.write_text(json.dumps(manifest))
+        # Even a newly sealed, structurally valid manifest must agree with setup.
+        value["delivery"]["manifestSha256"] = manifest_digest(root / "bootstrap")
+        setup._write(root / setup.RECORD, value)
+    elif changed in {"python", "executable"}:
+        python = root / "bootstrap/python/bin/python3.13"
+        if changed == "python":
+            python.unlink()
+        else:
+            python.chmod(0o644)
+    else:
+        path = manifest_path if changed == "manifest" else root / "bootstrap/runtime/sources.json"
+        raw = path.read_bytes()
+        path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    with pytest.raises((ValueError, FileNotFoundError)):
+        setup.launch(root, ["--consumer-setup-observe"])
+
+
+@pytest.mark.parametrize("args", [["--consumer-setup-service"], ["--version"]])
+def test_commands_that_execute_or_start_software_still_verify_all_bytes(tmp_path, delivery, monkeypatch, args):
+    root, value = asyncio.run(install(tmp_path, delivery))
+    monkeypatch.setattr(setup.sys, "prefix", value["bootstrap"])
+    monkeypatch.setattr(setup, "__file__", str(Path(value["bootstrap"]) / "amplifier_web/consumer_installation.py"))
+    python = root / "bootstrap/python/bin/python3.13"
+    raw = python.read_bytes()
+    python.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+    with pytest.raises(ValueError, match="inventory"):
+        setup.launch(root, args)
