@@ -116,7 +116,8 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     status = view.get('navStatusFilter', 'all')
     if status != 'all': scope['statusFilter'] = status
     grouped = section in {'search', 'workspace'}
-    group, age = view.get('navGroup', 'recent'), view.get('navAge', 'all')
+    group = view.get('navGroup', 'recent')
+    age = view.get('navAge', 'all') if section == 'shortcuts' else 'all'
     now = list_clock() if now is None else now
     scope['age'] = age
     if grouped:
@@ -226,13 +227,7 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
 
 def workspace_counts(directory, state, archive='active'):
     sql, params, _ = _base(directory, state, archive=archive)
-    from .chat_navigation import age_scope
-    age, now = age_scope(state)
-    predicate = ''
-    if age in AGE_SECONDS:
-        predicate = ' AND (pin_position IS NOT NULL OR (recent>0 AND recent>=?))'
-        params.append(now - AGE_SECONDS[age])
-    sql += " SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label FROM navigation_rows WHERE session_kind='root' AND NOT archived AND resolved_workspace_id IS NOT NULL" + predicate + " GROUP BY resolved_workspace,activity_kind,activity_label"
+    sql += " SELECT resolved_workspace,COUNT(*),SUM(unread),MAX(recent),activity_kind,activity_label FROM navigation_rows WHERE session_kind='root' AND NOT archived AND resolved_workspace_id IS NOT NULL GROUP BY resolved_workspace,activity_kind,activity_label"
     result = {}
     for path, count, unread, recent, kind, label in directory.db.execute(sql, params):
         entry = result.setdefault(path, {'chatCount':0,'unread':0,'recentActivityAt':0,

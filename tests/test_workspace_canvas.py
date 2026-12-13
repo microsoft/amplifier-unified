@@ -15,6 +15,65 @@ def surface():
     ]}
 
 
+async def test_workspace_preview_without_chat_is_bounded_and_read_only(service, tmp_path):
+    from copy import deepcopy
+    root = service.state['workspaces'][0]['path']
+    from pathlib import Path
+    file = Path(root) / 'notes.md'
+    file.write_text('# Notes\nHello')
+    before = deepcopy(service.state)
+    result = (await service.dispatch('workspace.previewFile',
+              {'workspace': root, 'path': 'notes.md'}))['result']
+    assert result == {'path': str(file), 'name': 'notes.md', 'kind': 'markdown',
+                      'content': '# Notes\nHello', 'truncated': False, 'size': 13,
+                      'language': None, 'binary': False}
+    assert service.state == before
+    file.write_bytes(b'x' * (512 * 1024 + 1))
+    result = (await service.dispatch('workspace.previewFile',
+              {'workspace': root, 'path': 'notes.md'}))['result']
+    assert result['truncated'] and len(result['content']) == 512 * 1024
+    outside = tmp_path / 'private.txt'
+    outside.write_text('private')
+    (Path(root) / 'escape').symlink_to(outside)
+    for path in ('../private.txt', str(outside), 'escape'):
+        with pytest.raises(AppError, match='inside the workspace'):
+            await service.dispatch('workspace.previewFile', {'workspace': root, 'path': path})
+    with pytest.raises(AppError, match='registered workspace'):
+        await service.dispatch('workspace.previewFile', {'workspace': str(tmp_path), 'path': 'private.txt'})
+    file.write_bytes(b'\x00binary')
+    result = (await service.dispatch('workspace.previewFile', {'workspace': root, 'path': 'notes.md'}))['result']
+    assert result['binary'] and result['content'] == ''
+
+
+def test_workspace_preview_utf8_boundary_and_invalid_text(tmp_path):
+    from amplifier_web.workspace_canvas import preview_workspace_file
+    state = {'workspaces': [{'path': str(tmp_path), 'available': True}]}
+    file = tmp_path / 'notes.txt'
+    file.write_bytes(b'x' * (512 * 1024 - 1) + '🙂'.encode())
+    preview = preview_workspace_file(state, str(tmp_path), str(file))
+    assert preview['truncated'] and not preview['binary']
+    assert preview['content'] == 'x' * (512 * 1024 - 1)
+    file.write_bytes(b'\xffnot-utf8')
+    preview = preview_workspace_file(state, str(tmp_path), str(file))
+    assert preview['binary'] and not preview['content']
+    with pytest.raises(AppError, match='inside the workspace'):
+        preview_workspace_file(state, str(tmp_path), '.')
+    (tmp_path / 'folder').mkdir()
+    with pytest.raises(AppError, match='regular file'):
+        preview_workspace_file(state, str(tmp_path), 'folder')
+
+
+def test_workspace_preview_rejects_fifo_without_blocking(tmp_path):
+    import os
+    from amplifier_web.workspace_canvas import preview_workspace_file
+    if not hasattr(os, 'mkfifo'):
+        pytest.skip('POSIX FIFO check')
+    os.mkfifo(tmp_path / 'pipe')
+    state = {'workspaces': [{'path': str(tmp_path), 'available': True}]}
+    with pytest.raises(AppError, match='regular file'):
+        preview_workspace_file(state, str(tmp_path), 'pipe')
+
+
 @pytest.fixture
 async def service(tmp_path):
     work = tmp_path / "workspace"

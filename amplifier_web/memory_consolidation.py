@@ -8,6 +8,7 @@ from amplifier_memory.consolidation import build_request, relevant, verified_can
 from amplifier_memory.suggest import is_typed_text, verify
 from amplifier_recall.personalization import Personalization
 from amplifier_recall.store import digest
+from .settings_navigation import resolve_breadcrumb
 
 
 def human_rows(session):
@@ -157,7 +158,7 @@ class MemoryConsolidation:
                         # Only the explicitly requested completed operation
                         # needs a mutable owner for its saved-memory notice.
                         current = self.app._session(sid)
-                        self.app._message(current, 'system', f"Memory saved {len(saved)} workspace reference(s). Review, correct, or delete them in Settings → Recall. References: " + ', '.join(n['id'] for n in saved), 'memory')
+                        self.app._message(current, 'system', f"Memory saved {len(saved)} workspace reference(s). Review, correct, or delete them in {resolve_breadcrumb('memory')}. References: " + ', '.join(n['id'] for n in saved), 'memory')
                         self.app._publish_changes(sessions={sid})
                     self.data.activity(workspace, {'status':'completed','saved':len(saved)})
             except asyncio.CancelledError:
@@ -223,7 +224,7 @@ class MemoryConsolidation:
                 previous = self.deliveries.get(sid, {})
                 self.deliveries[sid] = receipt
                 if receipt['items'] and receipt['items'] != previous.get('items'):
-                    self.app._message(session, 'system', 'Memory context supplied: ' + ', '.join(n['id'] for n in receipt['items']) + '. Inspect selection and sources in Settings → Recall.', 'memory')
+                    self.app._message(session, 'system', 'Memory context supplied: ' + ', '.join(n['id'] for n in receipt['items']) + f". Inspect selection and sources in {resolve_breadcrumb('memory')}.", 'memory')
                     self.app._publish_changes(sessions={sid})
             return result
 

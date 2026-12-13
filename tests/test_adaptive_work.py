@@ -47,7 +47,7 @@ def test_workspace_normalization_is_explicit_not_a_context_side_effect():
     normalized, pin = work_home_inputs(state, pinned_workspace_id='one', workspace_chats=True)
     assert work_home_context(normalized, pinned_workspace_id=pin)['workspace']['id'] == 'two'
     assert normalized['view']['workHomeQuery'] == 'beta'
-    assert normalized['view']['navAge'] == '24h'
+    assert 'navAge' not in normalized['view']
     assert normalized['_navigationListClock'] == state['_navigationListClock']
     assert state == before
 
@@ -65,7 +65,7 @@ async def test_status_sidebar_is_independent_bounded_and_uses_same_catalog(servi
     assert missing['unavailable'] and not missing['items']
 
 
-async def test_shared_age_precedes_home_status_counts_and_pages(service, monkeypatch):
+async def test_recent_age_does_not_hide_home_or_status_chats(service, monkeypatch):
     from amplifier_web import chat_navigation
     now = 1_800_000_000
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now)
@@ -80,15 +80,15 @@ async def test_shared_age_precedes_home_status_counts_and_pages(service, monkeyp
                                         'navStatusPages': {'idle': 8}}}
     home = work_home(service, filtered)
     sidebar = work_status(service, filtered, 'idle')
-    assert home['age'] == sidebar['scope']['age'] == '24h'
-    assert home['groups']['idle']['total'] == sidebar['total'] == 2
-    assert {row['id'] for row in home['items']} == {'fresh', 'old-pin'}
+    assert 'age' not in home and sidebar['scope']['age'] == 'all'
+    assert home['groups']['idle']['total'] == sidebar['total'] == 4
+    assert {row['id'] for row in home['items']} == {'fresh', 'old-pin', 'old', 'unknown'}
     assert home['groups']['idle']['index'] == sidebar['index'] == 0
     assert work_home(service, service.state)['groups']['idle']['total'] == 4
     assert service.state == before
 
 
-async def test_nested_age_and_group_do_not_override_global_home_or_workspace_age(service):
+async def test_recent_age_and_group_do_not_filter_home_workspace_or_search(service):
     from amplifier_web.chat_navigation import frozen_list_clock
     client = service.shell.client('catalog-home-integration')
     instance = {'id': 'chats', 'package': 'builtin.chats', 'slot': 'navigation'}
@@ -109,7 +109,7 @@ async def test_nested_age_and_group_do_not_override_global_home_or_workspace_age
         assert workspace['scope'] == 'two' and {row['id'] for row in workspace['items']} == {'beta'}
         service.state['view']['navAge'] = '24h'
         finite = service.shell.navigation(client, instance, navigation_resources=frozenset({'workHome'}))['workHome']
-        assert finite['age'] == '24h' and not finite['items']
+        assert finite == workspace
         service.state['view']['navAge'] = 'all'
         assert all('group' not in row for row in workspace['items']), 'Home cards retain their status-grouped producer'
         service.state['view']['workSurface'] = 'home'
@@ -222,10 +222,13 @@ async def test_workspace_chat_resource_key_tracks_only_effective_query_scope_and
     assert key() == workspace
     for field, value in [('workWorkspaceChats', {'workspaceId': 'one', 'query': 'beta', 'pages': {}}),
                          ('workWorkspaceChats', {'workspaceId': 'one', 'query': 'beta', 'pages': {'idle': 1}}),
-                         ('workWorkspaceId', 'two'), ('navAge', '24h')]:
+                         ('workWorkspaceId', 'two')]:
         before = key()
         service.state['view'][field] = value
         assert key() != before
+    before = key()
+    service.state['view']['navAge'] = '24h'
+    assert key() == before
 
 
 async def test_late_workspace_query_never_becomes_another_workspaces_query(service):

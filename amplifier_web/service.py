@@ -88,6 +88,7 @@ ACTION_DEFINITIONS = {
     "workspace.restore": ("Restore an archived workspace to active navigation.", schema({"id":string(100)})),
     "workspace.rename": ("Rename a workspace registration", schema({"id":string(100),"name":string(200)})),
     "workspace.remove": ("Remove a workspace registration without deleting folders or chats", schema({"id":string(100)})),
+    "workspace.previewFile": ("Read up to 512 KiB of a file inside an available registered workspace without opening a chat. Never executes content or changes selection.", schema({"workspace":string(4000), "path":string(4000)}, ["workspace", "path"])),
     "workspace.pin": ("Pin or unpin a registered workspace, including one with no chats. A passive ordered app preference, independent of chat pins, selection and recency. Unavailable registrations retain their pins; explicit removal prunes them.", schema({"id": {**string(100), "minLength": 1}, "pinned": {"type": "boolean"}}, ["id", "pinned"])),
     "workspace.pinOrder": ("Reorder every currently pinned workspace ID exactly once, including unavailable folders. Read the complete pinnedWorkspaceIds vector from shell.query; no selection or execution.", schema({"ids": {"type": "array", "maxItems": 10000, "uniqueItems": True, "items": {**string(100), "minLength": 1}}})),
     "workspace.starters.list": ("List built-in and custom workspace starters. Reading never creates files or changes existing workspaces.", schema()),
@@ -2196,6 +2197,17 @@ class AppService:
             raise AppError(str(exc)) from None
         from .workspace_work_effects import guard as work_effect_guard
         work_effect_guard(self, action, args, origin, caller_session_id)
+        if action == 'workspace.previewFile':
+            # Passive content read: keep normal validation and admission, but
+            # never select a chat, create a command receipt or save app state.
+            if admission_check is not None:
+                admission_check()
+            from .workspace_canvas import preview_workspace_file
+            try:
+                result = preview_workspace_file(self.state, args['workspace'], args['path'])
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise AppError(str(exc)) from None
+            return {'accepted': True, 'result': result}
         from .update_drain import wait_admission
         from .safe_update import idle_wait
         if idle_wait(self.state.get('updates', {})) and not action.startswith('session.handoff.') and not (
@@ -4058,7 +4070,7 @@ class AppService:
                 allowed.update({'workHomeView', 'workHomeFilter', 'workHomeScope', 'workHomeQuery', 'workHomePages'})
                 allowed.add('workWorkspaceChats')
                 allowed.update({'navMode', 'navStatusCollapsed', 'navStatusExpanded', 'navStatusPages'})
-                allowed.add('navAge')
+                allowed.update({'navAge', 'navPinnedWorkspaceLocation'})
                 allowed.add('draftDocument')
                 if 'draftDocument' in patch and 'draft' not in patch:
                     raise AppError('Save quoted content with its draft text.')
@@ -6582,6 +6594,12 @@ class AppService:
             from .history_query import query_history
             return await query_history(self, args, session_id)
         if operation in {"get_state", "state.get"}:
+            if args.get('path') == '/settings/catalog':
+                from .settings_navigation import settings_catalog
+                try:
+                    return settings_catalog(args.get('query'))
+                except ValueError as exc:
+                    raise AppError(str(exc)) from None
             await self._flush_pending_progress()
             from .agent_state import read_state
             return read_state(agent_snapshot(args.get('clientId')), args, session_id=session_id, resolve=self.state_resource, directory=self.directory)
@@ -6610,7 +6628,7 @@ class AppService:
                         revision=self.state['revision'], command_id=args.get('id'))
                 return domain_receipt(result, action=args['action'], session_id=session_id,
                                       revision=self.state['revision'])
-            if args['action'] in {'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status'}:
+            if args['action'] in {'workspace.previewFile', 'workspace.environments.removal.read', 'workspace.environments.removal.list', 'assignment.brief', 'conversation.configuration', 'instanceBranding.get', 'context.maintenance.status'}:
                 # Do not infer nativeProject, flush progress or build a snapshot:
                 # even _session(hydrate=False) admits dormant owners. Each passive
                 # action validates its own caller scope without runtime demand.

@@ -11,7 +11,7 @@ from test_shell_modules import service, settled_resources
 @pytest.mark.parametrize('resource,section', [('sidebarSearch', 'search'), ('sidebarWorkspace', 'workspace'),
     ('workHome', None), ('workStatusIdle', None), ('recentNavigation', None), ('workspaceShortcuts', None)])
 @pytest.mark.parametrize('age,seconds', [('24h', 86400), ('14d', 1209600)])
-async def test_grouped_cutoff_expires_through_settled_browser_delivery(service, monkeypatch, resource, section, age, seconds):
+async def test_only_recent_cutoff_expires_through_settled_browser_delivery(service, monkeypatch, resource, section, age, seconds):
     from amplifier_web import chat_navigation
     now = [1_800_000_000]
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now[0])
@@ -33,7 +33,7 @@ async def test_grouped_cutoff_expires_through_settled_browser_delivery(service, 
             if resource == 'workHome':
                 return value['workHome']['groups']['idle']
             if resource == 'workspaceShortcuts':
-                assert value['navigationAge'] == age
+                assert 'navigationAge' not in value
                 rows = value['workspaceShortcuts']
                 return {'total': sum(row['chatCount'] for row in rows), 'items': [row for row in rows if row['chatCount']]}
             return value[resource]
@@ -41,14 +41,20 @@ async def test_grouped_cutoff_expires_through_settled_browser_delivery(service, 
         assert service.browser_state() is first
         revision = service.state['revision']
         now[0] += 60
-        # The browser snapshot and settled resource fast paths must both see time.
+        # Search still refreshes date-group labels. Only Recent loses membership;
+        # Home, Status and workspace aggregates have no age-clock dependency.
         changed = service.browser_state()
-        assert changed is not first
+        assert (changed is not first) == (resource in {'recentNavigation', 'sidebarSearch', 'sidebarWorkspace'})
         await settled_resources(service, 'age-client')
         service._client_snapshots.pop('age-client', None)
         expired = service.browser_state()
-        assert page(expired)['total'] == 0
-        assert page(expired)['items'] == []
+        if resource == 'recentNavigation':
+            assert page(expired)['total'] == 0
+            assert page(expired)['items'] == []
+        else:
+            assert page(expired)['total'] == page(first)['total']
+            assert [row.get('id', row.get('workspaceId')) for row in page(expired)['items']] == [
+                row.get('id', row.get('workspaceId')) for row in page(first)['items']]
         assert service.state['revision'] == revision
         assert service.browser_state() is expired
 

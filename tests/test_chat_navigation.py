@@ -71,11 +71,10 @@ def test_warm_catalog_pin_changes_rebuild_age_membership_and_group_metadata(monk
         projections.pins_changed(state)
         actual = projections.chats(state, section=section)
         assert actual == chat_navigation.snapshot(state, section=section)
+        assert set(ids(actual)) == ({'fresh', *pins} if section == 'shortcuts'
+                                    else {'fresh', 'expired', 'old-pin'})
         if section in {'search', 'workspace'}:
-            assert set(ids(actual)) == {'fresh', *pins}
             assert all(row['group']['id'] == 'pin' for row in actual['items'] if row['pinned'])
-        else:
-            assert set(ids(actual)) == {'fresh', *pins}
     assert first['items'][0]['pinned'] == (section in {'search', 'workspace'})
 
 

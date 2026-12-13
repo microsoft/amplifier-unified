@@ -48,7 +48,8 @@ async def test_age_is_private_durable_and_never_saves_history(app, monkeypatch, 
         result = await command(app, {'navAge': age}, command_id='age')
     assert result['state']['view']['navAge'] == age
     assert result['state']['view']['draft'] == 'Keep old reading draft'
-    assert result['state']['view']['workHomePages'] == result['state']['view']['navStatusPages'] == {}
+    assert result['state']['view']['workHomePages'] == {'idle': 4}
+    assert result['state']['view']['navStatusPages'] == {'idle': 3}
     assert app.clients.records['two'] == other
     assert app._state['sessions'] == before
     assert json.loads(app.db.execute("SELECT value FROM client_views WHERE id='one'").fetchone()[0])['view']['navAge'] == age

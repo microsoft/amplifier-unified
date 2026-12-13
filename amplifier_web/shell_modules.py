@@ -89,6 +89,7 @@ BUILTINS = {name: {'id': name, 'version': '1.0.0', 'apiVersion': API, 'profile':
             for name in ['builtin.workspaces', 'builtin.chats']}
 BUILTINS.update(components.BUILTINS)
 VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
+VIEW_KEYS.add('navPinnedWorkspaceLocation')
 EDIT_STATE = {'type': 'object', 'additionalProperties': False, 'properties': {
     'mode': {'enum': ['add', 'rename', 'remove', 'chat-rename', 'chat-delete']}, 'id': {'type': 'string', 'maxLength': 200},
     'path': {'type': 'string', 'maxLength': 4000}, 'name': {'type': 'string', 'maxLength': 200},
@@ -506,6 +507,8 @@ class ShellModules:
         view['navStatusPages'] = state.get('view', {}).get('navStatusPages', {})
         if instance['package'] in BUILTINS:
             view['navAge'] = state.get('view', {}).get('navAge', 'all')
+            for key, default in (('navShowAgentCreated', False), ('navPinnedWorkspaceLocation', 'pinned')):
+                view[key] = state.get('view', {}).get(key, view.get(key, default))
         view.setdefault('navWorkspaceMode', 'recent')
         scope = instance.get('scope', {})
         workspace_id = scope.get('workspaceId') if scope.get('mode') == 'pinned' else state.get('selectedWorkspaceId')
@@ -627,7 +630,10 @@ class ShellModules:
                         if step:
                             activity_by_id[sid]['step'] = step
         overview = ({'items': [copy.deepcopy(workspace)] if workspace else [], 'nextOffset': None} if pinned_scope else listing(self.service.state['workspaces'], {'query': '', 'offset': 0})) if wants('workspaceOverview') else None
-        shortcuts = projections.workspace_shortcuts(scoped, workspace_id=workspace_id if pinned_scope else None) if wants('workspaceShortcuts') else None
+        shortcuts = projections.workspace_shortcuts(
+            scoped, workspace_id=workspace_id if pinned_scope else None,
+            exclude_pinned=view.get('navPinnedWorkspaceLocation', 'pinned') == 'pinned',
+            pin_first=view.get('navPinnedWorkspaceLocation') == 'workspaces') if wants('workspaceShortcuts') else None
         context_workspace = workspace
         if workspace is not None and context_visible_ids is not None:
             # Private bundled context needs the selected registration, not its

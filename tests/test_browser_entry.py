@@ -38,6 +38,21 @@ def binding():
     return entry.Binding("b" * 32, "c" * 64, ORIGIN, SID)
 
 
+def test_sign_in_help_resolves_current_settings_breadcrumb(owner, tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as navigation
+    catalog = tmp_path / 'settings-catalog.json'
+    catalog.write_text(json.dumps({'entries': [{
+        'id': 'sign-in-password', 'label': 'Password', 'pageId': 'desktop',
+        'breadcrumbs': ['Settings', 'Devices <test>', 'Password'],
+    }]}))
+    monkeypatch.setattr(navigation, 'CATALOG_PATH', catalog)
+    monkeypatch.setattr(entry, '_other_address', lambda request: True)
+    request = make_mocked_request('GET', '/login', app=owner)
+    page = entry.remote_login_page(request).text
+    assert 'Settings → Devices &lt;test&gt; → Password' in page
+    assert '__SETTINGS_PATH__' not in page and 'Devices <test>' not in page
+
+
 def test_hash_only_binding_expiry_capacity_and_atomic_replay():
     now = [10]
     store = entry.GrantStore(capacity=1, clock=lambda: now[0])

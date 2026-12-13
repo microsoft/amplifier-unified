@@ -21,6 +21,26 @@ class Previous:
         assert not any((m.metadata or {}).get('coordinationObservation') for m in request.messages)
 
 
+def test_idle_reference_is_compact_but_active_and_unknown_stay_full():
+    from amplifier_web.coordination_delivery import reference_content
+    idle = {'assignment': None, 'grants': [], 'requests': [],
+            'awareness': {'peers': [], 'totalActivePeers': 0, 'truncated': False, 'nextOffset': None},
+            'work': {'available': False, 'required': {'status': 'unavailable'}}}
+    text = reference_content(idle)
+    assert 150 <= len(text) <= 250 and 'not authority' in text and 'not proven absent' in text
+    for key, value in [('assignment', {'id': 'active'}), ('grants', [{'id': 'grant'}]),
+                       ('requests', [{'id': 'request'}]), ('awareness', {'peers': [{'id': 'peer'}]}),
+                       ('work', {'available': True, 'required': {'status': 'available'}})]:
+        changed = {**idle, key: value}
+        assert reference_content(changed).endswith(json.dumps(changed, ensure_ascii=False, sort_keys=True))
+    assert 'authority' in reference_content({'status': 'unavailable', 'authority': 'unknown'})
+    for changed in ({**idle, 'status': 'unavailable'},
+                    {**idle, 'work': {**idle['work'], 'discovery': {'total': 5}}},
+                    {**idle, 'work': {**idle['work'], 'discovery': {'truncated': True}}},
+                    {**idle, 'work': {**idle['work'], 'discovery': {'nextAfter': 'more'}}}):
+        assert reference_content(changed).endswith(json.dumps(changed, ensure_ascii=False, sort_keys=True))
+
+
 def request(*messages, tools=True):
     return ChatRequest(messages=[Message(role='user', content='Inspect current work.'), *messages],
                        tools=[ToolSpec(name='app_control', parameters={'type': 'object'})] if tools else [])

@@ -95,7 +95,7 @@ async def test_independent_instances_clients_and_bounded_queries(service):
 
 
 @pytest.mark.asyncio
-async def test_catalog_group_is_local_and_age_is_shared_per_client(service):
+async def test_catalog_group_is_local_and_age_is_recent_only_per_client(service):
     service.clients.attach('browser-one')
     service.clients.attach('browser-two')
     composition = deepcopy(DEFAULT)
@@ -110,10 +110,12 @@ async def test_catalog_group_is_local_and_age_is_shared_per_client(service):
         await service.dispatch('view.update', {'patch': {'navAge': '7d'}})
         first = service.shell.inspect('browser-one', snapshots=True)['snapshots']
     assert first['chats']['sidebarNavigation']['search']['scope']['group'] == 'workspace'
-    assert first['chats']['sidebarNavigation']['search']['scope']['age'] == '7d'
+    assert first['chats']['sidebarNavigation']['search']['scope']['age'] == 'all'
     assert first['chats']['sidebarNavigation']['workspace']['scope']['group'] == 'status'
-    assert first['chats']['sidebarNavigation']['workspace']['scope']['age'] == '7d'
-    assert first['other-chats']['sidebarNavigation']['search']['scope']['age'] == '7d'
+    assert first['chats']['sidebarNavigation']['workspace']['scope']['age'] == 'all'
+    assert first['other-chats']['sidebarNavigation']['search']['scope']['age'] == 'all'
+    assert first['chats']['recentNavigation']['scope']['age'] == '7d'
+    assert first['other-chats']['recentNavigation']['scope']['age'] == '7d'
     with service.clients.bind('browser-two'):
         second = service.shell.inspect('browser-two', snapshots=True)['snapshots']
     assert second['chats']['sidebarNavigation']['search']['scope']['group'] == 'recent'

@@ -24,6 +24,8 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
+from .settings_navigation import resolve_breadcrumb
+
 ISSUE_PATH = "/api/browser-entry/issue"
 REDEEM_PATH = "/api/browser-entry/redeem"
 KEY_REDEEM_PATH = "/api/browser-entry/key/redeem"
@@ -31,11 +33,6 @@ KEY_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # 32 symbols: no 0, 1, I or O
 KEY_LENGTH = 25  # 125 bits.
 _KEY = re.compile(f"[{KEY_ALPHABET}]{{{KEY_LENGTH}}}")
 PASSWORD_PATH = "/connect/sign-in"   # The owner's page on this computer.
-# The way to that page in the app, as a person clicks it in the bundled web client (seen on a rendered client,
-# not read from its source). The Settings pages are the web client's: when it moves or renames them, change this
-# text with the selection of that client.
-SETTINGS_PATH = ('Open Settings, then "Advanced", then "Performance & runtime", then "Install app", '
-                 'then "Devices & apps". There, select "Set a password".')
 PASSWORD_MIN, PASSWORD_MAX = 12, 256
 _SCRYPT = "scrypt 15 8 1 "           # The start of a password's record: N = 2**15, r = 8, p = 1.
 # What a person does when the browser on this computer is not signed in
@@ -896,7 +893,6 @@ async def key_redeem(request):
     raise response
 
 
-_ON_THE_PC = "In Amplifier on the PC, " + SETTINGS_PATH[0].lower() + SETTINGS_PATH[1:].replace("&", "&amp;")
 _PASSWORD_FORM = f"""<form method="post" action="{KEY_REDEEM_PATH}">
 <input type="hidden" name="csrf" value="__CSRF__">
 <label for="username">Username</label>
@@ -922,7 +918,7 @@ _WITH_PASSWORD = (_PASSWORD_FORM
                   'If you set no username, it is the name of the Windows account that runs Amplifier on the PC. '
                   'A sign-in key also goes in the Password field. It needs the same username.</p>\n')
 _WITHOUT_PASSWORD = ('<p id="password-help">No Amplifier password is set. '
-                     "On the PC that runs Amplifier, open Amplifier and set a username and password there. "
+                     "On the PC that runs Amplifier, open __SETTINGS_PATH__ to set a username and password. "
                      "Or open a new terminal window there and run: amplifier browsers password.</p>\n")
 _NO_USERNAME = ('<p id="password-help">No Amplifier username is set. On the PC that runs Amplifier, '
                 'open a new terminal window and run: amplifier browsers password --username NAME.</p>\n')
@@ -954,6 +950,7 @@ def remote_login_page(request):
     Referrer-Policy is same-origin, not no-referrer: from a no-referrer page a
     browser sends "Origin: null" with the form, and the redeem check refuses it.
     """
+    import html
     from aiohttp import web
     from .auth import CSRF_COOKIE, _verified, new_csrf
     secret = request.app["session_secret"]
@@ -979,6 +976,7 @@ def remote_login_page(request):
         error = ""
     forms = _WITH_PASSWORD if with_password else {
         "none": _WITHOUT_PASSWORD, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
+    forms = forms.replace('__SETTINGS_PATH__', html.escape(resolve_breadcrumb('sign-in-password')))
     if with_password:
         try:
             if not sign_in_username(request.app["service"].data_dir):
@@ -992,7 +990,6 @@ def remote_login_page(request):
     launcher = ""
     script = ""
     if not _other_address(request):
-        import html
         script = '<script src="/browser-entry.js" defer></script>'
         step = next_step(request)
         if step == ON_THE_PC:

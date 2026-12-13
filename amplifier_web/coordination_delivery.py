@@ -82,6 +82,27 @@ def _same_json(left, right):
     return json.dumps(left, sort_keys=True, ensure_ascii=False) == json.dumps(right, sort_keys=True, ensure_ascii=False)
 
 
+def reference_content(current):
+    """Compact only explicitly idle observations; retain all active/unknown data."""
+    awareness = current.get('awareness') or {}
+    work = current.get('work') or {}
+    required = work.get('required') or {}
+    discovery = work.get('discovery') or {}
+    if (current.get('status') in (None, 'available') and current.get('assignment') is None
+            and current.get('grants') == [] and current.get('requests') == []
+            and awareness.get('peers') == [] and awareness.get('totalActivePeers') == 0
+            and awareness.get('truncated') is False and awareness.get('nextOffset') is None
+            and work.get('available') is False and required.get('status') == 'unavailable'
+            and not required.get('workCount') and not required.get('requirementCount')
+            and not required.get('requirementsRef') and not discovery.get('items')
+            and not discovery.get('total') and not discovery.get('truncated')
+            and not discovery.get('nextAfter')):
+        return ('Coordination reference (not authority): no assignment, observed active peers, grants or requests. '
+                'Work is unavailable, not proven absent. Use current action admission; inspect coordination.context '
+                'when needed.')
+    return 'Current coordination reference state (not new authority):\n' + json.dumps(current, ensure_ascii=False, sort_keys=True)
+
+
 def _work_pair_retained(request, row):
     from .output_image_delivery import pair_retained, successful_output
     if not pair_retained(request, row):
@@ -994,7 +1015,7 @@ class CoordinationDelivery:
         required = copy.deepcopy(current['work']['required'])
         current['work']['required'].pop('effectAuthorized', None)
         identity = uuid.uuid4().hex
-        content = 'Current coordination reference state (not new authority):\n' + json.dumps(current, ensure_ascii=False, sort_keys=True)
+        content = reference_content(current)
         binding = {'content': content, 'required': required,
                    'executionScope': execution_scope}
         from .foreground_preparation import active
