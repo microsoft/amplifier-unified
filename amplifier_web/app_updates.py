@@ -587,10 +587,15 @@ async def check(*, channel=None):
                            'An update is available. Amplifier will keep your chats and settings.' if available else
                            'Amplifier is up to date for this channel.')}
     except (ValueError, KeyError, RuntimeError, TimeoutError, OSError) as error:
+        reason = ('invalid_response' if isinstance(error, (ValueError, KeyError)) else
+                  'timeout' if isinstance(error, TimeoutError) else 'unavailable')
+        detail = (
+            'This installation could not read the published update channel. '
+            'Repair or reinstall Amplifier to update it. No update was installed.'
+            if reason == 'invalid_response' else
+            'Could not check this update channel. Check the connection and try again. No update was installed.')
         return {**base, 'status': 'check_failed', 'checkStage': 'release_metadata',
-                'checkReason': ('invalid_response' if isinstance(error, (ValueError, KeyError)) else
-                                'timeout' if isinstance(error, TimeoutError) else 'unavailable'),
-                'detail': 'Could not check this update channel. Check the connection and try again. No update was installed.'}
+                'checkReason': reason, 'detail': detail}
 
 def _require_channel(manager, release):
     from .release_channel_settings import selected
