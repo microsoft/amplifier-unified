@@ -150,20 +150,27 @@ def repair_snapshot(folder, *, expected_sha256, target):
     return {"sha256": hashlib.sha256(raw).hexdigest(), "files": len(observed), "bytes": total}
 
 
+def _bundle_error(message, reason):
+    """Attach a closed, path-free diagnostic reason code to a bundle ValueError."""
+    error = ValueError(message)
+    error.diagnostic_facts = {"reason": reason}
+    return error
+
+
 def load_manifest(folder, *, expected_sha256=None, target=None, check_cancelled=None):
     """Verify the bundle directory, manifest digest and inventory schema without hashing payload files."""
     folder = Path(folder).absolute()
     if _io_path(folder).is_symlink() or not _io_path(folder).is_dir():
-        raise ValueError("Bundle must be a real directory")
+        raise _bundle_error("Bundle must be a real directory", "bundle-manifest-mismatch")
     manifest = folder / MANIFEST
     if _regular(manifest).st_size > MAX_MANIFEST_BYTES:
-        raise ValueError("Bundle manifest is too large")
+        raise _bundle_error("Bundle manifest is too large", "bundle-manifest-mismatch")
     raw = _io_path(manifest).read_bytes()
     if expected_sha256 is not None:
         if not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256):
-            raise ValueError("Invalid selected bundle digest")
+            raise _bundle_error("Invalid selected bundle digest", "bundle-manifest-mismatch")
         if hashlib.sha256(raw).hexdigest() != expected_sha256:
-            raise ValueError("Bundle differs from the selected release")
+            raise _bundle_error("Bundle differs from the selected release", "bundle-manifest-mismatch")
     value = json.loads(raw, object_pairs_hook=_object)
     wanted = _bundle_inventory(value, target=target, check_cancelled=check_cancelled)
     return value, wanted
@@ -176,7 +183,7 @@ def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelle
                                   check_cancelled=check_cancelled)
     seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
     if seen != wanted.keys():
-        raise ValueError("Bundle is missing release files")
+        raise _bundle_error("Bundle is missing release files", "bundle-missing-file")
     return value
 
 
@@ -186,7 +193,7 @@ def _members(folder, wanted):
     for directory, dirs, names in os.walk(root, followlinks=False):
         for name in dirs:
             if (Path(directory) / name).is_symlink():
-                raise ValueError("Bundle cannot contain directory links")
+                raise _bundle_error("Bundle cannot contain directory links", "bundle-unlisted-file")
         for name in names:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
@@ -197,16 +204,16 @@ def _members(folder, wanted):
                 if is_generated_bytecode(relative, wanted):
                     _regular(folder / relative)
                     continue
-                raise ValueError(f"Bundle contains an unlisted file: {relative}")
+                raise _bundle_error(f"Bundle contains an unlisted file: {relative}", "bundle-unlisted-file")
             yield relative, folder / relative, entry
 
 
 def _verify_member(path, entry, *, check_cancelled=None):
     info = _regular(path)
     if info.st_size != entry["size"] or _digest(path, check_cancelled=check_cancelled) != entry["sha256"]:
-        raise ValueError("Bundle file differs from its release inventory")
+        raise _bundle_error("Bundle file differs from its release inventory", "bundle-file-modified")
     if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
-        raise ValueError("Bundle file mode differs from its release inventory")
+        raise _bundle_error("Bundle file mode differs from its release inventory", "bundle-file-modified")
 
 
 def _verify_members(folder, wanted, *, check_cancelled=None):

@@ -901,7 +901,9 @@ async def installed_target():
         from .consumer_installation import installed_target as consumer_target
         owned = await asyncio.to_thread(consumer_target, app_home())
         if Path(owned['python']) != packaged.python:
-            raise ValueError('The serving payload differs from the installer launch target')
+            error = ValueError('The serving payload differs from the installer launch target')
+            error.diagnostic_facts = {'reason': 'launcher-mismatch'}
+            raise error
         return None, str(owned['launcher']), Path(owned['python']), {
             'version': __version__, 'installation': str(owned['bootstrap']), 'source': None}
     uv=shutil.which('uv')
@@ -1109,7 +1111,9 @@ async def _activate(manager, *, force=None, holds=None):
         can_promote = await manager.diagnostics.run('bootstrap-artifact-compatibility',
             can_read_candidate, process, bootstrap, helper_python, validated, home=manager.home)
     if consumer is not None and not can_promote:
-        raise ValueError('This launcher cannot select a complete payload; update its native installer first.')
+        error = ValueError('This launcher cannot select a complete payload; update its native installer first.')
+        error.diagnostic_facts = {'reason': 'native-installer-required'}
+        raise error
     if sys.platform == 'win32' and (not can_promote or (artifact is None and consumer is None)):
         raise ValueError('Windows updates require an official qualified immutable app generation; '
                          'the current installation was not replaced.')

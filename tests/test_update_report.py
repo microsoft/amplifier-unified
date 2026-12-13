@@ -295,3 +295,58 @@ async def test_historical_operations_never_report_current_update_activity(
     assert not app.operations.active_session_ids()
     assert app.operations.status(sid, 'p1')['state'] == 'outcome_unknown'
     assert journal_bytes(app) == saved
+
+
+async def test_bundle_integrity_failure_emits_structured_reason_and_top_summary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from amplifier_web import consumer_bundles, update_diagnostics
+    folder = tmp_path / 'secret-user-path' / 'bundle'
+    (folder / 'python/bin').mkdir(parents=True)
+    py = folder / 'python/bin/python3.13'
+    py.write_bytes(b'py!')
+    py.chmod(0o755)
+    import hashlib
+    (folder / 'bundle.json').write_text(json.dumps({
+        'schema_version': 1, 'product': 'amplifier-unified', 'target': 'darwin-aarch64',
+        'version': '0.143.4', 'source': 'a' * 40, 'python': 'python/bin/python3.13',
+        'files': [{'path': 'python/bin/python3.13', 'size': 3,
+                   'sha256': hashlib.sha256(b'py!').hexdigest(), 'mode': 0o755}],
+    }))
+    (folder / 'extra.txt').write_text('unexpected')
+    captured = None
+    try:
+        consumer_bundles.validate_bundle(folder, target='darwin-aarch64')
+    except ValueError as error:
+        captured = update_diagnostics.exception_facts(error)
+    assert captured is not None
+    assert captured['errorType'] == 'ValueError'
+    assert captured['reason'] == 'bundle-unlisted-file'
+    assert captured['failureLocation'].startswith('amplifier_web.consumer_bundles:')
+    assert 'secret-user-path' not in json.dumps(captured)
+
+    failure = {
+        'id': '1' * 32, 'attemptId': '2' * 32, 'revision': '3' * 40, 'at': 100.0,
+        'kind': 'application', 'phase': 'target-discovery', 'status': 'failed',
+        **captured,
+    }
+    state = {
+        'phase': 'error', 'sequence': {'stage': 'application'},
+        'application': {'status': 'update', 'latest': 'v0.143.8'},
+        'items': [], 'diagnostics': {'events': [failure], 'lastFailure': failure},
+    }
+    manager = SimpleNamespace(
+        home=tmp_path, lock=asyncio.Lock(), requires_idle=lambda _s: False,
+        service=SimpleNamespace(state={'updates': state}), _active_update_evidence={},
+    )
+    monkeypatch.setattr(update_report, 'runtime_report', lambda _home: {})
+    report = await update_report.collect(manager)
+    keys = list(report.keys())
+    assert keys.index('summary') < keys.index('events')
+    assert report['summary']['phase'] == 'target-discovery'
+    assert report['summary']['reason'] == 'bundle-unlisted-file'
+    assert report['summary']['targetVersion'] == '0.143.8'
+    assert report['summary']['failureLocation'] == captured['failureLocation']
+    assert 'Repair installation' in report['summary']['guidance']
+    assert report['lastFailure']['reason'] == 'bundle-unlisted-file'
+    assert report['lastFailure']['failureLocation'] == captured['failureLocation']
+    assert 'secret-user-path' not in json.dumps(report)
