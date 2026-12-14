@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import selectors
+import sys
 import time
 import uuid
 
@@ -20,6 +21,31 @@ from .bundle_defaults import automatic_starter
 GIT_TIMEOUT_SECONDS = 180
 GIT_STDOUT_LIMIT = 65536
 GIT_STDERR_LIMIT = 1048576
+_WORKSPACE_GIT_EXCLUDE = (
+    '# Workspace notes only; projects retain independent Git history.\n'
+    '# Exclude all child folders (including future repositories).\n'
+    '/*/\n'
+    '*.env\n.env*\nkeys.env\n*.key\n*.pem\n*.p12\n*.pfx\n'
+    '*.log\n*.tmp\n.DS_Store\n'
+)
+_FCHDIR_EXEC = (
+    'import os,sys\n'
+    'try:\n'
+    ' fd=int(sys.argv[1]);os.fchdir(fd);os.close(fd);os.execvp(sys.argv[2],sys.argv[2:])\n'
+    'except BaseException as e:\n'
+    ' try:sys.stderr.write(f"{e}\\n");sys.stderr.flush()\n'
+    ' except BaseException:pass\n'
+    ' os._exit(127)\n'
+)
+
+
+def _uses_proc_self_fd():
+    return Path('/proc/self/fd').is_dir()
+
+
+def _record_file(value, path, status):
+    if not any(item.get('path') == path for item in value['files']):
+        value['files'].append({'path': path, 'status': status})
 
 
 def receipt_path(home, identity):
@@ -207,10 +233,13 @@ def _release_default(home, value, target):
         return
 
 
-def _raw_git(fd, *args, overrides=(), allow_missing=False, extra_fds=(), _anonymous=False, _timeout=None):
-    # The child inherits the pinned directory, so replacing a path or ancestor
-    # cannot redirect Git into a borrowed checkout. No shell or repo hooks.
-    directory = f'/proc/self/fd/{fd}' if Path('/proc/self/fd').is_dir() else f'/dev/fd/{fd}'
+def _raw_git(fd, *args, overrides=(), allow_missing=False, failure_message=None, _anonymous=False, _timeout=None):
+    # The child inherits the pinned directory descriptor, so replacing a path
+    # or ancestor cannot redirect Git into a borrowed checkout. No shell or
+    # repo hooks. On POSIX hosts without /proc/self/fd (such as macOS, where
+    # /dev/fd/<fd> is devfs and cannot be used as cwd), a fresh child
+    # interpreter calls os.fchdir(fd) + os.execvp so no Python preexec_fn runs
+    # after fork() in a multithreaded host.
     env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_SSH_COMMAND': 'ssh -oBatchMode=yes -oStrictHostKeyChecking=yes'}
     for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR',
@@ -219,9 +248,14 @@ def _raw_git(fd, *args, overrides=(), allow_missing=False, extra_fds=(), _anonym
     from .reset import repository_environment, anonymous_retry_environment
     if _anonymous or env.get('AMPLIFIER_GITHUB_ACCESS') == 'anonymous':
         env = repository_environment(env, anonymous=True)
-    process = subprocess.Popen(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
-                               '-c', 'protocol.file.allow=never', *overrides, *args],
-                               cwd=directory, pass_fds=(fd, *extra_fds), env=env, stdout=subprocess.PIPE,
+    command = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+               '-c', 'protocol.file.allow=never', *overrides, *args]
+    if _uses_proc_self_fd():
+        popen_args, popen_cwd = command, f'/proc/self/fd/{fd}'
+    else:
+        popen_args = [sys.executable, '-B', '-I', '-S', '-c', _FCHDIR_EXEC, str(fd), *command]
+        popen_cwd = None
+    process = subprocess.Popen(popen_args, cwd=popen_cwd, pass_fds=(fd,), env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
     output, error_output = bytearray(), bytearray()
     totals = {'stdout': 0, 'stderr': 0}
@@ -264,13 +298,15 @@ def _raw_git(fd, *args, overrides=(), allow_missing=False, extra_fds=(), _anonym
             process.wait()
             process.stdout.close()
             process.stderr.close()
+        if process.returncode == 127:
+            raise ValueError('Git could not be started in the workspace folder. Verify that Git is installed and accessible before retrying.')
         if process.returncode and not (allow_missing and process.returncode == 1):
             retry = anonymous_retry_environment(('git', *args), env, bytes(output), bytes(error_output))
             remaining = deadline - time.monotonic()
             if retry is not None and remaining > 0:
                 return _raw_git(fd, *args, overrides=overrides, allow_missing=allow_missing,
-                                extra_fds=extra_fds, _anonymous=True, _timeout=remaining)
-            raise ValueError('Repository access failed. Check its source, branch and Git credentials before retrying.')
+                                failure_message=failure_message, _anonymous=True, _timeout=remaining)
+            raise ValueError(failure_message or 'Repository access failed. Check its source, branch and Git credentials before retrying.')
         return output.decode().strip()
 
 
@@ -286,28 +322,102 @@ def _git(fd, *args):
     return _raw_git(fd, *args, overrides=overrides)
 
 
+def _read_regular_file(parent_fd, name, *, limit=1048576):
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent_fd)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'{name} is not a regular file.')
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f'{name} exceeds the setup inspection limit.')
+        return data
+
+
+def _verify_workspace_git(root, metadata, value, *, require_config=False):
+    """Verify pinned workspace Git metadata and effective exclusion rules."""
+    expected_identity = value.get('rootGit', {}).get('directoryIdentity')
+    current = os.stat('.git', dir_fd=root, follow_symlinks=False)
+    if [current.st_dev, current.st_ino] != expected_identity:
+        raise ValueError('Workspace Git location changed. Preserve and inspect the retained metadata.')
+    if require_config:
+        if _raw_git(
+            metadata, '--git-dir=.', 'rev-parse', '--resolve-git-dir', '.',
+            failure_message='Retained .git directory is not a valid Git repository.',
+        ) != '.':
+            raise ValueError('Retained .git directory is not a valid Git repository.')
+        if _raw_git(
+            metadata, '--git-dir=.', 'config', '--local', '--get', 'core.bare',
+            allow_missing=True,
+            failure_message='Retained workspace Git configuration could not be read.',
+        ) != 'false':
+            raise ValueError('Retained workspace Git configuration is incomplete (core.bare).')
+        if _raw_git(
+            metadata, '--git-dir=.', 'config', '--local', '--get', 'core.worktree',
+            allow_missing=True,
+            failure_message='Retained workspace Git configuration could not be read.',
+        ) != '..':
+            raise ValueError('Retained workspace Git configuration is incomplete (core.worktree).')
+        info_fd = os.open('info', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=metadata)
+        try:
+            exclude_bytes = _read_regular_file(info_fd, 'exclude')
+        finally:
+            os.close(info_fd)
+        if exclude_bytes != _WORKSPACE_GIT_EXCLUDE.encode():
+            raise ValueError('Retained workspace Git exclusion rules in .git/info/exclude do not match expected exclusions.')
+        # Missing .gitignore is acceptable when exact info/exclude rules and
+        # check-ignore probes hold, avoiding a wedge after a crash between writes.
+        try:
+            gitignore_bytes = _read_regular_file(root, '.gitignore')
+        except FileNotFoundError:
+            gitignore_bytes = None
+        if gitignore_bytes is not None:
+            gitignore_text = gitignore_bytes.decode('utf-8', errors='replace').lstrip('\ufeff')
+            if any(line.startswith('!') for line in gitignore_text.splitlines()):
+                raise ValueError('Preserved .gitignore contains negation rules that may override workspace exclusions. Review .gitignore; existing files and Git metadata were retained.')
+    probes = ['.amplifier/settings.yaml', '.env', 'keys.env', 'project-check/source.txt',
+              *[row['directory'] + '/source.txt' for row in value['repositories']]]
+    for probe in probes:
+        # Higher-precedence negations in a preserved .gitignore can
+        # override info/exclude. Refuse protected readiness, not files.
+        if _raw_git(
+            root, 'check-ignore', '--no-index', '--', probe,
+            allow_missing=True,
+            failure_message='Local workspace Git exclusion check failed. Verify that Git is installed and inspect .git before retrying.',
+        ) != probe:
+            raise ValueError('Preserved ignore rules override workspace exclusions. Review .gitignore; existing files and Git metadata were retained.')
+    after = os.stat('.git', dir_fd=root, follow_symlinks=False)
+    if [after.st_dev, after.st_ino] != expected_identity:
+        raise ValueError('Workspace Git location changed. Preserve and inspect the retained metadata.')
+
+
 def _workspace_git(root, value, target):
     """Initialize only our allocated root; never reinitialize borrowed metadata."""
     saved = value.get('rootGit', {})
     if saved.get('status') in {'ready', 'preserved'}:
         return
-    if saved:
+    if saved and saved.get('status') != 'pending':
         raise ValueError('Workspace Git initialization was interrupted. Preserve and inspect .git; initialization was not replayed.')
-    try:
-        existing = os.stat('.git', dir_fd=root, follow_symlinks=False)
-    except FileNotFoundError:
-        existing = None
-    if existing:
-        if stat.S_ISLNK(existing.st_mode):
-            raise ValueError('Existing workspace Git metadata is a symlink. It was preserved; no initialization was performed.')
-        value['rootGit'] = {'status': 'preserved', 'note': 'Existing Git metadata and ignore rules were not modified.'}
+    reuse_identity = saved.get('directoryIdentity') if saved.get('status') == 'pending' else None
+    if reuse_identity:
+        value['rootGit'] = {'status': 'running', 'directoryIdentity': reuse_identity}
         atomic(target, value)
-        return
-    # Reserve the Git directory exclusively before admission is persisted.
-    os.mkdir('.git', mode=0o700, dir_fd=root)
-    info = os.stat('.git', dir_fd=root, follow_symlinks=False)
-    value['rootGit'] = {'status': 'running', 'directoryIdentity': [info.st_dev, info.st_ino]}
-    atomic(target, value)
+    else:
+        try:
+            existing = os.stat('.git', dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            existing = None
+        if existing:
+            if stat.S_ISLNK(existing.st_mode):
+                raise ValueError('Existing workspace Git metadata is a symlink. It was preserved; no initialization was performed.')
+            value['rootGit'] = {'status': 'preserved', 'note': 'Existing Git metadata and ignore rules were not modified.'}
+            atomic(target, value)
+            return
+        # Reserve the Git directory exclusively before admission is persisted.
+        os.mkdir('.git', mode=0o700, dir_fd=root)
+        info = os.stat('.git', dir_fd=root, follow_symlinks=False)
+        value['rootGit'] = {'status': 'running', 'directoryIdentity': [info.st_dev, info.st_ino]}
+        atomic(target, value)
     try:
         metadata = os.open('.git', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
         try:
@@ -316,43 +426,30 @@ def _workspace_git(root, value, target):
                 raise ValueError('Workspace Git metadata changed during initialization. Preserve and inspect it.')
             if os.listdir(metadata):
                 raise ValueError('Workspace Git metadata is not empty before initialization. Preserve and inspect it; borrowed Git was not modified.')
-            descriptor = f'/proc/self/fd/{metadata}' if Path('/proc/self/fd').is_dir() else f'/dev/fd/{metadata}'
-            _raw_git(root, '--git-dir=' + descriptor, 'init', '--template=', '--initial-branch=main', extra_fds=(metadata,))
-            # Git cannot infer a worktree from a descriptor spelling. Persist
-            # a portable parent-relative binding, never the transient fd path.
-            _raw_git(root, '--git-dir=' + descriptor, 'config', '--local', 'core.bare', 'false', extra_fds=(metadata,))
-            _raw_git(root, '--git-dir=' + descriptor, 'config', '--local', 'core.worktree', '..', extra_fds=(metadata,))
-            ignored = (
-                '# Workspace notes only; projects retain independent Git history.\n'
-                '# Exclude all child folders (including future repositories).\n'
-                '/*/\n'
-                '*.env\n.env*\nkeys.env\n*.key\n*.pem\n*.p12\n*.pfx\n'
-                '*.log\n*.tmp\n.DS_Store\n'
-            )
+            # Run directly with metadata as pinned cwd and --git-dir=. so no
+            # /proc/self/fd or /dev/fd git-dir spelling is needed.
+            local_git_error = 'Local workspace Git initialization failed. Verify that Git is installed and inspect .git before retrying.'
+            _raw_git(metadata, '--git-dir=.', 'init', '--template=', '--initial-branch=main', failure_message=local_git_error)
+            # Persist a portable parent-relative worktree binding.
+            _raw_git(metadata, '--git-dir=.', 'config', '--local', 'core.bare', 'false', failure_message=local_git_error)
+            _raw_git(metadata, '--git-dir=.', 'config', '--local', 'core.worktree', '..', failure_message=local_git_error)
             # This is newly-owned metadata; never mutate a borrowed repository.
-            status = _write_new(metadata, 'info', 'exclude', ignored)
+            status = _write_new(metadata, 'info', 'exclude', _WORKSPACE_GIT_EXCLUDE)
             if status != 'created':
                 raise ValueError('Unexpected workspace Git exclusion file. Preserve and inspect it.')
-            status = _write_new(root, '', '.gitignore', ignored)
-            value['files'].append({'path': '.gitignore', 'status': status})
+            status = _write_new(root, '', '.gitignore', _WORKSPACE_GIT_EXCLUDE)
+            _record_file(value, '.gitignore', status)
             if status == 'preserved':
                 raise ValueError('Existing .gitignore was preserved. Its rules need review before workspace Git exclusions can be claimed safe; initialization was retained, not repeated.')
-            current = os.stat('.git', dir_fd=root, follow_symlinks=False)
-            if [current.st_dev, current.st_ino] != value['rootGit']['directoryIdentity']:
-                raise ValueError('Workspace Git location changed. Preserve and inspect the retained metadata.')
-            probes = ['.amplifier/settings.yaml', '.env', 'keys.env', 'project-check/source.txt',
-                      *[row['directory'] + '/source.txt' for row in value['repositories']]]
-            for probe in probes:
-                # Higher-precedence negations in a preserved .gitignore can
-                # override info/exclude. Refuse protected readiness, not files.
-                if _raw_git(root, 'check-ignore', '--no-index', '--', probe, allow_missing=True) != probe:
-                    raise ValueError('Preserved ignore rules override workspace exclusions. Review .gitignore; existing files and Git metadata were retained.')
+            _verify_workspace_git(root, metadata, value)
         finally:
             os.close(metadata)
+        value['rootGit'].pop('note', None)
         value['rootGit']['status'] = 'ready'
         atomic(target, value)
-    except (ValueError, OSError):
+    except (ValueError, OSError) as exc:
         value['rootGit']['status'] = 'unknown'
+        value['rootGit']['note'] = str(exc) if isinstance(exc, ValueError) else 'Workspace Git initialization did not finish. Inspect retained setup before retrying.'
         atomic(target, value)
         raise
 
@@ -376,23 +473,23 @@ def run(home, identity, progress=None):
                 if starter.get('scratch'):
                     from .workspace_starters import SCRATCH_TEMPLATE
                     status = _write_new(root, '', 'SCRATCH.md', SCRATCH_TEMPLATE)
-                    value['files'].append({'path': 'SCRATCH.md', 'status': status})
+                    _record_file(value, 'SCRATCH.md', status)
                 if starter['instructions']:
                     status = _write_new(root, '', 'AGENTS.md', starter['instructions'] + '\n')
-                    value['files'].append({'path': 'AGENTS.md', 'status': status})
+                    _record_file(value, 'AGENTS.md', status)
                     # The host loads .amplifier/AGENTS.md automatically. The
                     # relative include keeps root guidance/memory portable.
                 if starter['instructions'] or starter.get('scratch'):
                     includes = ('@../AGENTS.md\n' if starter['instructions'] else '') + ('@../SCRATCH.md\n' if starter.get('scratch') else '')
                     status = _write_new(root, '.amplifier', 'AGENTS.md', includes)
-                    value['files'].append({'path': '.amplifier/AGENTS.md', 'status': status})
+                    _record_file(value, '.amplifier/AGENTS.md', status)
                 if starter['bundle'] or automatic_starter(starter):
                     import yaml
                     settings = {'bundle': {'releaseDefault': starter['id']}} if automatic_starter(starter) else {'bundle': {'active': starter['bundle']}}
                     if starter.get('bundleSource'):
                         settings['bundle']['added'] = {starter['bundle']: starter['bundleSource']}
                     status = _write_new(root, '.amplifier', 'settings.yaml', yaml.safe_dump(settings))
-                    value['files'].append({'path': '.amplifier/settings.yaml', 'status': status})
+                    _record_file(value, '.amplifier/settings.yaml', status)
                 if starter.get('rootGit'):
                     _workspace_git(root, value, target)
                 # Mark even empty scaffolds to make repeated imports independent.
@@ -473,16 +570,66 @@ def run(home, identity, progress=None):
         return value
 
 
+def _reconcile_root_git(root, value):
+    """Inspect retained workspace .git metadata read-only and qualify safe recovery."""
+    root_git = value.get('rootGit')
+    if not isinstance(root_git, dict) or root_git.get('status') not in {'unknown', 'running'}:
+        return False, None
+    try:
+        try:
+            existing = os.stat('.git', dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            value['rootGit'] = {
+                'status': 'pending',
+                'note': 'No .git directory exists; retry setup to initialize local workspace Git.',
+            }
+            return True, None
+        if stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
+            message = 'Workspace .git is not a regular directory. Preserve and review .git before inspecting setup again.'
+            value['rootGit'].update(status='unknown', note=message)
+            return False, message
+        metadata = os.open('.git', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        try:
+            opened = os.fstat(metadata)
+            if [opened.st_dev, opened.st_ino] != root_git.get('directoryIdentity'):
+                message = 'Retained .git folder does not match setup metadata. Preserve and review .git before inspecting setup again.'
+                value['rootGit'].update(status='unknown', note=message)
+                return False, message
+            if not os.listdir(metadata):
+                value['rootGit'] = {
+                    'status': 'pending',
+                    'directoryIdentity': [opened.st_dev, opened.st_ino],
+                    'note': 'Retained .git directory is empty; retry setup to initialize local workspace Git.',
+                }
+                return True, None
+            _verify_workspace_git(root, metadata, value, require_config=True)
+            value['rootGit'] = {
+                'status': 'ready',
+                'directoryIdentity': [opened.st_dev, opened.st_ino],
+                'note': 'Verified retained local workspace Git and exclusions.',
+            }
+            return True, None
+        finally:
+            os.close(metadata)
+    except (ValueError, OSError) as exc:
+        detail = str(exc) if isinstance(exc, ValueError) else 'Retained .git metadata cannot be verified.'
+        if not any(token in detail for token in ('.gitignore', 'Git could not be started', 'Verify that Git is installed', 'Preserve and review')):
+            detail = f'{detail} Preserve and review .git before inspecting setup again.'
+        value['rootGit'].update(status='unknown', note=detail)
+        return False, detail
+
+
 def reconcile(home, identity):
-    """Qualify exact retained imports using local, read-only Git checks."""
+    """Qualify exact retained imports and workspace Git metadata using local, read-only checks."""
     target = receipt_path(home, identity)
     with FileLock(str(target) + '.lock', timeout=0):
         value = inspect(home, identity)
         _validate_created_directory(value)
         root = os.open(value['path'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            root_git_reconciled, root_git_error = _reconcile_root_git(root, value)
             for row in value['repositories']:
-                if row['status'] != 'unknown':
+                if row['status'] not in {'unknown', 'running'}:
                     continue
                 try:
                     fd = os.open(row['directory'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
@@ -506,7 +653,22 @@ def reconcile(home, identity):
             _validate_created_directory(value)
         finally:
             os.close(root)
-        value.update(status='ready' if value.get('scaffolded') and all(row['status'] == 'ready' for row in value['repositories']) else 'partial',
-                     revision=value['revision'] + 1)
+        root_git_status = value.get('rootGit', {}).get('status')
+        root_git_ready = root_git_status in {None, 'ready', 'preserved'}
+        all_repos_ready = all(row['status'] == 'ready' for row in value['repositories'])
+        if value.get('scaffolded') and root_git_ready and all_repos_ready:
+            status = 'ready'
+            value['error'] = None
+        elif not value.get('scaffolded') and root_git_status == 'unknown':
+            status = 'failed'
+            if root_git_error:
+                value['error'] = root_git_error
+        else:
+            status = 'partial'
+            if root_git_error:
+                value['error'] = root_git_error
+            elif root_git_reconciled:
+                value['error'] = next((row['error'] for row in value['repositories'] if row.get('error')), None)
+        value.update(status=status, revision=value['revision'] + 1)
         atomic(target, value)
         return value
