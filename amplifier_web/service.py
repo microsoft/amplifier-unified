@@ -5669,6 +5669,20 @@ class AppService:
                 session['lastRequestContext'] = context_summary(usage)
                 choices = (session.get('runtimeReport') or {}).get('provider_choices', ())
                 session['nextMessageImpact'] = impact(usage, choices)
+        elif foreground_model and payload.get('phase') == 'error':
+            failure_info = payload.get('failure') if isinstance(payload.get('failure'), dict) else {}
+            if (failure_info.get('category') == 'context_limit'
+                    or payload.get('errorCode') == 'context_limit'
+                    or payload.get('errorType') == 'ContextLengthError'):
+                from .next_message_impact import context_limit_summary
+                previous = session.get('_lastPromptUsage') or {}
+                started = payload.get('startedAt', 0)
+                if isinstance(started, (int, float)) and started >= previous.get('startedAt', 0):
+                    # Never leave an earlier smaller call's percentage badge (e.g. 9%)
+                    # displayed right beneath a context_limit failure.
+                    session['_lastPromptUsage'] = {'startedAt': started}
+                    session['lastRequestContext'] = context_limit_summary(payload)
+                    session.pop('nextMessageImpact', None)
         if (payload.get('incompleteHistoryDispatched') is True and payload.get('kind') == 'llm'
                 and payload.get('phase') == 'running' and not payload.get('purpose')
                 and payload.get('sessionId') == payload.get('rootSessionId') == session['id']):

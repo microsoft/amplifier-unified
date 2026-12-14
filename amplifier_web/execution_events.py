@@ -319,6 +319,10 @@ class ExecutionEvents:
         diagnostic = observe(public_trace, trace, capture, captured_budget)
         safe_begin(observer, row, request, provider, request_options,
                    defaults, captured_budget, diagnostic)
+        budget = (captured_budget or {}).get('budget') if isinstance(captured_budget, dict) else None
+        preflight_tokens = budget.get('estimated_input_tokens') if isinstance(budget, dict) else None
+        if type(preflight_tokens) is int and preflight_tokens > 0:
+            row['_preflightInputTokens'] = preflight_tokens
         return row
 
     async def provider_call(self, sid, provider, request, invoke, *, label=None, run_id=None,
@@ -368,6 +372,7 @@ class ExecutionEvents:
     async def _observed_provider_call(self, sid, provider, request, invoke, *, label=None, run_id=None,
                                       request_options=None, foreground=False):
         row = await self._begin_provider_call(sid, provider, request, label=label, run_id=run_id, request_options=request_options)
+        preflight_tokens = row.pop('_preflightInputTokens', None)
         from .context_inspection_adapter import safe_observe
         token = CURRENT_CALL.set(row["id"])
         owner = CURRENT_PROVIDER.set(id(provider))
@@ -388,7 +393,14 @@ class ExecutionEvents:
             return response
         except BaseException as exc:
             from .session_health import exception_details
-            failure = {} if isinstance(exc, asyncio.CancelledError) else {'failure': exception_details(exc)}
+            detail = None if isinstance(exc, asyncio.CancelledError) else exception_details(exc)
+            failure = {} if detail is None else {'failure': detail}
+            if detail is not None and detail.get('category') == 'context_limit':
+                rejected = getattr(exc, 'context_input_tokens', None)
+                if type(rejected) is not int or rejected <= 0:
+                    rejected = preflight_tokens
+                if type(rejected) is int and rejected > 0:
+                    failure['rejectedInputTokens'] = rejected
             if isinstance(exc, _ImageOperationResult):
                 # A received unsuccessful artifact can still report paid usage.
                 # Retain only normalized public evidence, never its payload.
@@ -475,9 +487,11 @@ class ExecutionEvents:
                         await iterator.aclose()
                 return
             row = await self._begin_provider_call(sid, provider, request, run_id=run_id, request_options=kwargs)
+            preflight_tokens = row.pop('_preflightInputTokens', None)
             self.streaming_calls.add(row["id"])
             iterator = None
             phase = "completed"
+            failure_fields = {}
             returned_text = False
             admission = AdmittedProviderCall(row['id'], self.root_id, sid, self.admission_guard is not None)
             async def scoped(awaitable):
@@ -517,6 +531,16 @@ class ExecutionEvents:
                 raise
             except BaseException as exc:
                 phase = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+                if phase == "error":
+                    from .session_health import exception_details
+                    detail = exception_details(exc)
+                    failure_fields = {'failure': detail}
+                    if detail.get('category') == 'context_limit':
+                        rejected = getattr(exc, 'context_input_tokens', None)
+                        if type(rejected) is not int or rejected <= 0:
+                            rejected = preflight_tokens
+                        if type(rejected) is int and rejected > 0:
+                            failure_fields['rejectedInputTokens'] = rejected
                 raise
             finally:
                 try:
@@ -526,7 +550,7 @@ class ExecutionEvents:
                     phase = "error"
                     raise
                 finally:
-                    terminal = {**self.nodes[row["id"]], "phase": phase, "endedAt": time.time()}
+                    terminal = {**self.nodes[row["id"]], "phase": phase, "endedAt": time.time(), **failure_fields}
                     if returned_text and phase == 'completed':
                         terminal['modelOutcome'] = {'text': True}
                     from .context_inspection_adapter import safe_observe
