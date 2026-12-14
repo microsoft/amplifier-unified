@@ -85,7 +85,6 @@ CODE_LABELS = {
     "runtime_send": ("amplifier_web.runtime", "RuntimeManager.send"),
     "runtime_input_start": ("amplifier_web.runtime", "RuntimeManager._start_for_input"),
     "runtime_reply": ("amplifier_web.runtime", "RuntimeManager._reply"),
-    "runtime_profiles": ("amplifier_web.runtime_profiles", "ensure"),
     "worker_start": ("__main__", "Worker.start"),
     "worker_bridge": ("__main__", "Worker.bridge"),
     "manager_prepare": ("amplifier_web.host.session", "prepare_manager"),
@@ -168,19 +167,23 @@ class Provider:
                 or not any(m.role == "user" and "DEFAULT_COMMAND_TURN" in str(m.content) for m in request.messages)):
             return ChatResponse(content=[TextBlock(text="Fixture validation")])
         config = self.config
-        prefix = Path(config["project"]) / ".venv"
-        assert Path(sys.prefix).resolve() == prefix.resolve()
-        assert Path(sys.executable).samefile(prefix / "Scripts/python.exe")
+        if config.get("unifiedRuntime"):
+            prefix = Path(config["prefix"])
+            assert Path(sys.prefix).resolve() == prefix.resolve()
+            assert Path(sys.executable).samefile(config["python"])
+        else:
+            prefix = Path(config["project"]) / ".venv"
+            assert Path(sys.prefix).resolve() == prefix.resolve()
+            assert Path(sys.executable).samefile(prefix / "Scripts/python.exe")
         app = importlib.import_module("amplifier_web")
         app_dir = Path(app.__file__).resolve().parent
         assert app_dir == Path(config["app"]).resolve()
         assert Path(sys.modules["__main__"].__file__).resolve() == app_dir / "runtime_worker.py"
-        # Actual shipped bootstrap exposes app packages, NOT the host's whole
-        # site-packages directory or distribution metadata to worker resolution.
-        assert app_dir.parent not in {Path(p).resolve() for p in sys.path if p}
-        try: metadata.distribution("amplifier-unified")
-        except metadata.PackageNotFoundError: pass
-        else: raise AssertionError("Host distribution metadata leaked into worker")
+        if not config.get("unifiedRuntime"):
+            assert app_dir.parent not in {Path(p).resolve() for p in sys.path if p}
+            try: metadata.distribution("amplifier-unified")
+            except metadata.PackageNotFoundError: pass
+            else: raise AssertionError("Host distribution metadata leaked into worker")
         for name, expected in config["appHashes"].items():
             assert hashlib.sha256((app_dir / name).read_bytes()).hexdigest() == expected
         imports = {}
@@ -1652,7 +1655,6 @@ async def journey(root, wheel, report):
     from amplifier_web.deployment import write_private
     from amplifier_web.runtime import RuntimeManager
     from amplifier_web.runtime_environment import manifest_path, project_path
-    from amplifier_web.runtime_profiles import ensure
     from amplifier_web.service import AppService
     from amplifier_web.session_files import sessions_dir
     from amplifier_web.windows_files import directory
@@ -1683,7 +1685,8 @@ async def journey(root, wheel, report):
                 "source": "git+https://github.com/microsoft/amplifier-module-context-simple@main"}},
         "providers": [{"module": "provider-default-fixture", "source": str(provider.parent),
             "config": {"project": str(project), "app": str(app), "appHashes": hashes,
-                       "imports": IMPORTS, "proof": str(root / "worker-proof.json")}}],
+                       "imports": IMPORTS, "proof": str(root / "worker-proof.json"),
+                       "python": sys.executable, "prefix": sys.prefix, "unifiedRuntime": True}}],
     }), owned_root=root)
     runtime = RuntimeManager(startup_timeout=900, retention={"prewarm_on_select": False})
     assert runtime.command is None
@@ -1695,8 +1698,6 @@ async def journey(root, wheel, report):
         await service.dispatch("session.create", {"bundle": str(bundle)})
         session = service._session()
         sid = session["id"]
-        # Exercise the actual legacy no-generation ensure branch, not a stub.
-        assert await ensure(home, None, session) is None
         report["stage"] = "preparation"
         checkpoint(report, "runtime_start")
         # Only the host observes the normal start. Do not create an import hook,
@@ -1712,13 +1713,18 @@ async def journey(root, wheel, report):
         # Calling the unchanged builder again must identify the very same
         # project/manifest/worker. It is not installed as a replacement command.
         command = runtime._command()
-        assert command[1] == "run" and command[-1] == str(app / "runtime_worker.py")
-        assert Path(RuntimeManager.project_path(command)) == project
-        assert command[-3:-1] == ["3.13", "python"]
-        assert (project / "pyproject.toml").read_bytes() == manifest_path().read_bytes()
-        assert (project / ".venv/Scripts/python.exe").is_file()
-        assert (project / "uv.lock").is_file()
-        report["lockSha256"] = digest((project / "uv.lock").read_bytes())
+        assert command[-1] == str(app / "runtime_worker.py")
+        legacy_uv = len(command) > 1 and command[1] == "run"
+        if legacy_uv:
+            assert Path(RuntimeManager.project_path(command)) == project
+            assert command[-3:-1] == ["3.13", "python"]
+            assert (project / "pyproject.toml").read_bytes() == manifest_path().read_bytes()
+            assert (project / ".venv/Scripts/python.exe").is_file()
+            assert (project / "uv.lock").is_file()
+            report["lockSha256"] = digest((project / "uv.lock").read_bytes())
+        else:
+            assert Path(command[0]).samefile(sys.executable) and command[1] == "-u"
+            report["lockSha256"] = report["manifestSha256"]
         report["checks"]["coldDefaultCommand"] = True
         assert row["native_worker_pid"] == row["process"].pid
         assert row["process"].pid != owner.job.identity.guard_pid
@@ -1753,7 +1759,8 @@ async def journey(root, wheel, report):
         proof = json.loads((root / "worker-proof.json").read_text(encoding="utf-8"))
         assert set(proof) == {"pid", "imports", "appHashes"} and proof["pid"] == row["process"].pid
         assert proof["appHashes"] == hashes and set(proof["imports"]) == set(IMPORTS)
-        verify_worker_lock(project, proof["imports"])
+        if legacy_uv:
+            verify_worker_lock(project, proof["imports"])
         report["workerImports"] = proof["imports"]
         report["checks"]["workerProvenance"] = True
         report["stage"] = "stop"
@@ -1761,7 +1768,8 @@ async def journey(root, wheel, report):
         assert owner.result is not None and owner.result.active_processes == 0
         assert owner.job.tree_empty and owner.job.io_finalized
         assert sid not in runtime.workers
-        assert digest((project / "uv.lock").read_bytes()) == report["lockSha256"]
+        if legacy_uv:
+            assert digest((project / "uv.lock").read_bytes()) == report["lockSha256"]
         report["checks"]["ownedJobCleanup"] = True
     finally:
         primary_error = sys.exception()
