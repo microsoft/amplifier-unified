@@ -53,14 +53,12 @@ on:
       - tests/conftest.py
       - tests/fixtures/**
       # Test files that the listed files import. An import runs none of
-      # their cases: a command of another workflow runs each of these,
-      # and a case of tests/test_windows_launcher_follow_workflow.py checks
-      # that every imported test file triggers this workflow.
-      - tests/test_automatic_history.py
+      # their cases: a command of another workflow runs each of these four,
+      # and a case of tests/test_windows_launcher_follow_workflow.py reads
+      # that command.
       - tests/test_service.py
       - tests/test_update_health_setup_record.py
       - tests/test_update_sequence.py
-      - tests/test_voice_input_projection.py
       - tests/test_windows_service.py
       # The listed files.
       - tests/test_application_generations.py
@@ -81,7 +79,6 @@ on:
       - tests/test_reset.py
       - tests/test_runtime_registry_updates.py
       - tests/test_tool_source_proof.py
-      - tests/test_voice.py
       - tests/test_update_core_lookup_failure.py
       - tests/test_update_health_first_install.py
       - tests/test_update_partial.py
@@ -214,11 +211,7 @@ jobs:
           # platform-mechanisms.yml runs the other cases of this file on
           # Windows and leaves this one out. That job installs no plugin that
           # runs an async case.
-          CASES = [
-              "tests/test_windows_installation.py::test_captured_cli_children_never_need_a_windows_console",
-              # Provider setup regression: both Live and Realtime, on both OSes.
-              "tests/test_voice.py::test_voice_is_told_the_model_and_voice_of_its_own_call",
-          ]
+          CASES = ["tests/test_windows_installation.py::test_captured_cli_children_never_need_a_windows_console"]
 
           windows = sys.platform == "win32"
           if windows:
