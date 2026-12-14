@@ -1,6 +1,6 @@
 """Bounded arrival views over the canonical chat catalog; no runtime hydration."""
 
-WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages', 'navAge')
+WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages')
 BUNDLED_WORK_QUERY_FIELDS = ('workSurface', 'workWorkspaceId', 'workWorkspaceChats')
 STATUS_RESOURCES = {
     'workStatusAttention': 'attention', 'workStatusUnread': 'unread',
@@ -19,8 +19,7 @@ def work_home_inputs(state, *, pinned_workspace_id=None, workspace_chats=False):
             request = {}
         return ({**state, 'view': {'workHomeScope': workspace_id,
                                   'workHomeQuery': request.get('query'),
-                                  'workHomePages': request.get('pages'),
-                                  'navAge': view.get('navAge', 'all')}},
+                                  'workHomePages': request.get('pages')}},
                 workspace_id)
     return state, pinned_workspace_id
 
@@ -46,8 +45,7 @@ def status_page(service, state, context, status, *, query='', index=0):
     filters = {'navChatScope': 'workspace' if scope not in ('all', 'managed') else 'all',
                'navLocationFilter': 'managed' if scope == 'managed' else 'all',
                'navFilter': query, 'navArchive': 'active', 'navSort': 'activity',
-               'navShowAgentCreated': True, 'navStatusFilter': status,
-               'navAge': state.get('view', {}).get('navAge', 'all')}
+               'navShowAgentCreated': True, 'navStatusFilter': status}
     scoped = {**state, 'selectedWorkspaceId': workspace['id'] if workspace else None}
     page = service.projections.chats({**scoped, 'view': filters}, section='recent')
     if index:
@@ -73,7 +71,6 @@ def work_home(service, state, *, pinned_workspace_id=None):
                                 index=(view.get('workHomePages') or {}).get(status, 0))
              for status in STATUS_RESOURCES.values()}
     return {**context,
-            'age': view.get('navAge', 'all'),
             'query': query, 'requestedPages': view.get('workHomePages') or {},
             'groups': pages,
             'items': [row for page in pages.values() for row in page['items']]}

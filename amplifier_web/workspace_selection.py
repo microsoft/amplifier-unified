@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import uuid
+import time
 
 from .errors import _error
 from amplifier_workspace_metadata import edit, local_location, register
@@ -121,6 +122,7 @@ def workspace_command(state, action, args):
             _error("Choose an existing workspace folder.")
         name = args.get("name", "").strip()
         row = _registration(path, name or None)
+        row['createdAt'] = time.time()
         register(rows, row, name=name)
         _select_registration(state, row)
     else:

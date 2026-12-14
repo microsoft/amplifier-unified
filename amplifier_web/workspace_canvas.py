@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
+import stat
 from pathlib import Path
 import time
 import uuid
@@ -31,6 +33,60 @@ EXTENSIONS = {'.pdf':'pdf', '.md':'markdown', '.markdown':'markdown', '.html':'h
     '.mmd':'mermaid', '.mermaid':'mermaid', '.dot':'dot', '.gv':'dot', '.json':'json',
     '.jsonl':'jsonl', '.ndjson':'jsonl', **{x:'image' for x in ['.png','.jpg','.jpeg','.webp','.gif']},
     **{x:'code' for x in ['.py','.js','.jsx','.ts','.tsx','.css','.yaml','.yml','.toml','.sh','.sql','.xml','.svg']}}
+
+
+def preview_workspace_file(state, workspace, path):
+    """Read a bounded registered-workspace file without selecting or creating a chat."""
+    root = Path(workspace).expanduser().resolve(strict=True)
+    if not any(row.get('available') is True and row.get('path')
+               and Path(row['path']).expanduser().resolve() == root for row in state.get('workspaces', [])):
+        _error('Choose an available registered workspace.')
+    candidate = Path(path).expanduser()
+    candidate = candidate if candidate.is_absolute() else root / candidate
+    resolved = candidate.resolve(strict=True)
+    if resolved == root or not resolved.is_relative_to(root):
+        _error('Preview files must be inside the workspace.')
+    # Walk from an open root on POSIX, refusing links at every component. This
+    # closes the resolve/open symlink-swap race as well as ordinary escapes.
+    descriptor = None
+    try:
+        if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
+            descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            parts = resolved.relative_to(root).parts
+            for index, part in enumerate(parts):
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                if index < len(parts) - 1:
+                    flags |= os.O_DIRECTORY
+                next_descriptor = os.open(part, flags, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = next_descriptor
+        else:
+            descriptor = os.open(resolved, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            _error('Choose a regular file to preview.')
+        with os.fdopen(descriptor, 'rb') as stream:
+            descriptor = None
+            data = stream.read(512 * 1024 + 1)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    truncated = len(data) > 512 * 1024
+    data = data[:512 * 1024]
+    kind = EXTENSIONS.get(resolved.suffix.lower(), 'text')
+    binary = b'\0' in data or kind in {'image', 'pdf'}
+    content = ''
+    if not binary:
+        try:
+            # A truncated UTF-8 character is not a binary file.
+            import codecs
+            content = codecs.getincrementaldecoder('utf-8')().decode(data, final=not truncated)
+        except UnicodeDecodeError:
+            binary = True
+    return {'path': str(resolved), 'name': resolved.name, 'kind': kind,
+            'content': content, 'truncated': truncated, 'size': info.st_size,
+            'language': resolved.suffix.lstrip('.').lower() if kind == 'code' else None,
+            'binary': binary}
 
 
 def _pdf(data):

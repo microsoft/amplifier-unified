@@ -45,8 +45,6 @@ def update(service, patch, command_id, fingerprint, *, include_state):
     receipt = {'accepted': True, 'revision': revision + 1, 'effects': []}
     try:
         client['view'].update(patch)
-        if 'navAge' in patch:
-            client['view'].update(workHomePages={}, navStatusPages={})
         service._state['revision'] = revision + 1
         # As with Canvas visibility, hostInstanceId bounds the shared revision
         # across restarts; the client view and retry receipt commit together.

@@ -8,6 +8,18 @@ from amplifier_web.host.config import write_private
 from amplifier_web.session_files import amplifier_home
 
 
+def test_model_list_error_is_friendly_and_keeps_safe_diagnostics():
+    from amplifier_web.provider_catalog import public_failure
+    error = ValueError('private-key-and-provider-traceback')
+    error.diagnostic = {'stage': 'import', 'category': 'ValueError'}
+    message, diagnostic = public_failure(error)
+    assert message == "Couldn't load the model list right now. Refresh to try again."
+    assert diagnostic == {'stage': 'import', 'category': 'ValueError'}
+    assert 'private-key' not in message
+    error.diagnostic = {'stage': 'secret', 'category': 'credential=secret'}
+    assert public_failure(error)[1] == {'stage': 'probe', 'category': 'ProviderError'}
+
+
 def settings(home,models=('first','second')):
     write_private(amplifier_home()/'settings.yaml',yaml.safe_dump({'config':{'providers':[{'id':str(i),'module':'provider-openai','config':{'base_url':'https://'+model+'.test','default_model':model,'api_key':'${CATALOG_TEST_KEY}'}} for i,model in enumerate(models)]}}))
 

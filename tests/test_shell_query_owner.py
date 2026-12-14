@@ -120,7 +120,8 @@ async def test_delayed_grouped_completion_keeps_payload_clock_not_notification_c
     assert notified and set(notified) == {now[0]}
     complete = await settle(service, wanted=('sidebarSearch',))
     page = complete['instances']['chats']['resources']['sidebarSearch']['value']['sidebarNavigation']['search']
-    assert page['total'] == 0 and page['items'] == []
+    assert page['total'] == 2 and len(page['items']) == 2
+    assert page['scope']['age'] == 'all'  # the Recent age filter never narrows Search
 
 
 async def test_exact_existing_query_oracle_and_independent_full_api(service, tmp_path):
@@ -146,8 +147,6 @@ async def test_exact_existing_query_oracle_and_independent_full_api(service, tmp
             expected = service.shell.navigation(client, instance, identity='browser', navigation_resources=wanted)
             for name in wanted:
                 value = page_value(expected, name)
-                if name in {'workspaceExplorer', 'workspaceShortcuts', 'pinnedNavigation'}:
-                    value['navigationAge'] = expected['view'].get('navAge', 'all')
                 assert actual['instances'][instance['id']]['resources'][name]['value'] == value
 
 
@@ -825,8 +824,6 @@ async def test_concurrent_child_progress_does_not_starve_cold_root_queries(servi
             identity='browser', navigation_resources=wanted)
     for name in wanted:
         value = page_value(expected, name)
-        if name in {'workspaceExplorer', 'workspaceShortcuts', 'pinnedNavigation'}:
-            value['navigationAge'] = expected['view'].get('navAge', 'all')
         assert result['instances']['chats']['resources'][name]['value'] == value
 
 

@@ -298,6 +298,8 @@ def initialize(state):
 
 
 def view_patch(patch):
+    if 'navPinnedWorkspaceLocation' in patch and patch['navPinnedWorkspaceLocation'] not in ('pinned', 'workspaces'):
+        raise ValueError('Choose pinned or workspaces for pinned workspace placement.')
     if 'navMode' in patch and patch['navMode'] not in ('browse', 'status'):
         raise ValueError('Choose Browse or Status.')
     for key in ('navStatusCollapsed', 'navStatusExpanded'):
@@ -434,7 +436,8 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
              'filter': query, 'selectedSessionId': state.get('selectedSessionId')}
     sort = view.get('navSort', 'activity')
     grouped_catalog = section in {'search', 'workspace'}
-    group, age = view.get('navGroup', 'recent'), view.get('navAge', 'all')
+    group = view.get('navGroup', 'recent')
+    age = view.get('navAge', 'all') if section == 'shortcuts' else 'all'
     now = state.get('_navigationListClock', list_clock())
     scope['age'] = age
     if grouped_catalog:

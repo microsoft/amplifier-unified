@@ -11,6 +11,63 @@ from amplifier_web.service import AppError
 from test_agent_canvas_scope import app, caller, command
 
 
+async def test_settings_catalog_is_single_passive_call(app, monkeypatch):
+    monkeypatch.setattr(app, '_flush_pending_progress', AsyncMock(side_effect=AssertionError('not needed')))
+    result = await app.app_bridge('get_state', {'path': '/settings/catalog', 'query': 'chat width'}, caller(app))
+    assert result['total'] == 1
+    row = result['entries'][0]
+    assert row['label'] == 'Chat width' and row['pageId'] == 'appearance'
+    assert row['breadcrumbs'][0] == 'Settings' and result['revision']
+
+
+def test_settings_catalog_tracks_client_labels_and_searches_locally(tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as navigation
+    file = tmp_path / 'settings-catalog.json'
+    file.write_text(json.dumps({'entries': [{'id': 'chat-width', 'label': 'Reading width',
+        'breadcrumbs': ['Settings', 'Reading', 'Reading width'], 'pageId': 'appearance',
+        'scope': 'device', 'readActions': [], 'writeActions': []}]}))
+    monkeypatch.setattr(navigation, 'CATALOG_PATH', file)
+    assert navigation.resolve_breadcrumb('chat-width') == 'Settings → Reading → Reading width'
+    assert navigation.catalog_entries('Reading width')[0]['label'] == 'Reading width'
+    entries = navigation.catalog_entries()
+    entries[0]['label'] = 'not persisted'
+    assert navigation.catalog_entries()[0]['label'] == 'Reading width'
+    assert not navigation.catalog_entries('missing')
+
+
+@pytest.mark.parametrize('content', [None, '{broken', '[]', '{"entries": [{}]}',
+    '{"entries": [{"id": "x", "label": "X", "pageId": "privacy", "breadcrumbs": []}]}'])
+def test_settings_catalog_fallback_is_explicit_and_usable(tmp_path, monkeypatch, content):
+    from amplifier_web import settings_navigation as navigation
+    file = tmp_path / 'settings-catalog.json'
+    if content is not None:
+        file.write_text(content)
+    monkeypatch.setattr(navigation, 'CATALOG_PATH', file)
+    catalog = navigation.settings_catalog('chat width')
+    assert catalog['source'] == 'fallback' and catalog['total'] == 1
+    assert catalog['entries'][0]['readActions'] == ['appearance.preferences.read']
+    assert navigation.resolve_breadcrumb('memory') == 'Chat options → Advanced → Memory & past work'
+    for query in (False, {}, 'x' * 501):
+        with pytest.raises(ValueError, match='Settings query'):
+            navigation.settings_catalog(query)
+
+
+def test_settings_catalog_reloads_changes_and_owns_visible_page_labels(tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as navigation
+    file = tmp_path / 'settings-catalog.json'
+    monkeypatch.setattr(navigation, 'CATALOG_PATH', file)
+    before = navigation.settings_catalog()
+    file.write_text(json.dumps({'entries': [{'id': 'privacy', 'label': 'Your data',
+        'pageId': 'privacy', 'breadcrumbs': ['Settings', 'Your data']}]}))
+    current = navigation.settings_catalog()
+    assert current['source'] == 'client' and current['revision'] != before['revision']
+    assert navigation.settings_state({})['pages'] == [{'id': 'privacy', 'title': 'Your data'}]
+    assert navigation.resolve_breadcrumb('privacy') == 'Settings → Your data'
+    assert navigation.resolve_breadcrumb('unknown') == 'Settings'
+    file.write_text(json.dumps({'entries': current['entries'] * 2}))
+    assert navigation.settings_catalog()['source'] == 'fallback'
+
+
 @pytest.fixture
 async def managed_app(app, monkeypatch):
     from amplifier_web.management import Management
@@ -399,3 +456,46 @@ async def test_settings_rechecks_client_after_waiting_for_mutation_lock(settings
     with pytest.raises(AppError, match='calling conversation|client changed chats'):
         await pending
     assert record == before and not app.settings_test_checks
+
+
+def test_settings_catalog_parses_nested_client_schema(tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as sn
+
+    catalog = {
+        'version': 1,
+        'categories': [
+            {
+                'id': 'general',
+                'title': 'General',
+                'pages': [
+                    {
+                        'id': 'workspaces',
+                        'title': 'Workspaces',
+                        'scope': 'device',
+                        'sections': [
+                            {'title': 'Sidebar', 'controls': [{'label': 'Pinned workspaces', 'keywords': ['pin']}]},
+                        ],
+                    },
+                    {'id': 'install-app', 'title': 'Install app', 'sections': []},
+                ],
+            },
+            {
+                'id': 'computers',
+                'title': 'Computers & connections',
+                'pages': [{'id': 'desktop', 'title': 'Devices & apps', 'sections': []}],
+            },
+        ],
+    }
+    path = tmp_path / 'settings-catalog.json'
+    path.write_text(json.dumps(catalog), encoding='utf-8')
+    monkeypatch.setattr(sn, 'CATALOG_PATH', path)
+    sn._load_catalog.cache_clear()
+    try:
+        result = sn.settings_catalog('pinned workspaces')
+        assert result['source'] == 'client'
+        assert any(row['label'] == 'Pinned workspaces' and row['pageId'] == 'workspaces'
+                   and row['breadcrumbs'] == ['Settings', 'General', 'Workspaces', 'Sidebar', 'Pinned workspaces']
+                   for row in result['entries'])
+        assert sn.resolve_breadcrumb('sign-in-password') == 'Settings → Computers & connections → Devices & apps → Set a password'
+    finally:
+        sn._load_catalog.cache_clear()

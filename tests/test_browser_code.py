@@ -1557,8 +1557,7 @@ def test_key_command_shows_a_new_key_once_and_saves_only_its_record(key_command,
         f"Addresses for other devices:\n  {REMOTE}\n  {OTHER}\n"
         'Amplifier must be running. It uses a new address only after the steps "Turn remote access on" '
         "of the deployment guide.\n"
-        'To set a password of your own instead, use the app on the PC: Open Settings, then "Advanced", then '
-        '"Performance & runtime", then "Install app", then "Devices & apps". There, select "Set a password".\n'
+        f'To set a password of your own instead, use the app on the PC: {entry.SETTINGS_PATH}\n'
         "The key works until you make a new key, set a password, remove it (amplifier browsers key --remove) "
         "or sign out all browsers.\n")
     digest = auth.read_sign_in_key(home)[1]

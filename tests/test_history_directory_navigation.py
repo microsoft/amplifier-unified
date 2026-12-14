@@ -91,7 +91,7 @@ def test_directory_page_matches_complete_catalog(tmp_path,section,view):
 
 
 @pytest.mark.parametrize('section', [None, 'recent', 'shortcuts', 'workspace', 'search'])
-def test_shared_age_filters_before_counts_page_and_workspace_aggregates(tmp_path, monkeypatch, section):
+def test_recent_age_filters_shortcuts_not_other_pages_or_workspace_aggregates(tmp_path, monkeypatch, section):
     now = 1_800_000_000
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now)
     state, directory = directory_fixture(tmp_path)
@@ -104,22 +104,26 @@ def test_shared_age_filters_before_counts_page_and_workspace_aggregates(tmp_path
     dormant = {**state, 'sessions': []}
     actual = chats(directory, dormant, section=section)
     expected = chat_navigation.snapshot(state, section=section)
-    assert actual == expected and actual['scope']['age'] == '24h'
-    assert 50 < actual['total'] < 100
+    assert actual == expected
+    assert actual['scope']['age'] == ('24h' if section == 'shortcuts' else 'all')
+    if section == 'shortcuts':
+        assert 50 < actual['total'] < 100
+    else:
+        assert actual['total'] > 100
     if section is not None:
         assert actual['total'] > len(actual['items'])
     expected_workspaces = workspace_navigation._index(state)
     aggregates = workspace_counts(directory, dormant)
     assert workspace_navigation._index(dormant, aggregates=aggregates) == expected_workspaces
-    assert sum(row['chatCount'] for row in aggregates.values()) == actual['total']
+    assert sum(row['chatCount'] for row in aggregates.values()) == chats(directory, dormant)['total']
     state['pinnedSessionIds'] = []
     dormant['pinnedSessionIds'] = []
-    assert chats(directory, dormant, section=section)['total'] == actual['total']-2
+    assert chats(directory, dormant, section=section)['total'] == actual['total']-(2 if section == 'shortcuts' else 0)
 
 
 @pytest.mark.parametrize('group', ['recent', 'workspace', 'status'])
 @pytest.mark.parametrize('age', ['24h', '7d', '14d', '30d', '90d', '1y', 'all'])
-def test_group_and_age_query_filters_complete_catalog_before_paging(tmp_path, monkeypatch, group, age):
+def test_grouping_and_paging_ignore_recent_age_in_search(tmp_path, monkeypatch, group, age):
     now = 1_800_000_000
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now)
     state, directory = directory_fixture(tmp_path, 240)
@@ -160,16 +164,11 @@ def test_group_and_age_query_filters_complete_catalog_before_paging(tmp_path, mo
     assert len(identities) == len(set(identities)) == actual['total']
     assert identities[:3] == ['s10', 's3', 's140']  # age never hides/reorders pins
     assert 's1' in identities
-    assert ('s2' in identities) == (age != '24h')
-    assert ('s7' in identities) == (age == 'all')
-    assert ('s8' in identities) == (age == 'all')
+    assert {'s2', 's7', 's8'} <= set(identities)
     # Invalid navigation dates fall back to the known zero/unknown date.
     for identity in ['s9', 's11']:
-        assert (identity in identities) == (age == 'all')
-    for (key, delta), identity in boundaries.items():
-        seconds = chat_navigation.AGE_SECONDS[key]
-        expected = age == 'all' or now-seconds+delta >= now-chat_navigation.AGE_SECONDS[age]
-        assert (identity in identities) == expected, (age, key, delta)
+        assert identity in identities
+    assert set(boundaries.values()) <= set(identities)
     # Every group is contiguous across the entire catalog, not just each page.
     groups = [row['group']['id'] for row in collected]
     runs = [value for index, value in enumerate(groups) if not index or value != groups[index-1]]
@@ -179,7 +178,7 @@ def test_group_and_age_query_filters_complete_catalog_before_paging(tmp_path, mo
     assert chats(directory, dormant, section='search') == chat_navigation.snapshot(state, section='search')
 
 
-def test_group_and_age_projection_invalidates_changed_preferences_and_clock(tmp_path, monkeypatch):
+def test_recent_age_reuses_search_but_expires_shortcuts_with_clock(tmp_path, monkeypatch):
     from amplifier_web.state_projections import StateProjections
     now = [1_800_000_000]
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now[0])
@@ -193,10 +192,16 @@ def test_group_and_age_projection_invalidates_changed_preferences_and_clock(tmp_
     state['view'].update(navAge='24h', navGroup='status')
     filtered = projections.chats(dormant, section='search')
     assert filtered is not first and 's1' in [row['id'] for row in filtered['items']]
+    state['view']['navAge'] = '7d'
+    assert projections.chats(dormant, section='search') is filtered
+    state['view']['navAge'] = '24h'
+    recent = projections.chats(dormant, section='shortcuts')
+    assert 's1' in [row['id'] for row in recent['items']]
     now[0] += 60
-    expired = projections.chats(dormant, section='search')
+    expired = projections.chats(dormant, section='shortcuts')
     assert 's1' not in [row['id'] for row in expired['items']]
-    assert expired is projections.chats(dormant, section='search')
+    assert expired is projections.chats(dormant, section='shortcuts')
+    assert 's1' in [row['id'] for row in projections.chats(dormant, section='search')['items']]
 
 
 def test_query_uses_one_clock_for_order_and_decoration_across_minute(tmp_path, monkeypatch):

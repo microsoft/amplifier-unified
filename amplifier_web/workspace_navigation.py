@@ -240,13 +240,8 @@ def _index(state, *, aggregates=None):
     unread_sessions = attention.get('sessions', {})
     reviewed_errors = reviewed_session_errors(attention)
     archived = state.get('conversationOrganization', {}).get('archived', {})
-    from .chat_navigation import age_scope, within_age
-    witness = age_scope(state)
-    pins = set(state.get('pinnedSessionIds', ()))
     for session in (() if aggregates is not None else state.get('sessions', [])):
         if not is_top_level(session) or session.get('id') in seen or session.get('id') in archived:
-            continue
-        if not within_age(session, state, witness=witness, pins=pins):
             continue
         seen.add(session.get('id'))
         workspace = by_id.get(session.get('workspaceId')) or by_path.get(_path(session.get('workspace')))
@@ -270,6 +265,13 @@ def _index(state, *, aggregates=None):
         for path, entry in chats.items():
             if str(path) in aggregates:
                 entry.update(aggregates[str(path)])
+    from .chat_navigation import timestamp
+    for entry in chats.values():
+        # Adding a folder is itself recent activity. Discovering its older CLI
+        # chats later must not push it straight back out of sidebar shortcuts.
+        entry['recentActivityAt'] = max(entry['recentActivityAt'],
+            max((timestamp(row.get('createdAt')) or 0
+                 for row in entry['workspaceSelections'].values()), default=0))
 
     root = _root(list(chats))
     nodes = {root: {'children': set(), 'descendantWorkspaceCount': 0, 'unread': 0}}
@@ -342,7 +344,7 @@ def _matches(row, query):
     return any(query in term.casefold() for term in terms)
 
 
-def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, workspace_id=None):
+def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, workspace_id=None, pin_first=False):
     """Return the same bounded explorer shown to users and agents."""
     root, nodes, total = _index(state) if index is None else index
     location, query, requested_page = _location(state, root, nodes)
@@ -387,7 +389,7 @@ def snapshot(state, *, index=None, pinned_only=False, exclude_pinned=False, work
     labels = _registry_labels(frozenset(str(path) for path, node in nodes.items() if node.get('workspace')))
     for row in rows:
         row['pathLabel'] = labels.get(row['path'], row['path'])
-    rows.sort(key=lambda row: (pins.get(row['workspaceId'], len(pins)) if pinned_only else 0,
+    rows.sort(key=lambda row: (pins.get(row['workspaceId'], len(pins)) if pinned_only or pin_first else 0,
                               -row['recentActivityAt'] if mode == 'recent' and not query else 0,
                               row['name'].casefold(), row['path'].casefold(), row['path']))
     pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)

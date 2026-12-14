@@ -1,0 +1,2206 @@
+{
+  "version": 1,
+  "categories": [
+    {
+      "id": "general",
+      "title": "General",
+      "pages": [
+        {
+          "id": "chat-input",
+          "title": "Chat & input",
+          "scope": "Each option names whether it affects this browser or this Amplifier",
+          "readActions": [
+            "providers.chatHelpers",
+            "providers.list",
+            "providers.models"
+          ],
+          "writeActions": [
+            "providers.configureChatHelpers"
+          ],
+          "keywords": [
+            "chat helpers",
+            "keyboard",
+            "Enter",
+            "Return",
+            "automatic chat names",
+            "suggested messages"
+          ],
+          "sections": [
+            {
+              "title": "Chat helpers",
+              "controls": [
+                {
+                  "label": "Automatic chat names",
+                  "keywords": [
+                    "auto name",
+                    "chat title"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                },
+                {
+                  "label": "Allow continuous renaming",
+                  "keywords": [
+                    "rename chat titles"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                },
+                {
+                  "label": "Suggested next messages",
+                  "keywords": [
+                    "suggestions",
+                    "follow-up prompts"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                },
+                {
+                  "label": "Helper model",
+                  "keywords": [
+                    "connection",
+                    "model choice"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers",
+                    "providers.list",
+                    "providers.models"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                },
+                {
+                  "label": "Reasoning effort",
+                  "keywords": [
+                    "helper reasoning",
+                    "effort"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                },
+                {
+                  "label": "Custom suggestion instruction",
+                  "keywords": [
+                    "custom instruction",
+                    "suggestion prompt"
+                  ],
+                  "readActions": [
+                    "providers.chatHelpers"
+                  ],
+                  "writeActions": [
+                    "providers.configureChatHelpers"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Writing",
+              "controls": [
+                {
+                  "label": "Enter / Return key",
+                  "keywords": [
+                    "Enter key",
+                    "Return key",
+                    "send on Enter",
+                    "new line"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "workspaces",
+          "title": "Workspaces",
+          "scope": "New workspace defaults on this host; sidebar placement in this browser",
+          "readActions": [
+            "locations.list"
+          ],
+          "writeActions": [
+            "settings.update",
+            "view.update"
+          ],
+          "keywords": [
+            "workspace folder",
+            "folder paths",
+            "pinned workspace placement"
+          ],
+          "sections": [
+            {
+              "title": "Workspace folder",
+              "controls": [
+                {
+                  "label": "Default workspace folder",
+                  "keywords": [
+                    "where new workspaces live",
+                    "workspace location"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "settings.update"
+                  ]
+                },
+                {
+                  "label": "Show folder paths in the sidebar",
+                  "keywords": [
+                    "folder paths",
+                    "path display"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "settings.update"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Workspace sidebar",
+              "controls": [
+                {
+                  "label": "Pinned workspaces",
+                  "keywords": [
+                    "In Pinned section",
+                    "At the top of Workspaces",
+                    "sidebar pin location"
+                  ],
+                  "readActions": [
+                    "view.update"
+                  ],
+                  "writeActions": [
+                    "view.update"
+                  ],
+                  "storage": "This browser"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "workspace-starters",
+          "title": "Workspace starters",
+          "scope": "Starting choices for new workspaces on this host",
+          "readActions": [
+            "workspace.starters.list"
+          ],
+          "writeActions": [
+            "workspace.starters.save",
+            "workspace.starters.duplicate",
+            "workspace.starters.remove"
+          ],
+          "keywords": [
+            "starting setups",
+            "workspace templates",
+            "starter repositories"
+          ],
+          "sections": [
+            {
+              "title": "Starting setups",
+              "controls": [
+                {
+                  "label": "Manage starters",
+                  "keywords": [
+                    "workspace templates",
+                    "starter setup"
+                  ],
+                  "readActions": [
+                    "workspace.starters.list"
+                  ],
+                  "writeActions": [
+                    "workspace.starters.save",
+                    "workspace.starters.duplicate",
+                    "workspace.starters.remove"
+                  ]
+                },
+                {
+                  "label": "Starter name",
+                  "keywords": [
+                    "template name"
+                  ],
+                  "readActions": [
+                    "workspace.starters.list"
+                  ],
+                  "writeActions": [
+                    "workspace.starters.save"
+                  ]
+                },
+                {
+                  "label": "Agent instructions",
+                  "keywords": [
+                    "workspace guidance"
+                  ],
+                  "readActions": [
+                    "workspace.starters.list"
+                  ],
+                  "writeActions": [
+                    "workspace.starters.save"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "workspaces"
+        },
+        {
+          "id": "instance-branding",
+          "title": "App name & icon",
+          "scope": "Everyone using this server and port",
+          "readActions": [
+            "instanceBranding.get"
+          ],
+          "writeActions": [
+            "instanceBranding.update",
+            "instanceBranding.reset"
+          ],
+          "keywords": [
+            "branding",
+            "application name",
+            "icon color"
+          ],
+          "sections": [
+            {
+              "title": "App identity",
+              "controls": [
+                {
+                  "label": "App name",
+                  "keywords": [
+                    "display name"
+                  ],
+                  "readActions": [
+                    "instanceBranding.get"
+                  ],
+                  "writeActions": [
+                    "instanceBranding.update"
+                  ]
+                },
+                {
+                  "label": "Icon color",
+                  "keywords": [
+                    "app icon"
+                  ],
+                  "readActions": [
+                    "instanceBranding.get"
+                  ],
+                  "writeActions": [
+                    "instanceBranding.update"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "voice",
+          "title": "Voice",
+          "scope": "Voice settings and future voice calls on this Amplifier",
+          "readActions": [
+            "voice.configuration"
+          ],
+          "writeActions": [
+            "settings.update",
+            "voice.configure"
+          ],
+          "keywords": [
+            "dictation",
+            "microphone",
+            "speech",
+            "voice model"
+          ],
+          "sections": [
+            {
+              "title": "Dictation",
+              "controls": [
+                {
+                  "label": "Dictation",
+                  "keywords": [
+                    "microphone in the message box",
+                    "speech to text"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                },
+                {
+                  "label": "Microphone in the message box",
+                  "keywords": [
+                    "Automatic",
+                    "Show",
+                    "Hide"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                }
+              ]
+            },
+            {
+              "title": "Voice calls",
+              "controls": [
+                {
+                  "label": "Voice model",
+                  "keywords": [
+                    "speaking voice",
+                    "voice preview"
+                  ],
+                  "readActions": [
+                    "voice.configuration"
+                  ],
+                  "writeActions": [
+                    "voice.configure"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "automation",
+          "title": "Terminal & automation",
+          "scope": "This Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "terminal commands",
+            "CLI",
+            "scheduled automation",
+            "schedules"
+          ],
+          "sections": [
+            {
+              "title": "Terminal & automation",
+              "controls": [
+                {
+                  "label": "Terminal commands",
+                  "keywords": [
+                    "command line",
+                    "CLI flags"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                },
+                {
+                  "label": "Scheduled automations",
+                  "keywords": [
+                    "scheduled tasks",
+                    "automation"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "install-app",
+          "title": "Install app",
+          "scope": "This browser and device",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "install Amplifier",
+            "browser app",
+            "desktop app"
+          ],
+          "sections": [
+            {
+              "title": "Install app",
+              "controls": [
+                {
+                  "label": "Install Amplifier",
+                  "keywords": [
+                    "install app",
+                    "browser install"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        }
+      ]
+    },
+    {
+      "id": "ai",
+      "title": "Connected apps",
+      "pages": [
+        {
+          "id": "ai-connections",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
+          "readActions": [
+            "providers.list",
+            "providers.decisionModels",
+            "providers.models",
+            "routing.list"
+          ],
+          "writeActions": [
+            "providers.save",
+            "providers.remove",
+            "providers.reorder",
+            "providers.finishSetup",
+            "providers.login",
+            "providers.credentials"
+          ],
+          "keywords": [
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
+          ],
+          "sections": [
+            {
+              "title": "AI connections",
+              "controls": [
+                {
+                  "label": "Preferred chat connection",
+                  "keywords": [
+                    "AI service",
+                    "default AI"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.reorder"
+                  ]
+                },
+                {
+                  "label": "Connect AI",
+                  "keywords": [
+                    "connect account",
+                    "sign in",
+                    "API key"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.save",
+                    "providers.login",
+                    "providers.credentials"
+                  ]
+                },
+                {
+                  "label": "Choose a model",
+                  "keywords": [
+                    "model selection",
+                    "available models"
+                  ],
+                  "readActions": [
+                    "providers.list",
+                    "providers.models"
+                  ],
+                  "writeActions": [
+                    "providers.finishSetup"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "overview",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
+          ],
+          "sections": []
+        },
+        {
+          "id": "testing",
+          "title": "Environments",
+          "scope": "Across workspaces on this Amplifier installation",
+          "readActions": [
+            "testing.capacity.read",
+            "testing.sandbox.read",
+            "testing.machine.read"
+          ],
+          "writeActions": [
+            "testing.capacity.save",
+            "testing.sandbox.setup",
+            "testing.sandbox.check",
+            "testing.sandbox.select",
+            "testing.machine.save"
+          ],
+          "keywords": [
+            "Sandbox",
+            "isolated work",
+            "testing",
+            "test resources",
+            "starting image",
+            "CPU",
+            "memory"
+          ],
+          "sections": [
+            {
+              "title": "Development environments",
+              "controls": [
+                {
+                  "label": "Sandbox",
+                  "keywords": [
+                    "test runner",
+                    "starting image"
+                  ],
+                  "readActions": [
+                    "testing.sandbox.read"
+                  ],
+                  "writeActions": [
+                    "testing.sandbox.setup",
+                    "testing.sandbox.check",
+                    "testing.sandbox.select"
+                  ]
+                },
+                {
+                  "label": "Test execution limits",
+                  "keywords": [
+                    "CPU",
+                    "memory",
+                    "queue",
+                    "runner resources"
+                  ],
+                  "readActions": [
+                    "testing.capacity.read",
+                    "testing.machine.read"
+                  ],
+                  "writeActions": [
+                    "testing.capacity.save",
+                    "testing.machine.save"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "smart-tools",
+          "title": "Smart Tools",
+          "scope": "Smart Tools installed or connected on this Amplifier",
+          "readActions": [
+            "smartTools.catalog"
+          ],
+          "writeActions": [
+            "smartTools.installBatch",
+            "smartTools.configure",
+            "smartTools.connect",
+            "smartTools.disconnect",
+            "smartTools.install",
+            "smartTools.uninstall"
+          ],
+          "keywords": [
+            "tools",
+            "MCP",
+            "connected tools",
+            "tool catalog"
+          ],
+          "sections": [
+            {
+              "title": "Smart Tools",
+              "controls": [
+                {
+                  "label": "Installed Smart Tools",
+                  "keywords": [
+                    "installed tools",
+                    "tool catalog"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "smartTools.installBatch",
+                    "smartTools.uninstall"
+                  ]
+                },
+                {
+                  "label": "MCP connections",
+                  "keywords": [
+                    "connected services",
+                    "MCP servers"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "smartTools.configure",
+                    "smartTools.connect",
+                    "smartTools.disconnect"
+                  ]
+                },
+                {
+                  "label": "Add from GitHub URL",
+                  "keywords": [
+                    "install from Git",
+                    "repository URL"
+                  ],
+                  "readActions": [
+                    "smartTools.inspect"
+                  ],
+                  "writeActions": [
+                    "smartTools.install"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "external-agents",
+          "title": "External agents",
+          "scope": "External agent connections on this Amplifier",
+          "readActions": [
+            "externalAgents.list",
+            "externalAgents.get"
+          ],
+          "writeActions": [
+            "externalAgents.save",
+            "externalAgents.remove"
+          ],
+          "keywords": [
+            "ACP",
+            "Constellation",
+            "agent connection",
+            "external assistant"
+          ],
+          "sections": [
+            {
+              "title": "External agents",
+              "controls": [
+                {
+                  "label": "Add external agent",
+                  "keywords": [
+                    "ACP agent",
+                    "agent command"
+                  ],
+                  "readActions": [
+                    "externalAgents.list"
+                  ],
+                  "writeActions": [
+                    "externalAgents.save"
+                  ]
+                },
+                {
+                  "label": "Remove connection",
+                  "keywords": [
+                    "disconnect agent"
+                  ],
+                  "readActions": [
+                    "externalAgents.list",
+                    "externalAgents.get"
+                  ],
+                  "writeActions": [
+                    "externalAgents.remove"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "advanced",
+          "title": "Advanced",
+          "scope": "Configuration and diagnostics on this Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "advanced settings",
+            "full configuration"
+          ],
+          "sections": [
+            {
+              "title": "Advanced settings",
+              "controls": [
+                {
+                  "label": "Advanced",
+                  "keywords": [
+                    "full configuration",
+                    "developer settings"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "model-capacity",
+          "title": "Model capacity",
+          "scope": "Model call waiting on this Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "maximum waiting model calls",
+            "wait time",
+            "unlimited waiting"
+          ],
+          "sections": [
+            {
+              "title": "Model capacity",
+              "controls": [
+                {
+                  "label": "Maximum waiting model calls",
+                  "keywords": [
+                    "call limit"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                },
+                {
+                  "label": "Maximum wait in seconds",
+                  "keywords": [
+                    "wait timeout"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                },
+                {
+                  "label": "Use unlimited waiting",
+                  "keywords": [
+                    "no count limit",
+                    "no time limit"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "providers",
+          "title": "Provider configuration",
+          "scope": "Provider configuration on this Amplifier",
+          "readActions": [
+            "providers.list",
+            "providers.models"
+          ],
+          "writeActions": [
+            "providers.save",
+            "providers.remove",
+            "providers.reorder",
+            "providers.finishSetup",
+            "providers.login",
+            "providers.credentials"
+          ],
+          "keywords": [
+            "custom provider",
+            "API key source",
+            "module source",
+            "configuration JSON"
+          ],
+          "sections": [
+            {
+              "title": "Provider configuration",
+              "controls": [
+                {
+                  "label": "Provider instance name",
+                  "keywords": [
+                    "provider name"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.save"
+                  ]
+                },
+                {
+                  "label": "Default model",
+                  "keywords": [
+                    "model ID"
+                  ],
+                  "readActions": [
+                    "providers.list",
+                    "providers.models"
+                  ],
+                  "writeActions": [
+                    "providers.save",
+                    "providers.finishSetup"
+                  ]
+                },
+                {
+                  "label": "API key source",
+                  "keywords": [
+                    "environment variable",
+                    "key file"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.save",
+                    "providers.credentials"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "routing",
+          "title": "Model rules",
+          "scope": "Model routing on this Amplifier",
+          "readActions": [
+            "routing.list"
+          ],
+          "writeActions": [
+            "routing.save"
+          ],
+          "keywords": [
+            "routing profile",
+            "model choice",
+            "role routing"
+          ],
+          "sections": [
+            {
+              "title": "Model rules",
+              "controls": [
+                {
+                  "label": "Routing profile",
+                  "keywords": [
+                    "model routing",
+                    "profile"
+                  ],
+                  "readActions": [
+                    "routing.list"
+                  ],
+                  "writeActions": [
+                    "routing.save"
+                  ]
+                },
+                {
+                  "label": "Add another model choice",
+                  "keywords": [
+                    "model preference",
+                    "ordered models"
+                  ],
+                  "readActions": [
+                    "routing.list"
+                  ],
+                  "writeActions": [
+                    "routing.save"
+                  ]
+                },
+                {
+                  "label": "Routing matrix JSON",
+                  "keywords": [
+                    "routing matrix",
+                    "JSON"
+                  ],
+                  "readActions": [
+                    "routing.list"
+                  ],
+                  "writeActions": [
+                    "routing.save"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "app-bundles",
+          "title": "Configured bundles",
+          "scope": "App capabilities on this Amplifier",
+          "readActions": [
+            "bundles.list"
+          ],
+          "writeActions": [
+            "bundles.toggle",
+            "bundles.reorder",
+            "bundles.remove"
+          ],
+          "keywords": [
+            "configured bundles",
+            "composition order",
+            "capabilities"
+          ],
+          "sections": [
+            {
+              "title": "Configured bundles",
+              "controls": [
+                {
+                  "label": "Composition order",
+                  "keywords": [
+                    "bundle order",
+                    "running modules"
+                  ],
+                  "readActions": [
+                    "bundles.list"
+                  ],
+                  "writeActions": [
+                    "bundles.reorder"
+                  ]
+                },
+                {
+                  "label": "Remove bundle",
+                  "keywords": [
+                    "remove capability"
+                  ],
+                  "readActions": [
+                    "bundles.list"
+                  ],
+                  "writeActions": [
+                    "bundles.remove"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "add-bundles",
+          "title": "Discover bundles",
+          "scope": "Available app capabilities",
+          "readActions": [
+            "bundle.discover"
+          ],
+          "writeActions": [
+            "bundles.add"
+          ],
+          "keywords": [
+            "discover bundles",
+            "repository URL",
+            "add capability"
+          ],
+          "sections": [
+            {
+              "title": "Discover bundles",
+              "controls": [
+                {
+                  "label": "Repository or bundle URL",
+                  "keywords": [
+                    "GitHub URL",
+                    "bundle source"
+                  ],
+                  "readActions": [
+                    "bundle.discover"
+                  ],
+                  "writeActions": [
+                    "bundles.add"
+                  ]
+                },
+                {
+                  "label": "Register bundle",
+                  "keywords": [
+                    "add capability"
+                  ],
+                  "readActions": [
+                    "bundle.discover"
+                  ],
+                  "writeActions": [
+                    "bundles.add"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "defaults",
+          "title": "Conversation defaults",
+          "scope": "New chats on this Amplifier",
+          "readActions": [
+            "bundles.list"
+          ],
+          "writeActions": [
+            "bundle.default"
+          ],
+          "keywords": [
+            "default bundle",
+            "new chat setup",
+            "model defaults"
+          ],
+          "sections": [
+            {
+              "title": "Conversation defaults",
+              "controls": [
+                {
+                  "label": "Default bundle",
+                  "keywords": [
+                    "new chat capabilities"
+                  ],
+                  "readActions": [
+                    "bundles.list"
+                  ],
+                  "writeActions": [
+                    "bundle.default"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "registries",
+          "title": "Module & source registries",
+          "scope": "Module and bundle sources on this Amplifier",
+          "readActions": [
+            "modules.diagnostics"
+          ],
+          "writeActions": [
+            "modules.save",
+            "modules.reconcile"
+          ],
+          "keywords": [
+            "module registry",
+            "bundle registry",
+            "source"
+          ],
+          "sections": [
+            {
+              "title": "Registries",
+              "controls": [
+                {
+                  "label": "Module & source registries",
+                  "keywords": [
+                    "module sources",
+                    "bundle sources"
+                  ],
+                  "readActions": [
+                    "modules.diagnostics"
+                  ],
+                  "writeActions": [
+                    "modules.save",
+                    "modules.reconcile"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "tool-connections",
+          "title": "Tool connections",
+          "scope": "MCP connections on this Amplifier",
+          "readActions": [],
+          "writeActions": [
+            "smartTools.configure",
+            "smartTools.connect",
+            "smartTools.disconnect"
+          ],
+          "keywords": [
+            "MCP",
+            "connected tools",
+            "service connections"
+          ],
+          "sections": [
+            {
+              "title": "Tool connections",
+              "controls": [
+                {
+                  "label": "MCP connections",
+                  "keywords": [
+                    "MCP servers",
+                    "connected services"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "smartTools.configure",
+                    "smartTools.connect",
+                    "smartTools.disconnect"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        },
+        {
+          "id": "ready-conversations",
+          "title": "Ready conversations",
+          "scope": "Conversation retention on this Amplifier",
+          "readActions": [],
+          "writeActions": [
+            "runtime.retention.update"
+          ],
+          "keywords": [
+            "conversation readiness",
+            "retention"
+          ],
+          "sections": [
+            {
+              "title": "Ready conversations",
+              "controls": [
+                {
+                  "label": "Ready conversations",
+                  "keywords": [
+                    "retain conversations",
+                    "runtime retention"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "runtime.retention.update"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
+        }
+      ]
+    },
+    {
+      "id": "computers",
+      "title": "Computers & connections",
+      "pages": [
+        {
+          "id": "computers",
+          "title": "Computers",
+          "scope": "Computer connections through Amplifier Reach",
+          "readActions": [
+            "computers.list"
+          ],
+          "writeActions": [
+            "computers.connect",
+            "computers.select"
+          ],
+          "keywords": [
+            "desktop",
+            "browser use",
+            "computer use",
+            "Reach"
+          ],
+          "sections": [
+            {
+              "title": "Computers",
+              "controls": [
+                {
+                  "label": "Connected computers",
+                  "keywords": [
+                    "computer access",
+                    "browser access"
+                  ],
+                  "readActions": [
+                    "computers.list"
+                  ],
+                  "writeActions": [
+                    "computers.select"
+                  ]
+                },
+                {
+                  "label": "Connect a computer",
+                  "keywords": [
+                    "Amplifier Reach",
+                    "setup"
+                  ],
+                  "readActions": [
+                    "computers.list"
+                  ],
+                  "writeActions": [
+                    "computers.connect"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "linked-instances",
+          "title": "Linked instances",
+          "scope": "Connections between Amplifiers",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "another Amplifier",
+            "remote computer",
+            "linked service",
+            "Desktop Companion",
+            "Tempo"
+          ],
+          "sections": [
+            {
+              "title": "Linked instances",
+              "controls": [
+                {
+                  "label": "Connections between Amplifiers",
+                  "keywords": [
+                    "link computer",
+                    "remote"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ],
+          "parent": "computers"
+        }
+      ]
+    },
+    {
+      "id": "appearance",
+      "title": "Appearance & notifications",
+      "pages": [
+        {
+          "id": "appearance",
+          "title": "Appearance",
+          "scope": "Global and This browser appearance profiles remain separate",
+          "readActions": [
+            "appearance.preferences.read"
+          ],
+          "writeActions": [
+            "appearance.preferences.update",
+            "appearance.preferences.select"
+          ],
+          "keywords": [
+            "theme",
+            "color",
+            "font",
+            "readability",
+            "chat width",
+            "plan location"
+          ],
+          "sections": [
+            {
+              "title": "Look and readability",
+              "controls": [
+                {
+                  "label": "Color mode",
+                  "keywords": [
+                    "light",
+                    "dark",
+                    "system"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Density",
+                  "keywords": [
+                    "comfortable",
+                    "compact"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Interface detail",
+                  "keywords": [
+                    "Focused",
+                    "Balanced",
+                    "Detailed",
+                    "minimal"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Background decorations",
+                  "keywords": [
+                    "background"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Accent color",
+                  "keywords": [
+                    "appearance accent"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Chat layout",
+              "controls": [
+                {
+                  "label": "Chat width",
+                  "keywords": [
+                    "maximum width",
+                    "full width",
+                    "percentage"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                },
+                {
+                  "label": "Navigation starts",
+                  "keywords": [
+                    "sidebar open",
+                    "sidebar closed"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                },
+                {
+                  "label": "Canvas starts",
+                  "keywords": [
+                    "chat overview",
+                    "canvas visibility"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                }
+              ]
+            },
+            {
+              "title": "Conversation display",
+              "controls": [
+                {
+                  "label": "Starting view",
+                  "keywords": [
+                    "Focus",
+                    "Brief",
+                    "Studio"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Plan location",
+                  "keywords": [
+                    "inline in chat",
+                    "Chat overview only"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Work visibility",
+              "controls": [
+                {
+                  "label": "Work detail",
+                  "keywords": [
+                    "Focused",
+                    "Balanced",
+                    "Detailed"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Work visibility",
+                  "keywords": [
+                    "Each step",
+                    "After each turn"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                },
+                {
+                  "label": "Work metrics",
+                  "keywords": [
+                    "execution metrics",
+                    "work totals"
+                  ],
+                  "readActions": [
+                    "appearance.preferences.read"
+                  ],
+                  "writeActions": [
+                    "appearance.preferences.update"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "notifications",
+          "title": "Notifications",
+          "scope": "This app and optional phone connection",
+          "readActions": [
+            "notifications.get"
+          ],
+          "writeActions": [
+            "notifications.save",
+            "notification.request"
+          ],
+          "keywords": [
+            "phone notifications",
+            "ntfy",
+            "browser notifications",
+            "alerts",
+            "response preview"
+          ],
+          "sections": [
+            {
+              "title": "On this device",
+              "controls": [
+                {
+                  "label": "On this device",
+                  "keywords": [
+                    "browser notifications",
+                    "desktop notifications"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                },
+                {
+                  "label": "Questions & approvals",
+                  "keywords": [
+                    "needs input",
+                    "decision alerts"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                },
+                {
+                  "label": "Response badge",
+                  "keywords": [
+                    "app badge",
+                    "finished responses"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                },
+                {
+                  "label": "Include a response preview",
+                  "keywords": [
+                    "preview content"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "On another device",
+              "controls": [
+                {
+                  "label": "Phone notifications",
+                  "keywords": [
+                    "ntfy",
+                    "notification topic",
+                    "another device"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                },
+                {
+                  "label": "Topic name",
+                  "keywords": [
+                    "topic",
+                    "subscribe on your phone"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                },
+                {
+                  "label": "Notification server",
+                  "keywords": [
+                    "ntfy.sh",
+                    "server & account"
+                  ],
+                  "readActions": [
+                    "notifications.get"
+                  ],
+                  "writeActions": [
+                    "notifications.save"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "companion",
+          "title": "Companion",
+          "scope": "Desktop Companion on this computer",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "Desktop Companion",
+            "Tempo",
+            "avatar",
+            "floating",
+            "quick message",
+            "notices",
+            "crystal",
+            "clippy"
+          ],
+          "sections": [
+            {
+              "title": "Desktop Companion",
+              "controls": [
+                {
+                  "label": "Show Desktop Companion",
+                  "keywords": [
+                    "floating assistant",
+                    "quick message"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                }
+              ]
+            },
+            {
+              "title": "Avatar & look",
+              "controls": [
+                {
+                  "label": "Desktop Companion shape",
+                  "keywords": [
+                    "Relay",
+                    "Accord",
+                    "D20",
+                    "Crest",
+                    "Meter",
+                    "Clippy"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Glass finish",
+                  "keywords": [
+                    "Clear Glass",
+                    "Smoked Dark"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Desktop Companion color",
+                  "keywords": [
+                    "palette",
+                    "blue",
+                    "cyan",
+                    "amber",
+                    "crimson",
+                    "green",
+                    "purple"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Preview state",
+                  "keywords": [
+                    "Idle",
+                    "Working",
+                    "Needs you"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "Preview only"
+                }
+              ]
+            },
+            {
+              "title": "Notices & activity",
+              "controls": [
+                {
+                  "label": "Show notices",
+                  "keywords": [
+                    "Visible",
+                    "On hover",
+                    "Hidden"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Notice size",
+                  "keywords": [
+                    "Compact",
+                    "Comfortable",
+                    "Large"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Show ongoing work",
+                  "keywords": [
+                    "active tasks"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Group notices by computer",
+                  "keywords": [
+                    "linked machine"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                },
+                {
+                  "label": "Show computer names",
+                  "keywords": [
+                    "host headings"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This computer"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "updates",
+      "title": "Updates & repair",
+      "pages": [
+        {
+          "id": "updates",
+          "title": "Updates",
+          "scope": "This Amplifier installation",
+          "readActions": [
+            "updates.check",
+            "updates.diagnostics"
+          ],
+          "writeActions": [
+            "updates.install",
+            "updates.waitForIdle",
+            "updates.cancelWait",
+            "updates.forceRestart"
+          ],
+          "keywords": [
+            "version",
+            "release",
+            "restart",
+            "automatic updates"
+          ],
+          "sections": [
+            {
+              "title": "Updates",
+              "controls": [
+                {
+                  "label": "Update Amplifier",
+                  "keywords": [
+                    "update now",
+                    "restart to finish"
+                  ],
+                  "readActions": [
+                    "updates.check"
+                  ],
+                  "writeActions": [
+                    "updates.install"
+                  ]
+                },
+                {
+                  "label": "Update when idle",
+                  "keywords": [
+                    "wait for work to finish"
+                  ],
+                  "readActions": [
+                    "updates.check"
+                  ],
+                  "writeActions": [
+                    "updates.waitForIdle",
+                    "updates.cancelWait"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "repair",
+          "title": "Backup & repair",
+          "scope": "This Amplifier installation",
+          "readActions": [],
+          "writeActions": [
+            "maintenance.backup"
+          ],
+          "keywords": [
+            "backup",
+            "reinstall",
+            "recovery",
+            "fix installation"
+          ],
+          "sections": [
+            {
+              "title": "Backup & repair",
+              "controls": [
+                {
+                  "label": "Create full backup",
+                  "keywords": [
+                    "backup"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "maintenance.backup"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "privacy",
+      "title": "Privacy & data",
+      "pages": [
+        {
+          "id": "privacy",
+          "title": "Privacy & files",
+          "scope": "Your work and access choices",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "privacy",
+            "file access",
+            "data retention"
+          ],
+          "sections": [
+            {
+              "title": "Privacy & files",
+              "controls": [
+                {
+                  "label": "Privacy & files",
+                  "keywords": [
+                    "access",
+                    "storage",
+                    "saved work"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "access-approvals",
+          "title": "App default for access & approvals",
+          "scope": "App defaults for new work",
+          "readActions": [
+            "access.get"
+          ],
+          "writeActions": [
+            "access.set"
+          ],
+          "keywords": [
+            "access mode",
+            "approval prompts",
+            "full access"
+          ],
+          "sections": [
+            {
+              "title": "Access defaults",
+              "controls": [
+                {
+                  "label": "App default for access & approvals",
+                  "keywords": [
+                    "ask when needed",
+                    "full access"
+                  ],
+                  "readActions": [
+                    "access.get"
+                  ],
+                  "writeActions": [
+                    "access.set"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        },
+        {
+          "id": "permissions",
+          "title": "File access",
+          "scope": "File access on this Amplifier",
+          "readActions": [
+            "permissions.get"
+          ],
+          "writeActions": [
+            "permissions.save"
+          ],
+          "keywords": [
+            "allowed folders",
+            "blocked folders",
+            "denied folders"
+          ],
+          "sections": [
+            {
+              "title": "File access",
+              "controls": [
+                {
+                  "label": "Allowed folders",
+                  "keywords": [
+                    "permitted folders"
+                  ],
+                  "readActions": [
+                    "permissions.get"
+                  ],
+                  "writeActions": [
+                    "permissions.save"
+                  ]
+                },
+                {
+                  "label": "Denied folders",
+                  "keywords": [
+                    "blocked folders"
+                  ],
+                  "readActions": [
+                    "permissions.get"
+                  ],
+                  "writeActions": [
+                    "permissions.save"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        },
+        {
+          "id": "diagnostics",
+          "title": "App diagnostic capture",
+          "scope": "Diagnostic capture on this Amplifier",
+          "readActions": [
+            "diagnostics.records"
+          ],
+          "writeActions": [
+            "diagnostics.configure",
+            "diagnostics.retry",
+            "diagnostics.export"
+          ],
+          "keywords": [
+            "diagnostic capture",
+            "forwarding destinations",
+            "support"
+          ],
+          "sections": [
+            {
+              "title": "Diagnostic capture",
+              "controls": [
+                {
+                  "label": "Diagnostic capture",
+                  "keywords": [
+                    "recorded data",
+                    "forwarding"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "diagnostics.configure"
+                  ]
+                },
+                {
+                  "label": "Inspect local records",
+                  "keywords": [
+                    "session ID",
+                    "stream filter"
+                  ],
+                  "readActions": [
+                    "diagnostics.records"
+                  ],
+                  "writeActions": [
+                    "diagnostics.export"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        },
+        {
+          "id": "history",
+          "title": "Saved work",
+          "scope": "Saved work on this Amplifier",
+          "readActions": [],
+          "writeActions": [
+            "history.importFile",
+            "history.cleanup"
+          ],
+          "keywords": [
+            "chat export",
+            "conversation import",
+            "delete saved work"
+          ],
+          "sections": [
+            {
+              "title": "Saved work",
+              "controls": [
+                {
+                  "label": "Import a conversation file",
+                  "keywords": [
+                    "JSON",
+                    "JSONL",
+                    "restore chats"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "history.importFile"
+                  ]
+                },
+                {
+                  "label": "Clean up saved work",
+                  "keywords": [
+                    "cleanup saved work",
+                    "delete old history"
+                  ],
+                  "readActions": [
+                    "history.cleanup"
+                  ],
+                  "writeActions": [
+                    "history.cleanup"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        },
+        {
+          "id": "storage",
+          "title": "Storage",
+          "scope": "Storage on this Amplifier",
+          "readActions": [
+            "storage.cleanup.read",
+            "storage.cleanup.preview"
+          ],
+          "writeActions": [
+            "storage.cleanup.save",
+            "storage.cleanup.run"
+          ],
+          "keywords": [
+            "disk",
+            "files",
+            "cleanup",
+            "automatic cleanup"
+          ],
+          "sections": [
+            {
+              "title": "Storage & cleanup",
+              "controls": [
+                {
+                  "label": "Automatic cleanup",
+                  "keywords": [
+                    "unused copies",
+                    "retention",
+                    "size target"
+                  ],
+                  "readActions": [
+                    "storage.cleanup.read"
+                  ],
+                  "writeActions": [
+                    "storage.cleanup.save"
+                  ]
+                },
+                {
+                  "label": "Review unused copies",
+                  "keywords": [
+                    "cleanup preview"
+                  ],
+                  "readActions": [
+                    "storage.cleanup.preview"
+                  ],
+                  "writeActions": []
+                },
+                {
+                  "label": "Clean unused copies now",
+                  "keywords": [
+                    "remove unused copies"
+                  ],
+                  "readActions": [
+                    "storage.cleanup.preview"
+                  ],
+                  "writeActions": [
+                    "storage.cleanup.run"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        },
+        {
+          "id": "reset",
+          "title": "Reset",
+          "scope": "Preferences or saved setup and access; chats and files stay",
+          "readActions": [],
+          "writeActions": [
+            "maintenance.reset",
+            "maintenance.resetCleanup"
+          ],
+          "keywords": [
+            "reset preferences",
+            "start fresh",
+            "reset connections"
+          ],
+          "sections": [
+            {
+              "title": "Reset",
+              "controls": [
+                {
+                  "label": "Reset",
+                  "keywords": [
+                    "restore defaults",
+                    "start fresh"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "maintenance.reset",
+                    "maintenance.resetCleanup"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "privacy"
+        }
+      ]
+    }
+  ],
+  "advancedGroups": [
+    {
+      "title": "AI configuration",
+      "description": "Model rules, provider setup, and capacity.",
+      "pages": [
+        "providers",
+        "routing",
+        "model-capacity"
+      ]
+    },
+    {
+      "title": "Bundles & modules",
+      "description": "Composition, discovery, defaults, and registries.",
+      "pages": [
+        "app-bundles",
+        "add-bundles",
+        "defaults",
+        "registries"
+      ]
+    },
+    {
+      "title": "Tool connections",
+      "description": "MCP connections, installation sources, and authentication.",
+      "pages": [
+        "tool-connections"
+      ]
+    },
+    {
+      "title": "Development & agents",
+      "description": "Test environments, terminal tools, and external agents.",
+      "pages": [
+        "testing",
+        "automation",
+        "external-agents",
+        "install-app"
+      ]
+    },
+    {
+      "title": "Performance & runtime",
+      "description": "Conversation readiness and runtime behavior.",
+      "pages": [
+        "ready-conversations"
+      ]
+    },
+    {
+      "title": "Troubleshooting & recovery",
+      "description": "Diagnostics, backups, repair, and reset options.",
+      "pages": [
+        "diagnostics",
+        "repair",
+        "reset"
+      ]
+    }
+  ]
+}

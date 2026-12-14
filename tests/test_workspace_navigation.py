@@ -25,6 +25,42 @@ def browse(value, **patch):
     return snapshot(value)
 
 
+def test_new_workspace_recency_survives_discovery_with_pin_placement_and_age_independence():
+    value = state([workspace(str(i), '/work/' + str(i)) for i in range(8)],
+                  [chat('c' + str(i), str(i), recentActivityAt=100 + i) for i in range(7)])
+    value['workspaces'][7]['createdAt'] = 1000
+    value['pinnedWorkspaceIds'] = ['0', '1']
+    value['view'] = {'navWorkspaceMode': 'recent', 'navAge': '24h'}
+    rows = snapshot(value)['rows']
+    assert rows[0]['workspaceId'] == '7'
+    assert rows[-1]['chatCount'] == 1  # age never filters aggregates
+    value['sessions'].append(chat('old-cli-chat', '7', recentActivityAt=1))
+    discovered = snapshot(value)['rows'][0]
+    assert discovered['workspaceId'] == '7'
+    assert discovered['chatCount'] == 1 and discovered['recentActivityAt'] == 1000
+    assert [row['workspaceId'] for row in snapshot(value, pin_first=True)['rows'][:6]] == ['0', '1', '7', '6', '5', '4']
+    assert not any(row['pinned'] for row in snapshot(value, exclude_pinned=True)['rows'] if 'pinned' in row)
+
+
+def test_workspace_pin_location_filters_before_mixed_pin_pagination():
+    from amplifier_web.state_projections import StateProjections
+    value = state([workspace('work', '/work')], [chat(str(i), 'work') for i in range(55)])
+    value['view'] = {'navChatScope': 'all'}
+    value['pinnedSessionIds'] = [str(i) for i in range(55)]
+    value['pinnedWorkspaceIds'] = ['work']
+    value['pinnedItemIds'] = ['workspace:work', *('session:' + str(i) for i in range(55))]
+    projection = StateProjections()
+    mixed = projection.pinned_navigation(value)
+    assert mixed['total'] == 56 and mixed['items'][0]['kind'] == 'workspace'
+    value['view']['navPinnedWorkspaceLocation'] = 'workspaces'
+    chats = projection.pinned_navigation(value)
+    assert chats['total'] == 55 and len(chats['items']) == 50
+    assert all(row['kind'] == 'session' for row in chats['items'])
+    assert chats['items'][-1]['id'] == 'session:49'
+    value['view']['navPinnedPage'] = 1
+    assert len(projection.pinned_navigation(value)['items']) == 5
+
+
 def test_folder_index_shows_only_paths_to_roots_and_separates_selection_from_browsing():
     value = state([
         workspace('app', '/home/me/dev/app'),
@@ -439,7 +475,7 @@ def test_workspace_cache_keys_cover_whole_pin_vector_including_unavailable_and_o
     value['pinnedWorkspaceIds'] = ['110', '109', '108']
     projections = StateProjections()
     first = projections.workspaces(value)
-    index = projections.values[('workspace-index', 'active', 'all', None)]
+    index = projections.values[('workspace-index', 'active')]
     key = projections.shell_key(value)
     chat_cache = object()
     projections.values[('chats', 'sentinel')] = chat_cache
@@ -451,7 +487,7 @@ def test_workspace_cache_keys_cover_whole_pin_vector_including_unavailable_and_o
     assert second is not first
     assert [row['workspaceId'] for row in second['rows']] == [row['workspaceId'] for row in first['rows']]
     assert projections.shell_key(value) != key
-    assert projections.values[('workspace-index', 'active', 'all', None)] is index
+    assert projections.values[('workspace-index', 'active')] is index
     assert projections.values[('chats', 'sentinel')] is chat_cache
     key = projections.shell_key(value)
     projections.invalidate(state=value, session_ids=set())
@@ -495,8 +531,8 @@ async def test_workspace_pins_persist_in_records_checkpoints_backup_export_and_r
     restored = AppService(tmp_path / 'state', workspace=paths[0])
     assert restored.state['pinnedWorkspaceIds'] == [two, one]
     recent = snapshot({**restored.state, 'view': {'navWorkspaceMode': 'recent'}})
-    assert [row['workspaceId'] for row in recent['rows']] == [one, two]
-    assert recent['rows'][0]['customName'] == 'Renamed one'
+    assert [row['workspaceId'] for row in recent['rows']] == [two, one]
+    assert recent['rows'][1]['customName'] == 'Renamed one'
     assert [row['workspaceId'] for row in snapshot({**restored.state, 'view': {'navWorkspaceMode': 'recent'}}, pinned_only=True)['rows']] == [two, one]
     await restored.dispatch('workspace.remove', {'id': two})
     assert restored.state['pinnedWorkspaceIds'] == [one]

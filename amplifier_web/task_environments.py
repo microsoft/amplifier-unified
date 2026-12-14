@@ -36,6 +36,7 @@ from . import test_environment_setup as setup
 from . import test_capacity_settings as capacity_settings
 from . import registered_test_runners as registered_runners
 from . import sandbox_environments as sandbox_provider
+from .settings_navigation import resolve_breadcrumb
 
 REPOSITORY = 'https://github.com/microsoft/amplifier-smart-tool-digital-twin-universe'
 DTU_COMMIT = '5235833098d9a630791452a46558d92f58af0389'
@@ -82,10 +83,10 @@ def configuration(app):
     try:
         remote = registered_runners.first_configuration(app)
     except (OSError, ValueError, KeyError, TypeError):
-        return None, 'unavailable', 'The saved test machine settings need attention. Open Settings → Testing.'
+        return None, 'unavailable', f"The saved test machine settings need attention. Open {resolve_breadcrumb('testing')}."
     if remote:
         return remote, 'ready', 'Checks run on a connected Linux test machine. This computer does not need Docker or a local test environment.'
-    return None, status, 'Test environments have not been enabled. Connect a test machine in Settings → Testing, or set up local testing on Linux.'
+    return None, status, f"Test environments have not been enabled. Connect a test machine in {resolve_breadcrumb('testing')}, or set up local testing on Linux."
 
 
 def local_configuration(app):
@@ -101,7 +102,8 @@ def local_configuration(app):
             value = read(target, 16384)
         else:
             info = target.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384:
+            if (not hasattr(os, 'getuid') or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384):
                 raise ValueError('The operator configuration must be a private regular file.')
             value = json.loads(target.read_text())
         if not isinstance(value, dict):

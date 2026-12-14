@@ -7,6 +7,15 @@ import sys
 import pytest
 
 
+def test_guidance_budget_and_on_demand_settings_discovery():
+    from amplifier_web.app_guidance import CANVAS_GUIDANCE
+    assert len(CANVAS_GUIDANCE.encode()) < 6400
+    assert '/settings/catalog' in CANVAS_GUIDANCE
+    assert 'never guess paths from memory' in CANVAS_GUIDANCE
+    assert 'Phone notifications' not in CANVAS_GUIDANCE
+    assert 'settings-catalog.json' not in CANVAS_GUIDANCE
+
+
 @pytest.mark.parametrize('role', ['root', 'native_child'])
 async def test_guidance_requires_trusted_role_and_installs_once(role):
     from types import SimpleNamespace

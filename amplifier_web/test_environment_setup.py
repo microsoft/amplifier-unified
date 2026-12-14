@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+from .settings_navigation import resolve_breadcrumb
 import functools
 import hashlib
 import json
@@ -478,7 +479,7 @@ async def readiness(app, *, force=False):
     try:
         effective = test_capacity_settings.apply(app, config) if config else None
     except (OSError, ValueError, TypeError):
-        return {'status': 'unavailable', 'reason': 'The saved testing capacity settings need attention. Open Settings → Testing.'}
+        return {'status': 'unavailable', 'reason': f"The saved testing capacity settings need attention. Open {resolve_breadcrumb('testing')}."}
     key = hashlib.sha256(json.dumps([raw, installs, effective], sort_keys=True).encode()).hexdigest()
     cached = getattr(app, '_test_setup_readiness', None)
     if not force and cached and cached['key'] == key and time.monotonic() - cached['at'] < 30:

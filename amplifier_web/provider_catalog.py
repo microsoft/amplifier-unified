@@ -90,7 +90,7 @@ def public_failure(exc):
     if not isinstance(category, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,79}', category):
         category = 'ProviderError'
     diagnostic = {'stage':stage,'category':category}
-    return f'Connection discovery failed at {stage} ({category}). Refresh this connection to retry.', diagnostic
+    return "Couldn't load the model list right now. Refresh to try again.", diagnostic
 
 
 def fingerprint(value):
