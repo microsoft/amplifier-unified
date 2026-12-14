@@ -148,7 +148,7 @@ def test_custom_mode_allows_any_provider_including_chatgpt_plan(tmp_path, monkey
     assert result['chatHelpers']['resolved']['configured'] is True
 
 
-async def test_helper_completion_defaults_to_1024_and_omits_limit_for_chatgpt_plan():
+async def test_helper_completion_defaults_to_2048_and_omits_limit_for_chatgpt_plan():
     seen = []
 
     class Provider:
@@ -170,7 +170,7 @@ async def test_helper_completion_defaults_to_1024_and_omits_limit_for_chatgpt_pl
     assert regular['text'] == '{"suggestion": "Add unit tests"}'
     assert regular['model'] == 'fast-1'
     assert regular['usage'] == {'input_tokens': 25, 'output_tokens': 12, 'total_tokens': 37}
-    assert seen[0][0].max_output_tokens == 1024
+    assert seen[0][0].max_output_tokens == 2048
     assert seen[0][0].reasoning_effort == 'low'
     assert seen[0][1] == {'extended_thinking': False}
 
@@ -206,13 +206,19 @@ def test_extract_recent_conversation_sanitizes_and_bounds_to_12k():
         assert leaked not in excerpt
 
 
-def test_parse_suggestion_response_handles_plain_fenced_null_and_invalid():
+def test_parse_suggestion_response_handles_plain_fenced_null_long_and_invalid():
+    assert '240' not in DEFAULT_SUGGESTION_PROMPT
+    assert '240' not in SUGGESTION_OUTPUT_CONTRACT
     assert parse_suggestion_response('{"suggestion": "Run pytest now"}') == 'Run pytest now'
-    assert parse_suggestion_response('```json\n{"suggestion": "Line one\\nline two"}\n```') == 'Line one line two'
+    assert parse_suggestion_response('```json\n{"suggestion": "Line one\\nline two\\twith\\u202ebidi"}\n```') == 'Line one line two withbidi'
     assert parse_suggestion_response('{"suggestion": null}') is None
     assert parse_suggestion_response('{"suggestion": "   "}') is None
-    assert len(parse_suggestion_response(json.dumps({'suggestion': 'a' * 400}))) == 240
-    for bad in ('', 'not json', '{}', '{"suggestion": 123}'):
+    long_400 = 'a' * 400
+    assert parse_suggestion_response(json.dumps({'suggestion': long_400})) == long_400
+    long_5000 = ('Verify the build steps carefully. ' * 160).strip()
+    assert len(long_5000) > 4096
+    assert parse_suggestion_response(json.dumps({'suggestion': long_5000})) == long_5000
+    for bad in ('', 'not json', '{}', '{"suggestion": 123}', '{"suggestion": "truncated'):
         with pytest.raises(ValueError):
             parse_suggestion_response(bad)
 
@@ -369,7 +375,57 @@ async def test_complete_helper_uses_standard_runtime_probe_without_stale_venv(tm
     assert probe_calls[0][0] == 'helper.complete'
     assert probe_calls[0][1]['id'] == 'primary'
     assert probe_calls[0][1]['model'] == 'fast-1'
-    assert probe_calls[0][1]['maxOutputTokens'] == 1024
+    assert probe_calls[0][1]['maxOutputTokens'] == 2048
+
+
+async def test_suggestion_cache_key_invalidates_when_default_prompt_or_contract_changes(tmp_path, monkeypatch):
+    import amplifier_web.prompt_suggestions as ps_mod
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / '.amplifier'))
+    _write_providers(tmp_path, [
+        {'id': 'primary', 'module': 'provider-openai', 'config': {'api_key': 'k', 'default_model': 'fast-1'}},
+    ])
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    try:
+        await service.dispatch('session.create', {})
+        sid = service._session()['id']
+        service._message(service._session(), 'user', 'Check the deployment checklist.', inputOrigin='ui')
+        service._message(service._session(), 'assistant', 'Ready whenever you want to proceed.')
+
+        calls = []
+
+        async def fake_complete(workspace, excerpt, cfg):
+            calls.append(len(calls) + 1)
+            return {'text': json.dumps({'suggestion': f'Suggestion #{len(calls)}'}), 'model': 'fast-1', 'usage': None}
+
+        monkeypatch.setattr(service.prompt_suggestions, '_complete', fake_complete)
+
+        first = (await service.dispatch('session.suggestion.request', {'sessionId': sid}))['result']
+        assert first['status'] == 'pending'
+        await asyncio.gather(*tuple(service.prompt_suggestions.jobs))
+        ready1 = (await service.dispatch('session.suggestion.status', {'sessionId': sid}))['result']
+        assert ready1['suggestion'] == 'Suggestion #1'
+
+        # Changing the built-in output contract must miss the old cache entry.
+        monkeypatch.setattr(ps_mod, 'SUGGESTION_OUTPUT_CONTRACT', SUGGESTION_OUTPUT_CONTRACT + ' (v2)')
+        second = (await service.dispatch('session.suggestion.request', {'sessionId': sid}))['result']
+        assert second['status'] == 'pending'
+        assert second['reused'] is False
+        await asyncio.gather(*tuple(service.prompt_suggestions.jobs))
+        ready2 = (await service.dispatch('session.suggestion.status', {'sessionId': sid}))['result']
+        assert ready2['suggestion'] == 'Suggestion #2'
+
+        # Changing the built-in default prompt must also miss the old cache entry.
+        monkeypatch.setattr(ps_mod, 'DEFAULT_SUGGESTION_PROMPT', DEFAULT_SUGGESTION_PROMPT + ' (v3)')
+        third = (await service.dispatch('session.suggestion.request', {'sessionId': sid}))['result']
+        assert third['status'] == 'pending'
+        assert third['reused'] is False
+        await asyncio.gather(*tuple(service.prompt_suggestions.jobs))
+        ready3 = (await service.dispatch('session.suggestion.status', {'sessionId': sid}))['result']
+        assert ready3['suggestion'] == 'Suggestion #3'
+        assert len(calls) == 3
+    finally:
+        await service.close()
 
 
 def test_chat_helpers_handles_single_arg_provider_rows_and_acl_errors(tmp_path, monkeypatch):

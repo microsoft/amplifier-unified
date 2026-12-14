@@ -7,6 +7,7 @@ import time
 import uuid
 
 from .chat_helpers import (
+    DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
     DEFAULT_SUGGESTION_PROMPT,
     SUGGESTION_OUTPUT_CONTRACT,
     complete_helper,
@@ -146,15 +147,17 @@ class PromptSuggestions:
             pass
         return ()
 
-    async def _complete(self, workspace, excerpt, cfg):
+    def _system_prompt(self, cfg):
         prompt_text = cfg.get('suggestion_prompt') or DEFAULT_SUGGESTION_PROMPT
-        system_prompt = prompt_text + '\n\n' + SUGGESTION_OUTPUT_CONTRACT
+        return prompt_text + '\n\n' + SUGGESTION_OUTPUT_CONTRACT
+
+    async def _complete(self, workspace, excerpt, cfg):
         return await complete_helper(
             self.manager,
             workspace,
             prompt=excerpt,
-            system_prompt=system_prompt,
-            max_output_tokens=1024,
+            system_prompt=self._system_prompt(cfg),
+            max_output_tokens=DEFAULT_HELPER_MAX_OUTPUT_TOKENS,
             timeout=30,
         )
 
@@ -242,7 +245,7 @@ class PromptSuggestions:
 
             cfg_key = digest([
                 cfg['mode'], cfg['provider'], cfg['model'], cfg['effort'],
-                cfg['suggestion_prompt'], resolved['provider'], resolved['model'],
+                self._system_prompt(cfg), resolved['provider'], resolved['model'],
             ])
             source_key = digest([sid, cfg_key, excerpt])
 

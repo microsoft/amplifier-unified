@@ -97,11 +97,11 @@ async def test_message(provider, config, model, info=None):
 
 
 async def helper_completion(provider, config, model, prompt, *, system_prompt=None,
-                            effort=None, max_output_tokens=1024, timeout=30, info=None):
+                            effort=None, max_output_tokens=2048, timeout=30, info=None):
     """One bounded Chat helpers completion: no tools, no streaming, no extended thinking.
 
     Shared by automatic naming and suggested messages. Omits ``max_output_tokens`` on
-    ``chatgpt_plan`` (which rejects output limits) and defaults to 1024 tokens so
+    ``chatgpt_plan`` (which rejects output limits) and defaults to 2048 tokens so
     mandatory-thinking models (e.g. Gemini 3/4) are not starved of public text output.
     Returns ``{'text', 'model', 'usage'}`` or a redacted ``{'error'}``.
     """
