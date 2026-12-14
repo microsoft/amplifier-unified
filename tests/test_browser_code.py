@@ -2598,3 +2598,51 @@ def test_host_serves_the_owner_page_and_the_command_keeps_its_one_job(home, monk
         with pytest.raises(SystemExit):
             cli._parse()
     capsys.readouterr()
+
+
+def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch):
+    from amplifier_web import settings_navigation
+    assert "remote-sign-in" in settings_navigation.GLOBAL_PAGES
+    reported = settings_navigation.settings_state({
+        "view": {"panel": "settings", "settingsExpanded": ["remote-sign-in"]},
+    })
+    assert reported["page"] == "remote-sign-in"
+
+    sample_catalog = {
+        "version": 1,
+        "categories": [{
+            "id": "computers",
+            "title": "Computers & connections",
+            "pages": [
+                {"id": "computers", "title": "Computers", "scope": "app", "sections": []},
+                {
+                    "id": "remote-sign-in",
+                    "title": "Sign-in from other devices",
+                    "scope": "Browsers on other devices",
+                    "parent": "computers",
+                    "sections": [{
+                        "title": "Sign-in from other devices",
+                        "controls": [{
+                            "id": "sign-in-password",
+                            "label": "Set or change the password",
+                            "keywords": ["password", "remote sign-in"],
+                        }],
+                    }],
+                },
+            ],
+        }],
+    }
+    monkeypatch.setattr(settings_navigation, "_load_client_catalog", lambda: sample_catalog)
+    settings_navigation.catalog_entries.cache_clear()
+    try:
+        entries = {row["id"]: row for row in settings_navigation.catalog_entries()}
+        pw = entries["sign-in-password"]
+        assert pw["pageId"] == "remote-sign-in"
+        assert pw["breadcrumbs"] == [
+            "Settings",
+            "Computers & connections",
+            "Sign-in from other devices",
+            "Set or change the password",
+        ]
+    finally:
+        settings_navigation.catalog_entries.cache_clear()
