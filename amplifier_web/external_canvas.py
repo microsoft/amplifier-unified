@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack, ExitStack, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+import errno
 import hmac
 import json
+import os
 import secrets
+import socket
+import sys
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -65,6 +70,64 @@ def _origin(config: dict | None) -> str | None:
     return f"{'https' if secure else 'http'}://{host}:{port}"
 
 
+_APP_LOCAL_TLS_CERT = 'config/tls/leaf.crt'
+_APP_LOCAL_TLS_KEY = 'config/tls/leaf.key'
+
+
+def _is_app_local_ca(config: dict | None) -> bool:
+    if not isinstance(config, dict):
+        return False
+    tls = config.get('tls')
+    if not isinstance(tls, dict) or tls.get('method', 'none') == 'none':
+        return False
+    return (tls.get('cert') == _APP_LOCAL_TLS_CERT
+            and tls.get('key') == _APP_LOCAL_TLS_KEY)
+
+
+def _uses_local_tls(config: dict | None, origin: str | None) -> bool:
+    """Return True when the resolved HTTPS origin relies on a local/self-signed CA."""
+    if not origin:
+        return False
+    parsed = urlsplit(origin)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        return False
+    return is_loopback(parsed.hostname) or _is_app_local_ca(config)
+
+
+def _loopback_candidates(config: dict | None) -> tuple[tuple[int, str, str], ...]:
+    preferred = _loopback_host(config.get('bind') if isinstance(config, dict) else None)
+    ipv4 = (socket.AF_INET, '127.0.0.1', '127.0.0.1')
+    ipv6 = (socket.AF_INET6, '::1', '[::1]')
+    return (ipv6, ipv4) if preferred == '[::1]' else (ipv4, ipv6)
+
+
+def _bind_loopback_socket(config: dict | None) -> tuple[socket.socket, str, int]:
+    """Bind an ephemeral loopback-only TCP socket for local external ACP agents."""
+    last_error: OSError | None = None
+    for family, bind_host, url_host in _loopback_candidates(config):
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            if os.name == 'posix' and sys.platform != 'cygwin':
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, True)
+            if family == socket.AF_INET6 and hasattr(socket, 'IPPROTO_IPV6'):
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, True)
+            sock.bind((bind_host, 0))
+            sock.listen(128)
+            sock.setblocking(False)
+            port = sock.getsockname()[1]
+            return sock, url_host, port
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            if exc.errno in {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL}:
+                last_error = exc
+                continue
+            raise
+    assert last_error is not None
+    raise last_error
+
+
 def _optional_args(values: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in values.items() if value is not None}
 
@@ -80,7 +143,16 @@ class ExternalCanvas:
     def __init__(self, service):
         self.service = service
         self.bindings, self.tokens = {}, {}
+        self.loopback_origin: str | None = None
         self.closed = False
+
+    def _origin_pair(self, config: dict | None) -> tuple[str | None, str | None]:
+        configured = _origin(config)
+        if configured is None:
+            return None, None
+        if _uses_local_tls(config, configured) and self.loopback_origin is not None:
+            return configured, self.loopback_origin
+        return configured, configured
 
     def _source(self, session_id: str, participant: str) -> dict:
         session = self.service._session(session_id, hydrate=False)
@@ -90,13 +162,18 @@ class ExternalCanvas:
                 or session.get('ownership', {}).get('status') in _READ_ONLY_OWNERSHIP):
             raise PermissionError('External canvas is unavailable.')
         _, _, source = self.service.external_conversations.selected(session, participant)
-        origin = _origin(getattr(self.service, 'server_config', None))
+        configured, origin = self._origin_pair(getattr(self.service, 'server_config', None))
         if origin is None:
             raise PermissionError('External canvas endpoint is unavailable.')
-        return {'createdAt': session['createdAt'], 'binding': source, 'origin': origin}
+        return {
+            'createdAt': session['createdAt'],
+            'binding': source,
+            'origin': origin,
+            'configuredOrigin': configured,
+        }
 
     def descriptor(self, session_id: str, participant: str) -> dict | None:
-        origin = _origin(getattr(self.service, 'server_config', None))
+        _, origin = self._origin_pair(getattr(self.service, 'server_config', None))
         if origin is None:
             return None
         try:
@@ -114,7 +191,7 @@ class ExternalCanvas:
         return {
             'type': 'http',
             'name': SERVER_NAME,
-            'url': origin + PATH,
+            'url': source['origin'] + PATH,
             'headers': [{'name': 'Authorization', 'value': 'Bearer ' + token}],
         }
 
@@ -231,6 +308,7 @@ class ExternalCanvas:
 
     def close(self) -> None:
         self.closed = True
+        self.loopback_origin = None
         self.tokens.clear()
         self.bindings.clear()
 
@@ -377,45 +455,111 @@ def _register_tools(mcp, owner: ExternalCanvas) -> None:
         })
 
 
-def setup_routes(app: web.Application) -> None:
+def _build_mcp_manager(owner: ExternalCanvas, origins: list[str]):
     from mcp.server import MCPServer
     from mcp.server.transport_security import TransportSecuritySettings
 
-    owner = app['service'].external_canvas = ExternalCanvas(app['service'])
     mcp = MCPServer('Amplifier canvas')
     _register_tools(mcp, owner)
-
-    origins = sorted(app['allowed_origins'])
     transport_security = TransportSecuritySettings(
         allowed_hosts=sorted({urlsplit(origin).netloc for origin in origins}),
-        allowed_origins=origins)
-    mcp.streamable_http_app(streamable_http_path=PATH, stateless_http=True,
-                            json_response=True, max_request_body_size=REQUEST_LIMIT,
-                            transport_security=transport_security)
-    manager = mcp.session_manager
+        allowed_origins=sorted(origins),
+    )
+    mcp.streamable_http_app(
+        streamable_http_path=PATH,
+        stateless_http=True,
+        json_response=True,
+        max_request_body_size=REQUEST_LIMIT,
+        transport_security=transport_security,
+    )
+    return mcp.session_manager
+
+
+def _build_loopback_app(manager, owner: ExternalCanvas, expected_host: str) -> web.Application:
+    def _set_headers(response: web.StreamResponse) -> web.StreamResponse:
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+    @web.middleware
+    async def boundary(request: web.Request, handler):
+        if request.remote and not is_loopback(request.remote):
+            return _set_headers(web.Response(status=403, text='External canvas loopback endpoint requires a local caller.'))
+        if request.host.lower() != expected_host:
+            return _set_headers(web.Response(status=421, text='This Host is not configured for external canvas.'))
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            _set_headers(exc)
+            raise
+        return _set_headers(response)
+
+    loopback_app = web.Application(middlewares=[boundary], client_max_size=REQUEST_LIMIT)
+
+    async def handler(request: web.Request) -> web.Response:
+        return await _post(request, manager, owner)
+
+    loopback_app.router.add_post(PATH, handler)
+    return loopback_app
+
+
+def _prepare_loopback(owner: ExternalCanvas, config: dict | None, owned: ExitStack):
+    if not _uses_local_tls(config, _origin(config)):
+        return None
+    sock, url_host, port = _bind_loopback_socket(config)
+    owned.callback(sock.close)
+    netloc = f'{url_host}:{port}'
+    origin = f'http://{netloc}'
+    manager = _build_mcp_manager(owner, [origin])
+    runner = web.AppRunner(_build_loopback_app(manager, owner, netloc), access_log=None)
+    return sock, origin, manager, runner
+
+
+async def _run_managers(managers: list, ready: asyncio.Future, stop: asyncio.Event) -> None:
+    try:
+        async with AsyncExitStack() as stack:
+            for item in managers:
+                await stack.enter_async_context(item.run())
+            ready.set_result(None)
+            await stop.wait()
+    except BaseException as error:
+        if not ready.done():
+            ready.set_exception(error)
+        raise
+
+
+def setup_routes(app: web.Application) -> None:
+    owner = app['service'].external_canvas = ExternalCanvas(app['service'])
+    manager = _build_mcp_manager(owner, sorted(app['allowed_origins']))
 
     async def lifetime(app):
-        ready = asyncio.get_running_loop().create_future()
-        stop = asyncio.Event()
-
-        async def run():
+        with ExitStack() as owned:
+            loopback = _prepare_loopback(owner, app.get('server_config'), owned)
+            managers = [manager] if loopback is None else [manager, loopback[2]]
+            ready = asyncio.get_running_loop().create_future()
+            stop = asyncio.Event()
+            task = asyncio.create_task(_run_managers(managers, ready, stop))
+            runner_started = False
             try:
-                async with manager.run():
-                    ready.set_result(None)
-                    await stop.wait()
-            except BaseException as error:
-                if not ready.done():
-                    ready.set_exception(error)
-                raise
-
-        task = asyncio.create_task(run())
-        try:
-            await ready
-            yield
-        finally:
-            owner.close()
-            stop.set()
-            await task
+                await ready
+                if loopback is not None:
+                    sock, loopback_origin, _, runner = loopback
+                    runner_started = True
+                    await runner.setup()
+                    await web.SockSite(runner, sock).start()
+                    owner.loopback_origin = loopback_origin
+                yield
+            finally:
+                owner.close()
+                if runner_started and loopback is not None:
+                    await loopback[3].cleanup()
+                stop.set()
+                if ready.done() and not ready.cancelled() and ready.exception() is not None:
+                    with suppress(BaseException):
+                        await task
+                else:
+                    await task
 
     async def shutdown(app):
         owner.close()
