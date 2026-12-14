@@ -35,19 +35,21 @@ def runtime_versions():
 
 
 def _is_certified_function_call_truncation(error):
-    """Certify exact provider classes, never exception names or messages."""
-    import importlib
+    """Certify exact provider classes, never exception names or messages.
+
+    A live exception's class belongs to an already-loaded module; reading
+    sys.modules avoids importing unrelated provider SDKs inside an error
+    handler. Older providers without this type retain their unknown diagnosis.
+    """
+    import sys
     if type(error).__name__ != 'FunctionCallTruncationError':
         return False
     for module_name in (
         'amplifier_module_provider_openai._response_handling',
         'amplifier_module_provider_gemini',
     ):
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        certified = getattr(module, 'FunctionCallTruncationError', None)
+        module = sys.modules.get(module_name)
+        certified = getattr(module, 'FunctionCallTruncationError', None) if module is not None else None
         if isinstance(certified, type) and type(error) is certified:
             return True
     return False

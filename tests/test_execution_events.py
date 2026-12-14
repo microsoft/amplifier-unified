@@ -499,15 +499,33 @@ class TruncationFailureTests(unittest.IsolatedAsyncioTestCase):
                        'exceptionChain': exception_chain(wrapper)}
             session['failure'] = terminal_exception_failure(session, capture)
             report = failure_report(session)
+            self.assertEqual(exception_details(error)['code'], 'function_call_truncated')
             self.assertEqual(report['code'], 'function_call_truncated')
             self.assertEqual(report['stage'], 'provider_request')
+            self.assertEqual(report['nativeFailure'], {'category': 'unknown', 'errorType': 'LLMError',
+                             'stage': 'provider_request', 'retryable': False})
             self.assertIs(report['retryable'], False)
             self.assertEqual(report['exceptionChain'][1]['errorType'], 'FunctionCallTruncationError')
             self.assertEqual(report['exceptionChain'][1]['providerFailure'], {'code': 'function_call_truncated'})
-            self.assertNotIn('PRIVATE', str(report))
+            self.assertNotIn('PRIVATE', str([session['failure'], report]))
             # Strict class identity: spoofed same-name class and subclass are rejected.
             self.assertEqual(exception_details(spoof)['category'], 'unknown')
             self.assertEqual(exception_details(subclass)['category'], 'unknown')
+
+        # OpenAI absent with Gemini present still certifies Gemini.
+        with patch.dict(sys.modules, {
+            'amplifier_module_provider_openai._response_handling': None,
+            'amplifier_module_provider_gemini': fake_gemini,
+        }):
+            self.assertEqual(exception_details(error)['code'], 'function_call_truncated')
+
+        # Absent Gemini module, older module without export, or non-type export stay unknown.
+        older_gemini = types.ModuleType('amplifier_module_provider_gemini')
+        bad_export_gemini = types.ModuleType('amplifier_module_provider_gemini')
+        bad_export_gemini.FunctionCallTruncationError = 'not-a-type'
+        for mod in (None, older_gemini, bad_export_gemini):
+            with patch.dict(sys.modules, {'amplifier_module_provider_gemini': mod}):
+                self.assertEqual(exception_details(error)['category'], 'unknown')
 
 
 def test_worker_report_and_tool_failure_have_metadata_without_payload_copies():
