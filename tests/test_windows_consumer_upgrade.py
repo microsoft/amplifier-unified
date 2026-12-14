@@ -262,3 +262,34 @@ async def test_unknown_registration_that_started_is_not_stopped_or_replayed(old_
     assert refresh.read_json(t.home, refresh.JOURNAL).get("done") is not True
     assert payload.read(t.root)["revision"] == "b" * 40
     unchanged(t)
+
+
+def test_windows_service_command_forwards_stop_timeout_and_request_stop_accepts_deadline_exit(monkeypatch):
+    from amplifier_web import windows_task_runtime as runtime
+    recorded = {}
+    spec = SimpleNamespace(sid="S-1-5-21-1-2-3-1001")
+    monkeypatch.setattr(service, "_read", lambda data_dir: ({"xml": "<Task/>", "instances": 1}, spec))
+    monkeypatch.setattr(service, "_stop", lambda value, s, *, timeout=60, expected=None: recorded.update(timeout=timeout) or value)
+    service.command("stop", Path("/tmp/data"), timeout=180)
+    assert recorded["timeout"] == 180
+
+    # Boundary exit: if the process finishes right as the deadline expires, request_stop succeeds.
+    record = {"pid": 77, "created": "999", "image": "pythonw.exe", "run": "r1"}
+    exited_calls = [False, True]
+    actual = {**record, "exited": lambda: exited_calls.pop(0)}
+    monkeypatch.setattr(runtime, "read", lambda s: record)
+    monkeypatch.setattr(runtime, "process", lambda pid: nullcontext(actual))
+    monkeypatch.setattr(runtime, "matches", lambda r, a: True)
+    monkeypatch.setattr(runtime, "publish", lambda s, r, sig: None)
+    clock = iter([100.0, 161.0])
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: next(clock))
+    runtime.request_stop(spec, timeout=60)
+
+
+def test_home_process_references_exclude_user_chat_files(tmp_path):
+    from amplifier_web import consumer_online_windows as cow
+    home = tmp_path / "app"
+    refs = cow._home_process_references(home)
+    assert refs == [str(home / "updates"), str(home / "runtime"), str(home / "bin")]
+    assert str(home) not in refs
+    assert not any(str(home / "chats" / "chat-1" / "files" / "app.py").startswith(r) for r in refs)

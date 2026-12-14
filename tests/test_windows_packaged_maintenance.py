@@ -601,13 +601,13 @@ async def test_stop_step_uses_only_normal_owned_stop_and_confirms_exit(maintenan
     t = maintenance
     t.task.update(instances=1, state=4)
     before, calls = originals(t), []
-    def command(name, home):
-        calls.append((name, home))
+    def command(name, home, *, timeout=60):
+        calls.append((name, home, timeout))
         t.task.update(instances=0, state=3)
     monkeypatch.setattr(upgrade.service, "command", command)
     result = await run(t, stop=True)
     assert result["ok"] and result["stopped"] and not result["started"]
-    assert calls == [("stop", t.home)]
+    assert calls == [("stop", t.home, 180)]
     unchanged(t, before)
     assert refresh.unfinished(t.home) is None
 
@@ -833,14 +833,14 @@ async def test_composed_runtime_order_is_rechecked_before_normal_stop(maintenanc
     monkeypatch.setattr(payload, 'read', lambda _: original)
     monkeypatch.setattr(payload, 'qualification', lambda *_: {})
     calls = []
-    def command(name, home):
-        calls.append((name, home))
+    def command(name, home, *, timeout=60):
+        calls.append((name, home, timeout))
         t.task.update(instances=0, state=3)
     monkeypatch.setattr(upgrade.service, 'command', command)
     before = originals(t)
     if allowed:
         result = await run(t, stop=True)
-        assert result['stopped'] and calls == [('stop', t.home)]
+        assert result['stopped'] and calls == [('stop', t.home, 180)]
     else:
         with pytest.raises(refresh.Refused, match='older'):
             await run(t, stop=True)

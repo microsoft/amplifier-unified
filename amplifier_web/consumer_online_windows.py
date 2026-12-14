@@ -544,6 +544,15 @@ def _cleanup_maintenance(root):
         delete_journal()
 
 
+def _home_process_references(home):
+    """Executable/runtime directories under `home` owned by Amplifier.
+
+    Never pass raw `str(home)` to Windows command-line scanning: unrelated user
+    apps launched from `<home>/chats/.../files/` would falsely block Setup.
+    """
+    return [str(home / name) for name in ('updates', 'runtime', 'bin')]
+
+
 async def _retire_preparation(root, operation, *, confirmed=None):
     """Retire only an unused stage beside a verified running or stopped install.
 
@@ -623,9 +632,13 @@ async def _retire_preparation(root, operation, *, confirmed=None):
                       str(Path(request['payload']))]
         if run is None:
             # Task state alone cannot establish that its old host or workers
-            # exited. The normal stopped owner checks the saved native run;
-            # the same one process observation also covers installed runtimes.
-            references.extend((str(root / 'host'), str(home)))
+            # exited. Acquire the exclusive repair_lock so a manually launched
+            # foreground host (holding repair_lock(home, shared=True)) blocks
+            # stopped recovery, while narrower subpath references avoid false
+            # matches on unrelated user apps under <home>/chats/.../files/.
+            from .reset import repair_lock
+            pins.enter_context(repair_lock(home))
+            references.extend((str(root / 'host'), *_home_process_references(home)))
             if target is not None:
                 references.append(str(target['prefix']))
         with removal.folder(root) as owned:
@@ -1360,7 +1373,7 @@ async def _effect(request):
         return _result(root, 'installed', 'The program was replaced and remains stopped.')
     if phase == 'legacy':
         from . import windows_service as service
-        await asyncio.to_thread(service.command, 'stop', root / 'app')
+        await asyncio.to_thread(service.command, 'stop', root / 'app', timeout=180)
         result = await upgrade.upgrade(root, root / upgrade.SELECTION)
         if result.get('committed') is not True:
             return _result(root, 'unknown', 'Setup did not confirm the installation upgrade.')
@@ -1593,7 +1606,9 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
         stopped()
         if pending_desktop is not None:
             from .application_retention import process_references
-            if process_references([str(root / 'host'), str(home), str(root / desktop.FOLDER)]):
+            from .reset import repair_lock
+            pins.enter_context(repair_lock(home))
+            if process_references([str(root / 'host'), *_home_process_references(home), str(root / desktop.FOLDER)]):
                 raise ValueError('The installation is still in use. Keep its saved setup until it has stopped.')
             stopped()
         if _raw(root, uninstall.COMPLETE) != complete_raw:
