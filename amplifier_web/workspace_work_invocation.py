@@ -353,8 +353,10 @@ class WorkInvocation:
                     items.update((item['id'], item) for item in found)
                     coverage['supportedInputIds'].append(input_id)
                     header['associationRequestIds'].append(association['requestId'])
-                except (AppError, KeyError, TypeError, ValueError) as exc:
+                except AppError as exc:
                     coverage['unsupportedInputs'].append({'inputId': input_id, 'reason': str(exc)[:200]})
+                except (KeyError, TypeError, ValueError):
+                    coverage['unsupportedInputs'].append({'inputId': input_id, 'reason': 'Input lineage is unavailable.'})
             if coverage['unsupportedInputs']:
                 self.work.error('Invocation contains unsupported or unavailable input lineage.')
             if len(items) > 8:
@@ -382,8 +384,14 @@ class WorkInvocation:
                 requirementsRef={'action': 'workspace.work.invocation', 'args': {'sessionId': sid, 'expectedVersion': version}})
             coverage['complete'] = True
             return header, [items[key] for key in sorted(items)]
-        except (AppError, KeyError, TypeError, ValueError) as exc:
+        except AppError as exc:
             header.update(status='unavailable', version=None, reason=str(exc)[:200],
+                          workCount=None, requirementCount=None, requirementsRef=None)
+            coverage['complete'] = False
+            return header, []
+        except (KeyError, TypeError, ValueError):
+            header.update(status='unavailable', version=None,
+                          reason='Current Work requirements are unavailable.',
                           workCount=None, requirementCount=None, requirementsRef=None)
             coverage['complete'] = False
             return header, []

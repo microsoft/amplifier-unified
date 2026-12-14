@@ -69,7 +69,8 @@ async def test_idle_control_uses_exact_host_check_without_loop_witness_or_replay
     assert f.worker.control_invocations == {}
     # An actor claim and the old call ID cannot activate the retired scope.
     denied = await f.tools['control_probe'].execute({'actor': 'ui', 'toolCallId': result['callId']})
-    assert denied.error['code'] == 'work_precondition_unavailable'
+    assert denied.error['code'] == 'work_execution_scope_invalid'
+    assert 'scope' in denied.error['message'] and 'The tool was not run.' in denied.error['message']
     assert len(f.effects) == len(f.requests) == 1
 
 
@@ -152,7 +153,8 @@ async def test_current_owner_is_retained_across_approval_and_host_await(app, pha
             return result
         f.worker.bridge = host
         result = await invoke(f)
-        assert result['result']['error']['code'] == 'work_precondition_unavailable'
+        assert result['result']['error']['code'] == 'work_execution_scope_invalid'
+        assert 'The tool was not run.' in result['result']['error']['message']
     assert not f.effects and not f.worker.control_invocations
 
 
@@ -171,7 +173,8 @@ async def test_changed_arguments_unknown_and_cancelled_checks_never_execute_or_r
         elif fault == 'cancel': raise asyncio.CancelledError()
         elif fault == 'task':
             refused = await asyncio.create_task(f.tools['control_probe'].execute({'value': 'original'}))
-            assert refused.error['code'] == 'work_precondition_unavailable'
+            assert refused.error['code'] == 'work_execution_scope_invalid'
+            assert 'The tool was not run.' in refused.error['message']
             return {'allowed': False}
         return {'allowed': True}
     f.worker.bridge = host
@@ -181,9 +184,15 @@ async def test_changed_arguments_unknown_and_cancelled_checks_never_execute_or_r
     else:
         result = await invoke(f)
         error = result['result']['error']
-        expected = {'timeout': 'work_check_timeout', 'connection': 'work_check_unavailable'}
+        expected = {
+            'arguments': 'work_execution_scope_invalid',
+            'timeout': 'work_check_timeout',
+            'connection': 'work_check_unavailable',
+        }
         assert error['code'] == expected.get(fault, 'work_precondition_unavailable')
-        if fault in expected:
+        if fault == 'arguments':
+            assert 'Tool arguments changed' in error['message'] and 'The tool was not run.' in error['message']
+        if fault in {'timeout', 'connection'}:
             assert 'The tool was not run.' in error['message']
             assert 'private transport details' not in error['message']
     assert not f.effects and len(f.requests) == 1 and not f.worker.control_invocations
@@ -194,9 +203,20 @@ async def test_control_scope_cannot_supply_missing_work_coverage(app):
     item = await prepared_work(app, owner, 'control-work')
     _, child = await assert_available_commission(app, owner, item, 'control-commission')
     f = await controlled(app, sid=child['id'])
+    # Without an active worker generation, host rejects the invocation generation scope.
     result = await invoke(f, actor='ui', _workOrigin={'complete': True})
-    assert result['result']['error']['code'] == 'work_precondition_unavailable'
+    assert result['result']['error']['code'] == 'work_execution_scope_invalid'
+    assert 'generation' in result['result']['error']['message'].lower()
     assert not f.effects and len(f.requests) == 1 and '_workOrigin' not in f.requests[0]
+    assert not f.worker.control_invocations
+    # Even with the live host generation bound, control scope still cannot supply Work coverage.
+    from amplifier_web.workspace_work_invocation import execution_generation
+    live = execution_generation(app, child)
+    f.worker.runtime.generation = {'id': live['id'], 'input_ids': list(live['inputIds'])}
+    result = await f.controls.invoke({'name': 'control_probe', 'arguments': {'value': 'original'}, 'actor': 'ui', '_workOrigin': {'complete': True}})
+    assert result['result']['error']['code'] == 'work_coverage_unavailable'
+    assert 'originating-call coverage' in result['result']['error']['message']
+    assert not f.effects and len(f.requests) == 2 and '_workOrigin' not in f.requests[1]
     assert not f.worker.control_invocations
 
 
@@ -253,7 +273,8 @@ async def test_active_operation_control_cannot_cross_changed_input_set(app, phas
             return result
         f.worker.bridge = host
         result = await f.controls.invoke({'name': 'control_probe', 'arguments': {}})
-        assert result['result']['error']['code'] == 'work_precondition_unavailable'
+        assert result['result']['error']['code'] == 'work_execution_scope_invalid'
+        assert 'execution scope changed' in result['result']['error']['message']
     else:
         async def emit(event, data):
             if event == 'tool:pre':

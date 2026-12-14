@@ -95,7 +95,8 @@ def file_result(diagnostic, phase, result, *, target, sibling=None):
     diagnostic.update(phase=phase, success=bool(result.success),
         resultCode=code if isinstance(code, str) and code in {
             'file_source_unread', 'file_source_access', 'file_source_stale',
-            'work_precondition_unavailable', 'work_check_timeout', 'work_check_unavailable'} else
+            'work_precondition_unavailable', 'work_coverage_unavailable',
+            'work_execution_scope_invalid', 'work_check_timeout', 'work_check_unavailable'} else
         'none' if code is None else 'other', targetExists=target.exists(),
         siblingExists=sibling.exists() if sibling is not None else None)
 
@@ -434,7 +435,8 @@ async def test_native_child_resume_follows_committed_worktree_handoff(tmp_path, 
             assert app._session(sid)['interruptionRevision'] == stop_epoch + 1
             stopped = await execute_tool(coordinator, 'apply_patch', {
                 'type': 'update_file', 'path': 'handoff.txt', 'diff': '@@\n-child\n+after-stop'})
-            assert not stopped.success and stopped.error['code'] == 'work_precondition_unavailable'
+            assert not stopped.success and stopped.error['code'] == 'work_execution_scope_invalid'
+            assert 'native child execution is no longer current' in stopped.error['message']
             assert len(access[-1]['checks']) > positive_checks
             assert access[-1]['checks'][-1]['allowed'] is False
             assert access[-1]['checks'][-1]['effectAuthorized'] is False
