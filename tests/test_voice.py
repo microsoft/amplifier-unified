@@ -608,6 +608,35 @@ async def test_selected_voice_reaches_provider_without_touching_sdp(provider,nam
         call.final.set();await call.close()
 
 
+@pytest.mark.parametrize('provider,voice,model_name,voice_name,rule', [
+    ('live', 'cinder', 'GPT Live 1 (model ID gpt-live-1)', 'Cinder', 'Do not generate <|SpawnThinking|> for a question about'),
+    ('realtime', 'sage', 'GPT Realtime 2.1 (model ID gpt-realtime-2.1)', 'Sage', 'Do not delegate a question about'),
+])
+async def test_voice_is_told_the_model_and_voice_of_its_own_call(provider, voice, model_name, voice_name, rule):
+    import json
+    socket=Socket();manager=VoiceService(Service(),api_key='fixture',http=SimpleNamespace(ws_connect=AsyncMock(return_value=socket)))
+    manager.request=AsyncMock(return_value=({'session':{'id':'voice-test'},'transport':{'sdp':'answer'}},'answer',{'Location':'/v1/realtime/calls/voice-test'}))
+    call=VoiceCall(manager,'main');call.voice_name=voice
+    try:
+        await call.create('v=0\r\n',provider)
+        values=manager.request.call_args.kwargs
+        config=(values['json']['session'] if provider=='live' else
+                json.loads(next(value for headers,_,value in values['data']._fields if headers['name']=='session')))
+        instructions=config['instructions']
+        assert config['model'] in model_name and config['audio']['output']['voice']==voice
+        assert f"This call's voice model is {model_name}, and its voice is {voice_name}." in instructions
+        assert 'You are in a live voice call with the user now.' in instructions and rule in instructions
+        other='GPT Realtime' if provider=='live' else 'GPT Live'
+        assert other not in instructions.split('Facts about this call:')[1]
+        if provider=='live':
+            assert 'amplifier_delegate' not in instructions
+        else:
+            # The passive context stays the last, parseable part of the Realtime instructions.
+            assert json.loads(instructions.split('Current context: ',1)[1])['session_id']=='main'
+    finally:
+        call.final.set();await call.close()
+
+
 async def test_live_delegation_captures_only_single_utterance_identity():
     service = Service()
     call = VoiceCall(VoiceService(service), 'main')

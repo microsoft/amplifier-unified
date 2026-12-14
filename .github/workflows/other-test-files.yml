@@ -63,6 +63,7 @@ on:
       # The listed files.
       - tests/test_application_generations.py
       - tests/test_browser_entry.py
+      - tests/test_bundle_transaction.py
       - tests/test_conftest.py
       - tests/test_context_maintenance.py
       - tests/test_loaded_provenance.py
@@ -167,6 +168,7 @@ jobs:
           FILES = """
           tests/test_application_generations.py
           tests/test_browser_entry.py
+          tests/test_bundle_transaction.py
           tests/test_conftest.py
           tests/test_context_maintenance.py
           tests/test_loaded_provenance.py
