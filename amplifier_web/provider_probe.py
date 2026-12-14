@@ -175,7 +175,7 @@ async def _query(request, progress, *, install_deps=True):
                 request['prompt'],
                 system_prompt=request.get('systemPrompt'),
                 effort=request.get('effort'),
-                max_output_tokens=request.get('maxOutputTokens', 1024),
+                max_output_tokens=request.get('maxOutputTokens', 1024 if request['action'] == 'naming.complete' else 2048),
                 timeout=request.get('timeout', 60 if request['action'] == 'naming.complete' else 30),
                 info=info,
             )

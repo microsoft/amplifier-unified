@@ -449,7 +449,7 @@ async def test_helper_complete_probe_supports_chatgpt_plan_strips_keys_and_skips
     assert request.model == 'fast-model'
     assert request.reasoning_effort == 'low'
     assert kwargs == {'extended_thinking': False}
-    assert request.max_output_tokens == (None if auth_mode == 'chatgpt_plan' else 1024)
+    assert request.max_output_tokens == (None if auth_mode == 'chatgpt_plan' else 2048)
     assert [m.role for m in request.messages] == ['system', 'user']
 
 

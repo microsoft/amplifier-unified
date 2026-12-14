@@ -8,7 +8,7 @@
  const params=new URLSearchParams(location.hash.slice(1)),parentOrigin=params.get('parentOrigin'),nonce=params.get('nonce');
  let parentUrl;
  try{parentUrl=new URL(parentOrigin)}catch{return;}
- if(window.parent===window||parentUrl.origin!==parentOrigin||parentOrigin===location.origin||parentUrl.hostname===location.hostname||!['https:','http:'].includes(parentUrl.protocol)||!nonce||!/^[A-Za-z0-9_-]{16,128}$/.test(nonce))return;
+ if(window.parent===window||parentUrl.origin!==parentOrigin||parentOrigin===location.origin||!['https:','http:'].includes(parentUrl.protocol)||!nonce||!/^[A-Za-z0-9_-]{16,128}$/.test(nonce))return;
  let loaded=false,closed=false;
  const inner=document.createElement('iframe');
  inner.title='Interactive tool content';
