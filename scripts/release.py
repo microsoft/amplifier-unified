@@ -814,11 +814,16 @@ def advertise_composed(root, repository, tag, revision, dist, delivery):
         manifest = values['manifest.json']
         python = 'python/python.exe' if target.startswith('windows-') else 'python/bin/python3.13'
         inventory = composition._inventory(manifest.get('files'), target=target, reserved=('bundle.json',))
+        expected_runtime_input = (
+            plan['targets'][target]['runtimeInputSha256']
+            if 'runtimeInputSha256' in plan['targets'][target]
+            else recipe['runtime']['inputSha256']
+        )
         if (any(manifest.get(key) != expected for key, expected in {'schema_version': 1,
                 'product': 'amplifier-unified', 'version': tag[1:], 'source': revision,
                 'target': target, 'python': python}.items()) or python not in inventory
                 or manifest.get('composition') != {'schemaVersion': 1, 'kind': 'amplifier-composed-payload',
-                    'runtimeInputSha256': plan['targets'][target]['runtimeInputSha256']}):
+                    'runtimeInputSha256': expected_runtime_input}):
             raise ValueError('The complete composition differs from its legacy-reader identity')
         host = {'target': target, 'archive': stem + '.zip', 'manifest': stem + '.manifest.json',
                 'sha256': chosen['archive']['sha256'], 'manifestSha256': recipe['manifest']['sha256']}

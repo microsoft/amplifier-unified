@@ -74,22 +74,31 @@ def composed(tmp_path, monkeypatch, request):
             'targets': {}, 'catalogBefore': {'commit': 'c' * 40, 'sha256': 'd' * 64,
                 'catalog': {'schemaVersion': 1, 'kind': 'amplifier-release-channels',
                             'channels': {name: {} for name in channels.CHANNELS}}}}
+    native_mode = getattr(request, 'param', None) == 'native-candidates'
+    if native_mode:
+        plan['runtimePolicy'] = 'selected-native-candidates'
     listing = copy.deepcopy(plan['catalogBefore']['catalog'])
     selections = {}
     for index, target in enumerate(targets):
         host, _ = complete_host(old, old_app, old_descriptor, target)
-        runtime = old / ('runtime-' + target + '.zip')
+        runtime = old / (f'amplifier-runtime-1.0.0-{target}.zip' if native_mode else ('runtime-' + target + '.zip'))
         runtime_manifest = composition.package_runtime(host, old_app, runtime,
             expected_manifest_sha256=bundles.manifest_digest(host), target=target)
-        runtime_asset = publish_file(runtime, 'v1.0.0')
+        runtime_asset = publish_file(runtime, tag if native_mode else 'v1.0.0')
         closure = runtime_manifest['composition']['inputSha256']
-        origin_receipt = producer.release(old_app, runtime, old / ('origin-' + target),
-            application_url=asset(old_app)['url'], runtime_url=runtime_asset['url'],
-            manifest_url=composition.RELEASE_URL + 'v1.0.0/manifest-' + target + '.json',
-            runtime_input_sha256=closure, sequence=5)
-        origin_recipe = json.loads(Path(origin_receipt['recipe']['path']).read_bytes())
-        plan['targets'][target] = {'origin': {'recipe': origin_recipe,
-            'artifact': asset(Path(origin_receipt['recipe']['path']))}, 'runtimeInputSha256': closure}
+        if native_mode:
+            repo, workflow, artifact_name = delivery.NATIVE_PRODUCERS[target]
+            plan['targets'][target] = {'nativeCandidate': {
+                'repository': repo, 'workflow': workflow, 'runId': 9001, 'attempt': 1, 'headSha': 'd' * 40,
+                'artifact': {'id': 5001, 'name': artifact_name, 'size': 123456, 'sha256': 'c' * 64}}}
+        else:
+            origin_receipt = producer.release(old_app, runtime, old / ('origin-' + target),
+                application_url=asset(old_app)['url'], runtime_url=runtime_asset['url'],
+                manifest_url=composition.RELEASE_URL + 'v1.0.0/manifest-' + target + '.json',
+                runtime_input_sha256=closure, sequence=5)
+            origin_recipe = json.loads(Path(origin_receipt['recipe']['path']).read_bytes())
+            plan['targets'][target] = {'origin': {'recipe': origin_recipe,
+                'artifact': asset(Path(origin_receipt['recipe']['path']))}, 'runtimeInputSha256': closure}
         stem = f'amplifier-unified-{version}-{target}'
         receipt = producer.release(common, runtime, current / target,
             application_url=app_inputs['application']['url'], runtime_url=runtime_asset['url'],
@@ -287,7 +296,7 @@ def test_tooling_recovery_requires_the_exact_canonical_main_execution(composed, 
     assert not any(row[:3] == ('gh', 'release', 'upload') for row in c.calls)
 
 
-@pytest.mark.parametrize('composed', ['small-plan', 'large-plan'], indirect=True)
+@pytest.mark.parametrize('composed', ['small-plan', 'large-plan', 'native-candidates'], indirect=True)
 def test_original_composed_native_results_publish_readiness_then_advertisements_and_reenter(composed):
     c = composed
     before = dict(c.public[c.tag])
