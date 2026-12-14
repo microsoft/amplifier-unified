@@ -638,6 +638,22 @@ def deliver_target(plan, target, output, *, root=ROOT, download_native=download_
                 source_runtime = native_dir / 'composition' / runtime_name
                 paths['runtime'] = dist / runtime_name
                 shutil.copyfile(source_runtime, paths['runtime'])
+                original_app_meta = comp_inputs.get('application', {})
+                original_app_name = original_app_meta.get('name', '') if isinstance(original_app_meta, dict) else ''
+                original_app_match = (
+                    re.fullmatch(r'amplifier-application-([0-9]+\.[0-9]+\.[0-9]+)\.zip', original_app_name)
+                    if isinstance(original_app_name, str) else None
+                )
+                if original_app_match and original_app_name != paths['application'].name:
+                    original_app_path = native_dir / 'composition' / original_app_name
+                    if not original_app_path.exists():
+                        original_tag = 'v' + original_app_match.group(1)
+                        channels.fetch(
+                            {'url': composition.RELEASE_URL + original_tag + '/' + original_app_name,
+                             'sha256': original_app_meta.get('sha256'),
+                             'size': original_app_meta.get('size')},
+                            original_app_path,
+                        )
                 runtime_url = composition.RELEASE_URL + plan['tag'] + '/' + runtime_name
                 runtime_input_sha256 = runtime_meta.get('inputSha256')
             else:
