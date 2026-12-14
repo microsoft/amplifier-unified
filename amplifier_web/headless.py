@@ -1,20 +1,37 @@
 """One-shot, pipeline and direct-tool workflows over the same app actions."""
+from __future__ import annotations
+
 import asyncio
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import ssl
 import sys
+from types import SimpleNamespace
 import uuid
 import aiohttp
 from aiohttp import web
 from .session_navigation import is_top_level
 
 
+@dataclass(frozen=True)
+class _HostTarget:
+    base: str
+    ssl_option: ssl.SSLContext | aiohttp.Fingerprint | None = None
+    host_header: str | None = None
+    trust_env: bool = True
+    local_bind: bool = False
+
+
+def _app_owned_tls(config: dict) -> bool:
+    return (config["tls"].get("cert"), config["tls"].get("key")) == (
+        "config/tls/leaf.crt", "config/tls/leaf.key")
+
+
 def _connection_context(data_dir: Path, config: dict) -> ssl.SSLContext | None:
     if config["tls"]["method"] == "none":
         return None
-    if (config["tls"].get("cert"), config["tls"].get("key")) != (
-            "config/tls/leaf.crt", "config/tls/leaf.key"):
+    if not _app_owned_tls(config):
         return ssl.create_default_context()
     ca = data_dir / "config" / "tls" / "ca.crt"
     if not ca.is_file():
@@ -22,31 +39,116 @@ def _connection_context(data_dir: Path, config: dict) -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=str(ca))
 
 
-def _connection_origins(args, config: dict) -> list[str]:
-    """Configured origins first; the loopback address remains the local fallback."""
-    scheme = "https" if config["tls"]["method"] != "none" else "http"
-    local = f"{scheme}://127.0.0.1:{args.port}"
-    return list(dict.fromkeys([*config["public_origins"], local]))
+def _local_probe_targets(data_dir: Path, config: dict) -> tuple[list[str], aiohttp.Fingerprint | None]:
+    """Resolve local numeric listener targets using the canonical health/owner rules."""
+    from .browser_entry import is_windows, _owner_probe_targets
+    from .update_readiness import probe_targets
+    if is_windows() and config["tls"]["method"] == "ca" and _app_owned_tls(config):
+        # On Windows, app-owned HTTPS uses the private leaf-pin boundary rather
+        # than generic pathname reads. HTTP and supplied TLS still use the
+        # standard local bind probe without triggering BrowserEntryUnavailable.
+        return _owner_probe_targets(data_dir, config)
+    manager = SimpleNamespace(home=data_dir, service=SimpleNamespace(
+        server_config=config, port=config["port"]))
+    return probe_targets(manager)
 
 
-async def _existing_host(client: aiohttp.ClientSession, origins: list[str], data_identity: str) -> str | None:
+def _connection_targets(data_dir: Path, config: dict, context: ssl.SSLContext | None) -> list[_HostTarget]:
+    """Configured public origins use CA/system trust; local binds follow without weakening trust."""
+    from .browser_entry import BrowserEntryUnavailable
+    targets: list[_HostTarget] = []
+    seen: set[str] = set()
+    for origin in config["public_origins"]:
+        if origin not in seen:
+            seen.add(origin)
+            targets.append(_HostTarget(origin, ssl_option=context, trust_env=True))
+    host_header = f"localhost:{config['port']}"
+    urls: list[str] = []
+    pin: aiohttp.Fingerprint | None = None
+    try:
+        urls, pin = _local_probe_targets(data_dir, config)
+    except BrowserEntryUnavailable:
+        # On Windows, app-owned HTTPS uses the private leaf-pin boundary; never
+        # silently downgrade a private-boundary refusal to a pathname ca.crt read
+        # when no explicit public_origins exist.
+        if not targets:
+            raise
+    except (OSError, ValueError):
+        # A staged/incomplete TLS certificate (e.g. method=ca with empty cert or
+        # missing leaf.crt) cannot be leaf-pinned, so fall back to configured
+        # public origins or local bind targets verified by context without
+        # leaking an unhandled OSError traceback.
+        if not targets:
+            from .update_readiness import probe_targets
+            unpinned_config = {**config, "tls": {"method": "none", "cert": "", "key": ""}}
+            scheme = "https" if config["tls"]["method"] != "none" else "http"
+            try:
+                raw_urls, _ = probe_targets(SimpleNamespace(home=data_dir, service=SimpleNamespace(
+                    server_config=unpinned_config, port=config["port"])))
+                urls = [
+                    f"{scheme}{url.removeprefix('http')}" if scheme == "https" else url
+                    for url in raw_urls
+                ]
+            except (OSError, ValueError):
+                urls = []
+    # Pin the exact configured leaf certificate for local numeric bind targets so
+    # custom CA/DNS or non-127.0.0.1/IPv6 deployments authenticate locally without
+    # routing the control token through a proxy or loosening TLS verification.
+    # Public origins remain first and keep CA/system verification; if a configured
+    # public origin already failed TLS certificate verification, local pinning is
+    # never used to bypass that certificate error.
+    local_ssl = pin if pin is not None else context
+    for url in urls:
+        base = url.removesuffix("/api/health")
+        if base not in seen:
+            seen.add(base)
+            targets.append(_HostTarget(base, ssl_option=local_ssl, host_header=host_header,
+                                       trust_env=False, local_bind=True))
+    if not targets:
+        scheme = "https" if config["tls"]["method"] != "none" else "http"
+        targets.append(_HostTarget(f"{scheme}://127.0.0.1:{config['port']}", ssl_option=context,
+                                   trust_env=False, local_bind=True))
+    return targets
+
+
+def _client_connector(context: ssl.SSLContext | None) -> aiohttp.TCPConnector:
+    return aiohttp.TCPConnector(ssl=context) if context is not None else aiohttp.TCPConnector()
+
+
+async def _existing_host(client: aiohttp.ClientSession, origins: list[str | _HostTarget], data_identity: str,
+                         *, local_client: aiohttp.ClientSession | None = None):
     """Find a configured host with the app's identity, never trusting port ownership."""
     invalid_host = False
+    public_verification_error = None
     verification_error = None
-    for base in origins:
+    for entry in origins:
+        target = entry if isinstance(entry, _HostTarget) else _HostTarget(entry)
+        if public_verification_error is not None and target.local_bind and isinstance(target.ssl_option, aiohttp.Fingerprint):
+            # A configured public origin already failed CA/hostname verification;
+            # do not bypass that failure with a pinned local bind fallback.
+            continue
+        active_client = client if (target.trust_env or local_client is None) else local_client
+        request_kwargs = {"timeout": aiohttp.ClientTimeout(total=2), "allow_redirects": False}
+        if isinstance(entry, _HostTarget):
+            if target.ssl_option is not None:
+                request_kwargs["ssl"] = target.ssl_option
+            if target.host_header:
+                request_kwargs["headers"] = {"Host": target.host_header}
         try:
-            async with client.get(base + "/api/health", timeout=aiohttp.ClientTimeout(total=2)) as response:
+            async with active_client.get(target.base + "/api/health", **request_kwargs) as response:
                 if response.status != 200:
                     continue
                 connected = await response.json()
-        except aiohttp.ClientConnectorCertificateError as exc:
+        except (aiohttp.ClientConnectorCertificateError, aiohttp.ServerFingerprintMismatch) as exc:
+            if not target.local_bind and public_verification_error is None:
+                public_verification_error = exc
             if verification_error is None:
                 verification_error = exc
             continue
         except (aiohttp.ClientError, TimeoutError, ValueError):
             continue
         if connected.get("app") == "amplifier-unified" and connected.get("dataIdentity") == data_identity:
-            return base
+            return entry
         invalid_host = True
     if invalid_host:
         raise ValueError("A configured origin belongs to a different or older host. Choose its matching data directory, update it, or select another port.")
@@ -60,30 +162,47 @@ async def run(args, *, config=None):
     from .auth import control_token, data_identity
     from .deployment import load_server_config
     data_dir = Path(args.data_dir)
-    config = config if config is not None else load_server_config(data_dir, overrides={"port": args.port})
-    context = _connection_context(data_dir, config)
+    if config is not None:
+        effective_config = {**config, "port": args.port} if getattr(args, "port", None) else config
+    else:
+        effective_config = load_server_config(data_dir, overrides={"port": args.port})
+    context = _connection_context(data_dir, effective_config)
     headers = {"Authorization": "Bearer " + control_token(data_dir)}
     expected = data_identity(data_dir)
-    async with aiohttp.ClientSession(headers=headers, connector=aiohttp.TCPConnector(ssl=context)) as client:
-        base = await _existing_host(client, _connection_origins(args, config), expected)
-        if base is None:
+    targets = _connection_targets(data_dir, effective_config, context)
+    async with (
+        aiohttp.ClientSession(headers=headers, connector=_client_connector(context)) as client,
+        aiohttp.ClientSession(headers=headers, connector=_client_connector(context), trust_env=False) as local_client,
+    ):
+        selected = await _existing_host(client, targets, expected, local_client=local_client)
+        if selected is None:
             from .server import create_app
             passive = {'background_work': False, 'preload_providers': False, 'voice': False} if args.command == 'access' else {}
             runner = web.AppRunner(await create_app(data_dir, workspace=args.workspace, background_updates=False,
-                                                    server_config=config, **passive))
+                                                    server_config=effective_config, **passive))
             await runner.setup(); site = web.TCPSite(runner, "127.0.0.1", 0); await site.start()
-            port = site._server.sockets[0].getsockname()[1]; base = f"http://127.0.0.1:{port}"
+            port = site._server.sockets[0].getsockname()[1]
+            selected = _HostTarget(f"http://127.0.0.1:{port}", trust_env=False)
+        elif isinstance(selected, str):
+            selected = _HostTarget(selected, ssl_option=context)
+        active_client = client if selected.trust_env else local_client
+        base = selected.base
+        request_options = {}
+        if selected.ssl_option is not None:
+            request_options["ssl"] = selected.ssl_option
+        if selected.host_header:
+            request_options["headers"] = {"Host": selected.host_header}
         async def state(identity=None):
             # A browser may switch chats while this terminal command is running.
             # Ask for its explicit target without changing the shared selection.
-            async with client.get(base+'/api/state', params={'sessionId':identity} if identity else {}) as response:
+            async with active_client.get(base+'/api/state', params={'sessionId':identity} if identity else {}, **request_options) as response:
                 payload = await response.json()
                 if response.status >= 400:
                     raise RuntimeError(payload.get('error', 'Cannot read the target conversation'))
                 return payload
         async def dispatch(action,values):
             identity=str(uuid.uuid4())
-            async with client.post(base+'/api/actions',json={'action':action,'args':values,'id':identity}) as response:
+            async with active_client.post(base+'/api/actions',json={'action':action,'args':values,'id':identity}, **request_options) as response:
                 payload=await response.json()
                 if response.status>=400:raise RuntimeError(payload.get('error','Action failed'))
                 return {**payload,'commandId':identity}
