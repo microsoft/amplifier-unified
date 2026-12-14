@@ -583,22 +583,33 @@ async def test_interrupted_workspace_git_is_not_replayed(service, monkeypatch):
         await service.dispatch('workspace.setup.retry', {'workspaceId': row['id'], 'expectedRevision': row['setup']['revision']})
 
 
-async def test_workspace_git_pinned_metadata_cannot_redirect_to_other_repo(service, tmp_path, monkeypatch):
+@pytest.mark.parametrize('use_proc_fd', [True, False])
+async def test_workspace_git_pinned_metadata_cannot_redirect_to_other_repo(service, tmp_path, monkeypatch, use_proc_fd):
     outside = tmp_path / 'borrowed'
     local_git(outside)
     before = (outside / '.git/config').read_bytes()
+    monkeypatch.setattr(provisioning, '_uses_proc_self_fd', lambda: use_proc_fd)
+    starter = (await service.dispatch('workspace.starters.save', {'starter': {'name': 'Pinned', 'rootGit': True}}))['result']
+    prepared = await service.dispatch('workspace.prepare', {'name': f'Pinned Git {use_proc_fd}', 'starterId': starter['id']})
+    folder = Path(prepared['result']['path'])
+    swapped = False
     original = provisioning._raw_git
     def swap(fd, *args, **kwargs):
-        if 'init' in args:
-            pinned = Path(f'/proc/self/fd/{fd}')
-            (pinned / '.git').rename(pinned / 'retained-git')
-            (pinned / '.git').symlink_to(outside / '.git', target_is_directory=True)
+        nonlocal swapped
+        if 'init' in args and not swapped:
+            (folder / '.git').rename(folder / 'retained-git')
+            (folder / '.git').symlink_to(outside / '.git', target_is_directory=True)
+            swapped = True
         return original(fd, *args, **kwargs)
     monkeypatch.setattr(provisioning, '_raw_git', swap)
-    starter = (await service.dispatch('workspace.starters.save', {'starter': {'name': 'Pinned', 'rootGit': True}}))['result']
-    _, row = await create(service, starter['id'], 'Pinned Git')
+    await service.dispatch('workspace.create', {'planId': prepared['result']['planId'], 'fromDraft': True},
+                           command_id=f'create-pinned-{use_proc_fd}')
+    row = await settle(service)
+    assert swapped is True
+    assert (folder / '.git').is_symlink()
     assert row['setup']['status'] == 'failed'
     assert row['setup']['rootGit']['status'] == 'unknown'
+    assert 'changed' in row['setup']['error']
     assert (outside / '.git/config').read_bytes() == before
 
 
@@ -881,8 +892,9 @@ async def test_scaffold_symlink_cannot_write_outside_workspace(service, tmp_path
     _, row = await create(service)
     assert row['setup']['status'] == 'failed'
     assert list(outside.iterdir()) == []
-    with pytest.raises(AppError, match='still preparing'):
+    with pytest.raises(AppError, match='did not finish setup') as exc_info:
         await service.dispatch('session.create', {})
+    assert 'still preparing' not in str(exc_info.value)
 
 
 def test_git_observation_disables_monitor_and_filters(tmp_path):

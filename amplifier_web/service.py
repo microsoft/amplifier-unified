@@ -1780,7 +1780,32 @@ class AppService:
         except (ValueError, OSError):
             raise AppError('Workspace setup cannot be confirmed. Inspect its readiness before starting a chat.', 409) from None
         if not setup.get('scaffolded'):
-            raise AppError('This workspace starter is still preparing. Wait for its readiness result before starting a chat.', 409)
+            status = setup.get('status')
+            if status in {'pending', 'running'}:
+                raise AppError('This workspace starter is still preparing. Wait for its readiness result before starting a chat.', 409)
+            raw_error = setup.get('error')
+            detail = raw_error.strip()[:300] if isinstance(raw_error, str) else ''
+            suffix = f' {detail}' if detail else ''
+            root_git = setup.get('rootGit')
+            root_git_status = root_git.get('status') if isinstance(root_git, dict) else None
+            repos = setup.get('repositories')
+            has_unreconciled_repo = isinstance(repos, list) and any(
+                isinstance(row, dict) and row.get('status') in {'running', 'unknown'} for row in repos
+            )
+            if status == 'partial' and root_git_status in {None, 'pending', 'ready', 'preserved'} and not has_unreconciled_repo:
+                raise AppError(
+                    f'This workspace starter has not finished setup yet.{suffix} Open Workspaces and retry unfinished setup before starting a chat.',
+                    409,
+                )
+            if status == 'interrupted':
+                raise AppError(
+                    f'This workspace starter was interrupted before finishing setup.{suffix} Inspect its readiness in Workspaces before starting a chat.',
+                    409,
+                )
+            raise AppError(
+                f'This workspace starter did not finish setup.{suffix} Inspect its readiness in Workspaces before starting a chat.',
+                409,
+            )
 
     def _new_session(self, args, *, new_root=False):
         from .shared_settings import read_settings
