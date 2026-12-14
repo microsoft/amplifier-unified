@@ -706,6 +706,8 @@ def test_workflow_runs_hosted_native_matrix_and_keeps_probe_step_token_free():
     assert 'DELIVERY_NATIVE_CANDIDATES' in plan_step['env'] and 'ARTIFACTS_READ_TOKEN' in plan_step['env']
     target_step = next(step for step in native['steps'] if 'release_delivery.py target' in step.get('run', ''))
     assert 'ARTIFACTS_READ_TOKEN' in target_step['env']
+    packaging_step = next(step for step in native['steps'] if "'packaging==25.0'" in step.get('run', ''))
+    assert native['steps'].index(packaging_step) < native['steps'].index(target_step)
 
 
 def _fake_native_candidate(target, *, run_id=9001, attempt=1, artifact_id=5001, sha='c' * 64):
