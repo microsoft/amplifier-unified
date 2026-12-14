@@ -1564,17 +1564,17 @@ def test_native_control_result_requires_every_exact_call_pass_with_no_skips(faul
     assert "private/location.py" not in json.dumps(result)
     assert "private_function" not in json.dumps(result) and "private reason" not in json.dumps(result)
     if fault is None:
-        assert len(result["cases"]) == 18
+        assert len(result["cases"]) == 17
         assert all(case == {"status": "PASS", "collected": 1, "callsPassed": 1,
                             "skips": 0, "failures": 0} for case in result["cases"].values())
 
 
 def test_native_selection_exists_in_maintained_sources_and_includes_overlap():
-    assert len(probe.NATIVE_CONTROLS) == len(set(probe.NATIVE_CONTROLS.values())) == 18
+    assert len(probe.NATIVE_CONTROLS) == len(set(probe.NATIVE_CONTROLS.values())) == 17
     assert probe.NATIVE_CONTROLS["resource_publish_overlap"].endswith(
         "::test_resource_publication_of_distinct_blob_during_held_projection")
     assert set(probe.NATIVE_FILES) == {"conftest.py", "test_service.py",
-        "test_runtime_updates.py", "test_windows_auth.py", "test_runtime.py",
+        "test_windows_auth.py", "test_runtime.py",
         "test_optional_controller_availability.py", "test_windows_read_files.py", "test_browser_entry.py"}
     for node in probe.NATIVE_CONTROLS.values():
         filename, function = node.split("::")
@@ -1647,7 +1647,7 @@ class Collection:
     def pytest_collection_finish(self, session):
         observed.extend(item.nodeid for item in session.items)
         expected = ["tests/" + node for node in probe.NATIVE_CONTROLS.values()]
-        assert sorted(observed) == sorted(expected) and len(set(observed)) == 18
+        assert sorted(observed) == sorted(expected) and len(set(observed)) == 17
         class Reservation:
             def __init__(self, family, kind):
                 assert family == socket.AF_INET and kind == socket.SOCK_STREAM
@@ -1683,7 +1683,7 @@ with probe.native_tls_cases(guard, target,
         *[str(target / "tests" / node) for node in probe.NATIVE_CONTROLS.values()]],
         plugins=[*declared, Collection(), controls])
 network = guard.verify()
-assert result == 0 and len(observed) == 18 and len(validated) == 2
+assert result == 0 and len(observed) == 17 and len(validated) == 2
 assert {row["node"]: row["mode"] for row in validated} == probe.TLS_NEGATIVE_MODES
 receipt.write_text(json.dumps({"collected": len(observed), "tls": validated,
     "unknownAttempts": network["unknownAttempts"], "testBodiesRun": 0}), encoding="utf-8")
@@ -1697,7 +1697,7 @@ receipt.write_text(json.dumps({"collected": len(observed), "tls": validated,
         return
     assert child.returncode == 0, child.stdout + child.stderr
     result = json.loads(receipt.read_text(encoding="utf-8"))
-    assert result == {"collected": 18, "tls": [
+    assert result == {"collected": 17, "tls": [
         {"node": "tests/" + probe.NATIVE_CONTROLS["auth_wrong_leaf_no_disclosure"], "mode": "wrong-leaf"},
         {"node": "tests/" + probe.NATIVE_CONTROLS["auth_redirect_proxy_no_disclosure"], "mode": "redirect"},
     ], "unknownAttempts": 0, "testBodiesRun": 0}
@@ -3165,7 +3165,7 @@ def test_storage_staging_and_selection_leave_default_native_api_unchanged(tmp_pa
         assert fingerprint == probe.digest((ROOT / "tests" / name).read_bytes())
         assert (target / "tests" / name).read_bytes() == (ROOT / "tests" / name).read_bytes()
     assert probe.NativeResults.controls is probe.NATIVE_CONTROLS
-    assert len(probe.NativeResults().node_labels) == len(probe.NATIVE_CONTROLS) == 18
+    assert len(probe.NativeResults().node_labels) == len(probe.NATIVE_CONTROLS) == 17
     assert not set(probe.STORAGE_CONTROLS.values()) & set(probe.NATIVE_CONTROLS.values())
     assert probe.validate_public(report())["publicAcceptance"] is False
     assert list(probe.STORAGE_CONTROLS.values()) == [

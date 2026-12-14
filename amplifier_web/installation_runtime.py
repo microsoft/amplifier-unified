@@ -35,11 +35,16 @@ def _packaged_status(home):
 
 
 def status(home):
-    """Inspect exact installed packaged-runtime evidence; never resolve or prepare."""
+    """Inspect installed runtime evidence; never resolve or prepare."""
     return _packaged_status(home) or {
-        "ok": False,
-        "prepared": False,
-        "message": "Packaged runtime has not been installed.",
+        "ok": True,
+        "prepared": True,
+        "generation": None,
+        "packaged": False,
+        "profileCount": 0,
+        "connectionRequired": _needs_connection(home),
+        "workerReady": False,
+        "modelRequestSent": False,
     }
 
 
