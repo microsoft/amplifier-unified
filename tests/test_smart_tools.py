@@ -573,3 +573,72 @@ async def test_reinstall_deduplicates_unreferenced_git_variants_and_extras(manag
     newer = await manager.install({"repository": "https://example.com/strange.git", "extras": ["mcp"]})
     assert {row["id"] for row in manager.state["installations"]} == {with_mcp["id"], newer["id"]}
     assert (manager.root / "installs" / with_mcp["id"]).exists()
+
+
+async def test_ephemeral_servers_are_pruned_on_close_and_restart(tmp_path):
+    service = Service(tmp_path)
+    first = SmartToolsManager(service)
+    await register(first, tmp_path, id="keep", name="Permanent")
+    await register(first, tmp_path, id="demo", name="Temporary demo", ephemeral=True)
+    assert {row["id"] for row in service.state["smartTools"]["servers"]} == {"keep", "demo"}
+    await first.close()
+    assert [row["id"] for row in service.state["smartTools"]["servers"]] == ["keep"]
+
+    # Also pruned on startup if a crash skipped close().
+    service.state["smartTools"]["servers"].append({
+        "id": "crash-demo", "name": "Leftover demo", "transport": "stdio", "ephemeral": True,
+    })
+    restarted = SmartToolsManager(service)
+    try:
+        assert [row["id"] for row in service.state["smartTools"]["servers"]] == ["keep"]
+    finally:
+        await restarted.close()
+
+
+async def test_auto_connect_stdio_starts_lazily_and_respects_explicit_disconnect(manager, tmp_path):
+    with pytest.raises(ValueError, match="autoConnect"):
+        await manager.configure({"id": "remote", "name": "Remote", "transport": "streamable-http", "url": "https://example.com/mcp", "autoConnect": True})
+
+    await register(manager, tmp_path, id="lazy", name="Lazy stdio", autoConnect=True)
+    # Without calling connect(), list_tools lazily connects on demand.
+    tools = await manager.list_tools("lazy")
+    assert any(t["name"] == "board_set" for t in tools)
+    assert manager._server("lazy")["status"] == "connected"
+
+    # Explicit disconnect is respected and does not silently auto-reconnect.
+    await manager.disconnect("lazy")
+    assert manager._server("lazy").get("userDisconnected") is True
+    with pytest.raises(ValueError, match="Connect this tool"):
+        await manager.list_tools("lazy")
+
+    # Explicit connect clears userDisconnected and restores normal behavior.
+    await manager.connect("lazy")
+    assert manager._server("lazy").get("userDisconnected") is None
+    assert manager._server("lazy")["status"] == "connected"
+
+
+async def test_installations_expose_cli_ready_and_internal_runner_role(tmp_path):
+    (tmp_path / "test-environments.json").write_text(json.dumps({"installationId": "runner-1"}))
+    state = {
+        "smartTools": {
+            "servers": [],
+            "operations": [],
+            "catalog": [],
+            "installations": [
+                {"id": "runner-1", "name": "digital-twin-universe", "descriptor": {"cli_argv": ["dtu"]}},
+                {"id": "runner-2", "name": "digital-twin-universe", "runnerCandidate": True, "descriptor": {"cli_argv": ["dtu"]}},
+                {"id": "user-cli", "name": "vid", "descriptor": {"cli_argv": ["vid"]}},
+                {"id": "user-no-cli", "name": "manual", "descriptor": {}},
+            ],
+        }
+    }
+    restarted = SmartToolsManager(Service(tmp_path, state=state))
+    try:
+        by_id = {row["id"]: row for row in restarted.state["installations"]}
+        assert by_id["runner-1"]["internalRole"] == "test-runner"
+        assert by_id["runner-2"]["internalRole"] == "test-runner"
+        assert "internalRole" not in by_id["user-cli"]
+        assert by_id["user-cli"]["cliReady"] is True
+        assert by_id["user-no-cli"]["cliReady"] is False
+    finally:
+        await restarted.close()
