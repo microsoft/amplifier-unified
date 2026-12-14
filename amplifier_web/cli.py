@@ -481,6 +481,37 @@ def _serve_unlocked(args, data_dir: Path, *, task_runner=None) -> None:
         _serve_listeners(args, data_dir, config, secure, sockets, task_runner=task_runner)
 
 
+def _configured_address(config: dict, secure: bool) -> str:
+    scheme = "https" if secure else "http"
+    browser_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(config['bind'][0], config['bind'][0])
+    if ':' in browser_host:
+        browser_host = f'[{browser_host}]'
+    return (config["public_origins"][0] if config["public_origins"] else
+            f"{scheme}://{browser_host}:{config['port']}")
+
+
+def _state_folder_in_use_message(data_dir: Path, config: dict, *, secure: bool | None = None) -> str:
+    from shlex import quote
+    if secure is None:
+        secure = config["tls"]["method"] != "none"
+    url = _configured_address(config, secure)
+    return (
+        f"This Amplifier state folder is already in use: {data_dir}\n"
+        f"Configured address: {url}\n"
+        f"Check the existing service with amplifier --data-dir {quote(str(data_dir))} service status. "
+        "No running process was stopped or replaced."
+    )
+
+
+def _is_publishing_owner_conflict(exc: BaseException) -> bool:
+    from amplifier_publishing import PublishingError
+    # The same library error can also mean unsupported OS locking. Only an
+    # actual held-lock conflict establishes that another process owns it.
+    return (isinstance(exc, PublishingError)
+            and exc.code == 'root_busy'
+            and isinstance(exc.__cause__, BlockingIOError))
+
+
 def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=None):
     from aiohttp import web
     from .settings_migration import migrate_settings
@@ -489,11 +520,7 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
     load_config(args.workspace)
     from .server import create_app
     scheme = "https" if secure else "http"
-    browser_host = {'0.0.0.0': '127.0.0.1', '::': '::1'}.get(config['bind'][0], config['bind'][0])
-    if ':' in browser_host:
-        browser_host = f'[{browser_host}]'
-    url = (config["public_origins"][0] if config["public_origins"] else
-           f"{scheme}://{browser_host}:{config['port']}")
+    url = _configured_address(config, bool(secure))
     timer = None
 
     def listening(_message):
@@ -535,17 +562,9 @@ def _serve_listeners(args, data_dir, config, secure, sockets, *, task_runner=Non
         web.run_app(app,
                     sock=sockets, ssl_context=secure, print=listening, access_log_class=SafeAccessLogger, access_log_format='%a %t "%r" %s %b')
     except PublishingError as exc:
-        # The same library error can also mean unsupported OS locking. Only an
-        # actual held-lock conflict establishes that another process owns it.
-        if exc.code != 'root_busy' or not isinstance(exc.__cause__, BlockingIOError):
+        if not _is_publishing_owner_conflict(exc):
             raise
-        from shlex import quote
-        raise SystemExit(
-            f"This Amplifier state folder is already in use: {data_dir}\n"
-            f"Configured address: {url}\n"
-            f"Check the existing service with amplifier --data-dir {quote(str(data_dir))} service status. "
-            "No running process was stopped or replaced."
-        ) from None
+        raise SystemExit(_state_folder_in_use_message(data_dir, config, secure=bool(secure))) from None
     finally:
         if timer is not None:
             timer.cancel()
@@ -1047,8 +1066,13 @@ def main():
         from .host.config import load_config
         load_config(args.workspace)
         from .headless import run
+        from amplifier_publishing import PublishingError
         try:
             raise SystemExit(asyncio.run(run(args, config=config)))
+        except PublishingError as exc:
+            if not _is_publishing_owner_conflict(exc):
+                raise
+            raise SystemExit(_state_folder_in_use_message(data_dir, config)) from None
         except (RuntimeError, ValueError, TimeoutError) as exc:
             print(str(exc) or "The task exceeded its wait timeout.", file=sys.stderr)
             raise SystemExit(1)

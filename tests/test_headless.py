@@ -530,3 +530,424 @@ async def test_hidden_tool_permission_uses_operator_access_lookup(aiohttp_server
                      command='tool', name='read_file', args='{}', bundle=None, resume=None, timeout=3)
     assert await run(args) == 0
     assert json.loads(capsys.readouterr().out) == {'decision': 'deny'}
+
+
+async def test_headless_discovers_running_ipv6_local_host_without_starting_second_app(tmp_path, capsys, monkeypatch):
+    import socket
+    from amplifier_web.deployment import load_server_config, save_server_config
+    try:
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        probe.bind(('::1', 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError:
+        pytest.skip('IPv6 loopback unavailable in this test environment')
+    config = {**load_server_config(tmp_path), 'bind': ['::1'], 'port': port}
+    save_server_config(tmp_path, config)
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '::1', port)
+    await site.start()
+    try:
+        args = Namespace(port=None, data_dir=str(tmp_path), workspace=str(tmp_path),
+                         command='access', mode='full', scope='app', session=None, json=True)
+        monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                            lambda *args, **kwargs: pytest.fail('Running ::1 host must be discovered without AppRunner'))
+        assert await run(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['mode'] == 'full' and result['source'] == 'app'
+        assert not runtime.sent
+    finally:
+        await runner.cleanup()
+
+
+async def test_headless_discovers_running_non_127_0_0_1_loopback_and_app_tls_host(tmp_path, capsys, monkeypatch):
+    import socket
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    bind_host = '127.0.0.2'
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind((bind_host, 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError:
+        pytest.skip('127.0.0.2 loopback unavailable in this test environment')
+    config = load_server_config(tmp_path)
+    config = {**config, 'bind': [bind_host], 'port': port,
+              'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}}
+    save_server_config(tmp_path, config)
+    # Generate a local leaf certificate without 127.0.0.2 in its SANs so only exact
+    # leaf pinning + configured local bind discovery + Host header can authenticate it.
+    with monkeypatch.context() as patch:
+        patch.setattr('amplifier_web.tls._names', lambda cfg: (['localhost'], ['127.0.0.1']))
+        setup_local_ca(tmp_path, config)
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, bind_host, port, ssl_context=ssl_context(tmp_path, config))
+    await site.start()
+    try:
+        args = Namespace(port=None, data_dir=str(tmp_path), workspace=str(tmp_path),
+                         command='access', mode='full', scope='app', session=None, json=True)
+        monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                            lambda *args, **kwargs: pytest.fail('Running configured bind host must not start AppRunner'))
+        assert await run(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['mode'] == 'full' and result['source'] == 'app'
+        assert not runtime.sent
+    finally:
+        await runner.cleanup()
+
+
+async def test_headless_discovers_supplied_tls_non_127_0_0_1_bind_without_public_origins(tmp_path, capsys, monkeypatch):
+    import socket
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    bind_host = '127.0.0.2'
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind((bind_host, 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError:
+        pytest.skip('127.0.0.2 loopback unavailable in this test environment')
+    issuer = tmp_path / 'supplied-issuer'
+    with monkeypatch.context() as patch:
+        patch.setattr('amplifier_web.tls._names', lambda cfg: (['custom.internal.example'], []))
+        setup_local_ca(issuer, load_server_config(issuer))
+    home = tmp_path / 'home'
+    config = load_server_config(home)
+    config = {**config, 'bind': [bind_host], 'port': port,
+              'tls': {'method': 'ca', 'cert': str(issuer / 'config/tls/leaf.crt'),
+                      'key': str(issuer / 'config/tls/leaf.key')}}
+    save_server_config(home, config)
+    runtime = Runtime()
+    app = await create_app(home, preload_providers=False, workspace=home, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, bind_host, port, ssl_context=ssl_context(home, config))
+    await site.start()
+    try:
+        args = Namespace(port=None, data_dir=str(home), workspace=str(home),
+                         command='access', mode='full', scope='app', session=None, json=True)
+        monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                            lambda *args, **kwargs: pytest.fail('Running supplied-TLS bind host must not start AppRunner'))
+        assert await run(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['mode'] == 'full' and result['source'] == 'app'
+        assert not runtime.sent
+    finally:
+        await runner.cleanup()
+
+
+async def test_headless_discovers_non_loopback_bind_via_local_probe_targets(aiohttp_server, tmp_path, capsys, monkeypatch):
+    from amplifier_web.deployment import load_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    config = {**load_server_config(tmp_path), 'bind': ['10.20.30.40'],
+              'public_origins': ['https://unreachable.invalid'],
+              'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}}
+    setup_local_ca(tmp_path, config)
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    seen_hosts = []
+    @web.middleware
+    async def capture_host(request, handler):
+        seen_hosts.append((request.path, request.headers.get('Host')))
+        return await handler(request)
+    app.middlewares.insert(0, capture_host)
+    server = await aiohttp_server(app, ssl=ssl_context(tmp_path, config))
+    config['port'] = server.port
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    pin = aiohttp.Fingerprint(x509.load_pem_x509_certificate((tmp_path / 'config/tls/leaf.crt').read_bytes()).fingerprint(hashes.SHA256()))
+    monkeypatch.setattr('amplifier_web.headless._local_probe_targets',
+                        lambda data_dir, cfg: ([f'https://127.0.0.1:{server.port}/api/health'], pin))
+    monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                        lambda *args, **kwargs: pytest.fail('Discovered local target must not start AppRunner'))
+    args = Namespace(port=server.port, data_dir=str(tmp_path), workspace=str(tmp_path),
+                     command='access', mode='full', scope='app', session=None, json=True)
+    assert await run(args, config=config) == 0
+    assert json.loads(capsys.readouterr().out)['mode'] == 'full'
+    assert ('/api/health', f'localhost:{server.port}') in seen_hosts
+    assert ('/api/actions', f'localhost:{server.port}') in seen_hosts
+
+
+async def test_headless_windows_app_owned_https_uses_owner_probe_targets(aiohttp_server, tmp_path, capsys, monkeypatch):
+    from amplifier_web.deployment import load_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    config = {**load_server_config(tmp_path),
+              'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}}
+    setup_local_ca(tmp_path, config)
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    server = await aiohttp_server(app, ssl=ssl_context(tmp_path, config))
+    config['port'] = server.port
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    pin = aiohttp.Fingerprint(
+        x509.load_pem_x509_certificate((tmp_path / 'config/tls/leaf.crt').read_bytes()).fingerprint(hashes.SHA256())
+    )
+    called = []
+    def fake_owner_probe_targets(data_dir, cfg):
+        called.append((data_dir, cfg['port']))
+        return [f'https://127.0.0.1:{server.port}/api/health'], pin
+    monkeypatch.setattr('amplifier_web.browser_entry.is_windows', lambda: True)
+    monkeypatch.setattr('amplifier_web.browser_entry._owner_probe_targets', fake_owner_probe_targets)
+    monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                        lambda *args, **kwargs: pytest.fail('Windows owner probe target must not start AppRunner'))
+    args = Namespace(port=server.port, data_dir=str(tmp_path), workspace=str(tmp_path),
+                     command='access', mode='full', scope='app', session=None, json=True)
+    assert await run(args, config=config) == 0
+    assert called == [(tmp_path, server.port)]
+    assert json.loads(capsys.readouterr().out)['mode'] == 'full'
+
+
+async def test_headless_windows_http_attaches_without_browser_entry_unavailable(aiohttp_server, tmp_path, capsys, monkeypatch):
+    from amplifier_web.deployment import load_server_config
+    config = load_server_config(tmp_path)
+    runtime = Runtime()
+    app = await create_app(tmp_path, preload_providers=False, workspace=tmp_path, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    server = await aiohttp_server(app)
+    config['port'] = server.port
+    monkeypatch.setattr('amplifier_web.browser_entry.is_windows', lambda: True)
+    monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                        lambda *args, **kwargs: pytest.fail('Windows HTTP server must attach without AppRunner'))
+    args = Namespace(port=server.port, data_dir=str(tmp_path), workspace=str(tmp_path),
+                     command='access', mode='full', scope='app', session=None, json=True)
+    assert await run(args, config=config) == 0
+    assert json.loads(capsys.readouterr().out)['mode'] == 'full'
+
+
+def test_headless_windows_supplied_tls_with_public_origins_keeps_origin_targets(tmp_path, monkeypatch):
+    from amplifier_web.deployment import load_server_config
+    from amplifier_web.headless import _connection_context, _connection_targets
+    from amplifier_web.tls import setup_local_ca
+    issuer = tmp_path / 'supplied-issuer'
+    setup_local_ca(issuer, load_server_config(issuer))
+    home = tmp_path / 'home'
+    config = {**load_server_config(home),
+              'public_origins': ['https://team.example:8941'],
+              'tls': {'method': 'ca', 'cert': str(issuer / 'config/tls/leaf.crt'),
+                      'key': str(issuer / 'config/tls/leaf.key')}}
+    ctx = _connection_context(home, config)
+    monkeypatch.setattr('amplifier_web.browser_entry.is_windows', lambda: True)
+    targets = _connection_targets(home, config, ctx)
+    assert targets[0].base == 'https://team.example:8941'
+    assert not targets[0].local_bind and targets[0].ssl_option is ctx
+    assert len(targets) == 2 and targets[1].local_bind and isinstance(targets[1].ssl_option, aiohttp.Fingerprint)
+    # If the supplied leaf file is absent, the public origin is still preserved cleanly.
+    missing_config = {**config, 'tls': {'method': 'ca', 'cert': str(tmp_path / 'missing.crt'),
+                                        'key': str(tmp_path / 'missing.key')}}
+    missing_targets = _connection_targets(home, missing_config, ctx)
+    assert [target.base for target in missing_targets] == ['https://team.example:8941']
+
+
+def test_headless_windows_owner_probe_failure_fails_closed_without_public_origins(tmp_path, monkeypatch):
+    from amplifier_web.browser_entry import BrowserEntryUnavailable
+    from amplifier_web.deployment import load_server_config
+    from amplifier_web.headless import _connection_context, _connection_targets
+    from amplifier_web.tls import setup_local_ca
+    config = setup_local_ca(tmp_path, load_server_config(tmp_path))
+    ctx = _connection_context(tmp_path, config)
+    monkeypatch.setattr('amplifier_web.browser_entry.is_windows', lambda: True)
+    monkeypatch.setattr('amplifier_web.browser_entry._owner_probe_targets',
+                        lambda data_dir, cfg: (_ for _ in ()).throw(BrowserEntryUnavailable('Private boundary refused')))
+    with pytest.raises(BrowserEntryUnavailable, match='Private boundary refused'):
+        _connection_targets(tmp_path, config, ctx)
+    # Explicit public_origins still work even if the local Windows private leaf probe is unavailable.
+    public_targets = _connection_targets(tmp_path, {**config, 'public_origins': ['https://team.example:8941']}, ctx)
+    assert [target.base for target in public_targets] == ['https://team.example:8941']
+
+
+@pytest.mark.parametrize('missing_leaf', [False, True])
+async def test_headless_staged_or_missing_leaf_tls_does_not_crash_with_oserror(tmp_path, capsys, missing_leaf):
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca
+    if missing_leaf:
+        config = setup_local_ca(tmp_path, load_server_config(tmp_path))
+        (tmp_path / 'config' / 'tls' / 'leaf.crt').unlink()
+    else:
+        config = {**load_server_config(tmp_path), 'tls': {'method': 'ca', 'cert': '', 'key': ''}}
+        save_server_config(tmp_path, config)
+    args = Namespace(port=None, data_dir=str(tmp_path), workspace=str(tmp_path),
+                     command='access', mode='status', scope='app', session=None, json=True)
+    assert await run(args) == 0
+    assert json.loads(capsys.readouterr().out)['source'] == 'default'
+
+
+async def test_headless_supplied_tls_with_unreachable_public_origin_uses_pinned_local_bind(tmp_path, capsys, monkeypatch):
+    import socket
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    bind_host = '127.0.0.2'
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind((bind_host, 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError:
+        pytest.skip('127.0.0.2 loopback unavailable in this test environment')
+    issuer = tmp_path / 'supplied-issuer'
+    with monkeypatch.context() as patch:
+        patch.setattr('amplifier_web.tls._names', lambda cfg: (['team.internal.example'], []))
+        setup_local_ca(issuer, load_server_config(issuer))
+    home = tmp_path / 'home'
+    config = load_server_config(home)
+    config = {**config, 'bind': [bind_host], 'port': port,
+              'public_origins': ['https://team.internal.invalid'],
+              'tls': {'method': 'ca', 'cert': str(issuer / 'config/tls/leaf.crt'),
+                      'key': str(issuer / 'config/tls/leaf.key')}}
+    save_server_config(home, config)
+    runtime = Runtime()
+    app = await create_app(home, preload_providers=False, workspace=home, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, bind_host, port, ssl_context=ssl_context(home, config))
+    await site.start()
+    try:
+        args = Namespace(port=None, data_dir=str(home), workspace=str(home),
+                         command='access', mode='full', scope='app', session=None, json=True)
+        monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                            lambda *args, **kwargs: pytest.fail('Running local bind host must be reached via leaf pin'))
+        assert await run(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result['mode'] == 'full' and result['source'] == 'app'
+        assert not runtime.sent
+    finally:
+        await runner.cleanup()
+
+
+async def test_headless_public_origin_cert_error_is_not_bypassed_by_pinned_local_bind(tmp_path, monkeypatch):
+    import socket
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    bind_host = '127.0.0.2'
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind((bind_host, 0))
+        port = probe.getsockname()[1]
+        probe.close()
+    except OSError:
+        pytest.skip('127.0.0.2 loopback unavailable in this test environment')
+    issuer = tmp_path / 'supplied-issuer'
+    with monkeypatch.context() as patch:
+        patch.setattr('amplifier_web.tls._names', lambda cfg: (['team.internal.example'], []))
+        setup_local_ca(issuer, load_server_config(issuer))
+    home = tmp_path / 'home'
+    config = load_server_config(home)
+    # Public origin points at a hostname that reaches the server on 127.0.0.1/localhost
+    # or the same IP, causing an untrusted-CA/hostname certificate error.
+    config = {**config, 'bind': [bind_host], 'port': port,
+              'public_origins': [f'https://127.0.0.2:{port}'],
+              'tls': {'method': 'ca', 'cert': str(issuer / 'config/tls/leaf.crt'),
+                      'key': str(issuer / 'config/tls/leaf.key')}}
+    save_server_config(home, config)
+    runtime = Runtime()
+    app = await create_app(home, preload_providers=False, workspace=home, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, bind_host, port, ssl_context=ssl_context(home, config))
+    await site.start()
+    try:
+        # Also bind a second target with a different URL so a pinned fallback would
+        # exist if _existing_host did not stop pinned bypasses after a cert error.
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        pin = aiohttp.Fingerprint(
+            x509.load_pem_x509_certificate((issuer / 'config/tls/leaf.crt').read_bytes()).fingerprint(hashes.SHA256())
+        )
+        monkeypatch.setattr('amplifier_web.headless._local_probe_targets',
+                            lambda data_dir, cfg: ([f'https://localhost:{port}/api/health'], pin))
+        monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                            lambda *args, **kwargs: pytest.fail('Cert error must not fall back to local AppRunner'))
+        args = Namespace(port=None, data_dir=str(home), workspace=str(home),
+                         command='access', mode='full', scope='app', session=None, json=True)
+        with pytest.raises(aiohttp.ClientConnectorCertificateError):
+            await run(args)
+    finally:
+        await runner.cleanup()
+
+
+async def test_headless_local_https_wrong_cert_fails_closed_without_starting_runner(aiohttp_server, tmp_path, monkeypatch):
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    home = tmp_path / 'home'
+    other = tmp_path / 'other'
+    home_config = setup_local_ca(home, load_server_config(home))
+    other_config = setup_local_ca(other, load_server_config(other))
+    requests = []
+    foreign_app = web.Application()
+    async def health(request):
+        requests.append(request.path)
+        return web.json_response({'app': 'amplifier-unified', 'dataIdentity': data_identity(home)})
+    foreign_app.router.add_get('/api/health', health)
+    server = await aiohttp_server(foreign_app, ssl=ssl_context(other, other_config))
+    home_config = {**home_config, 'port': server.port, 'public_origins': []}
+    save_server_config(home, home_config)
+    monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                        lambda *args, **kwargs: pytest.fail('Fingerprint mismatch must not fall back to AppRunner'))
+    args = Namespace(port=None, data_dir=str(home), workspace=str(home),
+                     command='access', mode='full', scope='app', session=None, json=True)
+    with pytest.raises(aiohttp.ServerFingerprintMismatch):
+        await run(args)
+    assert requests == []
+
+
+async def test_headless_rotated_local_leaf_raises_fingerprint_mismatch_not_root_busy(aiohttp_server, tmp_path, monkeypatch):
+    from amplifier_web.deployment import load_server_config, save_server_config
+    from amplifier_web.tls import setup_local_ca, ssl_context
+    home = tmp_path / 'home'
+    config = setup_local_ca(home, load_server_config(home))
+    runtime = Runtime()
+    app = await create_app(home, preload_providers=False, workspace=home, runtime=runtime,
+                           voice=False, background_updates=False, server_config=config)
+    server = await aiohttp_server(app, ssl=ssl_context(home, config))
+    config = {**config, 'port': server.port, 'public_origins': []}
+    save_server_config(home, config)
+    # Rotate leaf.crt on disk while the running server still presents the previous leaf.
+    setup_local_ca(home, config, force=True)
+    monkeypatch.setattr('amplifier_web.headless.web.AppRunner',
+                        lambda *args, **kwargs: pytest.fail('Rotated leaf must fail with ServerFingerprintMismatch, not start AppRunner'))
+    args = Namespace(port=None, data_dir=str(home), workspace=str(home),
+                     command='access', mode='full', scope='app', session=None, json=True)
+    with pytest.raises(aiohttp.ServerFingerprintMismatch):
+        await run(args)
+
+
+async def test_headless_local_fingerprint_mismatch_still_checks_other_local_binds():
+    from amplifier_web.headless import _HostTarget
+    mismatch = aiohttp.ServerFingerprintMismatch(b'\x00' * 32, b'\x11' * 32, '127.0.0.1', 8941)
+    calls = []
+    class Reply:
+        status = 200
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            pass
+        async def json(self):
+            return {'app': 'amplifier-unified', 'dataIdentity': 'wanted'}
+    class Client:
+        def get(self, url, **kwargs):
+            calls.append(url)
+            if '127.0.0.1' in url:
+                raise mismatch
+            return Reply()
+    targets = [
+        _HostTarget('https://127.0.0.1:8941', ssl_option=aiohttp.Fingerprint(b'\x00' * 32), trust_env=False, local_bind=True),
+        _HostTarget('https://[::1]:8941', ssl_option=aiohttp.Fingerprint(b'\x00' * 32), trust_env=False, local_bind=True),
+    ]
+    selected = await _existing_host(Client(), targets, 'wanted')
+    assert selected == targets[1]
+    assert calls == ['https://127.0.0.1:8941/api/health', 'https://[::1]:8941/api/health']
