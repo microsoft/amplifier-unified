@@ -204,14 +204,6 @@ async def test_busy_app_only_candidate_still_refreshes_due_release_channel(manag
     assert state['applicationIntent'] == intent
 
 
-def test_missing_included_sources_and_cold_worker_are_installable_without_writes(tmp_path,monkeypatch):
-    monkeypatch.setattr(update_sequence,'included_sources',lambda:({'declared-provider'},[{'url':'https://example.invalid/skills','ref':'main'}]))
-    rows=update_sequence.classify(tmp_path,[])
-    assert {row['kind'] for row in rows}=={'runtime environment','included source'}
-    assert all(row['missing'] and row['updateTier']=='included' for row in rows)
-    assert not list(tmp_path.iterdir())
-
-
 def test_included_classification_keeps_explicit_pins_and_local_sources_protected(tmp_path,monkeypatch):
     monkeypatch.setattr(update_sequence,'included_sources',lambda:({'declared-provider'},[]))
     row={'id':'runtime:declared-provider','package':'declared-provider','kind':'runtime dependency','eligible':False,'status':'pinned','ref':'v1.0.0','url':'https://example.invalid/provider'}

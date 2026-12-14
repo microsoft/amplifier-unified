@@ -320,8 +320,10 @@ def classify(home, rows, *, selection=None):
     generation = active_release(home).get('current')
     project = project_path(home, generation)
     lock = receipt_directory(home, generation) / 'runtime.lock'
-    environment = (project / 'uv.lock').exists() or lock.exists()
     observation = _packaged_observation(home, packages, sources)
+    # Without a packaged bundle or retained generation, the running host Python
+    # IS the worker environment (no legacy baseline uv.lock is created).
+    environment = (generation is None and observation is None) or (project / 'uv.lock').exists() or lock.exists()
     channel = observation if observation is not None and observation['channel'] else None
     if channel:
         # An older generation's qualified closure is retained evidence, not
