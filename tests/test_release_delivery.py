@@ -957,3 +957,71 @@ def test_download_native_artifact_verifies_digest_and_extracts_safely(tmp_path, 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_deliver_target_fetches_earlier_original_application_for_native_candidate(selected, tmp_path, monkeypatch):
+    target = 'linux-x86_64'
+    candidate = _fake_native_candidate(target, run_id=88888, artifact_id=77777)
+    plan = delivery.make_plan(
+        selected.identity, selected.snapshot, delivery.TARGETS, selected.assets,
+        sequences=selected.sequences, recipes=selected.recipes,
+        native_candidates={target: candidate},
+    )
+    output = tmp_path / 'out'
+    monkeypatch.setenv('GITHUB_SHA', 'e' * 40)
+    monkeypatch.setenv('GH_TOKEN', 'synthetic-token')
+    monkeypatch.setattr(delivery, 'git_head', lambda root: plan['revision'])
+    monkeypatch.setattr(delivery.channels, 'target', lambda: target)
+
+    original_app_name = 'amplifier-application-1.0.0.zip'
+    original_app_url = delivery.composition.RELEASE_URL + 'v1.0.0/' + original_app_name
+    original_app_bytes = b'synthetic-original-application-archive-1.0.0'
+    public = {**selected.public, original_app_url: original_app_bytes}
+
+    fetched_urls = []
+
+    def fetch(item, destination):
+        fetched_urls.append(item['url'])
+        raw = public[item['url']]
+        assert len(raw) == item['size'] and delivery.digest(raw) == item['sha256']
+        destination.write_bytes(raw)
+        return destination
+
+    monkeypatch.setattr(delivery.channels, 'fetch', fetch)
+
+    old_runtime_item = selected.plan['targets'][target]['origin']['recipe']['runtime']
+    old_runtime_bytes = selected.public[old_runtime_item['url']]
+    runtime_name = f'amplifier-runtime-1.0.0-{target}.zip'
+
+    def fake_download(cand, dest):
+        dest = Path(dest)
+        (dest / 'composition').mkdir(parents=True)
+        (dest / 'composition' / runtime_name).write_bytes(old_runtime_bytes)
+        (dest / 'composition/inputs.json').write_text(json.dumps({
+            'application': {
+                'name': original_app_name,
+                'sha256': delivery.digest(original_app_bytes),
+                'size': len(original_app_bytes),
+            },
+            'runtime': {
+                'name': runtime_name,
+                'sha256': delivery.digest(old_runtime_bytes),
+                'size': len(old_runtime_bytes),
+                'inputSha256': selected.plan['targets'][target]['runtimeInputSha256'],
+            },
+        }))
+        return dest
+
+    observed = {}
+
+    def publish(root, repository, tag, revision, dist, **kwargs):
+        native_original = kwargs['native_original']
+        observed['original_app'] = (native_original / 'composition' / original_app_name).read_bytes()
+        return {'published': True, 'advertised': False, 'existingAssetsUnchanged': True}
+
+    monkeypatch.setattr(platform_release, 'publish_composition', publish)
+
+    result = delivery.deliver_target(plan, target, output, root=tmp_path, download_native=fake_download)
+    assert result['status'] == 'published' and result['runtimeRebuilt'] is True
+    assert original_app_url in fetched_urls
+    assert observed['original_app'] == original_app_bytes
