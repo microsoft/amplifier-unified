@@ -681,3 +681,64 @@ def test_macos_launchd_headless_install_omits_service_helper_when_absent(tmp_pat
     plist = plistlib.loads((tmp_path / "agent.plist").read_bytes())
     assert plist["ProgramArguments"][0] == "/fixture/bin/amplifier-unified"
     assert "AssociatedBundleIdentifiers" not in plist
+
+
+def test_prepare_managed_shutdown_migrates_legacy_macos_launchd_for_helper_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    calls = []
+    def fake_launchctl(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(returncode=1 if args[0] == "print" else 0, stdout="", stderr="")
+    monkeypatch.setattr(deployment_service, "_launchctl", fake_launchctl)
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/fixture/bin/amplifier-unified")
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", "")
+
+    data_dir, workspace = tmp_path / "data", tmp_path / "workspace"
+    deployment_service.install(data_dir, workspace)
+    plist_path = tmp_path / "agent.plist"
+    before = plistlib.loads(plist_path.read_bytes())
+    assert before["ProgramArguments"][0] == "/fixture/bin/amplifier-unified"
+    assert "AssociatedBundleIdentifiers" not in before
+
+    helper = tmp_path / "Applications" / deployment_service.MACOS_SERVICE_HELPER_RELATIVE
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", str(helper))
+
+    calls.clear()
+    deployment_service.command("restart", data_dir)
+    migrated = plistlib.loads(plist_path.read_bytes())
+    assert migrated["ProgramArguments"] == [str(helper), *before["ProgramArguments"]]
+    assert migrated["AssociatedBundleIdentifiers"] == [deployment_service.MACOS_APP_BUNDLE_ID]
+    assert len(list(tmp_path.glob("agent.plist.backup-*"))) == 1
+    assert any(c[0] == "bootout" for c in calls) and any(c[0] == "bootstrap" for c in calls)
+
+    deployment_service.prepare_managed_shutdown(data_dir)
+    assert len(list(tmp_path.glob("agent.plist.backup-*"))) == 1
+
+
+def test_prepare_managed_shutdown_leaves_customized_macos_launchd_untouched(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(deployment_service, "_launchctl",
+                        lambda *a, **kw: SimpleNamespace(returncode=1 if a[0] == "print" else 0, stdout="", stderr=""))
+    monkeypatch.setattr(deployment_service, "_script_executable", lambda: "/fixture/bin/amplifier-unified")
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", "")
+
+    data_dir, workspace = tmp_path / "data", tmp_path / "workspace"
+    deployment_service.install(data_dir, workspace)
+    plist_path = tmp_path / "agent.plist"
+    customized = plistlib.loads(plist_path.read_bytes())
+    customized["Nice"] = 5
+    original_bytes = plistlib.dumps(customized, sort_keys=False)
+    plist_path.write_bytes(original_bytes)
+
+    helper = tmp_path / "Applications" / deployment_service.MACOS_SERVICE_HELPER_RELATIVE
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("AMPLIFIER_MACOS_SERVICE_HELPER", str(helper))
+
+    deployment_service.prepare_managed_shutdown(data_dir)
+    assert plist_path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("agent.plist.backup-*")) == []
