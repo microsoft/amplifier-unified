@@ -53,12 +53,14 @@ on:
       - tests/conftest.py
       - tests/fixtures/**
       # Test files that the listed files import. An import runs none of
-      # their cases: a command of another workflow runs each of these four,
-      # and a case of tests/test_windows_launcher_follow_workflow.py reads
-      # that command.
+      # their cases: a command of another workflow runs each of these,
+      # and a case of tests/test_windows_launcher_follow_workflow.py checks
+      # that every imported test file triggers this workflow.
+      - tests/test_automatic_history.py
       - tests/test_service.py
       - tests/test_update_health_setup_record.py
       - tests/test_update_sequence.py
+      - tests/test_voice_input_projection.py
       - tests/test_windows_service.py
       # The listed files.
       - tests/test_application_generations.py
