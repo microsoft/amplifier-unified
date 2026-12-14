@@ -34,6 +34,25 @@ def runtime_versions():
     return {'environment': environment(), 'packages': result}
 
 
+def _is_certified_function_call_truncation(error):
+    """Certify exact provider classes, never exception names or messages."""
+    import importlib
+    if type(error).__name__ != 'FunctionCallTruncationError':
+        return False
+    for module_name in (
+        'amplifier_module_provider_openai._response_handling',
+        'amplifier_module_provider_gemini',
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        certified = getattr(module, 'FunctionCallTruncationError', None)
+        if isinstance(certified, type) and type(error) is certified:
+            return True
+    return False
+
+
 def exception_chain(error):
     import traceback
     chain, seen = [], set()
@@ -53,16 +72,8 @@ def exception_chain(error):
         if isinstance(error, RequestFitChanged) and error.local_refusal:
             item['requestFit'] = {'reason': error.reason, 'components': list(error.components),
                                   **({'cause': error.cause} if error.cause else {})}
-        if type(error).__name__ == 'FunctionCallTruncationError':
-            # Certify the actual provider class, not its name or message. Older
-            # providers without this type retain their unknown diagnosis.
-            try:
-                from amplifier_module_provider_openai._response_handling import FunctionCallTruncationError
-            except ImportError:
-                pass
-            else:
-                if type(error) is FunctionCallTruncationError:
-                    item['providerFailure'] = {'code': 'function_call_truncated'}
+        if _is_certified_function_call_truncation(error):
+            item['providerFailure'] = {'code': 'function_call_truncated'}
         if type(error).__name__ == 'ContextRecoveryError':
             from .context_continuity import ContextRecoveryError
             if type(error) is ContextRecoveryError:

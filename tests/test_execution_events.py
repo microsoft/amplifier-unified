@@ -460,6 +460,55 @@ class TruncationFailureTests(unittest.IsolatedAsyncioTestCase):
                 current = {**session, 'execution': {'nodes': [{**row, **change}]}}
                 self.assertIsNone(request_call_failure(current, ['i'], 'g', 'LLMError'))
 
+    def test_gemini_function_call_truncation_certified_by_exact_class_identity(self):
+        import sys
+        import types
+        from unittest.mock import patch
+        from amplifier_core.llm_errors import LLMError
+        from amplifier_module_loop_live.failures import ManagerTurnError, turn_failure
+        from amplifier_web.feedback_diagnostics import failure_report
+        from amplifier_web.session_health import exception_details, generation_failure, terminal_exception_failure
+        from amplifier_web.support_diagnostics import exception_chain
+
+        class GeminiTruncation(LLMError):
+            def __init__(self, message, *, provider=None, model=None):
+                super().__init__(message, provider=provider, model=model, retryable=False)
+
+        GeminiTruncation.__name__ = 'FunctionCallTruncationError'
+        GeminiTruncation.__qualname__ = 'FunctionCallTruncationError'
+        GeminiTruncation.__module__ = 'amplifier_module_provider_gemini'
+        fake_gemini = types.ModuleType('amplifier_module_provider_gemini')
+        fake_gemini.FunctionCallTruncationError = GeminiTruncation
+
+        spoof = type('FunctionCallTruncationError', (LLMError,), {
+            '__module__': 'amplifier_module_provider_gemini'})('spoofed')
+        subclass = type('FunctionCallTruncationError', (GeminiTruncation,), {
+            '__module__': 'amplifier_module_provider_gemini'})('subclassed')
+
+        with patch.dict(sys.modules, {'amplifier_module_provider_gemini': fake_gemini}):
+            error = GeminiTruncation('PRIVATE gemini payload', provider='gemini', model='gemini-4-neon')
+            native = turn_failure(error)
+            wrapper = ManagerTurnError(native)
+            wrapper.__cause__ = error
+            session = {
+                'id': 'root', 'status': 'error',
+                'failure': {**generation_failure(native), 'generationId': 'g', 'inputIds': ['i'], 'recordedAt': 2},
+                'generations': [{'event': 'generation.failed', 'generation_id': 'g', 'input_ids': ['i'], **native}],
+            }
+            capture = {'generationId': 'g', 'inputIds': ['i'], 'errorType': native['error_type'],
+                       'exceptionChain': exception_chain(wrapper)}
+            session['failure'] = terminal_exception_failure(session, capture)
+            report = failure_report(session)
+            self.assertEqual(report['code'], 'function_call_truncated')
+            self.assertEqual(report['stage'], 'provider_request')
+            self.assertIs(report['retryable'], False)
+            self.assertEqual(report['exceptionChain'][1]['errorType'], 'FunctionCallTruncationError')
+            self.assertEqual(report['exceptionChain'][1]['providerFailure'], {'code': 'function_call_truncated'})
+            self.assertNotIn('PRIVATE', str(report))
+            # Strict class identity: spoofed same-name class and subclass are rejected.
+            self.assertEqual(exception_details(spoof)['category'], 'unknown')
+            self.assertEqual(exception_details(subclass)['category'], 'unknown')
+
 
 def test_worker_report_and_tool_failure_have_metadata_without_payload_copies():
     events=ExecutionEvents('root',lambda event:None)
