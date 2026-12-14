@@ -5158,7 +5158,8 @@ has a terminal.
   attach answer and the state of a `session_busy` answer carry it; an action
   answer for the web client carries no state. The owner's page checks the
   browser again, so a wrong field shows an entry and opens nothing. The
-  bundled web client of this revision does not read the field yet.
+  bundled web client reads this field to show **Sign-in from other devices**
+  under **Computers & connections**.
 - **The page for another device.** While a password or a key is saved, the
   page has one form: the field **Password**, with the focus, and **Sign
   in**. The field is a password field with
