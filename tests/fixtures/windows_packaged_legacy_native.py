@@ -314,7 +314,6 @@ def classic(args):
 
 def retained(args):
     """Installed candidate prepares receipts from the real separate interpreter."""
-    from amplifier_web import app_worker_qualification as worker
     from amplifier_web.deployment import write_private
     from amplifier_web.windows_files import directory
     root, output = args.root, args.output
@@ -338,16 +337,14 @@ def retained(args):
         write_private(receipt / name, json.dumps(value), owned_root=root)
     write_private(receipt / "runtime.toml", (project / "pyproject.toml").read_bytes(), owned_root=root)
     write_private(root / "app/updates/active.json", json.dumps({"current": generation, "previous": None}), owned_root=root)
-    observed = worker.prepared(root / "app")
-    assert observed and observed["generation"] == generation and observed["readiness"] == "prepared"
-    save(output / "retained.json", {"selection": observed, "project": str(project),
+    save(output / "retained.json", {"generation": generation, "project": str(project),
          "installedPackageCount": len(rows), "configuredPin": bound["configuredPin"],
          "transport": "independent uv venv; exact verified local wheel index",
          "preserved": preserved_files(root, project), "workerPythonSha256": sha(project / ".venv/Scripts/python.exe")})
 
 
 def verify(args):
-    from amplifier_web import app_worker_qualification as worker, windows_consumer_payload as payload
+    from amplifier_web import windows_consumer_payload as payload
     from amplifier_web import windows_launcher_refresh as refresh, windows_service
     root, output = args.root, args.output
     before = json.loads((output / "retained.json").read_bytes())
@@ -357,11 +354,9 @@ def verify(args):
     assert result["ok"] is True and result["committed"] is True and result["started"] is False
     assert (result["version"], result["revision"]) == (selected["version"], selected["source"])
     assert_preserved(root, before["preserved"])
-    assert worker.prepared(root / "app") == before["selection"]
     assert sha(Path(before["project"]) / ".venv/Scripts/python.exe") == before["workerPythonSha256"]
     journal = refresh.read_json(root / "app", refresh.JOURNAL)
     assert journal["done"] is True and journal["result"] == "upgraded"
-    assert journal["retainedWorker"] == before["selection"] and journal["retainedWorkerResult"] == {"status": "ready"}
     task, spec = windows_service._read(root / "app")
     assert task["instances"] == 0 and task["state"] == 3
     assert spec.python == str(root / "host/python/pythonw.exe")
@@ -370,12 +365,10 @@ def verify(args):
     assert (root / "tools/amplifier-unified/Scripts/python.exe").is_file()
     save(output / "result.json", {"status": "PASS", "source": result["revision"], "version": result["version"],
          "legacySource": PRIOR_SOURCE, "legacyVersion": PRIOR_VERSION, "classicAudit": classic_receipt["audit"],
-         "retainedWorker": journal["retainedWorker"], "retainedWorkerResult": journal["retainedWorkerResult"],
-         "workerStarts": 2, "workerReopened": True, "modelCalls": 0, "toolCalls": 0,
-         "proofOwner": "installed app_worker_qualification exact worker_startup_probe result",
+         "modelCalls": 0, "toolCalls": 0,
          "configuredPinPreserved": before["configuredPin"], "preservedFileCount": len(before["preserved"]),
          "componentPointerPreserved": True, "historyTlsStopPreserved": True, "oldLauncherRetained": True,
-         "taskStarted": False, "limits": "Hosted native startup/reopen; no provider response, browser, UI or external fork qualification."})
+         "taskStarted": False, "limits": "Hosted native upgrade; no provider response, browser, UI or external fork qualification."})
 
 
 def verify_script_restoration(root, operation, original_task, original_spec):
@@ -472,8 +465,6 @@ def adopt(args):
                 closed = True
             finally:
                 capture_preserved(root, before["preserved"], output, "after-close", completed=closed)
-        identity = json.loads((program / "consumer-adoption.json").read_bytes())
-        assert identity["retainedWorkerResult"] == {"status": "ready"}
         rolled_back = False
         try:
             await adoption.rollback(ready["operation"])
@@ -485,7 +476,7 @@ def adopt(args):
         save(output / "script-adoption.json", {"status": "PASS", "source": receipt["revision"],
             "version": receipt["version"], "separateProgramRoot": True, "originalFoldersPreserved": True,
             "taskRegistrationPreserved": True, "historyTlsIdentityStopQueuePreserved": True,
-            "retainedWorkerResult": identity["retainedWorkerResult"], "rolledBack": True,
+            "rolledBack": True,
             "operation": ready["operation"], "modelCalls": 0, "toolCalls": 0,
             "limits": "Native task and installed program; no Setup window or external provider response."})
     asyncio.run(exercise())

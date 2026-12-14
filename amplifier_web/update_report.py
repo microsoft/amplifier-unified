@@ -123,30 +123,42 @@ def disposition(row):
 
 
 def runtime_report(home):
-    from .runtime_qualification import installed_graph
-    from .runtime_environment import receipt_directory, project_path
-    from .updates import active_release
-    pointer = active_release(home)
-    generation = pointer.get('current')
-    receipt = receipt_directory(home, generation)
-    graph = installed_graph(project_path(home, generation))
-    saved = receipt / 'runtime-installed.json'
-    expected = {row['name']: row for row in json.loads(saved.read_text())} if saved.is_file() else {}
-    installed = {row['name']: row for row in graph}
-    changes = [{'package': name, 'recorded': expected.get(name), 'installed': installed.get(name)}
-               for name in sorted(expected.keys() | installed.keys())
-               if saved.is_file() and expected.get(name) != installed.get(name)]
-    result = {'generations': {key: scalar(pointer.get(key), r'[a-f0-9]{32}') for key in ('current', 'previous')},
-              'packageCount': len(graph), 'recordedGraphAvailable': saved.is_file(),
-              'sourceChanges': [{'package': row['package'] if scalar(row['package'], r'[a-z0-9-]{1,128}') else '<custom>',
-                                 'recorded': source(row['recorded']), 'installed': source(row['installed'])}
-                                for row in changes[:200]],
-              'sourceChangeCount': len(changes),
-              'packages': [{'package': row['name'], **source(row)} for row in graph[:500]
-                           if scalar(row['name'], r'[a-z0-9-]{1,128}')]}
-    receipt = receipt_directory(home, pointer.get('current'))
-    result['receipts'] = {name: (receipt / name).is_file() for name in
-        ('validated.json', 'runtime.lock', 'runtime-installed.json', 'runtime-sources.json', 'runtime-project.json', 'profiles-qualified.json')}
+    from .consumer_updates import running_runtime
+    packaged = running_runtime(home)
+    if packaged is not None:
+        manifest = packaged.manifest if isinstance(getattr(packaged, 'manifest', None), dict) else {}
+        result = {'mode': 'packaged-runtime',
+                  'version': scalar(manifest.get('version'), r'\d+\.\d+\.\d+'),
+                  'target': scalar(manifest.get('target'), r'[a-z0-9_-]{1,64}'),
+                  'generations': {'current': None, 'previous': None},
+                  'packageCount': 0, 'recordedGraphAvailable': False,
+                  'sourceChanges': [], 'sourceChangeCount': 0,
+                  'packages': [], 'receipts': {}}
+    else:
+        from .runtime_qualification import installed_graph
+        from .runtime_environment import receipt_directory, project_path
+        from .updates import active_release
+        pointer = active_release(home)
+        generation = pointer.get('current')
+        receipt = receipt_directory(home, generation)
+        graph = installed_graph(project_path(home, generation))
+        saved = receipt / 'runtime-installed.json'
+        expected = {row['name']: row for row in json.loads(saved.read_text())} if saved.is_file() else {}
+        installed = {row['name']: row for row in graph}
+        changes = [{'package': name, 'recorded': expected.get(name), 'installed': installed.get(name)}
+                   for name in sorted(expected.keys() | installed.keys())
+                   if saved.is_file() and expected.get(name) != installed.get(name)]
+        result = {'generations': {key: scalar(pointer.get(key), r'[a-f0-9]{32}') for key in ('current', 'previous')},
+                  'packageCount': len(graph), 'recordedGraphAvailable': saved.is_file(),
+                  'sourceChanges': [{'package': row['package'] if scalar(row['package'], r'[a-z0-9-]{1,128}') else '<custom>',
+                                     'recorded': source(row['recorded']), 'installed': source(row['installed'])}
+                                    for row in changes[:200]],
+                  'sourceChangeCount': len(changes),
+                  'packages': [{'package': row['name'], **source(row)} for row in graph[:500]
+                               if scalar(row['name'], r'[a-z0-9-]{1,128}')]}
+        receipt = receipt_directory(home, pointer.get('current'))
+        result['receipts'] = {name: (receipt / name).is_file() for name in
+            ('validated.json', 'runtime.lock', 'runtime-installed.json', 'runtime-sources.json', 'runtime-project.json', 'profiles-qualified.json')}
     from .host.config import read_config
     from .bundles import STANDALONE_PROFILES, offered_profiles
     config = read_config(home, home=home, global_only=True)

@@ -269,21 +269,6 @@ async def prepare_existing(archive, destination, *, home, shared, ownership, wor
     result = await setup.prepare(archive, root, delivery=delivery, revision=revision, version=version,
         target=target, run=run, _adoption={"paths": {k: str(v) for k, v in locations.items()},
             "network": network, "receipt": receipt})
-    # Independent component generations remain authoritative. Prove their real
-    # installed worker can start and reopen with this new app, without network,
-    # user history, credentials, provider calls, or re-resolving dependencies.
-    from . import app_worker_qualification
-    retained = app_worker_qualification.prepared(home)
-    if snapshot["componentPointer"] is not None and (not retained or retained["readiness"] != "prepared"):
-        raise ValueError("The retained conversation runtime needs qualification before this app can replace its host.")
-    outcome = None
-    if retained:
-        from .consumer_runtime import load_runtime
-        runtime = load_runtime(root / "bootstrap", expected_sha256=delivery["manifestSha256"])
-        outcome = await app_worker_qualification.qualify(home, runtime.python, root, retained)
-        if outcome.get("status") != "ready":
-            raise ValueError("The retained conversation runtime could not reopen offline; the old host was kept.")
-    receipt.update(retainedWorker=retained, retainedWorkerResult=outcome)
     if (_snapshot_existing(home, locations=locations, allow_idle_workers=True) != snapshot
             or services.registration(home) != (path, original_service)
             or (original_pointer.read_bytes() if original_pointer.exists() else None) != saved_pointer):

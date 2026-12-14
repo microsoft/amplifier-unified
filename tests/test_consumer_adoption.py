@@ -488,33 +488,6 @@ async def test_rollback_refuses_newer_work_generation_or_registration(legacy,del
     assert (legacy['home']/setup.BINDING).exists()
 
 
-@pytest.mark.parametrize('outcome',['ready','pre-existing-startup-failure'])
-async def test_retained_component_generation_must_reopen_offline_before_binding(legacy,delivery,monkeypatch,outcome):
-    from amplifier_web import app_worker_qualification
-    pointer=legacy['home']/'updates/active.json'
-    pointer.write_text(json.dumps({'current':'retained-components','previous':'older-components','at':1}))
-    original=pointer.read_bytes();calls=[]
-    selection={'generation':'retained-components','project':'q-retained','context':'context-managed',
-               'installedSha256':'a'*64,'readiness':'prepared'}
-    monkeypatch.setattr(app_worker_qualification,'prepared',lambda home:selection)
-    async def qualify(home,python,folder,selected):
-        calls.append((home,python,folder,selected))
-        assert pointer.read_bytes()==original
-        return {'status':outcome}
-    monkeypatch.setattr(app_worker_qualification,'qualify',qualify)
-    if outcome=='ready':
-        await prepare(legacy,delivery)
-        value=setup._read(legacy['root']/setup.RECORD)
-        assert value['adoption']['retainedWorker']==selection
-        assert value['adoption']['retainedWorkerResult']=={'status':'ready'}
-        await adoption.activate_existing(legacy['root'])
-    else:
-        with pytest.raises(ValueError,match='could not reopen offline'):await prepare(legacy,delivery)
-        assert not (legacy['home']/setup.BINDING).exists() and not legacy['state']['installs']
-    assert len(calls)==1 and calls[0][0]==legacy['home'] and calls[0][2]==legacy['root']
-    assert pointer.read_bytes()==original
-
-
 async def test_pending_activation_is_not_reinterpreted_as_adoption(legacy,delivery):
     with sqlite3.connect(legacy['home']/'app.sqlite3') as db:
         db.execute("update state_records set value=? where kind='global' and id='updates'",

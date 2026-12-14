@@ -288,11 +288,12 @@ def storage_references(manager):
 
 def protected_generations(manager):
     """Fresh pointer, pending intent, worker and transitive source protection."""
+    from .consumer_updates import running_runtime
     from .updates import active_release
     from .generation_leases import references as worker_references
 
     state = manager.service.state['updates']
-    pointer = active_release(manager.home)
+    pointer = {} if running_runtime(manager.home) is not None else active_release(manager.home)
     protected = {
         pointer.get("current"),
         state.get("pendingRelease"),

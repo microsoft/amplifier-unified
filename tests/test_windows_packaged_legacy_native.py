@@ -245,7 +245,7 @@ def test_classic_helpers_cannot_write_bytecode_into_new_sealed_payload(tmp_path)
 
 @pytest.fixture
 def completed(tmp_path, monkeypatch):
-    from amplifier_web import app_worker_qualification as worker, windows_consumer_payload as payload
+    from amplifier_web import windows_consumer_payload as payload
     from amplifier_web import windows_launcher_refresh as refresh, windows_service
     root, output = tmp_path / "install", tmp_path / "evidence"
     project = root / "app/runtime" / ("q-" + "a" * 32)
@@ -259,19 +259,16 @@ def completed(tmp_path, monkeypatch):
     old = root / "tools/amplifier-unified/Scripts/python.exe"
     old.parent.mkdir(parents=True)
     old.write_bytes(b"original interpreter")
-    selection = {"generation": "a" * 32, "readiness": "prepared", "context": "context-managed"}
-    before = {"selection": selection, "project": str(project), "workerPythonSha256": fixture.sha(python),
+    before = {"generation": "a" * 32, "project": str(project), "workerPythonSha256": fixture.sha(python),
               "configuredPin": {"revision": "b" * 40}, "preserved": fixture.preserved_files(root, project)}
     put(output / "retained.json", before)
     put(output / "classic.json", {"registration": "c" * 32, "audit": {"ok": True}})
     put(root / "consumer-upgrade-selection.json", {"version": "0.137.4", "source": "d" * 40})
     result = {"ok": True, "committed": True, "started": False, "version": "0.137.4", "revision": "d" * 40}
     put(output / "upgrade.json", result)
-    journal = {"done": True, "result": "upgraded", "retainedWorker": selection,
-               "retainedWorkerResult": {"status": "ready"}}
+    journal = {"done": True, "result": "upgraded"}
     task = {"instances": 0, "state": 3}
     spec = SimpleNamespace(python=str(root / "host/python/pythonw.exe"), registration_id="c" * 32)
-    monkeypatch.setattr(worker, "prepared", lambda home: selection)
     monkeypatch.setattr(refresh, "read_json", lambda *args: journal)
     monkeypatch.setattr(windows_service, "_read", lambda home: (task, spec))
     monkeypatch.setattr(payload, "read", lambda root: {"kind": "windows-consumer-packaged"})
@@ -284,7 +281,7 @@ def completed(tmp_path, monkeypatch):
 def test_final_receipt_requires_real_bridge_ready_and_retained_state(completed):
     fixture.verify(completed.args)
     result = json.loads((completed.output / "result.json").read_bytes())
-    assert result["status"] == "PASS" and result["workerReopened"] is True
+    assert result["status"] == "PASS"
     assert result["modelCalls"] == result["toolCalls"] == 0
     assert result["componentPointerPreserved"] is True and completed.verified
 
@@ -354,7 +351,7 @@ def script_subject(tmp_path, monkeypatch):
     put(output / "retained.json", {"preserved": {"shared/state.json": fixture.sha(state_file)}})
     chat = {"id": "retained-chat", "stop": 1, "queued": "held-input", "identity": "retained-identity"}
     put(output / "script-session.json", chat)
-    put(program / "consumer-adoption.json", {"retainedWorkerResult": {"status": "ready"}})
+    put(program / "consumer-adoption.json", {"schemaVersion": 1})
     receipt = {"delivery": {}, "revision": "a" * 40, "version": "0.140.1", "adoption": {}}
     spec = SimpleNamespace(python=str(program / "host/python/pythonw.exe"), state_home=str(root / "app"),
                            workspace=str(root / "workspace"), registration_id="original-registration", launch_roots={})
@@ -431,7 +428,7 @@ def test_failed_close_or_rollback_checkpoint_does_not_claim_completion(script_su
     assert not (state.output / "script-adoption.json").exists()
 
 
-@pytest.mark.parametrize("change", ["old-source", "started", "no-commit", "preexisting-worker-failure", "wrong-task"])
+@pytest.mark.parametrize("change", ["old-source", "started", "no-commit", "wrong-task"])
 def test_nominal_success_is_not_enough_to_claim_acceptance(completed, change):
     if change == "old-source":
         completed.result["revision"] = fixture.PRIOR_SOURCE
@@ -439,8 +436,6 @@ def test_nominal_success_is_not_enough_to_claim_acceptance(completed, change):
         completed.result["started"] = True
     elif change == "no-commit":
         completed.result["committed"] = False
-    elif change == "preexisting-worker-failure":
-        completed.journal["retainedWorkerResult"] = {"status": "pre-existing-startup-failure"}
     else:
         completed.spec.registration_id = "e" * 32
     put(completed.output / "upgrade.json", completed.result)

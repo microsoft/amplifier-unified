@@ -560,12 +560,11 @@ async def test_release_payload_selection_is_bound_to_published_hashes(tmp_path, 
 
 
 async def test_normal_updater_stages_consumer_payload_without_an_installer(tmp_path, monkeypatch):
-    from amplifier_web import app_updates, app_worker_qualification, updates as process_owner
+    from amplifier_web import app_updates, updates as process_owner
     archive, delivery, rows = payload(tmp_path)
     run, calls = fake_runner(rows)
     monkeypatch.setattr(process_owner, 'process', run)
     monkeypatch.setattr(updates.components, 'installed_graph', lambda: [])
-    monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: None)
     async def download(*args, **kwargs): return archive
     monkeypatch.setattr(updates, 'download', download)
     monkeypatch.setattr(app_updates.shutil, 'which', lambda *args: pytest.fail('complete payload invoked uv discovery'))
