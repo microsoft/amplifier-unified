@@ -751,3 +751,143 @@ async def test_retry_external_rolls_back_state_if_endpoint_changes_between_dispa
     assert session['messages'][0]['delivery']['status'] == 'unknown'
     assert 'activeInputId' not in session['externalAgent']
     assert sid not in app.external_conversations.turns
+
+
+async def test_external_completion_marks_unread_notifies_settles_navigation_and_persists(
+        app_factory, tmp_path, monkeypatch):
+    from amplifier_web.management import Management
+    notified = []
+
+    async def fake_send(session_snapshot, generation):
+        notified.append((session_snapshot, generation))
+
+    app = app_factory()
+    app.management = Management(app)
+    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    session = await create(app, tmp_path)
+    sid = session['id']
+    # Select another chat so the external chat finishes in the background.
+    other = await app.dispatch('session.create', {'workspace': app.default_workspace, 'title': 'Other'})
+    await app.dispatch('session.select', {'id': other['result']['sessionId']}, origin='ui')
+
+    await send(app, session, 'first turn', 'first-unread')
+    await asyncio.gather(*list(app.tasks))
+
+    assistant = session['messages'][-1]
+    assert assistant['role'] == 'assistant' and assistant['text'] == 'Reply: first turn'
+    assert session['completion']['at'] == assistant['createdAt']
+    assert not session.get('navigationActivityPending')
+    assert session['navigationActivityAt'] >= assistant['createdAt']
+
+    attention = app.get_state()['attention']
+    assert attention['sessions'] == {sid: 1}
+    item = next(row for row in attention['items'] if row['id'] == 'completion:' + sid)
+    assert item['title'] == 'Response ready' and not item['read']
+    assert item['completedAt'] == assistant['createdAt']
+
+    nav_row = next(row for row in app.browser_state()['chatNavigation']['items'] if row['id'] == sid)
+    assert nav_row['activity'] == {'kind': 'unread', 'label': 'New response'}
+    assert nav_row['recentActivityAt'] >= assistant['createdAt']
+
+    assert len(notified) == 1
+    assert notified[0][0]['id'] == sid
+    assert notified[0][1] == {
+        'generation_id': assistant['id'],
+        'input_ids': ['first-unread'],
+        'text': 'Reply: first turn',
+        'at': assistant['createdAt'],
+        'active_job_ids': [],
+    }
+    first_completion = dict(session['completion'])
+    await app.close()
+
+    reopened = app_factory()
+    reopened.server_config = {'externalAgents': [peer(tmp_path)]}
+    reopened_attention = reopened.get_state()['attention']
+    assert reopened_attention['sessions'] == {sid: 1}
+    reopened_item = next(row for row in reopened_attention['items'] if row['id'] == 'completion:' + sid)
+    assert reopened_item['fingerprint'] == item['fingerprint'] and not reopened_item['read']
+
+    await reopened.dispatch('attention.read', {
+        'ids': [reopened_item['id']],
+        'fingerprints': {reopened_item['id']: reopened_item['fingerprint']},
+    })
+    assert sid not in reopened.get_state()['attention']['sessions']
+    read_nav = next(row for row in reopened.browser_state()['chatNavigation']['items'] if row['id'] == sid)
+    assert read_nav['activity'] == {'kind': 'idle', 'label': 'Idle'}
+
+    restored = reopened._session(sid)
+    await send(reopened, restored, 'second turn', 'second-unread')
+    assert restored['completion']['id'] != first_completion['id']
+    assert reopened.get_state()['attention']['sessions'] == {sid: 1}
+    # Stale fingerprint from the first completion cannot acknowledge the second.
+    await reopened.dispatch('attention.read', {
+        'ids': [reopened_item['id']],
+        'fingerprints': {reopened_item['id']: reopened_item['fingerprint']},
+    })
+    assert reopened.get_state()['attention']['sessions'] == {sid: 1}
+    second_item = next(row for row in reopened.get_state()['attention']['items'] if row['id'] == 'completion:' + sid)
+    await reopened.dispatch('attention.read', {
+        'ids': [second_item['id']],
+        'fingerprints': {second_item['id']: second_item['fingerprint']},
+    })
+    assert sid not in reopened.get_state()['attention']['sessions']
+
+
+async def test_external_non_clean_or_empty_turns_do_not_record_completion(app_factory, tmp_path, monkeypatch):
+    from amplifier_web.management import Management
+    notified = []
+
+    async def fake_send(session_snapshot, generation):
+        notified.append((session_snapshot, generation))
+
+    app = app_factory()
+    app.management = Management(app)
+    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    session = await create(app, tmp_path)
+    sid = session['id']
+
+    # 1. Empty end_turn response sets no completion.
+    await send(app, session, 'stop-end-turn-empty', 'empty-turn')
+    await asyncio.gather(*list(app.tasks))
+    assert session['status'] == 'idle'
+    assert 'completion' not in session
+    assert not session.get('navigationActivityPending')
+    assert sid not in app.get_state()['attention']['sessions']
+    assert notified == []
+
+    # 2. User-stopped turn with partial streaming text sets no completion.
+    await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'wait-for-stop'}, command_id='stopped-turn')
+    await until(lambda: bool(session.get('streaming')))
+    await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-now')
+    await until(lambda: sid not in app.external_conversations.turns)
+    await asyncio.gather(*list(app.tasks))
+    assert session['status'] == 'stopped'
+    assert 'completion' not in session
+    assert not session.get('navigationActivityPending')
+    assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
+    assert notified == []
+
+    # 3. Abnormal stop reason (max_tokens) raises an error notice, not a completion.
+    await send(app, session, 'stop-max-tokens', 'max-tokens-turn')
+    await asyncio.gather(*list(app.tasks))
+    assert 'completion' not in session
+    assert session.get('error') and session.get('errorAt')
+    items = app.get_state()['attention']['items']
+    assert not any(row['id'] == 'completion:' + sid for row in items)
+    err_item = next(row for row in items if row['id'] == 'session:' + sid)
+    assert not err_item['read']
+    assert notified == []
+
+    # Acknowledging the error clears it; a repeat failure gets a fresh errorAt and resurfaces.
+    await app.dispatch('attention.read', {'ids': [err_item['id']], 'fingerprints': {err_item['id']: err_item['fingerprint']}})
+    assert sid not in app.get_state()['attention']['sessions']
+
+    # 4. Mid-turn disconnect (unknown delivery) sets errorAt and no completion.
+    await send(app, session, 'drop-after-effect', 'drop-turn')
+    await asyncio.gather(*list(app.tasks))
+    assert 'completion' not in session
+    assert session['externalAgent']['status'] == 'unknown'
+    assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
+    assert sid in app.get_state()['attention']['sessions']
+    assert notified == []

@@ -169,6 +169,9 @@ class SharedConversations:
                            activeSourceMessageId=delivery['sourceMessageId'])
             turn.task = self.service._task(self._run(sid, turn))
         self._status(session)
+        if session.get('status') in {'idle', 'error'}:
+            from .chat_navigation import settle_activity
+            settle_activity(session)
 
     async def send(self, session, input_id, preserve_draft=False):
         async with self.service.lock:
@@ -409,6 +412,7 @@ class SharedConversations:
                 if state == 'accepted':
                     self.service.prompt_suggestions.observe_shared_completion(
                         session, message, turn, delivery)
+                    self.owner._record_completion(session, message, [delivery['inputId']])
                 self.capture(session, message)
         self._record(session, delivery, state)
         if stop_reason:
