@@ -323,8 +323,6 @@ def test_the_stand_in_for_uv_is_put_in_place_and_taken_away(fixture, tmp_path, m
 ELSEWHERE = {"tests/test_service.py": "coordination.yml",
              "tests/test_context_continuity.py": "coordination.yml",
              "tests/test_task_continuity.py": "coordination.yml",
-             "tests/test_update_health_setup_record.py": "platform-mechanisms.yml",
-             "tests/test_update_sequence.py": "update-ai-connection.yml",
              "tests/test_windows_service.py": "platform-mechanisms.yml"}
 
 

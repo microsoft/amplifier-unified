@@ -16,7 +16,7 @@ from test_update_replacement import (
     managed, stage_replacement, replacement_install, successful_probe,
     fail_replacement, saved_updates,
 )
-from test_update_current_health import acknowledged_app_with_old_component_history
+from test_update_report import _acknowledged_app_with_old_component_history as acknowledged_app_with_old_component_history
 
 
 WAITING = 'Application release validated. Waiting for work to finish before restarting.'

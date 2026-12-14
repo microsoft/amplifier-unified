@@ -26,12 +26,11 @@ def isolated_tools(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('folder', ['.local/bin', '.cargo/bin'])
 def test_runtime_finds_helper_installed_after_service_started(isolated_tools, monkeypatch, folder):
-    from amplifier_web.runtime import RuntimeManager
     dependencies.prepare_environment()
     with pytest.raises(dependencies.MissingHostDependency, match='setup helper'):
-        RuntimeManager()._command()
+        dependencies.require_uv()
     uv = executable(isolated_tools / folder / 'uv')
-    assert RuntimeManager()._command()[0] == str(uv)
+    assert dependencies.require_uv() == str(uv)
     assert shutil.which('uv') == str(uv)
     assert subprocess.check_output([str(uv), '--version'], text=True).strip() == 'uv-fixture'
 

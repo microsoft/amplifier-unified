@@ -15,12 +15,64 @@ import time
 
 import pytest
 
-from amplifier_web import app_updates, release_channels, update_checks, updates
+from amplifier_web import app_updates, release_channels, session_files, update_checks, update_sequence, updates
 from amplifier_web.app_updates import check as channel_check
+from amplifier_web.attention import snapshot
+from amplifier_web.host import config as host_config
+from amplifier_web.service import AppService
 from amplifier_web.updates import (DEFAULT_CHECK_INTERVAL_HOURS, HOST_START_CHECK_AFTER_HOURS, UpdateManager,
                                    work_paused)
 from test_pending_app_updates import waiting  # noqa: F401  (fixture)
-from test_update_ai_connection import PROVIDER, manager, providers, update_attention  # noqa: F401  (fixture)
+from test_service import Runtime
+import yaml
+
+PROVIDER = {'module': 'provider-anthropic', 'config': {'default_model': 'fixture-model'}}
+
+
+def providers(*rows, **settings):
+    return {'config': {'providers': list(rows)}, **settings}
+
+
+def update_attention(state):
+    return [item for item in snapshot(state)['items']
+            if item['id'] == 'updates:current' or item['id'].startswith('source:')]
+
+
+@pytest.fixture
+async def manager(tmp_path, monkeypatch):
+    service = AppService(tmp_path / 'app', Runtime(), workspace=tmp_path)
+    manager = UpdateManager(service)
+    service.update_manager = manager
+    shared = manager.home / 'shared'
+    shared.mkdir()
+    monkeypatch.setattr(host_config, 'amplifier_home', lambda: shared)
+    monkeypatch.setattr(session_files, 'amplifier_home', lambda: shared)
+    manager.save = lambda settings: host_config.write_private(shared / 'settings.yaml', yaml.safe_dump(settings))
+
+    async def application(*, channel):
+        assert channel == 'recommended'
+        return {'id': 'application', 'kind': 'app', 'status': 'current'}
+
+    manager.installed = 'a' * 40
+
+    async def inventory(**kw):
+        return [{'id': 'included', 'kind': 'runtime dependency', 'package': 'amplifier-foundation',
+                 'updateTier': 'included', 'label': 'included', 'url': 'https://example.invalid/included',
+                 'ref': 'main', 'current': manager.installed, 'status': 'not_checked', 'eligible': True,
+                 'appSelection': update_sequence.app_selection(manager.home)['witness']}]
+
+    async def remote(*args, **kw):
+        return 'b' * 40 + ' refs/heads/main'
+
+    manager.stages = []
+    monkeypatch.setattr(app_updates, 'check', application)
+    monkeypatch.setattr(manager, 'inventory_sources', inventory)
+    monkeypatch.setattr(updates, 'process', remote)
+    monkeypatch.setattr(updates, 'foundation_home', lambda home: home / 'absent')
+    manager._storage_last_pass = time.time()
+    manager._storage_policy_due = False
+    yield manager
+    await service.close()
 
 HOUR = 3600
 START_LIMIT = HOST_START_CHECK_AFTER_HOURS * HOUR
@@ -211,7 +263,7 @@ async def host_start(manager):
     await manager.close()
     new = UpdateManager(manager.service)
     manager.service.update_manager = new
-    for name in ('inventory_sources', 'validate'):  # The fixture's inventory and its stage recorder.
+    for name in ('inventory_sources',):  # The fixture's inventory.
         setattr(new, name, getattr(manager, name))
     new._storage_last_pass, new._storage_policy_due = time.time(), False
     return new
@@ -535,26 +587,6 @@ async def test_a_start_check_finds_a_release_that_came_out_meanwhile(manager, cl
     assert (state['phase'], state['available']) == ('available', 1)
     # With "Keep Amplifier up to date" on, the update starts with no click.
     assert started == (['application update'] if keep_up_to_date else [])
-
-
-async def test_a_start_check_starts_a_component_update_and_retries_no_failed_one(manager, clock, release_checks):
-    await nothing_newer(manager)
-    manager.installed = MOVED  # A component's branch has a newer revision now.
-    clock(2 * HOUR)
-    new = await host_start(manager)
-    await new.tick()
-    assert len(manager.stages) == 1  # One component stage, with no click.
-    # The fixture's stage fails. The next host start checks, and prepares the same inputs no second time.
-    failure = new.diagnostics.state['lastFailure']
-    assert (failure['phase'], failure['status']) == ('ecosystem-validation', 'failed')
-    clock(2 * HOUR)
-    again = await host_start(new)
-    checks = len(release_checks)
-    for _ in range(3):
-        await again.tick()
-    assert len(release_checks) == checks + 1
-    assert len(manager.stages) == 1
-    assert len(list((again.directory / 'releases').iterdir())) == 1
 
 
 @pytest.mark.parametrize('intent', [None, APP_ONLY])

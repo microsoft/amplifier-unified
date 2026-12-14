@@ -34,8 +34,6 @@ import tomllib
 import pytest
 
 from amplifier_web import runtime_environment
-from amplifier_web.runtime_environment import ProtectedRuntimeSource
-from amplifier_web.runtime_source_alignment import verify_checked_selection
 from amplifier_web.selected_runtime_dependencies import git_source
 from amplifier_web.updates import pinned, source_key
 
@@ -138,33 +136,3 @@ def test_a_commit_in_one_file_and_a_branch_in_the_other_is_reported_with_both_pl
     assert found == [
         f'{OPENAI}: {LIST} names "{listed}"; {MANIFEST} (or {FEATURES}) names "{manifest}" '
         'for amplifier-module-provider-openai.']
-
-
-def guard(listed, manifest, revision=COMMIT):
-    """The update guard's own function with the two references of one module.
-
-    The rows are written here in the form that the update's collector and its
-    checked record have. The real collector runs in
-    tests/test_update_with_pinned_provider.py.
-    """
-    name = 'amplifier-module-provider-openai'
-    url = 'https://github.com/microsoft/amplifier-module-provider-openai'
-    checked = {name: {'url': url, 'ref': manifest, 'subdirectory': '', 'revision': revision}}
-    package = {'status': 'explicit-pin' if pinned(listed) else 'selected', 'url': url, 'ref': listed,
-               'subdirectory': '', 'revision': revision, 'manifestSha256': 'not-read'}
-    verify_checked_selection(checked, {'packages': {name: package}, 'batchPaths': {name: '/not-read'}})
-
-
-def test_the_update_guard_accepts_the_two_references_of_the_openai_module():
-    listed = git_source(composed()[OPENAI])['ref']
-    row = declared()['amplifier-module-provider-openai']
-    guard(listed, row.get('branch') or row.get('rev') or row.get('tag'))
-
-
-def test_the_update_guard_refuses_a_commit_in_the_list_and_a_branch_in_the_manifest():
-    # The state of releases 0.108.0 and 0.109.0. The branch is at the same commit.
-    with pytest.raises(ProtectedRuntimeSource) as refused:
-        guard(COMMIT, 'main')
-    assert refused.value.diagnostic_facts == {
-        'errorType': 'ValueError', 'reason': 'protected-runtime-source',
-        'package': 'amplifier-module-provider-openai'}

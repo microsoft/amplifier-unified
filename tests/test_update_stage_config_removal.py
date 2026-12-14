@@ -28,10 +28,41 @@ import uuid
 import pytest
 
 from amplifier_web import update_storage as storage
-from test_update_stage_config import (
-    app_files, held, holds_the_mark)
 from test_update_stage_keys import ordinary_default_owner, stage_at
 from test_updates import app, repo  # noqa: F401 -- existing real manager fixture
+
+MARK = 'made-up-file-of-the-app-home'
+PRIVATE = {
+    'config/auth/control-token': MARK + ' control token\n',
+    'config/auth/session-secret': MARK + ' session secret\n',
+    'config/auth/session-epoch': '1\n',
+    'config/auth/terminal-devices.json': json.dumps({'note': MARK}),
+    'config/tls/leaf.key': MARK + ' key\n',
+    'config/tls/leaf.crt': MARK + ' certificate\n',
+    'config/tls/ca.crt': MARK + ' root\n',
+    'config/keys.env': 'FIXTURE_KEY=' + MARK + '\n',
+    'config/chatgpt-sign-in/one/login.json': json.dumps({'note': MARK}),
+    'config/services/task-runtime.json': json.dumps({'note': MARK}),
+    'routing/custom.yaml': 'name: ' + MARK + '\n',
+}
+
+
+def app_files(home):
+    for name, content in PRIVATE.items():
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+    return held(home)
+
+
+def held(root, folders=('config', 'routing')):
+    return {path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_ino)
+            for folder in folders for path in sorted((root / folder).rglob('*')) if path.is_file()}
+
+
+def holds_the_mark(stage):
+    return sorted(path.relative_to(stage).as_posix() for path in stage.rglob('*')
+                  if path.is_file() and not path.is_symlink() and MARK.encode() in path.read_bytes())
 
 COPIES = ('config', 'routing')
 # A link that needs no privilege, and removal relative to open folders. The native Windows cases are at the end.

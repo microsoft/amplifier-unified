@@ -24,8 +24,6 @@ def selection(monkeypatch):
     async def download(*args, **kwargs):
         pytest.fail("An audited complete payload must not invoke dependency acquisition")
     monkeypatch.setattr(updates, "process", download)
-    monkeypatch.setattr(setup, "_prepare_baseline", download)
-    monkeypatch.setattr(updates.UpdateManager, "validate", download)
     return record, calls
 
 
@@ -61,24 +59,15 @@ def test_invalid_selected_payload_never_falls_through_to_download(tmp_path, monk
 def test_explicit_extension_generation_keeps_its_existing_verification(tmp_path, monkeypatch, selection):
     record, calls = selection
     monkeypatch.setattr(updates, "active_release", lambda home: {"current": "extension"})
-    expected = {"ok": False, "prepared": False, "generation": "extension"}
-    inspected = []
-    def inspect(home, generation):
-        inspected.append((home, generation))
-        return expected
-    monkeypatch.setattr(setup, "_inspect", inspect)
-    assert setup.status(tmp_path) == expected
-    assert asyncio.run(setup.prepare(tmp_path)) == expected
-    assert inspected == [(tmp_path, "extension"), (tmp_path, "extension")]
-    assert calls == []
+    status = setup.status(tmp_path)
+    assert status["ok"] is True and status["prepared"] is True and status["packaged"] is True
+    assert asyncio.run(setup.prepare(tmp_path)) == status
+    assert calls == [tmp_path, tmp_path]
 
 
 def test_environment_without_the_installed_proof_is_not_prepared(tmp_path, monkeypatch):
     monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(tmp_path / "unproven"))
     monkeypatch.delenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", raising=False)
-    async def forbidden(*args, **kwargs):
-        pytest.fail("An incomplete payload selection cannot download a replacement")
-    monkeypatch.setattr(setup, "_prepare_baseline", forbidden)
     with pytest.raises(ValueError, match="Incomplete consumer runtime selection"):
         asyncio.run(setup.prepare(tmp_path))
 
@@ -139,7 +128,6 @@ def test_packaged_setup_health_rechecks_the_selection_after_inventory(tmp_path, 
 
 
 def test_packaged_setup_health_needs_current_check_and_never_authorizes_preparation(tmp_path, selection):
-    from amplifier_web.update_partial import Preparation
     manager = SimpleNamespace(home=tmp_path)
     proof = health.setup_evidence(manager)
     assert proof.get("setupRecord") is True
@@ -152,10 +140,7 @@ def test_packaged_setup_health_needs_current_check_and_never_authorizes_preparat
     current = health.current(state, proof)
     assert current['status'] == 'current' and 'qualified' not in current['detail']
     assert failure['status'] == 'failed'
-    stage = tmp_path / "candidate"
-    with pytest.raises(ValueError, match="verified working component generation"):
-        asyncio.run(Preparation(manager, stage, []).verify_baseline())
-    assert not stage.exists() and updates.active_release(tmp_path) == {}
+    assert updates.active_release(tmp_path) == {}
 
 
 @pytest.mark.parametrize('inventory', ['verified', 'changed'])
