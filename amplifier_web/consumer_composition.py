@@ -477,15 +477,15 @@ def _compose(application_archive, runtime_archive, manifest_path, destination, *
                 if check_cancelled is not None:
                     check_cancelled()
                 path = prefix / bundles._path(row["path"])
-                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                with package.open(row["path"]) as incoming, path.open("xb") as outgoing:
+                bundles._io_path(path.parent).mkdir(parents=True, exist_ok=True, mode=0o700)
+                with package.open(row["path"]) as incoming, bundles._io_path(path).open("xb") as outgoing:
                     bundles._copy_member(incoming, outgoing, row["size"], check_cancelled=check_cancelled)
-                path.chmod(row["mode"])
-            (destination / bundles.MANIFEST).write_bytes(expected)
+                bundles._io_path(path).chmod(row["mode"])
+            bundles._io_path(destination / bundles.MANIFEST).write_bytes(expected)
             checked = bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"],
                                                target=recipe["target"], check_cancelled=check_cancelled)
         except BaseException:
-            shutil.rmtree(destination)
+            shutil.rmtree(bundles._io_path(destination))
             raise
     return checked
 

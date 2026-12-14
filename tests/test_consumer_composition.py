@@ -140,6 +140,76 @@ def test_same_common_app_composes_complete_target_and_keeps_native_bytes(tmp_pat
     assert next(row for row in graph if row["name"] == "amplifier-unified")["revision"] == "a" * 40
 
 
+@pytest.mark.parametrize("operation", ["mkdir", "open", "chmod", "write_bytes"])
+def test_composition_writes_use_io_paths(tmp_path, monkeypatch, operation):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path, target="windows-x86_64")
+    destination = tmp_path / "composed"
+    io_path = bundles._io_path
+    native_destination = io_path(destination)
+    original = getattr(Path, operation)
+    writes = []
+
+    class IOPath(type(tmp_path)):
+        pass
+
+    def guarded(path, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if ((destination in path.parents or native_destination in path.parents)
+                and (operation != "open" or mode in {"xb", "wb"})):
+            assert isinstance(path, IOPath), f"{operation} bypassed _io_path: {path}"
+            writes.append(path)
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bundles, "_io_path", lambda path: IOPath(io_path(path)))
+        patch.setattr(Path, operation, guarded)
+        result = composition.compose(app, runtime, manifest, destination, recipe=recipe)
+
+    assert writes
+    assert result["directory"] == str(destination)
+    assert (destination / bundles.MANIFEST).read_bytes() == manifest.read_bytes()
+    assert bundles.validate_bundle(destination, expected_sha256=recipe["manifest"]["sha256"],
+                                   target=recipe["target"])
+
+
+@pytest.mark.parametrize("error_type", [InterruptedError, KeyboardInterrupt])
+def test_composition_failure_removes_long_stage_through_io_path(tmp_path, monkeypatch, error_type):
+    app, runtime, manifest, recipe, _, _ = selected(tmp_path, target="windows-x86_64")
+    destination = tmp_path / "failed"
+    outside = tmp_path / "keep"
+    outside.write_bytes(b"not owned by composition")
+    io_path, remove = bundles._io_path, shutil.rmtree
+    error = error_type("failed after runtime extraction")
+    removed = []
+
+    class IOPath(type(tmp_path)):
+        pass
+
+    def fail_validation(folder, **options):
+        assert folder == destination
+        member = destination.joinpath(*("nested-" + "x" * 70 for _ in range(4)), "file")
+        assert len(str(member)) > 259
+        io_path(member.parent).mkdir(parents=True)
+        io_path(member).write_bytes(b"long runtime member")
+        raise error
+
+    def cleanup(path, *args, **kwargs):
+        assert isinstance(path, IOPath), "cleanup bypassed _io_path"
+        assert path == io_path(destination)
+        removed.append(path)
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(bundles, "_io_path", lambda path: IOPath(io_path(path)))
+    monkeypatch.setattr(bundles, "validate_bundle", fail_validation)
+    monkeypatch.setattr(shutil, "rmtree", cleanup)
+    with pytest.raises(error_type) as caught:
+        composition.compose(app, runtime, manifest, destination, recipe=recipe)
+    assert caught.value is error
+    assert removed == [io_path(destination)]
+    assert not destination.exists()
+    assert outside.read_bytes() == b"not owned by composition"
+
+
 def test_one_exact_application_archive_is_shared_by_all_six_targets(tmp_path):
     app, descriptor = application(tmp_path)
     original = app.read_bytes()
