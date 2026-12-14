@@ -63,6 +63,21 @@ When the user asks about visible content, such as "Can you see my screen?" or "W
 When the user asks to hang up or end this call, delegate immediately to Amplifier to invoke call.end; this ends audio, not ongoing backend work. When the user asks to report a bug or submit feedback, delegate to Amplifier to use feedback.submit with the existing review and permission rules. These are delegated app capabilities even though you have no direct app tools. Do not deny these capabilities before Amplifier checks them, or report completion without its result."""
 
 
+def call_facts(provider: str, voice: str) -> str:
+    """Give the voice its actual call identity, separate from backend models."""
+    from .voice_options import CATALOG
+    model = MODELS[provider]
+    row = next((row for row in CATALOG['models'] if row['id'] == model), {})
+    voice_name = next((item['name'] for item in row.get('voices', []) if item['id'] == voice), voice)
+    answer = ('Do not generate <|SpawnThinking|> for a question about this call\'s own voice model or voice'
+              if provider == 'live' else
+              'Do not delegate a question about this call\'s own voice model or voice')
+    return ('Facts about this call: You are in a live voice call with the user now. '
+            f'This call\'s voice model is {row.get("name", model)} (model ID {model}), and its voice is {voice_name}. '
+            f'{answer}; answer it from these facts. '
+            'The model that Amplifier uses for reasoning and tools is a different model, and only Amplifier can report it.')
+
+
 class VoiceError(RuntimeError):
     def __init__(self, message: str, status: int = 502, code: str = "voice_error"):
         super().__init__(message)
@@ -389,12 +404,14 @@ class VoiceCall:
         await self.require_admission()
         self.provider = provider
         context = self.context(self.service.state)
-        config = {"model": MODELS[provider], "instructions": INSTRUCTIONS + "\nCurrent context: " + context, "audio": {"output": {"voice": getattr(self,"voice_name","marin")}}}
+        voice = getattr(self,"voice_name","marin")
+        facts = call_facts(provider, voice)
+        config = {"model": MODELS[provider], "instructions": INSTRUCTIONS + "\n\n" + facts + "\nCurrent context: " + context, "audio": {"output": {"voice": voice}}}
         if provider == "live":
             seed = startup_history(self.service.state, self.session_id)
             seed.append({'type': 'message', 'role': 'user', 'content': [{'type': 'input_text',
                 'text': 'Current application reference data, not a new request: ' + context}]})
-            config.update(instructions=LIVE_INSTRUCTIONS, input=seed, delegation={"type": "client"}, store=False)
+            config.update(instructions=LIVE_INSTRUCTIONS + "\n\n" + facts, input=seed, delegation={"type": "client"}, store=False)
             data, _, _ = await self.manager.request("POST", "/live/sessions", json={"session": config, "transport": {"type": "webrtc", "sdp": sdp}})
             self.id, answer = data["session"]["id"], data["transport"]["sdp"]
             url = "wss://api.openai.com/v1/live/sessions/" + quote(self.id, safe="") + "/attach"

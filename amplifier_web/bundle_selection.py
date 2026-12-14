@@ -1,13 +1,17 @@
 """Root selection policy and reversible worker-side bundle replacement."""
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
-from pathlib import Path
+import os
 import uuid
+from pathlib import Path
 
-from .host.config import write_private
+from .host.config import app_home, write_private
+
+_WINDOWS = os.name == 'nt'
 
 # Bootstrap labels for known profiles before their manifests have been cached.
 # A bundle's own display metadata always takes precedence.
@@ -70,7 +74,7 @@ async def preview(controls, workspace, bundle):
 async def inspect_replacement(home, workspace, identity, bundle, *, selection=None, execution_workspace=None, replace_saved_selection=False):
     """Resolve the proposed root without ever loading the unavailable old root."""
     from .host.config import load_config
-    from .host.session import load_root_bundle, live_plan, ResolvedRoot
+    from .host.session import ResolvedRoot, live_plan, load_root_bundle
     from .runtime_controls import public_config, validate_plan
     config = load_config(workspace, home=home, session_id=identity)
     execution_workspace = Path(execution_workspace or workspace).expanduser().resolve()
@@ -79,7 +83,7 @@ async def inspect_replacement(home, workspace, identity, bundle, *, selection=No
     validate_plan(plan)
     state = Path(home)/'sessions'/identity/'control-state.json'
     if state.exists() and not replace_saved_selection:
-        saved = json.loads(state.read_text())
+        saved = json.loads(state.read_bytes())
         selection = saved.get('selection', selection)
     providers = {row.get('instance_id') or row.get('id') or row['module'].removeprefix('provider-')
                  for row in plan.get('providers', []) if row.get('enabled', True)}
@@ -120,8 +124,8 @@ async def begin_replacement(home, workspace, config, *, admit=None):
 
 async def inspect_bundle(controls, workspace, bundle):
     from .host.config import load_config
-    from .host.session import load_root_bundle, live_plan, ResolvedRoot
-    from .runtime_controls import public_config, validate_plan, identity
+    from .host.session import ResolvedRoot, live_plan, load_root_bundle
+    from .runtime_controls import identity, public_config, validate_plan
     config = load_config(workspace, session_id=controls.session.session_id)
     execution_workspace = Path(controls.session.coordinator.get_capability('session.working_dir') or config.workspace).expanduser().resolve()
     root = await load_root_bundle(config, bundle, execution_workspace=execution_workspace)
@@ -143,7 +147,7 @@ async def inspect_bundle(controls, workspace, bundle):
         changes[section] = {'before': current.get('session', {}).get(section, {}).get('module'),
                             'after': plan.get('session', {}).get(section, {}).get('module')}
     # An unavailable pin must be an explicit choice, never a silent model change.
-    saved = json.loads(controls.state_path().read_text()) if controls.state_path().exists() else {}
+    saved = json.loads(controls.state_path().read_bytes()) if controls.state_path().exists() else {}
     selection = controls.selection or saved.get('selection')
     compatible = not selection or (selection.get('instance') or selection.get('provider')) in names(plan, 'providers')
     stamp = hashlib.sha256(json.dumps(plan, sort_keys=True, default=str).encode()).hexdigest()
@@ -154,8 +158,21 @@ async def inspect_bundle(controls, workspace, bundle):
             'appCapabilities': list(config.app_bundles)}, ResolvedRoot(config, bundle, root, execution_workspace=execution_workspace)
 
 
+def _private_folder(path):
+    """Create the app-owned journal folder with the private writer's policy."""
+    if _WINDOWS:
+        from .windows_files import directory
+        with directory(path, owned_root=app_home(), create=True):
+            pass
+    else:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
 class BundleTransaction:
-    """Journal only files owned by this session; crash recovery restores the source."""
+    """Journal session files as bytes; crash recovery restores the source.
+
+    Saved history is UTF-8, regardless of the Windows process's text encoding.
+    """
     def __init__(self, home, workspace, identity):
         from .host.storage import SessionStore
         self.local = Path(home) / 'sessions' / identity
@@ -166,20 +183,41 @@ class BundleTransaction:
             ('native', self.native, ('transcript.jsonl', 'transcript.jsonl.backup', 'metadata.json', 'metadata.json.backup')))
             for name in names}
 
+    def _write(self, key, path, content):
+        if key.startswith('native/'):
+            # Shared history is outside app_home(). Use its own writer, not
+            # the app-private writer with its ownership boundary and 1 MiB cap.
+            from .host.storage import SessionStore
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            SessionStore._atomic(path, content)
+        else:
+            write_private(path, content)
+
     def begin(self):
         if self.path.exists(): raise ValueError('An earlier bundle change needs recovery before another change.')
-        write_private(self.path, json.dumps({'version': 1, 'files': {
-            key: path.read_text() if path.exists() else None for key, path in self.paths.items()}}))
+        files = {key: base64.b64encode(path.read_bytes()).decode('ascii') if path.exists() else None
+                 for key, path in self.paths.items()}
+        # A long chat's recovery journal exceeds the private writer's 1 MiB cap.
+        from .host.storage import SessionStore
+        _private_folder(self.local)
+        SessionStore._atomic(self.path, json.dumps({'version': 2, 'files': files}).encode('ascii'))
 
     def restore(self):
         if not self.path.exists(): return False
-        saved = json.loads(self.path.read_text())
-        if saved.get('version') != 1 or set(saved.get('files', {})) != set(self.paths):
+        saved = json.loads(self.path.read_bytes())
+        version, files = saved.get('version'), saved.get('files')
+        if version not in (1, 2) or not isinstance(files, dict) or set(files) != set(self.paths):
             raise ValueError('The saved bundle transition cannot be recovered automatically.')
         for key, path in self.paths.items():
-            value = saved['files'][key]
+            value = files[key]
+            if version == 1 and _WINDOWS and key.startswith('native/') and not path.is_relative_to(app_home()):
+                # V1 read text using the platform encoding, changing line ends
+                # and sometimes characters. Its Windows private writer refused
+                # external shared history before changing it. Keep those original
+                # files, rather than replacing them with the journal's text.
+                continue
             if value is None: path.unlink(missing_ok=True)
-            else: write_private(path, value)
+            else: self._write(key, path, base64.b64decode(value) if version == 2 else value.encode('utf-8'))
         self.path.unlink()
         return True
 
@@ -188,20 +226,22 @@ class BundleTransaction:
 
     def select(self, bundle, *, reset_model=False):
         metadata = self.native/'metadata.json'
-        value = json.loads(metadata.read_text()) if metadata.exists() else {}
+        value = json.loads(metadata.read_bytes()) if metadata.exists() else {}
         value.update(bundle_name=bundle, bundle=bundle, preserve_system=False)
-        write_private(metadata, json.dumps(value))
+        self._write('native/metadata.json', metadata, json.dumps(value).encode('ascii'))
         transcript = self.native/'transcript.jsonl'
         if transcript.exists():
-            rows = [json.loads(line) for line in transcript.read_text().splitlines() if line.strip()]
-            # User/tool history remains intact. New root instructions replace old
+            # Byte line splitting does not mistake U+2028 or U+0085 inside
+            # a message for JSONL record boundaries. Keep original line ends too.
+            rows = transcript.read_bytes().splitlines(keepends=True)
+            # User/tool history remains byte-for-byte intact. New root instructions replace old
             # authoritative system rows; the journal retains originals until commit.
-            write_private(transcript, ''.join(json.dumps(row, ensure_ascii=False)+'\n' for row in rows
-                          if row.get('role') not in {'system', 'developer'}))
+            self._write('native/transcript.jsonl', transcript, b''.join(
+                row for row in rows if row.strip() and json.loads(row).get('role') not in {'system', 'developer'}))
         for name in ('configuration.json', 'effective-configuration.json'):
             (self.local/name).unlink(missing_ok=True)
         state = self.local/'control-state.json'
-        if state.exists(): write_private(state, json.dumps(reset_controls(json.loads(state.read_text()), reset_model=reset_model)))
+        if state.exists(): write_private(state, json.dumps(reset_controls(json.loads(state.read_bytes()), reset_model=reset_model)))
 
 
 async def prepare_switch(worker, args):

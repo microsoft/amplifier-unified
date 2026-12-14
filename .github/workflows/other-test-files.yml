@@ -63,6 +63,7 @@ on:
       # The listed files.
       - tests/test_application_generations.py
       - tests/test_browser_entry.py
+      - tests/test_bundle_transaction.py
       - tests/test_conftest.py
       - tests/test_context_maintenance.py
       - tests/test_loaded_provenance.py
@@ -78,6 +79,7 @@ on:
       - tests/test_reset.py
       - tests/test_runtime_registry_updates.py
       - tests/test_tool_source_proof.py
+      - tests/test_voice.py
       - tests/test_update_core_lookup_failure.py
       - tests/test_update_health_first_install.py
       - tests/test_update_partial.py
@@ -167,6 +169,7 @@ jobs:
           FILES = """
           tests/test_application_generations.py
           tests/test_browser_entry.py
+          tests/test_bundle_transaction.py
           tests/test_conftest.py
           tests/test_context_maintenance.py
           tests/test_loaded_provenance.py
@@ -209,7 +212,11 @@ jobs:
           # platform-mechanisms.yml runs the other cases of this file on
           # Windows and leaves this one out. That job installs no plugin that
           # runs an async case.
-          CASES = ["tests/test_windows_installation.py::test_captured_cli_children_never_need_a_windows_console"]
+          CASES = [
+              "tests/test_windows_installation.py::test_captured_cli_children_never_need_a_windows_console",
+              # Provider setup regression: both Live and Realtime, on both OSes.
+              "tests/test_voice.py::test_voice_is_told_the_model_and_voice_of_its_own_call",
+          ]
 
           windows = sys.platform == "win32"
           if windows:
