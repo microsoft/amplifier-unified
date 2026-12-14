@@ -173,13 +173,60 @@ def _generated_unit_matches(content: str, data_dir: Path | None) -> bool:
             and (data_dir is None or root == Path(data_dir).expanduser().resolve()))
 
 
-def prepare_managed_shutdown(data_dir: Path | None = None) -> None:
-    """Upgrade an old generated unit before it can signal workers with the host.
+def _prepare_macos_launchd_helper(data_dir: Path | None = None) -> None:
+    """Upgrade a generated macOS LaunchAgent to wrap with Amplifier Service.app.
 
-    Preserve the installed command/environment and explicit operator policy.
-    Reload even an already-correct unit so a previously failed reload is retryable.
-    This prepares systemd only; it never starts, stops or restarts the app.
+    Preserves the underlying launcher, data directory, workspace, and
+    environment. Customized or unmanaged plists are left untouched; headless
+    installs without Amplifier Service.app are unchanged.
     """
+    helper = macos_service_helper()
+    if helper is None:
+        return
+    path = launchd_path()
+    try:
+        raw = path.read_bytes()
+        contents = plistlib.loads(raw)
+    except (OSError, plistlib.InvalidFileException):
+        return
+    if not isinstance(contents, dict):
+        return
+    required = {"Label", "AmplifierUnifiedMarker", "ProgramArguments", "WorkingDirectory",
+                "EnvironmentVariables", "RunAtLoad", "KeepAlive", "StandardOutPath", "StandardErrorPath"}
+    optional = {"AssociatedBundleIdentifiers"}
+    if (not required.issubset(contents) or (set(contents) - required - optional)
+            or contents.get("Label") != LAUNCHD_LABEL
+            or contents.get("AmplifierUnifiedMarker") != LAUNCHD_MARKER):
+        return
+    command = contents.get("ProgramArguments")
+    if not isinstance(command, list) or not command or not all(isinstance(x, str) for x in command):
+        return
+    if data_dir is not None and str(Path(data_dir).expanduser().resolve()) not in command:
+        return
+    desired_command = [str(helper), *unwrap_macos_service_helper(command)]
+    desired_associated = [MACOS_APP_BUNDLE_ID]
+    if (command == desired_command
+            and contents.get("AssociatedBundleIdentifiers") == desired_associated):
+        return
+    _backup(path, raw)
+    updated = dict(contents)
+    updated["ProgramArguments"] = desired_command
+    updated["AssociatedBundleIdentifiers"] = desired_associated
+    write_private(path, plistlib.dumps(updated, sort_keys=False))
+
+
+def prepare_managed_shutdown(data_dir: Path | None = None) -> None:
+    """Upgrade an old generated service before a managed restart or shutdown.
+
+    On Linux, ensures systemd uses KillMode=mixed and reloads even an
+    already-correct unit so a previously failed reload is retryable.
+    On macOS, wraps an existing generated LaunchAgent with Amplifier
+    Service.app when installed so TCC prompts attribute to Amplifier.
+    Never starts, stops or restarts the app.
+    """
+    if sys.platform == "darwin":
+        _prepare_macos_launchd_helper(data_dir)
+        return
     if sys.platform != "linux":
         return
     path = unit_path()
@@ -625,12 +672,14 @@ def command(name: str, data_dir: Path | None = None, *, expected_registration_sh
                 # starts a registered job which is currently stopped.
                 _launchctl("kickstart", f"gui/{uid}/{LAUNCHD_LABEL}")
             else:
+                prepare_managed_shutdown(data_dir)
                 _launchd_bootstrap(uid)
         elif name == "stop":
             if checked is not None and registration(data_dir) != checked[:2]:
                 raise ValueError("The service changed before its stop; it was kept.")
             _launchd_bootout(uid)
         elif name == "restart":
+            prepare_managed_shutdown(data_dir)
             _launchd_bootout(uid)
             _launchd_bootstrap(uid)
         elif name == "status":
