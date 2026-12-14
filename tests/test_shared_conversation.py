@@ -652,3 +652,20 @@ async def test_shared_room_surfaces_non_end_turn_stop_reason_without_leaking_too
     assert alpha['stopCause'] == 'tool_call_budget'
     assert 'tool_call_budget' in alpha['error'] and 'max_turn_requests' in alpha['error']
     assert beta['status'] == 'idle' and beta['stopReason'] == 'end_turn' and 'error' not in beta
+
+
+async def test_shared_room_rejects_conversation_retry_explicitly(app_factory, tmp_path):
+    from amplifier_web.service import AppError
+    app = app_factory()
+    session = await room(app, tmp_path)
+    sid = session['id']
+    await send(app, sid, 'drop-after-effect', 'shared-uncertain')
+    await idle(app, sid)
+    before_alpha = len(work(tmp_path, 'alpha'))
+    before_beta = len(work(tmp_path, 'beta'))
+    with pytest.raises(AppError, match='not supported') as rejected:
+        await app.dispatch('conversation.retry', {
+            'sessionId': sid, 'inputId': 'shared-uncertain', 'confirmUncertain': True})
+    assert rejected.value.status == 409
+    assert len(work(tmp_path, 'alpha')) == before_alpha
+    assert len(work(tmp_path, 'beta')) == before_beta

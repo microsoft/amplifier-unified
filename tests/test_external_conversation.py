@@ -536,3 +536,218 @@ async def test_non_end_turn_stop_reasons_surface_visibly_while_end_turn_and_canc
     assert len(session['messages']) == before_cancel + 1
     assert session['messages'][-1]['role'] == 'user'
     assert session.get('error') is None
+
+
+async def test_retry_unknown_external_message_requires_confirmation_and_completes_cleanly(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'drop-once', 'uncertain-input')
+    remote = session['externalAgent']['sessionId']
+    original = session['messages'][0]
+    original_id = original['id']
+    assert original['delivery']['status'] == 'unknown'
+    assert session['status'] == 'error'
+    assert session['externalAgent']['status'] == 'unknown'
+    assert session.get('error')
+
+    # Passive delivery check stays read-only and never replays.
+    checked = (await app.dispatch('conversation.delivery', {'sessionId': sid, 'inputId': 'uncertain-input'}))['result']
+    assert checked['delivery'] == 'unknown' and checked['resent'] is False
+    assert [row['text'] for row in operations(tmp_path) if row['kind'] == 'prompt'] == ['drop-once']
+
+    # Retrying an uncertain message without confirmUncertain is refused.
+    with pytest.raises(AppError, match='Confirm') as refused:
+        await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'uncertain-input'})
+    assert refused.value.status == 409 and refused.value.code == 'delivery_uncertain'
+    assert [row['text'] for row in operations(tmp_path) if row['kind'] == 'prompt'] == ['drop-once']
+
+    # External ACP retry works without any native runtime and preserves draft + message identity.
+    app.runtime = None
+    app.state['view']['draft'] = 'Preserve my unsent draft'
+    retried = await app.dispatch('conversation.retry', {
+        'sessionId': sid, 'inputId': 'uncertain-input', 'confirmUncertain': True,
+    }, command_id='retry-uncertain')
+    assert retried['accepted'] is True
+    assert retried['result'] == {'delivery': 'sending', 'resent': True}
+    await until(lambda: sid not in app.external_conversations.turns)
+
+    users = [row for row in session['messages'] if row['role'] == 'user']
+    assert len(users) == 1
+    assert users[0]['id'] == original_id and users[0]['inputId'] == 'uncertain-input'
+    assert users[0]['recipientAgentId'] == 'fixture'
+    assert users[0]['delivery']['status'] == 'accepted'
+    assert session['messages'][-1]['role'] == 'assistant'
+    assert session['messages'][-1]['text'] == 'Reply: drop-once'
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['status'] == 'idle'
+    assert session['externalAgent']['sessionId'] == remote
+    assert session.get('error') is None
+    assert app.state['view']['draft'] == 'Preserve my unsent draft'
+    assert [row['kind'] for row in operations(tmp_path)] == ['new', 'prompt', 'resume', 'prompt']
+
+    # Same command_id is idempotent; a fresh retry after acceptance is a no-op.
+    duplicate = await app.dispatch('conversation.retry', {
+        'sessionId': sid, 'inputId': 'uncertain-input', 'confirmUncertain': True,
+    }, command_id='retry-uncertain')
+    assert duplicate['duplicate'] is True and duplicate['result'] == {'delivery': 'sending', 'resent': True}
+    after = await app.dispatch('conversation.retry', {
+        'sessionId': sid, 'inputId': 'uncertain-input',
+    }, command_id='retry-after-accepted')
+    assert after['result'] == {'delivery': 'accepted', 'resent': False}
+    assert len([row for row in operations(tmp_path) if row['kind'] == 'prompt']) == 2
+
+
+async def test_retry_failed_external_message_without_confirm_uncertain(app_factory, tmp_path):
+    app = app_factory()
+    project = Path(app.default_workspace)
+    private = tmp_path / 'peer'
+    private.mkdir()
+    (private / 'allowed-project').write_text(str(private))
+    app.server_config = {'externalAgents': [{**peer(tmp_path), 'sessionCwd': str(private),
+                                             'includeChatWorkspace': True}]}
+    created = await app.dispatch('session.create', {'workspace': str(project),
+        'externalAgentId': 'fixture'}, command_id='create-failed-retry')
+    session = app._session(created['result']['sessionId'])
+    sid = session['id']
+
+    await send(app, session, 'hello after project fix', 'failed-input')
+    assert session['messages'][0]['delivery']['status'] == 'failed'
+    assert session['status'] == 'error' and 'selected project' in session['error']
+    assert operations(tmp_path) == []
+
+    # Fix the allowlist so connection succeeds, then retry without confirmUncertain.
+    (private / 'allowed-project').write_text(str(project))
+    retried = await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'failed-input'},
+                                 command_id='retry-failed')
+    assert retried['result'] == {'delivery': 'sending', 'resent': True}
+    await until(lambda: sid not in app.external_conversations.turns)
+
+    users = [row for row in session['messages'] if row['role'] == 'user']
+    assert len(users) == 1 and users[0]['inputId'] == 'failed-input'
+    assert users[0]['delivery']['status'] == 'accepted'
+    assert session['messages'][-1]['text'] == 'Reply: hello after project fix'
+    assert session['status'] == 'idle' and session['externalAgent']['status'] == 'idle'
+    assert session.get('error') is None
+    assert [row['kind'] for row in operations(tmp_path)] == ['new', 'prompt']
+
+
+async def test_retry_of_unknown_message_preserves_uncertainty_on_pre_dispatch_failure(app_factory, tmp_path, monkeypatch):
+    from amplifier_web.acp_participant import ACPParticipant
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'drop-once', 'keep-uncertain')
+    assert session['messages'][0]['delivery']['status'] == 'unknown'
+
+    async def fail_connect(*_args, **_kwargs):
+        raise RuntimeError('Synthetic connect failure before prompt')
+
+    monkeypatch.setattr(ACPParticipant, 'connect', fail_connect)
+    retried = await app.dispatch('conversation.retry', {
+        'sessionId': sid, 'inputId': 'keep-uncertain', 'confirmUncertain': True,
+    }, command_id='retry-connect-fail')
+    assert retried['result'] == {'delivery': 'sending', 'resent': True}
+    await until(lambda: sid not in app.external_conversations.turns)
+
+    # Connect failure must NOT downgrade prior 'unknown' delivery to 'failed'.
+    assert session['messages'][0]['delivery']['status'] == 'unknown'
+    assert session['status'] == 'error' and session['externalAgent']['status'] == 'unknown'
+    with pytest.raises(AppError, match='Confirm') as still_uncertain:
+        await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'keep-uncertain'})
+    assert still_uncertain.value.code == 'delivery_uncertain'
+
+
+async def test_retry_external_guards_busy_non_latest_editing_and_changed_endpoint(app_factory, tmp_path, monkeypatch):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+
+    # Create a failed input (stopped before dispatch), then start a live turn to test busy guard.
+    entered, release = asyncio.Event(), asyncio.Event()
+    original_send = app._send
+
+    async def held(snapshot, text, input_id, *args, **kwargs):
+        if input_id == 'stopped-before-connect':
+            entered.set()
+            await release.wait()
+        return await original_send(snapshot, text, input_id, *args, **kwargs)
+
+    monkeypatch.setattr(app, '_send', held)
+    first = asyncio.create_task(app.dispatch('conversation.send', {
+        'sessionId': sid, 'text': 'stopped early'}, command_id='stopped-before-connect'))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-early')
+        release.set()
+        await first
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+    monkeypatch.setattr(app, '_send', original_send)
+    assert session['messages'][0]['delivery']['status'] == 'failed'
+
+    # Busy external turn refuses retry with 409.
+    await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'wait-for-stop'}, command_id='busy-turn')
+    await until(lambda: bool(session.get('streaming')))
+    try:
+        with pytest.raises(AppError, match='still working') as busy:
+            await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'stopped-before-connect'})
+        assert busy.value.status == 409
+    finally:
+        await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-busy')
+        await until(lambda: sid not in app.external_conversations.turns)
+
+    # Settings edit in progress refuses retry with 409.
+    app.external_conversations.editing.add((sid, 'fixture'))
+    try:
+        with pytest.raises(AppError, match='settings are being saved') as editing:
+            await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'stopped-before-connect'})
+        assert editing.value.status == 409
+    finally:
+        app.external_conversations.editing.discard((sid, 'fixture'))
+
+    # Non-latest unknown message is refused.
+    await send(app, session, 'drop-once', 'older-unknown')
+    assert next(row for row in session['messages'] if row.get('inputId') == 'older-unknown')['delivery']['status'] == 'unknown'
+    await send(app, session, 'later message', 'later-accepted')
+    with pytest.raises(AppError, match='Only the latest unconfirmed message') as non_latest:
+        await app.dispatch('conversation.retry', {
+            'sessionId': sid, 'inputId': 'older-unknown', 'confirmUncertain': True})
+    assert non_latest.value.status == 409
+
+    # Changed endpoint binding refuses retry with 409 without mutating delivery.
+    app.server_config['externalAgents'][0]['args'].append('--changed')
+    with pytest.raises(AppError, match='endpoint changed') as changed:
+        await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'stopped-before-connect'})
+    assert changed.value.status == 409
+    assert session['messages'][0]['delivery']['status'] == 'failed'
+    assert sid not in app.external_conversations.turns
+
+
+async def test_retry_external_rolls_back_state_if_endpoint_changes_between_dispatch_and_send(
+        app_factory, tmp_path, monkeypatch):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'drop-once', 'race-unknown')
+    assert session['messages'][0]['delivery']['status'] == 'unknown'
+    before_error = session['error']
+
+    original_send = app.external_conversations.send
+
+    async def mutate_then_send(*args, **kwargs):
+        app.server_config['externalAgents'][0]['args'].append('--changed-mid-flight')
+        return await original_send(*args, **kwargs)
+
+    monkeypatch.setattr(app.external_conversations, 'send', mutate_then_send)
+    with pytest.raises(AppError, match='endpoint changed') as rejected:
+        await app.dispatch('conversation.retry', {
+            'sessionId': sid, 'inputId': 'race-unknown', 'confirmUncertain': True,
+        }, command_id='retry-race')
+    assert rejected.value.status == 409 and rejected.value.code == 'external_retry_rejected'
+    assert session['status'] == 'error'
+    assert session['error'] == before_error
+    assert session['messages'][0]['delivery']['status'] == 'unknown'
+    assert 'activeInputId' not in session['externalAgent']
+    assert sid not in app.external_conversations.turns

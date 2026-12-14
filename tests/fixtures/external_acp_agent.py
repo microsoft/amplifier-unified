@@ -73,6 +73,11 @@ class Fixture:
             text = (self.project / 'marker.txt').read_text() if self.project else 'no project'
         if text == 'drop-after-effect':
             os._exit(7)
+        if text == 'drop-once':
+            marker = self.home / 'dropped-once'
+            if not marker.exists():
+                marker.write_text('dropped')
+                os._exit(7)
         if text == 'observe-tools-and-usage':
             await self.client.session_update(session_id=session_id,
                 update=AgentThoughtChunk(content=TextContentBlock(text='private chain of thought')))
