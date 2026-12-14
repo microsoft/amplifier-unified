@@ -12,7 +12,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -189,10 +188,6 @@ with tempfile.TemporaryDirectory() as tmp:
     shared, app, workspace, bundle, old, old_head, old_content, valid = asyncio.run(setup(Path(tmp).resolve()))
     if mode == "failed-worker":
         asyncio.run(failed_worker(workspace, bundle, valid))
-    elif mode == "probe":
-        sys.path.insert(0, str(REPO / "amplifier_web"))
-        sys.argv = [str(REPO / "amplifier_web/update_probe.py"), str(workspace), str(bundle)]
-        runpy.run_path(sys.argv[0], run_name="__main__")
     else:
         asyncio.run(worker(workspace, bundle, mode == "resumed-worker", valid))
     assert os.environ["AMPLIFIER_HOME"] == str(shared)
