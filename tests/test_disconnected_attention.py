@@ -118,3 +118,42 @@ def test_missing_connection_identity_does_not_group_historical_operations():
             'error': 'Connect this tool before using it. Previous requests are never replayed.'}
     state = {'smartTools': {'servers': [], 'operations': [base, {**base, 'id': 'two'}]}}
     assert snapshot(state)['unread'] == 2
+
+
+def test_agent_and_schema_connection_alerts_group_name_server_and_clear_on_recovery_or_removal():
+    server = {'id': 'oreilly-expert', 'name': "O'Reilly Expert MCP", 'status': 'disconnected'}
+    reach = {'id': 'reach-local', 'name': 'This device', 'status': 'disconnected'}
+    ops = [
+        {'id': 'schema-1', 'action': 'smartTools.schemas', 'origin': 'agent', 'status': 'failed',
+         'target': {'id': 'oreilly-expert', 'names': ['search']}, 'configuration': None,
+         'failureReason': 'connection_unavailable', 'requestState': 'not_sent',
+         'error': 'Connect this tool before using it. Previous requests are never replayed.', 'updatedAt': 1},
+        {'id': 'call-1', 'action': 'smartTools.call', 'origin': 'agent', 'status': 'failed',
+         'target': {'id': 'reach-local', 'name': 'call'}, 'configuration': 'cfg-1',
+         'failureReason': 'connection_unavailable', 'requestState': 'not_sent',
+         'error': 'Connect this tool before using it. Previous requests are never replayed.', 'updatedAt': 2},
+        {'id': 'call-2', 'action': 'smartTools.call', 'origin': 'agent', 'status': 'failed',
+         'target': {'id': 'reach-local', 'name': 'call'}, 'configuration': 'cfg-1',
+         'failureReason': 'connection_unavailable', 'requestState': 'not_sent',
+         'error': 'Connect this tool before using it. Previous requests are never replayed.', 'updatedAt': 3},
+    ]
+    state = {'smartTools': {'servers': [server, reach], 'operations': ops}}
+    result = snapshot(state)
+    assert result['unread'] == 2
+    by_server = {item['serverId']: item for item in result['items']}
+    assert "O'Reilly Expert MCP" in by_server['oreilly-expert']['detail']
+    assert 'This device' in by_server['reach-local']['detail']
+    assert len(by_server['reach-local']['operationIds']) == 2
+
+    # CX6: reconnecting a server clears its stale connection banner without deleting receipts.
+    server['status'] = 'connected'
+    after_connect = snapshot(state)
+    assert after_connect['unread'] == 1
+    assert [item['serverId'] for item in after_connect['items']] == ['reach-local']
+    assert len(state['smartTools']['operations']) == 3
+
+    # Removing a server clears its stale connection banner too.
+    state['smartTools']['servers'] = [server]
+    after_remove = snapshot(state)
+    assert after_remove['unread'] == 0
+    assert after_remove['items'] == []

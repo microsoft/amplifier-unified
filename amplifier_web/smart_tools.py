@@ -76,6 +76,16 @@ def _repository(value):
     return value.rstrip("/")
 
 
+def _canonical_repository(value):
+    parsed = urlsplit(str(value or "").rstrip("/"))
+    host = (parsed.hostname or "").casefold()
+    port = f":{parsed.port}" if parsed.port else ""
+    path = parsed.path.rstrip("/")
+    if path.casefold().endswith(".git"):
+        path = path[:-4]
+    return f"{parsed.scheme.casefold()}://{host}{port}{path}"
+
+
 def _relative(value):
     value = value or "."
     if not isinstance(value, str) or "\x00" in value or Path(value).is_absolute() or ".." in Path(value).parts:
@@ -758,7 +768,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 info = self._inspect_checkout(checkout, repository, commit, args)
                 if not info["pythonSupported"]:
                     raise ValueError("Automatic installation currently supports Python projects with pyproject.toml. Follow this tool's install instructions, then register its MCP server command.")
-                identity_parts = [repository, commit, info["path"], sorted(extras)]
+                canonical_repo = _canonical_repository(repository)
+                identity_parts = [canonical_repo, commit, info["path"], sorted(extras)]
                 if args.get('_runner_qualification') is True:
                     identity_parts.append('managed-runner-qualification-v1')
                 identity = hashlib.sha256(json.dumps(identity_parts).encode()).hexdigest()[:24]
@@ -788,6 +799,17 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                     row['runnerCandidate'] = True
                 if args.get('_update_from'): row['stagedFrom'] = args['_update_from']
                 await self._change(lambda state: state.update(installations=[item for item in state["installations"] if item["id"] != identity] + [row]))
+                if not args.get('_update_from') and args.get('_runner_qualification') is not True:
+                    await self._prune_unreferenced_installations(
+                        lambda item: (
+                            item["id"] != identity
+                            and not item.get("supersededBy")
+                            and not item.get("stagedFrom")
+                            and not item.get("runnerCandidate")
+                            and _canonical_repository(item.get("repository")) == canonical_repo
+                            and (item.get("path") or ".") == info["path"]
+                        )
+                    )
                 return row
             except BaseException:
                 if install_dir and not any(row["id"] == install_dir.name for row in self.state["installations"]):
@@ -796,6 +818,68 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 raise
             finally:
                 shutil.rmtree(checkout, ignore_errors=True)
+
+    def _protected_installation_ids(self):
+        protected = {server["installationId"] for server in self.state["servers"] if server.get("installationId")}
+        from .task_environments import local_configuration
+        selected, _, _ = local_configuration(self.service)
+        if selected and selected.get("installationId"):
+            protected.add(selected["installationId"])
+        config_path = Path(self.service.data_dir) / "test-environments.json"
+        if config_path.is_file():
+            try:
+                raw = json.loads(config_path.read_text())
+                if isinstance(raw, dict) and raw.get("installationId"):
+                    protected.add(raw["installationId"])
+            except (OSError, ValueError):
+                pass
+        return protected
+
+    def _server_references_folder(self, resolved_folder):
+        for server in self.state["servers"]:
+            for path_value in (server.get("command"), server.get("cwd"), *server.get("args", [])):
+                if isinstance(path_value, str) and path_value:
+                    candidate = Path(path_value).expanduser()
+                    if candidate.is_absolute() and candidate.resolve().is_relative_to(resolved_folder):
+                        return True
+        return False
+
+    async def _prune_unreferenced_installations(self, predicate, *, acquire_lock=False):
+        """Remove unreferenced duplicate or older superseded installs safely."""
+        async def _run():
+            candidates = [row for row in self.state["installations"] if predicate(row)]
+            if not candidates:
+                return []
+            installs_root = (self.root / "installs").resolve()
+            protected = self._protected_installation_ids()
+            from .task_environments import remove_installation
+            removed = set()
+            for row in candidates:
+                identity = row.get("id", "")
+                if not identity or identity in protected or not re.fullmatch(r"[a-f0-9]{16,64}", identity):
+                    continue
+                folder = self.root / "installs" / identity
+                if folder.is_symlink() or folder.parent.is_symlink():
+                    continue
+                resolved = folder.resolve()
+                if not resolved.is_relative_to(installs_root) or self._server_references_folder(resolved):
+                    continue
+                try:
+                    if folder.exists():
+                        await asyncio.to_thread(remove_installation, self.service.data_dir, identity, folder)
+                    removed.add(identity)
+                except (ValueError, OSError):
+                    continue
+            if removed:
+                await self._change(lambda state: state.update(
+                    installations=[item for item in state["installations"] if item["id"] not in removed]
+                ))
+            return sorted(removed)
+
+        if acquire_lock:
+            async with self.install_lock:
+                return await _run()
+        return await _run()
 
     async def close(self):
         self.skills_bridge.close()

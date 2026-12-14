@@ -534,3 +534,42 @@ async def test_waiting_batch_retains_source_and_extras_before_install_lane(manag
         assert calls == []
     finally:
         await restarted.close()
+
+
+async def test_reinstall_deduplicates_unreferenced_git_variants_and_extras(manager, tmp_path, monkeypatch):
+    counter = {"n": 0}
+
+    async def cloned(repository, ref):
+        counter["n"] += 1
+        checkout = tmp_path / f"checkout-{counter['n']}"
+        _write_tool(checkout)
+        return checkout, ("c" if counter["n"] < 3 else "d") * 40
+
+    async def run(argv, **kwargs):
+        if argv[1] == "venv":
+            py = Path(argv[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.write_text("#!/bin/sh\n")
+        return ""
+
+    monkeypatch.setattr(manager, "_checkout", cloned)
+    monkeypatch.setattr(manager, "_run", run)
+    monkeypatch.setattr("amplifier_web.smart_tools.shutil.which", lambda _: "/fake/uv")
+
+    first = await manager.install({"repository": "https://example.com/strange.git"})
+    # Same repo without .git at same commit/extras reuses the exact installation ID.
+    same = await manager.install({"repository": "https://example.com/strange"})
+    assert same["id"] == first["id"]
+    assert len(manager.state["installations"]) == 1
+
+    # Reinstalling with extras replaces the unreferenced prior copy instead of duplicating.
+    with_mcp = await manager.install({"repository": "https://example.com/strange", "extras": ["mcp"]})
+    assert with_mcp["id"] != first["id"]
+    assert [row["id"] for row in manager.state["installations"]] == [with_mcp["id"]]
+    assert not (manager.root / "installs" / first["id"]).exists()
+
+    # A server-bound install is preserved when another variant is installed.
+    await register(manager, tmp_path, installationId=with_mcp["id"])
+    newer = await manager.install({"repository": "https://example.com/strange.git", "extras": ["mcp"]})
+    assert {row["id"] for row in manager.state["installations"]} == {with_mcp["id"], newer["id"]}
+    assert (manager.root / "installs" / with_mcp["id"]).exists()

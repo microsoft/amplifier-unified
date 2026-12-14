@@ -190,6 +190,14 @@ class ManagedUpdates:
                 committed = True
                 for key in active: connections[key].changed = self._connection_changed
             await asyncio.gather(*(connection.close() for connection in [*old_connections.values(), *(connection for key, connection in connections.items() if key not in active)] if connection), return_exceptions=True)
+            await self._prune_unreferenced_installations(
+                lambda item: (
+                    item.get('supersededBy') == target_id
+                    and item['id'] not in {previous_id, target_id}
+                    and not item.get('stagedFrom')
+                ),
+                acquire_lock=True,
+            )
             return {'installationId': target_id}
         except BaseException:
             if committed:
