@@ -43,13 +43,14 @@ def _local_probe_targets(data_dir: Path, config: dict) -> tuple[list[str], aioht
     """Resolve local numeric listener targets using the canonical health/owner rules."""
     from .browser_entry import is_windows, _owner_probe_targets
     from .update_readiness import probe_targets
-    if is_windows() and config["tls"]["method"] == "ca" and _app_owned_tls(config):
+    effective = {"bind": ["127.0.0.1"], **config}
+    if is_windows() and effective["tls"]["method"] == "ca" and _app_owned_tls(effective):
         # On Windows, app-owned HTTPS uses the private leaf-pin boundary rather
         # than generic pathname reads. HTTP and supplied TLS still use the
         # standard local bind probe without triggering BrowserEntryUnavailable.
-        return _owner_probe_targets(data_dir, config)
+        return _owner_probe_targets(data_dir, effective)
     manager = SimpleNamespace(home=data_dir, service=SimpleNamespace(
-        server_config=config, port=config["port"]))
+        server_config=effective, port=effective["port"]))
     return probe_targets(manager)
 
 
@@ -80,7 +81,7 @@ def _connection_targets(data_dir: Path, config: dict, context: ssl.SSLContext | 
         # leaking an unhandled OSError traceback.
         if not targets:
             from .update_readiness import probe_targets
-            unpinned_config = {**config, "tls": {"method": "none", "cert": "", "key": ""}}
+            unpinned_config = {"bind": ["127.0.0.1"], **config, "tls": {"method": "none", "cert": "", "key": ""}}
             scheme = "https" if config["tls"]["method"] != "none" else "http"
             try:
                 raw_urls, _ = probe_targets(SimpleNamespace(home=data_dir, service=SimpleNamespace(
@@ -98,11 +99,13 @@ def _connection_targets(data_dir: Path, config: dict, context: ssl.SSLContext | 
     # public origin already failed TLS certificate verification, local pinning is
     # never used to bypass that certificate error.
     local_ssl = pin if pin is not None else context
+    plain_loopback = f"http://127.0.0.1:{config['port']}"
     for url in urls:
         base = url.removesuffix("/api/health")
         if base not in seen:
             seen.add(base)
-            targets.append(_HostTarget(base, ssl_option=local_ssl, host_header=host_header,
+            target_host_header = None if (local_ssl is None and base == plain_loopback) else host_header
+            targets.append(_HostTarget(base, ssl_option=local_ssl, host_header=target_host_header,
                                        trust_env=False, local_bind=True))
     if not targets:
         scheme = "https" if config["tls"]["method"] != "none" else "http"
