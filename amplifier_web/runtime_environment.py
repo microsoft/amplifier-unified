@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import tomllib
 from urllib.parse import urlsplit
@@ -86,6 +87,45 @@ def project_path(home, generation=None, *, content=None):
     if generation:
         digest.update(generation.encode())
     return Path(home) / 'runtime' / digest.hexdigest()[:16]
+
+
+def prepare_project(home, generation=None, *, content=None):
+    content = manifest_content(home, generation) if content is None else content
+    project = project_path(home, generation, content=content)
+    if _WINDOWS:
+        from .windows_files import directory
+        with directory(project, owned_root=home, create=True) as pinned:
+            try:
+                existing = pinned.read_private('pyproject.toml', limit=1024 * 1024)
+            except FileNotFoundError:
+                existing = None
+            if existing != content:
+                pinned.publish_private('pyproject.toml', content, replace=True)
+            receipt = receipt_directory(home, generation) / 'runtime.lock'
+            if receipt.exists():
+                with directory(receipt.parent, owned_root=home) as recorded:
+                    lock_bytes = recorded.read_private(receipt.name, limit=1024 * 1024)
+                try:
+                    existing_lock = pinned.read_private('uv.lock', limit=1024 * 1024)
+                except FileNotFoundError:
+                    pinned.publish_private('uv.lock', lock_bytes)
+                else:
+                    if existing_lock != lock_bytes:
+                        raise ValueError('The recorded worker lock changed; its update receipt was preserved.')
+        return project
+    project.mkdir(parents=True, exist_ok=True)
+    target = project / 'pyproject.toml'
+    if not target.exists() or target.read_bytes() != content:
+        from .deployment import write_private
+        write_private(target, content.decode(), owned_root=home)
+    receipt = receipt_directory(home, generation) / 'runtime.lock'
+    if receipt.exists():
+        lock = project / 'uv.lock'
+        if lock.exists() and lock.read_bytes() != receipt.read_bytes():
+            raise ValueError('The recorded worker lock changed; its update receipt was preserved.')
+        if not lock.exists():
+            shutil.copy2(receipt, lock)
+    return project
 
 
 def locked_sources(project):
