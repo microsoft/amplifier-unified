@@ -259,3 +259,40 @@ async def test_update_held_input_keeps_recipient_without_admitting_until_restart
         ['held-beta'] if group else ['held-beta', 'next-explicit'])
     assert [row['text'] for row in operations(tmp_path / 'alpha') if row['kind'] == 'prompt'] == (
         ['other-held', 'next-explicit'] if group else ['other-held'])
+
+
+async def test_directed_group_retry_targets_original_recipient_and_enforces_endpoint_binding(app_factory, tmp_path):
+    app = app_factory()
+    session = await room(app, tmp_path)
+    sid = session['id']
+    await directed(app, session, 'alpha', 'drop-once', 'alpha-uncertain')
+    original = session['messages'][0]
+    assert original['recipientAgentId'] == 'alpha'
+    assert original['delivery']['status'] == 'unknown'
+
+    with pytest.raises(AppError, match='Confirm') as unconfirmed:
+        await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'alpha-uncertain'})
+    assert unconfirmed.value.code == 'delivery_uncertain'
+
+    retried = await app.dispatch('conversation.retry', {
+        'sessionId': sid, 'inputId': 'alpha-uncertain', 'confirmUncertain': True,
+    }, command_id='retry-alpha')
+    assert retried['result'] == {'delivery': 'sending', 'resent': True}
+    await until(lambda: sid not in app.external_conversations.turns)
+
+    users = [row for row in session['messages'] if row['role'] == 'user']
+    assert len(users) == 1 and users[0]['recipientAgentId'] == 'alpha'
+    assert users[0]['delivery']['status'] == 'accepted'
+    assert session['messages'][-1]['agentId'] == 'alpha'
+    assert session['messages'][-1]['text'] == 'Reply: drop-once'
+    assert [row['text'] for row in operations(tmp_path / 'alpha') if row['kind'] == 'prompt'] == ['drop-once', 'drop-once']
+    assert operations(tmp_path / 'beta') == []
+
+    # Changing beta's endpoint rejects a retry targeting beta without affecting alpha.
+    await directed(app, session, 'beta', 'drop-once', 'beta-uncertain')
+    app.server_config['externalAgents'][1]['args'].append('--changed')
+    with pytest.raises(AppError, match='endpoint changed') as changed:
+        await app.dispatch('conversation.retry', {
+            'sessionId': sid, 'inputId': 'beta-uncertain', 'confirmUncertain': True})
+    assert changed.value.status == 409
+    assert [row['text'] for row in operations(tmp_path / 'beta') if row['kind'] == 'prompt'] == ['drop-once']

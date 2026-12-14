@@ -199,6 +199,7 @@ class Turn:
     agent_id: str
     task: asyncio.Task | None = None
     dispatched: bool = False
+    prior_uncertain: bool = False
     stop: bool = False
     event_seq: int = 0
     started_at: float = field(default_factory=time.time)
@@ -337,7 +338,7 @@ class ExternalConversations:
     def admit(self, session, message):
         if is_shared(session):
             return
-        binding = addressed(session, message['recipientAgentId'])
+        binding = addressed(session, message.get('recipientAgentId'))
         session['externalAgent'].update(activeInputId=message['inputId'], activeAgentId=binding['id'])
 
     def restore(self, session):
@@ -358,10 +359,25 @@ class ExternalConversations:
                 or action.startswith('worker.') and args.get('sessionId') == session['id']
                 or action in {'runtime.control', 'configuration.inspect', 'configuration.apply',
                               'bundle.switch', 'bundle.preview', 'bundle.fork', 'bundle.save', 'bundle.export'}
-                or action in {'conversation.configure', 'conversation.retry', 'message.edit',
+                or action in {'conversation.configure', 'message.edit',
                               'session.fork', 'session.recover', 'session.takeover', 'history.export'}
                 or action == 'session.naming' and args.get('regenerate')):
             raise AppError('This operation is not supported by the external ACP participant.', 409)
+        if action == 'conversation.retry':
+            if is_shared(session):
+                raise AppError('This operation is not supported by shared external conversations.', 409)
+            from .message_delivery import find_message
+            message = find_message(session, args['inputId'])
+            if message is None or message.get('delivery', {}).get('status') == 'accepted':
+                return
+            identity = message.get('recipientAgentId')
+            if (session['id'], addressed(session, identity)['id']) in self.editing:
+                raise AppError('Agent settings are being saved. Send again when ready.', 409)
+            self.selected(session, identity)
+            if (self.closing or session['id'] in self.turns
+                    or session.get('status') in {'starting', 'working', 'stopping'}):
+                raise AppError('The external participant is still working. Stop it or wait before sending.', 409)
+            return
         if action == 'conversation.send':
             if not is_shared(session) and (session['id'], addressed(session, args.get('recipientAgentId'))['id']) in self.editing:
                 raise AppError('Agent settings are being saved. Send again when ready.', 409)
@@ -383,23 +399,25 @@ class ExternalConversations:
                     or not admitted and session.get('status') in {'starting', 'working', 'stopping'}):
                 raise AppError('The external participant is still working. Stop it or wait before sending.', 409)
 
-    async def send(self, session, text, input_id, preserve_draft=False):
+    async def send(self, session, text, input_id, preserve_draft=False, *, retry=False, known_undelivered=False):
         if is_shared(session):
             return await self.shared.send(session, input_id, preserve_draft)
         sid = session['id']
+        uncertain = bool(retry and not known_undelivered)
         async with self.service.lock:
             current = self.service._session(sid)
             original = next(row for row in current['messages'] if row.get('inputId') == input_id and row['role'] == 'user')
             identity = original.get('recipientAgentId')
             if current.get('interruptionRevision', 0) != session.get('interruptionRevision', 0):
-                self.service._delivery(current, input_id, 'failed')
+                delivery = 'unknown' if uncertain else 'failed'
+                self.service._delivery(current, input_id, delivery)
                 if current['externalAgent'].get('activeInputId') == input_id:
-                    current['externalAgent'].update(status='stopped')
+                    current['externalAgent'].update(status='unknown' if uncertain else 'stopped')
                     current['externalAgent'].pop('activeInputId', None)
                     current['externalAgent'].pop('activeAgentId', None)
-                    finish(current, 'stopped')
+                    finish(current, 'error' if uncertain else 'stopped')
                 self.service._publish_changes(sessions={sid})
-                return {'delivery': 'failed', 'inputId': input_id}
+                return {'delivery': delivery, 'inputId': input_id}
             self.guard(current, 'conversation.send', {'recipientAgentId': identity}, admitted=True)
             binding, selected, source = self.selected(current, identity)
             key = (sid, binding['id'])
@@ -410,9 +428,14 @@ class ExternalConversations:
                     permission=lambda tool, options: self._permission(sid, binding['id'], options, tool))
                 self.participants[key] = participant
                 self.watch_retirement(sid, binding['id'], participant)
-            turn = Turn(input_id, current.get('interruptionRevision', 0), participant, binding['id'])
+            event_seq = (max((row.get('revision', 0) for row in current.get('execution', {}).get('nodes', [])
+                              if row.get('turnId') == input_id), default=0) if retry else 0)
+            turn = Turn(input_id, current.get('interruptionRevision', 0), participant, binding['id'],
+                        prior_uncertain=uncertain, event_seq=event_seq)
             self.turns[sid] = turn
+            binding.pop('error', None)
             binding['status'] = 'connecting'
+            current['externalAgent'].pop('error', None)
             current['externalAgent'].update(status='connecting', activeInputId=input_id, activeAgentId=binding['id'])
             self.service._clear_sent_draft(current, original, text, preserve_draft)
             self.service._publish_changes(sessions={sid}, globals={'view'})
@@ -537,8 +560,9 @@ class ExternalConversations:
                                stop_reason=response.stop_reason, response=response)
         except asyncio.CancelledError:
             turn.stop = True
-            await self._settle(sid, turn, 'unknown' if turn.dispatched else 'failed',
-                               'unknown' if turn.dispatched else 'stopped')
+            uncertain = turn.dispatched or turn.prior_uncertain
+            await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
+                               'unknown' if uncertain else 'stopped')
             # Keep admission owned until the SDK retires this connection. A
             # settled receipt alone does not make its attach safe to reuse.
             if (turn.dispatched or retirement is None
@@ -547,13 +571,14 @@ class ExternalConversations:
             raise
         except Exception as error:
             turn.stop = True
+            uncertain = turn.dispatched or turn.prior_uncertain
             message = 'The external agent could not connect or resume. Its binding was preserved.'
             if turn.dispatched:
                 message = 'External delivery could not be confirmed. Work was not replayed.'
             elif isinstance(error, ProjectWorkspaceError):
                 message = str(error)
-            await self._settle(sid, turn, 'unknown' if turn.dispatched else 'failed',
-                               'unknown' if turn.dispatched else 'error', error=message)
+            await self._settle(sid, turn, 'unknown' if uncertain else 'failed',
+                               'unknown' if uncertain else 'error', error=message)
             if not getattr(turn.participant, '_retirement_uncertain', False):
                 await turn.participant.close()
         finally:
@@ -827,7 +852,8 @@ class ExternalConversations:
             # A task cancelled before its coroutine enters cannot run its own
             # exception/finally settlement. Stop still owns that admitted input.
             if self.turns.get(sid) is turn:
-                await self._settle(sid, turn, 'failed', 'stopped')
+                await self._settle(sid, turn, 'unknown' if turn.prior_uncertain else 'failed',
+                                   'unknown' if turn.prior_uncertain else 'stopped')
                 self.turns.pop(sid)
             return
         try:

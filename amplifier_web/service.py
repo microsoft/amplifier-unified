@@ -3965,7 +3965,7 @@ class AppService:
                         raise AppError('Wait for the current delivery or work to settle before resending.', 409)
                     if message.get('delivery', {}).get('status') != 'failed' and not args.get('confirmUncertain'):
                         raise AppError('Delivery is uncertain. Confirm that sending again may repeat earlier work.', 409, code='delivery_uncertain')
-                    if not self.runtime or not hasattr(self.runtime, 'retry'):
+                    if not session.get('externalAgent') and (not self.runtime or not hasattr(self.runtime, 'retry')):
                         raise AppError('This runtime does not support message recovery.', 409)
                     before = {'status': session['status'], 'error': session.get('error'),
                               'delivery': message['delivery']['status'], 'currentTurnId': current_execution(session).get('currentTurnId'),
@@ -3983,6 +3983,8 @@ class AppService:
                     turn.pop('endedAt', None)
                     turn.pop('runtimeOwnerId', None)
                     turn.pop('generationId', None)
+                    if session.get('externalAgent'):
+                        self.external_conversations.admit(session, message)
                     pending.append((self._retry_message, (copy.deepcopy(session), message['text'], args['inputId'], before)))
             elif action == "conversation.stop":
                 from .message_delivery import execution_boundary
@@ -4645,7 +4647,7 @@ class AppService:
                     if action == 'conversation.retry' and command_id:
                         async with self.lock:
                             receipt['result'] = {'delivery': 'unknown', 'message': 'Delivery could not be confirmed. Check delivery before trying again.'}
-                            if isinstance(exc, AppError) and exc.code in {'worker_startup_failed', 'retry_waiting_for_update'}:
+                            if isinstance(exc, AppError) and exc.code in {'worker_startup_failed', 'retry_waiting_for_update', 'external_retry_rejected'}:
                                 receipt.update(accepted=False, status=exc.status, code=exc.code,
                                                error=str(exc), receipt=exc.receipt)
                                 receipt['result'] = {'delivery': exc.receipt['delivery'], 'message': str(exc)}
@@ -4974,6 +4976,29 @@ class AppService:
                 self._publish_changes(sessions={sid})
             return result(status, current, message)
 
+    def _restore_unstarted_retry(self, current, session, input_id, before, detail):
+        tree = current_execution(current)
+        turn = execution_record(current, 'turns', {'id': input_id})
+        if (current['status'] in {'working', 'starting', 'ready'} and tree.get('currentTurnId') == input_id
+                and turn and not turn.get('generationId') and turn.get('phase') == 'running'
+                and current.get('interruptionRevision') == session.get('interruptionRevision')
+                and (current.get('collaborationGeneration') or {}).get('id') ==
+                    (session.get('collaborationGeneration') or {}).get('id')):
+            current['status'] = before['status']
+            if before['error']:
+                current['error'] = before['error']
+            self._activity(current, before['status'], detail)
+            if before['turn'] is None:
+                tree['turns'].remove(turn)
+                current['turnDurationHint'] = before['turnDurationHint']
+            else:
+                for key in ('phase', 'endedAt', 'retriedAt', 'runtimeOwnerId', 'generationId'):
+                    if key in before['turn']:
+                        turn[key] = before['turn'][key]
+                    else:
+                        turn.pop(key, None)
+            tree['currentTurnId'] = before['currentTurnId']
+
     async def _retry_message(self, session, text, input_id, before):
         from .message_delivery import find_message, receipt_delivery
         from .update_drain import UpdateDeferred
@@ -4983,7 +5008,27 @@ class AppService:
         except UpdateDeferred:
             # This retry never reached the transport. Its original admission may still be uncertain.
             waiting = True
+        except AppError as exc:
+            if not session.get('externalAgent'):
+                raise
+            # External admission failed before launching a turn (e.g. endpoint
+            # changed or settings edit started between dispatch and send).
+            async with self.lock:
+                current = self._session(session['id'], hydrate=False)
+                if (current.get('externalAgent', {}).get('activeInputId') == input_id
+                        and session['id'] not in self.external_conversations.turns):
+                    current['externalAgent'].pop('activeInputId', None)
+                    current['externalAgent'].pop('activeAgentId', None)
+                    self._delivery(current, input_id, before['delivery'])
+                    self._restore_unstarted_retry(current, session, input_id, before,
+                                                  'Resend was not started. Your saved message was preserved.')
+                    self._publish_changes(sessions={session['id']})
+            raise AppError(str(exc), exc.status, code='external_retry_rejected',
+                           receipt={'delivery': before['delivery'], 'inputId': input_id, 'sessionId': session['id']}) from exc
         else:
+            if session.get('externalAgent'):
+                delivery = result.get('delivery', 'sending') if isinstance(result, dict) else 'sending'
+                return {'delivery': delivery, 'resent': delivery == 'sending'}
             if not (isinstance(result, dict) and result.get('duplicate')):
                 return {'delivery': 'accepted', 'resent': True}
             waiting = False
@@ -4996,28 +5041,9 @@ class AppService:
                 delivery = 'accepted' if confirmed else before['delivery']
                 self._delivery(current, input_id, delivery)
                 waiting = not confirmed
-            tree = current_execution(current)
-            turn = execution_record(current, 'turns', {'id': input_id})
-            if (current['status'] in {'working', 'starting', 'ready'} and tree.get('currentTurnId') == input_id
-                    and turn and not turn.get('generationId') and turn.get('phase') == 'running'
-                    and current.get('interruptionRevision') == session.get('interruptionRevision')
-                    and (current.get('collaborationGeneration') or {}).get('id') ==
-                        (session.get('collaborationGeneration') or {}).get('id')):
-                current['status'] = before['status']
-                if before['error']:
-                    current['error'] = before['error']
-                self._activity(current, before['status'], 'Retry after the app update finishes.' if waiting
-                               else 'Delivery confirmed. Amplifier already received this message.')
-                if before['turn'] is None:
-                    tree['turns'].remove(turn)
-                    current['turnDurationHint'] = before['turnDurationHint']
-                else:
-                    for key in ('phase', 'endedAt', 'retriedAt', 'runtimeOwnerId', 'generationId'):
-                        if key in before['turn']:
-                            turn[key] = before['turn'][key]
-                        else:
-                            turn.pop(key, None)
-                tree['currentTurnId'] = before['currentTurnId']
+            self._restore_unstarted_retry(current, session, input_id, before,
+                'Retry after the app update finishes.' if waiting
+                else 'Delivery confirmed. Amplifier already received this message.')
             self._publish_changes(sessions={session['id']})
         if waiting:
             raise AppError('The app is updating. Retry your saved message after the update finishes.', 409,
@@ -5090,7 +5116,8 @@ class AppService:
 
     async def _send(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
         if session.get('externalAgent'):
-            return await self.external_conversations.send(session, text, input_id, preserve_draft)
+            return await self.external_conversations.send(
+                session, text, input_id, preserve_draft, retry=retry, known_undelivered=known_undelivered)
         if not self.runtime:
             raise AppError("The Amplifier runtime is unavailable.")
         from .message_delivery import find_message, receipt_delivery
