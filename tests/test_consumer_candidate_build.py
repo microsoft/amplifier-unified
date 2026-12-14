@@ -742,6 +742,20 @@ def test_windows_configuration_is_explicit_and_keeps_common_profiles_and_provide
     assert windows['profiles'] and windows['providers']
 
 
+def test_consumer_runtime_configurations_cover_portable_known_providers():
+    root = Path(__file__).parents[1]
+    catalog = json.loads((root / 'amplifier_web/provider_sources.json').read_text())
+    # provider-vllm depends on openai-harmony, which lacks prebuilt wheels for
+    # darwin-x86_64 and windows-aarch64; vLLM servers use provider-chat-completions.
+    excluded = {'provider-vllm'}
+    expected = {module: uri for module, uri in catalog.items() if module not in excluded}
+    for name in ('components/consumer-runtime.configuration.json',
+                 'components/consumer-runtime.windows.configuration.json'):
+        configuration = candidate.read_configuration(root / name)
+        declared = {row['module']: row['source'] for row in configuration['providers']}
+        assert declared == expected, f'{name} provider coverage drifted from provider_sources.json'
+
+
 @pytest.mark.parametrize('leak', ['none', 'wrong-target', 'wrong-descriptor',
     'source-android', 'source-ios', 'source-terminal', 'module-android', 'module-ios', 'module-terminal'])
 def test_workflow_checks_emitted_windows_source_and_wheel_coverage(tmp_path, leak):

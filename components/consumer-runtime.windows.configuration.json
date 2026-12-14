@@ -30,6 +30,22 @@
     {
       "module": "provider-azure-openai",
       "source": "git+https://github.com/microsoft/amplifier-module-provider-azure-openai@main"
+    },
+    {
+      "module": "provider-chat-completions",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-chat-completions@main"
+    },
+    {
+      "module": "provider-ollama",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-ollama@main"
+    },
+    {
+      "module": "provider-jev",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-jev@main"
+    },
+    {
+      "module": "provider-local-decisions",
+      "source": "git+https://github.com/microsoft/amplifier-module-provider-local-decisions@main"
     }
   ],
   "behaviors": [
