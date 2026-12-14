@@ -84,12 +84,19 @@ class Lifecycle:
             if "oauth" in args:
                 raise ValueError("OAuth client settings require OAuth authentication.")
             oauth = {}
+        ephemeral = args.get("ephemeral") is True
+        auto_connect = args.get("autoConnect") is True
+        if auto_connect and transport != "stdio":
+            raise ValueError("autoConnect is only supported for local stdio servers.")
         row = {"id": identity, "name": str(args.get("name") or Path(command).name)[:120],
                "transport": transport, "command": command if transport == "stdio" else "",
                "args": argv if transport == "stdio" else [], "env": references["env"] if transport == "stdio" else {},
                "cwd": cwd if transport == "stdio" else None, "headers": references["headers"] if transport != "stdio" else {},
                "url": endpoint(args.get("url")) if transport != "stdio" else None, "auth": auth,
-               "installationId": args.get("installationId"), **({"integration": "amplifier-reach", **({"reachDevice": args["reachDevice"], "reachLocal": args.get("reachLocal") is True} if isinstance(args.get("reachDevice"), str) else {})} if args.get("integration") == "amplifier-reach" else {}), "status": "disconnected", "connectionState": "disconnected",
+               "installationId": args.get("installationId"), **({"integration": "amplifier-reach", **({"reachDevice": args["reachDevice"], "reachLocal": args.get("reachLocal") is True} if isinstance(args.get("reachDevice"), str) else {})} if args.get("integration") == "amplifier-reach" else {}),
+               **({"ephemeral": True} if ephemeral else {}),
+               **({"autoConnect": True} if auto_connect else {}),
+               "status": "disconnected", "connectionState": "disconnected",
                "tools": [], "loadedSchemas": {}, "catalogState": "stale", "uiCapable": False,
                "account": {"status": "unknown"}, "authorization": {"consent": "unknown", "requestedScopes": [], "grantedScopes": None},
                "updatedAt": time.time()}
@@ -198,7 +205,10 @@ class Lifecycle:
                 await self.accounts.bind(row, connection, info)
                 connection.account_checked.set()
                 await self._refresh(identity, connection)
-                await self._change(lambda _: row.update(status="connected", connectionState="ready", **info, error=None, lastVerifiedAt=time.time(), updatedAt=time.time()))
+                def mark_ready(_):
+                    row.pop("userDisconnected", None)
+                    row.update(status="connected", connectionState="ready", **info, error=None, lastVerifiedAt=time.time(), updatedAt=time.time())
+                await self._change(mark_ready)
                 return copy.deepcopy(row)
             except BaseException as exc:
                 self.connections.pop(identity, None)
@@ -228,22 +238,36 @@ class Lifecycle:
     async def disconnect(self, identity):
         await self.oauth.cancel(identity)
         async with self.connection_locks.setdefault(identity, asyncio.Lock()):
-            await self._disconnect(identity)
+            await self._disconnect(identity, user_initiated=True)
 
-    async def _disconnect(self, identity):
+    async def _disconnect(self, identity, *, user_initiated=False):
         row = self._server(identity)
         connection = self.connections.pop(identity, None)
         if connection:
             await connection.close()
             await self.interactions.disconnected(connection)
         self.schemas.pop(identity, None)
-        await self._change(lambda _: row.update(status="disconnected", connectionState="disconnected", catalogState="stale", loadedSchemas={}, updatedAt=time.time()))
+        def mark_disconnected(_):
+            row.update(status="disconnected", connectionState="disconnected", catalogState="stale", loadedSchemas={}, updatedAt=time.time())
+            if user_initiated and row.get("autoConnect"):
+                row["userDisconnected"] = True
+        await self._change(mark_disconnected)
 
     async def _connection(self, identity):
-        self._server(identity)
+        row = self._server(identity)
         connection = self.connections.get(identity)
         if not connection or connection.task.done() or connection.failure:
-            raise ConnectionUnavailable(CONNECTION_UNAVAILABLE)
+            if (row.get("autoConnect") is True
+                    and row.get("transport") == "stdio"
+                    and not row.get("userDisconnected")
+                    and row.get("connectionState") != "account-review"):
+                try:
+                    await self.connect(identity)
+                except (ValueError, OSError, AuthenticationRequired) as exc:
+                    raise ConnectionUnavailable(str(exc) or CONNECTION_UNAVAILABLE) from None
+                connection = self.connections.get(identity)
+            if not connection or connection.task.done() or connection.failure:
+                raise ConnectionUnavailable(CONNECTION_UNAVAILABLE)
         return connection
 
     def _catalog(self, identity, revision=None):

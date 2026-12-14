@@ -201,8 +201,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         self.events = Events(self)
         from .mcp_skills_bridge import SkillsBridge
         self.skills_bridge = SkillsBridge(self)
+        state["servers"] = [server for server in state["servers"] if server.get("ephemeral") is not True]
         for server in state["servers"]:
             server.update(status="disconnected", connectionState="disconnected", tools=[], loadedSchemas={}, catalogState="stale", account={"status":"unconfirmed", "expected":copy.deepcopy(server["accountBinding"]), "revision":server.get("accountRevision", 0)} if server.get("accountBinding") else {"status":"unknown"}, login={"id":server["id"],"phase":"idle"})
+        self._annotate_installations()
         for operation in state["operations"]:
             # The receipt may be newer than the last coalesced app snapshot.
             # Import legacy overview-only records, never overwrite a durable result.
@@ -794,9 +796,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 await self._run([uv, "venv", *interpreter, str(install_dir / "venv")], timeout=120, env=environment)
                 package = str(_inside(source, info["path"])) + ("[" + ",".join(extras) + "]" if extras else "")
                 await self._run([uv, "pip", "install", "--python", str(python), package], timeout=600, env=environment)
-                row = {**info, "id": identity, "status": "installed", "extras": extras, "installedAt": time.time(), "binDir": str(python.parent), "python": str(python), "sourceDir": str(_inside(source, info["path"])), "nextStep": "Register the tool's documented MCP executable from this bin folder. Installation does not start a server or configure model credentials."}
+                row = {**info, "id": identity, "status": "installed", "extras": extras, "installedAt": time.time(), "binDir": str(python.parent), "python": str(python), "sourceDir": str(_inside(source, info["path"])), "cliReady": bool(info.get("descriptor", {}).get("cli_argv")), "nextStep": "Register the tool's documented MCP executable from this bin folder. Installation does not start a server or configure model credentials."}
                 if args.get('_runner_qualification') is True:
                     row['runnerCandidate'] = True
+                    row['internalRole'] = 'test-runner'
                 if args.get('_update_from'): row['stagedFrom'] = args['_update_from']
                 await self._change(lambda state: state.update(installations=[item for item in state["installations"] if item["id"] != identity] + [row]))
                 if not args.get('_update_from') and args.get('_runner_qualification') is not True:
@@ -819,20 +822,36 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             finally:
                 shutil.rmtree(checkout, ignore_errors=True)
 
-    def _protected_installation_ids(self):
-        protected = {server["installationId"] for server in self.state["servers"] if server.get("installationId")}
+    def _runner_installation_ids(self):
+        runner_ids = set()
         from .task_environments import local_configuration
         selected, _, _ = local_configuration(self.service)
         if selected and selected.get("installationId"):
-            protected.add(selected["installationId"])
+            runner_ids.add(selected["installationId"])
         config_path = Path(self.service.data_dir) / "test-environments.json"
         if config_path.is_file():
             try:
                 raw = json.loads(config_path.read_text())
                 if isinstance(raw, dict) and raw.get("installationId"):
-                    protected.add(raw["installationId"])
+                    runner_ids.add(raw["installationId"])
             except (OSError, ValueError):
                 pass
+        return runner_ids
+
+    def _annotate_installations(self):
+        runner_ids = self._runner_installation_ids()
+        for item in self.state["installations"]:
+            descriptor = item.get("descriptor") or {}
+            argv = descriptor.get("cli_argv")
+            item["cliReady"] = isinstance(argv, list) and bool(argv)
+            if item.get("runnerCandidate") or item.get("id") in runner_ids:
+                item["internalRole"] = "test-runner"
+            elif item.get("internalRole") == "test-runner":
+                item.pop("internalRole", None)
+
+    def _protected_installation_ids(self):
+        protected = {server["installationId"] for server in self.state["servers"] if server.get("installationId")}
+        protected.update(self._runner_installation_ids())
         return protected
 
     def _server_references_folder(self, resolved_folder):
@@ -891,3 +910,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         self.interactions.active.clear()
         self.connections.clear()
         self.schemas.clear()
+        if any(server.get("ephemeral") is True for server in self.state["servers"]):
+            await self._change(lambda state: state.update(
+                servers=[server for server in state["servers"] if server.get("ephemeral") is not True]
+            ))
