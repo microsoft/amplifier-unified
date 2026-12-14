@@ -632,8 +632,12 @@ async def _retire_preparation(root, operation, *, confirmed=None):
                       str(Path(request['payload']))]
         if run is None:
             # Task state alone cannot establish that its old host or workers
-            # exited. The normal stopped owner checks the saved native run;
-            # the same one process observation also covers installed runtimes.
+            # exited. Acquire the exclusive repair_lock so a manually launched
+            # foreground host (holding repair_lock(home, shared=True)) blocks
+            # stopped recovery, while narrower subpath references avoid false
+            # matches on unrelated user apps under <home>/chats/.../files/.
+            from .reset import repair_lock
+            pins.enter_context(repair_lock(home))
             references.extend((str(root / 'host'), *_home_process_references(home)))
             if target is not None:
                 references.append(str(target['prefix']))
@@ -1602,6 +1606,8 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
         stopped()
         if pending_desktop is not None:
             from .application_retention import process_references
+            from .reset import repair_lock
+            pins.enter_context(repair_lock(home))
             if process_references([str(root / 'host'), *_home_process_references(home), str(root / desktop.FOLDER)]):
                 raise ValueError('The installation is still in use. Keep its saved setup until it has stopped.')
             stopped()

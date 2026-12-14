@@ -1361,6 +1361,7 @@ def pending_native_finish(finished_repair, monkeypatch):
     from amplifier_web import windows_consumer_desktop as desktop, windows_read_files, windows_removal
     from amplifier_web import application_retention
     saved = finished_repair
+    (saved.home / '.reset.lock').touch()
     incoming = saved.root.parent / 'native-client'; incoming.mkdir()
     for name, data in [('Amplifier.exe', b'MZ native entry'), ('Assets/working.zip', b'native animation')]:
         path = incoming / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data)
@@ -1862,6 +1863,36 @@ async def test_stopped_preparation_refuses_live_or_uncertain_installation(stoppe
         await online._retire_preparation(saved.root, saved.operation)
     assert (saved.path.read_bytes(), (saved.root / online.uninstall.STARTED).read_bytes()) == before
     assert not saved.previous.exists() and 'remove-stage' not in saved.state['calls']
+
+
+@pytest.mark.asyncio
+async def test_stopped_preparation_allows_user_chat_app_but_blocks_foreground_host_via_repair_lock(stopped_preparation, monkeypatch):
+    from amplifier_web import application_retention
+    from amplifier_web.reset import repair_lock
+    saved = stopped_preparation
+    # Real process_references matching against a user app launched from <home>/chats/.../files/
+    chat_app_cmd = f'python.exe "{saved.home / "chats" / "b419ccf3" / "files" / "arcade_launcher.py"}"'
+    monkeypatch.setattr(application_retention, 'process_text', lambda: chat_app_cmd)
+    monkeypatch.setattr(application_retention, 'process_references',
+                        lambda paths: sorted(p for p in paths if os.path.normcase(p) in os.path.normcase(chat_app_cmd)))
+    # While a manually launched foreground host holds repair_lock(home, shared=True), stopped recovery must refuse.
+    with repair_lock(saved.home, shared=True):
+        with pytest.raises(RuntimeError, match='already using this data directory'):
+            await online._retire_preparation(saved.root, saved.operation)
+    assert (saved.root / 'new').exists()
+    # Once no host holds repair_lock, the unrelated chat app must NOT block stopped recovery.
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists()
+
+
+def test_pending_native_finish_blocks_foreground_host_via_repair_lock(pending_native_finish):
+    from amplifier_web.reset import repair_lock
+    saved = pending_native_finish
+    incoming = dict(saved.request['windowsDesktop'])
+    with repair_lock(saved.home, shared=True):
+        with pytest.raises(RuntimeError, match='already using this data directory'):
+            online.continue_finish(saved.path, pending_desktop=incoming)
+    assert 'preserve' not in saved.state['calls']
 
 
 @pytest.mark.asyncio
