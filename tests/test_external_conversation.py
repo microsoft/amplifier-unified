@@ -412,3 +412,127 @@ async def test_terminal_cleanup_keeps_admission_and_stop_joins_owner(app_factory
     finally:
         release.set()
         await until(lambda: sid not in app.external_conversations.turns)
+
+
+async def test_external_acp_tool_and_runtime_usage_updates_populate_execution_tree(app_factory, tmp_path):
+    from amplifier_web.browser_detail import work_segments
+    app = app_factory()
+    session = await create(app, tmp_path)
+    await send(app, session, 'observe-tools-and-usage', 'obs-full')
+    assert session['status'] == 'idle'
+    assert [row['text'] for row in session['messages']] == ['observe-tools-and-usage', 'Done checking inbox.']
+    assert not any('private chain of thought' in row.get('text', '') for row in session['messages'])
+
+    nodes = {row['id']: row for row in session['execution']['nodes']}
+    tc1 = nodes['ext-tool:obs-full:tc-1']
+    assert tc1['kind'] == 'tool' and tc1['phase'] == 'completed'
+    assert tc1['label'] == 'workiq / fetch' and tc1['toolCallId'] == 'tc-1'
+    assert tc1['startedAt'] <= tc1['endedAt']
+    assert '/me' in tc1['input'] and '[redacted]' in tc1['input'] and 'top-secret' not in tc1['input']
+    assert 'brian@example.com' in tc1['output']
+
+    tc2 = nodes['ext-tool:obs-full:tc-2']
+    assert tc2['kind'] == 'tool' and tc2['phase'] == 'error'
+    assert tc2['label'] == 'workiq / delete' and tc2['toolCallId'] == 'tc-2'
+    assert 'Mailbox error 503' in tc2['error']
+    assert tc2['outcomeSummary'] == {'error': 'Mailbox error 503'}
+
+    llm = nodes['ext-llm:obs-full:llm-1']
+    assert llm['kind'] == 'llm' and llm['phase'] == 'completed'
+    assert llm['provider'] == 'gemini' and llm['model'] == 'gemini-4-hydrogen'
+    assert llm['usage']['inputTokens'] == 1000 and llm['usage']['outputTokens'] == 200
+    assert llm['usage']['cacheReadTokens'] == 300 and llm['usage']['reasoningTokens'] == 50
+    assert llm['usage']['totalTokens'] == 1200 and llm['usage']['costUsd'] == pytest.approx(0.004)
+
+    usage = session['execution']['aggregateUsage']
+    assert usage['calls'] == 1 and usage['totalTokens'] == 1200 and usage['costUsd'] == pytest.approx(0.004)
+    assert session['externalAgent']['contextUsage'] == {'used': 1800, 'size': 1000000}
+
+    _, segments = work_segments(session)
+    assert len(segments) == 1
+    assert segments[0]['nodeCounts'] == {'tools': 2, 'models': 1}
+
+
+async def test_external_acp_live_tool_running_to_completed_transition(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'wait-for-stop'}, command_id='live-tool-turn')
+    await until(lambda: bool(session.get('streaming')))
+    try:
+        await app.external_conversations._update(sid, 'fixture', {
+            'sessionUpdate': 'tool_call', 'toolCallId': 'live-1', 'title': 'workiq / search',
+            'kind': 'search', 'status': 'in_progress', 'rawInput': {'query': 'inbox'}})
+        node = next(row for row in session['execution']['nodes'] if row['id'] == 'ext-tool:live-tool-turn:live-1')
+        assert node['kind'] == 'tool' and node['phase'] == 'running' and 'endedAt' not in node
+        assert node['label'] == 'workiq / search' and 'inbox' in node['input']
+        started_at = node['startedAt']
+
+        await app.external_conversations._update(sid, 'fixture', {
+            'sessionUpdate': 'tool_call_update', 'toolCallId': 'live-1',
+            'status': 'completed', 'rawOutput': {'count': 3}})
+        node = next(row for row in session['execution']['nodes'] if row['id'] == 'ext-tool:live-tool-turn:live-1')
+        assert node['phase'] == 'completed' and node['startedAt'] == started_at and node['endedAt'] >= started_at
+        assert node['label'] == 'workiq / search' and 'inbox' in node['input'] and '"count": 3' in node['output']
+    finally:
+        await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='live-tool-stop')
+        await until(lambda: sid not in app.external_conversations.turns)
+
+
+async def test_external_acp_plain_usage_update_and_prompt_usage_fallback(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+    await send(app, session, 'observe-plain-usage', 'plain-usage')
+    assert session['externalAgent']['contextUsage'] == {'used': 4096, 'size': 128000}
+    summary = next(row for row in session['execution']['nodes'] if row['id'] == 'ext-llm:plain-usage:summary')
+    assert summary['kind'] == 'llm' and summary['phase'] == 'completed'
+    assert summary['usage']['inputTokens'] == 400 and summary['usage']['outputTokens'] == 100
+    assert summary['usage']['totalTokens'] == 500 and summary['usage']['cacheReadTokens'] == 50
+    assert summary['usage']['reasoningTokens'] == 10
+    assert session['execution']['aggregateUsage']['calls'] == 1
+
+    await send(app, session, 'observe-plain-context-only', 'plain-context-only')
+    assert session['externalAgent']['contextUsage'] == {'used': 2048, 'size': 128000}
+    turn_two = next(row for row in session['execution']['turns'] if row['id'] == 'plain-context-only')
+    assert turn_two['aggregateUsage']['calls'] == 0
+    assert not any(row['turnId'] == 'plain-context-only' and row['kind'] == 'llm'
+                   for row in session['execution']['nodes'])
+
+
+async def test_non_end_turn_stop_reasons_surface_visibly_while_end_turn_and_cancelled_stay_silent(app_factory, tmp_path):
+    app = app_factory()
+    session = await create(app, tmp_path)
+
+    await send(app, session, 'stop-max-turn-requests', 'hit-limit')
+    assert session['status'] == 'idle'
+    assert session['externalAgent']['stopReason'] == 'max_turn_requests'
+    assert session['externalAgent']['stopCause'] == 'tool_call_budget'
+    assert 'tool_call_budget' in session['error'] and 'max_turn_requests' in session['error']
+    last = session['messages'][-1]
+    assert last['role'] == 'assistant' and last['stopReason'] == 'max_turn_requests'
+    assert 'tool_call_budget' in last['text'] and 'max_turn_requests' in last['text']
+    assert session['execution']['aggregateUsage']['calls'] == 1
+    assert session['execution']['aggregateUsage']['totalTokens'] == 580
+
+    await send(app, session, 'stop-max-tokens', 'hit-tokens')
+    assert session['externalAgent']['stopReason'] == 'max_tokens'
+    assert 'stopCause' not in session['externalAgent']
+    assert 'max_tokens' in session['error'] and 'max_tokens' in session['messages'][-1]['text']
+    assert session['messages'][-1]['stopReason'] == 'max_tokens'
+
+    await send(app, session, 'stop-refusal', 'hit-refusal')
+    assert session['externalAgent']['stopReason'] == 'refusal'
+    assert 'refusal' in session['error'] and 'refusal' in session['messages'][-1]['text']
+
+    before_empty = len(session['messages'])
+    await send(app, session, 'stop-end-turn-empty', 'empty-ok')
+    assert len(session['messages']) == before_empty + 1  # Only the user message, no blank assistant bubble.
+    assert session['messages'][-1]['role'] == 'user'
+    assert session.get('error') is None
+
+    before_cancel = len(session['messages'])
+    await send(app, session, 'stop-cancelled-empty', 'empty-cancel')
+    assert session['status'] == 'stopped'
+    assert len(session['messages']) == before_cancel + 1
+    assert session['messages'][-1]['role'] == 'user'
+    assert session.get('error') is None

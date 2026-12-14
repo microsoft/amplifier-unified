@@ -7,10 +7,11 @@ import sys
 import uuid
 
 from acp import RequestError, run_agent
-from acp.schema import (AgentCapabilities, AgentMessageChunk, InitializeResponse,
-                        NewSessionResponse, PromptResponse, ResumeSessionResponse,
-                        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionResumeCapabilities, TextContentBlock,
-                        ToolCallUpdate, ToolCallProgress, PermissionOption)
+from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk, ContentToolCallContent, Cost,
+                        InitializeResponse, NewSessionResponse, PromptResponse, ResumeSessionResponse,
+                        SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionResumeCapabilities,
+                        SessionUpdateCompactionUpdate, TextContentBlock, ToolCallProgress, ToolCallStart,
+                        ToolCallUpdate, PermissionOption, Usage, UsageUpdate)
 
 
 class Fixture:
@@ -72,6 +73,71 @@ class Fixture:
             text = (self.project / 'marker.txt').read_text() if self.project else 'no project'
         if text == 'drop-after-effect':
             os._exit(7)
+        if text == 'observe-tools-and-usage':
+            await self.client.session_update(session_id=session_id,
+                update=AgentThoughtChunk(content=TextContentBlock(text='private chain of thought')))
+            await self.client.session_update(session_id=session_id,
+                update=UsageUpdate(used=1200, size=1000000, field_meta={'io.github.bkrabach.agent-runtime': {
+                    'kind': 'llm', 'callId': 'llm-1', 'phase': 'running',
+                    'provider': 'gemini', 'model': 'gemini-4-hydrogen'}}))
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallStart(tool_call_id='tc-1', title='workiq / fetch', name='fetch', kind='fetch',
+                    status='in_progress', raw_input={'entityUrls': ['/me'], 'apiKey': 'top-secret'}))
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallProgress(tool_call_id='tc-1', status='completed',
+                    raw_output={'user': 'brian@example.com'}))
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallStart(tool_call_id='tc-2', title='workiq / delete', kind='delete',
+                    status='pending', raw_input={'id': 'msg-9'}))
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallProgress(tool_call_id='tc-2', status='failed',
+                    content=[ContentToolCallContent(type='content', content=TextContentBlock(text='Mailbox error 503'))]))
+            await self.client.session_update(session_id=session_id,
+                update=SessionUpdateCompactionUpdate(compaction_id='cmp-1', status='in_progress'))
+            await self.client.session_update(session_id=session_id,
+                update=SessionUpdateCompactionUpdate(compaction_id='cmp-1', status='completed'))
+            await self.client.session_update(session_id=session_id,
+                update=UsageUpdate(used=1800, size=1000000, cost=Cost(amount=0.004, currency='USD'),
+                    field_meta={'io.github.bkrabach.agent-runtime': {
+                        'kind': 'llm', 'callId': 'llm-1', 'phase': 'completed',
+                        'provider': 'gemini', 'model': 'gemini-4-hydrogen', 'elapsedMs': 450,
+                        'usage': {'inputTokens': 1000, 'outputTokens': 200, 'cacheReadTokens': 300,
+                                  'reasoningTokens': 50, 'totalTokens': 1200}}}))
+            await self.client.session_update(session_id=session_id,
+                update=AgentMessageChunk(content=TextContentBlock(text='Done checking inbox.')))
+            return PromptResponse(stop_reason='end_turn')
+        if text == 'observe-plain-usage':
+            await self.client.session_update(session_id=session_id,
+                update=UsageUpdate(used=4096, size=128000))
+            await self.client.session_update(session_id=session_id,
+                update=AgentMessageChunk(content=TextContentBlock(text='Plain reply.')))
+            return PromptResponse(stop_reason='end_turn', usage=Usage(
+                input_tokens=400, output_tokens=100, total_tokens=500,
+                cached_read_tokens=50, thought_tokens=10))
+        if text == 'observe-plain-context-only':
+            await self.client.session_update(session_id=session_id,
+                update=UsageUpdate(used=2048, size=128000))
+            await self.client.session_update(session_id=session_id,
+                update=AgentMessageChunk(content=TextContentBlock(text='Context only.')))
+            return PromptResponse(stop_reason='end_turn')
+        if text == 'stop-max-turn-requests':
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallStart(tool_call_id='tc-limit', title='workiq / archive', kind='edit',
+                    status='in_progress', raw_input={'id': '1'}))
+            await self.client.session_update(session_id=session_id,
+                update=ToolCallProgress(tool_call_id='tc-limit', status='completed', raw_output={'ok': True}))
+            return PromptResponse(stop_reason='max_turn_requests', field_meta={
+                'io.github.bkrabach.agent-runtime': {
+                    'stopCause': 'tool_call_budget', 'modelCalls': 2, 'toolCalls': 1,
+                    'usage': {'inputTokens': 500, 'outputTokens': 80, 'totalTokens': 580}}})
+        if text == 'stop-max-tokens':
+            return PromptResponse(stop_reason='max_tokens')
+        if text == 'stop-refusal':
+            return PromptResponse(stop_reason='refusal')
+        if text == 'stop-end-turn-empty':
+            return PromptResponse(stop_reason='end_turn')
+        if text == 'stop-cancelled-empty':
+            return PromptResponse(stop_reason='cancelled')
         if text.startswith('permission'):
             options = [PermissionOption(option_id='allow-this', name='Allow once', kind='allow_once'),
                        PermissionOption(option_id='deny-this', name='Deny', kind='reject_once')]

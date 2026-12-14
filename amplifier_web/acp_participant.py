@@ -9,7 +9,48 @@ ATTENTION = 'com.microsoft.amplifier.attention'
 INSTANCE = 'io.github.bkrabach.agent-instance'
 AGENT_INSTANCE = 'com.microsoft.amplifier.agent-instance'
 RETIREMENT = 'com.microsoft.amplifier.retirement'
+RUNTIME = 'io.github.bkrabach.agent-runtime'
 RETIREMENT_TIMEOUT = 30  # Same bounded operation policy as connection setup.
+
+
+def runtime_meta(value):
+    """Extract the optional agent-runtime metadata block from an ACP update or response."""
+    if value is None:
+        return {}
+    meta = value.get('_meta') if isinstance(value, dict) else getattr(value, 'field_meta', None)
+    if not isinstance(meta, dict):
+        return {}
+    block = meta.get(RUNTIME)
+    return block if isinstance(block, dict) else {}
+
+
+def stop_reason_notice(stop_reason, stop_cause=None):
+    """Plain-language explanation for non-end_turn, non-cancelled ACP stop reasons."""
+    if stop_reason in {'end_turn', 'cancelled', None}:
+        return None
+    cause = stop_cause if isinstance(stop_cause, str) and stop_cause.strip() else None
+    if stop_reason == 'max_turn_requests':
+        if cause == 'turn_deadline':
+            return ("Stopped before finishing: reached the agent's turn time limit "
+                    "(turn_deadline / max_turn_requests). Send a follow-up to continue, "
+                    "or raise the agent's turn limits.")
+        if cause == 'tool_call_budget':
+            return ("Stopped before finishing: reached the agent's per-turn tool-call limit "
+                    "(tool_call_budget / max_turn_requests). Send a follow-up to continue, "
+                    "or raise the agent's turn limits.")
+        if cause == 'active_turn_context_capacity':
+            return ("Stopped before finishing: reached the active turn context limit "
+                    "(active_turn_context_capacity / max_turn_requests). Send a follow-up to continue.")
+        detail = f'{cause} / max_turn_requests' if cause and cause != 'max_turn_requests' else 'max_turn_requests'
+        return (f"Stopped before finishing: reached the agent's per-turn request/tool limit "
+                f"({detail}). Send a follow-up to continue, or raise the agent's turn limits.")
+    if stop_reason == 'max_tokens':
+        return ('Stopped before finishing: reached the output token limit (max_tokens). '
+                'Send a follow-up to continue.')
+    if stop_reason == 'refusal':
+        return 'The external agent declined to complete this request (refusal).'
+    detail = f'{cause} / {stop_reason}' if cause and cause != stop_reason else str(stop_reason)
+    return f'Stopped before finishing ({detail}).'
 
 
 class ProjectWorkspaceError(ValueError):
@@ -263,7 +304,10 @@ class ACPParticipant:
     async def session_update(self, session_id, update, **_kwargs):
         if session_id != self.session_id:
             return
-        value = update.model_dump(mode='json', by_alias=True, exclude_none=True)
+        value = (update.model_dump(mode='json', by_alias=True, exclude_none=True)
+                 if hasattr(update, 'model_dump') else deepcopy(update))
+        if not isinstance(value, dict):
+            return
         if value.get('sessionUpdate') == 'config_option_update':
             from .participant_options import visible_options, revision
             options = visible_options(value.get('configOptions'))

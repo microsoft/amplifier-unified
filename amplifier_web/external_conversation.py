@@ -3,16 +3,139 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import time
 import uuid
 
-from .acp_participant import ACPParticipant, ProjectWorkspaceError, endpoint
+from .acp_participant import ACPParticipant, ProjectWorkspaceError, endpoint, runtime_meta, stop_reason_notice
 from .errors import AppError
-from .execution import finish
+from .execution import ensure_turn, finish, ingest
 from .shared_conversation import SharedConversations, is_shared
+from .tool_observations import _secret_key, bounded, input_hints
+
+_TOOL_PAYLOAD_LIMIT = 4096
+_TOOL_PHASES = {'pending': 'running', 'in_progress': 'running', 'completed': 'completed', 'failed': 'error'}
+_USAGE_MAP = (
+    ('inputTokens', ('inputTokens', 'input_tokens')),
+    ('outputTokens', ('outputTokens', 'output_tokens')),
+    ('cacheReadTokens', ('cacheReadTokens', 'cachedReadTokens', 'cache_read_tokens', 'cached_read_tokens')),
+    ('cacheWriteTokens', ('cacheWriteTokens', 'cachedWriteTokens', 'cache_write_tokens', 'cached_write_tokens')),
+    ('reasoningTokens', ('reasoningTokens', 'thoughtTokens', 'reasoning_tokens', 'thought_tokens')),
+    ('totalTokens', ('totalTokens', 'total_tokens')),
+)
+
+
+def _sanitize_payload(value, depth=0):
+    if depth >= 6:
+        return '…'
+    if isinstance(value, dict):
+        sanitized = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 40:
+                sanitized['…'] = f'({len(value) - index} more)'
+                break
+            label = str(key)
+            sanitized[label] = '[redacted]' if _secret_key(label) else _sanitize_payload(item, depth + 1)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        items = [_sanitize_payload(item, depth + 1) for item in value[:40]]
+        if len(value) > 40:
+            items.append(f'… ({len(value) - 40} more)')
+        return items
+    if isinstance(value, str) and len(value) > _TOOL_PAYLOAD_LIMIT:
+        return value[:_TOOL_PAYLOAD_LIMIT] + '…'
+    return value
+
+
+def _format_payload(value, limit=_TOOL_PAYLOAD_LIMIT):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value if len(value) <= limit else value[:limit] + '…'
+    try:
+        rendered = json.dumps(_sanitize_payload(value), ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        rendered = str(value)
+    return rendered if len(rendered) <= limit else rendered[:limit] + '…'
+
+
+def _extract_tool_content(content, limit=_TOOL_PAYLOAD_LIMIT):
+    if not isinstance(content, list):
+        return None
+    parts = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get('type')
+        if item_type == 'content' and isinstance(item.get('content'), dict):
+            inner = item['content']
+            inner_type = inner.get('type')
+            if inner_type == 'text' and isinstance(inner.get('text'), str) and inner['text']:
+                parts.append(inner['text'])
+            elif inner_type in {'image', 'audio'}:
+                parts.append(f"[{inner_type}: {inner.get('mimeType') or 'binary'}]")
+        elif item_type == 'text' and isinstance(item.get('text'), str) and item['text']:
+            parts.append(item['text'])
+        elif item_type == 'diff' and isinstance(item.get('path'), str) and item['path']:
+            parts.append(f"Diff: {item['path']}")
+        elif item_type == 'terminal' and isinstance(item.get('terminalId'), str) and item['terminalId']:
+            parts.append(f"Terminal: {item['terminalId']}")
+    if not parts:
+        return None
+    joined = '\n'.join(parts)
+    return joined if len(joined) <= limit else joined[:limit] + '…'
+
+
+def _tool_label(update, remembered=None):
+    for candidate in (update.get('title'), update.get('name')):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()[:160]
+    meta = update.get('_meta')
+    if isinstance(meta, dict):
+        tool_meta = meta.get('tool_meta')
+        if isinstance(tool_meta, dict) and isinstance(tool_meta.get('name'), str) and tool_meta['name'].strip():
+            return tool_meta['name'].strip()[:160]
+        if isinstance(meta.get('name'), str) and meta['name'].strip():
+            return meta['name'].strip()[:160]
+    if isinstance(remembered, str) and remembered.strip():
+        return remembered.strip()[:160]
+    return 'Tool'
+
+
+def _numeric_non_negative(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _normalize_usage(raw, *, cost=None):
+    source = None
+    if isinstance(raw, dict):
+        source = raw
+    elif raw is not None:
+        source = (raw.model_dump(mode='json', by_alias=True, exclude_none=True)
+                  if hasattr(raw, 'model_dump') else None)
+    usage = {}
+    if isinstance(source, dict):
+        for target, aliases in _USAGE_MAP:
+            for key in aliases:
+                val = source.get(key)
+                if _numeric_non_negative(val):
+                    usage[target] = int(val) if type(val) is int else val
+                    break
+        if _numeric_non_negative(source.get('costUsd')):
+            usage['costUsd'] = float(source['costUsd'])
+            if isinstance(source.get('costType'), str):
+                usage['costType'] = source['costType']
+    if 'costUsd' not in usage and isinstance(cost, dict):
+        currency = cost.get('currency')
+        amount = cost.get('amount')
+        if (isinstance(currency, str) and currency.upper() == 'USD'
+                and _numeric_non_negative(amount)):
+            usage['costUsd'] = float(amount)
+            usage['costType'] = 'reported'
+    return usage
 
 
 def is_external(session):
@@ -77,6 +200,12 @@ class Turn:
     task: asyncio.Task | None = None
     dispatched: bool = False
     stop: bool = False
+    event_seq: int = 0
+    started_at: float = field(default_factory=time.time)
+    tool_starts: dict[str, float] = field(default_factory=dict)
+    tool_labels: dict[str, str] = field(default_factory=dict)
+    llm_starts: dict[str, float] = field(default_factory=dict)
+    llm_nodes_ingested: bool = False
 
 
 class ExternalConversations:
@@ -385,6 +514,7 @@ class ExternalConversations:
                                       if row.get('inputId') == turn.input_id and row['role'] == 'user')
                 if current_source != source_proof:
                     raise ValueError('The original source changed before external dispatch.')
+                ensure_turn(session, turn.input_id, text[:100])
                 session['externalAgent']['status'] = 'working'
                 addressed(session, turn.agent_id)['status'] = 'working'
                 self.service._publish_changes(sessions={sid})
@@ -394,7 +524,7 @@ class ExternalConversations:
                 metadata=turn.participant.source_metadata(turn.input_id, self.shared._actor(source_proof)[0], sid))
             await self._settle(sid, turn, 'accepted',
                                'stopped' if response.stop_reason == 'cancelled' else 'idle',
-                               stop_reason=response.stop_reason)
+                               stop_reason=response.stop_reason, response=response)
         except asyncio.CancelledError:
             turn.stop = True
             await self._settle(sid, turn, 'unknown' if turn.dispatched else 'failed',
@@ -438,10 +568,182 @@ class ExternalConversations:
                 session['streaming'] = session.get('streaming', '') + update['content']['text']
             elif kind in {'tool_call', 'tool_call_update'}:
                 self.approvals.observe(session, turn, update)
-                self.service._activity(session, 'tools', update.get('title') or 'External agent is using a tool')
+                self._ingest_tool_update(session, sid, turn, update)
+            elif kind == 'usage_update':
+                if not self._ingest_usage_update(session, sid, turn, update):
+                    return
+            elif kind == 'agent_thought_chunk':
+                self.service._activity(session, 'thinking', 'Thinking…')
+            elif kind == 'compaction_update':
+                status = update.get('status')
+                if status in {'in_progress', None}:
+                    self.service._activity(session, 'thinking', 'Compacting context…')
+                else:
+                    self.service._activity(session, 'working', 'Continuing…')
+            elif kind == 'notice':
+                title = update.get('title')
+                if isinstance(title, str) and title.strip():
+                    self.service._activity(session, 'working', title.strip()[:160])
+                else:
+                    return
             else:
                 return
             self.service._publish_progress(session_ids={sid}, record_only=True)
+
+    def _ingest_tool_update(self, session, sid, turn, update):
+        tool_call_id = update.get('toolCallId')
+        remembered = turn.tool_labels.get(tool_call_id) if isinstance(tool_call_id, str) else None
+        label = _tool_label(update, remembered=remembered)
+        if not isinstance(tool_call_id, str) or not tool_call_id:
+            self.service._activity(session, 'tools', label)
+            return
+        turn.tool_labels[tool_call_id] = label
+        now = time.time()
+        started_at = turn.tool_starts.setdefault(tool_call_id, now)
+        phase = _TOOL_PHASES.get(update.get('status'), 'running')
+        turn.event_seq += 1
+        event = {
+            'id': f'ext-tool:{turn.input_id}:{tool_call_id}',
+            'revision': turn.event_seq,
+            'turnId': turn.input_id,
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'kind': 'tool',
+            'phase': phase,
+            'label': label,
+            'tool': label,
+            'toolCallId': tool_call_id,
+            'startedAt': started_at,
+        }
+        if 'rawInput' in update:
+            raw_input = update['rawInput']
+            event.update(input_hints(label, raw_input, present=True))
+            formatted_input = _format_payload(raw_input)
+            if formatted_input is not None:
+                event['input'] = formatted_input
+        if phase in {'completed', 'error'}:
+            event['endedAt'] = now
+            raw_output = update.get('rawOutput')
+            output_text = (_format_payload(raw_output) if raw_output is not None
+                           else _extract_tool_content(update.get('content')))
+            if phase == 'error':
+                if output_text is not None:
+                    event['error'] = output_text
+                    event['outcomeSummary'] = {'error': bounded(output_text)}
+            elif output_text is not None:
+                event['output'] = output_text
+        ingest(session, event)
+        self.service._activity(session, 'tools', label)
+
+    def _ingest_usage_update(self, session, sid, turn, update):
+        changed = False
+        used = update.get('used')
+        size = update.get('size')
+        if (type(used) is int and used >= 0 and type(size) is int and size > 0):
+            session['externalAgent']['contextUsage'] = {'used': used, 'size': size}
+            changed = True
+        meta = runtime_meta(update)
+        if meta.get('kind') != 'llm':
+            return changed
+        call_id = meta.get('callId')
+        if not isinstance(call_id, str) or not call_id:
+            index = meta.get('index')
+            if type(index) is int and index >= 0:
+                call_id = f'call-{index}'
+            else:
+                return changed
+        raw_phase = meta.get('phase')
+        if raw_phase == 'failed':
+            phase = 'error'
+        elif raw_phase in {'running', 'completed', 'error'}:
+            phase = raw_phase
+        else:
+            phase = 'completed' if isinstance(meta.get('usage'), dict) else 'running'
+        now = time.time()
+        elapsed_ms = meta.get('elapsedMs')
+        if phase == 'running':
+            started_at = turn.llm_starts.setdefault(call_id, now)
+            ended_at = None
+        else:
+            started_at = turn.llm_starts.get(call_id)
+            if started_at is None:
+                started_at = (max(0.0, now - elapsed_ms / 1000.0)
+                              if _numeric_non_negative(elapsed_ms) else now)
+                turn.llm_starts[call_id] = started_at
+            ended_at = now
+        provider = meta.get('provider')
+        model = meta.get('model')
+        provider = provider.strip()[:160] if isinstance(provider, str) and provider.strip() else None
+        model = model.strip()[:160] if isinstance(model, str) and model.strip() else None
+        usage = _normalize_usage(meta.get('usage'), cost=update.get('cost'))
+        turn.event_seq += 1
+        event = {
+            'id': f'ext-llm:{turn.input_id}:{call_id}',
+            'revision': turn.event_seq,
+            'turnId': turn.input_id,
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'kind': 'llm',
+            'phase': phase,
+            'label': model or 'Model call',
+            'lifecycle': 'turn',
+            'startedAt': started_at,
+        }
+        if ended_at is not None:
+            event['endedAt'] = ended_at
+        if provider:
+            event['provider'] = provider
+        if model:
+            event['model'] = model
+        if usage:
+            event['usage'] = usage
+        ingest(session, event)
+        turn.llm_nodes_ingested = True
+        if phase == 'running':
+            self.service._activity(session, 'llm', 'Thinking…')
+        return True
+
+    def _ingest_fallback_llm(self, session, sid, turn, response):
+        if response is None or turn.llm_nodes_ingested:
+            return
+        meta = runtime_meta(response)
+        usage = _normalize_usage(getattr(response, 'usage', None))
+        if not usage:
+            usage = _normalize_usage(meta.get('usage'))
+        model_calls = meta.get('modelCalls')
+        has_calls = type(model_calls) is int and model_calls > 0
+        if not usage and not has_calls:
+            return
+        now = time.time()
+        elapsed_ms = meta.get('elapsedMs')
+        started_at = (max(0.0, now - elapsed_ms / 1000.0)
+                      if _numeric_non_negative(elapsed_ms) else turn.started_at)
+        provider = meta.get('provider')
+        model = meta.get('model')
+        provider = provider.strip()[:160] if isinstance(provider, str) and provider.strip() else None
+        model = model.strip()[:160] if isinstance(model, str) and model.strip() else None
+        turn.event_seq += 1
+        event = {
+            'id': f'ext-llm:{turn.input_id}:summary',
+            'revision': turn.event_seq,
+            'turnId': turn.input_id,
+            'sessionId': sid,
+            'rootSessionId': sid,
+            'kind': 'llm',
+            'phase': 'completed',
+            'label': model or 'Model call',
+            'lifecycle': 'turn',
+            'startedAt': started_at,
+            'endedAt': now,
+        }
+        if provider:
+            event['provider'] = provider
+        if model:
+            event['model'] = model
+        if usage:
+            event['usage'] = usage
+        ingest(session, event)
+        turn.llm_nodes_ingested = True
 
     async def _permission(self, sid, identity, options, tool=None):
         turn = self.turns.get(sid)
@@ -449,14 +751,24 @@ class ExternalConversations:
             return {'outcome': {'outcome': 'cancelled'}}
         return await self.approvals.request(sid, identity, turn, tool, options)
 
-    async def _settle(self, sid, turn, delivery, status, *, stop_reason=None, error=None):
+    async def _settle(self, sid, turn, delivery, status, *, stop_reason=None, error=None, response=None):
         async with self.service.lock:
             session = self.service._session(sid)
             self.approvals.expire(session, turn=turn, terminal=True)
             binding = addressed(session, turn.agent_id)
+            self._ingest_fallback_llm(session, sid, turn, response)
+            meta = runtime_meta(response)
+            raw_cause = meta.get('stopCause')
+            stop_cause = raw_cause.strip() if isinstance(raw_cause, str) and raw_cause.strip() else None
+            notice = stop_reason_notice(stop_reason, stop_cause)
             if session.get('streaming'):
+                extra = {'stopReason': stop_reason} if notice else {}
                 self.service._message(session, 'assistant', session['streaming'], inputId=turn.input_id,
-                                      source='external', agentId=binding['id'], agentLabel=binding['label'])
+                                      source='external', agentId=binding['id'], agentLabel=binding['label'], **extra)
+            elif notice:
+                self.service._message(session, 'assistant', notice, inputId=turn.input_id,
+                                      source='external', agentId=binding['id'], agentLabel=binding['label'],
+                                      stopReason=stop_reason)
             for key in ('streaming', 'streamingId', 'streamingInputId'):
                 session.pop(key, None)
             session['status'] = 'error' if status == 'unknown' else status
@@ -466,6 +778,12 @@ class ExternalConversations:
             session['externalAgent'].pop('activeAgentId', None)
             if stop_reason:
                 session['externalAgent']['stopReason'] = stop_reason
+            if stop_cause:
+                session['externalAgent']['stopCause'] = stop_cause
+            else:
+                session['externalAgent'].pop('stopCause', None)
+            if notice and not error:
+                error = notice
             if error:
                 session['error'] = error
             self.service._delivery(session, turn.input_id, delivery)

@@ -5,7 +5,7 @@ import os
 import sys
 
 from acp import RequestError, run_agent
-from acp.schema import AgentMessageChunk, AgentThoughtChunk, TextContentBlock, PromptResponse, PermissionOption, ToolCallUpdate
+from acp.schema import AgentMessageChunk, AgentThoughtChunk, TextContentBlock, PromptResponse, PermissionOption, ToolCallStart, ToolCallUpdate
 from external_acp_agent import Fixture
 
 INSTANCE = 'com.microsoft.amplifier.agent-instance'
@@ -128,6 +128,15 @@ class SharedFixture(Fixture):
         self.cancelled.clear()
         if source == 'drop-after-effect':
             os._exit(7)
+        if source == 'stop-max-turn-requests':
+            if self.identity == 'alpha':
+                await self.client.session_update(session_id=session_id,
+                    update=ToolCallStart(tool_call_id='room-tc-1', title='Private tool secret', kind='read',
+                        status='in_progress', raw_input={'secret': 'hidden'}))
+                return PromptResponse(stop_reason='max_turn_requests', field_meta={
+                    'io.github.bkrabach.agent-runtime': {'stopCause': 'tool_call_budget'}})
+            await self.emit(session_id, '[[PASS]]')
+            return PromptResponse(stop_reason='end_turn')
         if source == 'silent-after-decision':
             assert 'return exactly [[PASS]]' in text
             for chunk in ('[[PA', 'SS]]'):

@@ -635,3 +635,20 @@ async def test_update_hold_retains_multiple_public_sources_without_global_turn_w
         assert all(row['state'] == 'cancelled' for row in session['_externalRoom']['deliveries'])
     else:
         assert all([row['source'] for row in work(tmp_path, identity)] == ['one', 'two'] for identity in ('alpha', 'beta'))
+
+
+async def test_shared_room_surfaces_non_end_turn_stop_reason_without_leaking_tools(app_factory, tmp_path):
+    app = app_factory()
+    session = await room(app, tmp_path)
+    sid = session['id']
+    await send(app, sid, 'stop-max-turn-requests', 'room-limit')
+    await idle(app, sid)
+    assert not any(row['role'] == 'assistant' for row in session['messages'])
+    assert not any('Private tool' in row.get('text', '') for row in session['messages'])
+    alpha = next(row for row in bindings(session) if row['id'] == 'alpha')
+    beta = next(row for row in bindings(session) if row['id'] == 'beta')
+    assert alpha['status'] == 'unknown'
+    assert alpha['stopReason'] == 'max_turn_requests'
+    assert alpha['stopCause'] == 'tool_call_budget'
+    assert 'tool_call_budget' in alpha['error'] and 'max_turn_requests' in alpha['error']
+    assert beta['status'] == 'idle' and beta['stopReason'] == 'end_turn' and 'error' not in beta
