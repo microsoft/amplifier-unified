@@ -1723,7 +1723,7 @@ async def journey(root, wheel, report):
             assert (project / "uv.lock").is_file()
             report["lockSha256"] = digest((project / "uv.lock").read_bytes())
         else:
-            assert Path(command[0]).samefile(sys.executable) and command[1] == "-u"
+            assert Path(command[0]).samefile(sys.executable) and command[1] == "-B"
             report["lockSha256"] = report["manifestSha256"]
         report["checks"]["coldDefaultCommand"] = True
         assert row["native_worker_pid"] == row["process"].pid
