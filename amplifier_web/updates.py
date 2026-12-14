@@ -21,7 +21,6 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
 from .host.config import write_private
-from . import update_uv_cache
 
 DEFAULT_CHECK_INTERVAL_HOURS = 4
 CHECK_INTERVAL_HOURS = (1, 4, 8, 24)
@@ -318,13 +317,6 @@ async def process(*args, cwd=None, env=None, timeout=90, raw=False, _redaction_e
     from .update_command_details import Capture, STDOUT_LIMIT, STDERR_LIMIT, local_excerpt
     from .update_diagnostics import CommandFailure, CommandTimeout, CommandOutput, CommandBytes, command_facts
     started = time.monotonic()
-    caller_env = env
-    candidate = update_uv_cache.for_command(args, env) if _redaction_env is None else None
-    cache = None
-    if candidate and candidate.root.is_dir():
-        cache = await candidate.location(args, env, cwd, process, timeout)
-        if candidate.selected(cache):
-            env = update_uv_cache.environment(env, cache)
     redaction_env = dict(_redaction_env or {})
     redaction_env.update(env if env is not None else os.environ)
     if (env if env is not None else os.environ).get('AMPLIFIER_GITHUB_ACCESS') == 'anonymous':
@@ -415,26 +407,10 @@ async def process(*args, cwd=None, env=None, timeout=90, raw=False, _redaction_e
                     (b'\nAMPLIFIER_UPDATE_PROBE={"ok":false,"repositoryAccessFailure":true}\n'
                      if out.access_probe or err.access_probe else b''))
         remaining = timeout - (time.monotonic() - started)
-        # Both recovery paths share the same deadline and two-attempt receipt.
         retry = None
         retry_fact = 'anonymousRetry'
         if _redaction_env is None and remaining > 0:
-            if (candidate and len(args) > 1 and args[1] in {'lock', 'sync'}
-                    and err.missing_git_blob and err.failed_git_reset):
-                cache = cache or await candidate.location(args, caller_env, cwd, process, remaining)
-                remaining = timeout - (time.monotonic() - started)
-                if cache is not None and remaining > 0:
-                    try:
-                        await candidate.prepare_retry(cache, args, env, cwd, process, remaining, redaction_env)
-                    except (OSError, RuntimeError, TimeoutError, ValueError):
-                        pass  # Cleanup has its own receipt. Preserve the original checkout failure.
-                    else:
-                        remaining = timeout - (time.monotonic() - started)
-                        if remaining > 0:
-                            retry = update_uv_cache.environment(env, cache)
-                            retry_fact = 'gitCacheRetry'
-            else:
-                retry = anonymous_retry_environment(args, env, stdout, stderr + evidence)
+            retry = anonymous_retry_environment(args, env, stdout, stderr + evidence)
         if retry is not None:
             def combine(value):
                 later = value.diagnostic_facts
@@ -907,8 +883,6 @@ class UpdateManager:
                 'detail': 'These older conversations use bundles that are no longer registered. Their history is kept. Choose an available bundle if you resume one; cached-source updates are unaffected.'})
         from .update_sources import bindings
         rows.extend(await bindings(self.home, base, configured))
-        from .runtime_environment import update_inventory
-        rows.extend(await update_inventory(self.home))
         from .update_sequence import classify
         smart = getattr(self.service, 'smart_tools', None)
         if smart: rows.extend(smart.update_sources())
@@ -1253,16 +1227,6 @@ class UpdateManager:
                                 return
                     if not row.get('eligible') or row.get('kind') == 'runtime environment': return
                     if row.get('registryManaged'):
-                        from .runtime_registry_updates import check as check_registry
-                        try:
-                            await check_registry(row)
-                        except (ValueError, RuntimeError, TimeoutError) as error:
-                            # Still reported and never offered. Add only a closed
-                            # reason and plain words; the status is unchanged.
-                            row['status'] = 'check_failed'
-                            from .update_checks import RegistryLookupFailure, lookup_guidance
-                            if isinstance(error, RegistryLookupFailure):
-                                row.update(checkReason=error.reason, detail=lookup_guidance(error.reason))
                         return
                     origin = row.get('policyOrigin') or {}
                     typed_policy = (origin.get('kind') in {'prepared-manifest', 'selected-declaration',
@@ -1312,13 +1276,10 @@ class UpdateManager:
                     sequence['stage'] = stage
                     await self.publish(sequence={**sequence}, detail='Checking included components…' if stage == 'included' else 'Checking other components…')
                     await asyncio.gather(*(check_row(row) for row in selected))
-                    from .update_partial import retained_after_check, availability
-                    await asyncio.to_thread(retained_after_check, self, selected, retry_retained=False)
                     checked.extend(selected)
                     sequence.update(stage=stage)
                     sequence[stage] = summary(group_sources(selected))
-                    protected = any(row.get('status') in {'check_failed', 'local_changes'}
-                                    and not availability(row) for row in selected)
+                    protected = any(row.get('status') in {'check_failed', 'local_changes'} for row in selected)
                     if sequence[stage]['available'] or (stage == 'included' and protected):break
                 from .update_sequence import verify_app_selection
                 await asyncio.to_thread(verify_app_selection, self, checked)
@@ -1326,9 +1287,8 @@ class UpdateManager:
                 write_private(self.directory/'inventory.json',json.dumps(checked))
                 public = group_sources(checked)
                 available = sum(row.get('status') == 'update' for row in public)
-                from .update_partial import availability
                 blocked = sequence['stage'] == 'included' and any(
-                    row.get('status') in {'check_failed', 'local_changes'} and not availability(row)
+                    row.get('status') in {'check_failed', 'local_changes'}
                     for row in checked if row.get('updateTier') == 'included')
                 failed_check = any(row.get('status') == 'check_failed' for row in checked)
                 if not available and not blocked:
@@ -1460,38 +1420,30 @@ class UpdateManager:
                 async with self.lock:
                     if not reconcile_preparation(self):
                         raise ValueError('The interrupted update has no proof of inactive candidate-only preparation. Inspect its diagnostics before another installation; its outcome is not replayed.')
-        from .update_partial import availability
         if (state.get('sequence', {}).get('stage') == 'included'
                 and state['sequence'].get('included', {}).get('issues')
                 and (not self.inventory or any(row.get('status') in {'check_failed', 'local_changes'}
-                    and not availability(row) for row in self.inventory if row.get('updateTier') == 'included'))):
+                    for row in self.inventory if row.get('updateTier') == 'included'))):
             await self.publish(detail='Resolve the included component issues and check again before installing.')
             return
         if state.get('sequence') and state['sequence'].get('install') is not True:
-            # Saved once: an update that waits (for an AI connection, or for
-            # changed inputs) reaches this line again at every minute tick.
             await self.publish(sequence={**state['sequence'], 'install': True})
         if pending_tool_activations(state) and not prepared_tool_activations(state):
-            if not manual and not state.get('pendingRelease') and has_new_app_target(self, state):
+            if not manual and has_new_app_target(self, state):
                 await self.app()
             else:
                 await self.activateSmartTools()
             return
-        if self.independent_tool_results(state) and any(state.get(key) for key in ('pendingApp', 'pendingRelease', 'appAvailable')):
+        if self.independent_tool_results(state) and any(state.get(key) for key in ('pendingApp', 'appAvailable')):
             await self.publish(runnerAvailabilityCheck=True)
         if self.service.state['updates'].get('pendingApp'):
             await self.app()
-            return
-        if self.service.state['updates'].get('pendingRelease'):
-            await self.activate()
             return
         if self.service.state['updates'].get('appAvailable') and not manual:
             await self.app()
             return
         pending = state.get('pendingSmartTools', [])
         if pending and all(item.get('failure') for item in pending) and not state.get('runnerAvailabilityCheck'):
-            # Preserve explicit retry of the failed batch, but never inherit
-            # that retry into a subsequent application/component sequence.
             for item in pending:
                 await self.smartToolRetry(item.get('resultId', item['previous']))
             return
@@ -1506,7 +1458,7 @@ class UpdateManager:
             return
         if self.independent_tool_results(state):
             await self.publish(runnerAvailabilityCheck=True)
-        if any(row.get('kind')=='smart tool' and row.get('status')=='update' and row.get('eligible') for row in self.inventory) and not any(row.get('kind')!='smart tool' and row.get('status')=='update' and row.get('eligible') for row in self.inventory):
+        if any(row.get('kind')=='smart tool' and row.get('status')=='update' and row.get('eligible') for row in self.inventory):
             await self.installSmartTools()
             return
         async with self.lock:
@@ -1516,602 +1468,20 @@ class UpdateManager:
             if not self.inventory:
                 path=self.directory/'inventory.json'
                 self.inventory=json.loads(path.read_text()) if path.exists() else []
-            if not automatic:
-                # Only deliberate Install retries an unchanged retained source.
-                # Check never grants this intent; receipt/selection checks still
-                # bind the release to the current active generation.
-                from .update_partial import retained_after_check
-                retained_after_check(self, self.inventory, retry_retained=True)
             candidates=[r for r in self.inventory if r.get('status')=='update' and r.get('eligible') and r.get('kind')!='smart tool']
-            if pending_preparation(self.diagnostics.state):
-                if automatic:return
-                if not reconcile_preparation(self):
-                    raise ValueError('The interrupted component preparation must be reconciled before another installation.')
             if not candidates:
                 await self.publish(detail='Check for updates before installing. No eligible updates are available.')
                 return
-            from .consumer_runtime import prebuilt_required, PREBUILT_UNAVAILABLE
-            if await asyncio.to_thread(prebuilt_required, self.home):
-                # Recheck serving authority even for saved/stale inventory. A
-                # consumer update may select a prebuilt release, never create a
-                # component candidate and fall back to the package registries.
-                from .update_sequence import hold_prebuilt_updates
-                hold_prebuilt_updates(self.inventory)
-                write_private(self.directory/'inventory.json', json.dumps(self.inventory))
-                public = group_sources(self.inventory)
-                await self.publish(phase='checked', detail=PREBUILT_UNAVAILABLE,
-                    items=public+[state.get('application', {})],
-                    available=sum(row.get('status') == 'update' and row.get('kind') == 'smart tool'
-                                  for row in public))
-                return
-            from .update_health import read_connection
-            waiting = await asyncio.to_thread(read_connection, self)
-            changed = getattr(self, '_update_connection', None) != waiting
-            self._update_connection = waiting
-            if waiting.get('needed'):
-                # The selected profile has no provider, so no candidate could
-                # qualify. This is not an attempt: no candidate, no diagnostic
-                # batch and no retry record. A minute tick repeats no publication.
-                if changed:
-                    await self.publish()
-                return
-            from .update_sequence import verify_app_selection
-            await asyncio.to_thread(verify_app_selection, self, self.inventory)
-            from .update_health import preparation_key, retry_decision, environment_repaired
-            input_key = preparation_key(self, self.inventory)
-            batch = self.diagnostics.state.get('componentPreparation', self.diagnostics.state.get('batch', {}))
-            decision = retry_decision(batch, input_key)
-            if automatic and decision and not (decision == 'changed-inputs' and environment_repaired(self, batch)):
-                await self.publish()
-                return  # No candidate directory, copy, resolution or installation.
-            release=uuid.uuid4().hex
-            self.diagnostics.begin('ecosystem',release,tier=state.get('sequence',{}).get('stage'),
-                                   components=[row.get('package') or row.get('id') if not row.get('url') else
-                                               safe_label(row['url']).rsplit('/',1)[-1] for row in candidates])
-            self.diagnostics.state.pop('componentPreparation', None)
-            self.diagnostics.state['batch']['inputKey'] = input_key
-            stage_id=uuid.uuid4().hex
-            self.diagnostics.record('ecosystem-stage','started',commandId=stage_id)
-            stage=self.directory/'releases'/release
-            stage.mkdir(parents=True,mode=0o700)
-            from .update_health import pointer_witness, candidate_copy
-            proof = {'candidate': release, 'host': self.service.instance_id, 'hostPid': os.getpid(),
-                     'activeBefore': pointer_witness(self),
-                     'directoryIdentity': [stage.stat().st_dev, stage.stat().st_ino],
-                     'boundary': 'copy-only', 'copySettled': True}
-            self.diagnostics.state['batch']['preparation'] = proof
-            source=foundation_home(self.home)
-            phase='ecosystem-stage'
-            partial = None
-            try:
-                await self.publish(phase='staging',detail='Preparing an isolated copy of the ecosystem…',error=None)
-                if source.exists():
-                    from .update_storage import copy_snapshot
-                    await self.diagnostics.run('ecosystem-copy',candidate_copy,proof,copy_snapshot,source,stage/'foundation')
-                else:
-                    (stage/'foundation').mkdir()
-                # No copy of the app's own config or routing folder: config holds
-                # the sign-in secrets and the TLS key, and a stage reads neither
-                # folder. Its settings and routing are in shared-config, with the
-                # temporary copy of the keys file (remove_stage_keys).
-                from .session_files import amplifier_home
-                from .update_storage import snapshot_shared_config
-                shared_stage=stage/'shared-config'
-                await snapshot_shared_config(proof,amplifier_home(),shared_stage)
-                # Beyond plain snapshots, preparation can invoke shared source
-                # stores, installers and native hooks. Do not infer their effects
-                # or settlement from a CancelledError.
-                await asyncio.to_thread(verify_app_selection, self, self.inventory)
-                proof['boundary'] = 'preparing'
-                shared_settings = shared_stage/'settings.yaml'
-                if shared_settings.exists():
-                    write_private(shared_settings, shared_settings.read_text().replace(str(source),str(stage/'foundation'))
-                                  .replace(str(self.home/'foundation'),str(stage/'foundation')))
-                registry=stage/'foundation/registry.json'
-                if registry.exists(): registry.write_text(registry.read_text().replace(str(source),str(stage/'foundation')))
-                await asyncio.to_thread(verify_app_selection, self, self.inventory, stage=stage)
-                # Snapshot shared configuration, never CLI registry or caches.
-                # Candidate preparation resolves declarations into its own store.
-                from .update_partial import stage_sources, read as partial_read, public_results
-                partial_plan = await stage_sources(self, stage, candidates)
-                partial = partial_read(stage)
-                if partial and not any(row['status'] == 'awaiting-adoption' for row in partial['results'].values()):
-                    raise ValueError('No independent source update remains to qualify.')
-                await asyncio.to_thread(verify_app_selection, self, self.inventory, stage=stage)
-                await self.publish(phase='validating',detail='Preparing dependencies in a separate runtime…')
-                phase='ecosystem-validation'
-                from .update_plan import build, reuse_runtime
-                plan = await build(self, stage, candidates)
-                write_private(stage/'plan.json', json.dumps(plan))
-                await self.publish(plan={key: plan[key] for key in ('mode', 'reason', 'activation')})
-                if plan['mode'] == 'data':
-                    await self.diagnostics.run('ecosystem-runtime-reuse', reuse_runtime, self, stage, plan)
-                else:
-                    await self.validate(stage,release)
-                await partial_plan.recheck()
-                await asyncio.to_thread(verify_app_selection, self, self.inventory, stage=stage)
-                write_private(stage/'validated.json',json.dumps({'generationSchema': 1, 'workerProtocol': 1, 'createdAt':time.time(),'sources':len(candidates),'hostVersion':__import__('amplifier_web').__version__, 'updateTier': self.service.state['updates'].get('sequence', {}).get('stage'),
-                    'appSelection': next(row.get('appSelection') for row in self.inventory
-                                         if row.get('kind') != 'smart tool')}))
-                from .update_storage import remove_stage_keys
-                remove_stage_keys(self.home, stage)
-                self.diagnostics.clear_failure()
-                self.diagnostics.record('ecosystem-stage','succeeded',commandId=stage_id)
-                await self.publish(phase='staged',pendingRelease=release,
-                    componentResults=public_results(partial),
-                    detail='Update prepared; making it available to new conversation work.')
-            except BaseException as error:
-                from .update_diagnostics import exception_facts, failure_guidance
-                interrupted=isinstance(error,asyncio.CancelledError)
-                if isinstance(error, Exception):
-                    from .update_storage import remove_stage_keys
-                    remove_stage_keys(self.home, stage)
-                if interrupted:proof['interruptedAt'] = time.time()
-                status='interrupted' if interrupted else 'failed'
-                failure=self.diagnostics.state.get('lastFailure',{})
-                if failure.get('attemptId')!=self.diagnostics.state.get('attemptId'):
-                    self.diagnostics.record(phase,status,**{**getattr(error,'diagnostic_facts',{}),**exception_facts(error)})
-                failure=self.diagnostics.state['lastFailure']
-                from .update_health import record_retry
-                record_retry(self.diagnostics.state['batch'], input_key, failure)
-                if interrupted:
-                    # Display may preserve a prior handled fetch failure. Actual
-                    # cancellation, not that historical display choice, owns the
-                    # unknown-operation fence and always wins over changed inputs.
-                    self.diagnostics.state['batch']['retry']['mode'] = 'inspect'
-                elif partial:
-                    # A mixed candidate already contains a known source hold.
-                    # Do not repeat its expensive qualification on unchanged
-                    # automatic ticks. Uncertain effects retain inspect instead.
-                    self.diagnostics.state['batch']['retry']['mode'] = 'changed-inputs'
-                self.diagnostics.record('ecosystem-stage',status,commandId=stage_id,preserve_last_failure=True)
-                from .update_health import retain_preparation
-                retain_preparation(self.diagnostics.state)
-                await self.publish(phase='interrupted' if interrupted else 'error',pendingRelease=None,
-                    detail='Component update preparation '+('was interrupted' if interrupted else 'failed')+'. Current components remain active.',
-                    error=failure_guidance(failure) or 'Ecosystem update '+('interrupted' if interrupted else 'failed')+' during '+failure['phase'].replace('-',' ')+'. Current sources remain active; no conversation work was replayed.')
-                if not isinstance(error,Exception):raise
-                return
-        await self.activate()
-
-    async def stage_cache_sources(self, stage, rows):
-        # Each checkout belongs to the inactive candidate. Independent Git
-        # downloads may overlap, but writes to the same checkout serialize.
-        # Dependency resolution, qualification and promotion still follow them.
-        semaphore = asyncio.Semaphore(4)
-        targets = {}
-        async def stage_one(row):
-            target = (stage / 'foundation' / row['path']).resolve()
-            lock = targets.setdefault(target, asyncio.Lock())
-            async with semaphore, lock:
-                try:
-                    await prepare(row)
-                except Exception as error:
-                    # Policy/identity checks between subprocesses also need a
-                    # primary receipt before sibling cancellation is recorded.
-                    failure = self.diagnostics.state.get('lastFailure', {})
-                    if failure.get('attemptId') != self.diagnostics.state.get('attemptId'):
-                        from .update_diagnostics import exception_facts
-                        self.diagnostics.record('ecosystem-source-preflight', 'failed', **exception_facts(error))
-                    raise
-        async def prepare(row):
-            from .staged_sources import owned_git_checkout, owned_path, require_exclusive_registry_owner
-            target=stage/'foundation'/row['path']
-            async def guard():
-                await owned_git_checkout(target, stage/'foundation')
-                require_exclusive_registry_owner(stage/'foundation/registry.json', row['url'], row['ref'], target)
-            await guard()
-            phase='ecosystem-source-preflight'
-            current=await self.diagnostics.run(phase,process,'git','rev-parse','HEAD',cwd=target)
-            dirty,artifacts=await self.diagnostics.run(phase,cache_changes,target)
-            if dirty or current!=row['current']: raise ValueError('Source changed since check')
-            options = await cache_checkout_options(target)
-            meta=owned_path(target/'.amplifier_cache_meta.json', stage/'foundation')
-            data=json.loads(meta.read_text())
-            if source_key(data['git_url'], data.get('ref') or 'HEAD') != source_key(row['url'], row['ref']):
-                raise ValueError('Source identity changed since check')
-            if artifacts:
-                # Restore only verified tracked artifacts in this copy.
-                # Rechecking here also protects edits made after check.
-                await guard()
-                await self.diagnostics.run(phase,process,'git',*options,'--literal-pathspecs','-c','core.hooksPath=/dev/null','restore','--source=HEAD','--worktree','--',*artifacts,cwd=target)
-            await self.publish(detail='Downloading '+row['label']+'…')
-            await guard()
-            try:
-                await self.diagnostics.run('ecosystem-fetch',process,'git','-c','core.hooksPath=/dev/null','fetch','--depth=1',row['url'],row['latest'],cwd=target)
-            except Exception as error:
-                # Only this exact pre-checkout boundary may be classified as a
-                # settled source acquisition failure by partial preparation.
-                error.source_fetch_failed = True
-                raise
-            await guard()
-            await self.diagnostics.run('ecosystem-checkout',process,'git',*options,'-c','core.hooksPath=/dev/null','checkout','--detach',row['latest'],cwd=target)
-            data.update(commit=row['latest'],cached_at=time.strftime('%Y-%m-%dT%H:%M:%S'))
-            owned_path(meta, stage/'foundation').write_text(json.dumps(data))
-        tasks = [asyncio.create_task(stage_one(row)) for row in rows]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-
-    async def validate(self,stage,release):
-        with update_uv_cache.candidate_cache(self.home, self.diagnostics):
-            return await UpdateManager._validate(self,stage,release)
-
-    async def _validate(self,stage,release):
-        from .consumer_runtime import prebuilt_required, PrebuiltRuntimeUnavailable
-        if await asyncio.to_thread(prebuilt_required, self.home):
-            raise PrebuiltRuntimeUnavailable()
-        from .runtime_environment import stage as stage_runtime, receipt_directory
-        from .runtime_qualification import freeze, prepare_overrides, verify_recorded
-        receipt=receipt_directory(self.home,release)
-        fresh=not (receipt/'runtime.lock').exists()
-        project=await stage_runtime(self, release, [row for row in self.inventory if row.get('eligible') and (row.get('status') == 'update' or
-            (row.get('kind') == 'runtime dependency' and row.get('status') == 'current'))], finalize=not fresh)
-        # Profile preparation follows the current app offering. Saved chats and
-        # workspace-specific overlays qualify lazily when explicitly resumed.
-        # Scanning historical workspace/bundle pairs made a catalog-only update
-        # run dozens of identical dependency installers. Do not restore that loop.
-        from .bundles import offered_profiles, profile_candidates
-        from .host.config import read_config
-        workspace = stage / 'qualification-workspace'
-        workspace.mkdir(exist_ok=True)
-        config = read_config(workspace, home=stage, shared_home=stage/'shared-config', global_only=True)
-        profiles = profile_candidates(config) if fresh else offered_profiles(config)
-        if not profiles:
-            raise ValueError('No app-level conversation profiles are configured')
-        configs = [(str(workspace), profile) for profile in profiles]
-        profiles_file = stage / 'profiles.json'
-        write_private(profiles_file, json.dumps(profiles))
-        from .update_sources import store_environment, worker_supports_shared, adopt_clean_sources
-        if fresh:
-            # Materialize the candidate lock once, rather than uv-syncing before
-            # every workspace probe. The serving environment is never targeted.
-            await self.diagnostics.run('ecosystem-runtime-prepare', process, shutil.which('uv'), 'sync', '--locked',
-                '--project', str(project), '--python', '3.13', timeout=900)
-        shared = store_environment(self.home) if worker_supports_shared(project) else {}
-        from .host.config import worker_environment
-        env={**worker_environment(),**shared,'AMPLIFIER_WEB_HOME':str(stage),'AMPLIFIER_HOME':str(stage/'shared-config'),'AMPLIFIER_UNIFIED_RELEASE':'','AMPLIFIER_INSTALL_PREPARATION':uuid.uuid4().hex,
-             'AMPLIFIER_UPDATE_ATTEMPT':self.diagnostics.state.get('attemptId', '')}
-        if not shared:
-            env.pop('AMPLIFIER_SOURCE_STORE', None)  # Preserve pinned/older workers' legacy source contract.
-        async def probe(project, *, refresh=False):
-            qualified=fresh or (receipt/'runtime-installed.json').exists()
-            overrides=await self.diagnostics.run('ecosystem-runtime-policy',prepare_overrides,project,receipt/'runtime-install-overrides.txt',owned_root=self.home) if qualified else Path(__file__).parent/'runtime_deps/compatibility.txt'
-            command=[shutil.which('uv'),'run','--locked','--no-sync','--project',str(project),'--python','3.13','python',str(Path(__file__).with_name('update_probe.py'))]
-            flags=['--install-overrides',str(overrides)] if qualified else []
-            probe_env = dict(env)
-            if not qualified:
-                # Historical workers lack the explicit installer-policy argument.
-                probe_env['UV_OVERRIDE'] = str(overrides)
-            flags.append('--global-only')
-            if refresh:
-                # Verify this actual collected batch before its one installation.
-                await self.diagnostics.run('ecosystem-prepare', process, *command, str(workspace), profiles[0],
-                    *flags, '--profiles', str(profiles_file),
-                    '--checked-sources', str(receipt/'runtime-sources.json'), env=probe_env, timeout=900)
-                return
-            completed=0
-            progress={'attemptId':getattr(self.diagnostics,'state',{}).get('attemptId'),
-                      'phase':'prepare' if refresh else 'compatibility','total':len(configs),
-                      'completed':0,'startedAt':time.time()}
-            await self.publish(probeProgress=progress)
-            async def run_one(workspace, bundle):
-                nonlocal completed
-                async with semaphore:
-                    await self.diagnostics.run('ecosystem-prepare' if refresh else 'ecosystem-compatibility',process,*command,workspace,bundle,*flags,
-                        env=probe_env,timeout=900)
-                    completed+=1
-                    await self.publish(probeProgress={**progress,'completed':completed,'lastCompletedAt':time.time()})
-            # Installers remain serial. After freezing, mount isolated workers
-            # without uv sync or Foundation dependency installation.
-            if not refresh:
-                flags.append('--read-only')
-            semaphore = asyncio.Semaphore(1 if refresh else 4)
-            tasks = [asyncio.create_task(run_one(*config)) for config in sorted(configs)]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for task in tasks:
-                    if not task.done(): task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-        if fresh:
-            from .runtime_policy_reconciliation import reconcile, policy_inputs, reuse_collection
-            from .runtime_source_alignment import align_checked_sources
-            collection_inputs = None
-            async def collect_source_policy():
-                nonlocal collection_inputs
-                target = stage / 'selected-source-declarations.json'
-                overrides = await self.diagnostics.run('ecosystem-runtime-policy', prepare_overrides,
-                    project, receipt / 'runtime-install-overrides.txt', owned_root=self.home)
-                command = [shutil.which('uv'), 'run', '--locked', '--no-sync', '--project', str(project),
-                           '--python', '3.13', 'python', str(Path(__file__).with_name('update_probe.py'))]
-                before = policy_inputs(stage, project)
-                await self.diagnostics.run('ecosystem-source-policy', process, *command, str(workspace), profiles[0],
-                    '--install-overrides', str(overrides), '--global-only', '--profiles', str(profiles_file),
-                    '--source-policy-only', str(target), env=env, timeout=900)
-                collection_inputs = before if policy_inputs(stage, project) == before else None
-                return json.loads(target.read_text())
-            # Availability inventory can contain only the checked tier.
-            # Reconciliation admits work from the current full runtime inventory.
-            selection = await self.diagnostics.run('ecosystem-source-policy', reconcile, self, stage, project, collect_source_policy)
-            # Source paths first materialized during composition were absent
-            # from the early cache scan. Align them before a fresh composition;
-            # never install the batch captured before a binding/checkout moved.
-            selection = await reuse_collection(self, stage, project, selection, collection_inputs)
-            if selection is None:
-                selection = await collect_source_policy()
-            await self.diagnostics.run('ecosystem-source-preflight', align_checked_sources,
-                                       self, stage, selection=selection)
-            if shared:
-                await self.diagnostics.run('ecosystem-source-sharing', adopt_clean_sources,
-                                           self, stage, selection=selection)
-            await self.publish(detail='Preparing changed dependencies in an isolated runtime…')
-            # The refresh activator dies with each short-lived probe process.
-            # Capture after dynamic module installation, then recreate an
-            # ordinary resolver against the frozen graph before activation.
-            await probe(project,refresh=True)
-            # The composed characteristics distinguish reusable partial bundles
-            # from roots. Compatibility probes mount only complete profiles.
-            profiles = offered_profiles(config)
-            if not profiles:
-                raise ValueError('No complete app-level conversation profiles are configured')
-            configs = [(str(workspace), profile) for profile in profiles]
-            await self.publish(detail='Recording and verifying the exact worker dependencies…',probeProgress=None)
-            project=await freeze(self,release,project)
-        if (project/'.venv').exists():
-            await asyncio.to_thread(verify_recorded,project,receipt)
-        await self.publish(detail=f'Checking {len(configs)} offered conversation profiles…')
-        await probe(project)
-        await asyncio.to_thread(verify_recorded,project,receipt)
-        from .runtime_profiles import configuration_key
-        write_private(stage/'profiles-qualified.json', json.dumps({'profiles': profiles,
-            'configuration': configuration_key(config.settings, self.home, stage)}))
-
-    def _activation_inputs(self, target):
-        """What can change the result of a prepared update's validation at activation.
-
-        The prepared update, the settings and the selection that also hold a
-        failed preparation (update_health.preparation_key), and the person's
-        keys file, which that validation reads: its time and size, never its
-        content. Settings that cannot be read are one state of their own.
-        """
-        from .session_files import amplifier_home
-        from .update_health import preparation_key
-        # Total: the owner's pass asks this at every pass while a failure is held.
-        try:
-            witness = preparation_key(self, [])
-        except Exception as error:
-            witness = 'unreadable ' + type(error).__name__
-        try:
-            info = (amplifier_home() / 'keys.env').stat()
-            keys = (info.st_mtime_ns, info.st_size)
-        except Exception:
-            keys = None
-        return target, witness, keys
-
-    def _activation_held(self, target):
-        """This update's validation at activation failed, and nothing that can change its result has changed.
-
-        The owner's pass asks, so that time alone does not repeat minutes of
-        probe processes (tick). A person's own request does not ask. The fact
-        is in memory only: a start of the app validates once more.
-        """
-        failed = getattr(self, '_activation_failed', None)
-        return failed is not None and failed == self._activation_inputs(target)
-
-    async def activate(self):
-        async with self.service.runtime_lifecycle():
-            await self._activate()
-
-    async def _activate(self):
-        if self.lock.locked() or self.awaiting_restart(): return
-        async with self.lock:
-            if self.closed: return
-            from .update_health import pending_preparation
-            if pending_preparation(self.diagnostics.state):
-                raise ValueError('The interrupted component preparation must be reconciled before activation.')
-            pointer=active_release(self.home)
-            state=self.service.state['updates']
-            target=state.get('pendingRelease')
-            if target is not None and (not isinstance(target,str) or not re.fullmatch(r'[a-f0-9]{32}',target)):
-                raise ValueError('Invalid ecosystem release identity')
-            if not target: return
-            if target and not (self.directory/'releases'/target/'validated.json').exists():
-                raise ValueError('This ecosystem release has not passed validation')
-            if target:
-                marker=json.loads((self.directory/'releases'/target/'validated.json').read_text())
-                if marker.get('hostVersion')!=__import__('amplifier_web').__version__:
-                    from .session_files import amplifier_home
-                    from .update_health import STALE_STAGE_KEYS
-                    from .update_storage import refresh_stage_keys, remove_stage_keys
-                    target_stage = self.directory / 'releases' / target
-                    # Taken before the keys file is read: a change during the
-                    # validation is then a change for the owner's next pass.
-                    inputs = self._activation_inputs(target)
-                    refused = refresh_stage_keys(self.home, target_stage, amplifier_home())
-                    if refused is not None and remove_stage_keys(self.home, target_stage) is not None:
-                        # One rule, and it keeps no memory: qualification never
-                        # reads a copy that this refresh did not write. The stage
-                        # may hold such a copy (of a keys file that the person
-                        # has removed or changed since), and it cannot be removed
-                        # now. No pointer, runtime or receipt was changed, so this
-                        # is not a failed attempt and the phase stays, as when a
-                        # switch waits for work. The next request tries again.
-                        # Said once: the owner's pass comes here every minute.
-                        # So an earlier failed validation must not hold the
-                        # owner now (_activation_held): this request validated
-                        # nothing, and only the owner's pass finds the end of
-                        # this refusal by itself.
-                        self._activation_failed = None
-                        if state.get('error') != STALE_STAGE_KEYS:
-                            await self.publish(error=STALE_STAGE_KEYS)
-                        return
-                    if state.get('error') == STALE_STAGE_KEYS:
-                        await self.publish(error=None)  # That refusal is over.
-                    try:
-                        # A refused refresh is not an update failure. Validation
-                        # then runs without a keys file in the stage.
-                        await self.validate(target_stage, target)
-                    except asyncio.CancelledError:
-                        raise  # Qualification may still have a reader; keep the copy.
-                    except Exception:
-                        remove_stage_keys(self.home, target_stage)
-                        self._activation_failed = inputs  # See _activation_held.
-                        raise
-                    else:
-                        remove_stage_keys(self.home, target_stage)
-                        self._activation_failed = None
-                    marker['hostVersion']=__import__('amplifier_web').__version__
-                    write_private(self.directory/'releases'/target/'validated.json',json.dumps(marker))
-            from .update_partial import read as partial_read, verify_pointer, adopted_items, public_results
-            partial = partial_read(self.directory / 'releases' / target)
-            if pointer.get('current') != target:
-                verify_pointer(self, partial)
-            hot = bool(target and marker.get('generationSchema') == 1 and marker.get('workerProtocol') == 1
-                       and callable(getattr(self.service.runtime, 'promote_generation', None)))
-            async with self.service.lock:
-                if self.service.closed:
-                    return
-                if not hot and self.busy():
-                    self.service.state['updates'].update(detail='Update ready; it will activate when work and calls finish.')
-                    self.service._publish_changes(globals={'updates','settings'})
-                    return
-                self.service.state['updates'].update(phase='activating',detail='Switching ecosystem version…')
-                self.service._publish_changes(globals={'updates','settings'})
-            candidate = None
-            # True while the page has the publication of the new selection and
-            # not yet the last publication of this switch: the result of its
-            # own read of the proof, or its own failure.
-            unsettled = False
-            try:
-                # New work is gated during this short phase. Old sessions remain
-                # durable.  The pointer is committed only after replacement
-                # construction succeeds, and the live manager is replaced before
-                # its terminal close can leave this host unable to admit work.
-                candidate = None if hot else self.service.runtime_candidate()
-                # A promotion may have committed before a runtime replacement
-                # or state publication failed. Finish the committed target
-                # without replacing its durable selection receipt.
-                if pointer.get('current') != target:
-                    if 'appSelection' in marker:
-                        # Settings can change while a qualified candidate waits
-                        # for activation. Bind new promotions to the selection
-                        # actually checked; never reinterpret an already
-                        # committed uncertain promotion as fresh intent.
-                        from .update_sequence import verify_app_selection, StaleAppSelection
-                        try:
-                            verify_app_selection(self, [{'appSelection': marker['appSelection']}],
-                                                 stage=self.directory / 'releases' / target)
-                        except StaleAppSelection:
-                            if active_release(self.home) != pointer:
-                                raise  # A raced/uncertain pointer is not safe retirement.
-                            await self.service.discard_runtime(candidate)
-                            candidate = None
-                            self.inventory = []
-                            write_private(self.directory / 'inventory.json', '[]')
-                            self.diagnostics.record('ecosystem-selection-retired', 'succeeded')
-                            await self.publish(pendingRelease=None, available=0, includedCanProceed=False,
-                                phase='checked', error=None, sequence={'stage': 'application', 'install': False},
-                                items=[row for row in state.get('items', []) if row.get('id') == 'application'],
-                                detail='Component choices changed while this candidate waited. Check for updates to qualify the current configuration; the unused candidate and its receipts are preserved.')
-                            return
-                    write_private(self.directory/'active.json',json.dumps({'current':target,'at':time.time()}))
-                if hot:
-                    def protected(sid):
-                        voice = self.service.state.get('voice', {})
-                        from .update_drain import retains_worker
-                        return (retains_worker(self.service, self.service.runtime, sid) or
-                            voice.get('sessionId') == sid and voice.get('status') not in {None, 'idle', 'ended', 'error', 'disconnected'})
-                    self.service.runtime.promote_generation(target, protected=protected)
-                else:
-                    await self.service.replace_runtime(candidate)
-                tier = marker.get('updateTier') if target else None
-                current_items = self.service.state['updates'].get('items', [])
-                items = adopted_items(current_items, partial) if partial else (
-                    [{**row, **({'status':'current','current':row['latest']} if row.get('status')=='update' and row.get('id')!='application' and row.get('kind')!='smart tool' and (not tier or row.get('updateTier') == tier) else {})} for row in current_items])
-                if partial:
-                    from .update_partial import adopted_inventory
-                    self.inventory = adopted_inventory(self.inventory, partial)
-                    write_private(self.directory / 'inventory.json', json.dumps(self.inventory), owned_root=self.home)
-                sequence = self.service.state['updates'].get('sequence')
-                if sequence:
-                    from .update_sequence import summary
-                    tier_summary = summary([row for row in items if row.get('updateTier') == tier])
-                    sequence = {**sequence}
-                    if tier == 'included':
-                        # Promotion can qualify a profile whose included sources
-                        # were absent from the old generation's inventory. Check
-                        # the new closure before moving on to optional sources.
-                        sequence.update(nextStage='included', included=tier_summary)
-                    elif any(row.get('kind')=='smart tool' and row.get('status')=='update' for row in items):
-                        sequence.update(nextStage='other', other=tier_summary)
-                    else:
-                        sequence.update(stage='complete', install=False, other=tier_summary)
-                # The selection is new, and its proof is not read yet: the held
-                # proof is the one of the generation before. Until the read
-                # below ends, the page gets no result from an earlier component
-                # failure record (update_health.publish).
-                self._update_proof_unread = True
-                await self.publish(phase='installed',release=target,pendingRelease=None,items=items,error=None,
-                    componentResults=public_results(partial, adopted=True),
-                    includedCanProceed=False,
-                    **({'sequence': sequence} if sequence else {}),
-                    available=sum(row.get('status')=='update' for row in items),installedAt=time.time(),detail='Update ready for new work. Active conversations adopt it after their current work finishes.')
-                unsettled = True  # The page has the new selection now.
-                self.diagnostics.clear_failure()
-                self.diagnostics.record('ecosystem-activation','succeeded')
-                from .update_health import refresh as refresh_health
-                await refresh_health(self)
-                self._update_proof_unread = False  # This switch's own read ended, with or without a proof.
-                await self.publish()  # Publish settled attention, not just the preceding installed status.
-                unsettled = False
-                management = getattr(self.service, 'management', None)
-                if management is not None:
-                    # Provider implementation changes refresh only their shared
-                    # catalog. Unrelated graph updates retain the same entries;
-                    # discovery neither blocks adoption nor starts chat workers.
-                    refresh_catalog = getattr(management, 'refresh_service_catalog', None)
-                    if callable(refresh_catalog):
-                        management.background(refresh_catalog())
-                self.inventory=[]
-                if self.cleanup_task is None or self.cleanup_task.done():
-                    self.cleanup_task = asyncio.create_task(self.retire_storage())
-                # The release is live and the replacement runtime installed.
-                # A stale inventory is recoverable; it must not rewrite this
-                # successful activation as an installation failure.
-                try:
-                    write_private(self.directory/'inventory.json','[]')
-                except OSError:
-                    pass
-            except asyncio.CancelledError:
-                self._update_proof_unread = False  # The mark ends with the switch.
-                await self.service.discard_runtime(candidate)
-                raise
-            except Exception as error:
-                self._update_proof_unread = False  # The mark ends with the switch.
-                await self.service.discard_runtime(candidate)
-                from .update_diagnostics import exception_facts
-                self.diagnostics.record('ecosystem-activation','failed',**exception_facts(error))
-                await self.publish(phase='error',error='Could not activate the ecosystem update; review its diagnostic receipt before retrying.')
-                unsettled = False  # The page has this switch's own failure now.
-            finally:
-                if unsettled:
-                    # The switch ends, and the page has its selection without its
-                    # last publication: it was cancelled in its own read, in the
-                    # publication after that read, or in the publication of its
-                    # own failure. The page can then hold "Checking components"
-                    # with nothing that checks. Nothing can be published for
-                    # sure in a task that ends this way. So the switch asks the
-                    # update owner for the read: the owner's next pass that no
-                    # hold stops reads and publishes (tick), as after a settings
-                    # change. The owner is woken for it.
-                    self._update_health_initial = True
-                    self.wakeup.set()
+            from .consumer_runtime import PREBUILT_UNAVAILABLE
+            from .update_sequence import hold_prebuilt_updates
+            hold_prebuilt_updates(self.inventory)
+            write_private(self.directory/'inventory.json', json.dumps(self.inventory))
+            public = group_sources(self.inventory)
+            await self.publish(phase='checked', detail=PREBUILT_UNAVAILABLE,
+                items=public+[state.get('application', {})],
+                available=sum(row.get('status') == 'update' and row.get('kind') == 'smart tool'
+                              for row in public))
+            return
 
     async def installSmartTools(self):
         from .smart_tool_update_batch import stage
@@ -2246,12 +1616,6 @@ class UpdateManager:
             if self.check_due() and not waiting(state):
                 await self.check(fresh=True, automatic=True)
             await self.app()
-            return
-        if state.get('pendingRelease'):
-            from .update_health import pending_preparation
-            if pending_preparation(self.diagnostics.state):return
-            if self._activation_held(state['pendingRelease']):return
-            await self.activate()
             return
         if state.get('initialPreparation') and state.get('sequence', {}).get('stage') == 'complete':
             await self.publish(initialPreparation=False)

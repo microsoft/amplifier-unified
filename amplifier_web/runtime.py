@@ -687,27 +687,16 @@ class RuntimeManager:
         if self.command:
             return list(self.command)
         worker = Path(__file__).with_name("runtime_worker.py")
-        # The packaged manifest is copied to a writable cache: installed package
-        # directories may be read-only and uv creates its lock and .venv there.
-        from .updates import active_release
-        from .runtime_environment import prepare_project, receipt_directory
         home = Path(home or self.home or os.environ.get("AMPLIFIER_WEB_HOME", Path.home() / ".amplifier-unified"))
-        generation = active_release(home).get("current") if release is _CURRENT_GENERATION else release
+        generation = None if release is _CURRENT_GENERATION else release
         if packaged is _CURRENT_GENERATION:
-            # Fresh probes follow the installed channel package. An explicitly
-            # selected component generation keeps its qualified interpreter.
-            packaged = (self._consumer_runtime(generation, home=home)
-                        if release is _CURRENT_GENERATION or not generation else None)
+            packaged = self._consumer_runtime(generation, home=home)
         if packaged is not None:
             # The worker script is delivered with this host; its dependencies
             # and declared module sources come from the selected private Python,
             # never shadowed by ambient user site-packages.
             return [str(packaged.python), '-B', '-s', str(worker)]
-        from .host_dependencies import require_uv
-        uv = require_uv()
-        cache = prepare_project(home, generation)
-        recorded = (receipt_directory(home, generation) / 'runtime.lock').exists()
-        return [uv, "run", *(["--locked"] if recorded else []), *(["--no-sync"] if (receipt_directory(home, generation) / "runtime-project.json").exists() else []), "--project", str(cache), "--python", "3.13", "python", str(worker)]
+        return [sys.executable, '-B', str(worker)]
 
     @staticmethod
     def project_path(command):
@@ -897,34 +886,11 @@ class RuntimeManager:
                     # it never borrows the older component generation's receipt.
                     generation = source_generation = None
                 reservation = acquire(home, generation, os.getpid())
-                if not self.command and packaged_runtime is None and not pending(suspended):
-                    from .runtime_profiles import ensure
+                if (not self.command and packaged_runtime is None and not pending(suspended)
+                        and os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+                        and os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')):
                     from .consumer_runtime import PrebuiltRuntimeUnavailable
-                    bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
-                    checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
-                    # _consumer_runtime above already verified this selection.
-                    # Complete older ZIPs share the no-online-preparation rule;
-                    # only their selection/inventory policy remains distinct.
-                    prebuilt = bool(bundle and checksum)
-                    setup_started = time.monotonic()
-                    async def preparation_progress(detail):
-                        preparation["detail"] = detail
-                        await emit("runtime.status", {"sessionId": sid, "status": "starting",
-                            "phase": "runtime-setup", "detail": detail,
-                            "elapsedSeconds": int(time.monotonic() - setup_started),
-                            "preparationProgress": True})
-                    preparation["task"] = asyncio.create_task(ensure(home, generation, session,
-                        progress=preparation_progress, **({'allow_prepare': False} if prebuilt else {})))
-                    try:
-                        source_generation = await asyncio.wait_for(preparation["task"], self.preparation_timeout)
-                    except PrebuiltRuntimeUnavailable as exc:
-                        raise RuntimeStartupError(str(exc)) from None
-                    except TimeoutError as exc:
-                        raise RuntimeStartupError(f"Runtime qualification exceeded {self.preparation_timeout:g} seconds; no input was sent.") from exc
-                    except asyncio.CancelledError:
-                        if not preparation["stopped"]:
-                            raise
-                        raise RuntimeStartupError("Runtime preparation was stopped before input admission.") from None
+                    raise RuntimeStartupError(str(PrebuiltRuntimeUnavailable()))
                 if preparation["stopped"]:
                     raise RuntimeStartupError("Runtime preparation was stopped before worker spawn.")
                 source_reservation = acquire(home, source_generation, os.getpid())

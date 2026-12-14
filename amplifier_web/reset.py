@@ -253,18 +253,6 @@ def anonymous_retry_environment(argv, env, stdout=b"", stderr=b""):
     github = "github.com/" in " ".join(args).lower() or b"github.com" in details.lower()
     read = executable == "git" and any(arg in {"ls-remote", "fetch", "clone"} for arg in args[1:]) and not any(arg in {"push", "send-pack"} for arg in args[1:])
     install = executable in {"uv", "uv.exe"} and any(arg in {"install", "sync", "lock"} for arg in args[1:])
-    # The no-model preparation child emits only a boolean classification, not
-    # exception text. It may wrap Foundation's Git/uv error several times.
-    probe = any(Path(arg).name == "update_probe.py" for arg in args[1:])
-    if probe:
-        for line in details.splitlines():
-            if line.startswith(b"AMPLIFIER_UPDATE_PROBE="):
-                try:
-                    facts = json.loads(line.split(b"=", 1)[1])
-                    if facts.get("repositoryAccessFailure") is True:
-                        return repository_environment(current, anonymous=True)
-                except (ValueError, AttributeError):
-                    pass
     if github and (read or install) and repository_auth_failure(details):
         return repository_environment(current, anonymous=True)
     return None

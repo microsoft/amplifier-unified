@@ -947,29 +947,12 @@ async def refresh(manager):
                                            allow_additions=True)
         if not evidence:
             evidence = await asyncio.to_thread(setup_evidence, manager)
-    from .update_partial import retained_after_check
     from .update_sequence import StaleAppSelection, verify_app_selection
     def retry_action():
         try:
             rows = getattr(manager, 'inventory', [])
             verify_app_selection(manager, rows)
-            available = retained_after_check(manager, rows, retry_retained=False)
-            diagnostics = manager.diagnostics.state
-            batch = diagnostics.get('componentPreparation', diagnostics.get('batch', {}))
-            failure = batch.get('failure') or diagnostics.get('lastFailure') or {}
-            hold = None
-            if (batch.get('kind') == 'ecosystem' and batch.get('attemptId')
-                    and failure.get('attemptId') == batch['attemptId']
-                    and failure.get('kind') == 'ecosystem' and failure.get('status') == 'failed'
-                    and batch.get('retry')
-                    and any(row.get('status') == 'update' and row.get('eligible')
-                            and row.get('kind') != 'smart tool' for row in rows)
-                    and retry_decision(batch, preparation_key(manager, rows)) == 'changed-inputs'
-                    and not environment_repaired(manager, batch)):
-                import copy
-                hold = (rows, manager.service.state['updates'].get('lastAttempt'),
-                        batch['attemptId'], dict(batch['retry']), copy.deepcopy(failure))
-            return available, hold
+            return False, None
         except StaleAppSelection:
             if evidence.get('setupRecord') or evidence.get('packagedRuntime'):
                 # Installed inventory does not prove a changed desired
