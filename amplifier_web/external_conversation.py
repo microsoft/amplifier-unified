@@ -513,7 +513,12 @@ class ExternalConversations:
         canvas = getattr(self.service, 'external_canvas', None)
         if canvas is None:
             return ()
-        return (('externalCanvas', lambda: canvas.descriptor(sid, identity)),)
+
+        async def descriptor():
+            await canvas.ensure_loopback()
+            return canvas.descriptor(sid, identity)
+
+        return (('externalCanvas', descriptor),)
 
     async def _binding(self, sid, identity, value):
         async with self.service.lock:

@@ -18,6 +18,7 @@ import pytest
 
 from amplifier_web.acp_participant import ACPParticipant
 from amplifier_web.deployment import validate_server
+import amplifier_web.external_canvas as external_canvas_mod
 from amplifier_web.external_canvas import PATH, REQUEST_LIMIT, SERVER_NAME, _origin, _uses_local_tls
 from amplifier_web.server import create_app
 from amplifier_web.tls import setup_local_ca, ssl_context
@@ -410,10 +411,12 @@ async def test_auth_cross_session_isolation_revocation_and_bounds(https_host):
     )
     sid_a, sid_b = session_a['id'], other['result']['sessionId']
 
-    desc_a = service.external_canvas.descriptor(sid_a, 'alpha')
-    loopback_origin = service.external_canvas.loopback_origin
+    assert service.external_canvas.loopback_origin is None
+    loopback_origin = await service.external_canvas.ensure_loopback()
     assert loopback_origin is not None
+    assert service.external_canvas.loopback_origin == loopback_origin
     assert loopback_origin.startswith('http://127.0.0.1:')
+    desc_a = service.external_canvas.descriptor(sid_a, 'alpha')
     assert desc_a['url'] == loopback_origin + PATH
     assert desc_a['url'] != f'https://127.0.0.1:{server.port}{PATH}'
     headers_a = {row['name']: row['value'] for row in desc_a['headers']}
@@ -528,6 +531,25 @@ async def test_shared_room_peer_receives_both_room_context_and_canvas_and_plain_
     async def noop(*_args):
         return {'outcome': {'outcome': 'cancelled'}}
 
+    # Plain ACP peer (without HTTP MCP capability) must never mint a credential or bind loopback
+    from test_acp_participant import peer as plain_peer
+    plain_binding = {}
+
+    async def save_plain(value):
+        plain_binding.update(value)
+
+    def forbidden():
+        pytest.fail('A peer without HTTP MCP support must not mint a canvas credential')
+
+    assert service.external_canvas.loopback_origin is None
+    plain = ACPParticipant(plain_peer(tmp_path), str(tmp_path), update=noop, permission=noop)
+    try:
+        await plain.connect(plain_binding, save_plain, mcp_providers=[('externalCanvas', forbidden)])
+        assert plain_binding['capabilities']['externalCanvas'] is False
+    finally:
+        await plain.close()
+    assert service.external_canvas.loopback_origin is None
+
     peer = ACPParticipant(selected, str(tmp_path), update=noop, permission=noop)
     try:
         await peer.connect(
@@ -547,30 +569,23 @@ async def test_shared_room_peer_receives_both_room_context_and_canvas_and_plain_
     assert service.external_canvas.loopback_origin is not None
     assert new_mcp['servers'][1]['url'] == service.external_canvas.loopback_origin + PATH
 
-    # Plain ACP peer (without HTTP MCP capability) must never mint a credential
-    from test_acp_participant import peer as plain_peer
-    plain_binding = {}
-
-    async def save_plain(value):
-        plain_binding.update(value)
-
-    def forbidden():
-        pytest.fail('A peer without HTTP MCP support must not mint a canvas credential')
-
-    plain = ACPParticipant(plain_peer(tmp_path), str(tmp_path), update=noop, permission=noop)
-    try:
-        await plain.connect(plain_binding, save_plain, mcp_providers=[('externalCanvas', forbidden)])
-        assert plain_binding['capabilities']['externalCanvas'] is False
-    finally:
-        await plain.close()
-
 
 async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_clean_shutdown(
     tmp_path, aiohttp_server, unused_tcp_port, monkeypatch,
 ):
     monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+    bind_calls = 0
+    real_bind = external_canvas_mod._bind_loopback_socket
+
+    def counted_bind(cfg):
+        nonlocal bind_calls
+        bind_calls += 1
+        return real_bind(cfg)
+
+    monkeypatch.setattr(external_canvas_mod, '_bind_loopback_socket', counted_bind)
     config = setup_local_ca(tmp_path, validate_server({
         'port': unused_tcp_port,
+        'mcp_sandbox': False,
         'public_origins': [
             f'https://localhost:{unused_tcp_port}',
             f'https://127.0.0.1:{unused_tcp_port}',
@@ -582,6 +597,10 @@ async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_cl
     )
     server = await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
     service = app['service']
+    # Server startup must NOT eagerly bind a loopback HTTP socket before any external ACP peer connects.
+    assert bind_calls == 0
+    assert service.external_canvas.loopback_origin is None
+
     # Deliberately omit any CA path argument — simulates a real external ACP agent without Amplifier's local CA.
     service.server_config['externalAgents'] = [{
         'id': 'local-https-peer',
@@ -596,23 +615,10 @@ async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_cl
     )
     sid = receipt['result']['sessionId']
     session = service._session(sid)
+    assert bind_calls == 0
+    assert service.external_canvas.loopback_origin is None
 
-    loopback_origin = service.external_canvas.loopback_origin
-    assert loopback_origin is not None
-    parsed = urlsplit(loopback_origin)
-    assert parsed.scheme == 'http'
-    assert parsed.hostname == '127.0.0.1'
-    assert parsed.port is not None and parsed.port != unused_tcp_port
-
-    # Direct MCP initialize + tools/list + tools/call over loopback HTTP
-    async with mcp_client(service, sid, 'local-https-peer') as (client, initialized, descriptor):
-        assert descriptor['url'] == loopback_origin + PATH
-        assert initialized.server_info.name == 'Amplifier canvas'
-        assert [tool.name for tool in (await client.list_tools()).tools] == EXPECTED_TOOLS
-        shown = await call_tool(client, 'canvas_show', kind='markdown', title='Loopback check', content='# OK')
-        assert not shown.get('isError')
-
-    # Full end-to-end ACP conversation turn succeeds with zero SSL_CERT_FILE / CA trust setup
+    # Full end-to-end ACP conversation turn lazily binds loopback HTTP and succeeds with zero SSL_CERT_FILE setup
     send_receipt = await service.dispatch(
         'conversation.send',
         {'sessionId': sid, 'text': 'Render Canvas over local HTTPS host'},
@@ -620,6 +626,14 @@ async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_cl
     )
     assert send_receipt['accepted'] and send_receipt['delivery'] == 'sending'
     await until(lambda: sid not in service.external_conversations.turns)
+
+    assert bind_calls == 1
+    loopback_origin = service.external_canvas.loopback_origin
+    assert loopback_origin is not None
+    parsed = urlsplit(loopback_origin)
+    assert parsed.scheme == 'http'
+    assert parsed.hostname == '127.0.0.1'
+    assert parsed.port is not None and parsed.port != unused_tcp_port
 
     assert session['externalAgent']['capabilities']['externalCanvas'] is True
     assert session['messages'][-1]['text'].startswith('Canvas ready: ')
@@ -640,9 +654,65 @@ async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_cl
     assert called['showId'] in artifacts
     assert called['appId'] in artifacts
 
+    # Direct MCP initialize + tools/list + tools/call over the lazily started loopback HTTP listener
+    async with mcp_client(service, sid, 'local-https-peer') as (client, initialized, descriptor):
+        assert descriptor['url'] == loopback_origin + PATH
+        assert initialized.server_info.name == 'Amplifier canvas'
+        assert [tool.name for tool in (await client.list_tools()).tools] == EXPECTED_TOOLS
+        shown = await call_tool(client, 'canvas_show', kind='markdown', title='Loopback check', content='# OK')
+        assert not shown.get('isError')
+
+    # Subsequent ensure_loopback calls reuse the single listener without rebinding
+    assert await service.external_canvas.ensure_loopback() == loopback_origin
+    assert bind_calls == 1
+
     # Clean shutdown closes the ephemeral loopback listener and leaves no open port
     await server.close()
     assert service.external_canvas.loopback_origin is None
+    with pytest.raises(OSError):
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+            pass
+
+
+async def test_https_local_ca_ensure_loopback_is_lazy_and_idempotent_under_concurrency(
+    tmp_path, aiohttp_server, unused_tcp_port, monkeypatch,
+):
+    bind_calls = 0
+    real_bind = external_canvas_mod._bind_loopback_socket
+
+    def counted_bind(cfg):
+        nonlocal bind_calls
+        bind_calls += 1
+        return real_bind(cfg)
+
+    monkeypatch.setattr(external_canvas_mod, '_bind_loopback_socket', counted_bind)
+    config = setup_local_ca(tmp_path, validate_server({
+        'port': unused_tcp_port,
+        'mcp_sandbox': False,
+        'public_origins': [f'https://127.0.0.1:{unused_tcp_port}'],
+    }))
+    app = await create_app(
+        tmp_path, workspace=tmp_path, runtime=Runtime(), server_config=config,
+        voice=False, background_work=False, background_updates=False, preload_providers=False,
+    )
+    server = await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
+    service = app['service']
+    assert bind_calls == 0
+    assert service.external_canvas.loopback_origin is None
+
+    results = await asyncio.gather(
+        service.external_canvas.ensure_loopback(),
+        service.external_canvas.ensure_loopback(),
+        service.external_canvas.ensure_loopback(),
+    )
+    assert bind_calls == 1
+    assert len(set(results)) == 1
+    assert results[0] is not None and results[0].startswith('http://127.0.0.1:')
+    parsed = urlsplit(results[0])
+
+    await server.close()
+    assert service.external_canvas.loopback_origin is None
+    assert await service.external_canvas.ensure_loopback() is None
     with pytest.raises(OSError):
         with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
             pass
@@ -685,6 +755,8 @@ async def test_https_public_origin_with_custom_cert_uses_public_origin_without_l
     )
     sid = receipt['result']['sessionId']
 
+    assert service.external_canvas.loopback_origin is None
+    assert await service.external_canvas.ensure_loopback() is None
     assert service.external_canvas.loopback_origin is None
     descriptor = service.external_canvas.descriptor(sid, 'public-peer')
     assert descriptor is not None
