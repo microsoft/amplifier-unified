@@ -700,8 +700,9 @@ class RuntimeManager:
                         if release is _CURRENT_GENERATION or not generation else None)
         if packaged is not None:
             # The worker script is delivered with this host; its dependencies
-            # and declared module sources come from the selected private Python.
-            return [str(packaged.python), '-B', str(worker)]
+            # and declared module sources come from the selected private Python,
+            # never shadowed by ambient user site-packages.
+            return [str(packaged.python), '-B', '-s', str(worker)]
         from .host_dependencies import require_uv
         uv = require_uv()
         cache = prepare_project(home, generation)

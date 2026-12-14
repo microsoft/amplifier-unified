@@ -183,6 +183,17 @@ def failure_details(error, error_type=None):
         kind = 'AmbiguousBundleReferenceError'
         category, summary = 'bundle_configuration', 'The bundle ID casing matches more than one registration.'
         guidance = 'Choose an exact registered bundle ID. No bundle was selected and this attempt did not send your message.'
+    elif kind == 'SourceResolutionDenied' or 'sourceresolutiondenied:' in text:
+        kind = 'SourceResolutionDenied'
+        category = 'bundle_configuration'
+        match = re.search(r"module '([a-z0-9_.:-]{1,128})'", text)
+        subject = f"Module '{match.group(1)}'" if match else 'A required module'
+        if 'extension content cannot activate an executable package' in text:
+            summary = f"{subject} comes from extension content and cannot run as an executable module in this installed runtime."
+            guidance = 'Disable this module in overrides, use a content-only behavior, or install a runtime release that includes its package. Your history and saved message are kept; this attempt did not send it.'
+        else:
+            summary = f"{subject} uses a source that is not included in this installed runtime."
+            guidance = 'Check any custom module source override in settings (such as sources.modules or overrides) or install a runtime release that includes this module. Your history and saved message are kept; this attempt did not send it.'
     elif kind == 'BundleNotFoundError' or 'bundlenotfounderror:' in text:
         kind = 'BundleNotFoundError'
         category, summary = 'bundle_configuration', 'The selected bundle ID could not be resolved.'

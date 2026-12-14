@@ -435,7 +435,9 @@ _STARTUP_ERROR_CLASSES = tuple((kind, kind.__name__) for kind in (
     TimeoutError, asyncio.CancelledError, subprocess.TimeoutExpired,
     subprocess.CalledProcessError, UnicodeError, UnicodeDecodeError, UnicodeEncodeError,
 ))
-_STARTUP_CLASS_LABELS = frozenset(label for _, label in _STARTUP_ERROR_CLASSES) | {'ModuleActivationError', 'other'}
+_STARTUP_CLASS_LABELS = frozenset(label for _, label in _STARTUP_ERROR_CLASSES) | {
+    'ModuleActivationError', 'SourceResolutionDenied', 'other'
+}
 
 
 def validate_startup_failure_facts(value):
@@ -483,12 +485,18 @@ def _collect_startup_exception_facts(error):
     """
     module = sys.modules.get('amplifier_foundation.modules.activator')
     activation = vars(module).get('ModuleActivationError') if type(module) is types.ModuleType else None
+    policy_module = sys.modules.get('amplifier_foundation.sources.policy')
+    source_denied = vars(policy_module).get('SourceResolutionDenied') if type(policy_module) is types.ModuleType else None
     rows, seen = [], set()
     while isinstance(error, BaseException) and id(error) not in seen and len(rows) < 4:
         seen.add(id(error))
         kind = type(error)
         label = next((label for known, label in _STARTUP_ERROR_CLASSES if kind is known), 'other')
-        row = {'class': 'ModuleActivationError' if kind is activation else label}
+        if kind is activation:
+            label = 'ModuleActivationError'
+        elif kind is source_denied:
+            label = 'SourceResolutionDenied'
+        row = {'class': label}
         if label != 'other' and isinstance(error, OSError):
             for key in ('errno', 'winerror'):
                 try:
