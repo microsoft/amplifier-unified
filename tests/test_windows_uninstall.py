@@ -805,6 +805,87 @@ def test_the_journal_and_the_running_program_are_not_deleted_by_the_data_step(de
     assert (root / plan.JOURNAL).is_file() and not any((root / name).exists() for name in RUNNING)
 
 
+PACKAGED_PROGRAM = plan.PACKAGED_FILES + (
+    "upgrade-" + "a" * 32 + ".log", "upgrade-" + "a" * 32 + "-previous.json",
+    "upgrade-" + "a" * 32 + "-child-1.stderr.txt",
+    "upgrade-" + "a" * 32 + "-child-2.stdout.txt",
+    "upgrade-" + "a" * 32 + "-child-3.failure.json")
+
+
+@pytest.fixture
+def packaged_deleter(deleter):
+    root = deleter.root
+    record = json.loads((root / plan.COMPLETE).read_text())
+    (root / plan.COMPLETE).write_text(json.dumps({**record, "packaged": True}))
+    for name in PACKAGED_PROGRAM:
+        (root / name).write_text("program")
+    for name in plan.PACKAGED_RUNNING:
+        (root / name).mkdir()
+        (root / name / "python.exe").write_text("MZ")
+    (root / "mine.txt").write_text("not Amplifier's")
+    return deleter
+
+
+@pytest.mark.parametrize("step", ["clear", "program"])
+def test_packaged_program_steps_delete_their_files_but_not_the_running_program(packaged_deleter, step):
+    state, root = packaged_deleter.state, packaged_deleter.root
+    owned = Disk(root, state)
+    (root / plan.JOURNAL).write_text("{}")
+    if step == "clear":
+        assert plan._clear(owned, PACKAGED_PROGRAM, 0, None, packaged=True) == []
+    else:
+        assert plan.remove_program(owned, packaged=True) == []
+    assert set(PACKAGED_PROGRAM) <= set(deletes(state))
+    assert all(not (root / name).exists() for name in PACKAGED_PROGRAM)
+    assert all((root / name / "python.exe").is_file() for name in plan.PACKAGED_RUNNING)
+    assert (root / "mine.txt").read_text() == "not Amplifier's"
+
+
+def test_packaged_uninstall_deletes_packaged_files_and_preserves_foreign_files(packaged_deleter):
+    state, root = packaged_deleter.state, packaged_deleter.root
+    state["choices"] = ["yes", "yes"]
+    result = packaged_deleter.run()
+    assert result["afterExit"] and result["programLeft"] == [] and result["kept"] == ["mine.txt"]
+    assert set(PACKAGED_PROGRAM + plan.PACKAGED_RUNNING) <= set(deletes(state))
+    assert packaged_deleter.journal()["packaged"] is True
+    assert {path.name for path in root.iterdir()} == kept_names(packaged_deleter) | {"mine.txt"}
+    assert (root / "mine.txt").read_text() == "not Amplifier's"
+
+
+def test_non_packaged_uninstall_leaves_packaged_names_as_foreign(packaged_deleter):
+    state, root = packaged_deleter.state, packaged_deleter.root
+    (root / plan.COMPLETE).write_text(SETUP[plan.COMPLETE])
+    state["choices"] = ["yes", "yes"]
+    result = packaged_deleter.run()
+    foreign = set(PACKAGED_PROGRAM + plan.PACKAGED_RUNNING) | {"mine.txt"}
+    assert result["afterExit"] and result["programLeft"] == [] and set(result["kept"]) == foreign
+    assert not foreign.intersection(deletes(state))
+    assert {path.name for path in root.iterdir()} == kept_names(packaged_deleter) | foreign
+    assert all((root / name).read_text() == "program" for name in PACKAGED_PROGRAM)
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+@pytest.mark.parametrize("name", [
+    "mine.txt", "host.zip.bak", "Host.zip", "upgrade-" + "A" * 32 + ".log",
+    "upgrade-" + "a" * 31 + ".log", "upgrade-" + "a" * 32 + "-child-1.stderr.txt.bak",
+    plan.JOURNAL, *plan.PACKAGED_RUNNING])
+def test_clear_refuses_foreign_files_journal_and_running_program_even_when_packaged(deleter, packaged, name):
+    owned = Disk(deleter.root, deleter.state)
+    before = snapshot(deleter.root)
+    with pytest.raises(ValueError, match="Not an entry that uninstall deletes in this step"):
+        plan._clear(owned, ["install.log", name], 0, None, packaged=packaged)
+    assert snapshot(deleter.root) == before and not deletes(deleter.state)
+
+
+@pytest.mark.parametrize("name", PACKAGED_PROGRAM)
+def test_clear_refuses_packaged_files_without_a_packaged_installation(deleter, name):
+    owned = Disk(deleter.root, deleter.state)
+    for options in ({}, {"packaged": False}):
+        with pytest.raises(ValueError, match="Not an entry that uninstall deletes in this step"):
+            plan._clear(owned, [name], 0, None, **options)
+    assert not deletes(deleter.state)
+
+
 def test_emptied_folder_that_windows_keeps_is_not_data_and_a_program_file_in_use_does_not_stop(deleter):
     state, root = deleter.state, deleter.root
     # The launcher's start program keeps `workspace` as its current folder; another program uses a cache file.

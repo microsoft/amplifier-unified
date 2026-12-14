@@ -324,12 +324,13 @@ class Held(OSError):
         self.names = list(names)
 
 
-def _clear(owned, names, deadline, wait, short=False):
+def _clear(owned, names, deadline, wait, short=False, packaged=False):
     """Delete these entries in their order. Returns those that still hold something.
 
     Every deletion of this module goes through here. Until `deadline` a
     closing program gets time to release its files. `short` as in `sort`:
     without it this refuses a folder "s", like every foreign name.
+    `packaged` admits the packaged installation's program files, as in `sort`.
 
     An entry whose name now differs from a wanted name only by case is the
     same entry to Windows and to setup. A program renamed it after the check.
@@ -338,7 +339,7 @@ def _clear(owned, names, deadline, wait, short=False):
     completion record is never deleted past such an entry, and the data is
     never reported as deleted.
     """
-    names, groups = list(names), sort(names, short)
+    names, groups = list(names), sort(names, short, packaged)
     # Never the journal, never a foreign name, never the running program.
     if JOURNAL in names or groups["foreign"] or groups["running"]:
         raise ValueError("Not an entry that uninstall deletes in this step.")
@@ -392,7 +393,7 @@ def remove_program(owned, *, last=False, wait=time.sleep, short=False, packaged=
     """
     from . import windows_consumer_shell as shell
     names = sort(owned.names(), short, packaged)["last" if last else "program"]
-    return _clear(owned, names, time.monotonic() + shell.SETTLE_SECONDS, wait, short)
+    return _clear(owned, names, time.monotonic() + shell.SETTLE_SECONDS, wait, short, packaged)
 
 
 def last_names(owned=None, short=False, packaged=False):
