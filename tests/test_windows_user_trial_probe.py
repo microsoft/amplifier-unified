@@ -2823,7 +2823,7 @@ def test_foreground_cli_actual_startup_wrapper_uses_real_settings_action_and_no_
         else:
             assert immediate(coroutine) is app
             assert calls[0] == ("create", (tmp_path / "app",),
-                {"workspace": "synthetic", "server_config": {}, "preload_providers": False})
+                {"workspace": "synthetic", "server_config": {"mcp_sandbox": {"mode": "off"}}, "preload_providers": False})
             assert calls[1] == ("settings.update",
                 {"patch": {"updates": {"autoCheck": False, "autoInstall": False}}},
                 {"origin": "user", "include_state": False})

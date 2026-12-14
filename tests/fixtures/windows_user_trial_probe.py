@@ -1384,7 +1384,8 @@ async def journey(root, wheel, report, guard, phase):
         guard.port = reservation.getsockname()[1]
         reservation.listen(32)
         reservation.setblocking(False)
-        config = load_server_config(home, overrides={"port": guard.port, "bind": ["127.0.0.1"]})
+        config = load_server_config(
+            home, overrides={"port": guard.port, "bind": ["127.0.0.1"], "mcp_sandbox": False})
         config = tls.setup_local_ca(home, config)
         app = await server.create_app(home, workspace=workspace, runtime=runtime, voice=False,
             background_updates=False, background_work=False, preload_providers=False, server_config=config)
@@ -2051,6 +2052,8 @@ def cli_application(root, checks, observation=None, guard=None):
         if observation is not None:
             observation["step"] = "app_create"
         assert "runtime" not in kwargs and "preload_providers" not in kwargs
+        if isinstance(kwargs.get("server_config"), dict):
+            kwargs = {**kwargs, "server_config": {**kwargs["server_config"], "mcp_sandbox": {"mode": "off"}}}
         app = await original(*args, **kwargs, preload_providers=False)
         assert type(app["service"].runtime) is RuntimeManager
         checks["defaultRuntime"] = "PASS"

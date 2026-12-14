@@ -90,6 +90,8 @@ def _inspect(service, canvas, row):
         return state('saved_version', 'Saved version, read only. Select Latest for live features; previous calls will not be replayed.')
     if not binding:
         return state('binding_unavailable', 'The saved tool connection details are unavailable. Its document is retained; open a new tool view to review a connection.')
+    if binding.get('author') == 'agent':
+        return {**state('ready', 'Interactive app ready', False), 'author': 'agent', 'source': 'available'}
     server = next((row for row in service.state['smartTools']['servers'] if row['id'] == binding['serverId']), None)
     if not server or configuration_key(server) != binding['configuration']:
         return state('configuration_changed', 'This server configuration changed. The saved document is retained; review the connection in Settings and open a new tool view.')
