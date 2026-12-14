@@ -251,19 +251,12 @@ def _bind_auto_sockets(binds: list[str], app_port: int, preferred_port: int | No
     candidates: list[int] = []
     if preferred_port is not None:
         candidates.append(preferred_port)
-    elif os.name == "nt":
-        from . import windows_ports
-        try:
-            picked = windows_ports.select()
-            if picked != app_port:
-                candidates.append(picked)
-        except Exception:
-            pass
     else:
         nxt = app_port + 1 if app_port < 65535 else 8942
         if nxt != app_port:
             candidates.append(nxt)
-    # Try preferred port(s) first, then OS-assigned ephemeral port so startup never fails.
+    # Try preferred port(s) first, then OS-assigned ephemeral port so startup never fails
+    # and Windows never spawns netsh/64-port probes for a per-boot ephemeral listener.
     last_error: BaseException | None = None
     for candidate in candidates:
         stack = ExitStack()

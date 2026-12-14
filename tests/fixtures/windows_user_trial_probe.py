@@ -1384,7 +1384,8 @@ async def journey(root, wheel, report, guard, phase):
         guard.port = reservation.getsockname()[1]
         reservation.listen(32)
         reservation.setblocking(False)
-        config = load_server_config(home, overrides={"port": guard.port, "bind": ["127.0.0.1"]})
+        config = load_server_config(
+            home, overrides={"port": guard.port, "bind": ["127.0.0.1"], "mcp_sandbox": False})
         config = tls.setup_local_ca(home, config)
         app = await server.create_app(home, workspace=workspace, runtime=runtime, voice=False,
             background_updates=False, background_work=False, preload_providers=False, server_config=config)
