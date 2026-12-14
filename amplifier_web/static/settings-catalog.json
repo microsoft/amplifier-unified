@@ -1282,6 +1282,39 @@
             }
           ],
           "parent": "computers"
+        },
+        {
+          "id": "remote-sign-in",
+          "title": "Sign-in from other devices",
+          "scope": "Browsers on other devices",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "password",
+            "remote sign-in",
+            "another device",
+            "browser sign-in",
+            "LAN",
+            "Tailnet"
+          ],
+          "sections": [
+            {
+              "title": "Sign-in from other devices",
+              "controls": [
+                {
+                  "id": "sign-in-password",
+                  "label": "Set or change the password",
+                  "keywords": [
+                    "password",
+                    "remote sign-in",
+                    "other devices"
+                  ],
+                  "readActions": [],
+                  "writeActions": []
+                }
+              ]
+            }
+          ]
         }
       ]
     },
