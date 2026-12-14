@@ -326,7 +326,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
         if stop:
             # This is the same normal owned Stop as the product command. It
             # waits for the exact process; it never uses Task.Stop or a kill.
-            await asyncio.to_thread(service.command, "stop", home)
+            await asyncio.to_thread(service.command, "stop", home, timeout=180)
             _stopped(root, home=home)
             return {"ok": True, "stopped": True, "started": False, "running": False,
                     "ready": False, "stopPreserved": True}

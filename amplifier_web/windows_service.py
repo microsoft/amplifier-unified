@@ -716,7 +716,7 @@ def _stop(value, spec, *, timeout=60, expected=None):
         time.sleep(0.1)
 
 
-def command(name: str, data_dir=None):
+def command(name: str, data_dir=None, *, timeout=60):
     if name not in {"start", "stop", "restart", "status", "logs"}:
         raise ValueError(f"Unknown service command: {name}")
     if data_dir is None:
@@ -739,7 +739,7 @@ def command(name: str, data_dir=None):
     if spec is None:
         raise WindowsServiceError("Amplifier's owner-logon task is not installed.")
     if name in {"stop", "restart"}:
-        value = _stop(value, spec)
+        value = _stop(value, spec, timeout=timeout)
     if name in {"start", "restart"}:
         _scheduler("start", spec.sid, previous=value["xml"])
 

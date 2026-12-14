@@ -578,6 +578,8 @@ def request_stop(spec, *, timeout=60, expected=None, recovery=False):
             if current and current["run"] != record["run"]:
                 raise RuntimeError("Task runtime changed while stopping; reconcile before retrying.")
             if time.monotonic() >= deadline:
+                if actual["exited"]():
+                    break
                 raise RuntimeError("Task did not finish normal shutdown; custody retained, no force-stop attempted.")
             time.sleep(0.1)
 

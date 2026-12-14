@@ -1830,7 +1830,9 @@ async def test_stopped_preparation_uses_native_exit_proof_and_keeps_history(stop
     assert json.loads(saved.previous.read_bytes())['outcome'] == 'unverified'
     observations = [call for call in saved.state['calls'] if isinstance(call, tuple) and call[0] == 'processes']
     assert len(observations) == 1
-    assert {str(saved.root / 'host'), str(saved.home), str(saved.root / 'new')} <= set(observations[0][1])
+    assert {str(saved.root / 'host'), str(saved.home / 'updates'), str(saved.home / 'runtime'),
+            str(saved.home / 'bin'), str(saved.root / 'new')} <= set(observations[0][1])
+    assert str(saved.home) not in observations[0][1]
     if active_selection:
         assert str(saved.state['target']['prefix']) in observations[0][1]
         assert saved.state['calls'].count('verify-active') == 1
@@ -1850,7 +1852,7 @@ async def test_stopped_preparation_refuses_live_or_uncertain_installation(stoppe
             def denied(pid): raise PermissionError('Native visibility unavailable')
             monkeypatch.setattr(runtime, 'process', denied)
     elif change == 'installed-process': saved.state['references'] = [str(saved.root / 'host')]
-    elif change == 'worker-process': saved.state['references'] = [str(saved.home)]
+    elif change == 'worker-process': saved.state['references'] = [str(saved.home / 'runtime')]
     elif change in {'unknown-journal', 'completed-journal'}:
         (saved.services / refresh.JOURNAL).write_text('{}' if change == 'unknown-journal' else '{"phase":"complete"}')
     elif change == 'handoff': saved.state['handoff'] = True
