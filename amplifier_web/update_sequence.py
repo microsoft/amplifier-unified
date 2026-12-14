@@ -41,9 +41,6 @@ def included_sources():
         name, separator, uri = value.partition(' @ ')
         if separator and git_source(uri):
             packages.add(package_name(name))
-    from .runtime_registry_updates import open_policy
-    if open_policy(content) is not None:
-        packages.add('amplifier-core')
     # Includes and module sources in shipped app behaviors are required even
     # before the first conversation has populated their source cache.
     sources = {}
@@ -323,8 +320,10 @@ def classify(home, rows, *, selection=None):
     generation = active_release(home).get('current')
     project = project_path(home, generation)
     lock = receipt_directory(home, generation) / 'runtime.lock'
-    environment = (project / 'uv.lock').exists() or lock.exists()
     observation = _packaged_observation(home, packages, sources)
+    # Without a packaged bundle or retained generation, the running host Python
+    # IS the worker environment (no legacy baseline uv.lock is created).
+    environment = (generation is None and observation is None) or (project / 'uv.lock').exists() or lock.exists()
     channel = observation if observation is not None and observation['channel'] else None
     if channel:
         # An older generation's qualified closure is retained evidence, not

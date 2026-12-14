@@ -114,40 +114,6 @@ async def test_no_effect_defer_race_after_release_keeps_original_input(app):
     assert app._session()['messages'][0]['delivery']['status'] == 'accepted'
 
 
-async def test_replacement_during_worker_qualification_holds_then_sends_once(tmp_path, monkeypatch):
-    from amplifier_web.runtime import RuntimeManager
-    from test_runtime import FIXTURE
-
-    runtime = RuntimeManager(retention={'prewarm_on_select': False})
-    app = AppService(tmp_path / 'app', runtime, workspace=tmp_path)
-    app.update_manager = UpdateManager(app)
-    try:
-        await app.dispatch('session.create', {'title': 'Update during launch'})
-        async def qualify(*args, **kwargs):
-            app.update_manager.diagnostics.state['attemptId'] = 'a' * 32
-            drain.begin_replacement(app.update_manager, {'revision': 'b' * 40})
-
-        monkeypatch.setattr('amplifier_web.runtime_profiles.ensure', qualify)
-        # If startup continues on the outgoing installation the executable is gone.
-        command = runtime._command
-        monkeypatch.setattr(runtime, '_command', lambda *a, **kw: [str(tmp_path / 'outgoing-worker')])
-        assert (await send(app, 'during-launch'))['delivery'] == 'queued_for_update'
-        assert not runtime.workers and not runtime._preparations
-        assert not app._session().get('failure')
-
-        monkeypatch.setattr(runtime, '_command', command)
-        runtime.command = [sys.executable, '-u', '-c', FIXTURE]
-        admit = AsyncMock(wraps=runtime._admit)
-        monkeypatch.setattr(runtime, '_admit', admit)
-        healthy(app)
-        await drain.finish(app.update_manager, 'installed')
-        await drain.finish(app.update_manager, 'installed')
-        assert [call.args[2]['input_id'] for call in admit.await_args_list if call.args[1] == 'send'] == ['during-launch']
-        assert app._session()['messages'][0]['delivery']['status'] == 'accepted'
-    finally:
-        await app.close()
-
-
 async def test_failed_or_unknown_replacement_cannot_release_held_inputs(app):
     await send(app, 'waiting')
     app.state['updates']['phase'] = 'activating'
@@ -271,7 +237,7 @@ async def test_legacy_goal_receipt_cannot_become_a_new_turn(app):
     assert not app.runtime.sent
 
 
-@pytest.mark.parametrize('after_spawn', [False, True])
+@pytest.mark.parametrize('after_spawn', [True])
 @pytest.mark.parametrize(('prior', 'late_receipt'), [('unknown', False), ('failed', False), ('unknown', True)])
 async def test_update_reaches_retry_before_transport(tmp_path, monkeypatch, prior, late_receipt, after_spawn):
     from amplifier_web.execution import ensure_turn

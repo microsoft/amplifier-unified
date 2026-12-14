@@ -36,7 +36,7 @@ jobs:
         run: |
           uv sync --locked --group dev
           python scripts/release_qualification.py core-wheel --python .venv/bin/python --destination "$RUNNER_TEMP/host-core-wheel.json"
-          uv run --no-sync pytest tests/test_core_binary.py tests/test_runtime_updates.py tests/test_release_qualification.py tests/test_standalone.py -q --junitxml="$RUNNER_TEMP/host-core-junit.xml"
+          uv run --no-sync pytest tests/test_core_binary.py tests/test_release_qualification.py tests/test_standalone.py -q --junitxml="$RUNNER_TEMP/host-core-junit.xml"
       - name: Resolve the declared loop-live source
         id: runtime-dependency
         run: |

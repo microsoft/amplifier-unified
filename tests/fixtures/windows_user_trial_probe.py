@@ -70,7 +70,6 @@ CHECKS = STAGES | {"privateTlsGrantCookieCsrfReplay", "inheritedAccessLookup",
 # Exact maintained native cells, not a file-wide/full-suite gate. Keep explicit
 # parameter IDs so a missing forced-cleanup branch cannot hide behind one pass.
 NATIVE_CONTROLS = {
-    "prepare_private_refuse_unsafe": "test_runtime_updates.py::test_native_windows_prepare_project_private_before_payload_and_refuse_unsafe",
     "auth_converge": "test_windows_auth.py::test_native_credentials_converge_and_existing_read",
     "auth_empty": "test_windows_auth.py::test_native_empty_existing_refused_without_replacement",
     "auth_foreign_acl": "test_windows_auth.py::test_native_foreign_read_acl_never_repaired",

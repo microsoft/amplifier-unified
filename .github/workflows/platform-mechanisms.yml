@@ -106,8 +106,6 @@ on:
       - tests/test_deployment.py
       - tests/test_update_checks.py
       - tests/test_update_registry_trust.py
-      - tests/test_update_health_setup_record.py
-      - tests/test_update_new_installation.py
       - tests/test_windows_tls.py
       - tests/test_windows_trust.py
       - tests/test_session_sign_out.py
@@ -124,7 +122,6 @@ on:
       - tests/test_windows_consumer_shell.py
       - tests/test_windows_removal.py
       - tests/test_windows_uninstall.py
-      - tests/test_installation_runtime.py
       - tests/test_installation_health.py
       - tests/test_cli_deployment.py
       - tests/test_browser_entry.py
@@ -133,7 +130,6 @@ on:
       - tests/fixtures/windows_user_trial_probe.py
       - tests/fixtures/windows_default_runtime_probe.py
       - tests/test_runtime.py
-      - tests/test_runtime_updates.py
       - tests/test_ownership_notices.py
       - tests/test_optional_controller_availability.py
       - tests/test_windows_read_files.py
@@ -480,14 +476,6 @@ jobs:
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_update_registry_trust.py
           if ($LASTEXITCODE -ne 0) { throw 'Registry lookup trust checks failed.' }
-      # Update health of a new installation: the real reader of setup's record
-      # on native Windows (private files, the installed-package reader and its
-      # Git child policy) with this runner's Git. No task, no app, no network.
-      - name: Check update health of a new installation against setup's record
-        shell: pwsh
-        run: |
-          .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_update_health_setup_record.py
-          if ($LASTEXITCODE -ne 0) { throw 'Setup-record update health checks failed.' }
       - name: Require online setup's private launcher writer under the unchanged elevated token
         shell: pwsh
         run: |
@@ -495,17 +483,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Online setup launcher private-file ownership failed.' }
           if (-not ($report -match '1 passed') -or ($report -match 'skipped')) { throw 'The native launcher writer case must run.' }
           if (-not ($report -match 'elevated=True, tokenDefaultOwner=administrators')) { throw 'This job must prove the unmodified elevated default-owner case.' }
-      # What an update check lists on a new installation: the real inventory,
-      # policy and classification readers on native Windows, on the files that
-      # setup and a first chat leave (a build view of the shared source store
-      # and the chat's binding), with this runner's Git. No worker, no app and
-      # no network. A skipped native case would hide the answer; here it fails.
-      - name: Check that a new installation's check offers no update for its first chat's modules or an unfetched source
-        shell: pwsh
-        run: |
-          .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -p no:cacheprovider tests/test_update_new_installation.py | Tee-Object -Variable report
-          if ($LASTEXITCODE -ne 0) { throw 'New-installation update listing checks failed.' }
-          if (-not ($report -match ' passed') -or ($report -match 'skipped')) { throw 'A native new-installation case did not run; on this lane it must run.' }
       # A command that the active app version takes over, and the first start
       # with an update. First the launcher's real hand-over
       # (application_generations.hand_over) with real processes: the caller

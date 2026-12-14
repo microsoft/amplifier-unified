@@ -6,24 +6,54 @@ import subprocess
 import pytest
 
 from amplifier_web import runtime_environment as environments, update_report
-from test_runtime_updates import environment
 from test_update_wait_intent import prepared
 from test_update_wait_operations import journal_bytes, legacy_ended, native_dependency
 
 
+def _acknowledged_app_with_old_component_history():
+    app_attempt, revision = '5' * 32, '2' * 40
+    phases = ['ecosystem-source-policy', 'ecosystem-source-preflight', 'ecosystem-prepare',
+              'ecosystem-runtime-lock', 'ecosystem-validation', 'ecosystem-source-preflight']
+    packages = [None, 'amplifier-module-context-managed', 'amplifier-module-hook-computer-use',
+                None, 'amplifier-module-tool-image', 'amplifier-bundle-context-intelligence']
+    rows = [{'id': f'{i + 10:032x}', 'attemptId': f'{i + 20:032x}', 'kind': 'ecosystem',
+             'status': 'failed', 'phase': phase, 'at': 1794230000 + i * 1000,
+             **({'package': packages[i]} if packages[i] else {})} for i, phase in enumerate(phases)]
+    rows[3]['at'] = 1794483000
+    state = {'phase': 'checked', 'error': None, 'available': 0, 'items': [],
+             'sequence': {'stage': 'complete', 'install': False},
+             'application': {'status': 'current', 'current': '0.100.2', 'runningRevision': revision},
+             'applicationResult': {'phase': 'restart-ack', 'attemptId': app_attempt,
+                 'revision': revision, 'version': '0.100.2', 'verifiedAt': 1794821240.24},
+             'diagnostics': {'lastFailure': {}, 'activeFailures': {
+                 str(i): {'latest': row} for i, row in enumerate(rows)},
+                 'completedBatches': [{'kind': 'application', 'phase': 'restart-ack',
+                     'attemptId': app_attempt, 'revision': revision, 'startedAt': 1794821240.2,
+                     'completedAt': 1794821240.3, 'applicationExtras': []}],
+                 'events': [{'kind': 'application', 'phase': 'restart-ack', 'status': 'succeeded',
+                     'attemptId': app_attempt, 'at': 1794821240.3} for _ in range(50)]}}
+    proof = {'generation': '1' * 32, 'activationUnknown': True, 'qualifiedAt': 1794470895,
+             'packages': set(filter(None, packages)), 'components': set(filter(None, packages))}
+    return state, proof
+
+
 @pytest.fixture
-def changed_worker(environment):
-    manager, baseline, row, old, new, repo = environment
+def changed_worker(tmp_path):
+    from types import SimpleNamespace
+    home = tmp_path / 'app'
+    repo = tmp_path / 'fixture-runtime'
+    repo.mkdir(parents=True)
+    old = '1' * 40
     generation = 'a' * 32
-    receipt = environments.receipt_directory(manager.home, generation)
+    receipt = environments.receipt_directory(home, generation)
     receipt.mkdir(parents=True)
-    for src, dst in [('pyproject.toml', 'runtime.toml'), ('pyproject.toml', 'runtime-base.toml'), ('uv.lock', 'runtime.lock')]:
-        shutil.copy2(baseline / src, receipt / dst)
+    for dst in ('runtime.toml', 'runtime-base.toml', 'runtime.lock'):
+        (receipt / dst).write_text('')
     (receipt / 'runtime-project.json').write_text(json.dumps({'project': 'q-' + 'b' * 32}))
-    (manager.home / 'updates/active.json').write_text(json.dumps({'current': generation}))
-    project = environments.project_path(manager.home, generation)
+    (home / 'updates/active.json').write_text(json.dumps({'current': generation}))
+    project = environments.project_path(home, generation)
     project.mkdir(parents=True)
-    shutil.copy2(baseline / 'uv.lock', project / 'uv.lock')
+    (project / 'uv.lock').write_text('')
     (receipt / 'validated.json').write_text('{}')
     (receipt / 'runtime-sources.json').write_text(json.dumps({'fixture-runtime': {'url': repo.as_uri(), 'ref': 'main', 'subdirectory': ''}}))
     direct = {'url': repo.as_uri(), 'vcs_info': {'vcs': 'git', 'requested_revision': old, 'commit_id': old}}
@@ -33,7 +63,8 @@ def changed_worker(environment):
     metadata.mkdir(parents=True)
     (metadata / 'METADATA').write_text('Name: fixture-runtime\nVersion: 0.1.0\n')
     (metadata / 'direct_url.json').write_text(json.dumps({'url': repo.as_uri(), 'dir_info': {'editable': True}}))
-    return manager, project, receipt, metadata, row
+    manager = SimpleNamespace(home=home)
+    return manager, project, receipt, metadata, {'package': 'fixture-runtime'}
 
 
 def test_report_explains_drift_without_disclosing_sources(changed_worker):
@@ -87,8 +118,7 @@ async def test_support_report_includes_the_exact_health_selection_outside_recent
     import copy
     from types import SimpleNamespace
     from amplifier_web import update_health
-    from test_update_current_health import acknowledged_app_with_old_component_history
-    state, proof = acknowledged_app_with_old_component_history()
+    state, proof = _acknowledged_app_with_old_component_history()
     selected = state['diagnostics']['activeFailures']['3']['latest']
     selected.update(message='SECRET', path='/private/path', stderr='SECRET')
     m = SimpleNamespace(home=tmp_path, lock=asyncio.Lock(), requires_idle=lambda state: False,
@@ -115,8 +145,7 @@ async def test_support_failure_list_is_bounded_without_changing_the_health_selec
     import copy
     from types import SimpleNamespace
     from amplifier_web import update_health
-    from test_update_current_health import acknowledged_app_with_old_component_history
-    state, proof = acknowledged_app_with_old_component_history()
+    state, proof = _acknowledged_app_with_old_component_history()
     row = state['diagnostics']['activeFailures']['3']['latest']
     state['diagnostics']['activeFailures'] = {str(i): {'latest': {
         **row, 'id': f'{i:032x}', 'attemptId': f'{i + 100:032x}', 'at': row['at'] + i}}

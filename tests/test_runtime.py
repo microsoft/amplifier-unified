@@ -179,7 +179,7 @@ for line in sys.stdin:
         await manager.close()
 
 
-@pytest.mark.parametrize('boundary', ['admission', 'status', 'qualification', 'spawn'])
+@pytest.mark.parametrize('boundary', ['admission', 'status', 'spawn'])
 async def test_restart_authority_is_rechecked_after_startup_waits(tmp_path, monkeypatch, boundary):
     """A queued restart cannot mount after Stop/revocation; reap any spawned child."""
     writes = tmp_path/'controls.jsonl'
@@ -1368,12 +1368,11 @@ async def test_windows_failed_preparation_cleanup_retains_durable_generation_pro
         windows_runtime_model, monkeypatch, stage, tree_empty, io_finalized):
     from unittest.mock import AsyncMock
     import os
-    from amplifier_web import generation_leases, runtime_profiles, updates, windows_jobs
+    from amplifier_web import generation_leases, updates, windows_jobs
     model = windows_runtime_model
     monkeypatch.setattr(generation_leases, 'acquire', model.real_acquire)
     monkeypatch.setattr(generation_leases, '_process_exists', lambda pid: pid == os.getpid())
     monkeypatch.setattr(updates, 'active_release', lambda home: {'current': 'original-source'})
-    monkeypatch.setattr(runtime_profiles, 'ensure', AsyncMock(return_value='qualified-source'))
     command = model.manager.command
     model.manager.command = None
     monkeypatch.setattr(model.manager, '_command', lambda *args, **kwargs: command)
@@ -1390,9 +1389,9 @@ async def test_windows_failed_preparation_cleanup_retains_durable_generation_pro
         with pytest.raises((RuntimeError, windows_jobs.CleanupError)):
             await model.manager.start({'id': 'failed-cleanup'}, model.emit)
         # These are real durable leases, not a call-count model. No generation
-        # deletion is attempted. Both host references must survive an unverified
+        # deletion is attempted. Host references must survive an unverified
         # worker identity, even if the job reports tree-empty but not finalized I/O.
-        assert generation_leases.references(model.manager.home) == {'original-source', 'qualified-source'}
+        assert generation_leases.references(model.manager.home) == {'original-source'}
         paths = list((model.manager.home / 'updates/worker-leases').glob('*.json'))
         assert len(paths) == 2
         assert all(json.loads(path.read_text())['pid'] == os.getpid() for path in paths)

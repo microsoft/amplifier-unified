@@ -149,97 +149,6 @@ async def test_nul_paths_and_renames_cannot_be_misclassified(repository):
     assert protected and artifacts == [name]
 
 
-async def test_staging_normalizes_only_verified_artifacts_and_preserves_live_cache(repository, service):
-    old = git(repository, 'rev-parse', 'HEAD')
-    (repository/'bundle.py').write_text('value = 3\n')
-    (repository/'CLAUDE.md').write_text('New upstream instructions\n')
-    git(repository, 'commit', '-am', 'Updated')
-    new = git(repository, 'rev-parse', 'HEAD')
-    cache = service.data_dir/'foundation/cache/example'
-    shutil.copytree(repository, cache, symlinks=True)
-    git(cache, 'checkout', '--detach', old)
-    (cache/'.amplifier_cache_meta.json').write_text(json.dumps({'git_url':'https://example.invalid/repo', 'ref':'main'}))
-    cache_artifacts(cache)
-    # Do not remove arbitrary untracked files, including files named *.pyc.
-    (cache/'__pycache__/personal-notes.pyc').write_text('keep my notes')
-    before = (cache/'AGENTS.md').read_bytes(), (cache/'__pycache__/module.cpython-313.pyc').read_bytes()
-    manager = service.update_manager
-    manager.inventory = [checked(manager, {'id':'repo', 'path':'cache/example', 'url':'https://example.invalid/repo', 'label':'Fixture', 'current':old, 'latest':new, 'ref':'main', 'eligible':True, 'status':'update'})]
-    async def validate(stage, release):
-        staged = stage/'foundation/cache/example'
-        assert git(staged, 'rev-parse', 'HEAD') == new
-        assert (staged/'AGENTS.md').is_symlink()
-        assert (staged/'AGENTS.md').read_text() == 'New upstream instructions\n'
-        assert (staged/'__pycache__/module.cpython-313.pyc').read_bytes() == pyc('value = 1')
-        assert (staged/'__pycache__/personal-notes.pyc').read_text() == 'keep my notes'
-    manager.validate = validate
-    await manager.install()
-    assert service.state['updates']['phase'] == 'installed'
-    assert foundation_home(service.data_dir) != service.data_dir/'foundation'
-    assert git(cache, 'rev-parse', 'HEAD') == old
-    assert not (cache/'AGENTS.md').is_symlink()
-    assert before == ((cache/'AGENTS.md').read_bytes(), (cache/'__pycache__/module.cpython-313.pyc').read_bytes())
-
-
-async def test_staging_uses_shared_settings_without_cli_registry_or_cache(repository, service):
-    from amplifier_web.host.config import load_config
-    from amplifier_web.host.session import load_root_bundle
-    from amplifier_web.session_files import amplifier_home
-    import yaml
-
-    cached(service, repository, 'repo')
-    manager = service.update_manager
-    shared = amplifier_home()
-    (shared / 'cache/cli-only').mkdir(parents=True)
-    sentinel = shared / 'cache/cli-only/sentinel'
-    sentinel.write_text('CLI remains independent')
-    (shared / 'registry.json').write_text('invalid and irrelevant CLI registry')
-    # A user-authored local bundle is shared; a downloaded CLI cache is not.
-    local = shared / 'bundles/example.yaml'
-    local.parent.mkdir()
-    local.write_text('bundle:\n  name: example\n')
-    (shared / 'settings.yaml').write_text(yaml.safe_dump({'bundle': {
-        'active': 'example', 'added': {'example': local.as_uri()}},
-        'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)}}))
-    original = (shared / 'registry.json').read_bytes()
-    service.state['settings']['bundle'] = 'example'
-    # The check comes after the settings: a later change of them refuses the install.
-    row = (await manager.inventory_sources())[0]
-    manager.inventory = [{**row, 'latest': row['current'], 'status': 'update'}]
-
-    async def validate(stage, release):
-        staged_shared = stage / 'shared-config'
-        assert not (staged_shared / 'cache').exists()
-        assert not (staged_shared / 'registry.json').exists()
-        assert not (stage / 'foundation/cache/cli-only').exists()
-        config = load_config(repository.parent, home=stage, legacy_home=staged_shared)
-        prepare_registry(config)
-        _, loaded, chosen = await load_root_bundle(config, config.active_bundle)
-        assert chosen == 'example' and loaded.name == 'example'
-
-    manager.validate = validate
-    await manager.install()
-    assert service.state['updates']['phase'] == 'installed'
-    assert (shared / 'registry.json').read_bytes() == original
-    assert sentinel.read_text() == 'CLI remains independent'
-
-
-async def test_source_edit_added_after_check_blocks_staging(repository, service):
-    old = git(repository, 'rev-parse', 'HEAD')
-    cache = service.data_dir/'foundation/cache/example'
-    shutil.copytree(repository, cache, symlinks=True)
-    cache_artifacts(cache)
-    assert (await cache_changes(cache))[0] == []
-    (cache/'bundle.py').write_text('a later real source edit\n')
-    manager = service.update_manager
-    manager.inventory = [checked(manager, {'id':'repo', 'path':'cache/example', 'url':'https://example.invalid/repo', 'label':'Fixture', 'current':old, 'latest':old, 'ref':'main', 'eligible':True, 'status':'update'})]
-    await manager.install()
-    assert service.state['updates']['phase'] == 'error'
-    assert not active_release(service.data_dir)
-    assert (cache/'bundle.py').read_text() == 'a later real source edit\n'
-    assert not (cache/'AGENTS.md').is_symlink()
-
-
 LONG_PATH = chr(92) * 2 + '?' + chr(92)
 
 
@@ -393,67 +302,6 @@ async def test_unresolvable_configuration_does_not_hide_cache_failures(repositor
     assert root.exists()
 
 
-async def test_uncertain_transitive_module_and_skill_caches_survive_staging(repository, service):
-    active = cached(service, repository, 'repo')
-    module = cached(service, repository, 'transitive-module')
-    skill = cached(service, repository, 'transitive-skill')
-    (module/'bundle.py').write_text('local edit to a transitive module\n')
-    (skill/'untracked.txt').write_text('keep this too\n')
-    manager = service.update_manager
-    rows = await manager.inventory_sources()
-    # A row's path is relative to the Foundation folder, with the separator of the system.
-    unknown = next(r for r in rows if r.get('path') == str(Path('cache/transitive-module')))
-    assert unknown['status'] == 'local_changes' and unknown['usage'] == 'unknown'
-    assert not unknown['eligible']
-    row = next(r for r in rows if r.get('path') == str(Path('cache/repo')))
-    manager.inventory = [{**row, 'latest': row['current'], 'status': 'update'}]
-    async def validate(stage, release):
-        assert (stage/'foundation/cache/transitive-module/bundle.py').read_bytes() == (module/'bundle.py').read_bytes()
-        assert (stage/'foundation/cache/transitive-skill/untracked.txt').read_bytes() == (skill/'untracked.txt').read_bytes()
-    manager.validate = validate
-    await manager.install()
-    assert service.state['updates']['phase'] == 'installed'
-    assert active.exists() and module.exists() and skill.exists()
-
-
-async def test_unregistered_transitive_modules_and_skills_are_checked_and_updated(repository, service, monkeypatch):
-    from amplifier_web import app_updates, updates
-    module = cached(service, repository, 'transitive-module')
-    skill = cached(service, repository, 'skills/transitive-skill')
-    old = git(repository, 'rev-parse', 'HEAD')
-    (repository/'bundle.py').write_text('new upstream value\n')
-    git(repository, 'commit', '-am', 'Updated dependency')
-    new = git(repository, 'rev-parse', 'HEAD')
-    calls = []
-    original = updates.process
-    async def process(*args, **kwargs):
-        if args[1] == 'ls-remote':
-            calls.append(args[2])
-            return new+'\trefs/heads/main'
-        if 'fetch' in args:
-            args = tuple(str(repository) if str(arg).startswith('https://example.invalid/') else arg for arg in args)
-        return await original(*args, **kwargs)
-    async def application(*, channel):
-        assert channel == 'recommended'
-        return {'id': 'application', 'label': 'Application', 'status': 'current'}
-    monkeypatch.setattr(updates, 'process', process)
-    monkeypatch.setattr(app_updates, 'check', application)
-    manager = service.update_manager
-    await manager.check()
-    assert len(calls) == 2
-    assert all(r['usage'] == 'unknown' and r['eligible'] and r['status'] == 'update' for r in manager.inventory)
-    assert service.state['updates']['available'] == 2
-    async def validate(stage, release):
-        for name in ['transitive-module', 'skills/transitive-skill']:
-            assert git(stage/'foundation/cache'/name, 'rev-parse', 'HEAD') == new
-    manager.validate = validate
-    await manager.install()
-    assert service.state['updates']['phase'] == 'installed'
-    for root in [module, skill]:
-        assert git(root, 'rev-parse', 'HEAD') == old
-    assert all(r['status'] == 'current' for r in service.state['updates']['items'] if r.get('usage') == 'unknown')
-
-
 async def test_version_stamp_is_not_exempted_by_filename_or_generated_comment(repository, service):
     stamp = repository/'package/_version.py'
     stamp.parent.mkdir()
@@ -517,30 +365,6 @@ async def test_configured_unavailable_branch_remains_an_actionable_failure(repos
     await service.update_manager.check()
     assert service.update_manager.inventory[0]['status'] == 'check_failed'
     assert sorted('source' if item['id'].startswith('source:') else item['id'] for item in snapshot(service.state)['items']) == ['source', 'updates:current']
-
-
-async def test_changed_cache_identity_invalidates_previously_checked_candidate(repository, service):
-    root = cached(service, repository, 'repo')
-    row = (await service.update_manager.inventory_sources())[0]
-    service.update_manager.inventory = [{**row, 'latest': row['current'], 'status': 'update'}]
-    service.state['settings']['bundle'] = 'git+https://example.invalid/replacement@main'
-    (root/'.amplifier_cache_meta.json').write_text(json.dumps({'git_url': 'https://example.invalid/replacement', 'ref': 'main'}))
-    await service.update_manager.install()
-    assert service.state['updates']['phase'] == 'error'
-    assert not active_release(service.data_dir)
-
-
-async def test_removing_configuration_after_check_does_not_block_update(repository, service):
-    root = cached(service, repository, 'repo')
-    row = (await service.update_manager.inventory_sources())[0]
-    service.update_manager.inventory = [{**row, 'latest': row['current'], 'status': 'update'}]
-    service.state['settings']['bundle'] = 'missing'
-    async def validate(stage, release):
-        assert git(stage/'foundation/cache/repo', 'rev-parse', 'HEAD') == row['current']
-    service.update_manager.validate = validate
-    await service.update_manager.install()
-    assert service.state['updates']['phase'] == 'installed'
-    assert git(root, 'rev-parse', 'HEAD') == row['current']
 
 
 @pytest.mark.parametrize('ref', ['v1.2.3', 'a'*40])
@@ -812,37 +636,3 @@ async def test_wiki_unrelated_abbreviation_is_protected(wiki_repository, monkeyp
     assert await cache_changes(root) == ([WIKI_VERSION], [])
 
 
-@pytest.mark.parametrize('late_edit', [False, True])
-async def test_wiki_staging_rechecks_and_restores_only_the_copy(wiki_repository, service, late_edit):
-    root = wiki_repository
-    old = git(root, 'rev-parse', 'HEAD')
-    original = subprocess.check_output(['git', 'show', f'HEAD:{WIKI_VERSION}'], cwd=root)
-    (root/'bundle.py').write_text('new upstream source\n')
-    # Do not commit the build artifact.
-    git(root, 'add', 'bundle.py');git(root, 'commit', '-m', 'Next upstream')
-    new = git(root, 'rev-parse', 'HEAD')
-    cache = service.data_dir/'foundation/cache/wiki'
-    shutil.copytree(root, cache, symlinks=True)
-    git(cache, 'restore', WIKI_VERSION)
-    git(cache, 'checkout', '--detach', old)
-    (cache/WIKI_VERSION).write_bytes(wiki_generated(cache))
-    (cache/'.amplifier_cache_meta.json').write_text(json.dumps({'git_url':'https://example.invalid/wiki', 'ref':'main'}))
-    manager = service.update_manager
-    row = (await manager.inventory_sources())[0]
-    assert row['eligible']
-    manager.inventory = [{**row, 'latest':new, 'status':'update'}]
-    if late_edit:
-        (cache/WIKI_VERSION).write_bytes((cache/WIKI_VERSION).read_bytes() + b'# later user edit\n')
-    before = (cache/WIKI_VERSION).read_bytes()
-    async def validate(stage, release):
-        assert not late_edit, 'User edits must block before validation'
-        staged = stage/'foundation/cache/wiki'
-        assert git(staged, 'rev-parse', 'HEAD') == new
-        assert (staged/WIKI_VERSION).read_bytes() == original
-        assert git(staged, 'status', '--porcelain', '--untracked-files=no') == ''
-    manager.validate = validate  # No runtime preparation or model calls.
-    await manager.install()
-    assert service.state['updates']['phase'] == ('error' if late_edit else 'installed')
-    assert bool(active_release(service.data_dir)) is not late_edit
-    assert git(cache, 'rev-parse', 'HEAD') == old
-    assert (cache/WIKI_VERSION).read_bytes() == before

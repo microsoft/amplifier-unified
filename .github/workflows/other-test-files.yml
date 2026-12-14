@@ -57,8 +57,6 @@ on:
       # and a case of tests/test_windows_launcher_follow_workflow.py reads
       # that command.
       - tests/test_service.py
-      - tests/test_update_health_setup_record.py
-      - tests/test_update_sequence.py
       - tests/test_windows_service.py
       # The listed files.
       - tests/test_application_generations.py
@@ -70,19 +68,13 @@ on:
       - tests/test_context_continuity.py
       - tests/test_task_continuity.py
       - tests/test_native_recovery_budget.py
-      - tests/test_effective_behavior_updates.py
       - tests/test_history_save_retry.py
       - tests/test_host_dependencies.py
       - tests/test_installation_health.py
       - tests/test_provider_selection_lifecycle.py
       - tests/test_release_channels.py
       - tests/test_reset.py
-      - tests/test_runtime_registry_updates.py
       - tests/test_tool_source_proof.py
-      - tests/test_update_core_lookup_failure.py
-      - tests/test_update_health_first_install.py
-      - tests/test_update_partial.py
-      - tests/test_update_partial_review.py
       - tests/test_updates_cache.py
       - tests/test_windowless_subprocesses.py
       - tests/test_windows_auth.py
@@ -172,19 +164,13 @@ jobs:
           tests/test_context_maintenance.py
           tests/test_loaded_provenance.py
           tests/test_native_recovery_budget.py
-          tests/test_effective_behavior_updates.py
           tests/test_history_save_retry.py
           tests/test_host_dependencies.py
           tests/test_installation_health.py
           tests/test_provider_selection_lifecycle.py
           tests/test_release_channels.py
           tests/test_reset.py
-          tests/test_runtime_registry_updates.py
           tests/test_tool_source_proof.py
-          tests/test_update_core_lookup_failure.py
-          tests/test_update_health_first_install.py
-          tests/test_update_partial.py
-          tests/test_update_partial_review.py
           tests/test_updates_cache.py
           tests/test_windowless_subprocesses.py
           tests/test_windows_auth.py

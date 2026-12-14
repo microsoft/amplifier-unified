@@ -1142,7 +1142,6 @@ async def test_real_update_manager_methods_honor_launcher_fence_during_plan(rig)
     await UpdateManager.command(m, 'install')
     await UpdateManager.check(m)
     await UpdateManager.install(m)
-    await UpdateManager._activate(m)
     await UpdateManager.tick(m)
     assert m.state == before
     assert follow.fenced(m)

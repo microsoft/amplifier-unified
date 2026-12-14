@@ -149,7 +149,6 @@ async def test_repair_does_not_construct_a_candidate_after_shutdown_begins_while
 
 
 async def test_shutdown_cancels_blocked_repair_and_closes_all_runtime_candidates(tmp_path, monkeypatch):
-    from amplifier_web import updates
     from amplifier_web.management import Management
 
     original, candidate = ClosableRuntime(), ClosableRuntime()
@@ -161,12 +160,12 @@ async def test_shutdown_cancels_blocked_repair_and_closes_all_runtime_candidates
     def runtime_candidate():
         return candidate
 
-    async def process(*args, **kwargs):
+    async def replace_runtime(new_runtime):
         entered.set()
         await asyncio.Future()
 
     monkeypatch.setattr(service, "runtime_candidate", runtime_candidate)
-    monkeypatch.setattr(updates, "process", process)
+    monkeypatch.setattr(service, "replace_runtime", replace_runtime)
     repair = asyncio.create_task(manager.perform("maintenance.repair", {}))
     await asyncio.wait_for(entered.wait(), 3)
 
