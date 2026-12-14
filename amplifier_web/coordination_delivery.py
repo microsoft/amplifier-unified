@@ -39,6 +39,44 @@ WORK_NESTED = ContextVar('unified_work_nested_origin', default=None)
 WORK_EXECUTION = ContextVar('unified_work_tool_execution', default=None)
 
 
+def _is_host_coordinator_view(coordinator, target):
+    """True only for coordinator, its HostRegistrationView, or its verified participant views."""
+    if target is coordinator:
+        return True
+    registration = coordinator.get_capability('web.media.registration')
+    if registration is not None and target is registration:
+        return True
+    state = coordinator.get_capability('web.media.construction')
+    bridge = getattr(state, 'bridge', None) or coordinator.get_capability('session.media.tool_post')
+    if bridge is None or getattr(bridge, '_coordinator', None) is not coordinator:
+        return False
+    graph = getattr(bridge, '_graph', None)
+    views = getattr(graph, '_views', None)
+    participant = getattr(target, '_participant', None)
+    return (getattr(target, '_bridge', None) is bridge
+            and isinstance(views, dict)
+            and isinstance(participant, str)
+            and views.get(participant) is target)
+
+
+def _observe_bound_call(original, coordinator, target):
+    """Resolve current_call across this host's verified registration/participant views only."""
+    observe = getattr(original, 'current_call', None)
+    if not callable(observe):
+        return None
+    call = observe(target)
+    if call is not None or not _is_host_coordinator_view(coordinator, target):
+        return call
+    registration = coordinator.get_capability('web.media.registration')
+    if registration is not None and registration is not target:
+        call = observe(registration)
+        if call is not None:
+            return call
+    if target is not coordinator:
+        return observe(coordinator)
+    return None
+
+
 def nested_checkpoint(coordinator, data):
     """Only our active, verified dispatch child belongs to its parent's save.
 
@@ -766,6 +804,8 @@ class CoordinationDelivery:
             _work_delivery = delivery
             def __getattr__(self, name):
                 return getattr(original, name)
+            def current_call(self, target):
+                return _observe_bound_call(original, coordinator, target)
             def bind(self):
                 lease = original.bind()
                 from amplifier_module_loop_live.dispatch import DispatchLease
