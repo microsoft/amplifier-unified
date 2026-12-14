@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import inspect
 from pathlib import Path
 
 ATTENTION = 'com.microsoft.amplifier.attention'
@@ -122,7 +123,7 @@ class ACPParticipant:
               and message.get('id') == self._active_prompt_id):
             self._active_prompt_id = None
 
-    def _mcp_servers(self, initialized, room_context, mcp_providers):
+    async def _mcp_servers(self, initialized, room_context, mcp_providers):
         from acp.schema import HttpMcpServer
         servers = []
         http = initialized.agent_capabilities.mcp_capabilities
@@ -133,7 +134,12 @@ class ACPParticipant:
         for provider in (mcp_providers or ()):
             providers.append(provider if isinstance(provider, tuple) else (None, provider))
         for capability, get_descriptor in providers:
-            descriptor = get_descriptor() if supports_http else None
+            if supports_http:
+                descriptor = get_descriptor()
+                if inspect.isawaitable(descriptor):
+                    descriptor = await descriptor
+            else:
+                descriptor = None
             if descriptor is not None:
                 servers.append(HttpMcpServer.model_validate(descriptor))
             if capability:
@@ -188,7 +194,7 @@ class ACPParticipant:
             self.capabilities = {'text': True, 'streaming': True, 'stop': True,
                                  'resume': bool(sessions and sessions.resume is not None),
                                  'nativeControls': False}
-            servers = self._mcp_servers(initialized, room_context, mcp_providers)
+            servers = await self._mcp_servers(initialized, room_context, mcp_providers)
             identity = binding.get('sessionId')
             if identity and not self.capabilities['resume']:
                 raise ValueError('This agent cannot resume its saved session. The binding was preserved.')

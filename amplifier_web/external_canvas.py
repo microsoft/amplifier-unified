@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, ExitStack, suppress
+from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -145,6 +145,62 @@ class ExternalCanvas:
         self.bindings, self.tokens = {}, {}
         self.loopback_origin: str | None = None
         self.closed = False
+        self._active = False
+        self._loopback_lock = asyncio.Lock()
+        self._loopback: tuple[ExitStack, web.AppRunner, asyncio.Event, asyncio.Task] | None = None
+
+    async def ensure_loopback(self) -> str | None:
+        """Lazily bind and start the loopback HTTP listener for local-TLS external ACP peers."""
+        if self.closed or self.service.closed or not self._active:
+            return None
+        if self.loopback_origin is not None:
+            return self.loopback_origin
+        config = getattr(self.service, 'server_config', None)
+        if not _uses_local_tls(config, _origin(config)):
+            return None
+        async with self._loopback_lock:
+            if self.closed or self.service.closed or not self._active:
+                return None
+            if self.loopback_origin is not None:
+                return self.loopback_origin
+            config = getattr(self.service, 'server_config', None)
+            if not _uses_local_tls(config, _origin(config)):
+                return None
+            owned = ExitStack()
+            runner: web.AppRunner | None = None
+            runner_started = False
+            stop = asyncio.Event()
+            task: asyncio.Task | None = None
+            try:
+                sock, url_host, port = _bind_loopback_socket(config)
+                owned.callback(sock.close)
+                netloc = f'{url_host}:{port}'
+                origin = f'http://{netloc}'
+                manager = _build_mcp_manager(self, [origin])
+                runner = web.AppRunner(_build_loopback_app(manager, self, netloc), access_log=None)
+                ready = asyncio.get_running_loop().create_future()
+                task = asyncio.create_task(_run_manager(manager, ready, stop))
+                await ready
+                runner_started = True
+                await runner.setup()
+                await web.SockSite(runner, sock).start()
+                if self.closed or self.service.closed or not self._active:
+                    await _stop_loopback(owned, runner, stop, task, runner_started=True)
+                    return None
+                self._loopback = (owned, runner, stop, task)
+                self.loopback_origin = origin
+                return origin
+            except BaseException:
+                await _stop_loopback(owned, runner, stop, task, runner_started=runner_started)
+                raise
+
+    async def _close_loopback(self) -> None:
+        async with self._loopback_lock:
+            state, self._loopback = self._loopback, None
+            self.loopback_origin = None
+        if state is not None:
+            owned, runner, stop, task = state
+            await _stop_loopback(owned, runner, stop, task, runner_started=True)
 
     def _origin_pair(self, config: dict | None) -> tuple[str | None, str | None]:
         configured = _origin(config)
@@ -308,6 +364,7 @@ class ExternalCanvas:
 
     def close(self) -> None:
         self.closed = True
+        self._active = False
         self.loopback_origin = None
         self.tokens.clear()
         self.bindings.clear()
@@ -504,23 +561,29 @@ def _build_loopback_app(manager, owner: ExternalCanvas, expected_host: str) -> w
     return loopback_app
 
 
-def _prepare_loopback(owner: ExternalCanvas, config: dict | None, owned: ExitStack):
-    if not _uses_local_tls(config, _origin(config)):
-        return None
-    sock, url_host, port = _bind_loopback_socket(config)
-    owned.callback(sock.close)
-    netloc = f'{url_host}:{port}'
-    origin = f'http://{netloc}'
-    manager = _build_mcp_manager(owner, [origin])
-    runner = web.AppRunner(_build_loopback_app(manager, owner, netloc), access_log=None)
-    return sock, origin, manager, runner
-
-
-async def _run_managers(managers: list, ready: asyncio.Future, stop: asyncio.Event) -> None:
+async def _stop_loopback(
+    owned: ExitStack,
+    runner: web.AppRunner | None,
+    stop: asyncio.Event,
+    task: asyncio.Task | None,
+    *,
+    runner_started: bool,
+) -> None:
     try:
-        async with AsyncExitStack() as stack:
-            for item in managers:
-                await stack.enter_async_context(item.run())
+        if runner_started and runner is not None:
+            with suppress(BaseException):
+                await runner.cleanup()
+    finally:
+        if task is not None:
+            stop.set()
+            with suppress(BaseException):
+                await task
+        owned.close()
+
+
+async def _run_manager(manager, ready: asyncio.Future, stop: asyncio.Event) -> None:
+    try:
+        async with manager.run():
             ready.set_result(None)
             await stop.wait()
     except BaseException as error:
@@ -534,32 +597,23 @@ def setup_routes(app: web.Application) -> None:
     manager = _build_mcp_manager(owner, sorted(app['allowed_origins']))
 
     async def lifetime(app):
-        with ExitStack() as owned:
-            loopback = _prepare_loopback(owner, app.get('server_config'), owned)
-            managers = [manager] if loopback is None else [manager, loopback[2]]
-            ready = asyncio.get_running_loop().create_future()
-            stop = asyncio.Event()
-            task = asyncio.create_task(_run_managers(managers, ready, stop))
-            runner_started = False
-            try:
-                await ready
-                if loopback is not None:
-                    sock, loopback_origin, _, runner = loopback
-                    runner_started = True
-                    await runner.setup()
-                    await web.SockSite(runner, sock).start()
-                    owner.loopback_origin = loopback_origin
-                yield
-            finally:
-                owner.close()
-                if runner_started and loopback is not None:
-                    await loopback[3].cleanup()
-                stop.set()
-                if ready.done() and not ready.cancelled() and ready.exception() is not None:
-                    with suppress(BaseException):
-                        await task
-                else:
+        ready = asyncio.get_running_loop().create_future()
+        stop = asyncio.Event()
+        task = asyncio.create_task(_run_manager(manager, ready, stop))
+        try:
+            await ready
+            owner._active = True
+            yield
+        finally:
+            owner._active = False
+            owner.close()
+            await owner._close_loopback()
+            stop.set()
+            if ready.done() and not ready.cancelled() and ready.exception() is not None:
+                with suppress(BaseException):
                     await task
+            else:
+                await task
 
     async def shutdown(app):
         owner.close()
