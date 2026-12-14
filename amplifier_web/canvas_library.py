@@ -63,7 +63,7 @@ def remember(state, db):
         body = {key:canvas[key] for key in ('content','surface','mediaReference') if key in canvas}
         from .resource_files import put
         reference=put(db,body)
-        if canvas.get('kind') == 'pdf' or (canvas.get('kind') in {'html','babylon'} and len(canvas.get('content','').encode())>1_000_000):
+        if canvas.get('kind') == 'pdf' or (canvas.get('kind') in {'html','babylon','mcp-app'} and len(canvas.get('content','').encode())>1_000_000):
             # The immutable snapshot stays in the artifact store, not SSE, action
             # receipts, the agent context, or every subsequent state write.
             canvas['contentResource']=reference

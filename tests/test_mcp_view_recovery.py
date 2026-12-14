@@ -277,19 +277,25 @@ async def test_http_serves_saved_document_without_live_authority_and_preserves_m
     app = await create_app(tmp_path / 'data', workspace=tmp_path, runtime=Runtime(), voice=False,
                            preload_providers=False, background_updates=False)
     client = await authenticated_client(app)
+    app['server_config']['port'] = client.server.port
+    app['mcp_sandbox'].config['port'] = client.server.port
     service = app['service']
     await service.smart_tools.close()
     identity = await setup(service)
     service.state['smartTools']['servers'][0].update(status='disconnected', catalogState='stale')
     status = await (await client.get(f'/api/canvas/{identity}/status')).json()
     assert status['status'] == 'disconnected' and status['source'] == 'available'
+    assert 'sandbox' in status
     document = await client.get(f'/api/canvas/{identity}/document')
-    assert document.status == 200 and await document.text() == HTML
-    assert "connect-src 'none'" in document.headers['Content-Security-Policy']
-    assert document.headers['Cache-Control'] == 'no-store'
+    assert document.status == 409
+    sandbox_resp = await client.get(f'/api/canvas/{identity}/sandbox')
+    assert sandbox_resp.status == 200
+    sandbox_body = await sandbox_resp.json()
+    assert sandbox_body['html'] == HTML
+    assert sandbox_resp.headers['Cache-Control'] == 'no-store'
     binding = service.state['canvas'].pop('mcp')
     assert (await (await client.get(f'/api/canvas/{identity}/status')).json())['status'] == 'binding_unavailable'
-    assert await (await client.get(f'/api/canvas/{identity}/document')).text() == HTML
+    assert (await client.get(f'/api/canvas/{identity}/document')).status == 409
     service.state['canvas']['mcp'] = binding
     reference = deepcopy(service.state['canvasArtifacts'][0]['body'])
     # No inline copy remains from which an ordinary save could recover the
@@ -299,7 +305,7 @@ async def test_http_serves_saved_document_without_live_authority_and_preserves_m
     service._publish()
     (root(service.db) / (reference['$resource'] + '.json')).unlink()
     assert (await (await client.get(f'/api/canvas/{identity}/status')).json())['status'] == 'source_unavailable'
-    response = await client.get(f'/api/canvas/{identity}/document')
+    response = await client.get(f'/api/canvas/{identity}/sandbox')
     assert response.status == 404
     await service.dispatch('canvas.select', {'id': identity})
     assert service.state['canvasArtifacts'][0]['body'] == reference

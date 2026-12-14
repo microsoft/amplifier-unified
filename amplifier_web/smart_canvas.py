@@ -134,7 +134,11 @@ class SmartCanvas:
         if canvas.get('readOnlyVersion'):
             raise api.AppError('This saved version is read-only. Select Latest for live tool access.', 409)
         binding = canvas['mcp']
-        server = next((s for s in self.service.state['smartTools']['servers'] if s['id'] == binding['serverId']), None)
+        if binding.get('author') == 'agent':
+            return canvas, binding
+        if not self.service.smart_tools:
+            raise api.AppError('Smart Tools service is unavailable.')
+        server = next((s for s in self.service.state.get('smartTools', {}).get('servers', []) if s['id'] == binding['serverId']), None)
         if not server or configuration_key(server) != binding['configuration'] or (binding.get('catalogRevision') and (binding['catalogRevision'] != server.get('catalogRevision') or server.get('catalogState') != 'current')):
             from .mcp_view_recovery import inspect
             status = inspect(self.service, identity)
@@ -145,6 +149,12 @@ class SmartCanvas:
 
     async def resource(self, identity, kind, *, uri=None, cursor=None):
         _, binding = self.binding(identity)
+        if binding.get('author') == 'agent':
+            if kind == 'list':
+                return {'resources': []}
+            if kind == 'templates':
+                return {'resourceTemplates': []}
+            raise api.AppError('No external resources are attached to this canvas app.', 404)
         result = await self.service.smart_tools.resource_request(
             binding['serverId'], kind, uri=uri, cursor=cursor,
             expected_configuration=binding['configuration'])
@@ -154,6 +164,8 @@ class SmartCanvas:
 
     def admit_call(self, args):
         canvas, binding = self.binding(args['canvasId'], args.get('expectedRevision'))
+        if binding.get('author') == 'agent':
+            raise api.AppError('This tool was not granted to this canvas view.', 403)
         server = next(s for s in self.service.state['smartTools']['servers']
                       if s['id'] == binding['serverId'])
         if server.get('status') not in {None, 'connected'}:
@@ -323,9 +335,19 @@ class SmartCanvas:
                     'reference':reference(canvas),'activated':activate}
 
     def context(self, args):
-        canvas, _ = self.binding(args['canvasId'], args.get('expectedRevision'))
+        canvas, binding = self.binding(args['canvasId'], args.get('expectedRevision'))
+        if binding.get('author') != 'agent' and not self.service.smart_tools:
+            raise api.AppError('Smart Tools service is unavailable.')
         context = args['context']
         if len(json.dumps(context).encode()) > 16000:
             raise api.AppError('App view context must be 16 KB or smaller.')
         canvas['mcp']['context'] = copy.deepcopy(context)
         canvas['mcp']['contextUpdatedAt'] = time.time()
+        # Persist updated mcpState immediately so context survives restarts
+        # without requiring an intervening canvas.close().
+        from .resource_files import put
+        row = next((r for r in self.service.state.get('canvasArtifacts', [])
+                    if r['id'] == canvas['id']), None)
+        if row is not None:
+            row['mcpState'] = put(self.service.db, canvas['mcp'])
+        self.service._publish_changes(globals={'canvas', 'canvasArtifacts'})

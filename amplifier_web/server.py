@@ -678,7 +678,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     async def smart_canvas_status(request):
         check_tool_view(request)
         from .mcp_view_recovery import inspect
-        return web.json_response(inspect(service, request.match_info['identity']), headers={'Cache-Control': 'no-store'})
+        status = inspect(service, request.match_info['identity'])
+        status['sandbox'] = app['mcp_sandbox'].status_for(f"{request.scheme}://{request.host}")
+        return web.json_response(status, headers={'Cache-Control': 'no-store'})
 
     app.router.add_get('/api/canvas/{identity}/status', smart_canvas_status)
 
@@ -708,6 +710,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     async def smart_canvas_tools(request):
         check_tool_view(request)
         _, binding = service.smart_canvas.binding(request.match_info['identity'])
+        if binding.get('author') == 'agent':
+            return web.json_response({'tools': []})
         server = next(s for s in service.state['smartTools']['servers'] if s['id'] == binding['serverId'])
         tools = [t for t in await service.smart_tools.list_tools(server['id'], origin='app') if t['name'] in binding['allowedTools']]
         check_tool_view(request)

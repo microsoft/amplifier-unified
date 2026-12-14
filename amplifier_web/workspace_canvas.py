@@ -23,12 +23,13 @@ MAX_IMAGE = 5_000_000
 MAX_PDF = 20_000_000
 MAX_HTML = 20_000_000
 MAX_SURFACE = 100_000
+MAX_APP_DATA = 256_000
 
 
 class ReferencedFileChanged(ValueError):
     """The bytes read for a preview are not the exact referenced version."""
 
-KINDS = ['auto', 'text', 'markdown', 'code', 'html', 'mermaid', 'dot', 'json', 'jsonl', 'image', 'pdf', 'a2ui', 'browser', 'babylon', 'settings', 'context-inspector']
+KINDS = ['auto', 'text', 'markdown', 'code', 'html', 'mermaid', 'dot', 'json', 'jsonl', 'image', 'pdf', 'a2ui', 'browser', 'babylon', 'mcp-app', 'settings', 'context-inspector']
 EXTENSIONS = {'.pdf':'pdf', '.md':'markdown', '.markdown':'markdown', '.html':'html', '.htm':'html',
     '.mmd':'mermaid', '.mermaid':'mermaid', '.dot':'dot', '.gv':'dot', '.json':'json',
     '.jsonl':'jsonl', '.ndjson':'jsonl', **{x:'image' for x in ['.png','.jpg','.jpeg','.webp','.gif']},
@@ -278,7 +279,7 @@ def canvas_command(state, action, args, origin, *, file_root=None):
             _error("Canvas files must be inside the selected workspace.")
         if not path.is_file():
             _error("Choose an existing file to preview.")
-        limit = MAX_PDF if kind == "pdf" else MAX_IMAGE if kind == "image" else MAX_HTML if kind in {"html","babylon"} else MAX_TEXT
+        limit = MAX_PDF if kind == "pdf" else MAX_IMAGE if kind == "image" else MAX_HTML if kind in {"html","babylon","mcp-app"} else MAX_TEXT
         with path.open("rb") as file:
             data = file.read(limit + 1)
         if args.get('expectedSha256'):
@@ -317,6 +318,20 @@ def canvas_command(state, action, args, origin, *, file_root=None):
         canvas["content"] = content
     if kind in {'mermaid', 'dot'} and len(canvas.get('content', '')) > 50_000:
         _error('Diagrams must be 50,000 characters or smaller.')
+    if kind == 'mcp-app':
+        if not canvas.get('content', '').strip():
+            _error('Supply HTML content or a workspace HTML file path for an MCP App canvas.')
+        data = args.get('data')
+        if data is not None:
+            if not isinstance(data, dict) or len(json.dumps(data).encode('utf-8')) > MAX_APP_DATA:
+                _error('MCP App initial data must be a JSON object of 256 KB or smaller.')
+        canvas['mcp'] = {
+            'author': 'agent',
+            'allowedTools': [],
+            'toolArguments': copy.deepcopy(data or {}),
+            'context': {},
+        }
+        canvas['_versionWrite'] = True
     from .canvas_versions import match_file
     match_file(state, canvas)
     canvas['_versionWrite'] = True

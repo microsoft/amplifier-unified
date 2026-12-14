@@ -311,6 +311,7 @@ async def install_app_access(coordinator, bridge, *, execution_role):
     class AppControl:
         name = 'app_control'
         description = ('See and operate the Amplifier app and its visual canvas. Use canvas.show to display '
+            'interactive MCP Apps (kind:"mcp-app", standard MCP Apps 2026-01-26 UX with live theme/resize/context), '
             'interactive HTML, Markdown, Mermaid, Graphviz DOT, code, JSON, images or A2UI. '
             'history searches/lists/reads saved conversations without starting work. '
             'get_state includes visible UI, canvas content/render status, drafts, panels and workers. '

@@ -35,8 +35,10 @@ def _names(config: dict, *, computer: bool = True) -> tuple[list[str], list[str]
     ips = ["127.0.0.1", "::1"]
     origins = list(config["public_origins"])
     sandbox = config.get("mcp_sandbox")
-    if sandbox and sandbox.get("tls"):
+    if sandbox and sandbox.get("tls") and sandbox.get("origin"):
         origins.append(sandbox["origin"])
+    elif computer and (sandbox is None or (isinstance(sandbox, dict) and sandbox.get("mode") == "auto")):
+        hosts.append("mcp-sandbox.localhost")
     for origin in origins:
         host = canonical_host(urlsplit(origin).hostname)
         try:
@@ -266,6 +268,9 @@ def certificate_checks(data_dir: Path, config: dict) -> list[dict]:
         dns, ips = [], []
 
     hosts = list(config['bind']) + [urlsplit(origin).hostname for origin in config['public_origins']]
+    sandbox = config.get('mcp_sandbox')
+    if isinstance(sandbox, dict) and sandbox.get('tls') and sandbox.get('origin'):
+        hosts.append(urlsplit(sandbox['origin']).hostname)
     for host in dict.fromkeys(hosts):
         if host in {'0.0.0.0', '::'}:
             continue  # A wildcard bind is not a client identity.
