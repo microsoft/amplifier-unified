@@ -416,6 +416,8 @@ class ExternalConversations:
                     current['externalAgent'].pop('activeInputId', None)
                     current['externalAgent'].pop('activeAgentId', None)
                     finish(current, 'error' if uncertain else 'stopped')
+                from .chat_navigation import settle_activity
+                settle_activity(current)
                 self.service._publish_changes(sessions={sid})
                 return {'delivery': delivery, 'inputId': input_id}
             self.guard(current, 'conversation.send', {'recipientAgentId': identity}, admitted=True)
@@ -791,6 +793,21 @@ class ExternalConversations:
             return {'outcome': {'outcome': 'cancelled'}}
         return await self.approvals.request(sid, identity, turn, tool, options)
 
+    def _record_completion(self, session, message, input_ids):
+        if not message.get('text', '').strip():
+            return
+        generation = {
+            'generation_id': message['id'],
+            'input_ids': list(input_ids),
+            'text': message['text'],
+            'at': message['createdAt'],
+            'active_job_ids': [],
+        }
+        from .attention import completed
+        completed(session, generation)
+        if self.service.management:
+            self.service._task(self.service._notify_completion(copy.deepcopy(session), copy.deepcopy(generation)))
+
     async def _settle(self, sid, turn, delivery, status, *, stop_reason=None, error=None, response=None):
         async with self.service.lock:
             session = self.service._session(sid)
@@ -801,9 +818,10 @@ class ExternalConversations:
             raw_cause = meta.get('stopCause')
             stop_cause = raw_cause.strip() if isinstance(raw_cause, str) and raw_cause.strip() else None
             notice = stop_reason_notice(stop_reason, stop_cause)
+            assistant_message = None
             if session.get('streaming'):
                 extra = {'stopReason': stop_reason} if notice else {}
-                self.service._message(session, 'assistant', session['streaming'], inputId=turn.input_id,
+                assistant_message = self.service._message(session, 'assistant', session['streaming'], inputId=turn.input_id,
                                       source='external', agentId=binding['id'], agentLabel=binding['label'], **extra)
             elif notice:
                 self.service._message(session, 'assistant', notice, inputId=turn.input_id,
@@ -826,8 +844,13 @@ class ExternalConversations:
                 error = notice
             if error:
                 session['error'] = error
+                session['errorAt'] = time.time()
             self.service._delivery(session, turn.input_id, delivery)
             finish(session, 'completed' if status == 'idle' else 'stopped' if status == 'stopped' else 'error')
+            if status == 'idle' and not error and assistant_message is not None:
+                self._record_completion(session, assistant_message, [turn.input_id])
+            from .chat_navigation import settle_activity
+            settle_activity(session)
             self.service._publish_changes(sessions={sid})
 
     async def stop(self, sid):

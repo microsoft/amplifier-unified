@@ -669,3 +669,55 @@ async def test_shared_room_rejects_conversation_retry_explicitly(app_factory, tm
     assert rejected.value.status == 409
     assert len(work(tmp_path, 'alpha')) == before_alpha
     assert len(work(tmp_path, 'beta')) == before_beta
+
+
+async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_turns(
+        app_factory, tmp_path, monkeypatch):
+    from amplifier_web.management import Management
+    notified = []
+
+    async def fake_send(session_snapshot, generation):
+        notified.append((session_snapshot, generation))
+
+    app = app_factory()
+    app.management = Management(app)
+    monkeypatch.setattr(app.management.notifications, 'send', fake_send)
+    session = await room(app, tmp_path)
+    sid = session['id']
+
+    # Stopped turn with partial outputs does not record completion or notify.
+    await send(app, sid, 'wait-for-stop', 'shared-stop-first')
+    await until(lambda: len(session.get('externalStreams', {})) == 2)
+    await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-shared-unread')
+    await idle(app, sid)
+    await asyncio.gather(*list(app.tasks))
+    assert 'completion' not in session
+    assert not session.get('navigationActivityPending')
+    assert not any(row['id'] == 'completion:' + sid for row in app.get_state()['attention']['items'])
+    assert notified == []
+
+    # Clean participant replies record completion, settle navigation, and notify.
+    await send(app, sid, 'hello room', 'shared-clean-1')
+    await idle(app, sid)
+    await asyncio.gather(*list(app.tasks))
+    assert session['status'] == 'idle'
+    assert session.get('completion') and not session.get('navigationActivityPending')
+    assert session['navigationActivityAt'] >= session['completion']['at']
+    attention = app.get_state()['attention']
+    assert attention['sessions'] == {sid: 1}
+    item = next(row for row in attention['items'] if row['id'] == 'completion:' + sid)
+    assert item['title'] == 'Response ready' and not item['read']
+    nav_row = next(row for row in app.browser_state()['chatNavigation']['items'] if row['id'] == sid)
+    assert nav_row['activity'] == {'kind': 'unread', 'label': 'New response'}
+    assert nav_row['recentActivityAt'] >= session['completion']['at']
+    assert len(notified) >= 1 and all(entry[0]['id'] == sid for entry in notified)
+
+    # Reading clears unread; a subsequent reply creates a new completion and shows unread again.
+    first_completion = dict(session['completion'])
+    await app.dispatch('attention.read', {'ids': [item['id']], 'fingerprints': {item['id']: item['fingerprint']}})
+    assert sid not in app.get_state()['attention']['sessions']
+    await send(app, sid, 'follow up', 'shared-clean-2')
+    await idle(app, sid)
+    await asyncio.gather(*list(app.tasks))
+    assert session['completion']['id'] != first_completion['id']
+    assert app.get_state()['attention']['sessions'] == {sid: 1}
