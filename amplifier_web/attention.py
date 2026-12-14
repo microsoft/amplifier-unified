@@ -4,6 +4,12 @@ import json
 from collections import Counter
 
 
+CONNECTION_FAILURE_ACTIONS = {
+    'smartTools.call', 'smartTools.schemas', 'smartTools.discover',
+    'smartTools.resources', 'smartTools.readResource',
+}
+
+
 def connection_failure_key(operation):
     """Group host pre-dispatch refusals, never tool results or uncertain work.
 
@@ -12,16 +18,17 @@ def connection_failure_key(operation):
     display grouping only: no receipt is edited, retried or reclassified.
     """
     from .smart_tool_lifecycle import CONNECTION_UNAVAILABLE
-    if (operation.get('status') != 'failed' or operation.get('origin') != 'app'
-            or operation.get('action') != 'smartTools.call'
+    if (operation.get('status') != 'failed'
+            or operation.get('action') not in CONNECTION_FAILURE_ACTIONS
             or operation.get('result') is not None):
         return None
     typed = (operation.get('failureReason') == 'connection_unavailable'
              and operation.get('requestState') == 'not_sent')
     legacy = not operation.get('failureReason') and operation.get('error') == CONNECTION_UNAVAILABLE
     server = operation.get('target', {}).get('id')
-    configuration = operation.get('configuration')
-    return (server, configuration) if server and configuration and (typed or legacy) else None
+    if not server or not (typed or legacy):
+        return None
+    return (server, operation.get('configuration') or '')
 
 
 def make_item(read, key, title, section, page, detail='', version=None, previous_titles=(), **target):
@@ -136,12 +143,22 @@ def snapshot(state, *, session_items=None):
                 connection_groups.setdefault(group, []).append(op)
             else:
                 add('smart-tool:'+op['id'],'Smart Tool needs attention','capabilities','smart-tools',op.get('error','The tool did not finish.'),op.get('updatedAt'))
+    servers_by_id = {
+        row['id']: row for row in state.get('smartTools', {}).get('servers', [])
+        if isinstance(row, dict) and row.get('id')
+    }
     for (server_id, configuration), operations in connection_groups.items():
+        server = servers_by_id.get(server_id)
+        # CX6: clear stale pre-dispatch connection banners once the server is
+        # connected again or has been removed; receipts remain in tool activity.
+        if server is None or server.get('status') == 'connected':
+            continue
         group_id = hashlib.sha256(json.dumps([server_id, configuration]).encode()).hexdigest()[:24]
         count = len(operations)
+        label = server.get('name') or server_id
         add('smart-tool-connection:'+group_id, 'Smart Tool connection needs attention',
             'capabilities', 'smart-tools',
-            f'{count} recent request'+('s' if count != 1 else '')+' could not use this connection. Reconnect in Settings; individual records remain in tool activity.',
+            f'{label}: {count} recent request'+('s' if count != 1 else '')+' could not use this connection. Reconnect in Settings; individual records remain in tool activity.',
             sorted((op['id'], op.get('updatedAt')) for op in operations),
             operationIds=[op['id'] for op in operations], serverId=server_id)
         # A projection upgrade must not resurrect already reviewed receipts.
