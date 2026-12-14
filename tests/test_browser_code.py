@@ -2600,7 +2600,7 @@ def test_host_serves_the_owner_page_and_the_command_keeps_its_one_job(home, monk
     capsys.readouterr()
 
 
-def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch):
+def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch, tmp_path):
     from amplifier_web import settings_navigation
     assert "remote-sign-in" in settings_navigation.GLOBAL_PAGES
     reported = settings_navigation.settings_state({
@@ -2619,7 +2619,6 @@ def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch
                     "id": "remote-sign-in",
                     "title": "Sign-in from other devices",
                     "scope": "Browsers on other devices",
-                    "parent": "computers",
                     "sections": [{
                         "title": "Sign-in from other devices",
                         "controls": [{
@@ -2632,8 +2631,10 @@ def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch
             ],
         }],
     }
-    monkeypatch.setattr(settings_navigation, "_load_client_catalog", lambda: sample_catalog)
-    settings_navigation.catalog_entries.cache_clear()
+    catalog_file = tmp_path / "settings-catalog.json"
+    catalog_file.write_text(json.dumps(sample_catalog), encoding="utf-8")
+    monkeypatch.setattr(settings_navigation, "CATALOG_PATH", catalog_file)
+    settings_navigation._load_catalog.cache_clear()
     try:
         entries = {row["id"]: row for row in settings_navigation.catalog_entries()}
         pw = entries["sign-in-password"]
@@ -2645,4 +2646,4 @@ def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch
             "Set or change the password",
         ]
     finally:
-        settings_navigation.catalog_entries.cache_clear()
+        settings_navigation._load_catalog.cache_clear()
