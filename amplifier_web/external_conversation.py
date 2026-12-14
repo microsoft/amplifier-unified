@@ -457,6 +457,9 @@ class ExternalConversations:
             options = {'source': copy.deepcopy(binding.get('instanceSource') or room_source(sid, origins[0] if origins else None))}
             if is_shared(session) and getattr(self.service, 'room_context', None):
                 options['room_context'] = lambda: self.service.room_context.descriptor(sid, identity)
+            providers = self._mcp_providers(sid, identity)
+            if providers:
+                options['mcp_providers'] = providers
             saved = dict(binding)
             self.editing.add(key)
         try:
@@ -483,6 +486,12 @@ class ExternalConversations:
                     self.shared._schedule(session)
                 self.consider_retirement(session, identity, participant)
 
+    def _mcp_providers(self, sid, identity):
+        canvas = getattr(self.service, 'external_canvas', None)
+        if canvas is None:
+            return ()
+        return (('externalCanvas', lambda: canvas.descriptor(sid, identity)),)
+
     async def _binding(self, sid, identity, value):
         async with self.service.lock:
             session = self.service._session(sid)
@@ -502,9 +511,10 @@ class ExternalConversations:
             original = next(row for row in reversed(session['messages'])
                             if row.get('inputId') == turn.input_id and row['role'] == 'user')
             source_proof = copy.deepcopy(original)
+            providers = self._mcp_providers(sid, turn.agent_id)
             await asyncio.wait_for(turn.participant.connect(
                 dict(binding), lambda value: self._binding(sid, turn.agent_id, value),
-                source=source_ref), 30)
+                mcp_providers=providers or None, source=source_ref), 30)
             async with self.service.lock:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:

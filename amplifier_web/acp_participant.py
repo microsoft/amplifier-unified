@@ -122,9 +122,27 @@ class ACPParticipant:
               and message.get('id') == self._active_prompt_id):
             self._active_prompt_id = None
 
-    async def connect(self, binding, save_binding, *, room_context=None, source=None):
+    def _mcp_servers(self, initialized, room_context, mcp_providers):
+        from acp.schema import HttpMcpServer
+        servers = []
+        http = initialized.agent_capabilities.mcp_capabilities
+        supports_http = bool(http and http.http)
+        providers = []
+        if room_context is not None:
+            providers.append(('roomContext', room_context))
+        for provider in (mcp_providers or ()):
+            providers.append(provider if isinstance(provider, tuple) else (None, provider))
+        for capability, get_descriptor in providers:
+            descriptor = get_descriptor() if supports_http else None
+            if descriptor is not None:
+                servers.append(HttpMcpServer.model_validate(descriptor))
+            if capability:
+                self.capabilities[capability] = descriptor is not None
+        return servers
+
+    async def connect(self, binding, save_binding, *, room_context=None, mcp_providers=None, source=None):
         from acp import PROTOCOL_VERSION, RequestError, spawn_agent_process
-        from acp.schema import ClientCapabilities, HttpMcpServer
+        from acp.schema import ClientCapabilities
 
         if self.connection is not None and self.process.returncode is None:
             if not self._retirement_uncertain and not self._instance_refresh:
@@ -170,13 +188,7 @@ class ACPParticipant:
             self.capabilities = {'text': True, 'streaming': True, 'stop': True,
                                  'resume': bool(sessions and sessions.resume is not None),
                                  'nativeControls': False}
-            servers = []
-            if room_context is not None:
-                http = initialized.agent_capabilities.mcp_capabilities
-                descriptor = room_context() if http and http.http else None
-                if descriptor is not None:
-                    servers = [HttpMcpServer.model_validate(descriptor)]
-                self.capabilities['roomContext'] = bool(servers)
+            servers = self._mcp_servers(initialized, room_context, mcp_providers)
             identity = binding.get('sessionId')
             if identity and not self.capabilities['resume']:
                 raise ValueError('This agent cannot resume its saved session. The binding was preserved.')
