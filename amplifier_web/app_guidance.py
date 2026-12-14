@@ -202,9 +202,23 @@ async def install_app_access(coordinator, bridge, *, execution_role):
                             return ToolResult(success=False, error={
                                 'code': 'work_check_timeout' if failure == 'timeout' else 'work_check_unavailable',
                                 'message': f'The host execution check {reason} before it completed. The tool was not run.'})
-                        return ToolResult(success=False, error={
-                            'code': 'work_precondition_unavailable',
-                            'message': 'Current Work requirements or host execution scope are unavailable.'})
+                        defaults = {
+                            'work_coverage_unavailable': 'Current Work requirements or originating-call coverage are unavailable.',
+                            'work_execution_scope_invalid': 'The current host or worker execution scope is no longer valid. The tool was not run.',
+                            'work_precondition_unavailable': 'Current Work requirements or host execution scope are unavailable.',
+                        }
+                        raw_code = result.get('code') if isinstance(result, dict) else None
+                        code = raw_code if raw_code in defaults else 'work_precondition_unavailable'
+                        raw_reason = result.get('reason') if isinstance(result, dict) else None
+                        cleaned = raw_reason.strip() if isinstance(raw_reason, str) else ''
+                        if not cleaned:
+                            message = defaults[code]
+                        elif len(cleaned) <= 300:
+                            message = cleaned
+                        else:
+                            clipped = cleaned[:299].rsplit(None, 1)[0].rstrip(' ,;:')
+                            message = (clipped or cleaned[:299]) + '…'
+                        return ToolResult(success=False, error={'code': code, 'message': message})
                     mark(timing, 'body.start')
                     try:
                         skill_guard = coordinator.get_capability("web.mcp_skills.guard_tool")

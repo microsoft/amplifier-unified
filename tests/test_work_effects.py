@@ -426,6 +426,12 @@ async def test_real_delivery_worker_and_service_join_at_effect(app, fault, targe
         arguments = {**arguments, 'unexpected': True}
     call = ToolCall(id='joined-call', name=name, arguments=arguments)
     before = retained_bytes(app)
+    recorded_results = []
+    async def observe_post(event, data):
+        recorded_results.append(data.get('result'))
+        return HookResult()
+    from amplifier_core import HookResult
+    adapter.hooks.register('tool:post', observe_post, name='observe-joined-result')
     _, _, result = await adapter.loop._execute_tool_only(call, adapter.tools, adapter.hooks, None, c)
     if fault == 'none':
         if target == 'tool':
@@ -436,4 +442,276 @@ async def test_real_delivery_worker_and_service_join_at_effect(app, fault, targe
     else:
         assert effects == [] and 'joined-pin' not in retained_bytes(app)
         assert retained_bytes(app) == before
-        assert result
+        assert result and recorded_results
+        tool_res = recorded_results[-1]
+        assert tool_res['success'] is False
+        error = tool_res['error']
+        if target == 'tool':
+            expected_code = 'work_execution_scope_invalid' if fault == 'host_stop' else 'work_coverage_unavailable'
+            assert error['code'] == expected_code
+            assert error['message'] != 'Current Work requirements or host execution scope are unavailable.'
+            if fault == 'host_stop':
+                assert 'stopped' in error['message'].lower()
+            elif fault == 'changed_args':
+                assert 'Originating call scope' in error['message']
+            elif fault == 'uncovered':
+                assert 'required-content coverage' in error['message']
+            elif fault == 'promise':
+                assert 'input lineage' in error['message']
+        else:
+            if fault == 'host_stop':
+                assert 'stopped' in error['message'].lower()
+            elif fault == 'uncovered':
+                assert 'required-content coverage' in error['message']
+
+
+async def test_work_precondition_denials_preserve_codes_and_sanitize_errors(app, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from amplifier_core import ToolResult
+    from amplifier_web.app_guidance import install_app_access
+    from amplifier_web.errors import AppError
+
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, 'refusal-codes')
+    _, child = await assert_available_commission(app, owner, item, 'refusal-codes-commission')
+    required = (await current_work(app, child))['required']
+    args = tool_args()
+
+    # Missing coverage -> work_coverage_unavailable with truthful reason.
+    uncovered = await check(app, child, args)
+    assert uncovered['allowed'] is False and uncovered['effectAuthorized'] is False
+    assert uncovered['code'] == 'work_coverage_unavailable'
+    assert 'originating-call coverage' in uncovered['reason']
+
+    # Wrong principal -> work_execution_scope_invalid with truthful reason bounded cleanly (no mid-word slice).
+    wrong_principal = await app.app_bridge('work.effect.check', {
+        **args, **transport(child, principal='delegated-runtime')}, child['id'])
+    assert wrong_principal['allowed'] is False
+    assert wrong_principal['code'] == 'work_execution_scope_invalid'
+    assert 'root-only' in wrong_principal['reason'].lower() and 'child cannot borrow' in wrong_principal['reason'].lower()
+    assert len(wrong_principal['reason']) <= 300
+    assert wrong_principal['reason'].endswith('…') and not wrong_principal['reason'].endswith('whil…')
+
+    # Non-AppError exception inside required() and association() must not leak raw exception details.
+    original_sources = app.work_invocation.sources
+    monkeypatch.setattr(app.work_invocation, 'sources', lambda *a, **k: (_ for _ in ()).throw(ValueError('secret-internal-source:/private')))
+    sanitized = await check(app, child, args)
+    monkeypatch.setattr(app.work_invocation, 'sources', original_sources)
+    assert sanitized['allowed'] is False
+    assert sanitized['code'] == 'work_coverage_unavailable'
+    assert 'secret-internal-source' not in (sanitized.get('reason') or '')
+
+    original_association = app.work_invocation.association
+    monkeypatch.setattr(app.work_invocation, 'association', lambda *a, **k: (_ for _ in ()).throw(ValueError('secret-lineage:/private')))
+    header = (await current_work(app, child))['required']
+    monkeypatch.setattr(app.work_invocation, 'association', original_association)
+    assert header['status'] == 'unavailable'
+    assert header['coverage']['unsupportedInputs']
+    assert all('secret-lineage' not in row['reason'] for row in header['coverage']['unsupportedInputs'])
+    assert all(row['reason'] == 'Input lineage is unavailable.' for row in header['coverage']['unsupportedInputs'])
+
+    # Host stop -> work_execution_scope_invalid in both check() and guard().
+    witness = trusted_fixture(child, required, args)
+    await app.dispatch('conversation.stop', {'sessionId': child['id']}, command_id='refusal-codes-stop')
+    stopped = await check(app, child, args, witness)
+    assert stopped['allowed'] is False
+    assert stopped['code'] == 'work_execution_scope_invalid'
+    assert 'stopped' in stopped['reason'].lower()
+
+    with pytest.raises(AppError) as caught:
+        await app_effect(app, child, 'session.pin', {'id': child['id'], 'pinned': True}, 'stopped-pin')
+    assert caught.value.code == 'work_execution_scope_invalid'
+    assert 'stopped' in str(caught.value).lower()
+
+    # guard() calling root change -> work_execution_scope_invalid.
+    from amplifier_web.workspace_work_effects import APP_EFFECT, guard
+    token = APP_EFFECT.set({'sessionId': owner['id'], 'toolName': 'app_control', 'toolInput': {}, 'toolCallId': 'root-change'})
+    try:
+        with pytest.raises(AppError) as root_changed:
+            guard(app, 'session.pin', {'id': child['id'], 'pinned': True}, 'agent', child['id'])
+    finally:
+        APP_EFFECT.reset(token)
+    assert root_changed.value.code == 'work_execution_scope_invalid'
+    assert 'calling root changed' in str(root_changed.value).lower()
+
+    # Full-access stale generation & post-Stop must propagate work_execution_scope_invalid (never collapse).
+    item_full = await prepared_work(app, owner, 'refusal-codes-full')
+    _, full_child = await assert_available_commission(app, owner, item_full, 'refusal-codes-full-commission')
+    current_access = await app.dispatch('access.get', {'sessionId': full_child['id']}, command_id='refusal-full-get')
+    await app.dispatch('access.set', {
+        'sessionId': full_child['id'], 'scope': 'session', 'mode': 'full',
+        'expectedRevision': current_access['result']['revision'],
+    }, command_id='refusal-full-set')
+
+    stale_gen = await app.app_bridge('work.effect.check', {
+        **args, **transport(full_child, generation_id='stale-gen-id')}, full_child['id'])
+    assert stale_gen['allowed'] is False and stale_gen['effectAuthorized'] is False
+    assert stale_gen['code'] == 'work_execution_scope_invalid'
+    assert 'transport-bound root generation' in stale_gen['reason']
+
+    await app.dispatch('conversation.stop', {'sessionId': full_child['id']}, command_id='refusal-full-stop')
+    stopped_full = await app.app_bridge('work.effect.check', {
+        **args, **transport(full_child)}, full_child['id'])
+    assert stopped_full['allowed'] is False and stopped_full['effectAuthorized'] is False
+    assert stopped_full['code'] == 'work_execution_scope_invalid'
+    assert 'crossed Stop' in stopped_full['reason']
+
+    with pytest.raises(AppError) as caught_full:
+        await app_effect(app, full_child, 'session.pin', {'id': full_child['id'], 'pinned': True}, 'stopped-full-pin')
+    assert caught_full.value.code == 'work_execution_scope_invalid'
+    assert 'crossed Stop' in str(caught_full.value)
+
+    # WorkCheckedTool falls back safely on unknown codes and blank/missing reasons.
+    caps, tools = {}, {}
+    class Probe:
+        name = 'probe'
+        async def execute(self, value):
+            return ToolResult(success=True, output='ran')
+    tools['probe'] = Probe()
+    c = SimpleNamespace(
+        session_id='refusal-wrapper',
+        get=lambda kind: tools if kind == 'tools' else None,
+        get_capability=caps.get,
+        register_capability=caps.__setitem__,
+        hooks=SimpleNamespace(register=lambda *a, **k: None),
+        mount=AsyncMock(side_effect=lambda kind, tool, name=None: tools.__setitem__(name or tool.name, tool)),
+    )
+    responses = [
+        {'allowed': False, 'code': 'work_coverage_unavailable', 'reason': 'No authenticated originating-call coverage.'},
+        {'allowed': False, 'code': 'work_execution_scope_invalid', 'reason': '   '},
+        {'allowed': False, 'code': 'unexpected_code', 'reason': 'Unknown host refusal.'},
+        {'allowed': False, 'checkFailure': 'timeout', 'reason': 'private timeout detail'},
+    ]
+    c.register_capability('web.work_effect_check', AsyncMock(side_effect=responses))
+    await install_app_access(c, AsyncMock(return_value={}), execution_role='root')
+
+    r1 = await tools['probe'].execute({})
+    assert r1.error == {'code': 'work_coverage_unavailable', 'message': 'No authenticated originating-call coverage.'}
+    r2 = await tools['probe'].execute({})
+    assert r2.error['code'] == 'work_execution_scope_invalid'
+    assert 'execution scope' in r2.error['message'] and 'The tool was not run.' in r2.error['message']
+    r3 = await tools['probe'].execute({})
+    assert r3.error == {'code': 'work_precondition_unavailable', 'message': 'Unknown host refusal.'}
+    r4 = await tools['probe'].execute({})
+    assert r4.error['code'] == 'work_check_timeout'
+    assert 'private timeout detail' not in r4.error['message'] and 'The tool was not run.' in r4.error['message']
+
+
+async def test_safe_tools_invariants_and_gated_tool_refusals(app):
+    from amplifier_web.workspace_work_effects import SAFE_TOOLS, recovery_read
+
+    assert SAFE_TOOLS == frozenset({'read_file', 'grep', 'glob'})
+    for name in ('read_file', 'grep', 'glob'):
+        assert recovery_read(name, {})
+
+    # todo, session_transcript, load_skill (including metadata discovery), file writes,
+    # shell checks, network, delegation, and workflow tools all remain Work-gated.
+    for blocked_name, blocked_input in (
+        ('todo', {'action': 'list'}),
+        ('todo', {'action': 'create', 'todos': []}),
+        ('session_transcript', {'max_messages': 10}),
+        ('load_skill', {'list': True}),
+        ('load_skill', {'search': 'coordinate-work'}),
+        ('load_skill', {'info': 'unified-app'}),
+        ('load_skill', {'skill_name': 'coordinate-work'}),
+        ('load_skill', {'source': 'https://example.invalid/skills.git'}),
+        ('write_file', {'file_path': 'note.txt', 'content': 'hello'}),
+        ('edit_file', {}),
+        ('apply_patch', {}),
+        ('bash', {'command': 'docker ps'}),
+        ('tool_exec', {}),
+        ('web_search', {}),
+        ('web_fetch', {'url': 'https://example.invalid'}),
+        ('delegate', {}),
+        ('task', {}),
+        ('recipes', {'operation': 'list'}),
+        ('mode', {'operation': 'set', 'name': 'plan'}),
+        ('list_dir', {}),
+        ('read_transcript', {}),
+        ('image_generate', {}),
+        ('mcp_custom', {}),
+    ):
+        assert not recovery_read(blocked_name, blocked_input)
+
+    # End-to-end check() under active Work: SAFE_TOOLS remain allowed without coverage,
+    # while gated tools (including scoped bash #2565, task-local write_file #2546,
+    # todo, session_transcript, and load_skill) are refused with structured codes/reasons.
+    owner = app.state['sessions'][0]
+    item = await prepared_work(app, owner, 'safe-tools-e2e')
+    _, child = await assert_available_commission(app, owner, item, 'safe-tools-e2e-commission')
+
+    for idx, name in enumerate(('read_file', 'grep', 'glob')):
+        allowed = await check(app, child, {'toolName': name, 'toolInput': {}, 'toolCallId': f'safe-{name}-{idx}'})
+        assert allowed['allowed'] is True and allowed['effectAuthorized'] is False
+
+    for idx, (name, tool_input) in enumerate((
+        ('bash', {'command': 'docker ps --filter name=test'}),
+        ('write_file', {'file_path': 'task-local/notes.md', 'content': 'saved'}),
+        ('todo', {'action': 'create', 'todos': [{'content': 'Step 1', 'activeForm': 'Doing step 1', 'status': 'in_progress'}]}),
+        ('session_transcript', {'max_messages': 10}),
+        ('load_skill', {'list': True}),
+        ('load_skill', {'search': 'coordinate-work'}),
+        ('load_skill', {'info': 'unified-app'}),
+        ('load_skill', {'skill_name': 'coordinate-work'}),
+        ('web_fetch', {'url': 'https://example.invalid'}),
+        ('recipes', {'operation': 'list'}),
+        ('mode', {'operation': 'set', 'name': 'plan'}),
+    )):
+        denied = await check(app, child, {'toolName': name, 'toolInput': tool_input, 'toolCallId': f'blocked-{name}-{idx}'})
+        assert denied['allowed'] is False and denied['effectAuthorized'] is False
+        assert denied['code'] == 'work_coverage_unavailable'
+        assert 'originating-call coverage' in denied['reason']
+
+    # Stale native child is still refused even for SAFE_TOOLS.
+    stale_child_envelope = {
+        **transport(child, principal='stale-child'),
+        '_childOrigin': {
+            'schemaVersion': 1, 'rootSessionId': child['id'], 'runtimeSessionId': 'stale-child',
+            'runId': 'old-run', 'generationId': 'old-gen', 'executionRevision': 0, 'interruptionRevision': 0,
+        },
+    }
+    stale = await app.app_bridge('work.effect.check', {
+        'toolName': 'read_file', 'toolInput': {'file_path': 'README.md'}, 'toolCallId': 'stale-read',
+        **stale_child_envelope,
+    }, child['id'])
+    assert stale['allowed'] is False and stale['code'] == 'work_execution_scope_invalid'
+    assert 'native child execution is no longer current' in stale['reason']
+
+
+async def test_effect_check_non_json_argument_mutation_fails_closed():
+    import asyncio
+    from types import SimpleNamespace
+    from amplifier_web.runtime_worker import Worker
+
+    worker = Worker()
+    worker.runtime = SimpleNamespace(generation={'id': 'gen-1', 'input_ids': ['in-1']}, closed=False, stop_requested=False)
+    worker.activation_gate = SimpleNamespace(current_valid=True)
+    caps = {}
+    coordinator = SimpleNamespace(
+        session_id='root-1',
+        session_state={},
+        cancellation=SimpleNamespace(is_cancelled=False),
+        _tool_dispatch_contexts={},
+        get_capability=caps.get,
+        register_capability=caps.__setitem__,
+    )
+    payload = {'value': 'original'}
+
+    async def bridge(op, data):
+        assert op == 'work.effect.check'
+        payload['value'] = object()
+        return {'allowed': True, 'effectAuthorized': False}
+
+    worker.bridge = bridge
+    worker.session = SimpleNamespace(coordinator=coordinator)
+    worker.app_access_bridge(coordinator)
+    effect_check = coordinator.get_capability('web.work_effect_check')
+    coordinator._tool_dispatch_contexts[asyncio.current_task()] = {'tool_call_id': 'call-1'}
+    try:
+        result = await effect_check('write_file', payload)
+    finally:
+        coordinator._tool_dispatch_contexts.pop(asyncio.current_task(), None)
+    assert result['allowed'] is False and result['effectAuthorized'] is False
+    assert result['code'] == 'work_execution_scope_invalid'
+    assert 'Tool arguments changed' in result['reason']

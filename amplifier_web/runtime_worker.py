@@ -581,7 +581,9 @@ class Worker:
                 inputs = copy.deepcopy((generation or {}).get('input_ids'))
                 child_scope = child_origin()
                 if assigned_run and child_scope is None:
-                    return {'allowed': False, 'effectAuthorized': False}
+                    return {'allowed': False, 'effectAuthorized': False,
+                            'code': 'work_execution_scope_invalid',
+                            'reason': 'The native child execution scope is unavailable. The tool was not run.'}
                 def current_control():
                     return (control is not None and control['valid']()
                         and self.control_invocations.get(asyncio.current_task()) is control
@@ -589,15 +591,21 @@ class Worker:
                         and control['arguments'] == arguments)
                 if (not gate or not gate.current_valid or not runtime
                         or runtime.closed or runtime.stop_requested or coordinator.cancellation.is_cancelled):
-                    return {'allowed': False, 'effectAuthorized': False}
+                    return {'allowed': False, 'effectAuthorized': False,
+                            'code': 'work_execution_scope_invalid',
+                            'reason': 'The conversation was stopped, cancelled, or is no longer active. The tool was not run.'}
                 if control is not None:
                     if not current_control():
-                        return {'allowed': False, 'effectAuthorized': False}
+                        return {'allowed': False, 'effectAuthorized': False,
+                                'code': 'work_execution_scope_invalid',
+                                'reason': 'The tool control execution owner is no longer valid. The tool was not run.'}
                     identity = control['callId']
                 elif dispatch and (generation or child_scope):
                     identity = dispatch.get('tool_call_id')
                 else:
-                    return {'allowed': False, 'effectAuthorized': False}
+                    return {'allowed': False, 'effectAuthorized': False,
+                            'code': 'work_execution_scope_invalid',
+                            'reason': 'No active tool dispatch or execution generation scope is available. The tool was not run.'}
                 try:
                     # The bridge owns the bounded transport deadline. Await it
                     # in this task so the actual dispatch origin stays attached.
@@ -607,16 +615,26 @@ class Worker:
                     return {'allowed': False, 'effectAuthorized': False, 'checkFailure': 'timeout'}
                 except ConnectionError:
                     return {'allowed': False, 'effectAuthorized': False, 'checkFailure': 'connection'}
-                if (self.runtime is not runtime
+                scope_changed = (self.runtime is not runtime
                         or (child_origin() != child_scope if child_scope else
                             runtime.generation is not generation or (generation or {}).get('input_ids') != inputs)
                         or not gate.current_valid or self.stop_revision != epoch
                         or runtime.closed or runtime.stop_requested or coordinator.cancellation.is_cancelled
                         or (not current_control() if control is not None else
                             getattr(coordinator, '_tool_dispatch_contexts', {}).get(asyncio.current_task()) is not dispatch
-                            or dispatch.get('tool_call_id') != identity)
-                        or json.dumps(arguments, sort_keys=True) != json.dumps(before, sort_keys=True)):
-                    return {'allowed': False, 'effectAuthorized': False}
+                            or dispatch.get('tool_call_id') != identity))
+                try:
+                    arguments_changed = json.dumps(arguments, sort_keys=True) != json.dumps(before, sort_keys=True)
+                except (TypeError, ValueError):
+                    arguments_changed = True
+                if arguments_changed:
+                    return {'allowed': False, 'effectAuthorized': False,
+                            'code': 'work_execution_scope_invalid',
+                            'reason': 'Tool arguments changed during the host execution check. The tool was not run.'}
+                if scope_changed:
+                    return {'allowed': False, 'effectAuthorized': False,
+                            'code': 'work_execution_scope_invalid',
+                            'reason': 'The worker execution scope changed during the host check. The tool was not run.'}
                 return result
             register('web.work_effect_check', effect_check)
             def capture_child_access(saved=None):
