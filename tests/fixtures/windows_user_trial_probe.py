@@ -2052,6 +2052,8 @@ def cli_application(root, checks, observation=None, guard=None):
         if observation is not None:
             observation["step"] = "app_create"
         assert "runtime" not in kwargs and "preload_providers" not in kwargs
+        if isinstance(kwargs.get("server_config"), dict):
+            kwargs = {**kwargs, "server_config": {**kwargs["server_config"], "mcp_sandbox": {"mode": "off"}}}
         app = await original(*args, **kwargs, preload_providers=False)
         assert type(app["service"].runtime) is RuntimeManager
         checks["defaultRuntime"] = "PASS"
