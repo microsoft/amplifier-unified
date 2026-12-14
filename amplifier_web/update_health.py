@@ -349,7 +349,7 @@ def setup_evidence(manager):
             digest = observed.get('bundleSha256')
             if not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest):
                 return {}
-        else:
+        elif observed.get('packaged') is not False:
             record = receipt_directory(manager.home) / 'runtime-installed.json'
             # Bind to the exact record status compared, still present unchanged.
             if observed.get('recordSha256') != hashlib.sha256(record.read_bytes()).hexdigest():

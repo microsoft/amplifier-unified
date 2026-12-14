@@ -41,6 +41,7 @@ def status(home):
         "prepared": True,
         "generation": None,
         "packaged": False,
+        "packageCount": 1,
         "profileCount": 0,
         "connectionRequired": _needs_connection(home),
         "workerReady": False,
