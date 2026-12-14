@@ -2548,6 +2548,45 @@ def test_page_devices_and_apps_gets_the_card_only_where_the_owner_page_works(hos
     assert entry.PASSWORD_PATH not in source and 'connect.js' not in source
 
 
+def test_state_tells_the_web_client_where_the_password_page_works(host, monkeypatch):
+    """Through the real middleware: the field is in the state of a browser that can set the password, and of no other."""
+    async def state(request):
+        return web.json_response(auth.with_history_scope(request, {"client": {"id": "b", "kind": "web"}, "revision": 1}))
+    host.router.add_get("/api/state-of-this-browser", state)
+
+    def client(session=..., **options):
+        session = auth.new_session(SECRET) if session is ... else session
+        headers = {**({"Cookie": f"{auth.SESSION_COOKIE}={session}"} if session else {}), **options.pop("headers", {})}
+        response = call(host, "/api/state-of-this-browser", method="GET", origin=None, headers=headers, **options)
+        assert response.status == 200, response.status
+        return json.loads(response.body)["client"]
+    here = client()
+    assert here["passwordSignIn"] is True and len(here["historyScope"]) == 64 and set(here) == {
+        "id", "kind", "historyScope", "passwordSignIn"}
+    # The same test as the card on "Devices & apps" and the owner's page.
+    refused = {
+        "a session that a password or a key opened": {"session": auth.new_session(SECRET, remote=True)},
+        "an address for other devices": {"at": REMOTE},
+        "a peer that is not this computer": {"peer": "192.168.1.9"},
+        "the control credential in place of a session": {"session": None, "headers": BEARER},
+    }
+    for name, options in refused.items():
+        other = client(**options)
+        assert "passwordSignIn" not in other and len(other["historyScope"]) == 64, name
+    host["browser_key"], kept = None, host["browser_key"]   # A Windows host without its stores.
+    assert "passwordSignIn" not in client()
+    host["browser_key"] = kept
+    monkeypatch.setattr(entry, "is_windows", lambda: False)
+    assert "passwordSignIn" not in client() and entry.can_set_password is not None
+    monkeypatch.setattr(entry, "is_windows", lambda: True)
+    assert client()["passwordSignIn"] is True
+    # The card and the field have one test.
+    source = Path(entry.__file__).read_text(encoding="utf-8")
+    assert "    return PASSWORD_CARD if can_set_password(request) else \"\"\n" in source
+    assert ('        request["password_sign_in"] = browser_entry.can_set_password(request)\n'
+            in (Path(entry.__file__).parent / "auth.py").read_text(encoding="utf-8"))
+
+
 def test_host_serves_the_owner_page_and_the_command_keeps_its_one_job(home, monkeypatch, capsys):
     # This file must not import the server module; its routes are checked as text.
     source = (Path(entry.__file__).parent / "server.py").read_text(encoding="utf-8")
@@ -2559,3 +2598,52 @@ def test_host_serves_the_owner_page_and_the_command_keeps_its_one_job(home, monk
         with pytest.raises(SystemExit):
             cli._parse()
     capsys.readouterr()
+
+
+def test_remote_sign_in_page_and_sign_in_password_catalog_breadcrumb(monkeypatch, tmp_path):
+    from amplifier_web import settings_navigation
+    assert "remote-sign-in" in settings_navigation.GLOBAL_PAGES
+    reported = settings_navigation.settings_state({
+        "view": {"panel": "settings", "settingsExpanded": ["remote-sign-in"]},
+    })
+    assert reported["page"] == "remote-sign-in"
+
+    sample_catalog = {
+        "version": 1,
+        "categories": [{
+            "id": "computers",
+            "title": "Computers & connections",
+            "pages": [
+                {"id": "computers", "title": "Computers", "scope": "app", "sections": []},
+                {
+                    "id": "remote-sign-in",
+                    "title": "Sign-in from other devices",
+                    "scope": "Browsers on other devices",
+                    "sections": [{
+                        "title": "Sign-in from other devices",
+                        "controls": [{
+                            "id": "sign-in-password",
+                            "label": "Set or change the password",
+                            "keywords": ["password", "remote sign-in"],
+                        }],
+                    }],
+                },
+            ],
+        }],
+    }
+    catalog_file = tmp_path / "settings-catalog.json"
+    catalog_file.write_text(json.dumps(sample_catalog), encoding="utf-8")
+    monkeypatch.setattr(settings_navigation, "CATALOG_PATH", catalog_file)
+    settings_navigation._load_catalog.cache_clear()
+    try:
+        entries = {row["id"]: row for row in settings_navigation.catalog_entries()}
+        pw = entries["sign-in-password"]
+        assert pw["pageId"] == "remote-sign-in"
+        assert pw["breadcrumbs"] == [
+            "Settings",
+            "Computers & connections",
+            "Sign-in from other devices",
+            "Set or change the password",
+        ]
+    finally:
+        settings_navigation._load_catalog.cache_clear()

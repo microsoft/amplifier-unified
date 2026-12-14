@@ -230,7 +230,7 @@ GLOBAL_PAGES = (
     'notifications', 'privacy', 'permissions', 'desktop', 'diagnostics', 'history',
     'storage', 'testing', 'updates', 'advanced', 'providers', 'routing', 'app-bundles',
     'add-bundles', 'defaults', 'registries', 'tool-connections', 'custom-appearance',
-    'repair', 'reset', 'ready-conversations', 'automation', 'install-app')
+    'repair', 'reset', 'ready-conversations', 'automation', 'install-app', 'remote-sign-in')
 
 def settings_state(state):
     view = state.get('view', {})
