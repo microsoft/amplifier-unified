@@ -4,8 +4,11 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 import json
 from pathlib import Path
+import shutil
+import socket
 import ssl
 import sys
+from urllib.parse import urlsplit
 
 import aiohttp
 import httpx2
@@ -15,7 +18,7 @@ import pytest
 
 from amplifier_web.acp_participant import ACPParticipant
 from amplifier_web.deployment import validate_server
-from amplifier_web.external_canvas import PATH, REQUEST_LIMIT, SERVER_NAME, _origin
+from amplifier_web.external_canvas import PATH, REQUEST_LIMIT, SERVER_NAME, _origin, _uses_local_tls
 from amplifier_web.server import create_app
 from amplifier_web.tls import setup_local_ca, ssl_context
 from test_service import Runtime
@@ -154,6 +157,18 @@ def test_origin_resolution_allows_https_and_loopback_and_rejects_remote_cleartex
     assert _origin({'public_origins': [], 'bind': ['::1'], 'port': 8941, 'tls': {'method': 'none'}}) == 'http://[::1]:8941'
     assert _origin({'public_origins': [], 'bind': ['10.0.0.4'], 'port': 8941, 'tls': {'method': 'none'}}) is None
     assert _origin({'externalAgents': []}) is None
+
+    local_ca = {'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}}
+    custom_ca = {'tls': {'method': 'ca', 'cert': '/etc/ssl/host.crt', 'key': '/etc/ssl/host.key'}}
+    no_tls = {'tls': {'method': 'none', 'cert': '', 'key': ''}}
+    assert _uses_local_tls(local_ca, 'https://localhost:8941') is True
+    assert _uses_local_tls(local_ca, 'https://127.0.0.1:8941') is True
+    assert _uses_local_tls(custom_ca, 'https://[::1]:8941') is True
+    assert _uses_local_tls(local_ca, 'https://host.local:8941') is True
+    assert _uses_local_tls(custom_ca, 'https://host.example:8941') is False
+    assert _uses_local_tls(no_tls, 'https://host.example:8941') is False
+    assert _uses_local_tls(no_tls, 'http://127.0.0.1:8941') is False
+    assert _uses_local_tls(local_ca, None) is False
 
 
 async def _attach_viewer_and_unrelated(service, sid, workspace):
@@ -396,12 +411,16 @@ async def test_auth_cross_session_isolation_revocation_and_bounds(https_host):
     sid_a, sid_b = session_a['id'], other['result']['sessionId']
 
     desc_a = service.external_canvas.descriptor(sid_a, 'alpha')
-    assert desc_a['url'] == f'https://127.0.0.1:{server.port}{PATH}'
+    loopback_origin = service.external_canvas.loopback_origin
+    assert loopback_origin is not None
+    assert loopback_origin.startswith('http://127.0.0.1:')
+    assert desc_a['url'] == loopback_origin + PATH
+    assert desc_a['url'] != f'https://127.0.0.1:{server.port}{PATH}'
     headers_a = {row['name']: row['value'] for row in desc_a['headers']}
 
     # Create a tab and Canvas App in session B; verify session A's token cannot touch them
-    async with mcp_client(service, sid_a, 'alpha', verify=trust) as (client_a, _, _), \
-               mcp_client(service, sid_b, 'beta', verify=trust) as (client_b, _, _):
+    async with mcp_client(service, sid_a, 'alpha') as (client_a, _, _), \
+               mcp_client(service, sid_b, 'beta') as (client_b, _, _):
         tab_b = (await call_tool(client_b, 'canvas_show', kind='text', title='B only', content='secret-b'))['structuredContent']
         app_b = (await call_tool(
             client_b, 'canvas_apps_create',
@@ -427,18 +446,24 @@ async def test_auth_cross_session_isolation_revocation_and_bounds(https_host):
 
     # HTTP-level auth, host rebinding, token separation, and size limit checks
     async with aiohttp.ClientSession() as http:
-        assert (await http.post(server.make_url(PATH), ssl=trust, json={})).status == 403
-        assert (await http.post(server.make_url(PATH), ssl=trust, json={}, headers={'Authorization': 'Bearer invalid'})).status == 403
-        assert (await http.post(server.make_url(PATH), ssl=trust, json={}, headers={'Authorization': 'Bearer ' + app['control_token']})).status == 403
+        for target_url, tls_arg in ((desc_a['url'], None), (server.make_url(PATH), trust)):
+            assert (await http.post(target_url, ssl=tls_arg, json={})).status == 403
+            assert (await http.post(target_url, ssl=tls_arg, json={}, headers={'Authorization': 'Bearer invalid'})).status == 403
+            assert (await http.post(target_url, ssl=tls_arg, json={}, headers={'Authorization': 'Bearer ' + app['control_token']})).status == 403
+            assert (await http.post(target_url, ssl=tls_arg, data=b'x' * (REQUEST_LIMIT + 1), headers=headers_a)).status == 413
+            assert (await http.post(
+                target_url, ssl=tls_arg, json={},
+                headers={**headers_a, 'Host': 'canvas.example:1', 'Content-Type': 'application/json'},
+            )).status == 421
         assert (await http.get(server.make_url('/api/state'), ssl=trust, headers=headers_a)).status == 401
-        assert (await http.post(server.make_url(PATH), ssl=trust, data=b'x' * (REQUEST_LIMIT + 1), headers=headers_a)).status == 413
         assert (await http.post(
-            server.make_url(PATH), ssl=trust, json={},
-            headers={**headers_a, 'Host': 'canvas.example:1', 'Content-Type': 'application/json'},
-        )).status == 421
+            desc_a['url'], json={},
+            headers={**headers_a, 'Origin': 'https://evil.example', 'Content-Type': 'application/json'},
+        )).status == 403
 
-        # Archiving session A revokes its credential immediately
+        # Archiving session A revokes its credential immediately on both endpoints
         session_a['archived'] = True
+        assert (await http.post(desc_a['url'], json={}, headers=headers_a)).status == 403
         assert (await http.post(server.make_url(PATH), ssl=trust, json={}, headers=headers_a)).status == 403
         assert service.external_canvas.descriptor(sid_a, 'alpha') is None
 
@@ -447,6 +472,7 @@ async def test_auth_cross_session_isolation_revocation_and_bounds(https_host):
         headers_b = {row['name']: row['value'] for row in desc_b['headers']}
         service.server_config['public_origins'] = ['http://remote.example:8941']
         assert service.external_canvas.descriptor(sid_b, 'beta') is None
+        assert (await http.post(desc_b['url'], json={}, headers=headers_b)).status == 403
         assert (await http.post(server.make_url(PATH), ssl=trust, json={}, headers=headers_b)).status == 403
         assert service.external_canvas.tokens == {}
 
@@ -517,7 +543,9 @@ async def test_shared_room_peer_receives_both_room_context_and_canvas_and_plain_
     ops = [json.loads(line) for line in (tmp_path / 'alpha/operations.jsonl').read_text().splitlines()]
     new_mcp = next(row for row in ops if row['kind'] == 'new-mcp')
     assert [row['name'] for row in new_mcp['servers']] == ['unified-room-context', SERVER_NAME]
-    assert new_mcp['servers'][1]['url'] == f'https://127.0.0.1:{server.port}{PATH}'
+    assert new_mcp['servers'][0]['url'] == f'https://127.0.0.1:{server.port}/api/room-context/mcp'
+    assert service.external_canvas.loopback_origin is not None
+    assert new_mcp['servers'][1]['url'] == service.external_canvas.loopback_origin + PATH
 
     # Plain ACP peer (without HTTP MCP capability) must never mint a credential
     from test_acp_participant import peer as plain_peer
@@ -535,3 +563,129 @@ async def test_shared_room_peer_receives_both_room_context_and_canvas_and_plain_
         assert plain_binding['capabilities']['externalCanvas'] is False
     finally:
         await plain.close()
+
+
+async def test_https_local_ca_loopback_listener_e2e_without_ssl_cert_file_and_clean_shutdown(
+    tmp_path, aiohttp_server, unused_tcp_port, monkeypatch,
+):
+    monkeypatch.delenv('SSL_CERT_FILE', raising=False)
+    config = setup_local_ca(tmp_path, validate_server({
+        'port': unused_tcp_port,
+        'public_origins': [
+            f'https://localhost:{unused_tcp_port}',
+            f'https://127.0.0.1:{unused_tcp_port}',
+        ],
+    }))
+    app = await create_app(
+        tmp_path, workspace=tmp_path, runtime=Runtime(), server_config=config,
+        voice=False, background_work=False, background_updates=False, preload_providers=False,
+    )
+    server = await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
+    service = app['service']
+    # Deliberately omit any CA path argument — simulates a real external ACP agent without Amplifier's local CA.
+    service.server_config['externalAgents'] = [{
+        'id': 'local-https-peer',
+        'label': 'Local HTTPS Peer',
+        'command': sys.executable,
+        'args': [str(Path(__file__).parent / 'fixtures/external_canvas_acp_agent.py'), str(tmp_path / 'local-https-peer')],
+    }]
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'local-https-peer'},
+        command_id='create-local-https-external',
+    )
+    sid = receipt['result']['sessionId']
+    session = service._session(sid)
+
+    loopback_origin = service.external_canvas.loopback_origin
+    assert loopback_origin is not None
+    parsed = urlsplit(loopback_origin)
+    assert parsed.scheme == 'http'
+    assert parsed.hostname == '127.0.0.1'
+    assert parsed.port is not None and parsed.port != unused_tcp_port
+
+    # Direct MCP initialize + tools/list + tools/call over loopback HTTP
+    async with mcp_client(service, sid, 'local-https-peer') as (client, initialized, descriptor):
+        assert descriptor['url'] == loopback_origin + PATH
+        assert initialized.server_info.name == 'Amplifier canvas'
+        assert [tool.name for tool in (await client.list_tools()).tools] == EXPECTED_TOOLS
+        shown = await call_tool(client, 'canvas_show', kind='markdown', title='Loopback check', content='# OK')
+        assert not shown.get('isError')
+
+    # Full end-to-end ACP conversation turn succeeds with zero SSL_CERT_FILE / CA trust setup
+    send_receipt = await service.dispatch(
+        'conversation.send',
+        {'sessionId': sid, 'text': 'Render Canvas over local HTTPS host'},
+        command_id='send-local-https-canvas-turn',
+    )
+    assert send_receipt['accepted'] and send_receipt['delivery'] == 'sending'
+    await until(lambda: sid not in service.external_conversations.turns)
+
+    assert session['externalAgent']['capabilities']['externalCanvas'] is True
+    assert session['messages'][-1]['text'].startswith('Canvas ready: ')
+    operations = [
+        json.loads(line)
+        for line in (tmp_path / 'local-https-peer/operations.jsonl').read_text().splitlines()
+    ]
+    new_mcp = next(row for row in operations if row['kind'] == 'new-mcp')
+    assert new_mcp['servers'] == [{
+        'type': 'http',
+        'name': SERVER_NAME,
+        'url': loopback_origin + PATH,
+        'headerNames': ['Authorization'],
+    }]
+    assert not any(row['kind'] == 'canvas-error' for row in operations)
+    called = next(row for row in operations if row['kind'] == 'canvas-called')
+    artifacts = {row['id']: row for row in service.state['canvasArtifacts'] if row['sessionId'] == sid}
+    assert called['showId'] in artifacts
+    assert called['appId'] in artifacts
+
+    # Clean shutdown closes the ephemeral loopback listener and leaves no open port
+    await server.close()
+    assert service.external_canvas.loopback_origin is None
+    with pytest.raises(OSError):
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+            pass
+
+
+async def test_https_public_origin_with_custom_cert_uses_public_origin_without_loopback_listener(
+    tmp_path, aiohttp_server, unused_tcp_port,
+):
+    seed = setup_local_ca(tmp_path, validate_server({
+        'port': unused_tcp_port,
+        'public_origins': [f'https://canvas.example:{unused_tcp_port}'],
+    }))
+    custom_dir = tmp_path / 'custom-tls'
+    custom_dir.mkdir()
+    custom_cert = custom_dir / 'host.crt'
+    custom_key = custom_dir / 'host.key'
+    shutil.copyfile(tmp_path / seed['tls']['cert'], custom_cert)
+    shutil.copyfile(tmp_path / seed['tls']['key'], custom_key)
+    config = validate_server({
+        'port': unused_tcp_port,
+        'public_origins': [f'https://canvas.example:{unused_tcp_port}'],
+        'tls': {'method': 'ca', 'cert': str(custom_cert), 'key': str(custom_key)},
+    })
+    app = await create_app(
+        tmp_path, workspace=tmp_path, runtime=Runtime(), server_config=config,
+        voice=False, background_work=False, background_updates=False, preload_providers=False,
+    )
+    await aiohttp_server(app, host='127.0.0.1', port=unused_tcp_port, ssl=ssl_context(tmp_path, config))
+    service = app['service']
+    service.server_config['externalAgents'] = [{
+        'id': 'public-peer',
+        'label': 'Public Peer',
+        'command': sys.executable,
+        'args': [str(Path(__file__).parent / 'fixtures/external_canvas_acp_agent.py'), str(tmp_path / 'public-peer')],
+    }]
+    receipt = await service.dispatch(
+        'session.create',
+        {'workspace': str(tmp_path), 'externalAgentId': 'public-peer'},
+        command_id='create-public-https-external',
+    )
+    sid = receipt['result']['sessionId']
+
+    assert service.external_canvas.loopback_origin is None
+    descriptor = service.external_canvas.descriptor(sid, 'public-peer')
+    assert descriptor is not None
+    assert descriptor['url'] == f'https://canvas.example:{unused_tcp_port}{PATH}'
