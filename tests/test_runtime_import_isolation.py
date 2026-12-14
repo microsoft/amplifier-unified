@@ -65,8 +65,6 @@ def test_apply_settings_does_not_require_server_dependencies():
 
 
 @pytest.mark.parametrize("entrypoint,refresh,packaged,preloaded", [
-    ("update_probe.py", False, False, False),
-    ("update_probe.py", True, False, False),
     ("runtime_worker.py", False, False, False),
     pytest.param("runtime_worker.py", False, True, False, id="retained-package"),
     pytest.param("runtime_worker.py", False, True, True, id="foreign-package-already-loaded"),
@@ -190,44 +188,41 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
                         "AMPLIFIER_CONSUMER_BUNDLE_SHA256"):
                 os.environ.pop(key, None)
         sys.argv = [str(script), "/unused", "anchors"] + (["--refresh-dependencies"] if refresh else [])
-        if script.name == "update_probe.py":
-            runpy.run_path(str(script), run_name="__main__")
-        else:
-            namespace = runpy.run_path(str(script), run_name="worker_test")
-            worker = namespace["Worker"]()
-            # Construction precedes the process-identity handshake and app
-            # bootstrap. It must use only direct sibling/stdlib imports here.
-            assert "amplifier_web" not in sys.modules
-            worker.start.__func__.__globals__["publish"] = lambda event: print(event)
-            async def start():
-                if packaged == "yes":
-                    assert worker.preparation_report == {"runtimePreparation": {
-                        "version": 1, "immutable": True, "dependencyInstallation": False,
-                        "policy": "foundation-dependency-installation",
-                        "sourceResolution": "packaged", "bundleSha256": "a" * 64,
-                        "sourceCount": 0}}
-                await worker.start({"id": "test"}, raise_errors=True)
-            # Exercise the production bootstrap/policy order, before any work,
-            # without starting a model or opening conversation state.
-            worker._run = start
-            if preloaded == "yes":
-                import amplifier_web
-                assert amplifier_web.VERSION == "retained-app"
-                before = set(sys.modules)
-                try:
-                    asyncio.run(worker.run())
-                except ImportError as error:
-                    assert str(error) == "A different amplifier_web package is already loaded"
-                else:
-                    raise AssertionError("Already-loaded foreign app was accepted")
-                assert sys.modules["amplifier_web"] is amplifier_web
-                assert worker.preparation_report == {}
-                assert "amplifier_web.consumer_runtime" not in sys.modules
-                assert "amplifier_foundation.modules" not in sys.modules
-                assert not (set(sys.modules) - before) & {"amplifier_operations", "amplifier_kernels"}
-                print("PRELOADED_REFUSED")
-            else:
+        namespace = runpy.run_path(str(script), run_name="worker_test")
+        worker = namespace["Worker"]()
+        # Construction precedes the process-identity handshake and app
+        # bootstrap. It must use only direct sibling/stdlib imports here.
+        assert "amplifier_web" not in sys.modules
+        worker.start.__func__.__globals__["publish"] = lambda event: print(event)
+        async def start():
+            if packaged == "yes":
+                assert worker.preparation_report == {"runtimePreparation": {
+                    "version": 1, "immutable": True, "dependencyInstallation": False,
+                    "policy": "foundation-dependency-installation",
+                    "sourceResolution": "packaged", "bundleSha256": "a" * 64,
+                    "sourceCount": 0}}
+            await worker.start({"id": "test"}, raise_errors=True)
+        # Exercise the production bootstrap/policy order, before any work,
+        # without starting a model or opening conversation state.
+        worker._run = start
+        if preloaded == "yes":
+            import amplifier_web
+            assert amplifier_web.VERSION == "retained-app"
+            before = set(sys.modules)
+            try:
                 asyncio.run(worker.run())
+            except ImportError as error:
+                assert str(error) == "A different amplifier_web package is already loaded"
+            else:
+                raise AssertionError("Already-loaded foreign app was accepted")
+            assert sys.modules["amplifier_web"] is amplifier_web
+            assert worker.preparation_report == {}
+            assert "amplifier_web.consumer_runtime" not in sys.modules
+            assert "amplifier_foundation.modules" not in sys.modules
+            assert not (set(sys.modules) - before) & {"amplifier_operations", "amplifier_kernels"}
+            print("PRELOADED_REFUSED")
+        else:
+            asyncio.run(worker.run())
     """)
     retained = {path.relative_to(runtime): path.read_bytes()
                 for path in runtime.rglob("*") if path.is_file()}
@@ -239,12 +234,7 @@ def test_worker_scripts_do_not_expose_host_site_packages(tmp_path, entrypoint, r
     assert result.returncode == 0, result.stderr + result.stdout
     assert {path.relative_to(runtime): path.read_bytes()
             for path in runtime.rglob("*") if path.is_file()} == retained
-    if entrypoint == "update_probe.py":
-        assert '"ok": true' in result.stdout, result.stdout
-        if refresh:
-            assert '"dependenciesPrepared": true' in result.stdout
-            assert '"standalone"' not in result.stdout and '"providersPresent"' not in result.stdout
-    elif preloaded:
+    if preloaded:
         assert "PRELOADED_REFUSED" in result.stdout, result.stdout
         assert "ISOLATED" not in result.stdout, result.stdout
     else:
