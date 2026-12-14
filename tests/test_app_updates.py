@@ -1597,3 +1597,38 @@ async def test_public_release_check_requires_full_metadata_without_account(monke
     # A contents failure must not accidentally receive release metadata.
     with pytest.raises(RuntimeError, match='release channel'):
         await app_updates.github_read(f'repos/{app_updates.REPOSITORY}/contents/missing', raw=True)
+
+
+def test_worker_startup_probe_compare_startup_reports_missing_retained_dependency(tmp_path):
+    import re
+    import subprocess
+    import sys
+    probe = Path(__file__).resolve().parents[1] / 'amplifier_web/worker_startup_probe.py'
+    app_pkg = Path(__file__).resolve().parents[1] / 'amplifier_web'
+    env = {'HOME': str(tmp_path), 'PATH': os.defpath, 'TMPDIR': str(tmp_path)}
+    if os.name == 'nt':
+        env.update(USERPROFILE=str(tmp_path), LOCALAPPDATA=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path),
+                   SystemRoot=os.environ.get('SystemRoot', r'C:\Windows'))
+    # Create an isolated venv with no ecosystem packages installed (missing amplifier_module_loop_live).
+    venv_dir = tmp_path / 'empty-venv'
+    subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv_dir)], check=True)
+    venv_python = venv_dir / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    first = subprocess.run(
+        [str(venv_python), '-I', '-B', str(probe), str(tmp_path / 'trial-1'),
+         '--installed-package', str(app_pkg), '--context', 'context-simple',
+         '--tool-registration', 'retained', '--compare-startup'],
+        capture_output=True, text=True, env=env, cwd=tmp_path,
+    )
+    assert first.returncode == 0, first.stderr
+    report_one = json.loads(first.stdout)
+    assert set(report_one) == {'startupFailed', 'attempt'}
+    assert report_one['attempt'] == 1
+    assert re.fullmatch(r'[a-f0-9]{64}', report_one['startupFailed'])
+    second = subprocess.run(
+        [str(venv_python), '-I', '-B', str(probe), str(tmp_path / 'trial-2'),
+         '--installed-package', str(app_pkg), '--context', 'context-simple',
+         '--tool-registration', 'retained', '--compare-startup'],
+        capture_output=True, text=True, env=env, cwd=tmp_path,
+    )
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout) == report_one
