@@ -23,7 +23,10 @@
             "Enter",
             "Return",
             "automatic chat names",
-            "suggested messages"
+            "suggested messages",
+            "scroll",
+            "auto-scroll",
+            "reading"
           ],
           "sections": [
             {
@@ -120,6 +123,25 @@
                     "Return key",
                     "send on Enter",
                     "new line"
+                  ],
+                  "readActions": [],
+                  "writeActions": [],
+                  "storage": "This browser"
+                }
+              ]
+            },
+            {
+              "title": "Reading & scrolling",
+              "controls": [
+                {
+                  "label": "When sending a message",
+                  "keywords": [
+                    "scroll",
+                    "auto-scroll",
+                    "follow live output",
+                    "stay at start of reply",
+                    "pinned anchor",
+                    "reading"
                   ],
                   "readActions": [],
                   "writeActions": [],
