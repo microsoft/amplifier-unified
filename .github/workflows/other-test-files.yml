@@ -63,6 +63,7 @@ on:
       # The listed files.
       - tests/test_application_generations.py
       - tests/test_browser_entry.py
+      - tests/test_bundle_transaction.py
       - tests/test_conftest.py
       - tests/test_context_maintenance.py
       - tests/test_loaded_provenance.py
@@ -92,7 +93,6 @@ on:
       - tests/test_windows_consumer_adoption.py
       - tests/test_windows_consumer_upgrade.py
       - tests/test_windows_packaged_maintenance.py
-      - tests/test_windows_retained_worker_qualification.py
       - tests/test_windows_packaged_host.py
       - tests/test_windows_packaged_release.py
       - tests/test_windows_consumer_scan.py
@@ -167,6 +167,7 @@ jobs:
           FILES = """
           tests/test_application_generations.py
           tests/test_browser_entry.py
+          tests/test_bundle_transaction.py
           tests/test_conftest.py
           tests/test_context_maintenance.py
           tests/test_loaded_provenance.py
@@ -194,7 +195,6 @@ jobs:
           tests/test_windows_consumer_adoption.py
           tests/test_windows_consumer_upgrade.py
           tests/test_windows_packaged_maintenance.py
-          tests/test_windows_retained_worker_qualification.py
           tests/test_windows_packaged_host.py
           tests/test_windows_packaged_release.py
           tests/test_windows_consumer_scan.py

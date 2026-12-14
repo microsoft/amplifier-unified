@@ -481,12 +481,12 @@ async def test_reentry_recovers_interrupted_absent_pointer_without_retry(mainten
 
 @pytest.mark.parametrize("changed", ["task", "running", "selection", "pointer", "baseline"])
 async def test_changed_admission_does_not_replace_baseline(maintenance, monkeypatch, changed):
+    from amplifier_web import consumer_updates
     t = maintenance
     before = originals(t)
-    from amplifier_web import app_worker_qualification as worker
-    selection = {"generation": "c" * 32, "readiness": "prepared"}
-    monkeypatch.setattr(worker, "prepared", lambda home: selection)
-    async def qualify(*args):
+    original_qualify = consumer_updates.qualify_runtime
+    async def qualify(*args, **kwargs):
+        result = await original_qualify(*args, **kwargs)
         if changed == "task":
             t.task["xml"] = "another registration"
         elif changed == "running":
@@ -497,8 +497,8 @@ async def test_changed_admission_does_not_replace_baseline(maintenance, monkeypa
             (t.root / "host/python/python.exe").write_bytes(b"changed after admission")
         else:
             (t.home / "updates/application-active.json").unlink()
-        return {"status": "ready"}
-    monkeypatch.setattr(worker, "qualify", qualify)
+        return result
+    monkeypatch.setattr(consumer_updates, "qualify_runtime", qualify)
     with pytest.raises((ValueError, refresh.Refused)):
         await run(t)
     assert refresh.unfinished(t.home) is None
@@ -539,17 +539,11 @@ async def test_baseline_change_during_final_stopped_observation_keeps_prior_jour
 
 
 @pytest.mark.parametrize("changed", ["task", "running", "selection", "pointer", "receipt", "qualification",
-                                    "worker", "admission"])
+                                    "admission"])
 async def test_final_snapshot_rechecks_authority_before_creating_journal(maintenance, monkeypatch, changed):
-    from amplifier_web import app_worker_qualification as worker
     t = maintenance
     before = originals(t)
-    selection = {"generation": "c" * 32, "readiness": "prepared"}
-    state = {"worker": selection, "admitted": True}
-    monkeypatch.setattr(worker, "prepared", lambda home: state["worker"])
-    async def qualify(*args):
-        return {"status": "ready"}
-    monkeypatch.setattr(worker, "qualify", qualify)
+    state = {"admitted": True}
     def admission():
         if not state["admitted"]:
             raise ValueError("The online operation changed.")
@@ -564,8 +558,6 @@ async def test_final_snapshot_rechecks_authority_before_creating_journal(mainten
                 t.task["xml"] = "another registration"
             elif changed == "running":
                 t.task.update(instances=1, state=4)
-            elif changed == "worker":
-                state["worker"] = {**selection, "generation": "d" * 32}
             elif changed == "admission":
                 state["admitted"] = False
             else:

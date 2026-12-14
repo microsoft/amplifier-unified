@@ -16,7 +16,7 @@ import pytest
 from amplifier_web import windows_consumer_adoption as adoption
 from amplifier_web import windows_consumer_paths as locations, windows_consumer_payload as payload
 from amplifier_web import windows_service as service, application_generations as generations
-from amplifier_web import app_worker_qualification, consumer_updates, reset, deployment, tls
+from amplifier_web import consumer_updates, reset, deployment, tls
 from tests.test_windows_consumer_upgrade import old_installation, unchanged
 from tests.test_windows_packaged_host import payload as make_payload
 
@@ -296,18 +296,12 @@ async def staged(old_installation, monkeypatch):
         'tls': {'method': 'ca', 'cert': 'config/tls/leaf.crt', 'key': 'config/tls/leaf.key'}})
     monkeypatch.setattr(tls, 'ca_fingerprint', lambda home: 'c' * 64)
     monkeypatch.setattr(tls, 'tls_ready', lambda home, config: True)
-    monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: {'readiness': 'prepared', 'generation': 'old'})
-    probes = []
-    async def qualify(home, python, folder, selected):
-        probes.append((home, python, folder, selected))
-        return {'status': 'ready'}
-    monkeypatch.setattr(app_worker_qualification, 'qualify', qualify)
     async def observe(root):
         value = payload.record(t.home)
         assert value['root'] == str(root)
         return {'ok': False, 'service': {'registered': True, 'ready': False}, 'network': {'origin': 'https://localhost:8942'}}
     monkeypatch.setattr(payload, 'observe_installed', observe)
-    return SimpleNamespace(old=t, root=root, receipt=receipt, state=state, probes=probes)
+    return SimpleNamespace(old=t, root=root, receipt=receipt, state=state)
 
 
 async def prepare(t):
@@ -320,7 +314,7 @@ async def prepare(t):
 async def test_external_data_activation_and_rollback_preserve_original(staged):
     t = staged
     result = await prepare(t)
-    assert result['status'] == 'prepared' and len(t.probes) == 1
+    assert result['status'] == 'prepared'
     assert t.old.task == t.old.original_task
     assert not (t.old.home / locations.BINDING).exists()
     active = await adoption.activate(result['operation'])
@@ -348,18 +342,6 @@ async def test_newer_intent_after_preparation_prevents_cutover(staged, key, valu
     with pytest.raises(ValueError, match='changed'):
         await adoption.activate(result['operation'])
     assert t.old.task == t.old.original_task and not (t.old.home / locations.BINDING).exists()
-    unchanged(t.old)
-
-
-async def test_newer_intent_during_probe_publishes_no_operation(staged, monkeypatch):
-    t = staged
-    async def changed(*args):
-        t.state['queueRevision'] += 1
-        return {'status': 'ready'}
-    monkeypatch.setattr(app_worker_qualification, 'qualify', changed)
-    with pytest.raises(ValueError, match='changed'):
-        await prepare(t)
-    assert not (t.root / adoption.OPERATION).exists() and t.old.task == t.old.original_task
     unchanged(t.old)
 
 

@@ -349,3 +349,50 @@ async def test_bundle_integrity_failure_emits_structured_reason_and_top_summary(
     assert report['lastFailure']['reason'] == 'bundle-unlisted-file'
     assert report['lastFailure']['failureLocation'] == captured['failureLocation']
     assert 'secret-user-path' not in json.dumps(report)
+
+
+def test_packaged_runtime_retires_stale_active_json_and_skips_legacy_report(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from amplifier_web import consumer_updates, execution_suspension, generation_leases, update_retention, updates
+
+    active = tmp_path / 'updates' / 'active.json'
+    active.parent.mkdir(parents=True)
+    generation = 'a' * 32
+    active.write_text(json.dumps({'current': generation, 'previous': None}))
+    packaged = SimpleNamespace(manifest={'version': '0.143.26', 'target': 'darwin-aarch64'})
+
+    # Non-packaged runtime leaves active.json intact.
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda _home: None)
+    assert updates.retire_legacy_active_release(tmp_path) is False
+    assert active.exists()
+
+    # Packaged runtime reports packaged mode instead of stale legacy active.json.
+    monkeypatch.setattr(consumer_updates, 'running_runtime', lambda _home: packaged)
+    report = update_report.runtime_report(tmp_path)
+    assert report['mode'] == 'packaged-runtime'
+    assert report['version'] == '0.143.26'
+    assert report['target'] == 'darwin-aarch64'
+    assert report['generations'] == {'current': None, 'previous': None}
+    assert report['sourceChangeCount'] == 0
+
+    # Packaged runtime does not protect stale active.json in retention when unreferenced.
+    manager = SimpleNamespace(
+        home=tmp_path, directory=tmp_path / 'updates',
+        service=SimpleNamespace(state={'updates': {}}),
+    )
+    assert generation not in update_retention.protected_generations(manager)
+
+    # Active worker lease or suspended execution retains active.json.
+    monkeypatch.setattr(generation_leases, 'references', lambda _home: {generation})
+    assert updates.retire_legacy_active_release(tmp_path) is False
+    assert active.exists()
+    monkeypatch.setattr(generation_leases, 'references', lambda _home: set())
+    monkeypatch.setattr(execution_suspension, 'generation_references', lambda _home: {generation})
+    assert updates.retire_legacy_active_release(tmp_path) is False
+    assert active.exists()
+
+    # Once no legacy workers or suspensions remain, active.json is retired.
+    monkeypatch.setattr(execution_suspension, 'generation_references', lambda _home: set())
+    assert updates.retire_legacy_active_release(tmp_path) is True
+    assert not active.exists()
+    assert updates.retire_legacy_active_release(tmp_path) is False

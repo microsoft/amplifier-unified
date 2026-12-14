@@ -3,9 +3,9 @@
   "kind": "amplifier-web-client-source",
   "source": {
     "repository": "https://github.com/microsoft/amplifier-client-web",
-    "revision": "1bf555bc7e0aa170fa6f86c46d6e70d22fe9133c"
+    "revision": "108c614d4eb09d9de71221581c9bfa642b705e16"
   },
-  "inputsSha256": "f7c19db42368c35a3edea24ff31837ab5243b0af754e3b4639cd48975a174324",
+  "inputsSha256": "fcf555d7c5b65adc165920210c951899419b58ff86d92e8eff0663369f9b4689",
   "delivery": {
     "type": "repository"
   }

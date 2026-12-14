@@ -7,24 +7,14 @@ module from the candidate interpreter's prepared sources instead.
 """
 import argparse
 import asyncio
-import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
-import traceback
 
 SOURCE = Path(__file__).resolve().parent.parent
-
-
-def _emit_compare_failure(error, root, app_package, attempt):
-    frame = traceback.extract_tb(error.__traceback__)[-1]
-    text = str(error).replace(str(root), '<trial>').replace(str(app_package), '<app>')
-    signature = [type(error).__name__, Path(frame.filename).name, frame.name, text]
-    print(json.dumps({'startupFailed': hashlib.sha256(json.dumps(signature).encode()).hexdigest(),
-                      'attempt': attempt}))
 
 
 async def main():
@@ -36,8 +26,6 @@ async def main():
                         help='Load only the application packages from this installed wheel.')
     parser.add_argument('--tool-registration', choices=('retained', 'native'),
                         help='Start and reopen with a tool using the earlier direct-registration contract.')
-    parser.add_argument('--compare-startup', action='store_true',
-                        help='Return a private failure fingerprint for comparison with the incumbent.')
     args = parser.parse_args()
     if args.tool_registration and os.name == 'posix':
         # Foundation creates a same-user AF_UNIX socket under the temp directory.
@@ -94,31 +82,30 @@ async def probe(args, socket_tmp=None):
     # Optional host defaults are not this offline startup fixture's inputs.
     # Keep the real loop and ordinary-root capture hook, using the prepared
     # interpreter's installed modules rather than fetching another graph.
-    try:
-        modules = {}
-        for name, package in [('loop-live', 'amplifier_module_loop_live'),
-                              ('hook-context-intelligence', 'amplifier_module_hook_context_intelligence')]:
-            if args.tool_registration and name == 'hook-context-intelligence':
-                # This startup contract exercises tool registration, not capture or its
-                # remote service. Supply an inert, local hook under the ordinary root.
-                hook = root / 'capture-module' / 'amplifier_module_hook_context_intelligence'
-                hook.mkdir(parents=True)
-                (hook / '__init__.py').write_text('async def mount(coordinator, config=None): pass\n')
-                modules[name] = str(hook.parent)
-                continue
-            spec = importlib.util.find_spec(package)
-            assert spec and spec.origin, f'Missing prepared startup dependency: {package}'
-            modules[name] = str(Path(spec.origin).parent)
-        (shared / 'settings.yaml').write_text(json.dumps({
-            'bundle': {'app': []},
-            'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)},
-            **({'configurator': {'disabled': {'providers': []}}} if args.tool_registration else {}),
-            'sources': {'modules': modules},
-        }))
-        provider = root / 'provider' / 'amplifier_module_provider_fixture'
-        provider.mkdir(parents=True)
-        calls = root / 'model-calls'
-        (provider / '__init__.py').write_text('''from pathlib import Path
+    modules = {}
+    for name, package in [('loop-live', 'amplifier_module_loop_live'),
+                          ('hook-context-intelligence', 'amplifier_module_hook_context_intelligence')]:
+        if args.tool_registration and name == 'hook-context-intelligence':
+            # This startup contract exercises tool registration, not capture or its
+            # remote service. Supply an inert, local hook under the ordinary root.
+            hook = root / 'capture-module' / 'amplifier_module_hook_context_intelligence'
+            hook.mkdir(parents=True)
+            (hook / '__init__.py').write_text('async def mount(coordinator, config=None): pass\n')
+            modules[name] = str(hook.parent)
+            continue
+        spec = importlib.util.find_spec(package)
+        assert spec and spec.origin, f'Missing prepared startup dependency: {package}'
+        modules[name] = str(Path(spec.origin).parent)
+    (shared / 'settings.yaml').write_text(json.dumps({
+        'bundle': {'app': []},
+        'web_bundles': {'excluded': list(DEFAULT_BEHAVIORS)},
+        **({'configurator': {'disabled': {'providers': []}}} if args.tool_registration else {}),
+        'sources': {'modules': modules},
+    }))
+    provider = root / 'provider' / 'amplifier_module_provider_fixture'
+    provider.mkdir(parents=True)
+    calls = root / 'model-calls'
+    (provider / '__init__.py').write_text('''from pathlib import Path
 from amplifier_core import ProviderInfo
 class FixtureProvider:
     name = 'fixture'
@@ -131,15 +118,15 @@ class FixtureProvider:
 async def mount(coordinator, config=None):
     await coordinator.mount('providers', FixtureProvider(), name='fixture')
 ''')
-        context_module = importlib.import_module(
-            'amplifier_module_' + args.context.replace('-', '_')).__file__
-        if args.tool_registration:
-            legacy = root / 'legacy-module' / 'amplifier_module_tool_legacy'
-            legacy.mkdir(parents=True)
-            mount_tool = ('coordinator.mount_points["tools"]["legacy"] = LegacyTool()'
-                          if args.tool_registration == 'retained'
-                          else 'await coordinator.mount("tools", LegacyTool(), name="legacy")')
-            (legacy / '__init__.py').write_text('''from pathlib import Path
+    context_module = importlib.import_module(
+        'amplifier_module_' + args.context.replace('-', '_')).__file__
+    if args.tool_registration:
+        legacy = root / 'legacy-module' / 'amplifier_module_tool_legacy'
+        legacy.mkdir(parents=True)
+        mount_tool = ('coordinator.mount_points["tools"]["legacy"] = LegacyTool()'
+                      if args.tool_registration == 'retained'
+                      else 'await coordinator.mount("tools", LegacyTool(), name="legacy")')
+        (legacy / '__init__.py').write_text('''from pathlib import Path
 class LegacyTool:
     name = "legacy"
     description = "Installed registration compatibility"
@@ -149,8 +136,8 @@ class LegacyTool:
         raise AssertionError("Startup must never execute a registered tool")
 async def mount(coordinator, config=None):
     ''' + mount_tool + '\n')
-        bundle = root / 'fixture.yaml'
-        bundle.write_text(f'''bundle:
+    bundle = root / 'fixture.yaml'
+    bundle.write_text(f'''bundle:
   name: startup-fixture
 session:
   orchestrator:
@@ -162,16 +149,11 @@ providers:
   - module: provider-fixture
     source: {provider.parent}
 ''')
-        if args.tool_registration:
-            with bundle.open('a') as stream:
-                stream.write(f"tools:\n  - module: tool-legacy\n    source: {legacy.parent}\n")
-        import amplifier_web.runtime_worker as module
-        from amplifier_foundation import BundleRegistry
-    except Exception as error:
-        if not args.compare_startup:
-            raise
-        _emit_compare_failure(error, root, app_package, 1)
-        return
+    if args.tool_registration:
+        with bundle.open('a') as stream:
+            stream.write(f"tools:\n  - module: tool-legacy\n    source: {legacy.parent}\n")
+    import amplifier_web.runtime_worker as module
+    from amplifier_foundation import BundleRegistry
     registry = BundleRegistry(home=root / 'app' / 'foundation')
     registry.register({'fixture': str(bundle)})
     registry.save()
@@ -183,14 +165,7 @@ providers:
     for _ in range(2):
         worker = module.Worker()
         try:
-            try:
-                await worker.start(config, raise_errors=True)
-            except Exception as error:
-                if not args.compare_startup:
-                    raise
-                _emit_compare_failure(error, root, app_package,
-                                      len([e for e in events if e.get('type') == 'runtime.ready']) + 1)
-                return
+            await worker.start(config, raise_errors=True)
             await asyncio.sleep(0.1)
             assert worker.session is not None
             assert registry_path.read_bytes() == before
