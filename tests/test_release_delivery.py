@@ -957,3 +957,40 @@ def test_download_native_artifact_verifies_digest_and_extracts_safely(tmp_path, 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_stage_candidate_original_app_fetches_hash_bound_archive_for_cross_version(tmp_path):
+    native_dir = tmp_path / 'native'
+    (native_dir / 'composition').mkdir(parents=True)
+    (native_dir / 'candidate.json').write_text(json.dumps({'version': '0.143.20'}))
+    comp_inputs = {
+        'application': {
+            'name': 'amplifier-application-0.143.20.zip',
+            'sha256': 'a' * 64,
+            'size': 1234,
+        }
+    }
+    fetched = []
+
+    def fake_fetch(item, destination):
+        fetched.append((item, destination))
+        destination.write_bytes(b'app-zip')
+
+    # Same version does nothing.
+    assert delivery._stage_candidate_original_app(native_dir, comp_inputs, '0.143.20', fetch=fake_fetch) is None
+    assert fetched == []
+
+    # Cross version fetches exact v0.143.20 application ZIP with hash/size binding.
+    staged = delivery._stage_candidate_original_app(native_dir, comp_inputs, '0.143.23', fetch=fake_fetch)
+    assert staged == native_dir / 'composition/amplifier-application-0.143.20.zip'
+    assert staged.read_bytes() == b'app-zip'
+    assert len(fetched) == 1
+    assert fetched[0][0] == {
+        'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.143.20/amplifier-application-0.143.20.zip',
+        'sha256': 'a' * 64,
+        'size': 1234,
+    }
+
+    # Already present skips re-fetching.
+    assert delivery._stage_candidate_original_app(native_dir, comp_inputs, '0.143.23', fetch=fake_fetch) == staged
+    assert len(fetched) == 1

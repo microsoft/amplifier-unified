@@ -594,6 +594,31 @@ def bound_recipe(plan, target, recipe):
     return recipe
 
 
+def _stage_candidate_original_app(native_dir, comp_inputs, target_version, *, fetch=channels.fetch):
+    """Fetch a cross-version native candidate's original published app archive with exact hash binding."""
+    candidate_path = native_dir / 'candidate.json'
+    if not candidate_path.is_file():
+        return None
+    original_version = read_json(candidate_path).get('version')
+    if not isinstance(original_version, str) or original_version == target_version:
+        return None
+    app_name = f'amplifier-application-{original_version}.zip'
+    orig_app_path = native_dir / 'composition' / app_name
+    if orig_app_path.exists():
+        return orig_app_path
+    app_meta = comp_inputs.get('application')
+    if (not isinstance(app_meta, dict) or app_meta.get('name') != app_name
+            or not composition._sha(app_meta.get('sha256'))
+            or type(app_meta.get('size')) is not int or app_meta['size'] <= 0):
+        raise ValueError('Cross-version native candidate lacks a valid original application binding.')
+    fetch({
+        'url': composition.RELEASE_URL + 'v' + original_version + '/' + app_name,
+        'sha256': app_meta['sha256'],
+        'size': app_meta['size'],
+    }, orig_app_path)
+    return orig_app_path
+
+
 def deliver_target(plan, target, output, *, root=ROOT, download_native=download_native_artifact):
     """Compose and publish without executing any downloaded application code."""
     from scripts import package_consumer_composition as producer
@@ -630,6 +655,7 @@ def deliver_target(plan, target, output, *, root=ROOT, download_native=download_
                     channels.fetch(item, paths[key])
                 native_dir = download_native(native_candidate, temporary / 'native')
                 comp_inputs = read_json(native_dir / 'composition/inputs.json')
+                _stage_candidate_original_app(native_dir, comp_inputs, plan['version'])
                 runtime_meta = comp_inputs.get('runtime', {})
                 runtime_name = runtime_meta.get('name', '')
                 if not isinstance(runtime_name, str) or not re.fullmatch(
