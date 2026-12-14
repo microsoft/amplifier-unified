@@ -295,6 +295,9 @@ class SharedConversations:
             context_source = getattr(self.service, 'room_context', None)
             options = ({'room_context': lambda: context_source.descriptor(sid, turn.agent_id)}
                        if context_source is not None else {})
+            providers = self.owner._mcp_providers(sid, turn.agent_id)
+            if providers:
+                options['mcp_providers'] = providers
             binding = self.participant(session, turn.agent_id)
             origins = getattr(self.service, 'server_config', {}).get('public_origins', [])
             options['source'] = copy.deepcopy(binding.get('instanceSource') or {
