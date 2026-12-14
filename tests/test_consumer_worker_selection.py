@@ -38,8 +38,8 @@ def test_standard_packaged_worker_uses_private_python_without_uv(selection, monk
     manager, selected, calls, config = selection
     monkeypatch.setattr('amplifier_web.host_dependencies.require_uv', lambda: pytest.fail('must not resolve packages'))
     command = manager._command(None, home=manager.home)
-    assert command[:2] == [str(selected.python), '-B']
-    assert Path(command[2]).name == 'runtime_worker.py'
+    assert command[:3] == [str(selected.python), '-B', '-s']
+    assert Path(command[3]).name == 'runtime_worker.py'
     assert '--project' not in command
     assert manager._command(None, home=manager.home) == command
     assert len(calls) == 1  # no whole-payload scan on each chat

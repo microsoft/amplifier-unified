@@ -59,7 +59,7 @@ async def read_candidates(service, cursor, *, projector_factory=ProcessProjector
     except (InputLimit, OSError, sqlite3.Error):
         return []
     projector = projector_factory(service.data_dir,
-        _command=(sys.executable, '-m', 'amplifier_web.shell_query_worker'),
+        _command=(sys.executable, '-s', '-m', 'amplifier_web.shell_query_worker'),
         _timeout=12, _input_limit=INPUT_LIMIT, _output_limit=OUTPUT_LIMIT,
         _spool_limit=16*1024*1024, _max_jobs=1)
     try:

@@ -592,6 +592,7 @@ class PackagedRuntime:
             "AMPLIFIER_CONSUMER_BUNDLE_SHA256": self.sha256,
             "AMPLIFIER_RUNTIME_IMMUTABLE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         }
         if self.content:
             encoded = json.dumps(list(self.content), separators=(",", ":"))

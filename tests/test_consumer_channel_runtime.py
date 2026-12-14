@@ -87,10 +87,11 @@ async def test_provider_probe_uses_current_package_with_old_generation_retained(
         pass
 
     async def spawn(*command, **kwargs):
-        assert command[:2] == (str(channel.runtime.python), '-B')
-        assert command[2].endswith('provider_probe.py')
+        assert command[:3] == (str(channel.runtime.python), '-B', '-s')
+        assert command[3].endswith('provider_probe.py')
         assert kwargs['env']['AMPLIFIER_CONSUMER_BUNDLE'] == str(channel.runtime.folder)
         assert kwargs['env']['AMPLIFIER_CONSUMER_BUNDLE_SHA256'] == channel.runtime.sha256
+        assert kwargs['env']['PYTHONNOUSERSITE'] == '1'
         raise SelectedProbe
 
     monkeypatch.setattr('amplifier_web.probe_process.spawn', spawn)

@@ -1136,3 +1136,35 @@ async def test_extension_content_cannot_activate_executable_hook_package(tmp_pat
             source_resolver=lambda module, source: module_source(config, False, module, source, components),
         )
     assert [row["module"] for row in prepared.mount_plan["hooks"]] == ["hooks-approval"]
+
+
+def test_packaged_worker_command_and_environment_exclude_user_site_packages(tmp_path):
+    """Packaged workers must ignore ~/.local user site-packages (no shadowing packaged Core)."""
+    from amplifier_web.runtime import RuntimeManager
+
+    payload, _uri = bundle(tmp_path)
+    runtime = load_runtime(payload, expected_sha256=manifest_digest(payload))
+    env = runtime.environment()
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert env["PYTHONNOUSERSITE"] == "1"
+
+    command = RuntimeManager()._command(None, home=tmp_path / "home", packaged=runtime)
+    assert command[:3] == [str(runtime.python), "-B", "-s"]
+    assert command[3].endswith("runtime_worker.py")
+
+    # Prove -s + PYTHONNOUSERSITE=1 prevents a shadowed package in PYTHONUSERBASE from loading.
+    userbase = tmp_path / "userbase"
+    shadow_dir = userbase / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+    shadow_pkg = shadow_dir / "shadowed_packaged_only_probe"
+    shadow_pkg.mkdir(parents=True)
+    (shadow_pkg / "__init__.py").write_text("SHADOWED = True\n")
+    child_env = {**os.environ, "PYTHONUSERBASE": str(userbase), "PYTHONNOUSERSITE": env["PYTHONNOUSERSITE"]}
+    result = subprocess.run(
+        [sys.executable, "-B", "-s", "-c",
+         "import importlib.util, json, site, sys; "
+         "print(json.dumps({'enable_user_site': site.ENABLE_USER_SITE, "
+         "'found': importlib.util.find_spec('shadowed_packaged_only_probe') is not None}))"],
+        env=child_env, capture_output=True, text=True, check=True, timeout=30,
+    )
+    observed = json.loads(result.stdout)
+    assert observed == {"enable_user_site": False, "found": False}
