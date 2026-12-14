@@ -93,7 +93,6 @@ on:
       - tests/test_windows_consumer_adoption.py
       - tests/test_windows_consumer_upgrade.py
       - tests/test_windows_packaged_maintenance.py
-      - tests/test_windows_retained_worker_qualification.py
       - tests/test_windows_packaged_host.py
       - tests/test_windows_packaged_release.py
       - tests/test_windows_consumer_scan.py
@@ -196,7 +195,6 @@ jobs:
           tests/test_windows_consumer_adoption.py
           tests/test_windows_consumer_upgrade.py
           tests/test_windows_packaged_maintenance.py
-          tests/test_windows_retained_worker_qualification.py
           tests/test_windows_packaged_host.py
           tests/test_windows_packaged_release.py
           tests/test_windows_consumer_scan.py

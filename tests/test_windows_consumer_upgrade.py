@@ -205,47 +205,6 @@ async def test_changed_payload_refuses_before_any_effect(old_installation):
     assert {name: upgrade._read(t.root, name) for name in upgrade.FILES} == t.original
 
 
-@pytest.mark.parametrize("status", ["ready", "pre-existing-startup-failure", "changed"])
-async def test_retained_generation_requires_offline_reopen_and_stays_selected(old_installation, monkeypatch, status):
-    from amplifier_web import app_worker_qualification as worker
-    t = old_installation
-    (t.root / "temp").mkdir()
-    pointer = json.dumps({"current": "c" * 32, "previous": "d" * 32}).encode()
-    (t.home / "updates/active.json").write_bytes(pointer)
-    selection = {"generation": "c" * 32, "readiness": "prepared", "context": "context-managed"}
-    monkeypatch.setattr(worker, "prepared", lambda home: selection)
-    calls = []
-    async def qualify(home, python, scratch, observed):
-        calls.append((home, python, scratch, observed))
-        assert t.task == t.original_task
-        assert {name: upgrade._read(t.root, name) for name in upgrade.FILES} == t.original
-        if status == "changed":
-            t.task["instances"] = 1
-            t.task["state"] = 4
-        return {"status": "ready" if status == "changed" else status}
-    monkeypatch.setattr(worker, "qualify", qualify)
-    if status == "ready":
-        result = await upgrade.upgrade(t.root, t.root / upgrade.SELECTION)
-        assert result["committed"]
-    else:
-        with pytest.raises((ValueError, refresh.Refused)):
-            await upgrade.upgrade(t.root, t.root / upgrade.SELECTION)
-        assert not set(t.calls) - {"query"}
-        assert {name: upgrade._read(t.root, name) for name in upgrade.FILES} == t.original
-    assert len(calls) == 1
-    assert calls[0] == (t.home, t.root / "host/python/python.exe", t.root / "temp", selection)
-    assert (t.home / "updates/active.json").read_bytes() == pointer
-
-
-async def test_unprepared_selected_generation_never_falls_back_to_default(old_installation):
-    t = old_installation
-    (t.home / "updates/active.json").write_text(json.dumps({"current": "c" * 32}))
-    with pytest.raises(ValueError, match="no retained qualification"):
-        await upgrade.upgrade(t.root, t.root / upgrade.SELECTION)
-    assert not set(t.calls) - {"query"}
-    assert {name: upgrade._read(t.root, name) for name in upgrade.FILES} == t.original
-
-
 async def test_live_original_process_refuses_even_when_scheduler_has_no_instance(old_installation, monkeypatch):
     from amplifier_web import windows_task_runtime as native
     t = old_installation

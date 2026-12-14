@@ -245,8 +245,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
     from .windows_consumer import _one_at_a_time
     from .windows_consumer_paths import home as data_home
     from .consumer_updates import qualify_runtime
-    from . import app_worker_qualification, windows_uninstall
-    from .updates import active_release
+    from . import windows_uninstall
     root = address(root)
     home = data_home(root)
     retry = retry_completed is not None or retry_evidence is not None
@@ -343,16 +342,6 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     "snapshot": payload.repair_snapshot(root / "host",
                         expected_sha256=original["delivery"]["manifestSha256"])}
         checked = await qualify_runtime(runtime, **({"run": process} if process is not None else {}))
-        worker = app_worker_qualification.prepared(home)
-        worker_result = None
-        if worker is not None:
-            if worker["readiness"] != "prepared":
-                raise ValueError("The existing conversation environment is not ready. The installation was kept.")
-            worker_result = await app_worker_qualification.qualify(home, runtime.python, root / "temp", worker)
-            if worker_result.get("status") != "ready":
-                raise ValueError("The existing conversation environment could not reopen offline. The installation was kept.")
-        elif active_release(home).get("current"):
-            raise ValueError("The selected conversation environment has no retained qualification.")
         validated = {**checked, "version": selected["version"], "revision": selected["source"],
                      "consumerBundle": selected["delivery"]}
 
@@ -365,7 +354,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
                     or payload.read(root) != original or refresh.launcher_facts(owner.launcher) != old
                     or any(_read(root, name) != raw for name, raw in original_files.items())
                     or refresh._current(home / "updates/application-active.json") != pointer
-                    or generations.active(home) != target or app_worker_qualification.prepared(home) != worker):
+                    or generations.active(home) != target):
                 raise ValueError("The installation changed while Setup checked the update.")
             return {"action": "refresh", "packaged": True, "setup": True, "old": old, "target": target, "pointer": pointer,
                     "validated": validated, "graph": checked["componentGraph"], "extras": checked["extras"],
@@ -383,8 +372,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
             _set(root, relative, prior, completed)
         result = await refresh._run(guarded, home, 0, process, setup=setup, setup_task=observed["xml"],
                                     select=plan, replace_completed=completed)
-        return {"committed": False, "started": False, "stopPreserved": True,
-                **result, "retainedWorker": worker, "retainedWorkerResult": worker_result}
+        return {"committed": False, "started": False, "stopPreserved": True, **result}
 
 
 def _journal(root):
@@ -492,26 +480,10 @@ async def upgrade(root, selection):
                 or Path(old.workspace) != root / "workspace" or Path(old.state_home) != root / "ownership"
                 or any(not Path(path).is_relative_to(root) for path in old.launch_roots.values())):
             raise ValueError("The existing start entry does not belong to this Setup folder.")
-        from . import app_worker_qualification
-        from .updates import active_release
-        worker = app_worker_qualification.prepared(root / "app")
-        worker_result = None
-        if worker is not None:
-            if worker["readiness"] != "prepared":
-                raise ValueError("The existing conversation environment is not ready. The current installation was kept.")
-            with directory(root / "temp", owned_root=root, create=False):
-                worker_result = await app_worker_qualification.qualify(root / "app", runtime.python, root / "temp", worker)
-            if worker_result.get("status") != "ready":
-                raise ValueError("The existing conversation environment could not reopen offline. The current installation was kept.")
-        elif active_release(root / "app").get("current"):
-            raise ValueError("The selected conversation environment has no retained qualification. The current installation was kept.")
-        # The offline compatibility check may take time; the original task must
-        # still be exactly stopped before the first durable transition effect.
         _stopped(root, observed["xml"])
         new = replace(old, python=str(root / "host/python/pythonw.exe"), supervised=True)
         journal = {"schema": 2, "kind": KIND, "root": str(root), "bootstrap": binding,
                    "selectionSha256": hashlib.sha256(raw).hexdigest(), "oldTask": observed["xml"],
-                   "retainedWorker": worker, "retainedWorkerResult": worker_result,
                    "newTask": service.task_xml(new), "files": {k: _encoded(v) for k, v in files.items()},
                    "next": {payload.RECEIPT: _encoded(_json(receipt)),
                             payload.QUALIFICATION: _encoded(_json(proof)), POINTER: None,

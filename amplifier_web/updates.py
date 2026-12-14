@@ -94,6 +94,29 @@ def active_release(home):
     return value
 
 
+def retire_legacy_active_release(home):
+    """Remove stale legacy updates/active.json once packaged runtime is active
+    and no live worker or paused execution references a legacy generation."""
+    home = Path(home)
+    path = home / 'updates' / 'active.json'
+    if not path.exists():
+        return False
+    from .consumer_updates import running_runtime
+    if running_runtime(home) is None:
+        return False
+    from .generation_leases import references as worker_references
+    if worker_references(home):
+        return False
+    from .execution_suspension import generation_references
+    if generation_references(home):
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def selected_release(home):
     # Workers capture their source generation at spawn; the serving host follows
     # the current pointer. Never change a running worker's resolver underneath it.
@@ -2296,6 +2319,10 @@ class UpdateManager:
             pass
 
     async def loop(self):
+        try:
+            retire_legacy_active_release(self.home)
+        except Exception:
+            pass
         await self.wait_for_work(3)
         woke = False
         while not self.closed and not self.service.closed:
@@ -2358,6 +2385,10 @@ class UpdateManager:
         if self.closed or self.awaiting_restart():
             return
         started = time.monotonic()
+        try:
+            retire_legacy_active_release(self.home)
+        except Exception:
+            pass  # Unreadable legacy pointer or live references retain active.json.
         try:
             from .update_storage import scrub_stage_keys
             await scrub_stage_keys(self)

@@ -179,13 +179,12 @@ def _selection(root, *, allow_running=False):
     from .consumer_network import existing_network
     config = load_server_config(home, create=False)
     network = {**existing_network(home), "port": config["port"]}
-    from .app_worker_qualification import prepared
     return {"schemaVersion": 1, "kind": "script", "root": str(root),
             "paths": {key: str(path) for key, path in paths.items()},
             "task": observed["xml"], "bootstrap": binding, "launchRoots": spec.launch_roots,
             "pointer": _encoded(_read(home, POINTER)),
             "snapshot": _snapshot(home, paths, allow_idle_workers=True) if running else _snapshot(home, paths),
-            "retainedWorker": prepared(home), "network": network}
+            "network": network}
 
 
 def _pause_operation(operation):
@@ -376,7 +375,6 @@ def _result(row, status, message):
 async def prepare(destination, selection, *, delivery, revision, version, target, archive=None, startup=False, port=None,
                   _paused=None):
     from .windows_files import address
-    from .app_worker_qualification import qualify
     root = address(destination)
     if target != payload.target() or type(startup) is not bool:
         raise ValueError("Use the native Windows package for this installation.")
@@ -406,17 +404,7 @@ async def prepare(destination, selection, *, delivery, revision, version, target
     with _exclusive(root, selection, current_task=selection["task"]) as home:
         if _selection(root) != selection:
             raise ValueError("The original installation changed during setup.")
-        retained = selection["retainedWorker"]
-        result = None
-        if retained is not None:
-            if retained["readiness"] != "prepared":
-                raise ValueError("The existing conversation runtime needs its original owner before setup.")
-            result = await qualify(home, payload.runtime(root, receipt).python, root / "temp", retained)
-        elif (home / "updates/active.json").exists():
-            raise ValueError("The selected conversation runtime cannot be qualified without replacing it.")
-        if _selection(root) != selection:
-            raise ValueError("Work or configuration changed while the new program was being checked.")
-        identity = {**selection, "retainedWorkerResult": result}
+        identity = dict(selection)
         raw = _json(identity)
         original_proof = json.loads(locations.raw(root, payload.QUALIFICATION))
         new_receipt = {**receipt, "paths": selection["paths"],

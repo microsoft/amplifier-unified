@@ -498,14 +498,13 @@ async def test_first_prepared_publication_ignores_historical_unknown_operations(
     assert not manager.app_busy()  # Historical uncertainty is not current work.
     records = record_publications(service, monkeypatch)
     if complete_payload:
-        from amplifier_web import app_worker_qualification, consumer_updates, updates
+        from amplifier_web import consumer_updates, updates
         from test_consumer_updates import payload, fake_runner
         archive, delivery, rows = payload(tmp_path / 'consumer-input')
         run, calls = fake_runner(rows)
         monkeypatch.setattr(updates, 'process', run)
         monkeypatch.setattr(app_updates.components, 'installed_graph', lambda: [])
         monkeypatch.setattr(app_updates, 'installed_extras', lambda: [])
-        monkeypatch.setattr(app_worker_qualification, 'prepared', lambda home: None)
 
         async def download(*args, **kwargs):
             return archive

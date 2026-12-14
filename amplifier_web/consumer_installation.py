@@ -96,8 +96,7 @@ def adoption_identity(root, value):
     if (receipt.get("identitySha256") != hashlib.sha256(path.read_bytes()).hexdigest()
             or original.get("paths") != value.get("paths")
             or any(original.get(key) != receipt.get(key) for key in
-                   ("snapshot", "bootstrap", "servicePath", "serviceSha256", "pointerSha256",
-                    "retainedWorker", "retainedWorkerResult"))):
+                   ("snapshot", "bootstrap", "servicePath", "serviceSha256", "pointerSha256"))):
         raise ValueError("The original installation identity changed; its files were kept.")
     return original
 
@@ -284,15 +283,6 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
            (("source", revision), ("version", version), ("target", target))):
         raise ValueError("The repair payload differs from the selected release.")
     qualified = await qualify_runtime(runtime, run=run)
-    from . import app_worker_qualification
-    worker = app_worker_qualification.prepared(home)
-    worker_result = None
-    if snapshot.get("componentPointer") is not None and (not worker or worker["readiness"] != "prepared"):
-        raise ValueError("The retained conversation runtime needs qualification before repair.")
-    if worker:
-        worker_result = await app_worker_qualification.qualify(home, runtime.python, folder, worker)
-        if worker_result.get("status") != "ready":
-            raise ValueError("The existing conversation runtime could not reopen; its installation was kept.")
     from .application_generations import bootstrap_identity
     identity = bootstrap_identity(runtime.python.parent.parent)
     identity["prefix"] = original["bootstrap"]
@@ -308,8 +298,7 @@ async def prepare_repair(archive, root, operation, *, delivery, revision, versio
               "snapshot": snapshot, "network": existing_network(home), "replacement": replacement,
               "previousPayload": _directory_identity(root / "bootstrap") if not removed else None,
               "previousPayloadSnapshot": _previous_payload_snapshot(root, original) if not removed else None,
-              "newPayload": _directory_identity(folder / "payload"),
-              "retainedWorker": worker, "retainedWorkerResult": worker_result}
+              "newPayload": _directory_identity(folder / "payload")}
     if removed:
         repair["completedRemoval"] = removed
     _repair_unchanged(root, repair, allow_idle_workers=True)
