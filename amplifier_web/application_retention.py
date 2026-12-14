@@ -406,6 +406,7 @@ def _windows_backups(home, current):
         if journal.get('previous'):
             paths.append(journal['previous'])
     suffix = r'(?:-(?:[2-9]|[1-9][0-9]+))?'
+    adopted = (store / 'consumer-adoption.json').is_file() or (home / 'config/consumer-installation.json').is_file()
     for raw in dict.fromkeys(paths):
         path = Path(raw)
         proof = kept.get('proofs', {}).get(raw)
@@ -413,7 +414,16 @@ def _windows_backups(home, current):
             proof = journal.get('setupBaseline')
         unused = isinstance(proof, dict) and proof.get('kind') == 'unused-launcher'
         name = r'launcher-not-used' if unused else r'launcher-\d+\.\d+\.\d+-[a-f0-9]{8}'
-        if (path.parent != store or path.is_symlink()
+        if path.parent != store:
+            if (adopted and not unused and not path.is_symlink()
+                    and path.resolve() == path.absolute()
+                    and re.fullmatch(name + suffix, path.name)):
+                # Pre-adoption backups live outside the packaged store; never delete
+                # them here, and never let one legacy entry block reclaiming valid
+                # backups inside `store`.
+                continue
+            raise ValueError('The previous launcher does not belong to this installation')
+        if (path.is_symlink()
                 or path.resolve() != path.absolute() or not re.fullmatch(name + suffix, path.name)):
             raise ValueError('The previous launcher does not belong to this installation')
         if not path.exists():

@@ -656,6 +656,33 @@ def test_windows_kept_classic_copy_requires_exact_receipt_path_and_identity(app_
         list(applications._windows_backups(manager.home, current))
 
 
+def test_windows_adopted_installation_skips_pre_adoption_launcher_backup_and_yields_owned_backups(app_manager, monkeypatch, tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    manager, current, _ = app_manager
+    store = tmp_path / 'installation'
+    old = store / 'old'
+    identity = uv_environment(old)
+    owned_backup = store / ('launcher-99.0.0-' + identity['digest'][:8])
+    old.rename(owned_backup)
+    (store / 'consumer-adoption.json').write_text('{"schemaVersion": 1}')
+    legacy_backup = tmp_path / 'candidates/old-repair/launcher-0.138.1-3fdf3a0a'
+    legacy_backup.mkdir(parents=True)
+    service = SimpleNamespace(launcher=store / 'tools/amplifier-unified')
+    current['bootstrap'] = str(service.launcher)
+    monkeypatch.setattr(refresh, 'TaskService', lambda home: service)
+    monkeypatch.setattr(refresh, '_WINDOWS', False)
+    receipts = manager.home / 'config/services'
+    receipts.mkdir(parents=True)
+    # Pre-adoption entry listed first must not block reclaiming valid store backups.
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(legacy_backup), str(owned_backup)]})
+    items = list(applications._windows_backups(manager.home, current))
+    assert [item['path'] for item in items] == [str(owned_backup)]
+    # Foreign/non-launcher paths outside store are still refused even on adopted installs.
+    refresh.write_json(manager.home, refresh.KEPT, {'schema': 1, 'paths': [str(tmp_path / 'foreign'), str(owned_backup)]})
+    with pytest.raises(ValueError, match='belong'):
+        list(applications._windows_backups(manager.home, current))
+
+
 def test_done_refresh_journal_recovers_missing_cleanup_list_but_unfinished_retains(app_manager, monkeypatch, tmp_path):
     from amplifier_web import windows_launcher_refresh as refresh
     manager, current, _ = app_manager
