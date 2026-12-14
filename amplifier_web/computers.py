@@ -597,6 +597,32 @@ class Computers:
         self.readiness[identity] = result
         return result
 
+    async def reconnect_running_local(self):
+        """Quietly reattach saved local Reach connections whose helper is already running.
+
+        Never installs, starts, enrolls, or requests OS permissions.
+        """
+        disconnected = [
+            row for row in self.rows()
+            if row.get('connectionState') == 'disconnected'
+            and (row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default'))
+        ]
+        if not disconnected:
+            return
+        try:
+            local = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
+        except Exception:
+            return
+        if not isinstance(local, dict) or local.get('ready') is not True:
+            return
+        for row in disconnected:
+            identity = row['id']
+            try:
+                await asyncio.wait_for(self.manager.connect(identity), 15)
+                await asyncio.wait_for(self.probe_readiness(identity, passive=True), 5)
+            except Exception:
+                pass
+
     async def refresh_setup(self):
         # Setup completion is observed; this read never starts or enrolls a device.
         for row in self.rows():

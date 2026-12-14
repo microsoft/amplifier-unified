@@ -1026,3 +1026,26 @@ async def test_invalid_saved_public_outcome_is_not_returned(connection_service, 
     for action, args in [('computers.connect', {}), ('computers.status', {'requestId': 'corrupt-public'})]:
         with pytest.raises(AppError, match='no usable connection receipt'):
             await manager.dispatch(action, args, 'ui', command_id='corrupt-public')
+
+
+async def test_startup_reconnects_running_local_reach_without_starting_stopped_helper(service, monkeypatch):
+    await service.smart_tools.disconnect('fixture')
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'offline'
+
+    # When the local helper is not running, startup reconnect does nothing.
+    async def inspect_stopped(*args):
+        assert args == ('installation', 'inspect')
+        return {'status': 'not_running', 'ready': False, 'running': False}
+
+    monkeypatch.setattr(service.computers, 'cli', inspect_stopped)
+    await service.computers.reconnect_running_local()
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'offline'
+
+    # When the local helper is already running and ready, startup quietly reattaches it.
+    async def inspect_running(*args):
+        assert args == ('installation', 'inspect')
+        return {'status': 'ready', 'ready': True, 'running': True, 'device': {'device_id': 'local-device'}}
+
+    monkeypatch.setattr(service.computers, 'cli', inspect_running)
+    await service.computers.reconnect_running_local()
+    assert service.computers.project('chat-a')['devices'][0]['state'] == 'ready'
