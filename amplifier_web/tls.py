@@ -25,7 +25,7 @@ def tls_dir(data_dir: Path) -> Path:
     return Path(data_dir).expanduser().resolve() / "config" / "tls"
 
 
-def _names(config: dict, *, computer: bool = True) -> tuple[list[str], list[str]]:
+def _names(config: dict, *, computer: bool = True, auto_sandbox: bool = True) -> tuple[list[str], list[str]]:
     hosts = ["localhost"]
     if computer:
         try:
@@ -37,7 +37,7 @@ def _names(config: dict, *, computer: bool = True) -> tuple[list[str], list[str]
     sandbox = config.get("mcp_sandbox")
     if sandbox and sandbox.get("tls") and sandbox.get("origin"):
         origins.append(sandbox["origin"])
-    elif computer and (sandbox is None or (isinstance(sandbox, dict) and sandbox.get("mode") == "auto")):
+    elif computer and auto_sandbox and (sandbox is None or (isinstance(sandbox, dict) and sandbox.get("mode") == "auto")):
         hosts.append("mcp-sandbox.localhost")
     for origin in origins:
         host = canonical_host(urlsplit(origin).hostname)

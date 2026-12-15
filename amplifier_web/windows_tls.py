@@ -273,7 +273,10 @@ def _leaf(ca, cert_bytes, key_bytes, config, *, rotating=False):
             raise ValueError("invalid leaf constraints or mismatched key")
         cert.verify_directly_issued_by(ca)
         if not rotating:
-            hosts, ips = local_names(config) if _constrained(ca) else _names(config)
+            # Auto MCP sandbox mode opportunistically adds mcp-sandbox.localhost to
+            # newly issued leaves; pre-upgrade unconstrained leaves without it must
+            # still validate at startup while mcp_sandbox falls back to covered SANs.
+            hosts, ips = local_names(config) if _constrained(ca) else _names(config, auto_sandbox=False)
             if (not cert.not_valid_before_utc <= datetime.now(UTC) < cert.not_valid_after_utc
                     or not set(hosts).issubset(san.get_values_for_type(x509.DNSName))
                     or not {ipaddress.ip_address(ip) for ip in ips}.issubset(san.get_values_for_type(x509.IPAddress))):
