@@ -13,7 +13,10 @@ address for each incoming client origin:
   re-trust, falling back to same host on the separate sandbox port.
 - Remote / LAN / Tailscale / mobile: companion ``<name>-sandbox.local`` when
   covered by TLS SANs, otherwise the same hostname on the separate sandbox port
-  (strict RFC 6454 different origin with zero extra domain or cert setup).
+  (strict RFC 6454 different origin with zero extra domain or cert setup). On
+  Windows, auto mode stays loopback-only unless ``mcp_sandbox.bind`` is
+  explicitly configured, so it does not open an unallowed LAN port and trigger
+  a Windows Defender Firewall Block rule.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sys
 import uuid
 from urllib.parse import urlencode, urlsplit
 
@@ -43,6 +47,30 @@ def _format_host(host: str) -> str:
 
 def _origin_for(scheme: str, host: str, port: int) -> str:
     return validate_origin(f"{scheme}://{_format_host(host)}:{port}")
+
+
+def _auto_binds(setting, config_bind: list[str]) -> list[str]:
+    """Return auto-mode listener addresses, keeping Windows loopback-only by default.
+
+    On Windows, binding an unannounced second port (e.g. 8943 or an ephemeral
+    port) on a non-loopback LAN address triggers Windows Defender Firewall
+    Query User blanket Block rules for the per-generation pythonw.exe, which
+    override port-based Allow rules and break the main app port. Explicit
+    mcp_sandbox.bind is always honored.
+    """
+    if isinstance(setting, dict) and setting.get("bind"):
+        return list(setting["bind"])
+    if sys.platform == "win32":
+        mapped: list[str] = []
+        for host in config_bind:
+            if is_loopback(host):
+                mapped.append(host)
+            elif host == "0.0.0.0":
+                mapped.append("127.0.0.1")
+            elif host == "::":
+                mapped.append("::1")
+        return list(dict.fromkeys(mapped)) or ["127.0.0.1"]
+    return list(config_bind)
 
 
 def validate(value, config):
@@ -80,7 +108,7 @@ def validate(value, config):
             if secure and config["tls"]["method"] == "none":
                 raise ValueError("mcp_sandbox.tls requires the app's configured TLS certificate and key.")
             result["tls"] = secure
-        binds = result.get("bind", config["bind"])
+        binds = _auto_binds(result, config["bind"])
         secure = result.get("tls", config["tls"]["method"] != "none")
         if any(not is_loopback(v) for v in binds) and not secure:
             raise ValueError("A non-loopback MCP sandbox listener requires TLS.")
@@ -301,6 +329,7 @@ class Sandbox:
         self.cert_hosts: frozenset[str] = frozenset()
         self.cert_ips: frozenset[str] = frozenset()
         self.bound_families: frozenset[int] = frozenset()
+        self.dropped_non_loopback_binds: frozenset[str] = frozenset()
         self.unavailable_reason: str | None = None
 
     @staticmethod
@@ -352,8 +381,15 @@ class Sandbox:
 
         # Automatic turnkey Option A mode: non-fatal if port/TLS cannot start so
         # the main Amplifier app always stays available.
-        binds = (setting.get("bind") if isinstance(setting, dict) and setting.get("bind")
-                 else list(self.config["bind"]))
+        binds = _auto_binds(setting, self.config["bind"])
+        explicit_bind = isinstance(setting, dict) and bool(setting.get("bind"))
+        dropped_non_loopback = (
+            frozenset()
+            if explicit_bind
+            else frozenset(
+                host for host in self.config["bind"] if not is_loopback(host) and host not in binds
+            )
+        )
         preferred_port = setting.get("port") if isinstance(setting, dict) else None
         self.secure = (setting["tls"] if isinstance(setting, dict) and "tls" in setting
                        else self.config["tls"]["method"] != "none")
@@ -369,6 +405,7 @@ class Sandbox:
         with owned:
             self.port = bound_port
             self.bound_families = frozenset(sock.family for sock in sockets)
+            self.dropped_non_loopback_binds = dropped_non_loopback
             allowed, wildcards = _auto_allowed_hosts(self.config, self.cert_hosts, self.cert_ips)
             runner = web.AppRunner(
                 proxy_app(self.config, self.root, allowed_hosts=allowed, allowed_wildcards=wildcards),
@@ -383,6 +420,7 @@ class Sandbox:
                 yield
             finally:
                 self.ready = False
+                self.dropped_non_loopback_binds = frozenset()
                 await runner.cleanup()
 
     def resolve_candidates(self, host_origin: str) -> list[str]:
@@ -395,6 +433,13 @@ class Sandbox:
             raise ValueError("MCP App sandbox is not ready.")
         scheme = "https" if self.secure else "http"
         host = canonical_host(urlsplit(host_origin).hostname)
+        if not is_loopback(host) and self.dropped_non_loopback_binds:
+            raise ValueError(
+                "The automatic MCP App sandbox listens on loopback only on Windows to avoid Windows Defender "
+                "Firewall blocks (local access via https://127.0.0.1 still works on this PC). To open MCP Apps "
+                "from another LAN device, add a Windows Defender Firewall TCP Allow rule for a fixed "
+                "mcp_sandbox.port before restarting with mcp_sandbox.bind configured in server.yaml."
+            )
         has_v4 = not self.bound_families or socket.AF_INET in self.bound_families
         has_v6 = not self.bound_families or socket.AF_INET6 in self.bound_families
 
