@@ -287,7 +287,7 @@ async def test_713_to_714_with_720_available_reaches_normal_component_stage(mana
     await manager.check(tier='included', install=install, automatic=True)
     assert state['appAvailable'] and state['available'] == 2
     assert state['sequence']['stage'] == 'included'
-    monkeypatch.setattr(update_sequence, 'verify_app_selection', stage_selection)
+    monkeypatch.setattr(update_sequence, 'hold_prebuilt_updates', stage_selection)
     async def installed_target():
         return ('uv', 'fixture-launcher', Path(sys.prefix) / 'Scripts/python.exe',
                 {'installation': sys.prefix})

@@ -1167,7 +1167,8 @@ class UpdateManager:
                         # never resolve another release or keep the stale offer.
                         recipe = (application.get('consumerBundle') or {}).get('recipe')
                         if recipe is not None:
-                            application['native'] = await asyncio.to_thread(native_application, recipe, home=self.home)
+                            application['native'] = await asyncio.to_thread(
+                                native_application, recipe, home=self.home, shell=application.get('shellSelection'))
                     if application.get('status')=='check_failed':
                         from .release_notes import history
                         from .app_updates import version_tuple
