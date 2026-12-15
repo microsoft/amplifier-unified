@@ -190,9 +190,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         service.management.preload_draft_defaults = warm_defaults
         service.management.seed_cached_catalogs()
         service.management.background(service.management.start_catalogs(periodic=background_work, warm_defaults=warm_defaults))
-    if background_work and real_runtime:
-        from .default_environment_bootstrap import bootstrap_default_capabilities
-        service.management.background(bootstrap_default_capabilities(service))
+        if warm_defaults:
+            from .default_environment_bootstrap import bootstrap_default_capabilities
+            service.management.background(bootstrap_default_capabilities(service))
     from .updates import UpdateManager
     service.update_manager = UpdateManager(service)
     if candidate_wheel:
