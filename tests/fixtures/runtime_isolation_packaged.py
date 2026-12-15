@@ -180,7 +180,7 @@ async def check(home, payload, checksum, report):
     from amplifier_foundation.sources.policy import (
         SOURCE_RESOLUTION_POLICY_VERSION, SourceResolutionDenied, source_resolution_policy,
     )
-    from amplifier_web.consumer_runtime import qualify_content, content_bindings, load_runtime
+    from amplifier_web.consumer_runtime import load_runtime
     from amplifier_web.consumer_updates import running_runtime
     from amplifier_web.execution_suspension import packaged_binding, verify_packaged_runtime
     from amplifier_web.host.config import HostConfig
@@ -231,16 +231,11 @@ async def check(home, payload, checksum, report):
         (root / f"part-{index}.yaml").write_text(body)
     config = HostConfig(home, fixture, {"bundle": {"app": [str(root)]}}, home / "foundation")
     path_before = sys.path[:]
-    selected = await qualify_content(runtime, config, "work", "content-native")
-    require(len(selected.content) == 3, "Transitive custom roots not captured")
-    require(selected.python == runtime.python and selected.sha256 == runtime.sha256,
-            "Content changed executable selection")
-    require(path_before == sys.path, "Content capture changed imports")
     manager = RuntimeManager()
     manager.home = home
-    require(manager._command(None, home=home, packaged=selected)[0] == str(runtime.python),
+    require(manager._command(None, home=home, packaged=runtime)[0] == str(runtime.python),
             "Worker command did not select current base")
-    with dependency_installation_policy(False), source_resolution_policy(selected.admit):
+    with dependency_installation_policy(False), source_resolution_policy(runtime.admit, allow_source_fallthrough=True):
         try:
             assert_installation_allowed(sys.executable)
         except DependencyInstallationDenied:
@@ -253,13 +248,8 @@ async def check(home, payload, checksum, report):
         filesystem = next(row for row in loaded.to_mount_plan()["tools"] if row["module"] == "tool-filesystem")
         require(filesystem["config"]["fixture_option_0"] and filesystem["config"]["fixture_option_1"],
                 "Configuration-only overrides were lost")
-        require(selected.covers(filesystem["source"], base_path=fixture),
+        require(runtime.admit(filesystem["source"], base_path=fixture, purpose="package") is not None,
                 "Merged standard module is not base-covered")
-        # Work declares the public loop selector; Unified owns the installed
-        # loop implementation. Raw Foundation preparation omits this mandatory
-        # host adaptation and would request an uncaptured @main alias instead
-        # of the selected installed package. Use the normal owners, not a new
-        # fixture alias or relaxed source/ref comparison.
         from amplifier_web.host.session import live_plan, required_components, module_source, is_snapshot
         from amplifier_web.host.components import prepare_bundle
         adapted, _ = live_plan(loaded.to_mount_plan())
@@ -284,28 +274,11 @@ async def check(home, payload, checksum, report):
         await asyncio.create_task(lazy_child())
     actual_start = await native_start(home, fixture, root, runtime, report)
     # Preparation can add only verified base source paths, never content roots.
-    require(not any(Path(row["root"]) == Path(path) for row in selected.content for path in sys.path if path),
-            "Content snapshot became an import overlay")
-    binding = packaged_binding(home, selected)
+    require(not any(Path(path).resolve() == root.resolve() for path in sys.path if path),
+            "Custom content became an import overlay")
+    binding = packaged_binding(home, runtime)
     resumed = verify_packaged_runtime(home, binding, identity="content-native")
-    require(resumed.content == selected.content, "Continuation did not retain its exact content")
-    refuse(verify_packaged_runtime, home, binding, identity="different-chat")
-    refuse(content_bindings, list(selected.content), home=home, identity="different-chat")
-    captured = Path(next(row for row in selected.content if row["origin"] == str(root))["root"])
-    # Original edits are separate from an exact paused binding.
-    (root / "context/guide.md").write_text("New authored local text.\n")
-    require(selected.admit(str(root / "context/guide.md"), base_path=fixture).active_path.read_text()
-            == "Synthetic isolated support context.\n", "Original edit altered retained content")
-    verify_packaged_runtime(home, binding, identity="content-native")
-    # A changed selected copy is never blessed by an older verification cache.
-    (captured / "context/guide.md").write_text("Changed selected content.\n")
-    refuse(verify_packaged_runtime, home, binding, identity="content-native")
-    try:
-        selected.admit(str(root / "context/guide.md"), base_path=fixture)
-    except SourceResolutionDenied:
-        pass
-    else:
-        raise AssertionError("Content tampering reused a prior admission")
+    require(resumed.sha256 == runtime.sha256, "Continuation did not retain its exact runtime")
     # Full base verification, including every packaged file, after all operations.
     checked = load_runtime(payload, expected_sha256=checksum)
     require(checked.sha256 == runtime.sha256, "Base payload changed")
@@ -315,7 +288,7 @@ async def check(home, payload, checksum, report):
             "baseManifestSha256": checksum, "provider": {"distribution": package["name"],
                 "version": distribution.version, "insidePayload": True,
                 "moduleSha256": hashlib.sha256(provider_path.read_bytes()).hexdigest()},
-            "transitiveContentRoots": len(selected.content), "currentBaseSelected": True,
+            "currentBaseSelected": True,
             "configOnlyOverrides": True, "lazyTaskExecutableRefused": True,
             "exactBindingRemount": True, "actualWorkerStart": actual_start,
             "installationPolicyDenied": True, "foreignOwnerRefused": True,

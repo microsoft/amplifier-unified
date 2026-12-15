@@ -1154,3 +1154,33 @@ def test_status_names_a_task_that_was_not_confirmed_instead_of_an_unreachable_se
     other = asyncio.run(health.status(tmp_path))
     assert other["message"] == "The background service manager could not be reached." and "entry" not in other
 
+
+def test_doctor_warns_advisory_when_stale_uv_tool_coexists_with_packaged_posix(tmp_path, monkeypatch, capsys):
+    from amplifier_web import consumer_updates
+
+    monkeypatch.setattr(health.sys, "platform", "linux")
+    monkeypatch.setattr(consumer_updates, "running_runtime", lambda home=None: object())
+    uv_tools = tmp_path / "uv-tools"
+    stale = uv_tools / "amplifier-unified"
+    stale.mkdir(parents=True)
+    monkeypatch.setenv("UV_TOOL_DIR", str(uv_tools))
+
+    # Empty directory does not trigger the advisory.
+    assert health._stale_uv_tool_check(tmp_path) is None
+
+    # Installed receipt triggers ok=True advisory warning.
+    (stale / "uv-receipt.toml").write_text("[tool]\n")
+    row = health._stale_uv_tool_check(tmp_path)
+    assert row is not None
+    assert row["ok"] is True
+    assert row["warning"] is True
+    assert "uv tool uninstall amplifier-unified" in row["message"]
+    assert row["detail"] == str(stale)
+
+    health.display({"ok": True, "checks": [row]})
+    assert "uv tool uninstall amplifier-unified" in capsys.readouterr().out
+
+    # Non-packaged install emits no warning.
+    monkeypatch.setattr(consumer_updates, "running_runtime", lambda home=None: None)
+    assert health._stale_uv_tool_check(tmp_path) is None
+

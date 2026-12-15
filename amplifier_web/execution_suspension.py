@@ -220,8 +220,7 @@ def packaged_binding(home, runtime):
     qualification, _ = runtime_qualification(home, runtime.folder)
     runtime_delivery(runtime, qualification)
     return {"kind": "packaged", "folder": str(runtime.folder),
-            "manifestSha256": runtime.sha256, "qualificationSha256": digest(qualification),
-            **({"content": list(runtime.content)} if runtime.content else {})}
+            "manifestSha256": runtime.sha256, "qualificationSha256": digest(qualification)}
 
 
 def packaged_folder(binding):
@@ -252,12 +251,10 @@ def verify_packaged_runtime(home, binding, *, load=None, identity=None):
     runtime = (load(folder, binding["manifestSha256"],
                     qualification=(binding["qualificationSha256"], signature)) if load else
                load_runtime(folder, expected_sha256=binding["manifestSha256"]))
-    if "content" in binding:
-        from dataclasses import replace
-        from .consumer_runtime import content_bindings
-        rows = content_bindings(binding["content"], home=home, identity=identity)
-        runtime = replace(runtime, content=rows, _content_verified={})
-    if packaged_binding(home, runtime) != binding:
+    # Strip any legacy per-session `content` snapshot field from earlier paused
+    # control-state records so existing suspended sessions resume cleanly.
+    expected = {key: value for key, value in binding.items() if key != "content"}
+    if packaged_binding(home, runtime) != expected:
         raise ValueError("The paused execution's exact package is unavailable; nothing was resumed")
     return runtime
 

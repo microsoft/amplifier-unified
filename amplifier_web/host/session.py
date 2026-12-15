@@ -7,8 +7,11 @@ from datetime import UTC, datetime
 from functools import partial
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
+import subprocess
+from urllib.parse import urlsplit, urlunsplit
 
 from .config import HostConfig, expand_environment, load_config, merge, write_private, provider_mount_sources, provider_dropped
 from . import hook_config
@@ -828,16 +831,94 @@ def _apply_host_policy(bundle, config, *, execution_workspace=None):
     return full_file_policy(bundle) if getattr(config, "access_mode", "ask") == "full" else bundle
 
 
+_LOG = logging.getLogger(__name__)
+
+
+def _safe_behavior_label(reference):
+    """Strip credentials/query from a behavior reference for safe logs and reports."""
+    if not isinstance(reference, str) or not reference.strip():
+        return "behavior"
+    if "://" in reference:
+        scheme, _, rest = reference.partition("://")
+        prefix = ""
+        if "+" in scheme:
+            head, _, tail = scheme.partition("+")
+            prefix, inner = head + "+", tail + "://" + rest
+        else:
+            inner = reference
+        try:
+            parts = urlsplit(inner)
+            cleaned = urlunsplit((parts.scheme, parts.hostname or "", parts.path, "", parts.fragment))
+            return prefix + cleaned
+        except ValueError:
+            return "invalid-url"
+    return Path(reference).name or "behavior"
+
+
+def _non_provider_declarations(plan):
+    """Yield executable module declarations excluding providers (handled by ProviderIsolation)."""
+    from .components import agent_roster
+    for section in ("tools", "hooks"):
+        for row in plan.get(section, []):
+            if isinstance(row, dict) and "module" in row:
+                yield row
+    for row in plan.get("session", {}).values():
+        if isinstance(row, dict) and "module" in row:
+            yield row
+    for row in plan.get("spawn", {}).get("tools", []):
+        if isinstance(row, dict) and "module" in row:
+            yield row
+    for agent in agent_roster(plan.get("agents", {})).values():
+        if isinstance(agent, dict):
+            yield from _non_provider_declarations(agent)
+
+
+def _optional_behavior_incompatible(selected, loaded, config, components):
+    """Return (module, reason) if an optional behavior declares an unadmitted executable package."""
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, admitted_source
+    from ..builtin_behaviors import RETIRED_CONTROL_MODULES
+
+    candidate = copy.copy(selected)
+    candidate.agents = copy.deepcopy(getattr(selected, "agents", {}))
+    candidate.source_base_paths = {
+        **getattr(loaded, "source_base_paths", {}),
+        **getattr(selected, "source_base_paths", {}),
+    }
+    _load_agent_definitions(candidate)
+    base_path = getattr(selected, "base_path", None) or config.workspace
+    for row in _non_provider_declarations(candidate.to_mount_plan()):
+        module = row.get("module")
+        if not isinstance(module, str) or module in RETIRED_CONTROL_MODULES:
+            continue
+        raw_source = row.get("source")
+        if not raw_source and module not in config.module_sources:
+            continue  # Source-less configuration overlay for an already-declared module.
+        effective = module_source(config, False, module, raw_source, components)
+        if not effective:
+            continue
+        try:
+            admitted_source(effective, base_path=base_path, purpose="package")
+        except SourceResolutionDenied as error:
+            return module, str(error)
+    return None
+
+
 async def compose_configured_bundle(registry, loaded, config, *, execution_workspace=None):
     """Snapshots are complete plans; ordinary roots inherit host composition."""
     from .model_selection import explicit_routing_settings, routing_hooks
     snapshot = is_snapshot(loaded)
     automatic_routing = False
+    skipped_behaviors = []
     root_identity = {key: getattr(loaded, key) for key in ('name', 'version') if hasattr(loaded, key)}
     components = required_components()
     if not snapshot:
+        from amplifier_foundation.exceptions import (
+            BundleDependencyError, BundleLoadError, BundleNotFoundError, BundleValidationError,
+        )
+        from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_restricted
+        import yaml
         from ..builtin_behaviors import (
-            SHELL_BEHAVIOR_URI, IMAGEGEN_BEHAVIOR_URI,
+            DEFAULT_BEHAVIORS, SHELL_BEHAVIOR_URI, IMAGEGEN_BEHAVIOR_URI,
             CONTEXT_INTELLIGENCE_BEHAVIOR_URI, ROUTING_BEHAVIOR_URI,
             default_behavior_uri, resolve_builtin_behavior,
         )
@@ -857,9 +938,48 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
             if repository and repository[0] == context_repository:
                 components.select(row['module'], source)
         context_defaults = set()
+        restricted = source_resolution_restricted()
+        optional_load_errors = (
+            BundleNotFoundError, BundleLoadError, BundleValidationError,
+            BundleDependencyError, SourceResolutionDenied, subprocess.SubprocessError,
+            TimeoutError, OSError, ValueError, yaml.YAMLError,
+        )
+        try:
+            from amplifier_foundation.sources.git import GitCloneTimeoutError
+            optional_load_errors = (*optional_load_errors, GitCloneTimeoutError)
+        except ImportError:
+            pass
         for behavior in config.app_bundles:
-            selected, _ = await load_configured_bundle(registry, config, resolve_builtin_behavior(behavior))
             canonical = default_behavior_uri(behavior)
+            is_default = canonical in DEFAULT_BEHAVIORS
+            if is_default:
+                selected, _ = await load_configured_bundle(registry, config, resolve_builtin_behavior(behavior))
+            else:
+                try:
+                    selected, _ = await load_configured_bundle(registry, config, resolve_builtin_behavior(behavior))
+                    incompatible = (
+                        _optional_behavior_incompatible(selected, loaded, config, components)
+                        if restricted else None
+                    )
+                except optional_load_errors as error:
+                    label = _safe_behavior_label(behavior)
+                    kind = type(error).__name__
+                    _LOG.warning("Skipping optional app behavior %s (%s)", label, kind)
+                    skipped_behaviors.append({
+                        "behavior": label,
+                        "reason": f"Could not load optional behavior ({kind}).",
+                    })
+                    continue
+                if incompatible is not None:
+                    module, _reason = incompatible
+                    label = _safe_behavior_label(behavior)
+                    _LOG.warning("Skipping optional app behavior %s (unbundled module %s)", label, module)
+                    skipped_behaviors.append({
+                        "behavior": label,
+                        "module": module,
+                        "reason": f"Requires module '{module}' not included in this installed runtime.",
+                    })
+                    continue
             if routing_hooks(selected.to_mount_plan()):
                 if (behavior == ROUTING_BEHAVIOR_URI and not explicit_routing
                         and config.resolve_source(behavior) is None):
@@ -950,6 +1070,7 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
         automatic_routing and len(hooks) == 1
         and hooks[0].get("config", {}).get("default_matrix") == "balanced"
         and not explicit_routing_settings(config.settings, hooks))
+    loaded._host_skipped_behaviors = tuple(skipped_behaviors)
     return loaded
 
 
@@ -1301,8 +1422,6 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         if runtime_plan is not None or edited_path.exists():
             edited = runtime_plan if runtime_plan is not None else json.loads(edited_path.read_text())
             loaded = apply_runtime_plan(loaded, edited, config, execution_workspace)
-        from ..consumer_runtime import bind_bundle_content
-        bind_bundle_content(loaded)
         if not snapshot:
             from .mentions import include_instruction_files
             loaded = include_instruction_files(loaded, config_home=config.settings_file.parent,
@@ -1657,6 +1776,9 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
             "provider_failures": isolation.outcomes(coordinator) if isolation else [],
             "decision_account_failures": decision_accounts.failures}
         report["config_inputs"] = config_inputs
+        skipped_behaviors = list(getattr(loaded, "_host_skipped_behaviors", ()))
+        if skipped_behaviors:
+            report["skipped_behaviors"] = skipped_behaviors
         if media_unavailable:
             report["tool_image_unavailable"] = media_unavailable
         report["history_source"] = history_source

@@ -423,3 +423,31 @@ def test_append_event_preserves_full_payload_for_lossless_migration(tmp_path, mo
     loaded = session_files.read_event(ref)
     assert loaded['data']['event_id'] == 'evt-1'
     assert loaded['data']['output'] == big
+
+
+def test_prune_legacy_runtime_content_removes_inactive_and_fails_closed(tmp_path):
+    idle_content = tmp_path / 'sessions' / 'idle-session' / 'runtime-content' / ('a' * 64)
+    idle_content.mkdir(parents=True)
+    (idle_content / 'bundle.yaml').write_text('bundle: {name: old}\n')
+
+    active_content = tmp_path / 'sessions' / 'active-session' / 'runtime-content' / ('b' * 64)
+    active_content.mkdir(parents=True)
+    (active_content / 'bundle.yaml').write_text('bundle: {name: live}\n')
+
+    # Fail closed when active_session_ids or process_text is None.
+    assert app_housekeeping.prune_legacy_runtime_content(tmp_path, None, process_text='') == {
+        'removed': 0, 'reclaimedBytes': 0,
+    }
+    assert app_housekeeping.prune_legacy_runtime_content(tmp_path, set(), process_text=None) == {
+        'removed': 0, 'reclaimedBytes': 0,
+    }
+    assert idle_content.exists() and active_content.exists()
+
+    # Inactive session's dead runtime-content is removed; active session's is kept.
+    result = app_housekeeping.prune_legacy_runtime_content(
+        tmp_path, {'active-session'}, process_text='python3 runtime_worker.py',
+    )
+    assert result['removed'] == 1
+    assert result['reclaimedBytes'] > 0
+    assert not (tmp_path / 'sessions' / 'idle-session' / 'runtime-content').exists()
+    assert active_content.exists()

@@ -13,6 +13,46 @@ from types import SimpleNamespace
 from . import __version__
 
 
+def _stale_uv_tool_check(home):
+    """Advise when an older uv tool install coexists with a packaged POSIX installation."""
+    if sys.platform == 'win32':
+        return None
+    import os
+    from .consumer_updates import running_runtime
+    try:
+        if running_runtime(home) is None:
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    uv_tool_dir = os.environ.get('UV_TOOL_DIR')
+    if uv_tool_dir:
+        tools_root = Path(uv_tool_dir).expanduser()
+    else:
+        xdg_data = os.environ.get('XDG_DATA_HOME')
+        if xdg_data and Path(xdg_data).is_absolute():
+            tools_root = Path(xdg_data) / 'uv' / 'tools'
+        else:
+            tools_root = Path.home() / '.local' / 'share' / 'uv' / 'tools'
+    candidate = tools_root / 'amplifier-unified'
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    installed = any(
+        (candidate / rel).is_file()
+        for rel in ('uv-receipt.toml', 'bin/amplifier-unified', 'bin/amplifier')
+    )
+    if not installed:
+        return None
+    return {
+        'ok': True,
+        'warning': True,
+        'message': (
+            'An older uv tool copy of amplifier-unified is still installed alongside this packaged installation. '
+            'Run `uv tool uninstall amplifier-unified` to remove the stale copy and verify your packaged launcher still works.'
+        ),
+        'detail': str(candidate),
+    }
+
+
 def doctor(home):
     from .deployment import load_server_config
     import yaml
@@ -80,6 +120,10 @@ def doctor(home):
         row = firewall_check(home, config)
         if row is not None:
             checks.append(row)
+    else:
+        stale_uv = _stale_uv_tool_check(home)
+        if stale_uv is not None:
+            checks.append(stale_uv)
     return {"ok": all(row['ok'] for row in checks), "version": __version__, "checks": checks}
 
 
@@ -645,14 +689,15 @@ def display(result, *, as_json=False, verbose=False):
         print(json.dumps(result, ensure_ascii=True))
         return
     if 'checks' in result:
-        separator, passed, failed = '·', '✓', '•'
+        separator, passed, warned, failed = '·', '✓', '!', '•'
         try:
-            '·✓•'.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
+            '·✓!•'.encode(getattr(sys.stdout, 'encoding', None) or 'utf-8')
         except UnicodeEncodeError:
-            separator, passed, failed = '-', '[ok]', '[!]'
+            separator, passed, warned, failed = '-', '[ok]', '[warn]', '[!]'
         print(f'Amplifier {separator} Installation check')
         for row in result['checks']:
-            print((passed if row['ok'] else failed) + ' ' + row['message'])
+            marker = failed if not row['ok'] else (warned if row.get('warning') else passed)
+            print(marker + ' ' + row['message'])
             if verbose and row.get('detail'):
                 print('  ' + row['detail'])
     else:

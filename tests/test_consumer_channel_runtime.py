@@ -58,22 +58,6 @@ def unchanged(channel):
     assert all(path.read_bytes() == content for path, content in channel.before.items())
 
 
-async def test_packaged_content_uses_base_registry_with_old_generation_retained(channel, monkeypatch):
-    monkeypatch.setattr(configuration, 'read_config', read_config)
-    monkeypatch.delenv('AMPLIFIER_UNIFIED_RELEASE', raising=False)
-    home = channel.home
-    assert read_config(home, home=home).registry_home == home / 'updates/releases' / channel.old / 'foundation'
-
-    async def capture(runtime, config, *args, **kwargs):
-        return config.registry_home
-
-    monkeypatch.setattr('amplifier_web.consumer_runtime.qualify_content', capture)
-    registry = await asyncio.to_thread(RuntimeManager()._consumer_content, channel.runtime, home,
-                                       {'id': 'chat', 'workspace': home}, check_cancelled=lambda: None)
-    assert registry == home / 'foundation'
-    unchanged(channel)
-
-
 @pytest.mark.parametrize('action', ['providers.models', 'providers.testMessage', 'providers.schema'])
 async def test_provider_probe_uses_current_package_with_old_generation_retained(channel, monkeypatch, action):
     from amplifier_web.setup import SetupManager
@@ -651,17 +635,15 @@ async def test_same_application_new_runtime_selects_new_captured_source(channel,
 
 
 async def test_fresh_channel_replacement_never_enters_retained_runtime(channel, worker):
-    from amplifier_web.consumer_runtime import ContentRuntimeUnavailable
     worker.session["bundleReplacement"] = {"bundle": "other"}
-    with pytest.raises((ContentRuntimeUnavailable, RuntimeStartupError, ValueError)):
+    with pytest.raises((RuntimeStartupError, ValueError)):
         await worker.manager.start(worker.session, worker.emit)
     assert not worker.commands and not worker.preparations
     unchanged(channel)
 
 
-@pytest.mark.parametrize("tamper", [False, True])
-async def test_content_worker_and_own_paused_binding_keep_current_base(channel, worker, monkeypatch, tamper):
-    from pathlib import Path
+@pytest.mark.parametrize("legacy_content_field", [False, True])
+async def test_content_worker_and_paused_binding_keep_current_base(channel, worker, legacy_content_field):
     root = channel.home / "synthetic-local"
     root.mkdir()
     (root / "bundle.yaml").write_text("bundle: {name: synthetic-local, version: 1.0.0}\n")
@@ -671,30 +653,23 @@ async def test_content_worker_and_own_paused_binding_keep_current_base(channel, 
     binding = row["execution_runtime"]
     assert row["channel_runtime"] == channel.runtime.sha256
     assert row["generation"] is None and row["source_generation"] is None
-    assert binding["content"][0]["owner"] == "chat"
-    assert json.loads(worker.commands[0][1]["AMPLIFIER_RUNTIME_CONTENT"]) == binding["content"]
+    assert "content" not in binding
+    assert "AMPLIFIER_RUNTIME_CONTENT" not in worker.commands[0][1]
     await worker.manager.close()
-    # Same identity, original package/content; changed original text is not the
-    # snapshot a continuation promised. No new source discovery is permitted.
-    (root / "bundle.yaml").write_text("bundle: {name: later-local, version: 1.0.0}\n")
+    saved_binding = (
+        {**binding, "content": [{"uri": "", "root": "/tmp/legacy", "origin": str(root), "sha256": "0" * 64, "owner": "chat"}]}
+        if legacy_content_field else binding
+    )
     record = {"version": 1, "state": "paused", "epoch": "saved", "sessionId": "chat",
-              "revision": 1, "interruptionRevision": 0, "runtime": binding, "frame": {}, "children": [],
+              "revision": 1, "interruptionRevision": 0, "runtime": saved_binding, "frame": {}, "children": [],
               "envelope": {"session_id": "chat", "epoch": "saved", "turn": {"continuation": {}}}}
     execution_suspension.save(channel.home, "chat", record, lambda: None)
-    if tamper:
-        (Path(binding["content"][0]["root"]) / "bundle.yaml").write_text("tampered")
     manager = RuntimeManager()
     manager.home = channel.home
     manager.retention.wake = lambda: None
-    monkeypatch.setattr(manager, "_consumer_content",
-                        lambda *a, **k: pytest.fail("Paused content was reselected"))
     try:
-        if tamper:
-            with pytest.raises((RuntimeStartupError, ValueError)):
-                await manager.start(worker.session, worker.emit)
-        else:
-            await manager.start(worker.session, worker.emit)
-            assert manager.workers["chat"]["execution_runtime"] == binding
+        await manager.start(worker.session, worker.emit)
+        assert manager.workers["chat"]["execution_runtime"] == saved_binding
     finally:
         await manager.close()
     assert execution_suspension.path(channel.home, "chat").exists()
