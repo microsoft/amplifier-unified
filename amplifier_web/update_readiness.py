@@ -520,6 +520,118 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
         return True
 
 
+def _verified_rollback_selection(home, identity):
+    """Prove the running non-Windows host matches the active rolled-back selection."""
+    from . import app_component_graph as components, application_generations as generations
+    try:
+        active = generations.active(home)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if active is not None:
+        if (Path(sys.prefix).resolve() != active['prefix'].resolve()
+                or active.get('version') != identity.get('version')
+                or active.get('revision') != identity.get('revision')):
+            return None
+        try:
+            validated = json.loads((active['folder'] / 'validated.json').read_text())
+            graph = components.validate_graph(validated['componentGraph'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if components.digest(graph) != active['componentDigest']:
+            return None
+        return {'kind': 'generation', 'version': active['version'],
+                'revision': active['revision'], 'generation': active['generation']}
+    try:
+        from . import consumer_installation
+        baseline = consumer_installation.record(home)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if (Path(sys.prefix).resolve() != Path(baseline['bootstrap']).resolve()
+            or baseline.get('version') != identity.get('version')
+            or baseline.get('revision') != identity.get('revision')):
+        return None
+    return {'kind': 'baseline', 'version': baseline['version'], 'revision': baseline['revision']}
+
+
+async def confirm_rollback(manager, health, expected=None, command_id=None):
+    """Reconcile a verified rolled-back non-Windows host without faking restart-ack.
+
+    When an updated generation fails to start and the active selection is rolled
+    back to an earlier verified generation or baseline, retire the stale
+    pendingRestart/drain fence so normal work and newer releases can proceed
+    while holding automatic retries of the failed revision.
+    """
+    if sys.platform == 'win32':
+        return False
+    from . import app_updates
+    from .app_replacement import pending as replacement_pending
+    from .auth import data_identity
+    async with manager.lock:
+        target = recovery_candidate(manager)
+        state = manager.service.state['updates']
+        identity = manager.running_identity
+        current_ver = app_updates.version_tuple(identity.get('version'))
+        target_ver = app_updates.version_tuple((target or {}).get('version'))
+        if (not target or (expected is not None and not same_target(target, expected))
+                or replacement_pending(state) or target.get('legacy') or target.get('featureSelection')
+                or not current_ver or not target_ver or current_ver > target_ver
+                or not isinstance(identity.get('revision'), str)
+                or not re.fullmatch('[a-f0-9]{40}', identity['revision'])
+                or identity['revision'] == target['revision']
+                or target.get('sourceInstanceId') == identity['instanceId']
+                or not isinstance(health, dict) or health.get('ok') is not True
+                or health.get('app') != 'amplifier-unified'
+                or health.get('dataIdentity') != data_identity(manager.home)
+                or any(health.get(key) != identity[key] for key in ('version', 'revision', 'instanceId'))):
+            return False
+        selection = await asyncio.to_thread(_verified_rollback_selection, manager.home, identity)
+        if selection is None:
+            return False
+        async with manager.service.lock:
+            state = manager.service.state['updates']
+            if (not same_target(recovery_candidate(manager), target)
+                    or replacement_pending(state)
+                    or await asyncio.to_thread(_verified_rollback_selection, manager.home, identity) != selection):
+                return False
+            before = copy.deepcopy(state)
+            failed_target = {key: target[key] for key in ('version', 'revision', 'attemptId', 'generation')
+                             if key in target}
+            state.update(
+                phase='error', pendingRestart=None, pendingReplacement=None, pendingApp=None,
+                appAvailable=True,
+                error='The updated application did not start. The verified rolled-back application is running.',
+                detail='Your previous application is usable. The failed update and its evidence were retained; it will not be retried automatically.')
+            state['applicationRecovery'] = {
+                **identity, 'phase': 'restart-rollback', 'failedTarget': failed_target,
+                'verifiedAt': time.time()}
+            if state.get('sequence'):
+                state['sequence'] = {**state['sequence'], 'install': False}
+                state['sequence'].pop('nextStage', None)
+            drain = state.get('drain')
+            if (isinstance(drain, dict) and drain.get('phase') in {'draining', 'replacing'}
+                    and (drain.get('attemptId') == target['attemptId']
+                         or (drain.get('target') or {}).get('attemptId') == target['attemptId'])
+                    and (not drain.get('safeUpdate')
+                         or not any(row.get('epoch') for row in (drain.get('workers') or {}).values()))):
+                drain.update(phase='releasing', result='withdrawn')
+            manager._derive_state()
+            manager.diagnostics.begin('application', target['revision'], target['attemptId'],
+                application_extras=(target.get('qualification') or {}).get('extras'))
+            if command_id:
+                manager.diagnostics.record('restart-readiness', 'rolled-back', commandId=command_id,
+                                           observedVersion=identity['version'], observedRevision=identity['revision'])
+            manager.diagnostics.record('replacement-recovery', 'succeeded',
+                                       observedVersion=identity['version'], observedRevision=identity['revision'])
+            try:
+                manager.service._publish_changes(globals={'updates'})
+            except BaseException:
+                state.clear()
+                state.update(before)
+                raise
+        manager.wakeup.set()
+        return True
+
+
 def local_interface_addresses():
     """Snapshot assigned numeric IPs from libc getifaddrs, without DNS/commands.
 
@@ -739,6 +851,8 @@ async def wait_for_readiness(manager, token, *, timeout=60, interval=.25):
                                         from .windows_app_recovery import confirm
                                         if await confirm(manager, value):
                                             return
+                                    elif await confirm_rollback(manager, value, expected=target, command_id=command_id):
+                                        return
                                     if await confirm_readiness(manager, value, expected=target, command_id=command_id, successor=successor):
                                         return
                         except (aiohttp.ClientError, OSError, TimeoutError, ValueError):

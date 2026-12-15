@@ -1486,3 +1486,170 @@ async def test_native_windows_the_loop_runs_during_the_real_owner_questions_of_a
             if service is not None:
                 await service.close()
             shutil.rmtree(home, ignore_errors=True)
+
+
+def _setup_rolled_back_generation(tmp_path, monkeypatch, *, version, revision, generation='1' * 32,
+                                  tamper_digest=False, prefix_mismatch=False):
+    from amplifier_web import app_component_graph as components, application_generations as generations
+    graph = components.validate_graph([{
+        'name': 'amplifier-unified', 'version': version,
+        'url': 'https://github.com/microsoft/amplifier-unified', 'revision': revision,
+    }])
+    digest = components.digest(graph)
+    folder = generations.directory(tmp_path, revision, generation)
+    prefix = folder / 'payload' / 'python'
+    prefix.mkdir(parents=True, exist_ok=True)
+    bundle = {'kind': 'composed', 'target': 'linux-aarch64', 'manifestSha256': '2' * 64}
+    validated = {
+        'revision': revision, 'generation': generation, 'version': version,
+        'componentGraph': graph,
+        'componentDigest': ('f' * 64 if tamper_digest else digest),
+        'consumerBundle': bundle,
+    }
+    (folder / 'validated.json').write_text(json.dumps(validated))
+    pointer = {
+        'schema': 1,
+        'bootstrap': {'prefix': str(tmp_path / 'bootstrap/python'), 'digest': '3' * 64},
+        'revision': revision, 'generation': generation, 'version': version,
+        'componentDigest': validated['componentDigest'],
+        'consumerBundle': bundle,
+    }
+    active_path = tmp_path / 'updates' / 'application-active.json'
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    active_path.write_text(json.dumps(pointer))
+    actual_prefix = str(tmp_path / 'other-prefix') if prefix_mismatch else str(prefix)
+    monkeypatch.setattr(sys, 'prefix', actual_prefix)
+    return prefix, validated
+
+
+@pytest.mark.parametrize('safe_update', [False, True])
+async def test_posix_rollback_clears_pending_restart_and_drain_and_unblocks_newer_updates(
+        tmp_path, monkeypatch, safe_update):
+    if sys.platform == 'win32':
+        pytest.skip('POSIX rollback reconciliation path')
+    from amplifier_web import app_updates, windows_app_recovery
+    rolled_version, rolled_revision = '0.144.4', '1' * 40
+    failed_version, failed_revision = '0.144.5', '2' * 40
+    newer_version, newer_revision = '0.144.6', '3' * 40
+    _setup_rolled_back_generation(tmp_path, monkeypatch, version=rolled_version, revision=rolled_revision)
+    target = {
+        'version': failed_version, 'revision': failed_revision,
+        'attemptId': ATTEMPT, 'generation': '4' * 32,
+        'sourceInstanceId': 'd' * 32, 'requestedAt': 1.0,
+    }
+    drain = {
+        'attemptId': ATTEMPT,
+        'target': {'attemptId': ATTEMPT, 'revision': failed_revision, 'generation': '4' * 32},
+        'phase': 'replacing',
+        'hostInstanceId': 'old-host-instance',
+        'workers': {},
+        'messages': [],
+        **({'safeUpdate': True} if safe_update else {}),
+    }
+    service, manager = make_manager(
+        tmp_path, monkeypatch,
+        identity={'version': rolled_version, 'revision': rolled_revision, 'instanceId': INSTANCE},
+        state={
+            'phase': 'activating',
+            'pendingRestart': deepcopy(target),
+            'drain': drain,
+            'application': {
+                'id': 'application', 'status': 'update', 'current': rolled_version,
+                'latest': 'v' + failed_version, 'revision': failed_revision,
+            },
+            'sequence': {'stage': 'application', 'install': True, 'nextStage': 'included'},
+        },
+    )
+    async def handle(request):
+        return web.json_response(health(manager))
+    runner, site, sock = await listener(manager, handle)
+    await site.start()
+    try:
+        await update_readiness.wait_for_readiness(manager, 'fixture-token', timeout=1, interval=.01)
+        state = service.state['updates']
+        assert not manager.awaiting_restart()
+        assert state['pendingRestart'] is None
+        assert state['phase'] == 'error'
+        assert state['applicationRecovery']['phase'] == 'restart-rollback'
+        assert state['applicationRecovery']['failedTarget']['revision'] == failed_revision
+        assert state['sequence']['install'] is False
+        assert 'nextStage' not in state['sequence']
+        assert not any(row['phase'] == 'restart-ack' for row in manager.diagnostics.state['events'])
+        assert any(row['phase'] == 'replacement-recovery' and row['status'] == 'succeeded'
+                   for row in manager.diagnostics.state['events'])
+        # Automatic retry of the exact failed revision is held; a newer revision is allowed.
+        assert windows_app_recovery.automatic_retry_held(state)
+
+        # Next maintenance tick releases the stale drain cleanly and unblocks checks/updates.
+        manager._update_health_initial = manager._storage_policy_due = False
+        manager._storage_last_pass = time.time()
+        service.state['settings']['updates'].update(autoCheck=False, autoInstall=False)
+        await manager.tick()
+        assert state['drain']['phase'] == 'released'
+        assert state['drain']['result'] == 'withdrawn'
+
+        # Future update check discovers the newer fixed release and clears the retry hold.
+        async def check_app(*, channel):
+            return {
+                'id': 'application', 'status': 'update', 'current': rolled_version,
+                'latest': 'v' + newer_version, 'revision': newer_revision, 'canInstall': True,
+            }
+        monkeypatch.setattr(app_updates, 'check', check_app)
+        monkeypatch.setattr(manager, 'inventory_sources', lambda **kwargs: asyncio.sleep(0, result=[]))
+        await manager.check(tier='application', fresh=True)
+        assert state['phase'] == 'available'
+        assert state['application']['revision'] == newer_revision
+        assert not windows_app_recovery.automatic_retry_held(state)
+    finally:
+        await runner.cleanup()
+        sock.close()
+        await service.close()
+
+
+@pytest.mark.parametrize('reason', [
+    'same-instance', 'pointer-not-rolled-back', 'prefix-mismatch',
+    'tampered-digest', 'pending-replacement', 'feature-selection', 'bad-health',
+])
+async def test_posix_rollback_refuses_unverified_or_ineligible_state(tmp_path, monkeypatch, reason):
+    if sys.platform == 'win32':
+        pytest.skip('POSIX rollback reconciliation path')
+    rolled_version, rolled_revision = '0.144.4', '1' * 40
+    failed_version, failed_revision = '0.144.5', '2' * 40
+    if reason == 'pointer-not-rolled-back':
+        _setup_rolled_back_generation(tmp_path, monkeypatch, version=failed_version, revision=failed_revision)
+    else:
+        _setup_rolled_back_generation(
+            tmp_path, monkeypatch, version=rolled_version, revision=rolled_revision,
+            tamper_digest=(reason == 'tampered-digest'),
+            prefix_mismatch=(reason == 'prefix-mismatch'),
+        )
+    target = {
+        'version': failed_version, 'revision': failed_revision,
+        'attemptId': ATTEMPT, 'generation': '4' * 32,
+        'sourceInstanceId': 'd' * 32, 'requestedAt': 1.0,
+        **({
+            'featureSelection': {
+                'kind': 'add-feature', 'feature': 'decisions-openai', 'requestId': 'r1',
+                'baselineExtras': [], 'extras': ['decisions-openai'],
+                'hostApp': {'name': 'amplifier-unified', 'version': failed_version,
+                            'url': 'https://github.com/microsoft/amplifier-unified', 'revision': failed_revision},
+            },
+            'dependencyDigest': 'e' * 64,
+        } if reason == 'feature-selection' else {}),
+    }
+    identity = {
+        'version': rolled_version, 'revision': rolled_revision,
+        'instanceId': target['sourceInstanceId'] if reason == 'same-instance' else INSTANCE,
+    }
+    state = {'phase': 'activating', 'pendingRestart': deepcopy(target)}
+    if reason == 'pending-replacement':
+        state['pendingReplacement'] = {'unqualified': True}
+    service, manager = make_manager(tmp_path, monkeypatch, identity=identity, state=state)
+    probe = health(manager, revision='f' * 40) if reason == 'bad-health' else health(manager)
+    try:
+        assert not await update_readiness.confirm_rollback(manager, probe, expected=target)
+        assert service.state['updates']['pendingRestart'] == target
+        assert service.state['updates']['phase'] == 'activating'
+        assert manager.awaiting_restart()
+    finally:
+        await service.close()
