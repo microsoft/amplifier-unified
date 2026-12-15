@@ -24,7 +24,7 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
  // The page names the file of the latest backup; a newer backup shows another name.
  const saved=content.getByText(/^Saved backup: \S+$/);
  const storage=content.getByRole('region',{name:'Storage usage',exact:true});
- const unused=storage.getByRole('region',{name:'Automatic cleanup',exact:true});
+ const unused=storage.getByRole('region',{name:'Automatic storage cleanup',exact:true});
  const backups=storage.getByRole('listitem').filter({has:page.getByRole('button',{name:/^Private backup · /})});
  const kept=storage.getByText('Newest backup · kept',{exact:true});
  const older=storage.getByRole('button',{name:/^Review cleanup for Private backup · /});
@@ -51,8 +51,8 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
   await expect(storage.getByRole('heading',{name:'See where your space is going',exact:true})).toBeVisible();
   await expect(storage.getByRole('listitem')).toHaveCount(6);
   await unused.getByRole('button',{name:'Review unused copies',exact:true}).click();
-  await expect(unused.getByText(/^This inspection found 0 B in proven unused copies/)).toBeVisible();
-  await expect(unused.getByRole('button',{name:'Clean unused copies now',exact:true})).toBeDisabled();
+  await expect(unused.getByText(/^Unused files found: 0 B\./)).toBeVisible();
+  await expect(unused.getByRole('button',{name:'Clean up now',exact:true})).toBeEnabled();
  });
  await step('Open Backups in Storage: one backup, it is kept, nothing to clean up yet',async()=>{
   await storage.getByRole('button',{name:/^Backups /}).click();

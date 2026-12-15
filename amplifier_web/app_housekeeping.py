@@ -1,0 +1,695 @@
+"""Bounded, fail-closed housekeeping for disposable Amplifier application waste.
+
+Runs under storage_cleanup.lock(app), honoring the user's Automatic cleanup
+policy and maintenance_blocked checks. Every category fails closed when its
+protection evidence is unavailable, verifies ancestors are not symlinked, and
+counts reclaimedBytes only after confirmed removal.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import stat
+import time
+import uuid
+
+LOG = logging.getLogger(__name__)
+
+_HEX32 = re.compile(r'[a-f0-9]{32}')
+_HEX40 = re.compile(r'[a-f0-9]{40}')
+_RUNTIME_LOCK = re.compile(r'^\.(?:q-[a-f0-9]{32}(?:-[a-f0-9]{8})?|[a-f0-9]{16})\.lock$')
+_GHOST_QUAL_PROJECT = re.compile(r'.*-updates-releases-([a-f0-9]{32})-qualification-workspace$')
+ACTIVE_GENERATION_UNKNOWN = object()
+
+
+def _unlinked_ancestors(path: Path) -> bool:
+    """Return True only when path and all its existing ancestors are not symlinks."""
+    cur = Path(path).absolute()
+    for part in (*reversed(cur.parents), cur):
+        try:
+            if part.is_symlink():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _dir_size(path: Path) -> int:
+    if path.is_symlink():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    try:
+        for root, _, files in os.walk(path, followlinks=False):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(root, name)).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _unseal_tree(root: Path) -> None:
+    """Ensure owner write/traverse bits on staged files/dirs before removal (never follows symlinks)."""
+    try:
+        info = os.lstat(root)
+        if stat.S_ISLNK(info.st_mode):
+            return
+        if stat.S_ISDIR(info.st_mode):
+            os.chmod(root, info.st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        else:
+            os.chmod(root, info.st_mode | stat.S_IWUSR)
+            return
+    except OSError:
+        return
+    for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        for name in dirs:
+            p = os.path.join(cur, name)
+            try:
+                info = os.lstat(p)
+                if not stat.S_ISLNK(info.st_mode):
+                    os.chmod(p, info.st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            except OSError:
+                pass
+        for name in files:
+            p = os.path.join(cur, name)
+            try:
+                info = os.lstat(p)
+                if not stat.S_ISLNK(info.st_mode):
+                    os.chmod(p, info.st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
+def _confirmed_remove(path: Path) -> int:
+    """Remove path (unsealing read-only bits) and return bytes ONLY if confirmed gone."""
+    if path.is_symlink() or not path.exists():
+        return 0
+    size = _dir_size(path)
+    _unseal_tree(path)
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except OSError:
+            return 0
+    return size if not path.exists() else 0
+
+
+def _atomic_remove_tree(target: Path, trash_root: Path) -> tuple[bool, int]:
+    """Rename target out of its live parent before recursive deletion."""
+    if target.is_symlink() or not target.exists() or not _unlinked_ancestors(trash_root):
+        return False, 0
+    trash_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staged = trash_root / f'{uuid.uuid4().hex}-{target.name}'
+    try:
+        # Cross-directory directory rename on POSIX requires owner write bit on
+        # target to update its '..' entry.
+        info = os.lstat(target)
+        if stat.S_ISDIR(info.st_mode) and not (info.st_mode & stat.S_IWUSR):
+            os.chmod(target, info.st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        target.rename(staged)
+    except OSError:
+        return False, 0
+    reclaimed = _confirmed_remove(staged)
+    return not staged.exists(), reclaimed
+
+
+def _drain_trash(trash_root: Path, *, deadline: float) -> int:
+    reclaimed = 0
+    if not trash_root.is_dir() or not _unlinked_ancestors(trash_root):
+        return 0
+    for entry in sorted(trash_root.iterdir()):
+        if time.monotonic() >= deadline:
+            break
+        if entry.is_symlink():
+            continue
+        reclaimed += _confirmed_remove(entry)
+    return reclaimed
+
+
+def prune_failed_releases(
+    home: Path,
+    protected_ids: set[str] | None,
+    *,
+    process_text: str | None = None,
+    min_age_seconds: float = 86400,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Remove failed/unvalidated updates/releases/<32hex> stages older than min_age."""
+    if protected_ids is None or process_text is None:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    now = time.time() if now is None else now
+    deadline = (time.monotonic() + 2.0) if deadline is None else deadline
+    releases = Path(home) / 'updates' / 'releases'
+    trash = Path(home) / 'updates' / '.housekeeping-trash'
+    removed = 0
+    reclaimed = _drain_trash(trash, deadline=deadline)
+    if not releases.is_dir() or not _unlinked_ancestors(releases):
+        return {'removed': removed, 'reclaimedBytes': reclaimed}
+    folded_procs = os.path.normcase(process_text)
+    for entry in sorted(releases.iterdir()):
+        if time.monotonic() >= deadline:
+            break
+        if entry.is_symlink() or not entry.is_dir() or not _HEX32.fullmatch(entry.name):
+            continue
+        if entry.name in protected_ids or (entry / 'validated.json').exists():
+            continue
+        try:
+            if now - entry.stat().st_mtime < min_age_seconds:
+                continue
+        except OSError:
+            continue
+        if folded_procs and os.path.normcase(str(entry)) in folded_procs:
+            continue
+        ok, freed = _atomic_remove_tree(entry, trash)
+        if ok:
+            removed += 1
+            reclaimed += freed
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
+def prune_retired_shells(
+    home: Path,
+    active_generation: str | None | object = None,
+    *,
+    min_age_seconds: float = 7 * 86400,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Trim bulky bundle.manifest.json from already-retired shells and empty download dirs."""
+    if active_generation is ACTIVE_GENERATION_UNKNOWN:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    now = time.time() if now is None else now
+    deadline = (time.monotonic() + 2.0) if deadline is None else deadline
+    removed, reclaimed = 0, 0
+    for root in (Path(home) / 'updates' / 'applications', Path(home) / 'updates' / 'a'):
+        if not root.is_dir() or not _unlinked_ancestors(root):
+            continue
+        entries = []
+        for entry in root.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if root.name == 'a' and _HEX32.fullmatch(entry.name):
+                entries.append(entry)
+            elif root.name == 'applications' and _HEX40.fullmatch(entry.name):
+                entries.extend(c for c in entry.iterdir()
+                               if not c.is_symlink() and c.is_dir() and _HEX32.fullmatch(c.name))
+        for folder in sorted(entries):
+            if time.monotonic() >= deadline:
+                break
+            if folder.name == active_generation:
+                continue
+            if any((folder / name).exists() for name in ('payload', 'tools', 'host.zip')):
+                continue
+            manifest = folder / 'bundle.manifest.json'
+            if manifest.is_file() and not manifest.is_symlink():
+                try:
+                    info = manifest.stat()
+                    if now - info.st_mtime >= min_age_seconds:
+                        manifest.unlink()
+                        removed += 1
+                        reclaimed += info.st_size
+                except OSError:
+                    pass
+    downloads = Path(home) / 'updates' / 'consumer-downloads'
+    if downloads.is_dir() and _unlinked_ancestors(downloads):
+        for folder in sorted(downloads.iterdir()):
+            if time.monotonic() >= deadline:
+                break
+            if folder.is_symlink() or not folder.is_dir() or not _HEX32.fullmatch(folder.name):
+                continue
+            if folder.name == active_generation:
+                continue
+            try:
+                children = list(folder.iterdir())
+                if any(child.name not in {'selection.json', 'download.json'} or child.is_dir() or child.is_symlink()
+                       for child in children):
+                    continue
+                if now - folder.stat().st_mtime < min_age_seconds:
+                    continue
+                freed = _confirmed_remove(folder)
+                if not folder.exists():
+                    removed += 1
+                    reclaimed += freed
+            except OSError:
+                pass
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
+def _try_unlink_unlocked(path: Path) -> bool:
+    if os.name == 'nt':
+        try:
+            path.unlink()
+            return True
+        except OSError:
+            return False
+    import fcntl
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.unlink()
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def prune_runtime_orphans(
+    home: Path,
+    referenced_projects: set[str] | None,
+    *,
+    min_age_seconds: float = 86400,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Remove aged stale unlocked runtime .lock files and genuinely empty runtime dirs."""
+    from .runtime_environment_retention import PROJECT
+    if referenced_projects is None:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    now = time.time() if now is None else now
+    deadline = (time.monotonic() + 2.0) if deadline is None else deadline
+    root = Path(home) / 'runtime'
+    removed, reclaimed = 0, 0
+    if not root.is_dir() or not _unlinked_ancestors(root):
+        return {'removed': 0, 'reclaimedBytes': 0}
+    for entry in sorted(root.iterdir()):
+        if time.monotonic() >= deadline:
+            break
+        if entry.is_symlink():
+            continue
+        if entry.is_file() and _RUNTIME_LOCK.fullmatch(entry.name):
+            owner_name = entry.name[1:-5]
+            if not (root / owner_name).exists() and owner_name not in referenced_projects:
+                try:
+                    info = entry.stat()
+                    if now - info.st_mtime < min_age_seconds:
+                        continue
+                except OSError:
+                    continue
+                if _try_unlink_unlocked(entry):
+                    removed += 1
+                    reclaimed += info.st_size
+        elif entry.is_dir() and PROJECT.fullmatch(entry.name):
+            if entry.name in referenced_projects:
+                continue
+            try:
+                if now - entry.stat().st_mtime < min_age_seconds:
+                    continue
+                # Only remove genuinely empty directories; never rmtree non-empty runtime dirs.
+                entry.rmdir()
+                removed += 1
+            except OSError:
+                continue
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
+def _all_known_session_ids(home: Path, resident_ids: set[str]) -> set[str] | None:
+    """Collect resident + dormant + native catalog session IDs; fail closed on DB error."""
+    known = set(resident_ids)
+    app_db = Path(home) / 'app.sqlite3'
+    if app_db.is_file():
+        try:
+            with sqlite3.connect(app_db, timeout=1) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'state_records' in tables:
+                    for row in db.execute("SELECT id, json_extract(value, '$.runtimeSessionId') FROM state_records WHERE kind='session'"):
+                        if isinstance(row[0], str):
+                            known.add(row[0])
+                        if isinstance(row[1], str):
+                            known.add(row[1])
+                if 'history_local_rows' in tables:
+                    for row in db.execute('SELECT id FROM history_local_rows'):
+                        if isinstance(row[0], str):
+                            known.add(row[0])
+        except sqlite3.Error:
+            return None
+    catalog_db = Path(home) / 'native-catalog.sqlite3'
+    if catalog_db.is_file():
+        try:
+            with sqlite3.connect(catalog_db, timeout=1) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if 'native_rows' in tables:
+                    for row in db.execute('SELECT identity, public_id FROM native_rows'):
+                        if isinstance(row[0], str):
+                            known.add(row[0])
+                        if isinstance(row[1], str):
+                            known.add(row[1])
+        except sqlite3.Error:
+            return None
+    return known
+
+
+def prune_runtime_reports(
+    home: Path,
+    known_session_ids: set[str] | None,
+    *,
+    orphan_age_seconds: float = 7 * 86400,
+    mount_plan_age_seconds: float = 7 * 86400,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Remove runtime-reports for deleted sessions (>7d) and aged mount-plan snapshots."""
+    if known_session_ids is None:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    now = time.time() if now is None else now
+    deadline = (time.monotonic() + 1.5) if deadline is None else deadline
+    root = Path(home) / 'runtime-reports'
+    removed, reclaimed = 0, 0
+    if not root.is_dir() or not _unlinked_ancestors(root):
+        return {'removed': 0, 'reclaimedBytes': 0}
+    for entry in sorted(root.iterdir()):
+        if time.monotonic() >= deadline:
+            break
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if entry.name not in known_session_ids:
+            try:
+                if now - entry.stat().st_mtime < orphan_age_seconds:
+                    continue
+            except OSError:
+                continue
+            freed = _confirmed_remove(entry)
+            if not entry.exists():
+                removed += 1
+                reclaimed += freed
+        else:
+            for name in ('baseline-mount-plan.json', 'live-mount-plan.json'):
+                plan = entry / name
+                if plan.is_file() and not plan.is_symlink():
+                    try:
+                        info = plan.stat()
+                        if now - info.st_mtime >= mount_plan_age_seconds:
+                            plan.unlink()
+                            removed += 1
+                            reclaimed += info.st_size
+                    except OSError:
+                        pass
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
+def _atomic_write_private(target: Path, data: bytes) -> bool:
+    """Write data to a private temp file and os.replace without following symlinks."""
+    if target.is_symlink():
+        return False
+    temp = target.with_name(f'.{target.name}.{uuid.uuid4().hex}.tmp')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(temp, flags, 0o600)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError('Short write during log backup')
+                written += chunk
+        finally:
+            os.close(fd)
+        os.replace(temp, target)
+        return True
+    except OSError:
+        temp.unlink(missing_ok=True)
+        return False
+
+
+def rotate_logs(
+    home: Path,
+    *,
+    max_launchd_bytes: int = 10 * 1024 * 1024,
+    keep_worker_logs: int = 50,
+) -> dict[str, int]:
+    """Best-effort diagnostic log rotation and worker startup log cap."""
+    removed, reclaimed = 0, 0
+    logs = Path(home) / 'logs'
+    if not logs.is_dir() or not _unlinked_ancestors(logs):
+        return {'removed': 0, 'reclaimedBytes': 0}
+    for name in ('launchd.out.log', 'launchd.err.log'):
+        path = logs / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        backup = logs / (name + '.1')
+        if backup.is_symlink():
+            continue
+        try:
+            size = path.stat().st_size
+            if size <= max_launchd_bytes:
+                continue
+            keep_bytes = min(size, 1024 * 1024)
+            with path.open('rb') as src:
+                src.seek(size - keep_bytes)
+                tail = src.read(keep_bytes)
+            if not _atomic_write_private(backup, tail):
+                continue
+            with path.open('r+b') as active:
+                active.truncate(0)
+            removed += 1
+            reclaimed += max(0, size - keep_bytes)
+        except OSError:
+            pass
+    workers = logs / 'workers'
+    if workers.is_dir() and _unlinked_ancestors(workers):
+        items = []
+        for entry in workers.iterdir():
+            if entry.is_file() and not entry.is_symlink() and entry.name.startswith('startup-') and entry.suffix == '.log':
+                try:
+                    info = entry.stat()
+                    items.append((info.st_mtime, info.st_size, entry))
+                except OSError:
+                    pass
+        items.sort(reverse=True)
+        for _, size, entry in items[keep_worker_logs:]:
+            try:
+                entry.unlink()
+                removed += 1
+                reclaimed += size
+            except OSError:
+                pass
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
+def _rmdir_if_empty_tree(root: Path) -> bool:
+    """Remove root ONLY if it contains strictly empty directories (zero files/links)."""
+    if root.is_symlink() or not root.is_dir():
+        return False
+    dirs: list[Path] = []
+    for cur, subdirs, files in os.walk(root, topdown=True, followlinks=False):
+        if files:
+            return False
+        cur_path = Path(cur)
+        for name in subdirs:
+            if (cur_path / name).is_symlink():
+                return False
+        dirs.append(cur_path)
+    for d in reversed(dirs):
+        try:
+            d.rmdir()
+        except OSError:
+            return False
+    return not root.exists()
+
+
+def prune_ghost_qualification_projects(
+    home: Path,
+    shared_home: Path,
+    *,
+    protected_releases: set[str] | None = None,
+    min_age_seconds: float = 86400,
+    now: float | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Remove strictly empty, aged ghost qualification projects and empty catalog rows."""
+    if protected_releases is None:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    now = time.time() if now is None else now
+    deadline = (time.monotonic() + 1.5) if deadline is None else deadline
+    removed = 0
+    projects = Path(shared_home) / 'projects'
+    if projects.is_dir() and _unlinked_ancestors(projects):
+        for project in sorted(projects.iterdir()):
+            if time.monotonic() >= deadline:
+                break
+            if project.is_symlink() or not project.is_dir():
+                continue
+            match = _GHOST_QUAL_PROJECT.fullmatch(project.name)
+            if not match or match.group(1) in protected_releases:
+                continue
+            try:
+                if now - project.stat().st_mtime < min_age_seconds:
+                    continue
+            except OSError:
+                continue
+            if _rmdir_if_empty_tree(project):
+                removed += 1
+
+    catalog = Path(home) / 'native-catalog.sqlite3'
+    if catalog.is_file() and not catalog.is_symlink():
+        try:
+            with sqlite3.connect(catalog, timeout=1) as db:
+                rows = db.execute(
+                    "SELECT namespace, project FROM native_projects "
+                    "WHERE project LIKE '%-updates-releases-%-qualification-workspace'"
+                ).fetchall()
+                for namespace, project in rows:
+                    match = _GHOST_QUAL_PROJECT.fullmatch(project)
+                    if not match or match.group(1) in protected_releases:
+                        continue
+                    if (projects / project).exists():
+                        continue
+                    count = db.execute(
+                        'SELECT count(*) FROM native_rows WHERE namespace=? AND project=?',
+                        (namespace, project),
+                    ).fetchone()[0]
+                    if count == 0:
+                        db.execute(
+                            'DELETE FROM native_projects WHERE namespace=? AND project=?',
+                            (namespace, project),
+                        )
+                        removed += 1
+        except sqlite3.Error:
+            pass
+    return {'removed': removed, 'reclaimedBytes': 0}
+
+
+def maintain_sqlite(home: Path) -> int:
+    """Run non-blocking WAL checkpoint and incremental vacuum on already-incremental DBs."""
+    checked = 0
+    for rel in (
+        'app.sqlite3',
+        'diagnostics/events.sqlite3',
+        'operations.sqlite3',
+        'recall.sqlite3',
+        'native-catalog.sqlite3',
+    ):
+        db_path = Path(home) / rel
+        if not db_path.is_file() or db_path.is_symlink():
+            continue
+        try:
+            with sqlite3.connect(db_path, timeout=1) as db:
+                db.execute('PRAGMA wal_checkpoint(PASSIVE)')
+                mode = db.execute('PRAGMA auto_vacuum').fetchone()
+                if mode and mode[0] == 2:
+                    db.execute('PRAGMA incremental_vacuum(200)').fetchall()
+                checked += 1
+        except sqlite3.Error:
+            pass
+    return checked
+
+
+def run_sync(
+    home: Path,
+    *,
+    shared_home: Path | None = None,
+    protected_releases: set[str] | None = None,
+    referenced_runtimes: set[str] | None = None,
+    active_generation: str | None | object = ACTIVE_GENERATION_UNKNOWN,
+    known_session_ids: set[str] | None = None,
+    process_text: str | None = None,
+    budget_seconds: float = 4.0,
+) -> dict[str, object]:
+    """Run one bounded, fail-closed housekeeping sweep over app-owned disposable waste."""
+    from .session_files import amplifier_home
+    home = Path(home)
+    shared = Path(shared_home) if shared_home is not None else amplifier_home()
+    deadline = time.monotonic() + max(0.5, budget_seconds)
+    results = {
+        'failedReleases': prune_failed_releases(
+            home, protected_releases, process_text=process_text, deadline=deadline
+        ),
+        'retiredShells': prune_retired_shells(home, active_generation, deadline=deadline),
+        'runtimeOrphans': prune_runtime_orphans(home, referenced_runtimes, deadline=deadline),
+        'runtimeReports': prune_runtime_reports(home, known_session_ids, deadline=deadline),
+        'logs': rotate_logs(home),
+        'ghostProjects': prune_ghost_qualification_projects(
+            home, shared, protected_releases=protected_releases, deadline=deadline
+        ),
+    }
+    sqlite_checked = maintain_sqlite(home)
+    return {
+        'removed': sum(item['removed'] for item in results.values()),
+        'reclaimedBytes': sum(item['reclaimedBytes'] for item in results.values()),
+        'sqliteChecked': sqlite_checked,
+        'categories': results,
+    }
+
+
+async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
+    """Async off-loop entry point invoked under storage_cleanup.lock(app)."""
+    import asyncio
+    from . import application_generations as generations
+    from . import application_retention as app_ret
+    from . import runtime_environment_retention as rt_ret
+    from . import update_retention as upd_ret
+
+    home = Path(app.data_dir)
+    manager = getattr(app, 'update_manager', None)
+    protected_releases: set[str] | None = None
+    referenced_runtimes: set[str] | None = None
+    active_gen: str | None | object = ACTIVE_GENERATION_UNKNOWN
+    if manager is not None:
+        try:
+            protected_releases = set(upd_ret.protected_generations(manager))
+        except Exception as exc:
+            LOG.warning('Housekeeping failed closed on protected releases: %s', exc)
+        try:
+            referenced_runtimes = set(rt_ret.referenced_projects(manager))
+        except Exception as exc:
+            LOG.warning('Housekeeping failed closed on referenced runtimes: %s', exc)
+    try:
+        active = generations.active(home)
+        if active is None:
+            active_gen = None
+        elif isinstance(active, dict) and isinstance(active.get('generation'), str):
+            active_gen = active['generation']
+    except Exception as exc:
+        LOG.warning('Housekeeping failed closed on active generation: %s', exc)
+        active_gen = ACTIVE_GENERATION_UNKNOWN
+
+    resident_ids: set[str] = set()
+    for row in list(app.state.get('sessions', [])):
+        if isinstance(row, dict):
+            if row.get('id'):
+                resident_ids.add(row['id'])
+            if row.get('runtimeSessionId'):
+                resident_ids.add(row['runtimeSessionId'])
+            for worker in row.get('workers', ()):
+                if isinstance(worker, dict) and worker.get('id'):
+                    resident_ids.add(worker['id'])
+
+    known_session_ids = await asyncio.to_thread(_all_known_session_ids, home, resident_ids)
+
+    try:
+        procs: str | None = await asyncio.to_thread(app_ret.process_text)
+    except Exception as exc:
+        LOG.warning('Housekeeping failed closed on process inspection: %s', exc)
+        procs = None
+
+    return await asyncio.to_thread(
+        run_sync,
+        home,
+        protected_releases=protected_releases,
+        referenced_runtimes=referenced_runtimes,
+        active_generation=active_gen,
+        known_session_ids=known_session_ids,
+        process_text=procs,
+        budget_seconds=budget_seconds,
+    )

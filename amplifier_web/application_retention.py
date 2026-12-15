@@ -6,6 +6,7 @@ import base64
 from contextlib import ExitStack
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ import subprocess
 import sys
 
 from . import application_generations as generations, update_retention as retention
+
+LOG = logging.getLogger(__name__)
 
 
 def folders(home):
@@ -622,26 +625,49 @@ async def reclaim(manager):
                 result['retained'] += 1
                 continue
             measured = await retention._probe('application-payload', item, timeout=480)
-            processes = await retention._probe('application-processes', {'paths': query['paths']}, timeout=45)
-            async with manager.service.runtime_lifecycle(), manager.lock:
-                with ExitStack() as locks:
-                    if os.name == 'nt':
-                        from .windows_launcher_refresh import _lock
-                        locks.enter_context(_lock(manager.home))
-                    elif item['kind'] == 'repair':
-                        from filelock import FileLock
-                        locks.enter_context(FileLock(Path(item['folder']).parent / '.consumer-setup-operation.lock', timeout=0))
-                    locks.enter_context(generations._pointer_lock(manager.home))
-                    if (_blocked(manager, owned_lock=True) or not references_unchanged(snapshot)
-                            or item['path'] in processes
-                            or generations.active(manager.home) != current['active'] or not _same_receipts(item)):
+            entry = None
+            for attempt in range(2):
+                processes = await retention._probe('application-processes', {'paths': query['paths']}, timeout=45)
+                stale_snapshot = False
+                async with manager.service.runtime_lifecycle(), manager.lock:
+                    with ExitStack() as locks:
+                        if os.name == 'nt':
+                            from .windows_launcher_refresh import _lock
+                            locks.enter_context(_lock(manager.home))
+                        elif item['kind'] == 'repair':
+                            from filelock import FileLock
+                            locks.enter_context(FileLock(Path(item['folder']).parent / '.consumer-setup-operation.lock', timeout=0))
+                        locks.enter_context(generations._pointer_lock(manager.home))
+                        if (_blocked(manager, owned_lock=True)
+                                or item['path'] in processes
+                                or generations.active(manager.home) != current['active'] or not _same_receipts(item)):
+                            result['retained'] += 1
+                            break
+                        if not references_unchanged(snapshot):
+                            # Unrelated chat activity can touch control-state/settings during
+                            # payload inspection. Refresh the snapshot once outside the lock so
+                            # a newly added real reference still protects this item while
+                            # unrelated writes stop livelocking cleanup.
+                            if attempt == 0:
+                                stale_snapshot = True
+                            else:
+                                result['retained'] += 1
+                                break
+                        if not stale_snapshot:
+                            entry = retention.retire(manager, Path(item['path']), None, remove_project=False,
+                                generation=item['generation'], measurement=measured, kind='application')
+                            _settled_backup(manager.home, item)
+                            break
+                if stale_snapshot:
+                    snapshot = await retention._probe('application-references', query, timeout=45)
+                    if item['path'] in snapshot['protected']:
                         result['retained'] += 1
-                        continue
-                    entry = retention.retire(manager, Path(item['path']), None, remove_project=False,
-                        generation=item['generation'], measurement=measured, kind='application')
-                    _settled_backup(manager.home, item)
+                        break
+            if entry is None:
+                continue
             await retention.remove_retired(manager, entry, timeout=120)
             result['removed'] += 1
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError):
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as exc:
+            LOG.warning('Application retention skipped %s: %s', item.get('path'), exc)
             result['retained'] += 1
     return result

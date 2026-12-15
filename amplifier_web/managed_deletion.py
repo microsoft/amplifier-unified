@@ -110,24 +110,63 @@ def _safe(path):
     return path
 
 
+_VENV_INTERPRETER_LINK = re.compile(r'^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$', re.IGNORECASE)
+
+
+def _safe_contained_link(root, item):
+    """Allow unlinking standard build/venv symlinks without ever following them.
+
+    Permits:
+    - Relative symlinks whose target resolves strictly inside ``root``
+      (e.g., ``node_modules/.bin/*`` or ``.venv/lib64 -> lib``).
+    - Python interpreter symlinks inside a virtualenv ``bin``/``Scripts`` dir
+      accompanied by ``pyvenv.cfg``.
+
+    Arbitrary symlinks pointing outside ``root`` remain refused.
+    """
+    try:
+        raw_target = os.readlink(item)
+    except OSError:
+        return False
+    if not os.path.isabs(raw_target):
+        try:
+            root_resolved = root.resolve()
+            resolved = (item.parent / raw_target).resolve()
+            if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+                return True
+        except OSError:
+            pass
+    if (item.parent.name in {'bin', 'Scripts'}
+            and _VENV_INTERPRETER_LINK.fullmatch(item.name)
+            and (item.parent.parent / 'pyvenv.cfg').is_file()):
+        return True
+    return False
+
+
 def _inventory(path):
     """Strict recursive file inventory kept for storage_usage and backup cleanup."""
     path = _safe(path)
     if not path.exists():
         return None
+    root_dev = path.stat().st_dev
     rows = []
     def visit(item):
         info = item.lstat()
-        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        if stat.S_ISLNK(info.st_mode):
+            if item != path and _safe_contained_link(path, item):
+                rows.append([str(item.relative_to(path)), info.st_ino, 0, info.st_mtime_ns, False, os.readlink(item)])
+                return
             raise ValueError('This chat contains a symbolic link or special file. Its files were preserved.')
-        if info.st_dev != path.stat().st_dev:
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError('This chat contains a symbolic link or special file. Its files were preserved.')
+        if info.st_dev != root_dev:
             raise ValueError('This chat contains a mounted filesystem. Its files were preserved.')
         rows.append([str(item.relative_to(path)), info.st_ino, info.st_size if item.is_file() else 0, info.st_mtime_ns, item.is_file()])
         if item.is_dir():
             for child in sorted(item.iterdir()):
                 visit(child)
     visit(path)
-    return {'path': str(path), 'device': path.stat().st_dev, 'inode': path.stat().st_ino,
+    return {'path': str(path), 'device': root_dev, 'inode': path.stat().st_ino,
             'stamp': hashlib.sha256(_json(rows).encode()).hexdigest(),
             'fileCount': sum(1 for row in rows if row[4]), 'fileBytes': sum(row[2] for row in rows)}
 
@@ -1097,6 +1136,36 @@ def _cleanup_aux(home, plan):
     _prune_native_catalog(home, plan)
     _cleanup_workspace_resources(home, plan)
     _cleanup_empty_dirs(plan)
+    _cleanup_session_dirs(home, plan)
+
+
+def _cleanup_session_dirs(home, plan):
+    """Best-effort removal of per-session runtime reports and empty CLI state dirs."""
+    from .session_files import validate_id
+    all_ids = set(plan.get('ids', ())) | set(plan.get('nativeIds', ()))
+    reports_root = Path(home) / 'runtime-reports'
+    reports_safe = False
+    if reports_root.exists():
+        try:
+            _safe(reports_root)
+            reports_safe = reports_root.is_dir()
+        except ValueError:
+            reports_safe = False
+    for identity in all_ids:
+        try:
+            validate_id(identity)
+        except ValueError:
+            continue
+        if reports_safe:
+            report_dir = reports_root / identity
+            if report_dir.exists() and not report_dir.is_symlink() and report_dir.parent == reports_root:
+                shutil.rmtree(report_dir, ignore_errors=True)
+        cli_state = Path.home() / '.local' / 'state' / 'amplifier' / 'sessions' / identity
+        if cli_state.is_dir() and not cli_state.is_symlink():
+            try:
+                cli_state.rmdir()
+            except OSError:
+                pass
 
 
 def _release_all(held, *, cause=None):

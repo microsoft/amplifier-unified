@@ -1417,9 +1417,9 @@ async function recipe(j) {
       }); break;
     case 'storage':
       await optimization(j);
-      await disclose('Retention and size');
+      await disclose('Advanced retention');
       await step('storage.cleanup.conditional-draft-fields', async row => {
-        for (const name of ['Expire temporary test workspace copies', 'Expire saved operation output']) {
+        for (const name of ['Remove temporary test workspaces', 'Remove saved operation output']) {
           const input = field(name), before = await input.isChecked();
           await input.setChecked(!before); await snapshot(row, '-' + slug(name));
           await input.setChecked(before);
@@ -1428,6 +1428,7 @@ async function recipe(j) {
       });
       await click('Review unused copies');
       await disclose('What stays protected');
+      await disclose('Saved test & tool storage');
       await click('Review saved test sizes');
       for (const name of ['Workspace files', 'Session data', 'App & runtime', 'Backups',
         'Caches & logs', 'Settings & other data']) {

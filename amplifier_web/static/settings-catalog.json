@@ -2172,7 +2172,7 @@
                   "writeActions": []
                 },
                 {
-                  "label": "Clean unused copies now",
+                  "label": "Clean up now",
                   "keywords": [
                     "remove unused copies"
                   ],
