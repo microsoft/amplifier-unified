@@ -239,8 +239,14 @@ def test_canvas_mcp_app_guidance_and_skill_docs():
     from amplifier_web.builtin_behaviors import resource_root
 
     assert 'kind:"mcp-app"' in COMMON_GUIDANCE
+    assert 'mounted computers tool' in COMMON_GUIDANCE
+    assert 'smartTools.*' in COMMON_GUIDANCE
     skill = resource_root() / 'skills/unified-app'
     assert 'MCP Apps' in (skill / 'SKILL.md').read_text()
+    computer_doc = (skill / 'computer.md').read_text()
+    assert 'computers(operation="targets"' in computer_doc
+    assert 'Amplifier Reach' in computer_doc
+    assert 'Permission cannot be granted by an agent.' in computer_doc
     canvas_doc = (skill / 'canvas.md').read_text()
     for marker in (
         'kind:"mcp-app"',

@@ -107,14 +107,59 @@ def definitions(schema, string):
     return {
         'computers.list': ('List connected computers and setup availability without capturing content.', schema({'sessionId': string(200)}, [])),
         'computers.status': ('Read current computer readiness and an optional retained Connect request; never starts setup or requests access.', schema({'sessionId': string(200), 'requestId': string(200)}, [])),
-        'computers.select': ('Choose a computer and optional complete public target identity for this chat.', schema({**selection, 'target': target}, ['sessionId', 'deviceId'])),
-        'computers.targets': ('Discover public browser and desktop target identities on the selected computer.', schema(selection, [])),
+        'computers.select': ('Choose a computer and optional complete public target identity for this chat.', schema({**selection, 'target': target}, ['sessionId'])),
+        'computers.targets': ('Discover public browser and desktop target identities on the selected computer. Bounded and filterable by kind, query, includeHidden, offset and limit.', schema({
+            **selection,
+            'kind': {'enum': ['all', 'browser', 'desktop']},
+            'query': string(500),
+            'includeHidden': {'type': 'boolean'},
+            'offset': {'type': 'integer', 'minimum': 0},
+            'limit': {'type': 'integer', 'minimum': 1, 'maximum': 200},
+        }, [])),
         'computers.connect': ('Connect an authorized computer using a retained command ID. Explicit user Connect requests missing access; observe uncertain requests with computers.status instead of repeating setup.', schema(selection, [])),
         'computers.manage': ('Open Amplifier Reach setup for this computer with a short-lived handoff.', schema({**selection, 'section': {'enum': ['workspace', 'profiles', 'access', 'connections', 'settings']}}, [])),
         'computers.preview': ('Explicitly observe the selected target; returns typed image content and geometry.', schema({**selection, 'target': target}, [])),
         'computers.interrupt': ('Interrupt this chat’s current computer attempt. New work needs no Resume.', schema(selection, ['sessionId'])),
         'computers.call': ('Call a discovered public Amplifier Reach tool. Read its current schema and methods first; preserve work/request identities.', schema({**selection, 'name': {'enum': sorted(TOOLS)}, 'arguments': {'type': 'object'}}, ['sessionId', 'name', 'arguments'])),
     }
+
+
+def _filter_targets(entries, *, route, query='', include_hidden=False):
+    """Normalize and filter Reach target rows without mutating them."""
+    collected = []
+    for row in entries:
+        if not isinstance(row, dict):
+            continue
+        item_kind = row.get('kind', route)
+        title = str(row.get('title') or '')
+        name = str(row.get('name') or '')
+        url = str(row.get('url') or '')
+        app_name = str(row.get('app') or '')
+        label = title or name or url or row.get('id')
+        if not include_hidden and item_kind != 'browser':
+            geometry = row.get('geometry') if isinstance(row.get('geometry'), dict) else {}
+            if row.get('onscreen') is False and not title:
+                continue
+            height = geometry.get('height')
+            if not title and isinstance(height, (int, float)) and not isinstance(height, bool) and height <= 40:
+                continue
+        if query:
+            haystack = ' '.join((title, name, url, app_name, str(label or ''), str(row.get('id') or ''))).lower()
+            if query not in haystack:
+                continue
+        collected.append({'target': row, 'kind': item_kind, 'label': label,
+            **({'profile': row['profile']} if row.get('profile') else {})})
+    return collected
+
+
+def _rank_target(entry):
+    row = entry['target']
+    is_browser = entry['kind'] == 'browser'
+    active = 0 if (row.get('active') is True or row.get('onscreen') is True) else 1
+    awake = 0 if (not is_browser or (row.get('asleep') is not True and row.get('discarded') is not True)) else 1
+    last_accessed = row.get('last_accessed')
+    recency = -last_accessed if isinstance(last_accessed, (int, float)) and not isinstance(last_accessed, bool) else 0
+    return (active, awake, 0 if is_browser else 1, recency)
 
 
 def payload(result):
@@ -225,10 +270,15 @@ class Computers:
 
     def selected(self, sid, args):
         selection = self.selections.get(sid, {})
+        rows = self.rows()
         identity = args.get('deviceId') or selection.get('deviceId')
         if not identity:
+            local_ready = [row for row in rows if row.get('connectionState') == 'ready' and row.get('reachLocal') is True]
+            if len(local_ready) == 1:
+                identity = local_ready[0]['id']
+        if not identity:
             raise AppError('Choose or connect a computer first.', 409, code='computer_not_selected')
-        if identity not in {row['id'] for row in self.rows()}:
+        if identity not in {row['id'] for row in rows}:
             raise AppError('The selected computer is no longer connected. Choose it again.', 409)
         return identity
 
@@ -553,6 +603,8 @@ class Computers:
         unchanged()
         if local_device and result.get('device', {}).get('device_id') != local_device:
             raise AppError('The connected helper does not match this computer’s setup identity. Inspect the saved connection before sending input.', 409)
+        if local_device:
+            self._mark_local_observed(quiet=True)
         if observed:
             await observed(result.get('device', {}).get('device_id'))
         if (origin in {'ui', 'user'} and result.get('device', {}).get('access_mode') == 'full-computer'
@@ -597,17 +649,38 @@ class Computers:
         self.readiness[identity] = result
         return result
 
-    async def reconnect_running_local(self):
-        """Quietly reattach saved local Reach connections whose helper is already running.
+    def _local_adoption_marker(self):
+        data_dir = getattr(self.service, 'data_dir', None)
+        return Path(data_dir) / 'reach-local-adopted' if data_dir else None
 
-        Never installs, starts, enrolls, or requests OS permissions.
+    def _mark_local_observed(self, *, quiet=False):
+        marker = self._local_adoption_marker()
+        if marker is None:
+            return
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text('1', encoding='utf-8')
+        except Exception:
+            if not quiet:
+                raise
+
+    async def reconnect_running_local(self):
+        """Quietly reattach or once adopt an already-running local Reach helper on startup.
+
+        Never installs, starts, enrolls, requests OS permissions, or re-adds a
+        connection after a prior automatic adoption or local connection.
         """
-        disconnected = [
-            row for row in self.rows()
-            if row.get('connectionState') == 'disconnected'
-            and (row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default'))
+        rows = self.rows()
+        local_rows = [
+            row for row in rows
+            if row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default')
         ]
-        if not disconnected:
+        disconnected = [row for row in local_rows if row.get('connectionState') == 'disconnected']
+        marker = self._local_adoption_marker()
+        if local_rows and marker is not None and not marker.exists():
+            self._mark_local_observed(quiet=True)
+        adopt_local = not local_rows and bool(self.executable()) and not (marker and marker.exists())
+        if not disconnected and not adopt_local:
             return
         try:
             local = await asyncio.wait_for(self.cli('installation', 'inspect'), 5)
@@ -622,6 +695,67 @@ class Computers:
                 await asyncio.wait_for(self.probe_readiness(identity, passive=True), 5)
             except Exception:
                 pass
+        if not adopt_local:
+            return
+        device = local.get('device') if isinstance(local.get('device'), dict) else {}
+        local_device = device.get('device_id')
+        executable = self.executable()
+        if not isinstance(local_device, str) or not local_device.strip() or not executable:
+            return
+        try:
+            inventory = await asyncio.wait_for(self.cli('connections'), 5)
+        except Exception:
+            return
+        if isinstance(inventory, list):
+            entries = inventory
+        elif isinstance(inventory, dict) and isinstance(inventory.get('connections'), list):
+            entries = inventory['connections']
+        else:
+            return
+        # Re-check after awaits so adoption never clobbers a concurrently configured row.
+        existing_ids = {row['id'] for row in self.rows()}
+        if any(row.get('reachLocal') is True or row.get('reachDevice') in (None, '', 'default')
+               for row in self.rows()):
+            return
+        candidate = None
+        for item in entries:
+            if (isinstance(item, dict) and item.get('device_id') == local_device
+                    and isinstance(item.get('id'), str) and item['id'].strip()):
+                alias = item['id']
+                key = 'reach-' + hashlib.sha256(alias.encode()).hexdigest()[:20]
+                label = item.get('name') if isinstance(item.get('name'), str) and item['name'].strip() else 'This device'
+                candidate = {'id': key, 'name': label, 'command': executable,
+                    'args': ['--device', alias, 'mcp'], 'integration': 'amplifier-reach',
+                    'reachDevice': alias, 'reachLocal': True}
+                break
+        if candidate is None:
+            key = 'reach-local-' + hashlib.sha256(local_device.encode()).hexdigest()[:20]
+            candidate = {'id': key, 'name': 'This computer', 'command': executable,
+                'args': ['--local', 'mcp'], 'integration': 'amplifier-reach',
+                'reachDevice': '', 'reachLocal': True}
+        if candidate['id'] in existing_ids:
+            return
+        configured = False
+        verified = False
+        try:
+            await self.manager.configure(candidate)
+            configured = True
+            await asyncio.wait_for(self.manager.connect(candidate['id']), 15)
+            probed = await asyncio.wait_for(self.probe_readiness(candidate['id'], passive=True), 5)
+            probed_device = probed.get('device', {}).get('device_id') if isinstance(probed, dict) else None
+            if probed_device != local_device:
+                return
+            self._mark_local_observed()
+            verified = True
+        except Exception:
+            pass
+        finally:
+            if configured and not verified:
+                self.readiness.pop(candidate['id'], None)
+                try:
+                    await self.manager.execute('smartTools.remove', {'id': candidate['id']})
+                except Exception:
+                    pass
 
     async def refresh_setup(self):
         # Setup completion is observed; this read never starts or enrolls a device.
@@ -682,18 +816,38 @@ class Computers:
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
             elif operation == 'targets':
-                result = {'deviceId': identity, 'targets': []}
+                kind_filter = args.get('kind') or 'all'
+                query = (args.get('query') or '').strip().lower()
+                include_hidden = args.get('includeHidden') is True
+                offset = max(0, int(args.get('offset') or 0))
+                limit = args.get('limit')
+                limit = 50 if limit is None else max(1, min(int(limit), 200))
                 ready = self.readiness.get(identity) or await self.probe_readiness(identity)
                 self.readiness[identity] = ready
-                routes = ['browser']
-                if (ready.get('device', {}).get('access_mode') or ready.get('capabilities', {}).get('access_mode')) != 'browser-only':
+                access_mode = ready.get('device', {}).get('access_mode') or ready.get('capabilities', {}).get('access_mode')
+                routes = []
+                if kind_filter in {'all', 'browser'}:
+                    routes.append('browser')
+                if kind_filter in {'all', 'desktop'} and access_mode != 'browser-only':
                     routes.append('desktop')
+                collected = []
                 for route in routes:
                     inventory = payload(await self.call(identity, route + '.targets'))
                     entries = inventory if isinstance(inventory, list) else inventory.get('targets', [])
-                    result['targets'].extend({'target': row, 'kind': row.get('kind', route),
-                        'label': row.get('title') or row.get('name') or row.get('url') or row.get('id'),
-                        **({'profile': row['profile']} if row.get('profile') else {})} for row in entries)
+                    collected.extend(_filter_targets(entries, route=route, query=query, include_hidden=include_hidden))
+                collected.sort(key=_rank_target)
+                page = collected[offset:offset + limit]
+                next_offset = offset + len(page) if offset + len(page) < len(collected) else None
+                result = {
+                    'deviceId': identity,
+                    'targets': page,
+                    'total': len(collected),
+                    'offset': offset,
+                    'nextOffset': next_offset,
+                    'truncated': next_offset is not None,
+                    **({'note': 'This device is configured for browser-only access; desktop targets are unavailable.'}
+                       if kind_filter == 'desktop' and access_mode == 'browser-only' else {}),
+                }
             elif operation == 'manage':
                 if origin == 'agent':
                     return {'accepted': True, 'effects': [], 'result': {'kind': 'reach-manage', 'state': 'needs_setup', 'reason': 'Open Computers → Manage in the app to configure this computer.'}}
@@ -726,7 +880,7 @@ class Computers:
                                  'params': {'target': target, 'screenshot': True}}
                 if operation not in {'preview', 'call'}:
                     raise AppError('Unknown computer operation.')
-                if name == CALL and arguments.get('method') == 'caller.handoff':
+                if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip() == 'caller.handoff':
                     raise AppError('Use Computers → Manage for private setup. Handoff credentials do not belong in agent transcripts.', 403)
                 task_id = 'unified-' + hashlib.sha256((str(sid) + ':' + str(self.epochs.get(sid, 0))).encode()).hexdigest()[:32]
                 # The caller executes one attempt using this task fence. A later

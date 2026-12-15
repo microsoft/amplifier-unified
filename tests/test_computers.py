@@ -1049,3 +1049,219 @@ async def test_startup_reconnects_running_local_reach_without_starting_stopped_h
     monkeypatch.setattr(service.computers, 'cli', inspect_running)
     await service.computers.reconnect_running_local()
     assert service.computers.project('chat-a')['devices'][0]['state'] == 'ready'
+
+
+async def test_selected_auto_defaults_only_to_ready_local_computer(service):
+    from amplifier_web.errors import AppError
+
+    # chat-b has no computerSelections entry; a non-local ready device is never silently selected.
+    assert service.computers.project('chat-b')['selected'] is None
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.targets', {'sessionId': 'chat-b'}, 'agent', 'chat-b')
+    assert err.value.code == 'computer_not_selected'
+
+    # Marking fixture as reachLocal resolves unambiguously to the local computer.
+    service.smart_tools._server('fixture')['reachLocal'] = True
+    result = await service.computers.dispatch('computers.targets', {'sessionId': 'chat-b'}, 'agent', 'chat-b')
+    assert result['result']['deviceId'] == 'fixture'
+    assert result['result']['targets']
+
+    # Even with an additional remote computer connected, the single ready local computer still resolves.
+    await service.smart_tools.configure({'id': 'remote', 'name': 'Remote', 'integration': 'amplifier-reach',
+        'command': sys.executable, 'args': service.smart_tools._server('fixture')['args']})
+    await service.smart_tools.connect('remote')
+    result = await service.computers.dispatch('computers.targets', {'sessionId': 'chat-b'}, 'agent', 'chat-b')
+    assert result['result']['deviceId'] == 'fixture'
+
+    # If the local computer is disconnected, auto-default refuses rather than falling back to remote.
+    await service.smart_tools.disconnect('fixture')
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.targets', {'sessionId': 'chat-b'}, 'agent', 'chat-b')
+    assert err.value.code == 'computer_not_selected'
+
+
+async def test_targets_filter_rank_paginate_and_report_browser_only_desktop(service, monkeypatch):
+    async def fake_call(identity, method, params=None, **options):
+        if method == 'browser.targets':
+            return {'structuredContent': {'targets': [
+                {'id': 'tab-asleep', 'kind': 'browser', 'title': 'Old Chat', 'url': 'https://chat.example/old', 'active': False, 'asleep': True, 'last_accessed': 100},
+                {'id': 'tab-active', 'kind': 'browser', 'title': 'Active Chat', 'url': 'https://chat.example/live', 'active': True, 'asleep': False, 'last_accessed': 'not-a-number'},
+                {'id': 'tab-other', 'kind': 'browser', 'title': 'Docs', 'url': 'https://example.com', 'active': False, 'asleep': False, 'last_accessed': 300},
+                *[{'id': f'tab-extra-{i}', 'kind': 'browser', 'title': f'Extra {i}', 'url': f'https://example.com/{i}', 'active': False, 'asleep': True, 'last_accessed': i} for i in range(210)],
+            ]}}
+        return {'structuredContent': {'targets': [
+            {'id': 'win-hidden', 'kind': 'window', 'app': 'Finder', 'title': '', 'onscreen': False, 'geometry': {'height': 33}},
+            {'id': 'win-bar', 'kind': 'window', 'app': 'Terminal', 'title': '', 'onscreen': True, 'geometry': {'height': 33}},
+            {'id': 'win-offscreen-titled', 'kind': 'window', 'app': 'Notes', 'title': 'Chat Notes', 'onscreen': False, 'geometry': {'height': 400}},
+            {'id': 'win-main', 'kind': 'window', 'app': 'Browser', 'title': 'Chat', 'onscreen': True, 'geometry': {'height': 900}},
+        ]}}
+
+    service.computers.readiness['fixture'] = {'ready': True, 'device': {'access_mode': 'full-computer'}}
+    monkeypatch.setattr(service.computers, 'call', fake_call)
+
+    # Filtered query ranks active awake tab and onscreen window before offscreen titled window and asleep tab.
+    page1 = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'query': 'chat', 'limit': 2}, 'agent', 'chat-a'))['result']
+    assert page1['total'] == 4
+    assert page1['offset'] == 0
+    assert page1['nextOffset'] == 2
+    assert page1['truncated'] is True
+    assert [item['target']['id'] for item in page1['targets']] == ['tab-active', 'win-main']
+
+    page2 = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'query': 'chat', 'offset': page1['nextOffset'], 'limit': 2}, 'agent', 'chat-a'))['result']
+    assert page2['nextOffset'] is None
+    assert page2['truncated'] is False
+    assert [item['target']['id'] for item in page2['targets']] == ['win-offscreen-titled', 'tab-asleep']
+
+    # Over 200 entries paginate cleanly with offset/nextOffset.
+    first_200 = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'kind': 'browser', 'limit': 200}, 'agent', 'chat-a'))['result']
+    assert first_200['total'] == 213
+    assert len(first_200['targets']) == 200
+    assert first_200['nextOffset'] == 200
+    remainder = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'kind': 'browser', 'offset': 200, 'limit': 200}, 'agent', 'chat-a'))['result']
+    assert len(remainder['targets']) == 13
+    assert remainder['nextOffset'] is None
+
+    # includeHidden=True includes untitled/offscreen desktop chrome.
+    all_desktop = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'kind': 'desktop', 'includeHidden': True}, 'agent', 'chat-a'))['result']
+    assert len(all_desktop['targets']) == 4
+
+    # Browser-only device reports an explicit note when desktop targets are requested.
+    service.computers.readiness['fixture'] = {'ready': True, 'device': {'access_mode': 'browser-only'}}
+    desktop_blocked = (await service.computers.dispatch('computers.targets', {'sessionId': 'chat-a', 'kind': 'desktop'}, 'agent', 'chat-a'))['result']
+    assert desktop_blocked['targets'] == []
+    assert 'browser-only' in desktop_blocked['note']
+
+
+async def test_startup_adopts_once_respects_removal_and_handles_bad_cli_quietly(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    svc = Service(tmp_path)
+    monkeypatch.setattr(Computers, 'executable', staticmethod(lambda: sys.executable))
+
+    # Malformed inventory and device_id mismatch are handled quietly without leaving an unverified adoption.
+    async def bad_inventory(*args):
+        if args == ('installation', 'inspect'):
+            return {'status': 'ready', 'ready': True, 'running': True, 'device': {'device_id': 'local-dev-1'}}
+        return {'connections': None}
+
+    monkeypatch.setattr(svc.computers, 'cli', bad_inventory)
+    await svc.computers.reconnect_running_local()
+    assert svc.computers.rows() == []
+
+    # Valid running local helper is adopted once.
+    async def good_cli(*args):
+        if args == ('installation', 'inspect'):
+            return {'status': 'ready', 'ready': True, 'running': True, 'device': {'device_id': 'local-dev-1'}}
+        assert args == ('connections',)
+        return [{'id': 'default', 'name': 'This device', 'device_id': 'local-dev-1'}]
+
+    monkeypatch.setattr(svc.computers, 'cli', good_cli)
+    connect = AsyncMock()
+    probe = AsyncMock(return_value={'ready': True, 'device': {'device_id': 'local-dev-1', 'access_mode': 'full-computer'}})
+    monkeypatch.setattr(svc.smart_tools, 'connect', connect)
+    monkeypatch.setattr(svc.computers, 'probe_readiness', probe)
+
+    await svc.computers.reconnect_running_local()
+    rows = svc.computers.rows()
+    assert len(rows) == 1
+    assert rows[0]['reachLocal'] is True
+    assert rows[0]['reachDevice'] == 'default'
+    connect.assert_awaited_once_with(rows[0]['id'])
+
+    # If the user explicitly removes the adopted local computer, startup does not re-add it.
+    await svc.smart_tools.execute('smartTools.remove', {'id': rows[0]['id']})
+    assert svc.computers.rows() == []
+    await svc.computers.reconnect_running_local()
+    assert svc.computers.rows() == []
+    await svc.smart_tools.close()
+
+    # Probed device_id mismatch, probe error, connect error, and marker write failure
+    # must all attempt adoption, roll back the unverified row, and leave clean state across a fresh Service restart.
+    from amplifier_web.errors import AppError
+
+    original_write_text = Path.write_text
+    for case in ('mismatch', 'probe_error', 'connect_error', 'marker_error'):
+        case_dir = tmp_path / case
+        svc_case = Service(case_dir)
+        monkeypatch.setattr(svc_case.computers, 'cli', good_cli)
+        configured_ids, removed_ids = [], []
+        real_configure = svc_case.smart_tools.configure
+        real_execute = svc_case.smart_tools.execute
+
+        async def record_configure(payload, _orig=real_configure, _ids=configured_ids):
+            _ids.append(payload['id'])
+            return await _orig(payload)
+
+        async def record_execute(action, args, _orig=real_execute, _ids=removed_ids):
+            if action == 'smartTools.remove':
+                _ids.append(args['id'])
+            return await _orig(action, args)
+
+        monkeypatch.setattr(svc_case.smart_tools, 'configure', record_configure)
+        monkeypatch.setattr(svc_case.smart_tools, 'execute', record_execute)
+        if case == 'connect_error':
+            monkeypatch.setattr(svc_case.smart_tools, 'connect', AsyncMock(side_effect=RuntimeError('boom')))
+        else:
+            monkeypatch.setattr(svc_case.smart_tools, 'connect', AsyncMock())
+        if case == 'mismatch':
+            monkeypatch.setattr(svc_case.computers, 'probe_readiness', AsyncMock(
+                return_value={'ready': True, 'device': {'device_id': 'wrong-device'}}))
+        elif case == 'probe_error':
+            monkeypatch.setattr(svc_case.computers, 'probe_readiness', AsyncMock(side_effect=TimeoutError()))
+        else:
+            monkeypatch.setattr(svc_case.computers, 'probe_readiness', AsyncMock(
+                return_value={'ready': True, 'device': {'device_id': 'local-dev-1'}}))
+
+        if case == 'marker_error':
+            def fail_marker(self, data, *args, **kwargs):
+                if self.name == 'reach-local-adopted':
+                    raise OSError('disk full')
+                return original_write_text(self, data, *args, **kwargs)
+            monkeypatch.setattr(Path, 'write_text', fail_marker)
+
+        await svc_case.computers.reconnect_running_local()
+        if case == 'marker_error':
+            monkeypatch.setattr(Path, 'write_text', original_write_text)
+        assert len(configured_ids) == 1, case
+        assert removed_ids == configured_ids, case
+        assert svc_case.computers.rows() == [], case
+        assert not svc_case.computers._local_adoption_marker().exists(), case
+        with pytest.raises(AppError) as err:
+            svc_case.computers.selected('chat-a', {})
+        assert err.value.code == 'computer_not_selected'
+        await svc_case.smart_tools.close()
+
+        # Verify persisted state using a fresh Service instance after restart.
+        restarted = Service(case_dir)
+        assert restarted.computers.rows() == [], case
+        assert not restarted.computers._local_adoption_marker().exists(), case
+        with pytest.raises(AppError) as err:
+            restarted.computers.selected('chat-a', {})
+        assert err.value.code == 'computer_not_selected'
+        await restarted.smart_tools.close()
+
+    # Manual local connect() followed by removal in the same app run is not re-adopted on restart.
+    manual_dir = tmp_path / 'manual-remove'
+    manual = Service(manual_dir)
+    monkeypatch.setattr(manual.computers, 'ensure_caller', AsyncMock(return_value=sys.executable))
+    async def manual_cli(*args):
+        if args == ('installation', 'ensure'):
+            return {'ready': True, 'device': {'device_id': 'local-dev-1'}}
+        return [{'id': 'default', 'name': 'This device', 'device_id': 'local-dev-1'}]
+    monkeypatch.setattr(manual.computers, 'cli', manual_cli)
+    monkeypatch.setattr(manual.smart_tools, 'connect', AsyncMock())
+    monkeypatch.setattr(manual.computers, 'probe_readiness', AsyncMock(
+        return_value={'ready': True, 'device': {'device_id': 'local-dev-1', 'access_mode': 'full-computer'}}))
+    connected = await manual.computers.connect({})
+    assert manual.computers._local_adoption_marker().read_text(encoding='utf-8') == '1'
+    await manual.smart_tools.execute('smartTools.remove', {'id': connected['deviceId']})
+    await manual.smart_tools.close()
+
+    restarted_manual = Service(manual_dir)
+    monkeypatch.setattr(restarted_manual.computers, 'cli', good_cli)
+    configure_spy = AsyncMock()
+    monkeypatch.setattr(restarted_manual.smart_tools, 'configure', configure_spy)
+    await restarted_manual.computers.reconnect_running_local()
+    configure_spy.assert_not_awaited()
+    assert restarted_manual.computers.rows() == []
+    await restarted_manual.smart_tools.close()
