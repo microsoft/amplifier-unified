@@ -1089,11 +1089,12 @@ async def test_provider_rename_migrates_chatgpt_token_file_and_preserves_cleared
     assert row['displayName']=='Anthropic API'
     assert manager.store.read(tmp_path,'project')['config']['providers'][0]['label']==''
 
-    # Control characters / newlines in connection labels are rejected
-    with pytest.raises(ValueError,match='control characters'):
-        await manager.perform('providers.rename',{
-            'workspace':str(tmp_path),'scope':'global','id':'shared-conn','label':'Line1\nLine2',
-        })
+    # Control characters / newlines / Unicode line separators in connection labels are rejected
+    for bad_label in ('Line1\nLine2', 'Line1\u2028Line2', 'Hidden\u202ebidi'):
+        with pytest.raises(ValueError,match='control characters'):
+            await manager.perform('providers.rename',{
+                'workspace':str(tmp_path),'scope':'global','id':'shared-conn','label':bad_label,
+            })
 
 
 @pytest.mark.asyncio
@@ -1113,3 +1114,73 @@ async def test_project_scope_label_rename_then_global_remove_creates_no_ghost(ma
     })
     assert [r for r in removed['providers'] if r['id']=='global-conn']==[]
     assert [r for r in manager.provider_rows(tmp_path) if r['id']=='global-conn']==[]
+
+
+@pytest.mark.asyncio
+async def test_scoped_provider_composition_preserves_inherited_and_blocks_broader_redacted_save(manager,tmp_path):
+    # Global A plus unrelated Project B: project-scoped operations on A must still see global A
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'global-a',
+        'module':'provider-anthropic','apiKey':'sk-global-a',
+        'config':{'default_model':'claude-opus-5-5'},
+    })
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'project','id':'project-b',
+        'module':'provider-openai','apiKey':'sk-project-b',
+        'config':{'default_model':'gpt-6.3-astra'},
+    })
+    # Project-scoped label override on global-a followed by ID rename preserves the project alias
+    await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'project','id':'global-a','label':'Project Alias A',
+    })
+    renamed=await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'project','id':'project-a2','previousId':'global-a',
+        'module':'provider-anthropic',
+        'config':{'api_key':'[REDACTED]','default_model':'claude-opus-5-5'},
+    })
+    row_a2=next(r for r in renamed['providers'] if r['id']=='project-a2')
+    assert row_a2['displayName']=='Project Alias A'
+    # Project-owned connection saved at broader global scope with [REDACTED] is rejected
+    with pytest.raises(ValueError,match='narrower scope'):
+        await manager.perform('providers.save',{
+            'workspace':str(tmp_path),'scope':'global','id':'project-b',
+            'module':'provider-openai',
+            'config':{'api_key':'[REDACTED]','default_model':'gpt-6.3-astra'},
+        })
+
+
+@pytest.mark.asyncio
+async def test_private_key_namespace_collision_and_chatgpt_token_move_keep_accounts_independent(manager,tmp_path):
+    # team-a and team_a normalize to the same base env var name; credentials must remain distinct
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'team-a',
+        'module':'provider-anthropic','apiKey':'sk-dash-secret',
+        'config':{'default_model':'claude-opus-5-5'},
+    })
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'team_a',
+        'module':'provider-anthropic','apiKey':'sk-underscore-secret',
+        'config':{'default_model':'claude-fable-5-2'},
+    })
+    stored=manager.store.read(tmp_path,'global')['config']['providers']
+    env_dash=stored[0]['config']['api_key'][2:-1]
+    env_under=stored[1]['config']['api_key'][2:-1]
+    assert env_dash!=env_under
+    assert os.environ.get(env_dash)=='sk-dash-secret'
+    assert os.environ.get(env_under)=='sk-underscore-secret'
+
+    # Owning-scope ChatGPT rename removes the old token file so reusing the old ID starts independent
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'cgpt-one',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    old_tok=Path(next(r for r in manager.store.read(tmp_path,'global')['config']['providers'] if r['id']=='cgpt-one')['config']['token_file_path'])
+    old_tok.parent.mkdir(parents=True,exist_ok=True)
+    old_tok.write_text('{"access_token":"tok-one","auth_mode":"chatgpt_codex"}',encoding='utf-8')
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'cgpt-two','previousId':'cgpt-one',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    assert not old_tok.exists()
+    new_tok=Path(next(r for r in manager.store.read(tmp_path,'global')['config']['providers'] if r['id']=='cgpt-two')['config']['token_file_path'])
+    assert new_tok.exists() and 'tok-one' in new_tok.read_text(encoding='utf-8')
