@@ -10,8 +10,8 @@ when Amplifier opens.
 <!-- downloads-table:start -->
 | Computer | Download |
 | --- | --- |
-| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.12/AmplifierSetup-0.144.12-windows-x86_64.exe) |
-| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.12/AmplifierSetup-0.144.12-windows-aarch64.exe) |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-x86_64.exe) |
+| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-aarch64.exe) |
 | Mac, Apple silicon | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-aarch64.dmg) |
 | Mac, Intel | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-x86_64.dmg) — preview. |
 | Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier_0.142.24_amd64.deb) |
