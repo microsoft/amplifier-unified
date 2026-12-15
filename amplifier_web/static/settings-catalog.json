@@ -1477,9 +1477,8 @@
                 {
                   "label": "Starting view",
                   "keywords": [
-                    "Focus",
-                    "Brief",
-                    "Studio"
+                    "Overview",
+                    "One at a time"
                   ],
                   "readActions": [
                     "appearance.preferences.read"
