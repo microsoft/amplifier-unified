@@ -75,32 +75,48 @@ async def test_delete_owned_files_history_and_creation_receipt_without_replay(ap
     finally:await restored.close()
 
 
-async def test_workspace_and_legacy_blank_location_cannot_delete(app):
-    value=await command(app,'web','session.create',{})
-    sid=value['sessionId'];before=copy.deepcopy(app._session(sid))
-    with pytest.raises(AppError,match='Only chats created without a workspace'):
-        await preview(app,sid)
-    with pytest.raises(AppError):
-        await command(app,'web','session.delete',{'id':sid})
-    assert app._session(sid)==before
+async def test_workspace_chat_deletes_history_while_preserving_workspace_files(app, tmp_path):
+    project_file = tmp_path / 'project-code.py'
+    project_file.write_text('print("keep me")\n')
+    first = await command(app, 'web', 'session.create', {})
+    second = await command(app, 'web', 'session.create', {})
+    sid, sibling_id = first['sessionId'], second['sessionId']
+    native = native_session(tmp_path, sid)
+    sibling_native = native_session(tmp_path, sibling_id)
+    child = str(uuid.uuid4())
+    child_native = native_session(tmp_path, child, metadata={'parent_id': sid})
+    # Direct delete without a prior preview token works for workspace chats too.
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True and not result['result']['cleanupPending']
+    assert not any(row['id'] == sid for row in app.state['sessions'])
+    assert not native.exists() and not child_native.exists()
+    # Workspace files and sibling chats are untouched.
+    assert project_file.read_text() == 'print("keep me")\n'
+    assert sibling_native.is_dir() and app._session(sibling_id)
 
 
-async def test_confirmation_expiry_changes_and_active_work_refuse(app):
-    row=await create(app);files=Path(row['workspace']);sid=row['id']
-    value=await preview(app,sid)
-    (files/'new.txt').write_text('Changed after review')
-    with pytest.raises(AppError,match='changed since'):
-        await delete(app,value)
-    value=await preview(app,sid)
-    encoded=app.db.execute('SELECT value FROM managed_deletions WHERE id=?',(sid,)).fetchone()[0]
-    saved=json.loads(encoded);saved['expiresAt']=0
-    app.db.execute('UPDATE managed_deletions SET value=? WHERE id=?',(json.dumps(saved),sid));app.db.commit()
-    with pytest.raises(AppError,match='expired'):await delete(app,value)
-    row['status']='working'
-    with pytest.raises(AppError,match='active work'):await preview(app,sid)
-    row['status']='idle';row['approvals']=[{'id':'a','status':'pending'}]
-    with pytest.raises(AppError,match='active work'):await preview(app,sid)
-    assert (files/'new.txt').read_text()=='Changed after review'
+async def test_confirmation_expiry_and_active_work_refuse(app):
+    row = await create(app); files = Path(row['workspace']); sid = row['id']
+    value = await preview(app, sid)
+    encoded = app.db.execute('SELECT value FROM managed_deletions WHERE id=?', (sid,)).fetchone()[0]
+    saved = json.loads(encoded); saved['expiresAt'] = 0
+    app.db.execute('UPDATE managed_deletions SET value=? WHERE id=?', (json.dumps(saved), sid)); app.db.commit()
+    with pytest.raises(AppError, match='expired'):
+        await delete(app, value)
+    row['status'] = 'working'
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    with pytest.raises(AppError, match='active work'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+    row['status'] = 'idle'; row['approvals'] = [{'id': 'a', 'status': 'pending'}]
+    with pytest.raises(AppError, match='active work'):
+        await preview(app, sid)
+    row['approvals'] = []
+    # Unrelated file changes or app revisions after preview no longer cause 409s.
+    (files / 'new.txt').write_text('Added before direct delete')
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    assert not files.parent.exists()
 
 
 @pytest.mark.parametrize('state', ['requested', 'checkpointed', 'paused', 'claimed'])
@@ -224,19 +240,29 @@ async def test_restart_reaps_only_expired_unconfirmed_preview(app, tmp_path, his
         await restored.close()
 
 
-async def test_symlink_and_unowned_marker_fail_without_touching_outside(app,tmp_path):
-    row=await create(app);files=Path(row['workspace']);outside=tmp_path/'outside';outside.mkdir();(outside/'keep').write_text('keep')
-    (files/'link').symlink_to(outside, target_is_directory=True)
-    with pytest.raises(AppError,match='symbolic link'):await preview(app,row['id'])
-    assert (outside/'keep').read_text()=='keep'
-    (files/'link').unlink()
-    marker=files.parent/'managed-chat.json';saved=marker.read_text();marker.write_text('{}')
-    with pytest.raises(AppError,match='ownership'):await preview(app,row['id'])
+async def test_in_tree_symlinks_unlink_safely_while_root_symlink_and_unowned_marker_refuse(app, tmp_path):
+    outside = tmp_path / 'outside'; outside.mkdir(); (outside / 'keep').write_text('keep')
+    # In-tree symlinks (e.g. node_modules/.bin, .venv/bin/python) are unlinked safely without following.
+    first = await create(app, 'with-in-tree-symlink'); first_files = Path(first['workspace'])
+    (first_files / 'link').symlink_to(outside, target_is_directory=True)
+    result = await command(app, 'web', 'session.delete', {'id': first['id']})
+    assert result['result']['deleted'] is True
+    assert not first_files.parent.exists()
+    assert (outside / 'keep').read_text() == 'keep'
+
+    # Corrupted ownership marker and root-level symlink replacement still refuse without touching outside.
+    row = await create(app); files = Path(row['workspace'])
+    marker = files.parent / 'managed-chat.json'; saved = marker.read_text(); marker.write_text('{}')
+    with pytest.raises(AppError, match='ownership'):
+        await preview(app, row['id'])
     marker.write_text(saved)
-    (files/'safe.txt').write_text('safe')
-    value=await preview(app,row['id']);files.rename(files.with_name('old-files'));files.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(AppError,match='symbolic link'):await delete(app,value)
-    assert (outside/'keep').read_text()=='keep'
+    (files / 'safe.txt').write_text('safe')
+    value = await preview(app, row['id'])
+    files.rename(files.with_name('old-files'))
+    files.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(AppError, match='symbolic link'):
+        await delete(app, value)
+    assert (outside / 'keep').read_text() == 'keep'
 
 
 async def test_other_root_sharing_managed_folder_is_blocked_even_without_location(app):
@@ -334,30 +360,19 @@ async def test_native_workers_preview_and_confirm_keep_complete_scope(app, tmp_p
         await restored.close()
 
 
-@pytest.mark.parametrize('change', ['ancestry', 'transcript', 'new-worker', 'checkpoint'])
-async def test_native_worker_changes_after_preview_preserve_files(app, change):
-    from amplifier_foundation.session.shared_state import SharedSessionStore
+async def test_native_worker_ancestry_corruption_after_preview_preserves_files(app):
     row = await create(app); files = Path(row['workspace']); owned = worker_history(row)
     child = next(identity for identity in owned if identity != row['id'])
     value = await preview(app, row['id'])
-    if change == 'ancestry':
-        metadata = owned[child]/'metadata.json'
-        metadata.write_text(json.dumps({**json.loads(metadata.read_text()), 'parent_id': child}))
-    elif change == 'transcript':
-        (owned[child]/'transcript.jsonl').write_text('Unreviewed transcript')
-    elif change == 'new-worker':
-        native_session(files, '0000000000000000-abcdef0123456789_self', metadata={'parent_id': row['id']})
-    else:
-        store = SharedSessionStore(files, row['id'])
-        with shared_lease(store, app='synthetic-checkpoint-change') as lease:
-            lease.write([], bundle='work')
-    with pytest.raises(AppError, match='changed|Unrelated history'):
+    metadata = owned[child] / 'metadata.json'
+    metadata.write_text(json.dumps({**json.loads(metadata.read_text()), 'parent_id': child}))
+    with pytest.raises(AppError, match='Unrelated history'):
         await delete(app, value)
     assert files.exists() and all(path.exists() for path in owned.values())
     assert app.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (row['id'],)).fetchone()[0] == 'preview'
 
 
-@pytest.mark.parametrize('fault', ['foreign', 'cycle', 'missing-metadata', 'link', 'capture', 'fence'])
+@pytest.mark.parametrize('fault', ['foreign', 'cycle', 'missing-metadata', 'capture', 'fence'])
 async def test_native_worker_ownership_faults_refuse_preview(app, tmp_path, monkeypatch, fault):
     row = await create(app); files = Path(row['workspace']); owned = worker_history(row)
     child = next(identity for identity in owned if identity != row['id'])
@@ -366,8 +381,6 @@ async def test_native_worker_ownership_faults_refuse_preview(app, tmp_path, monk
         metadata.write_text(json.dumps({**json.loads(metadata.read_text()), 'parent_id': child if fault == 'cycle' else 'foreign-root'}))
     elif fault == 'missing-metadata':
         (owned[child]/'metadata.json').unlink()
-    elif fault == 'link':
-        (owned[child]/'outside').symlink_to(tmp_path/'not-owned')
     elif fault == 'fence':
         (owned[child]/'transfer-fence.json').write_text('Synthetic uncertain fence')
     else:
@@ -598,11 +611,11 @@ async def test_dispatch_final_cleanup_does_not_mask_primary_failure_or_leak_root
     native_session(files, worker_id, metadata={'parent_id': row['id']})
     root, worker = (SharedSessionStore(files, identity) for identity in (row['id'], worker_id))
     value = await preview(app, row['id'])
-    original_hold, original_inventory = managed_deletion._hold, managed_deletion._inventory
+    original_hold, original_stat = managed_deletion._hold, managed_deletion._target_stat
     def hold(plan):
         # Put the worker last to reproduce root starvation on reverse release.
         return original_hold({**plan, 'sharedIds': [row['id'], worker_id]})
-    def changed(path):
+    def changed(path, **kwargs):
         raise ValueError('Synthetic primary inventory failure')
     with monkeypatch.context() as patcher:
         attempts = fail_release_diagnostics(patcher, worker)
@@ -610,14 +623,14 @@ async def test_dispatch_final_cleanup_does_not_mask_primary_failure_or_leak_root
         # Plan enumeration must finish before failing the post-acquisition check.
         async def acquire(plan):
             handles = await asyncio.to_thread(hold, plan)
-            patcher.setattr(managed_deletion, '_inventory', changed)
+            patcher.setattr(managed_deletion, '_target_stat', changed)
             return handles
         patcher.setattr(managed_deletion, '_acquire', acquire)
         with pytest.raises(AppError, match='Synthetic primary inventory failure') as caught:
             await delete(app, value)
         assert attempts and any('cleanup also failed' in note for note in caught.value.__notes__)
         assert 'Synthetic owner diagnostics failure' in caplog.text
-    assert managed_deletion._inventory is original_inventory and files.exists()
+    assert managed_deletion._target_stat is original_stat and files.exists()
     for store in (root, worker):
         with shared_lease(store, app='synthetic-final-cleanup-recheck'):
             pass
@@ -817,24 +830,67 @@ async def test_shared_checkpoint_is_deleted_but_other_host_lock_refuses(app):
     assert not store.checkpoint_path.exists()
 
 
-async def test_new_shared_reference_during_retirement_requires_new_preview(app, monkeypatch):
+async def test_new_shared_reference_during_retirement_is_preserved_without_409(app, monkeypatch):
     from amplifier_web.resource_files import put
     row = await create(app); other = await create(app)
-    body = put(app.db, {'html':'must survive the new reference'})
-    app.state['canvasArtifacts'] = [{'id':'owned','sessionId':row['id'],'body':body}]
+    body = put(app.db, {'html': 'must survive the new reference'})
+    app.state['canvasArtifacts'] = [{'id': 'owned', 'sessionId': row['id'], 'body': body}]
     app._save()
-    value = await preview(app,row['id'])
     original_stop = app.runtime.stop
     async def stop(sid):
         await original_stop(sid)
         if sid == row['id']:
-            app.state['canvasArtifacts'].append({'id':'copy','sessionId':other['id'],'body':body})
+            # Another chat adopts the same artifact and bumps app revision while retiring.
+            app.state['canvasArtifacts'].append({'id': 'copy', 'sessionId': other['id'], 'body': body})
             app._publish()
-    monkeypatch.setattr(app.runtime,'stop',stop)
-    with pytest.raises(AppError,match='changed'):
-        await delete(app,value)
-    assert (app.data_dir/'artifacts'/(body['$resource']+'.json')).is_file()
-    assert app._session(row['id']) and app._session(other['id'])
+    monkeypatch.setattr(app.runtime, 'stop', stop)
+    result = await command(app, 'web', 'session.delete', {'id': row['id']})
+    assert result['result']['deleted'] is True
+    assert (app.data_dir / 'artifacts' / (body['$resource'] + '.json')).is_file()
+    assert not any(item['id'] == row['id'] for item in app.state['sessions'])
+    assert app._session(other['id'])
+
+
+async def test_delete_cleans_all_auxiliary_orphans_and_empty_dirs(app, tmp_path):
+    import hashlib
+    from amplifier_foundation.session.shared_state import SharedSessionStore
+    row = await create(app, 'orphan-check'); sid = row['id']; files = Path(row['workspace'])
+    native = native_session(files, sid)
+    store = SharedSessionStore(files, sid)
+    with shared_lease(store, app='orphan-check') as lease:
+        lease.write([{'role': 'user', 'content': 'hi'}], bundle='work')
+    checkpoint_dir = store.checkpoint_path.parent
+    reports_dir = app.data_dir / 'runtime-reports' / sid
+    reports_dir.mkdir(parents=True)
+    (reports_dir / 'report.json').write_text('{}')
+    owned_res = app.data_dir / 'workspace-resources' / 'owned' / hashlib.sha256(sid.encode()).hexdigest()
+    owned_res.mkdir(parents=True)
+    (owned_res / 'artifact.txt').write_text('temp')
+    # Seed auxiliary app.sqlite3 tables
+    app.db.execute('CREATE TABLE IF NOT EXISTS suggestion_cache (session_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, suggestion TEXT, updated_at REAL NOT NULL)')
+    app.db.execute('CREATE TABLE IF NOT EXISTS automatic_naming_attempts (id TEXT PRIMARY KEY, source TEXT NOT NULL)')
+    app.db.execute('CREATE TABLE IF NOT EXISTS feedback_excerpts (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, payload TEXT NOT NULL)')
+    app.db.execute('CREATE TABLE IF NOT EXISTS new_chat_handoffs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, updated REAL NOT NULL, value TEXT NOT NULL)')
+    app.db.execute('CREATE TABLE IF NOT EXISTS collaboration_preparations (request_id TEXT PRIMARY KEY, configuration TEXT NOT NULL)')
+    app.db.execute('INSERT INTO suggestion_cache VALUES (?,?,?,?)', (sid, 'k', 's', 1.0))
+    app.db.execute('INSERT INTO automatic_naming_attempts VALUES (?,?)', (sid, 'src'))
+    app.db.execute('INSERT INTO feedback_excerpts VALUES (?,?,?)', ('ex-1', sid, '{}'))
+    app.db.execute('INSERT INTO new_chat_handoffs VALUES (?,?,?,?,?,?)', ('ho-1', 'web', sid, 'done', 1.0, json.dumps({'source': sid})))
+    app.db.execute('INSERT INTO collaboration_preparations VALUES (?,?)', ('req-1', json.dumps({'sessionId': sid})))
+    app.db.commit()
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True and not result['result']['cleanupPending']
+    assert not reports_dir.exists()
+    assert not owned_res.exists()
+    assert not native.exists()
+    assert not store.checkpoint_path.exists()
+    for table in ('suggestion_cache', 'automatic_naming_attempts', 'feedback_excerpts', 'new_chat_handoffs', 'collaboration_preparations'):
+        assert app.db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
+    # Empty directories without retained flock anchor files are pruned cleanly.
+    empty_dir = tmp_path / 'empty-checkpoint-dir'
+    empty_dir.mkdir()
+    managed_deletion._cleanup_empty_dirs({'checkpointDirs': [str(empty_dir)]})
+    assert not empty_dir.exists()
 
 
 async def test_new_identical_resource_after_staging_is_preserved(app, monkeypatch):
@@ -860,3 +916,111 @@ async def test_new_identical_resource_after_staging_is_preserved(app, monkeypatc
     assert not result['result']['cleanupPending']
     assert (app.data_dir/'artifacts'/(body['$resource']+'.json')).is_file()
     assert app.db.execute('SELECT id FROM state_resources WHERE id=?',(body['$resource'],)).fetchone()
+
+
+async def test_workspace_chat_delete_preserves_independent_forks(app, tmp_path):
+    first = await command(app, 'web', 'session.create', {})
+    sid = first['sessionId']
+    native = native_session(tmp_path, sid)
+    fork_id = str(uuid.uuid4())
+    fork_dir = native_session(
+        tmp_path, fork_id,
+        metadata={'parent_id': sid, 'forked_from_turn': 1, 'forked_at': '2026-12-15T00:00:00Z'},
+    )
+    worker_id = str(uuid.uuid4())
+    worker_dir = native_session(tmp_path, worker_id, metadata={'parent_id': sid})
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True and not result['result']['cleanupPending']
+    assert not native.exists()
+    assert not worker_dir.exists()
+    # Independent fork must remain completely untouched and not tombstoned.
+    assert fork_dir.is_dir()
+    assert not managed_deletion.removed(app.db, fork_id)
+
+
+async def test_concurrent_attachment_adoption_during_final_plan_preserves_attachment(app, monkeypatch):
+    from amplifier_web.attachments import save
+    row = await create(app); other = await create(app)
+    shared = save(app.data_dir, 'adopted.txt', 'YWRvcHRlZA==')
+    row['messages'] = [{'id': 'm1', 'role': 'user', 'text': 'initial', 'attachments': [shared]}]
+    app._save()
+    original_read_plan = managed_deletion._read_plan
+    calls = {'n': 0}
+
+    def read_plan_with_concurrent_adoption(*args, **kwargs):
+        result = original_read_plan(*args, **kwargs)
+        calls['n'] += 1
+        if calls['n'] == 2:
+            # Another chat adopts the attachment after the final off-thread snapshot was taken.
+            other['messages'] = [{'id': 'm2', 'role': 'user', 'text': 'adopted', 'attachments': [shared]}]
+        return result
+
+    monkeypatch.setattr(managed_deletion, '_read_plan', read_plan_with_concurrent_adoption)
+    result = await command(app, 'web', 'session.delete', {'id': row['id']})
+    assert result['result']['deleted'] is True
+    assert (app.data_dir / 'attachments' / shared['id'] / 'content').is_file()
+    assert not any(item['id'] == row['id'] for item in app.state['sessions'])
+
+
+async def test_agent_delete_requires_token_and_reviewed_token_enforces_scope(app):
+    row = await create(app); other = await create(app); files = Path(row['workspace'])
+    # Non-UI (agent) caller must supply a confirmationToken from session.deletePreview.
+    with pytest.raises(AppError, match='session.deletePreview'):
+        await command(app, 'agent', 'session.delete', {'id': row['id']}, origin='agent', caller_session_id=row['id'])
+    # Token-bearing delete enforces BOTH record scope AND owned-file scope.
+    value = await preview(app, row['id'], 'agent')
+    (files / 'added-after-preview.txt').write_text('unreviewed file')
+    with pytest.raises(AppError, match='changed since'):
+        await delete(app, value, 'agent')
+    assert (files / 'added-after-preview.txt').read_text() == 'unreviewed file'
+    value = await preview(app, row['id'], 'agent')
+    row['messages'] = [{'id': 'm-new', 'role': 'user', 'text': 'changed after preview'}]
+    app._save()
+    with pytest.raises(AppError, match='changed since'):
+        await delete(app, value, 'agent')
+    # Fresh preview succeeds even if an unrelated chat bumps app revision afterwards.
+    value = await preview(app, row['id'], 'agent')
+    other['title'] = 'Unrelated rename'
+    app._publish()
+    result = await delete(app, value, 'agent')
+    assert result['result']['deleted'] is True
+
+
+async def test_active_test_environment_refuses_delete_while_retired_and_passive_allocations_clean_up(app):
+    from amplifier_web import task_resources
+    row = await create(app, 'env-owner'); sid = row['id']
+    with task_resources.connect(app.data_dir) as rdb:
+        task_resources.save(rdb, {'id': 'env-1', 'workspaceId': 'ws-1', 'sessionId': sid, 'status': 'running', 'kind': 'test-environment'})
+        task_resources.save(rdb, {'id': 'scratch-1', 'workspaceId': 'ws-1', 'sessionId': sid, 'status': 'ready', 'kind': 'scratch-directory'})
+        rdb.commit()
+    with pytest.raises(AppError, match='active test environment'):
+        await command(app, 'web', 'session.delete', {'id': sid})
+    # Allocation rows stay intact on refusal.
+    with task_resources.connect(app.data_dir) as rdb:
+        assert rdb.execute('SELECT status FROM allocations WHERE id=?', ('env-1',)).fetchone()[0] == 'running'
+        rdb.execute("UPDATE allocations SET status='retired' WHERE id=?", ('env-1',))
+        rdb.commit()
+    # Once the test-environment is retired, passive ready scratch-directory allocations do not block deletion and are cleaned up.
+    result = await command(app, 'web', 'session.delete', {'id': sid})
+    assert result['result']['deleted'] is True
+    with task_resources.connect(app.data_dir) as rdb:
+        assert rdb.execute('SELECT count(*) FROM allocations WHERE root=?', (sid,)).fetchone()[0] == 0
+
+
+def test_check_no_mounts_refuses_cross_device_and_bind_mounts_while_allowing_symlinks(tmp_path, monkeypatch):
+    root = tmp_path / 'managed'
+    sub = root / 'mounted-dir'
+    sub.mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (root / 'link').symlink_to(outside, target_is_directory=True)
+    # Ordinary directory with in-tree symlink passes cleanly.
+    managed_deletion._check_no_mounts(root)
+    # Same-filesystem bind mount reported in /proc/self/mountinfo is refused.
+    monkeypatch.setattr(managed_deletion, '_mountpoints', lambda: (sub.resolve(),))
+    with pytest.raises(ValueError, match='mounted filesystem'):
+        managed_deletion._check_no_mounts(root)
+    # Cross-device mount (st_dev mismatch) is also refused even without mountinfo.
+    monkeypatch.setattr(managed_deletion, '_mountpoints', lambda: ())
+    with pytest.raises(ValueError, match='mounted filesystem'):
+        managed_deletion._check_no_mounts(root, root_dev=root.stat().st_dev + 1)

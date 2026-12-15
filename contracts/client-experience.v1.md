@@ -30,8 +30,14 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    without a mandatory project choice or knowledge of agent internals. Selection, creation,
    rename and history navigation remain available; selection responds locally
    while loading/preparation continues.
+   When explicit keyboard navigation replaces or disables the focused control,
+   give the person a meaningful place to continue in the new view—for example,
+   its heading or next relevant control—using the platform's equivalent for
+   accessible navigation. Background updates and delayed results must not take
+   focus or move the view away once the person has moved on.
    Broken: returning requires reconstructing context, a click leaves the old
-   selection unexplained, or reading needs an execution lock. Affected: people finding work.
+   selection unexplained, navigation loses focus, or reading needs an
+   execution lock. Affected: people finding work.
 
 2. **CX2 — Make sending feel immediate and remain truthful.** Send clears the submitted
    draft into one provisional bubble while preserving subsequently typed input. Delivery
@@ -123,6 +129,12 @@ The target AHP/ACP boundary follows [HP](host-protocol.v1.md) and [AP](agent-pro
    controls. Where a whole-page source choice is offered, keep the same settings
    UX in either source and identify the active source once rather than repeating
    storage controls or exception badges beside every setting.
+   Remove redundant controls before adding a disclosure. Keep an uncommon
+   option beside its feature when people need that context to make the choice;
+   put cross-cutting settings in one discoverable place and link to it where
+   needed rather than requiring an app-wide expert mode to change one option.
+   Lower detail levels may hide explanations and technical diagnostics, never
+   the current state, required decisions or recovery actions.
    Disclosure is not hover-only or icon-only without an accessible name. Readable
    text, usable targets and responsive reflow are required; neither excessive
    whitespace nor shrinking text substitutes for a coherent hierarchy.
@@ -149,10 +161,15 @@ terminal evidence, delayed responses, failed/unknown delivery and keyboard opera
 For interaction changes, record the entry point, intended result, before/after
 action counts, and any justified disclosure or confirmation. Check keyboard
 equivalence and discoverability; few clicks alone do not establish good UX.
+When navigation replaces or disables a focused control, verify where the next
+keyboard action starts; move focus again before a delayed result arrives and
+verify that the result does not override that newer position.
 For settings, exercise an ordinary value change, finding a less-common option,
 switching a supported Global/browser source without changing the other set,
 and recovering from a failed save. Check
 the actual layout at narrow widths and enlarged text, not only control presence.
+At the lowest supported detail level, verify that a person can notice a failed
+action, understand what happened and recover without switching to a higher level.
 Document/link checks establish structure only; ratification establishes no implementation verdict.
 
 ## Open questions
@@ -164,6 +181,7 @@ Which existing names should be normalized without making platform commands unfam
 
 | Date | Change | Basis |
 | --- | --- | --- |
+| 2026-12-15 | Clarify CX1 focus continuity during keyboard navigation and CX8 progressive disclosure and lower-detail recovery boundaries. | Product-owner direction from accessible UX review; observable UX requirements across clients, not an implementation verdict. |
 | 2026-11-30 | Clarify CX6: explicit review can close an eligible historical update notice while preserving failed evidence and current safety gates. | Product-owner request to clear a diagnosed historical component warning without claiming recovery. |
 | 2026-11-23 | Clarify CX8's consumer-facing product name: Amplifier. | Product-owner direction during linked-instance design. |
 | 2026-11-10 | Clarify CX8's consumer-accessible defaults, secondary exception controls and readable hierarchy. | Product-owner appearance review; observable UX requirements, not implementation acceptance. |
