@@ -316,14 +316,21 @@ def test_private_command_line_denial_stays_unknown_and_closes_handle(process_ker
     kernel.CloseHandle.assert_called_once_with(91)
 
 
-@pytest.mark.parametrize('case', ['valid', 'empty', 'denied', 'second-denied', 'small', 'large',
-                                 'outside', 'odd', 'short-maximum', 'invalid-utf16'])
+@pytest.mark.parametrize('case', ['valid', 'empty', 'embedded-nul', 'trailing-nul', 'denied', 'second-denied',
+                                 'small', 'large', 'outside', 'odd', 'short-maximum', 'invalid-utf16'])
 def test_native_process_command_line_validates_returned_buffer(monkeypatch, case):
     from unittest.mock import Mock
     class NativeString(runtime.C.Structure):
         _fields_ = [('length', runtime.C.c_uint16), ('maximum', runtime.C.c_uint16),
                     ('buffer', runtime.C.c_void_p)]
-    text = '' if case == 'empty' else 'python.exe 私有-marker'
+    if case == 'empty':
+        text = ''
+    elif case == 'embedded-nul':
+        text = '"C:\\Windows\\System32\\rdpinput.EXE" \x00pid:4784 \x00handle:652'
+    elif case == 'trailing-nul':
+        text = 'C:\\Windows\\system32\\AUDIODG.EXE 0x404\x000x408\x00'
+    else:
+        text = 'python.exe 私有-marker'
     encoded = b'\x00\xd8' if case == 'invalid-utf16' else text.encode('utf-16-le')
     needed = runtime.C.sizeof(NativeString) + len(encoded) + 2
     calls = []
@@ -347,8 +354,8 @@ def test_native_process_command_line_validates_returned_buffer(monkeypatch, case
         return 0
     monkeypatch.setattr(runtime.C, 'WinDLL', lambda *a, **k: SimpleNamespace(
         NtQueryInformationProcess=Mock(side_effect=query)), raising=False)
-    if case in {'valid', 'empty'}:
-        assert runtime._process_command_line(91) == text
+    if case in {'valid', 'empty', 'embedded-nul', 'trailing-nul'}:
+        assert runtime._process_command_line(91) == text.replace('\x00', ' ')
         assert len(calls) == 2
     elif case in {'denied', 'second-denied'}:
         with pytest.raises(OSError) as error:

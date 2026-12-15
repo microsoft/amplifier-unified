@@ -297,10 +297,13 @@ def _process_command_line(handle):
             or value.maximum and (value.buffer is None or value.buffer < start + C.sizeof(UnicodeString)
                                   or value.buffer + value.maximum > start + size.value)):
         raise ValueError('Native process command-line string is invalid.')
+    # Windows system binaries such as rdpinput.exe and audiodg.exe tokenize
+    # GetCommandLineW() in-place by writing NUL separators into their PEB
+    # buffer without shrinking UNICODE_STRING.Length. Normalize embedded NULs
+    # to spaces instead of truncating or rejecting so every argument token
+    # stays visible to process-reference checks.
     text = C.string_at(value.buffer, value.length).decode('utf-16-le') if value.length else ''
-    if '\x00' in text:
-        raise ValueError('Native process command-line string is invalid.')
-    return text
+    return text.replace('\x00', ' ')
 
 
 @contextmanager
