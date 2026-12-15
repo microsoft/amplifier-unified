@@ -655,10 +655,9 @@ class RuntimeManager:
         if generation and not channel:
             return None
         if session is not None:
-            from .consumer_runtime import ContentRuntimeUnavailable
             if session.get('bundleReplacement') is not None:
                 if channel:
-                    raise ContentRuntimeUnavailable()
+                    raise RuntimeStartupError('Switching bundles is not available with this installed runtime.')
                 return None
             if channel:
                 # Preparation validates the effective plan and admits executable
@@ -692,17 +691,6 @@ class RuntimeManager:
                 # to resolve a fresh copy or quietly contact a package index.
                 selected.admit(reference, base_path=config.workspace)
         return selected
-
-    def _consumer_content(self, runtime, home, session, *, check_cancelled):
-        """Own the finite native composition read/copy outside the host loop."""
-        from .host.config import read_config
-        from .consumer_runtime import qualify_content
-        identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
-        # Fresh packaged discovery must not write into a retained generation.
-        config = read_config(session['workspace'], home=home, session_id=identity,
-                             registry_home=Path(home) / 'foundation')
-        return asyncio.run(qualify_content(runtime, config,
-            session.get('bundle') or config.active_bundle, identity, check_cancelled=check_cancelled))
 
     def _command(self, release=_CURRENT_GENERATION, *, home=None, packaged=_CURRENT_GENERATION):
         if self.command:
@@ -899,12 +887,6 @@ class RuntimeManager:
                              or os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256'))):
                     packaged_runtime = await asyncio.to_thread(
                         self._consumer_runtime, generation, home=home, session=session)
-                    if packaged_runtime is not None:
-                        from .consumer_runtime import channel_selected
-                        if channel_selected(packaged_runtime):
-                            from .consumer_updates import _preparation_file_work
-                            packaged_runtime = await _preparation_file_work(
-                                self._consumer_content, packaged_runtime, home, session)
                 if packaged_runtime is not None:
                     # The installed package has its own exact lifetime binding;
                     # it never borrows the older component generation's receipt.
@@ -1033,8 +1015,7 @@ class RuntimeManager:
                 probe = None
             kind = (probe or {}).get('errorType') or exception_type(exc)
             detail = failure_details('', kind)
-            from .consumer_runtime import ContentRuntimeUnavailable
-            public = str(exc) if isinstance(exc, (RuntimeStartupError, ContentRuntimeUnavailable)) else ('The conversation worker could not start. This attempt did not send your message.'
+            public = str(exc) if isinstance(exc, RuntimeStartupError) else ('The conversation worker could not start. This attempt did not send your message.'
                       if detail['category'] == 'unknown' else f"{kind}: {detail['summary']} {detail['guidance']}")
             diagnostic = await asyncio.to_thread(save_startup_failure,
                 {'runtime_id': session.get('runtimeSessionId') or session.get('nativeIdentity') or sid,

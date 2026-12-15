@@ -595,6 +595,41 @@ def maintain_sqlite(home: Path) -> int:
     return checked
 
 
+def prune_legacy_runtime_content(
+    home: Path,
+    active_session_ids: set[str] | None,
+    *,
+    process_text: str | None = None,
+    deadline: float | None = None,
+) -> dict[str, int]:
+    """Reclaim obsolete sessions/*/runtime-content/ snapshot trees when unused."""
+    if active_session_ids is None or process_text is None:
+        return {'removed': 0, 'reclaimedBytes': 0}
+    deadline = (time.monotonic() + 1.5) if deadline is None else deadline
+    sessions_root = Path(home) / 'sessions'
+    if not sessions_root.is_dir() or not _unlinked_ancestors(sessions_root):
+        return {'removed': 0, 'reclaimedBytes': 0}
+    folded_procs = os.path.normcase(process_text)
+    removed, reclaimed = 0, 0
+    for session_dir in sorted(sessions_root.iterdir()):
+        if time.monotonic() >= deadline:
+            break
+        if session_dir.is_symlink() or not session_dir.is_dir():
+            continue
+        if session_dir.name in active_session_ids:
+            continue
+        target = session_dir / 'runtime-content'
+        if target.is_symlink() or not target.is_dir():
+            continue
+        if folded_procs and os.path.normcase(str(target)) in folded_procs:
+            continue
+        freed = _confirmed_remove(target)
+        if not target.exists():
+            removed += 1
+            reclaimed += freed
+    return {'removed': removed, 'reclaimedBytes': reclaimed}
+
+
 def run_sync(
     home: Path,
     *,
@@ -603,6 +638,7 @@ def run_sync(
     referenced_runtimes: set[str] | None = None,
     active_generation: str | None | object = ACTIVE_GENERATION_UNKNOWN,
     known_session_ids: set[str] | None = None,
+    active_session_ids: set[str] | None = None,
     process_text: str | None = None,
     budget_seconds: float = 4.0,
 ) -> dict[str, object]:
@@ -618,6 +654,9 @@ def run_sync(
         'retiredShells': prune_retired_shells(home, active_generation, deadline=deadline),
         'runtimeOrphans': prune_runtime_orphans(home, referenced_runtimes, deadline=deadline),
         'runtimeReports': prune_runtime_reports(home, known_session_ids, deadline=deadline),
+        'legacyRuntimeContent': prune_legacy_runtime_content(
+            home, active_session_ids, process_text=process_text, deadline=deadline
+        ),
         'logs': rotate_logs(home),
         'ghostProjects': prune_ghost_qualification_projects(
             home, shared, protected_releases=protected_releases, deadline=deadline
@@ -665,15 +704,29 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
         active_gen = ACTIVE_GENERATION_UNKNOWN
 
     resident_ids: set[str] = set()
+    active_session_ids: set[str] = set()
     for row in list(app.state.get('sessions', [])):
         if isinstance(row, dict):
+            row_active = row.get('status') in {'starting', 'working', 'paused'}
             if row.get('id'):
                 resident_ids.add(row['id'])
+                if row_active:
+                    active_session_ids.add(row['id'])
             if row.get('runtimeSessionId'):
                 resident_ids.add(row['runtimeSessionId'])
+                if row_active:
+                    active_session_ids.add(row['runtimeSessionId'])
             for worker in row.get('workers', ()):
                 if isinstance(worker, dict) and worker.get('id'):
                     resident_ids.add(worker['id'])
+                    if row_active:
+                        active_session_ids.add(worker['id'])
+    runtime_owner = getattr(app, 'runtime', None)
+    for sid, worker_row in (getattr(runtime_owner, 'workers', None) or {}).items():
+        if isinstance(sid, str):
+            active_session_ids.add(sid)
+        if isinstance(worker_row, dict) and isinstance(worker_row.get('runtime_id'), str):
+            active_session_ids.add(worker_row['runtime_id'])
 
     known_session_ids = await asyncio.to_thread(_all_known_session_ids, home, resident_ids)
 
@@ -690,6 +743,7 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
         referenced_runtimes=referenced_runtimes,
         active_generation=active_gen,
         known_session_ids=known_session_ids,
+        active_session_ids=active_session_ids,
         process_text=procs,
         budget_seconds=budget_seconds,
     )

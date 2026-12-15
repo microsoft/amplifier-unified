@@ -1288,6 +1288,8 @@ class Worker:
             # gets a compact capability report, not credentials or config blobs.
             public = {key: report.get(key) for key in ("bundle", "root_bundle", "workspace", "session_id", "resumed", "providers",
                 "tools", "agents", "provider_choices", "selection", "effective_selection", "delegationRouting", "steering", "capabilities", "fork_context_messages", "standalone", "settings_file")}
+            if report.get("skipped_behaviors"):
+                public["skipped_behaviors"] = report["skipped_behaviors"]
             public['capabilities'] = {**(public.get('capabilities') or {}),
                                       'execution.suspension': bool(self.suspension and self.suspension.status()['supported'])}
             if os.name == "nt":
