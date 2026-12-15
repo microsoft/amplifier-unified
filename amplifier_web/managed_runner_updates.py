@@ -157,8 +157,8 @@ def runtime_identity(installation):
 
 
 def installation(app, raw):
-    from .task_environments import REPOSITORY
-    item = next((row for row in app.smart_tools.state['installations'] if row['id'] == raw.get('installationId')), None)
+    from .task_environments import REPOSITORY, _smart_tool_installations
+    item = next((row for row in _smart_tool_installations(app) if row['id'] == raw.get('installationId')), None)
     if (not item or item.get('status') != 'installed' or item.get('commit') != raw.get('commit')
             or item.get('repository', '').removesuffix('.git') != REPOSITORY or item.get('extras')):
         raise RunnerUpdateError()

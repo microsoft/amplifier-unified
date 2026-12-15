@@ -642,3 +642,82 @@ async def test_installations_expose_cli_ready_and_internal_runner_role(tmp_path)
         assert by_id["user-no-cli"]["cliReady"] is False
     finally:
         await restarted.close()
+
+
+async def test_startup_annotation_handles_unattached_smart_tools_with_docker_runner_policy(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX private test-environments.json mode check")
+    from amplifier_web import managed_runner_updates, task_environments
+
+    original_id = "111111111111111111111111"
+    successor_id = "222222222222222222222222"
+    original_commit = "a" * 40
+    successor_commit = "b" * 40
+
+    def make_python(identity):
+        python = tmp_path / "smart-tools" / "installs" / identity / "venv" / "bin" / "python"
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.write_text("#!/bin/sh\n")
+        return str(python)
+
+    config_path = tmp_path / "test-environments.json"
+    config_path.write_text(json.dumps({
+        "enabled": True,
+        "backend": "docker",
+        "installationId": original_id,
+        "commit": original_commit,
+        "dockerHost": "unix:///var/run/docker.sock",
+    }))
+    config_path.chmod(0o600)
+
+    state = {
+        "smartTools": {
+            "servers": [],
+            "operations": [],
+            "catalog": [],
+            "installations": [
+                {
+                    "id": original_id,
+                    "status": "installed",
+                    "repository": task_environments.REPOSITORY,
+                    "commit": original_commit,
+                    "extras": [],
+                    "path": ".",
+                    "python": make_python(original_id),
+                    "supersededBy": successor_id,
+                },
+                {
+                    "id": successor_id,
+                    "status": "installed",
+                    "repository": task_environments.REPOSITORY,
+                    "commit": successor_commit,
+                    "extras": [],
+                    "path": ".",
+                    "python": make_python(successor_id),
+                },
+            ],
+        }
+    }
+
+    service = Service(tmp_path, state=state)
+    # Mirror server.py startup: service.smart_tools is still None while SmartToolsManager.__init__ runs.
+    service.smart_tools = None
+    monkeypatch.setattr(task_environments, "SUPPORTED_HOST", True)
+    monkeypatch.setattr(
+        managed_runner_updates,
+        "setup_policy",
+        lambda _app, _raw: {"version": 1, "repository": task_environments.REPOSITORY, "ref": "main"},
+    )
+
+    restarted = SmartToolsManager(service)
+    try:
+        by_id = {row["id"]: row for row in restarted.state["installations"]}
+        assert by_id[original_id]["internalRole"] == "test-runner"
+        assert by_id[successor_id]["internalRole"] == "test-runner"
+        # Incus qualification lookup also resolves safely before service.smart_tools is assigned.
+        found = managed_runner_updates.installation(
+            service, {"installationId": successor_id, "commit": successor_commit}
+        )
+        assert found["id"] == successor_id
+    finally:
+        await restarted.close()

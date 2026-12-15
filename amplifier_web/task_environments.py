@@ -89,6 +89,17 @@ def configuration(app):
     return None, status, f"Test environments have not been enabled. Connect a test machine in {resolve_breadcrumb('testing')}, or set up local testing on Linux."
 
 
+def _smart_tool_installations(app):
+    manager = getattr(app, 'smart_tools', None)
+    if manager is not None:
+        return manager.state['installations']
+    state = getattr(app, 'state', None)
+    smart_tools = state.get('smartTools') if isinstance(state, dict) else None
+    if isinstance(smart_tools, dict):
+        return smart_tools.get('installations', ())
+    return ()
+
+
 def local_configuration(app):
     """Operator-owned opt-in, never a request-provided executable or profile."""
     target = app.data_dir / 'test-environments.json'
@@ -117,7 +128,7 @@ def local_configuration(app):
             policy = setup_policy(app, value)
             from .updates import pinned
             if policy and not pinned(policy.get('ref', '')):
-                installations = {row['id']: row for row in app.smart_tools.state['installations']}
+                installations = {row['id']: row for row in _smart_tool_installations(app)}
                 selected = installations.get(value.get('installationId'), {})
                 visited = set()
                 while selected.get('supersededBy') and selected.get('id') not in visited:
@@ -158,9 +169,8 @@ def validate_configuration_value(app, value, *, _qualification=False, _witness_r
     commit = value.get('commit')
     if not isinstance(commit, str) or not re.fullmatch('[a-f0-9]{40}', commit):
         raise ValueError('The managed backend has no exact revision.')
-    manager = getattr(app, 'smart_tools', None)
     backend = value.get('backend', 'docker')
-    installations = manager.state['installations'] if manager else ()
+    installations = _smart_tool_installations(app)
     if _witness_read:
         # Optional evidence must not turn an exact result read into an
         # unbounded installation search. Older unavailable routes stay unknown.
