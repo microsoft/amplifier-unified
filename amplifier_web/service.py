@@ -6128,6 +6128,15 @@ class AppService:
                             'stage': (failure or {}).get('stage', 'manager_turn')}
                     from .input_status import record_failure
                     record_failure(session, session.get('failure') or {})
+                    recorded_failure = session.get('failure') or {}
+                    if (recorded_failure.get('category') == 'context_limit'
+                            and recorded_failure.get('stage') == 'context_preparation'):
+                        previous = session.get('_lastPromptUsage') or {}
+                        failed_at = event['at']
+                        if isinstance(failed_at, (int, float)) and failed_at >= previous.get('startedAt', 0):
+                            session['_lastPromptUsage'] = {'startedAt': failed_at}
+                            session['lastRequestContext'] = None
+                            session.pop('nextMessageImpact', None)
                 if root_generation and current_generation and payload.get("event") == "generation.finished":
                     suspended = session.get('executionSuspension') or {}
                     if (not payload.get('active_job_ids') and suspended.get('generationId') == payload.get('generation_id')

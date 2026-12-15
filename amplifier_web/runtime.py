@@ -281,6 +281,25 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
                 from .next_message_impact import observation
                 seen = observation(event)
                 public['promptCostBasis'] = {k: seen[k] for k in ('instance','traits','portableHistoryTokens','modelWindow') if k in seen}
+            if event.get('phase') == 'error':
+                failure_info = event.get('failure') if isinstance(event.get('failure'), dict) else {}
+                if (failure_info.get('category') == 'context_limit'
+                        or event.get('errorCode') == 'context_limit'
+                        or event.get('errorType') == 'ContextLengthError'):
+                    rejected = event.get('rejectedInputTokens')
+                    if type(rejected) is int and rejected > 0:
+                        public['rejectedInputTokens'] = rejected
+                    basis = event.get('promptCostBasis')
+                    if isinstance(basis, dict):
+                        bounded = {}
+                        inst = basis.get('instance')
+                        if isinstance(inst, str) and 0 < len(inst) <= 160:
+                            bounded['instance'] = inst
+                        win = basis.get('modelWindow')
+                        if type(win) is int and win > 0:
+                            bounded['modelWindow'] = win
+                        if bounded:
+                            public['promptCostBasis'] = bounded
         if event.get("phase") == "running" and event.get("incompleteHistoryDispatched") is True:
             public["incompleteHistoryDispatched"] = True
         from .tool_observations import metadata as tool_metadata
