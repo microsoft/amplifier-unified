@@ -499,3 +499,29 @@ def test_settings_catalog_parses_nested_client_schema(tmp_path, monkeypatch):
         assert sn.resolve_breadcrumb('sign-in-password') == 'Settings → Computers & connections → Devices & apps → Set a password'
     finally:
         sn._load_catalog.cache_clear()
+
+
+def test_ai_connections_is_first_top_level_settings_section(tmp_path, monkeypatch):
+    from amplifier_web import settings_navigation as sn
+
+    # Bundled client catalog promotes AI connections first, separate from Connected apps
+    sn._load_catalog.cache_clear()
+    client_catalog = sn.settings_catalog()
+    assert client_catalog['source'] == 'client'
+    assert client_catalog['entries'][0]['id'] == 'ai-connections'
+    assert client_catalog['entries'][0]['breadcrumbs'] == ['Settings', 'AI connections', 'AI connections']
+    smart_tools = next(row for row in client_catalog['entries'] if row['id'] == 'smart-tools')
+    assert smart_tools['breadcrumbs'] == ['Settings', 'Connected apps', 'Smart Tools']
+
+    # Fallback catalog stays aligned when no client catalog file exists
+    monkeypatch.setattr(sn, 'CATALOG_PATH', tmp_path / 'missing-settings-catalog.json')
+    sn._load_catalog.cache_clear()
+    try:
+        fallback = sn.settings_catalog()
+        assert fallback['source'] == 'fallback'
+        assert fallback['entries'][0]['id'] == 'ai-connections'
+        assert fallback['entries'][0]['breadcrumbs'] == ['Settings', 'AI connections', 'AI connections']
+        fb_tools = next(row for row in fallback['entries'] if row['id'] == 'smart-tools')
+        assert fb_tools['breadcrumbs'] == ['Settings', 'Connected apps', 'Smart Tools']
+    finally:
+        sn._load_catalog.cache_clear()

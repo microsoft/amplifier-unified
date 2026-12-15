@@ -10,10 +10,10 @@ CATALOG_PATH = Path(__file__).parent / 'static' / 'settings-catalog.json'
 # Source-only/older client builds have no generated catalog. Keep a small usable
 # fallback, never an always-injected prompt. The shipped client owns its labels.
 _FALLBACK_PAGES = {
+    'ai-connections': ('AI connections', 'AI connections'),
     'chat-input': ('General', 'Chat & input'),
     'workspaces': ('General', 'Workspaces'),
-    'ai-connections': ('AI & connected apps', 'AI connections'),
-    'smart-tools': ('AI & connected apps', 'Smart Tools'),
+    'smart-tools': ('Connected apps', 'Smart Tools'),
     'appearance': ('Appearance & notifications', 'Appearance'),
     'notifications': ('Appearance & notifications', 'Notifications'),
     'privacy': ('Privacy & data', 'Privacy & files'),
