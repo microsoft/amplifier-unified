@@ -1184,4 +1184,3 @@ def test_doctor_warns_advisory_when_stale_uv_tool_coexists_with_packaged_posix(t
     monkeypatch.setattr(consumer_updates, "running_runtime", lambda home=None: None)
     assert health._stale_uv_tool_check(tmp_path) is None
 
-

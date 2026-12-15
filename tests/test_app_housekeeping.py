@@ -451,4 +451,3 @@ def test_prune_legacy_runtime_content_removes_inactive_and_fails_closed(tmp_path
     assert result['reclaimedBytes'] > 0
     assert not (tmp_path / 'sessions' / 'idle-session' / 'runtime-content').exists()
     assert active_content.exists()
-

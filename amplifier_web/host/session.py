@@ -838,10 +838,16 @@ def _safe_behavior_label(reference):
     """Strip credentials/query from a behavior reference for safe logs and reports."""
     if not isinstance(reference, str) or not reference.strip():
         return "behavior"
-    if reference.startswith(("git+https://", "git+http://", "https://", "http://")):
-        prefix = "git+" if reference.startswith("git+") else ""
+    if "://" in reference:
+        scheme, _, rest = reference.partition("://")
+        prefix = ""
+        if "+" in scheme:
+            head, _, tail = scheme.partition("+")
+            prefix, inner = head + "+", tail + "://" + rest
+        else:
+            inner = reference
         try:
-            parts = urlsplit(reference.removeprefix(prefix))
+            parts = urlsplit(inner)
             cleaned = urlunsplit((parts.scheme, parts.hostname or "", parts.path, "", parts.fragment))
             return prefix + cleaned
         except ValueError:
@@ -936,8 +942,13 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
         optional_load_errors = (
             BundleNotFoundError, BundleLoadError, BundleValidationError,
             BundleDependencyError, SourceResolutionDenied, subprocess.SubprocessError,
-            OSError, ValueError, yaml.YAMLError,
+            TimeoutError, OSError, ValueError, yaml.YAMLError,
         )
+        try:
+            from amplifier_foundation.sources.git import GitCloneTimeoutError
+            optional_load_errors = (*optional_load_errors, GitCloneTimeoutError)
+        except ImportError:
+            pass
         for behavior in config.app_bundles:
             canonical = default_behavior_uri(behavior)
             is_default = canonical in DEFAULT_BEHAVIORS

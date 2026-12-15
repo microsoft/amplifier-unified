@@ -47,8 +47,7 @@ def _stale_uv_tool_check(home):
         'warning': True,
         'message': (
             'An older uv tool copy of amplifier-unified is still installed alongside this packaged installation. '
-            'Confirm the packaged launcher is active (amplifier-unified service status), then run '
-            '`uv tool uninstall amplifier-unified` and verify your launcher.'
+            'Run `uv tool uninstall amplifier-unified` to remove the stale copy and verify your packaged launcher still works.'
         ),
         'detail': str(candidate),
     }
