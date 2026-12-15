@@ -130,6 +130,13 @@ submission/authority boundaries. Small common option sets can be visible;
 disclosure should reduce overload, not hide required actions. Compare complete
 keyboard and pointer journeys, not click count alone.
 
+Keep a feature's secondary controls in a labeled group near the feature when
+that context helps someone choose. Do not nest a second disclosure just to
+repeat an existing grouping. A shared setting has one editor; entry points
+from related surfaces lead to that editor rather than duplicating it. Check at
+the lowest detail level that an error and its recovery action remain visible
+without opening a technical disclosure.
+
 Merely opening or navigating Settings does not change preferences.
 Leaving Appearance or closing Settings ends its temporary library preview
 without discarding a retained editor draft. Ordinary choices apply directly without
@@ -163,6 +170,24 @@ details stay in their own controls.
 subtree locking, opacity or pointer blocking. Components own precise native
 input locking and long-operation lifetimes. Shared request suppression retains
 keyboard focus; backend idempotency remains a separate boundary.
+
+### Focus after navigation
+
+Apply [CX1](../../contracts/client-experience.v1.md#the-promises) in the web
+shell. When keyboard navigation removes or disables its trigger, move focus to
+a destination heading or another stable, named target—not `document.body`. A
+heading may take programmatic focus without becoming an extra Tab stop, and
+subsequent Tab and Shift+Tab must follow the new context while staying inside
+an open modal. Reveal the destination in the actual scrolling region and keep
+the focus indicator visible around sticky content and clipping ancestors. The
+component owns the handoff; appearances must not hide the indicator or change
+focus order. Do not wait for an asynchronous result to restore focus after the
+person has already moved on.
+
+Verify the destination and subsequent Tab/Shift+Tab with native keyboard input
+in the actual Settings or dialog scroll region across narrow and wide layouts
+and both color schemes for affected appearances. A successful center hit or
+viewport fit does not prove that an ancestor leaves the focus outline visible.
 
 ## Visual rules
 
