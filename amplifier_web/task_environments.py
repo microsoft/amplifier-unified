@@ -89,6 +89,55 @@ def configuration(app):
     return None, status, f"Test environments have not been enabled. Connect a test machine in {resolve_breadcrumb('testing')}, or set up local testing on Linux."
 
 
+SANDBOX_CONFIG_FILE = 'sandbox-environment.json'
+
+
+def _read_private_config(target):
+    if os.name == 'nt':
+        from .test_origin_files import read
+        value = read(target, 16384)
+    else:
+        info = target.lstat()
+        if (not hasattr(os, 'getuid') or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 16384):
+            raise ValueError('The operator configuration must be a private regular file.')
+        value = json.loads(target.read_text())
+    if not isinstance(value, dict):
+        raise ValueError('The operator configuration must be an object.')
+    return value
+
+
+def sandbox_configuration(app):
+    """Return a ready Sandbox substrate config from primary or coexisting config."""
+    local, status, reason = local_configuration(app)
+    if local and local.get('backend') == 'sandbox':
+        return local, status, reason
+    target = app.data_dir / SANDBOX_CONFIG_FILE
+    if not target.exists():
+        return None, 'disabled', 'Sandbox guest environments have not been configured on this computer.'
+    try:
+        value = _read_private_config(target)
+        if value.get('enabled') is not True:
+            return None, 'disabled', 'Sandbox guest environments are disabled on this host.'
+        if value.get('backend') != 'sandbox':
+            raise ValueError('Coexisting Sandbox configuration must use the sandbox backend.')
+        return sandbox_provider.validate_configuration(app, value)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, 'unavailable', 'The Sandbox configuration needs setup or repair.'
+
+
+def _sandbox_profile_entry(config):
+    return {
+        'id': 'sandbox',
+        'label': config['sandbox']['name'],
+        'sourceCopied': False,
+        'location': config['sandbox']['location'],
+        **({'kind': 'windows-desktop', 'lifetime': 'disposable',
+            'operations': ['start', 'open', 'reconcile', 'remove']}
+           if config['sandbox'].get('kind') == 'windows-desktop' else {}),
+    }
+
+
 def _smart_tool_installations(app):
     manager = getattr(app, 'smart_tools', None)
     if manager is not None:
@@ -1577,6 +1626,15 @@ async def dispatch(app, action, args, origin, caller, authority):
         raise AppError('Choose this conversation’s current workspace.', 403)
     captured = tuple(source.get(key) for key in ('workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision'))
     config, availability, reason = configuration(app)
+    sandbox_config, sandbox_availability, sandbox_reason = sandbox_configuration(app)
+    use_coexisting_sandbox = (
+        action.endswith('.start')
+        and args.get('profileId') == 'sandbox'
+        and sandbox_config is not None
+        and (config is None or config.get('backend') != 'sandbox')
+    )
+    if use_coexisting_sandbox:
+        config, availability, reason = sandbox_config, sandbox_availability, sandbox_reason
     historical = action.rsplit('.', 1)[-1] in {'execute', 'stop', 'remove', 'finishCleanup', 'reconcile', 'exportArtifacts'}
     row = None
     def guard():
@@ -1599,7 +1657,7 @@ async def dispatch(app, action, args, origin, caller, authority):
             if blocked := app.assignments.blocked(current):
                 raise AppError(blocked, 409)
         app.configuration_authority.check(authority)
-        current_config, _, _ = configuration(app)
+        current_config, _, _ = sandbox_configuration(app) if use_coexisting_sandbox else configuration(app)
         if historical and row is not None:
             current_config = resolve_configuration(app, row, current_config)
         if current_config != config:
@@ -1640,14 +1698,28 @@ async def dispatch(app, action, args, origin, caller, authority):
             setup_state = await setup.read(app)
             if captured != tuple(app._session(sid, hydrate=False).get(key) for key in ('workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision')):
                 raise AppError('The task moved; refresh its environments.', 409)
-            return {'accepted': True, 'result': {'capability': {'status': availability, 'reason': reason,
-                'profiles': ([{'id': 'sandbox', 'label': config['sandbox']['name'], 'sourceCopied': False,
-                              'location': config['sandbox']['location'],
-                              **({'kind': 'windows-desktop', 'lifetime': 'disposable',
-                                  'operations': ['start', 'open', 'reconcile', 'remove']}
-                                 if config['sandbox'].get('kind') == 'windows-desktop' else {})}]
-                             if config and config.get('backend') == 'sandbox'
-                             else execution_settings.snapshot(app)['effectiveProfiles']),
+            if config and config.get('backend') == 'sandbox':
+                available_profiles = [_sandbox_profile_entry(config)]
+            else:
+                available_profiles = list(execution_settings.snapshot(app)['effectiveProfiles'])
+                if sandbox_config is not None:
+                    available_profiles.append(_sandbox_profile_entry(sandbox_config))
+            effective_status = availability
+            effective_reason = reason
+            if config is None and sandbox_config is not None:
+                effective_status = sandbox_availability
+                effective_reason = sandbox_reason
+                available_profiles = [_sandbox_profile_entry(sandbox_config)]
+            return {'accepted': True, 'result': {'capability': {'status': effective_status, 'reason': effective_reason,
+                'profiles': available_profiles,
+                'substrates': {
+                    'container': {'status': availability, 'backend': config.get('backend', 'docker')}
+                    if config and config.get('backend') != 'sandbox'
+                    else {'status': 'disabled', 'backend': None},
+                    'sandbox': {'status': sandbox_availability, 'backend': 'sandbox'}
+                    if sandbox_config
+                    else {'status': sandbox_availability, 'backend': None},
+                },
                 'source': source.get('workingDirectory') or source['workspace'],
                 'maxEnvironmentsPerChat': execution_settings.concurrency(app)['maxEnvironmentsPerChat'], 'ownedEnvironments': owned},
                 'items': items, 'offset': offset, 'nextOffset': offset+limit if offset+limit<count else None,
