@@ -755,16 +755,16 @@ read it. The username is not a secret. It is saved as `sign_in_username` in
 at the next sign-in. Linux and macOS still use the host account and PAM.
 
 1. On the PC, open Amplifier.
-2. Open Settings, then **Advanced**, then **Performance & runtime**, then
-   **Install app**.
-3. Select the link **Devices & apps**. It opens a new page.
-4. Select **Set a password**.
-5. Choose the username. Type a password of at least 12 characters, two times. Select
+2. Open Settings, then **Computers & connections**, then **Sign-in from other
+   devices**.
+3. Select **Set or change the password** (which opens the **Devices & apps**
+   password page).
+4. Choose the username. Type a password of at least 12 characters, two times. Select
    **Set password**.
-6. On the other device, open `https://<pc>.<tailnet>.ts.net:<port>`. Type the
+5. On the other device, open `https://<pc>.<tailnet>.ts.net:<port>`. Type the
    username and password. Select **Sign in**. The local address has the same form.
 
-A shorter way in place of steps 2 to 4: in the browser on the PC that shows
+A shorter way in place of steps 2 and 3: in the browser on the PC that shows
 Amplifier, open the address of that window with `/connect/sign-in` after the
 port, for example `https://127.0.0.1:<port>/connect/sign-in`. If the window
 has no address bar, open the same browser and type the address there.
@@ -1050,9 +1050,9 @@ calls behind it are measured on a private test list of certificates).
   [design](design/native-windows-installation.md#remote-browser-sign-in-on-a-windows-host).
 - The key command has no Start-menu entry and no button in the app. It needs
   a terminal. The password needs none.
-- The way to the password page goes through the Settings section
-  **Advanced**, its group **Performance & runtime**, the page **Install app**
-  and the link **Devices & apps**. Settings has no entry of its own for it.
+- The way to the password page goes through Settings → **Computers &
+  connections** → **Sign-in from other devices** → **Set or change the
+  password** (opening the host's `/connect/sign-in` page).
 - A sign-in lasts seven days (`session_ttl_seconds`). After that, the device
   signs in again with the password or the key.
 - The password was not tried with a password manager or on a phone. The
