@@ -176,12 +176,12 @@ def load_manifest(folder, *, expected_sha256=None, target=None, check_cancelled=
     return value, wanted
 
 
-def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelled=None):
+def validate_bundle(folder, *, expected_sha256=None, target=None, check_cancelled=None, verify_digests=True):
     """Check the full inventory, platform, interpreter and supplied release hash."""
     folder = Path(folder).absolute()
     value, wanted = load_manifest(folder, expected_sha256=expected_sha256, target=target,
                                   check_cancelled=check_cancelled)
-    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled)
+    seen = _verify_members(folder, wanted, check_cancelled=check_cancelled, verify_digests=verify_digests)
     if seen != wanted.keys():
         raise _bundle_error("Bundle is missing release files", "bundle-missing-file")
     return value
@@ -208,15 +208,23 @@ def _members(folder, wanted):
             yield relative, folder / relative, entry
 
 
-def _verify_member(path, entry, *, check_cancelled=None):
+def _verify_member(path, entry, *, check_cancelled=None, verify_digests=True):
     info = _regular(path)
-    if info.st_size != entry["size"] or _digest(path, check_cancelled=check_cancelled) != entry["sha256"]:
+    if info.st_size != entry["size"] or (verify_digests and _digest(path, check_cancelled=check_cancelled) != entry["sha256"]):
         raise _bundle_error("Bundle file differs from its release inventory", "bundle-file-modified")
     if os.name != "nt" and stat.S_IMODE(info.st_mode) != entry["mode"]:
         raise _bundle_error("Bundle file mode differs from its release inventory", "bundle-file-modified")
 
 
-def _verify_members(folder, wanted, *, check_cancelled=None):
+def _verify_members(folder, wanted, *, check_cancelled=None, verify_digests=True):
+    if not verify_digests:
+        seen = set()
+        for relative, path, entry in _members(folder, wanted):
+            if check_cancelled is not None:
+                check_cancelled()
+            _verify_member(path, entry, check_cancelled=check_cancelled, verify_digests=False)
+            seen.add(relative)
+        return seen
     seen, pending = set(), deque()
 
     def settle_first():

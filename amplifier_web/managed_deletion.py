@@ -515,6 +515,17 @@ def _cleanup_db(db, plan):
         for identity, value in db.execute('SELECT id,'+column+' FROM '+table).fetchall():
             if _mentions(json.loads(value), ids | set(plan['artifactIds'])):
                 db.execute('UPDATE '+table+' SET '+column+'=? WHERE id=?', (_json({'deleted': True}), identity))
+    # Prune auxiliary per-session caches/records (never touching managed_deletions tombstones).
+    marks = ','.join('?' * len(ids))
+    id_list = list(ids)
+    for table, column in (('suggestion_cache', 'session_id'), ('automatic_naming_attempts', 'id')):
+        if table in tables and id_list:
+            db.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', id_list)
+    if 'new_chat_handoffs' in tables and id_list:
+        db.execute(
+            f"DELETE FROM new_chat_handoffs WHERE status IN ('delivered','failed','cancelled','completed') AND source IN ({marks})",
+            id_list,
+        )
 
 
 def _cleanup_aux(home, plan):
@@ -558,6 +569,32 @@ def _cleanup_aux(home, plan):
             for path, in db.execute('SELECT path FROM captures').fetchall():
                 if any(Path(path).is_relative_to(item['path']) for item in plan['paths']):
                     db.execute('DELETE FROM captures WHERE path=?', (path,))
+    _cleanup_session_dirs(home, plan)
+
+
+def _cleanup_session_dirs(home, plan):
+    """Best-effort removal of per-session runtime reports, owned resource dirs, and empty CLI state."""
+    from .session_files import validate_id
+    all_ids = set(plan.get('ids', ())) | set(plan.get('nativeIds', ()))
+    reports_root = (Path(home) / 'runtime-reports').resolve()
+    owned_root = (Path(home) / 'workspace-resources' / 'owned').resolve()
+    for identity in all_ids:
+        try:
+            validate_id(identity)
+        except ValueError:
+            continue
+        report_dir = Path(home) / 'runtime-reports' / identity
+        if report_dir.exists() and not report_dir.is_symlink() and report_dir.resolve().parent == reports_root:
+            shutil.rmtree(report_dir, ignore_errors=True)
+        owned_dir = Path(home) / 'workspace-resources' / 'owned' / hashlib.sha256(identity.encode()).hexdigest()
+        if owned_dir.exists() and not owned_dir.is_symlink() and owned_dir.resolve().parent == owned_root:
+            shutil.rmtree(owned_dir, ignore_errors=True)
+        cli_state = Path.home() / '.local' / 'state' / 'amplifier' / 'sessions' / identity
+        if cli_state.is_dir() and not cli_state.is_symlink():
+            try:
+                cli_state.rmdir()
+            except OSError:
+                pass
 
 
 def _release_all(held, *, cause=None):

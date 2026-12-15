@@ -149,6 +149,10 @@ class Diagnostics:
         """Never delete/replace an unreadable capture database; retry after repair."""
         self.directory.mkdir(parents=True,exist_ok=True,mode=0o700)
         with self._db() as db:
+            # Enable incremental auto_vacuum on newly created databases so
+            # PRAGMA incremental_vacuum(100) actually reclaims freed pages.
+            if db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0:
+                db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.executescript('''
               PRAGMA journal_mode=WAL;
               CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);

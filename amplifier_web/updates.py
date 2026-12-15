@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Mapping
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import uuid
 from .host.config import write_private
+
+LOG = logging.getLogger(__name__)
 
 DEFAULT_CHECK_INTERVAL_HOURS = 4
 CHECK_INTERVAL_HOURS = (1, 4, 8, 24)
@@ -1760,9 +1763,24 @@ class UpdateManager:
             pass  # A later pass tries again. It never defers the maintenance below.
         try:
             from .application_retention import reclaim
-            await reclaim(self)
-        except Exception:
-            pass  # Unreadable ownership or live references retain application files.
+            # Drain multiple obsolete application batches within a bounded idle
+            # slice so accumulated upgrades clear promptly without stalling turns.
+            drain_deadline = time.monotonic() + 20.0
+            for _ in range(16):
+                step = await reclaim(self)
+                if not isinstance(step, dict) or step.get('deferred') or not step.get('removed'):
+                    break
+                if self.closed or self.awaiting_restart() or time.monotonic() >= drain_deadline:
+                    break
+                await asyncio.sleep(0.05)
+        except Exception as exc:
+            LOG.warning('Application retention deferred: %s', exc)
+        try:
+            if not self.closed and not self.awaiting_restart() and getattr(self.service, 'data_dir', None) is not None:
+                from . import app_housekeeping
+                await app_housekeeping.run(self.service, budget_seconds=4.0)
+        except Exception as exc:
+            LOG.warning('App housekeeping deferred: %s', exc)
         try:
             # Tool result retention is its own existing promise, independent of
             # whether unused-code cleanup is enabled in Settings.
