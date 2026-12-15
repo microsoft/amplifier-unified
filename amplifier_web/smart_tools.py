@@ -197,6 +197,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         from .mcp_account import Accounts
         self.accounts = Accounts(self)
         self.connection_locks = {}
+        self._ensure_locks = {}
         self.install_lock = asyncio.Lock()
         self.batch_lock = asyncio.Lock()
         self.closed = False
@@ -866,7 +867,21 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             return str(exe)
         return str(candidate)
 
-    def find_active_installation(self, repository, *, path=".", extras=()):
+    @staticmethod
+    def _matches_ref(row, ref):
+        if ref is None:
+            return True
+        wanted = str(ref).strip()
+        if not wanted:
+            return True
+        if row.get("ref") == wanted:
+            return True
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", wanted):
+            commit = str(row.get("commit") or "").lower()
+            return bool(commit) and commit.startswith(wanted.lower())
+        return False
+
+    def find_active_installation(self, repository, *, path=".", extras=(), ref=None):
         canonical = _canonical_repository(repository)
         rel_path = _relative(path)
         wanted_extras = sorted(extras or ())
@@ -876,6 +891,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             if _canonical_repository(row.get("repository")) != canonical or (row.get("path") or ".") != rel_path:
                 continue
             if sorted(row.get("extras") or ()) != wanted_extras:
+                continue
+            if not self._matches_ref(row, ref):
                 continue
             python_path = row.get("python")
             if python_path and Path(python_path).is_file():
@@ -889,7 +906,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         """Return an active installation for a platform/catalog/git tool, installing once if absent."""
         tool_name = (args.get("tool") or "").strip()
         repository = (args.get("repository") or "").strip()
-        ref = args.get("ref")
+        explicit_ref = (args.get("ref") or "").strip() or None
+        ref = explicit_ref
         path = args.get("path")
         extras = args.get("extras", [])
         if not isinstance(extras, list) or len(extras) > 20 or any(not isinstance(extra, str) or not EXTRA_NAME.fullmatch(extra) for extra in extras):
@@ -915,24 +933,27 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             raise ValueError("Specify a Smart Tool name (tool) or repository URL.")
         repository = _repository(repository)
         rel_path = _relative(path)
-        existing = self.find_active_installation(repository, path=rel_path, extras=extras)
-        if existing is not None:
+        lock_key = (_canonical_repository(repository), rel_path, tuple(sorted(extras)))
+        ensure_lock = self._ensure_locks.setdefault(lock_key, asyncio.Lock())
+        async with ensure_lock:
+            existing = self.find_active_installation(repository, path=rel_path, extras=extras, ref=explicit_ref)
+            if existing is not None:
+                return {
+                    "installation": copy.deepcopy(existing),
+                    "alreadyInstalled": True,
+                    "binDir": existing.get("binDir"),
+                    "cliPath": self._cli_path(existing),
+                }
+            install_args = {"repository": repository, "path": rel_path, "extras": extras}
+            if ref:
+                install_args["ref"] = ref
+            installed = await self.install(install_args)
             return {
-                "installation": copy.deepcopy(existing),
-                "alreadyInstalled": True,
-                "binDir": existing.get("binDir"),
-                "cliPath": self._cli_path(existing),
+                "installation": copy.deepcopy(installed),
+                "alreadyInstalled": False,
+                "binDir": installed.get("binDir"),
+                "cliPath": self._cli_path(installed),
             }
-        install_args = {"repository": repository, "path": rel_path, "extras": extras}
-        if ref:
-            install_args["ref"] = ref
-        installed = await self.install(install_args)
-        return {
-            "installation": copy.deepcopy(installed),
-            "alreadyInstalled": False,
-            "binDir": installed.get("binDir"),
-            "cliPath": self._cli_path(installed),
-        }
 
     def _runner_installation_ids(self):
         runner_ids = set()
