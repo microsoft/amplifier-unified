@@ -38,6 +38,8 @@ async def test_mounted_full_headless_handoff(mounted, tmp_path, monkeypatch, kin
         destination = h.app._session(result['targetSessionId'])
         assert h.app.access_mode.full(destination)
         assert not destination.get('collaboration') and not destination.get('assignmentId')
+        from amplifier_web.session_navigation import is_agent_created
+        assert result['intent'] == 'autonomous' and is_agent_created(destination) is True
         message = next(row for row in destination['messages'] if row.get('inputId') == result['inputId'])
         assert message['inputOrigin'] == 'agent'
         assert message['inputActor']['runtimeSessionId'] == actor
@@ -45,6 +47,12 @@ async def test_mounted_full_headless_handoff(mounted, tmp_path, monkeypatch, kin
 
     async def execute(self, prompt, context, providers, tools, hooks, coordinator):
         actor = coordinator.session_id
+        if kind == 'finite' and actor == 'child':
+            rejected = await dispatch(tools['app_control'], 'session.handoff.start', {
+                'requestId': 'child-user-directed-reject', 'sessionId': h.source['id'],
+                'workspace': str(target), 'title': 'Child claim', 'text': 'Should be rejected.',
+                'bundle': 'anchors', 'intent': 'user_directed'}, 'child-user-directed-reject')
+            assert not rejected.success and 'admitted human request' in str(rejected.error)
         await create(tools['app_control'], actor)
         if kind == 'nested' and actor == 'child':
             h.worker.runtime.generation['input_ids'].append('later-root-input')

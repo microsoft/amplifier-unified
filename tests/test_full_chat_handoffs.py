@@ -461,3 +461,442 @@ async def test_full_handoff_schedule_keeps_original_lineage_at_final_admission(h
             assert 'Full schedule authority changed' in admissions[0]['reason']
             assert run['detail'] == admissions[0]['reason']
     assert app.schedules.store.get(target['id'], record['id'])['authorization']['authority'] == authority
+
+
+async def test_handoff_visibility_modes_and_privacy_boundaries(handoff):
+    from amplifier_web.chat_navigation import snapshot as nav_snapshot
+    from amplifier_web.history_directory_query import chats as directory_chats
+    from amplifier_web.session_navigation import is_agent_created
+    from test_live_clients import command
+
+    app, _, source, _, args = handoff
+    # 0. Whitespace-only requestId rejected on both start and propose with no journal/session effects;
+    #    system rejected in Ask mode even with root binding (403)
+    before_sessions = len(app.state['sessions'])
+    with pytest.raises(AppError, match='non-empty request ID'):
+        await start(app, source, {**args, 'requestId': '   '})
+    with pytest.raises(AppError, match='non-empty request ID'):
+        await propose(app, source, {**args, 'requestId': '   '})
+    assert app.handoffs.load('   ') is None and len(app.state['sessions']) == before_sessions
+    from amplifier_web.collaboration import BINDING, PRINCIPAL
+    tp = PRINCIPAL.set(source)
+    tb = BINDING.set({'_runtimeSessionId': source, '_generationId': app._session(source)['collaborationGeneration']['id'],
+                      '_inputBindings': [{'inputId': 'user-request'}]})
+    try:
+        with pytest.raises(AppError, match='System handoffs require Full access') as exc_info:
+            await app.dispatch('session.handoff.start', {**args, 'requestId': 'sys-ask-reject'},
+                               origin='system', caller_session_id=source)
+        assert exc_info.value.status == 403
+    finally:
+        BINDING.reset(tb); PRINCIPAL.reset(tp)
+
+    # 1. Ask-mode agent direct start -> user_directed (visible), rejects autonomous
+    with pytest.raises(AppError, match='Ask mode does not authorize autonomous'):
+        await start(app, source, {**args, 'requestId': 'ask-auto-reject', 'intent': 'autonomous'})
+    ask_row = await start(app, source, {**args, 'requestId': 'ask-direct-1'})
+    ask_res = await finish(app, ask_row)
+    assert ask_res['status'] == 'accepted' and ask_res['mode'] == 'direct' and ask_res['intent'] == 'user_directed'
+    ask_target = app._session(ask_res['targetSessionId'])
+    assert not ask_target.get('handoffOrigin')
+    assert ask_target['handoffProvenance'] == {
+        'sessionId': source, 'requestId': 'ask-direct-1', 'createCommandId': ask_res['createCommandId'],
+        'mode': 'direct', 'origin': 'agent', 'intent': 'user_directed'}
+    assert is_agent_created(ask_target) is False
+
+    # 2. Propose + human confirm (review) -> completes without KeyError, user_directed (visible)
+    with pytest.raises(AppError):
+        await propose(app, source, {**args, 'requestId': 'bad-propose', 'intent': 'autonomous'})
+    prop_row = await propose(app, source, {**args, 'requestId': 'review-1'})
+    assert prop_row['intent'] == 'user_directed'
+    confirmed = (await command(app, 'owner', 'session.handoff.confirm',
+                               {'requestId': 'review-1', 'reviewHash': prop_row['reviewHash']}))['result']
+    rev_res = await finish(app, confirmed)
+    assert rev_res['status'] == 'accepted' and rev_res['mode'] == 'review'
+    rev_target = app._session(rev_res['targetSessionId'])
+    assert not rev_target.get('handoffOrigin')
+    assert rev_target['handoffProvenance']['mode'] == 'review'
+    assert rev_target['handoffProvenance']['origin'] == 'ui'
+    assert rev_target['handoffProvenance']['intent'] == 'user_directed'
+    assert is_agent_created(rev_target) is False
+
+    # 3. Enable Full access on source
+    await save(app, app._session(source), mode='full')
+
+    # 3a. Full-mode UI start -> user_directed (visible), rejects autonomous
+    with pytest.raises(AppError, match='Human-initiated handoffs are user-directed'):
+        await command(app, 'owner', 'session.handoff.start', {**args, 'requestId': 'ui-auto-reject', 'intent': 'autonomous'})
+    ui_row = (await command(app, 'owner', 'session.handoff.start', {**args, 'requestId': 'full-ui-1'}))['result']
+    ui_res = await finish(app, ui_row)
+    assert ui_res['status'] == 'accepted' and ui_res['mode'] == 'full' and ui_res['intent'] == 'user_directed'
+    ui_target = app._session(ui_res['targetSessionId'])
+    assert ui_target['handoffOrigin'] == app.handoffs.lineage(ui_res)
+    assert ui_target['handoffProvenance']['origin'] == 'ui'
+    assert ui_target['handoffProvenance']['intent'] == 'user_directed'
+    assert is_agent_created(ui_target) is False
+
+    # 3b. Full-mode agent autonomous start (omitted intent defaults to autonomous -> hidden)
+    before_full = len(app.state['sessions'])
+    with pytest.raises(AppError, match='non-empty request ID'):
+        await start(app, source, {**args, 'requestId': '   '})
+    assert app.handoffs.load('   ') is None and len(app.state['sessions']) == before_full
+    auto_row = await start(app, source, {**args, 'requestId': 'full-auto-agent-1'})
+    auto_res = await finish(app, auto_row)
+    assert auto_res['status'] == 'accepted' and auto_res['mode'] == 'full' and auto_res['intent'] == 'autonomous'
+    auto_target = app._session(auto_res['targetSessionId'])
+    assert auto_target['handoffOrigin'] == app.handoffs.lineage(auto_res)
+    assert auto_target['handoffProvenance'] == {
+        'sessionId': source, 'requestId': 'full-auto-agent-1', 'createCommandId': auto_res['createCommandId'],
+        'mode': 'full', 'origin': 'agent', 'intent': 'autonomous'}
+    assert is_agent_created(auto_target) is True
+    assert app.access_mode.snapshot(auto_target)['mode'] == 'full'
+    assert app.access_mode.snapshot(auto_target)['source'] == 'inherited'
+
+    # 3c. Full-mode system start -> autonomous (hidden), rejects user_directed
+    with pytest.raises(AppError, match='System handoffs cannot be marked user-directed'):
+        await app.dispatch('session.handoff.start', {**args, 'requestId': 'sys-ud-reject', 'intent': 'user_directed'},
+                           origin='system', caller_session_id=source)
+    sys_row = (await app.dispatch('session.handoff.start', {**args, 'requestId': 'full-auto-sys-1'},
+                                  origin='system', caller_session_id=source))['result']
+    sys_res = await finish(app, sys_row)
+    assert sys_res['status'] == 'accepted' and sys_res['intent'] == 'autonomous'
+    sys_target = app._session(sys_res['targetSessionId'])
+    assert is_agent_created(sys_target) is True
+
+    # 4. Navigation parity (SQL directory vs in-memory) and browser privacy
+    await app.dispatch('workspace.add', {'path': args['workspace']})
+    app.state['view']['navChatScope'] = 'all'
+    app.state['view']['navShowAgentCreated'] = False
+    for page in (nav_snapshot(app.state, section='recent'), directory_chats(app.directory, app.state, section='recent')):
+        visible_ids = {item['id'] for item in page['items']}
+        assert {ask_target['id'], rev_target['id'], ui_target['id']} <= visible_ids
+        assert auto_target['id'] not in visible_ids and sys_target['id'] not in visible_ids
+        assert all('handoffProvenance' not in item for item in page['items'])
+    app.state['view']['navShowAgentCreated'] = True
+    for page in (nav_snapshot(app.state, section='recent'), directory_chats(app.directory, app.state, section='recent')):
+        visible_ids = {item['id'] for item in page['items']}
+        assert {auto_target['id'], sys_target['id']} <= visible_ids
+    detail = app.session_state(auto_target['id'])['sessions'][0]
+    assert 'handoffProvenance' not in detail
+    await app.dispatch('session.select', {'id': auto_target['id']})
+    browser = app.browser_state()
+    browser_by_id = {s['id']: s for s in browser.get('sessions', [])}
+    assert auto_target['id'] in browser_by_id
+    assert 'handoffProvenance' not in browser_by_id[auto_target['id']]
+
+
+async def test_full_user_directed_requires_current_root_human_input_and_preserves_immutability(handoff):
+    from amplifier_web.collaboration import BINDING, PRINCIPAL
+    from amplifier_web.session_navigation import is_agent_created
+
+    app, _, source, _, args = await headless(handoff)
+    source_row = app._session(source)
+    # Fixture puts a user message with inputId='user-request'; verify non-human input is rejected first.
+    source_row['messages'] = [{'id': 'm-peer', 'role': 'user', 'text': 'Peer prompt', 'inputId': 'peer-in', 'inputOrigin': 'peer'}]
+    source_row['collaborationGeneration'] = {'id': 'gen-peer', 'inputIds': ['peer-in'], 'interruptionRevision': 0, 'terminal': False}
+    token_p = PRINCIPAL.set(source)
+    token_b = BINDING.set({'_runtimeSessionId': source, '_generationId': 'gen-peer', '_inputBindings': [{'inputId': 'peer-in'}]})
+    try:
+        with pytest.raises(AppError, match='admitted human request'):
+            await app.dispatch('session.handoff.start', {**args, 'requestId': 'ud-peer-reject', 'intent': 'user_directed'},
+                               origin='agent', caller_session_id=source)
+    finally:
+        BINDING.reset(token_b); PRINCIPAL.reset(token_p)
+
+    # Agent-origin handoff input and scheduled input are also rejected
+    for idx, msg in enumerate([
+        {'id': 'm-agent', 'role': 'user', 'text': 'Handoff', 'inputId': 'in-a', 'inputOrigin': 'agent'},
+        {'id': 'm-sched', 'role': 'user', 'text': 'Scheduled', 'inputId': 'in-s', 'inputOrigin': 'ui', 'scheduledRunId': 'run-1'},
+    ]):
+        source_row['messages'] = [msg]
+        source_row['collaborationGeneration'] = {'id': f'gen-{idx}', 'inputIds': [msg['inputId']], 'interruptionRevision': 0, 'terminal': False}
+        tp = PRINCIPAL.set(source)
+        tb = BINDING.set({'_runtimeSessionId': source, '_generationId': f'gen-{idx}', '_inputBindings': [{'inputId': msg['inputId']}]})
+        try:
+            with pytest.raises(AppError, match='admitted human request'):
+                await app.dispatch('session.handoff.start', {**args, 'requestId': f'ud-nonhuman-{idx}', 'intent': 'user_directed'},
+                                   origin='agent', caller_session_id=source)
+        finally:
+            BINDING.reset(tb); PRINCIPAL.reset(tp)
+
+    # Descendant principal is rejected even when root has a real human message in Full mode
+    source_row['runtimeSessionId'] = 'native-root-alias'
+    await save(app, source_row, mode='full')
+    source_row['messages'] = [{'id': 'm-human', 'role': 'user', 'text': 'Start a new chat', 'inputId': 'human-in', 'inputOrigin': 'ui'}]
+    source_row['collaborationGeneration'] = {'id': 'gen-human', 'inputIds': ['human-in'], 'interruptionRevision': 0, 'terminal': False}
+    tp = PRINCIPAL.set('child-worker-id')
+    tb = BINDING.set({'_runtimeSessionId': 'child-worker-id', '_generationId': 'gen-human', '_inputBindings': [{'inputId': 'human-in'}]})
+    try:
+        with pytest.raises(AppError):
+            await app.dispatch('session.handoff.start', {**args, 'requestId': 'ud-child-reject', 'intent': 'user_directed'},
+                               origin='agent', caller_session_id=source)
+    finally:
+        BINDING.reset(tb); PRINCIPAL.reset(tp)
+
+    # Native-aliased root with genuine human input succeeds in Full mode
+    tp = PRINCIPAL.set('native-root-alias')
+    tb = BINDING.set({'_runtimeSessionId': 'native-root-alias', '_generationId': 'gen-human', '_inputBindings': [{'inputId': 'human-in'}]})
+    try:
+        ud_row = (await app.dispatch('session.handoff.start', {**args, 'requestId': 'ud-root-ok', 'intent': 'user_directed'},
+                                     origin='agent', caller_session_id=source))['result']
+    finally:
+        BINDING.reset(tb); PRINCIPAL.reset(tp)
+    assert ud_row['mode'] == 'full' and ud_row['intent'] == 'user_directed' and 'userDirectedSource' not in ud_row
+    saved_journal = app.handoffs.load('ud-root-ok')
+    assert saved_journal['userDirectedSource'] == {'sourceMessageId': 'm-human', 'sourceInputId': 'human-in'}
+    ud_res = await finish(app, ud_row)
+    assert ud_res['status'] == 'accepted'
+    ud_target = app._session(ud_res['targetSessionId'])
+    assert is_agent_created(ud_target) is False
+    assert ud_target['handoffProvenance']['intent'] == 'user_directed'
+    assert app.access_mode.snapshot(ud_target)['mode'] == 'full'
+
+    # Conflicting intent on same requestId is rejected; exact retry succeeds even after revocation + turn finish
+    source_row['collaborationGeneration']['terminal'] = True
+    await save(app, source_row, mode='ask')
+    with pytest.raises(AppError, match='different handoff'):
+        await app.dispatch('session.handoff.start', {**args, 'requestId': 'ud-root-ok', 'intent': 'autonomous'},
+                           origin='system', caller_session_id=source)
+    dup = (await app.dispatch('session.handoff.start', {**args, 'requestId': 'ud-root-ok', 'intent': 'user_directed'},
+                              origin='system', caller_session_id=source))
+    assert dup['duplicate'] is True and dup['result']['intent'] == 'user_directed'
+
+
+async def _seed_preupgrade_handoff_db(handoff):
+    from test_live_clients import command
+
+    app, _, source, peer, args = handoff
+    await app.dispatch('workspace.add', {'path': args['workspace']})
+    await save(app, app._session(source), mode='full')
+    auto_res = await finish(app, await start(app, source, {**args, 'requestId': 'legacy-auto'}))
+    sys_res = await finish(app, (await app.dispatch('session.handoff.start', {**args, 'requestId': 'legacy-sys'},
+                                                    origin='system', caller_session_id=source))['result'])
+    ui_res = await finish(app, (await command(app, 'owner', 'session.handoff.start',
+                                              {**args, 'requestId': 'legacy-ui'}))['result'])
+    int_res = await finish(app, await start(app, source, {**args, 'requestId': 'legacy-interrupted'}))
+    pending_rev = await propose(app, source, {**args, 'requestId': 'legacy-pending-review'})
+    await app.dispatch('session.create', {'title': 'Commissioned', 'select': False})
+    comm_target = next(s for s in app.state['sessions'] if s.get('title') == 'Commissioned')
+    comm_target['collaboration'] = {'creatorSessionId': source, 'requestId': 'comm-1'}
+    app._save(session_ids={comm_target['id']})
+
+    ids = {'auto': auto_res['targetSessionId'], 'sys': sys_res['targetSessionId'], 'ui': ui_res['targetSessionId'],
+           'int': int_res['targetSessionId'], 'peer': peer, 'comm': comm_target['id'], 'source': source}
+    # Select sys_id so restart exercises BOTH startup-warm admission (sys) AND dormant admission (auto/int)
+    await app.dispatch('session.select', {'id': ids['sys']})
+    for sid in (ids['auto'], ids['sys'], ids['ui'], ids['int']):
+        app._session(sid).pop('handoffProvenance', None)
+    app._save(session_ids={ids['auto'], ids['sys'], ids['ui'], ids['int']})
+    for req_id in ('legacy-auto', 'legacy-sys', 'legacy-ui', 'legacy-interrupted'):
+        jrow = app.handoffs.load(req_id)
+        jrow.pop('intent', None)
+        if req_id == 'legacy-interrupted':
+            jrow.update(status='unknown', creation='unknown', delivery='unknown')
+        app.db.execute('UPDATE new_chat_handoffs SET status=?, value=? WHERE id=?',
+                       (jrow['status'], json.dumps(jrow), req_id))
+    prow = app.handoffs.load('legacy-pending-review')
+    prow.pop('mode', None); prow.pop('intent', None)
+    app.db.execute('UPDATE new_chat_handoffs SET value=? WHERE id=?', (json.dumps(prow), 'legacy-pending-review'))
+    # Inject ambiguous duplicate full handoff targeting peer, plus single contradictory records (all must stay visible!)
+    extra_roots = {}
+    for label in ('bad-auth', 'not-started'):
+        await app.dispatch('session.create', {'title': f'Ordinary {label}', 'select': False})
+        extra_roots[label] = next(s['id'] for s in app.state['sessions'] if s.get('title') == f'Ordinary {label}')
+    ids.update(extra_roots)
+    for dup_i in (1, 2):
+        ambig = {'requestId': f'ambig-{dup_i}', 'sourceSessionId': source, 'targetSessionId': peer,
+                 'createCommandId': f'ambig-cmd-{dup_i}', 'mode': 'full',
+                 'authority': {'origin': 'agent', 'sessionId': source}, 'status': 'accepted'}
+        app.db.execute('INSERT INTO new_chat_handoffs VALUES(?,?,?,?,?,?)',
+                       (ambig['requestId'], 'conversation:' + source, source, 'accepted', 1.0, json.dumps(ambig)))
+    for req_id, payload in [
+        ('contra-auth', {'requestId': 'contra-auth', 'sourceSessionId': source, 'targetSessionId': extra_roots['bad-auth'],
+                         'createCommandId': 'c-auth', 'mode': 'full', 'creation': 'created',
+                         'authority': {'origin': 'agent', 'sessionId': peer}}),
+        ('contra-self', {'requestId': 'contra-self', 'sourceSessionId': source, 'targetSessionId': source,
+                         'createCommandId': 'c-self', 'mode': 'full', 'creation': 'created',
+                         'authority': {'origin': 'agent', 'sessionId': source}}),
+        ('contra-not-started', {'requestId': 'contra-not-started', 'sourceSessionId': source,
+                                'targetSessionId': extra_roots['not-started'],
+                                'createCommandId': 'c-ns', 'mode': 'full', 'creation': 'not_started',
+                                'authority': {'origin': 'agent', 'sessionId': source}}),
+    ]:
+        app.db.execute('INSERT INTO new_chat_handoffs VALUES(?,?,?,?,?,?)',
+                       (req_id, 'conversation:' + source, source, 'failed', 1.0, json.dumps(payload)))
+    app.db.execute('INSERT INTO new_chat_handoffs VALUES(?,?,?,?,?,?)',
+                   ('corrupt-non-object', 'conversation:other', 'other', 'unknown', 1.0, '[]'))
+    for sid in (ids['auto'], ids['sys'], ids['ui'], ids['int']):
+        app.db.execute(
+            "UPDATE history_local_rows SET agent_created=0, summary=json_remove(summary,'$.handoffProvenance') WHERE id=?",
+            (sid,))
+    app.db.execute('DELETE FROM navigation_fact_versions WHERE version=4')
+    app.db.commit()
+    return app, ids, pending_rev
+
+
+async def test_legacy_handoff_migration_hydration_observations_and_source_deletion(handoff, tmp_path, monkeypatch):
+    import sqlite3
+    import amplifier_web.history_directory as hd
+    from amplifier_web.history_directory_query import chats as directory_chats
+    from amplifier_web.service import AppService
+    from amplifier_web.session_navigation import is_agent_created
+    from test_live_clients import command
+    from test_new_chat_handoffs import HandoffRuntime
+
+    app, ids, pending_rev = await _seed_preupgrade_handoff_db(handoff)
+    access_before = {k: app.access_mode.snapshot(app._session(ids[k])) for k in ('auto', 'sys', 'ui', 'int', 'peer')}
+    await app.close()
+
+    # Re-reset directory rows & v4 marker on the closed pre-upgrade DB (shutdown save wrote agent_created=0 already)
+    db = sqlite3.connect(str(tmp_path / 'app' / 'app.sqlite3'))
+    try:
+        for sid in (ids['auto'], ids['sys'], ids['ui'], ids['int']):
+            db.execute(
+                "UPDATE history_local_rows SET agent_created=0, summary=json_remove(summary,'$.handoffProvenance') WHERE id=?",
+                (sid,))
+        db.execute('DELETE FROM navigation_fact_versions WHERE version=4')
+        db.commit()
+        obs_before = dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall())
+
+        # Mid-migration failure rolls back flags, revisions and marker atomically
+        real_apply = hd._apply_handoff_provenance
+        calls = [0]
+        def fail_second(conn, target_id, prov):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise RuntimeError('injected migration failure')
+            return real_apply(conn, target_id, prov)
+        with monkeypatch.context() as patch:
+            patch.setattr(hd, '_apply_handoff_provenance', fail_second)
+            with pytest.raises(RuntimeError, match='injected migration failure'):
+                hd.refresh_handoff_provenance(db)
+        assert not db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=4').fetchone()
+        assert dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall()) == obs_before
+        assert all(r[0] == 0 for r in db.execute(
+            'SELECT agent_created FROM history_local_rows WHERE id IN (?,?,?,?)',
+            (ids['auto'], ids['sys'], ids['ui'], ids['int'])).fetchall())
+
+        # Clean run with SQL trace: must never touch state_records or commands
+        reads = []
+        db.set_trace_callback(reads.append)
+        hd.refresh_handoff_provenance(db)
+        db.set_trace_callback(None)
+        db.commit()
+        assert not any('state_records' in sql or 'FROM commands' in sql for sql in reads)
+
+        flags = dict(db.execute(
+            'SELECT id, agent_created FROM history_local_rows WHERE id IN (?,?,?,?,?,?,?,?,?)',
+            (ids['auto'], ids['sys'], ids['ui'], ids['int'], ids['peer'], ids['comm'],
+             ids['source'], ids['bad-auth'], ids['not-started'])).fetchall())
+        assert flags == {
+            ids['auto']: 1, ids['sys']: 1, ids['ui']: 0, ids['int']: 1, ids['peer']: 0,
+            ids['comm']: 1, ids['source']: 0, ids['bad-auth']: 0, ids['not-started']: 0}
+        obs_after = dict(db.execute('SELECT collection, revision FROM history_observation_revisions').fetchall())
+        for collection in ('sessions', 'attention', 'navigation', 'root_navigation'):
+            assert obs_after[collection] > obs_before[collection], collection
+        obs_session = json.loads(db.execute(
+            'SELECT sessions FROM history_observation_rows WHERE id=?', (ids['auto'],)).fetchone()[0])[0]
+        assert obs_session['agentCreated'] is True
+
+        reads = []
+        db.set_trace_callback(reads.append)
+        hd.refresh_handoff_provenance(db)
+        db.set_trace_callback(None)
+        assert not any('history_local_rows' in sql or 'new_chat_handoffs' in sql for sql in reads)
+
+        # Also test real startup wiring on dormant int_id (reset v4 marker & int_id row so AppService startup migrates it)
+        # AND delete journal row for startup-resident selected sys_id (directly exercises _provenance_from_directory on startup!)
+        db.execute("UPDATE history_local_rows SET agent_created=0, summary=json_remove(summary,'$.handoffProvenance') WHERE id=?", (ids['int'],))
+        db.execute('DELETE FROM navigation_fact_versions WHERE version=4')
+        db.execute('DELETE FROM new_chat_handoffs WHERE id IN (?,?)', ('legacy-auto', 'legacy-sys'))
+        db.commit()
+    finally:
+        db.close()
+
+    # Direct unit checks on centralized provenance validation and safe directory JSON decoding
+    from amplifier_web.session_projection import _provenance_from_directory
+    assert NewChatHandoffs.provenance({
+        'sourceSessionId': ids['source'], 'requestId': 'r1', 'createCommandId': 'c1',
+        'targetSessionId': ids['source'], 'mode': 'full', 'creation': 'created',
+        'authority': {'origin': 'agent', 'sessionId': ids['source']}}) is None
+    assert NewChatHandoffs.provenance({
+        'sourceSessionId': ids['source'], 'requestId': 'r2', 'createCommandId': 'c2',
+        'targetSessionId': ids['auto'], 'mode': 'full', 'creation': 'not_started',
+        'authority': {'origin': 'agent', 'sessionId': ids['source']}}) is None
+    probe_db = sqlite3.connect(':memory:')
+    probe_db.execute('CREATE TABLE history_local_rows(id TEXT PRIMARY KEY, summary TEXT)')
+    probe_db.execute('INSERT INTO history_local_rows VALUES(?,?)', ('bad-json', '{not valid json'))
+    probe_db.execute('INSERT INTO history_local_rows VALUES(?,?)', ('double-encoded', json.dumps({
+        'handoffProvenance': json.dumps({'sessionId': 's', 'requestId': 'r', 'createCommandId': 'c',
+                                         'mode': 'full', 'origin': 'agent', 'intent': 'autonomous'})})))
+    assert _provenance_from_directory(probe_db, 'bad-json') is None
+    assert _provenance_from_directory(probe_db, 'double-encoded') is None
+    # Competing Full and non-Full records targeting the same session are rejected regardless of row order
+    probe_db.execute('CREATE TABLE new_chat_handoffs(id TEXT PRIMARY KEY, owner TEXT, source TEXT, status TEXT, updated REAL, value TEXT)')
+    for tid in ('t-direct-first', 't-full-first', 't-clean'):
+        probe_db.execute('INSERT INTO history_local_rows VALUES(?,?)', (tid, '{}'))
+    def _hrow(req_id, tid, mode):
+        return (req_id, 'conversation:s', 's', 'accepted', 1.0, json.dumps({
+            'requestId': req_id, 'sourceSessionId': 's', 'targetSessionId': tid, 'createCommandId': 'c-' + req_id,
+            'mode': mode, 'creation': 'created', **({'authority': {'origin': 'agent', 'sessionId': 's'}} if mode != 'review' else {})}))
+    for row_tuple in [
+        _hrow('a-direct', 't-direct-first', 'direct'), _hrow('b-full', 't-direct-first', 'full'),
+        _hrow('c-full', 't-full-first', 'full'), _hrow('d-review', 't-full-first', 'review'),
+        _hrow('e-full', 't-clean', 'full'),
+    ]:
+        probe_db.execute('INSERT INTO new_chat_handoffs VALUES(?,?,?,?,?,?)', row_tuple)
+    collected = hd._collect_full_handoff_provenance(probe_db)
+    assert set(collected) == {'t-clean'}
+    probe_db.close()
+
+    reopened = AppService(tmp_path / 'app', HandoffRuntime(), workspace=tmp_path)
+    try:
+        # Startup wiring automatically migrated dormant int_id and recorded v4 marker
+        assert reopened.db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=4').fetchone()
+        assert reopened.db.execute('SELECT agent_created FROM history_local_rows WHERE id=?', (ids['int'],)).fetchone()[0] == 1
+        # Startup-resident selected sys_id recovered provenance via _provenance_from_directory despite deleted journal row!
+        assert is_agent_created(reopened._session(ids['sys'])) is True
+        reopened._save(session_ids={ids['sys']})
+        assert reopened.db.execute('SELECT agent_created FROM history_local_rows WHERE id=?', (ids['sys'],)).fetchone()[0] == 1
+
+        await reopened.dispatch('session.select', {'id': ids['peer']})
+        reopened.state['view']['navChatScope'] = 'all'
+        reopened.state['view']['navShowAgentCreated'] = False
+        recent_ids = {item['id'] for item in directory_chats(reopened.directory, reopened.state, section='recent')['items']}
+        assert {ids['ui'], ids['peer'], ids['source'], ids['bad-auth'], ids['not-started']} <= recent_ids
+        assert ids['auto'] not in recent_ids and ids['sys'] not in recent_ids and ids['int'] not in recent_ids
+
+        # Dormant auto_id survives source-journal deletion on admission and re-save
+        admitted_auto = reopened._session(ids['auto'])
+        assert is_agent_created(admitted_auto) is True
+        assert admitted_auto['handoffProvenance']['intent'] == 'autonomous'
+        reopened._save(session_ids={ids['auto']})
+        assert reopened.db.execute('SELECT agent_created FROM history_local_rows WHERE id=?', (ids['auto'],)).fetchone()[0] == 1
+
+        # Contradictory ordinary roots stay visible even after admission and re-save
+        for key in ('bad-auth', 'not-started'):
+            admitted_ordinary = reopened._session(ids[key])
+            assert is_agent_created(admitted_ordinary) is False
+            reopened._save(session_ids={ids[key]})
+            assert reopened.db.execute('SELECT agent_created FROM history_local_rows WHERE id=?', (ids[key],)).fetchone()[0] == 0
+
+        # Journal-PK hydrate fallback: strip summary provenance for dormant int_id; hydrate recovers from new_chat_handoffs!
+        reopened.db.execute(
+            "UPDATE history_local_rows SET summary=json_remove(summary,'$.handoffProvenance') WHERE id=?",
+            (ids['int'],))
+        reopened.db.commit()
+        admitted_int = reopened._session(ids['int'])
+        assert is_agent_created(admitted_int) is True
+        assert admitted_int['handoffProvenance']['requestId'] == 'legacy-interrupted'
+
+        for key in ('ui', 'int', 'peer'):
+            assert reopened.access_mode.snapshot(reopened._session(ids[key])) == access_before[key]
+
+        reopened.clients.attach('owner')
+        await command(reopened, 'owner', 'session.select', {'id': ids['source']})
+        confirm_res = (await command(reopened, 'owner', 'session.handoff.confirm',
+                                     {'requestId': 'legacy-pending-review', 'reviewHash': pending_rev['reviewHash']}))['result']
+        finished_rev = await finish(reopened, confirm_res)
+        assert finished_rev['status'] == 'accepted'
+        assert is_agent_created(reopened._session(finished_rev['targetSessionId'])) is False
+    finally:
+        await reopened.close()

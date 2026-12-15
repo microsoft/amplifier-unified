@@ -30,21 +30,35 @@ UNRESOLVED_SQL = """NOT (
 MAX_REVIEW_REFERENCES = 64
 PUBLIC = {"requestId", "sourceSessionId", "workspace", "title", "text", "bundle",
           "selection", "reviewHash", "status", "revision", "targetSessionId",
-          "creation", "delivery", "message", "createdAt", "updatedAt", "inputId", "mode"}
+          "creation", "delivery", "message", "createdAt", "updatedAt", "inputId", "mode", "intent"}
 
 
 def definitions(schema, string):
     from .new_chat import SELECTION
     request = {"requestId": {**string(100), "minLength": 1}}
-    creation = schema({
+    base_creation = {
         **request, "sessionId": {**string(200), "minLength": 1},
         "workspace": {**string(4000), "minLength": 1},
         "title": {**string(200), "minLength": 1}, "text": {**string(16000), "minLength": 1},
         "bundle": string(2000), "selection": SELECTION, "clientId": string(100),
-    }, ["requestId", "sessionId", "workspace", "title", "text"])
+    }
+    required = ["requestId", "sessionId", "workspace", "title", "text"]
+    proposal_schema = schema(base_creation, required)
+    start_schema = schema({
+        **base_creation,
+        "intent": {
+            "enum": ["autonomous", "user_directed"],
+            "description": (
+                "Visibility classification only; never grants permission or alters access inheritance. "
+                "Defaults to autonomous in Full mode (hidden from Recent chats unless Show agent-created chats is enabled) "
+                "and user_directed in Ask mode or human UI starts. Pass user_directed in Full mode only from the root "
+                "conversation when backed by a current admitted human request."
+            ),
+        },
+    }, required)
     return {
-        PREFIX + "start": ("Start independent work in an existing target folder without a browser. This does not commission a worker or return its result to the source manager; use coordination.create for subordinate work in the inherited workspace. Ask requires an explicit user request through the current root; Full also supports assigned children and trusted systems. Uses destination configuration; only Full starts establish inherited source access, with explicit destination choices taking precedence. Keep requestId stable and inspect uncertain results without replaying. Review and navigation, not direct execution, require a client. Preserves selection and drafts.", creation),
-        PREFIX + "propose": ("Suggest an independent chat for compact human review when the user has not authorized starting it. No chat or work is created until the attached client confirms the exact target and brief. Confirmation does not commission a worker or establish a completion return to the source manager. For an explicit user request use session.handoff.start directly. Reuse requestId after lost acknowledgement; read uncertain results, never replay them.", creation),
+        PREFIX + "start": ("Start independent work in an existing target folder without a browser. This does not commission a worker or return its result to the source manager; use coordination.create for subordinate work in the inherited workspace. Ask requires an explicit user request through the current root; Full also supports assigned children and trusted systems. Uses destination configuration; only Full starts establish inherited source access, with explicit destination choices taking precedence. Full agent/system starts default to intent=autonomous (hidden in Recent chats by default); set intent=user_directed only from a current root backed by an admitted human request. Keep requestId stable and inspect uncertain results without replaying. Review and navigation, not direct execution, require a client. Preserves selection and drafts.", start_schema),
+        PREFIX + "propose": ("Suggest an independent chat for compact human review when the user has not authorized starting it. No chat or work is created until the attached client confirms the exact target and brief. Confirmation does not commission a worker or establish a completion return to the source manager. For an explicit user request use session.handoff.start directly. Reuse requestId after lost acknowledgement; read uncertain results, never replay them.", proposal_schema),
         PREFIX + "read": ("Read one retained handoff receipt without creating a chat, starting a runtime, navigating or replaying input. Accepted means the brief was accepted, not that its work completed or that its result will return to the source manager.", schema(request, ["requestId"])),
         PREFIX + "confirm": ("Human client only: confirm this exact reviewed independent-chat handoff. Creates once and submits its exact brief once through normal creation, permissions and input handlers. Preserves selection and drafts. An unknown outcome must be inspected, never automatically resubmitted.", schema({**request, "reviewHash": {**string(64), "minLength": 64}}, ["requestId", "reviewHash"])),
         PREFIX + "cancel": ("Human client only: cancel a pending handoff without creating or starting work. After creation use the target chat's ordinary Stop control.", schema(request, ["requestId"])),
@@ -349,6 +363,74 @@ class NewChatHandoffs:
         return {'sessionId': row['sourceSessionId'], 'requestId': row['requestId'],
                 'createCommandId': row['createCommandId']}
 
+    @staticmethod
+    def provenance(row):
+        """Bounded host-retained classification evidence for a handoff-created root."""
+        if not isinstance(row, dict):
+            return None
+        from .session_navigation import HANDOFF_INTENTS, HANDOFF_MODES, HANDOFF_ORIGINS, valid_token
+        session_id = row.get('sourceSessionId')
+        request_id = row.get('requestId')
+        command_id = row.get('createCommandId')
+        if not all(valid_token(v) for v in (session_id, request_id, command_id)):
+            return None
+        if row.get('targetSessionId') == session_id or row.get('creation') == 'not_started':
+            return None
+        mode = row.get('mode', 'review')
+        if not isinstance(mode, str) or mode not in HANDOFF_MODES:
+            return None
+        authority = row.get('authority')
+        if mode == 'review':
+            if authority is not None:
+                return None
+            origin = 'ui'
+        else:
+            if not isinstance(authority, dict) or authority.get('sessionId') != session_id:
+                return None
+            origin = authority.get('origin')
+            if not isinstance(origin, str) or origin not in HANDOFF_ORIGINS:
+                return None
+        intent = row.get('intent')
+        if intent is None:
+            intent = 'autonomous' if mode == 'full' and origin in {'agent', 'system'} else 'user_directed'
+        elif not isinstance(intent, str) or intent not in HANDOFF_INTENTS:
+            return None
+        return {'sessionId': session_id, 'requestId': request_id, 'createCommandId': command_id,
+                'mode': mode, 'origin': origin, 'intent': intent}
+
+    def resolve_intent(self, action, args, origin, source, mode, authority):
+        """Resolve visibility intent under the app lock; never grants authority."""
+        requested = args.get('intent')
+        if action == PREFIX + 'propose':
+            return 'user_directed', None
+        if origin in {'ui', 'user'}:
+            if requested == 'autonomous':
+                self.error('Human-initiated handoffs are user-directed.', 400)
+            return 'user_directed', None
+        if origin == 'system':
+            if mode != 'full':
+                self.error('System handoffs require Full access.', 403)
+            if requested == 'user_directed':
+                self.error('System handoffs cannot be marked user-directed.', 400)
+            return 'autonomous', None
+        if mode == 'direct':
+            if requested == 'autonomous':
+                self.error('Ask mode does not authorize autonomous handoffs; use session.handoff.propose for unrequested suggestions.', 403)
+            return 'user_directed', None
+        intent = requested or 'autonomous'
+        if intent == 'autonomous':
+            return 'autonomous', None
+        from .access_mode import execution_id
+        human = self.service.collaboration.current_human_input(source)
+        admitted_inputs = (authority or {}).get('inputIds') or []
+        if (not human or not authority
+                or authority.get('runtimeSessionId') != execution_id(source)
+                or human.get('generationId') != authority.get('generationId')
+                or human.get('sourceInputId') not in admitted_inputs):
+            self.error('User-directed handoffs in Full mode require a current root conversation with an admitted human request.', 403)
+        return 'user_directed', {'sourceMessageId': human['sourceMessageId'],
+                                 'sourceInputId': human['sourceInputId']}
+
     def input_guard(self, sid, input_id):
         """Recheck accepted direct work at native preparation/transport, without replay."""
         from .errors import AppError
@@ -436,15 +518,20 @@ class NewChatHandoffs:
                         self.error("Review or cancel pending handoffs and inspect uncertain outcomes before proposing another.")
                     if len(self.unfinished(owner)) >= MAX_REVIEW_REFERENCES:
                         self.error("There are too many unfinished handoffs in this client. Review pending requests and inspect uncertain outcomes before proposing more.")
+                if not args["requestId"].strip():
+                    self.error("Give this handoff a non-empty request ID.", 400)
                 if not args["text"].strip() or not args["title"].strip():
                     self.error("Give this handoff a title and initial brief.")
+                intent, user_directed_source = self.resolve_intent(action, args, origin, source, mode, authority)
                 try:
                     checked = self.target(args)
                 except (OSError, ValueError):
                     self.error("Choose an available target folder and configuration.")
                 row = {"requestId": args["requestId"], "sourceSessionId": args["sessionId"],
                        **({'authority': authority} if authority else {}),
-                       "owner": owner, "mode": mode, "proposalHash": fingerprint({key: value for key, value in args.items() if key != "clientId"}),
+                       "owner": owner, "mode": mode, "intent": intent,
+                       **({'userDirectedSource': user_directed_source} if user_directed_source else {}),
+                       "proposalHash": fingerprint({key: value for key, value in args.items() if key != "clientId"}),
                        "title": args["title"], "text": args["text"].strip(), **checked,
                        "status": "pending", "creation": "not_started", "delivery": "not_started",
                        "message": "Review the target folder, configuration and exact initial brief before creating this chat.",
@@ -453,7 +540,7 @@ class NewChatHandoffs:
                        "inputId": "handoff-input-" + uuid.uuid4().hex}
                 row["reviewHash"] = fingerprint({key: row[key] for key in (
                     "requestId", "owner", "sourceSessionId", "workspace", "title", "text", "bundle", "selection",
-                    "targetIdentity", "configurationHash", "targetSessionId", "createCommandId", "inputId", "mode")})
+                    "targetIdentity", "configurationHash", "targetSessionId", "createCommandId", "inputId", "mode", "intent")})
                 if mode in {"direct", "full"}:
                     self.start(row, None if authority else owner)
                 else:

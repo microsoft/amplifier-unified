@@ -3442,11 +3442,17 @@ class AppService:
                         session.get('workspace'), chat_files_identity(session))
                     if too_long:
                         raise ValueError(too_long + ' No chat was started.')
-                    handoff = self.handoffs.execution(action, args, origin, command_id, caller_session_id)
-                    if handoff is not None and handoff['mode'] == 'full':
+                    handoff_creation = self.handoffs.execution(
+                        action, args, origin, command_id, caller_session_id, including_review=True)
+                    handoff = handoff_creation if handoff_creation and handoff_creation.get('authority') else None
+                    if handoff is not None and handoff.get('mode') == 'full':
                         # Input attribution applies to every direct handoff;
                         # standing-access inheritance belongs only to Full.
                         session['handoffOrigin'] = self.handoffs.lineage(handoff)
+                    if handoff_creation is not None:
+                        provenance = self.handoffs.provenance(handoff_creation)
+                        if provenance is not None:
+                            session['handoffProvenance'] = provenance
                     if origin == 'scheduler' and args.get('inheritConfiguration', {}).get('scheduledRunId'):
                         source = self._session(args['inheritConfiguration']['sessionId'])
                         run = self.schedules.store.run(source['id'], args['inheritConfiguration']['scheduledRunId'])
