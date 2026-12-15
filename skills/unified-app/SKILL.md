@@ -20,7 +20,7 @@ Read only the companion needed for the next action, relative to this skill's pat
 | File access, dependencies, resource ownership or isolated checks | [testing.md](testing.md) |
 | Computer or browser access | [computer.md](computer.md) |
 | Output attachments, images, exports or publishing | [outputs.md](outputs.md) |
-| Interactive documents, diagrams, previews or Canvas | [canvas.md](canvas.md) |
+| Interactive documents, MCP Apps, diagrams, previews or Canvas | [canvas.md](canvas.md) |
 | Smart Tools or MCP Apps | [smart-tools.md](smart-tools.md) |
 
 For substantial coordination load `coordinate-work`; for shell implementation

@@ -232,3 +232,27 @@ def test_recurring_guidance_is_orientation_and_manual_stays_discoverable():
         assert marker in (skill / reference).read_text()
     assert 'unknown' in CANVAS_GUIDANCE and 'Stop' in CANVAS_GUIDANCE
     assert 'A missing skill is not a coordination failure' in CANVAS_GUIDANCE
+
+
+def test_canvas_mcp_app_guidance_and_skill_docs():
+    from amplifier_web.app_guidance import COMMON_GUIDANCE
+    from amplifier_web.builtin_behaviors import resource_root
+
+    assert 'kind:"mcp-app"' in COMMON_GUIDANCE
+    skill = resource_root() / 'skills/unified-app'
+    assert 'MCP Apps' in (skill / 'SKILL.md').read_text()
+    canvas_doc = (skill / 'canvas.md').read_text()
+    for marker in (
+        'kind:"mcp-app"',
+        '2026-01-26',
+        'ui/initialize',
+        'ui/notifications/initialized',
+        'ui/notifications/host-context-changed',
+        'ui/notifications/tool-input',
+        'ui/update-model-context',
+        '/canvas/mcp/context',
+    ):
+        assert marker in canvas_doc
+    smart_tools_doc = (skill / 'smart-tools.md').read_text()
+    assert 'canvas.show {kind:"mcp-app"' in smart_tools_doc
+
