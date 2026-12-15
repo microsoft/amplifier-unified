@@ -1464,3 +1464,67 @@ def test_warm_native_page_reads_only_selected_message_bodies(tmp_path, monkeypat
     assert older['offset'] == 280 and older['userOffset'] == 140
     assert [row['nativeIndex'] for row in older['messages']] == list(range(280, 290))
     assert len(calls) == 10
+
+
+async def test_selected_session_404_never_poisons_global_shared_history_error(app_factory, monkeypatch):
+    from amplifier_web.errors import AppError
+    app = app_factory()
+    app.subscribe()
+    await app.history.refresh(force=True)
+    assert app.state['sharedHistory']['error'] is None
+
+    async def missing_window(session_id, *, only_if_changed=False):
+        raise AppError('Session not found', 404)
+
+    monkeypatch.setattr(app.history.windows, '_load', missing_window)
+    await app.history.windows.load('vanished-session', only_if_changed=True)
+    assert 'vanished-session' not in app.history.windows.initial
+
+    async def boom_selected():
+        raise RuntimeError('Synthetic per-chat refresh fault')
+
+    monkeypatch.setattr(app.history, '_refresh_selected_history', boom_selected)
+    await app.history.refresh(force=True)
+    assert app.state['sharedHistory']['error'] is None
+
+
+async def test_transient_catalog_failure_retries_and_clears_error_and_loop_survives(app_factory, monkeypatch, caplog):
+    app = app_factory()
+    original_scan = app.history.index.scan_changes
+    attempts = {'count': 0}
+
+    def flaky_scan(**kwargs):
+        attempts['count'] += 1
+        if attempts['count'] == 1:
+            raise RuntimeError('Synthetic transient catalog failure')
+        return original_scan(**kwargs)
+
+    monkeypatch.setattr(app.history.index, 'scan_changes', flaky_scan)
+    # Catalog failure logs the exception and surfaces the error cleanly.
+    assert await app.history.refresh_catalog(force=False) is False
+    assert app.state['sharedHistory']['error'] is not None
+    assert app.history._consecutive_catalog_failures == 1
+    assert 'Failed to refresh shared chat history catalog' in caplog.text
+    # Next refresh recovers and clears sharedHistory.error automatically.
+    assert await app.history.refresh_catalog(force=False) is True
+    assert app.state['sharedHistory']['error'] is None
+    assert app.history._consecutive_catalog_failures == 0
+
+    # Background loop survives an unexpected exception in needs_scan instead of dying silently.
+    loop_calls = {'count': 0}
+
+    def flaky_needs_scan(known):
+        loop_calls['count'] += 1
+        if loop_calls['count'] == 1:
+            raise RuntimeError('Synthetic loop fault')
+        app.closed = True
+        return False
+
+    async def fast_sleep(_delay):
+        return None
+
+    monkeypatch.setattr(app.history.index, 'needs_scan', flaky_needs_scan)
+    monkeypatch.setattr('amplifier_web.automatic_history.asyncio.sleep', fast_sleep)
+    await app.history.loop()
+    assert loop_calls['count'] == 2
+    assert 'AutomaticHistory background loop failed' in caplog.text

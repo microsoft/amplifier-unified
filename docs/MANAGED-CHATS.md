@@ -28,33 +28,42 @@ True process isolation and a dedicated restricted-network policy are deferred. A
 
 ## Permanent deletion
 
-Only an explicitly managed top-level chat with a matching Unified allocation
-marker can be deleted. Workspace conversations retain Archive and Restore;
-`session.delete` no longer means hide/unregister. Independent forks and recovery
-copies have their own managed ownership and are deleted independently.
+Both managed top-level chats (with a matching Unified allocation marker) and
+workspace top-level conversations can be permanently deleted; `session.delete`
+no longer means hide/unregister. Deleting a managed chat removes its owned
+managed folder and history; deleting a workspace chat removes only that
+conversation's saved history and records while keeping all workspace files on
+disk. Independent forks and recovery copies are deleted independently.
 
-The shared UI/agent contract is `session.deletePreview {id}`, followed by an
-explicit user confirmation and `session.delete {id, confirmationToken}`. Preview
-returns `result` with `id`, `title`, a ten-minute token/expiry, counts of the chat,
-workers, files/bytes, attachments, artifacts and published shares, plus readable
-removed/preserved scope. A preview does not grant an agent permission to delete.
-A changed scope or stale token requires another preview.
+Interactive UI confirmation calls `session.delete {id}` directly without a
+blocking pre-scan token roundtrip. Non-UI/agent callers and Storage settings
+reviewed cleanups require an unexpired `confirmationToken` from
+`session.deletePreview {id}`, and token-bearing deletions reject if the reviewed
+chat's owned files or scope changed since preview. A preview does not grant an
+agent permission to delete.
 
-Deletion removes the owned managed files, native root/worker history, Unified
-runtime state, shared Foundation checkpoint, presentation records, private
-unshared attachments/artifact bodies, publication links, owned output records,
-questions, completed operations and local diagnostics/recall data. Other chats'
-shared attachments and immutable artifact bodies remain. Independent copies,
-external files, global saved memories, exported copies, previously delivered
-remote diagnostics and existing backups remain. This is application deletion,
-not a claim of forensic erasure of disk/WAL/backup media.
+Deletion removes the chat's owned managed folder (for managed chats), native
+root/worker history, Unified runtime state, runtime reports, owned workspace
+resource allocations/directories, shared Foundation checkpoint, presentation
+records, private unshared attachments/artifact bodies, publication links, owned
+output records, questions, completed operations, auxiliary database caches,
+native catalog rows, and local diagnostics/recall data. Other chats' shared
+attachments and immutable artifact bodies remain, even if adopted during
+retirement. Independent copies, workspace/external files, global saved memories,
+exported copies, previously delivered remote diagnostics and existing backups
+remain. This is application deletion, not a claim of forensic erasure of
+disk/WAL/backup media.
 
 Active work, pending questions/approvals, naming, history indexing, uncertain
-operations, another host's shared lock, a separate worktree, uncancelled
-schedules, unverified worker ancestry, foreign history, a second root
-using the managed folder, symlinks and special/mounted files refuse with a
-concrete error. Cancelled schedules and terminal run evidence can be removed;
-a schedule with an active/unknown run still refuses. Refusals preserve files.
+operations, active test environments, another host's shared lock, a separate
+worktree, uncancelled schedules, unverified worker ancestry, foreign history, a
+second root using the managed folder, mounted filesystems, and root-level
+symlink replacements refuse with a concrete error. In-tree symlinks inside an
+owned folder (such as `node_modules/.bin` or `.venv/bin/python`) are safely
+unlinked without following their targets via `shutil.rmtree`
+(`avoids_symlink_attacks`). Cancelled schedules and terminal run evidence can be
+removed; a schedule with an active/unknown run still refuses. Refusals preserve
+files.
 
 Owned native descendants, including underscore-containing worker IDs, remain in
 the deletion scope without being treated as shared root checkpoint addresses.

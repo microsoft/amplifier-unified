@@ -568,16 +568,28 @@ class TranscriptWindows:
     async def load(self, session_id, *, only_if_changed=False):
         if self.closed:
             return
+        from .errors import AppError
         try:
             await self._load(session_id, only_if_changed=only_if_changed)
         except asyncio.CancelledError:
             self.initial.pop(session_id, None)
             raise
+        except AppError as exc:
+            if exc.status in {404, 409}:
+                self.initial.pop(session_id, None)
+                return
+            raise
         except (ValueError, OSError):
             async with self.service.lock:
                 if self.closed:
                     return
-                session = self.service._session(session_id, hydrate=False)
+                try:
+                    session = self.service._session(session_id, hydrate=False)
+                except AppError as exc:
+                    if exc.status in {404, 409}:
+                        self.initial.pop(session_id, None)
+                        return
+                    raise
                 reference = dict.get(session, '_coldFields', {}).get('messages', {}).get('$resource')
                 self.initial[session_id] = {'status': 'unavailable', 'source': _source(session),
                     'savedSource': [reference, self._fence(session_id)],

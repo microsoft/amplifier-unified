@@ -297,6 +297,15 @@ class NativeHistory:
             return True
         return False
 
+    def invalidate_project(self, project):
+        """Drop cached in-memory project summary after external deletion/pruning."""
+        if not project:
+            return
+        with self._lock:
+            self._projects.pop(project, None)
+            self._totals = None
+            self._pending_invalidations.add(project)
+
     def close(self):
         # asyncio cancellation does not stop a to_thread scan. Close only after
         # that bounded slice releases ownership, including reentrant watch repair.

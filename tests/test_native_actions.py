@@ -30,14 +30,14 @@ async def test_lazy_load_wait_propagates_early_action_failure():
         await asyncio.wait_for(entered_or_failed(asyncio.Event(), action), 1)
 
 
-async def test_workspace_chat_deletion_refuses_without_changing_selection(tmp_path, app_factory):
+async def test_workspace_chat_delete_preview_preserves_selection_and_workspace_files(tmp_path, app_factory):
     native_session(tmp_path/'first', 'one')
     native_session(tmp_path/'first', 'two')
     app=app_factory(); await app.history.refresh()
     one=next(row for row in native_rows(app) if row['nativeIdentity']=='one')
     await select(app, one['id'])
-    with pytest.raises(AppError, match='Only chats created without a workspace'):
-        await app.dispatch('session.deletePreview', {'id':one['id']})
+    result = (await app.dispatch('session.deletePreview', {'id':one['id']}))['result']
+    assert result['confirmationToken'] and 'workspace files remain untouched' in result['description'].lower()
     assert app.state['selectedSessionId']==one['id']
     assert app._session()['historyLoaded']
 
@@ -186,7 +186,7 @@ async def test_workspace_and_delete_choose_roots_without_hiding_explicit_worker_
     assert app._session()['id']==child['id'] and app._session()['messages']
     await app.dispatch('workspace.select',{'id':root['workspaceId']}); await finish_actions(app)
     assert app.state['selectedSessionId']==root['id']
-    with pytest.raises(AppError, match='Only chats created without a workspace'):
-        await app.dispatch('session.deletePreview',{'id':root['id']})
+    result = (await app.dispatch('session.deletePreview',{'id':root['id']}))['result']
+    assert result['confirmationToken'] and result['summary']['workerCount'] == 1
     assert app.state['selectedSessionId'] == root['id']
     assert app._session(child['id'])['messages']
