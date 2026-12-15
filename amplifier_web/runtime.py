@@ -286,6 +286,8 @@ def normalize_event(event: dict, session_id: str, input_id: str | None = None):
                 if (failure_info.get('category') == 'context_limit'
                         or event.get('errorCode') == 'context_limit'
                         or event.get('errorType') == 'ContextLengthError'):
+                    if not isinstance(public.get('failure'), dict):
+                        public['failure'] = {'category': 'context_limit'}
                     rejected = event.get('rejectedInputTokens')
                     if type(rejected) is int and rejected > 0:
                         public['rejectedInputTokens'] = rejected

@@ -122,6 +122,51 @@ def test_context_limit_error_replaces_stale_low_percentage_badge():
     assert session['lastRequestContext']['inputTokens'] == 200_000
 
 
+@pytest.mark.parametrize(
+    'classification',
+    [
+        {'failure': {'category': 'context_limit'}},
+        {'errorCode': 'context_limit'},
+        {'errorType': 'ContextLengthError'},
+    ],
+)
+def test_normalize_event_preserves_context_limit_classification_end_to_end(classification):
+    """All recognized context_limit representations survive normalize_event -> _ingest_runtime_execution."""
+    raw = {
+        'type': 'execution.event',
+        'event': {
+            'id': 'llm:norm', 'kind': 'llm', 'phase': 'error',
+            'model': 'gemini-4-neon', 'provider': 'gemini',
+            'sessionId': 's1', 'rootSessionId': 's1', 'startedAt': 200.0,
+            'rejectedInputTokens': 1_051_102,
+            'promptCostBasis': {'instance': 'gemini', 'modelWindow': 1_048_576, 'private': 'drop'},
+            **classification,
+        },
+    }
+    kind, public_event = normalize_event(raw, 's1')
+    assert kind == 'execution.event'
+    assert public_event['failure']['category'] == 'context_limit'
+    assert public_event['rejectedInputTokens'] == 1_051_102
+    assert public_event['promptCostBasis'] == {'instance': 'gemini', 'modelWindow': 1_048_576}
+
+    svc = object.__new__(AppService)
+    svc.status_emitter = None
+    svc.state = {'configurationRevision': 0}
+    svc.performance_diagnostics = SimpleNamespace(measure=lambda *a, **kw: nullcontext())
+    session = {
+        'id': 's1',
+        '_lastPromptUsage': {'model': 'gemini-4-neon', 'provider': 'gemini', 'inputTokens': 93_015, 'modelWindow': 1_048_576, 'startedAt': 100.0},
+        'lastRequestContext': {'model': 'gemini-4-neon', 'instance': 'gemini', 'inputTokens': 93_015, 'modelWindow': 1_048_576},
+        'nextMessageImpact': {'source': {'instance': 'gemini', 'model': 'gemini-4-neon'}, 'inputTokens': 93_015},
+    }
+    svc._ingest_runtime_execution(session, public_event)
+    assert session['lastRequestContext'] == {
+        'model': 'gemini-4-neon', 'instance': 'gemini',
+        'inputTokens': 1_051_102, 'modelWindow': 1_048_576,
+    }
+    assert 'nextMessageImpact' not in session
+
+
 async def test_context_limit_rejected_tokens_survive_runtime_normalization_to_service():
     """End-to-end: ExecutionEvents -> normalize_event -> AppService._ingest_runtime_execution."""
     published = []
