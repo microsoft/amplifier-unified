@@ -180,9 +180,10 @@ def _scope(app,identity):
     for protected in (Path.home(),app.data_dir.absolute(),amplifier_home(),Path('/')):
         if protected==path or protected.is_relative_to(path):
             raise ValueError('This folder contains application, home, or CLI state. Its files cannot be deleted here.')
-    if path.is_relative_to(amplifier_home()) or (path.is_relative_to(app.data_dir.absolute()) and not path.is_relative_to(app.data_dir.absolute()/'workspaces')):
+    is_app_workspace = path.is_relative_to(app.data_dir.absolute()/'workspaces')
+    if path.is_relative_to(amplifier_home()) or (path.is_relative_to(app.data_dir.absolute()) and not is_app_workspace):
         raise ValueError('Application and CLI data are protected. Only workspace files can be cleared here.')
-    if (path/'.amplifier').exists() or (path/'.amplifier').is_symlink():
+    if not is_app_workspace and ((path/'.amplifier').exists() or (path/'.amplifier').is_symlink()):
         raise ValueError('This folder contains CLI configuration. Preserve that configuration and clean up files individually outside the app.')
     for other in app.state['workspaces']:
         if other['id']==identity or not other.get('path'):continue

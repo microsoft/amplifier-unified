@@ -289,6 +289,27 @@ def validate_capture(directory):
     return meta
 
 
+MAX_EVENT_FIELD_BYTES = 256 * 1024
+_PRESERVED_EVENT_KEYS = frozenset({'event_id', 'timestamp', 'ts', 'session_id', 'sessionId', 'parent_id', 'parentId', 'workspace', 'event'})
+
+
+def _bound_event_value(value, *, limit=MAX_EVENT_FIELD_BYTES, key=None):
+    if isinstance(value, str):
+        if key in _PRESERVED_EVENT_KEYS:
+            return value
+        encoded = value.encode('utf-8')
+        if len(encoded) <= limit:
+            return value
+        omitted = len(encoded) - limit
+        prefix = encoded[:limit].decode('utf-8', errors='ignore')
+        return f'{prefix}\n... [truncated {omitted} bytes]'
+    if isinstance(value, dict):
+        return {k: _bound_event_value(v, limit=limit, key=k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bound_event_value(item, limit=limit) for item in value]
+    return value
+
+
 def append_event(workspace, identity, event, data):
     """Append a CI record once; return a small, verifiable index reference.
 
@@ -301,8 +322,9 @@ def append_event(workspace, identity, event, data):
     project = directory.parents[2].name
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / 'events.jsonl'
+    bounded_data = _bound_event_value(data)
     record = {'event': event, 'workspace': project,
-              'timestamp': data['timestamp'], 'data': data}
+              'timestamp': bounded_data['timestamp'], 'data': bounded_data}
     raw = (json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
     with FileLock(str(directory / '.unified-append.lock')):
         metadata = directory / 'metadata.json'

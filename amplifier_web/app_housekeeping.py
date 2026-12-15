@@ -621,11 +621,14 @@ def run_sync(
     referenced_runtimes: set[str] | None = None,
     active_generation: str | None = None,
     active_session_ids: set[str] | None = None,
+    archived_managed_chat_ids: set[str] | None = None,
+    active_operation_ids: set[str] | None = None,
     process_text: str = '',
     budget_seconds: float = 4.0,
 ) -> dict[str, object]:
     """Run one bounded housekeeping sweep over app-owned disposable waste."""
     from .session_files import amplifier_home
+    from . import storage_hygiene as hygiene
     home = Path(home)
     shared = Path(shared_home) if shared_home is not None else amplifier_home()
     deadline = time.monotonic() + max(0.5, budget_seconds)
@@ -640,6 +643,13 @@ def run_sync(
         'logs': rotate_logs(home),
         'staleBackups': prune_stale_backups(shared, deadline=deadline),
         'ghostProjects': prune_ghost_qualification_projects(home, shared, deadline=deadline),
+        'archivedCaches': hygiene.prune_archived_managed_caches(
+            home, archived_managed_chat_ids or set(), deadline=deadline
+        ),
+        'oldCiEvents': hygiene.prune_old_ci_events(
+            home, shared, active_session_ids or set(), deadline=deadline
+        ),
+        'orphanContainers': hygiene.prune_orphan_containers(home, active_operation_ids or set()),
     }
     sqlite_checked = maintain_sqlite(home)
     total_removed = sum(item['removed'] for item in results.values())
@@ -681,12 +691,20 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
         active_gen = None
 
     active_session_ids: set[str] = set()
+    archived_managed_chat_ids: set[str] = set()
     for row in list(app.state.get('sessions', [])):
         if isinstance(row, dict):
-            if row.get('id'):
-                active_session_ids.add(row['id'])
-            if row.get('runtimeSessionId'):
-                active_session_ids.add(row['runtimeSessionId'])
+            sid = row.get('id')
+            rsid = row.get('runtimeSessionId')
+            if sid:
+                active_session_ids.add(sid)
+            if rsid:
+                active_session_ids.add(rsid)
+            if row.get('archived') and (row.get('location') or {}).get('kind') == 'managed':
+                if sid:
+                    archived_managed_chat_ids.add(sid)
+                if rsid:
+                    archived_managed_chat_ids.add(rsid)
             for worker in row.get('workers', ()):
                 if isinstance(worker, dict) and worker.get('id'):
                     active_session_ids.add(worker['id'])
@@ -703,6 +721,7 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
         referenced_runtimes=referenced_runtimes,
         active_generation=active_gen,
         active_session_ids=active_session_ids,
+        archived_managed_chat_ids=archived_managed_chat_ids,
         process_text=procs,
         budget_seconds=budget_seconds,
     )
