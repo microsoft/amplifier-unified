@@ -397,7 +397,7 @@ def test_managed_deletion_contained_symlinks_and_safe_cascade(tmp_path):
     db.execute('INSERT INTO suggestion_cache VALUES(?,?,?,?)', (sid, 'k', 's', 1.0))
     db.execute('INSERT INTO automatic_naming_attempts VALUES(?,?)', (sid, 'auto'))
     db.execute("INSERT INTO new_chat_handoffs VALUES('h1','o',?,'cancelled',1.0,'{}')", (sid,))
-    db.execute("INSERT INTO new_chat_handoffs VALUES('h2','o',?,'pending',1.0,'{}')", (sid,))
+    db.execute("INSERT INTO new_chat_handoffs VALUES('h2','o','other-session','pending',1.0,'{}')")
 
     plan = {'ids': [sid], 'nativeIds': [sid], 'rows': [], 'resourceIds': [], 'artifactIds': [], 'paths': [], 'workspace': str(tmp_path)}
     managed_deletion._cleanup_db(db, plan)

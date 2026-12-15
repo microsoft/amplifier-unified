@@ -229,7 +229,7 @@ try{
  await storage.getByRole('button',{name:/Show more/}).click();
  // The remembered fixture cwd is outside the workspace root and must be excluded.
  await expect(storage.locator('.a-storage-items li')).toHaveCount(8);
- await expect(storage.getByText(/The root itself and folders outside it are not scanned/)).toBeVisible();
+ await expect(storage.getByText(/Workspace folder:/)).toBeVisible();
  await storage.locator('.a-storage-heading').scrollIntoViewIfNeeded();
  await page.screenshot({path:output+'/storage-category.png'});
  await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'});
@@ -247,7 +247,7 @@ try{
  await expect(page.getByText('App-managed workspace',{exact:true})).toBeVisible();
  const remove=page.getByRole('button',{name:'Permanently delete workspace files'});
  await expect(remove).toBeDisabled();
- await page.getByRole('textbox',{name:'Confirm workspace folder path'}).fill(info.workspace);
+ await page.getByRole('textbox',{name:/to confirm, or paste the full folder path/}).fill(info.workspace);
  // The receipt must survive the post-delete progressive scan replacing the
  // workspace detail component, not merely flash before that response arrives.
  const remeasured=page.waitForResponse(async response=>{
