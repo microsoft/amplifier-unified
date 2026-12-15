@@ -173,3 +173,95 @@ async def test_reader_failure_settles_only_confirmed_process_exit(exited):
         if process.returncode is None:
             process.kill()
         await process.wait()
+
+
+async def test_enospc_during_event_publication_releases_dead_worker_and_recovers_on_next_send(tmp_path, monkeypatch):
+    import errno
+    script = (
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    data = json.loads(line)\n"
+        "    op = data.get('op')\n"
+        "    if op == 'start':\n"
+        "        print(json.dumps({'type': 'runtime.ready', 'sessionId': data['session']['id']}), flush=True)\n"
+        "    elif op == 'send':\n"
+        "        req = data.get('id')\n"
+        "        iid = data['input_id']\n"
+        "        print(json.dumps({'op': 'reply', 'id': req, 'result': {'accepted': True}}), flush=True)\n"
+        "        print(json.dumps({'type': 'generation.started', 'generation_id': 'gen-' + iid, 'initial_input_id': iid, 'observedAt': time.time()}), flush=True)\n"
+        "        if iid == 'first-input':\n"
+        "            print(json.dumps({'type': 'assistant.message', 'input_id': iid, 'text': 'trigger save'}), flush=True)\n"
+        "            time.sleep(30)\n"
+        "        else:\n"
+        "            print(json.dumps({'type': 'assistant.message', 'input_id': iid, 'text': 'recovered ok'}), flush=True)\n"
+        "            print(json.dumps({'type': 'generation.finished', 'generation_id': 'gen-' + iid, 'input_ids': [iid], 'disposition': 'manager_turn_finished'}), flush=True)\n"
+        "    elif op == 'stop':\n"
+        "        break\n"
+    )
+    manager = RuntimeManager(command=[sys.executable, '-c', script])
+    manager.retention.wake = lambda: None
+    app = AppService(tmp_path / 'app', manager, workspace=tmp_path)
+    original_save = app._save
+    disk_full = False
+
+    def failing_save():
+        if disk_full:
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        return original_save()
+
+    monkeypatch.setattr(app, '_save', failing_save)
+    try:
+        await app.dispatch('session.create', {})
+        session = app._session()
+        sid = session['id']
+        await manager.start(session, app.on_runtime_event)
+        first_row = manager.workers[sid]
+        lease = first_row['generation_lease']
+        disk_full = True
+        await manager._write(first_row, {'op': 'send', 'request_id': 'r1', 'input_id': 'first-input', 'text': 'before disk full'})
+        # Reader hits ENOSPC while publishing assistant.message, terminates the
+        # worker, fails to publish runtime.error/runtime.ended due to ENOSPC,
+        # and MUST still release the dead worker row, tasks, and lease.
+        await asyncio.wait_for(first_row['reader'], 5)
+        assert first_row['process'].returncode is not None
+        assert sid not in manager.workers
+        assert not lease.exists()
+        assert first_row['stderr_task'].done() and first_row['heartbeat'].done()
+
+        # Simulate user freeing disk space and sending a fresh message without
+        # restarting the server.
+        disk_full = False
+        result = await app.dispatch('conversation.send', {
+            'sessionId': sid, 'text': 'Disk space is fixed, resume please'}, command_id='after-fix')
+        assert result['delivery'] == 'accepted'
+        async with asyncio.timeout(5):
+            while not any(m.get('role') == 'assistant' and m.get('text') == 'recovered ok' for m in session['messages']):
+                await asyncio.sleep(0.02)
+        assert sid in manager.workers and manager.workers[sid] is not first_row
+    finally:
+        disk_full = False
+        await app.close()
+
+
+async def test_dead_worker_with_finished_reader_or_failed_stop_does_not_deadlock(failed):
+    app, runtime, manager, session = failed
+    sid = session['id']
+    done_reader = asyncio.get_running_loop().create_future()
+    done_reader.set_result(None)
+    failed_stop = asyncio.get_running_loop().create_future()
+    failed_stop.set_exception(OSError('stale ENOSPC during stop'))
+    failed_stop.exception()  # Mark retrieved.
+    manager.workers[sid] = {
+        'process': SimpleNamespace(returncode=-15),
+        'reader': done_reader,
+        'stop_task': failed_stop,
+        'executionEnded': False,
+        'bridge_tasks': set(),
+    }
+    # stopped_boundary must not tell the user to wait forever when the process
+    # is already dead and its reader/stop_task are already done.
+    with manager.stopped_boundary(session) as proof:
+        assert proof['workerAbsent'] is True
+    # _admission must also release the dead row instead of raising forever.
+    async with manager._admission(sid):
+        assert sid not in manager.workers

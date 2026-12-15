@@ -759,8 +759,11 @@ class RuntimeManager:
                 stopping = row.get('stop_task') if row else None
                 if stopping is not None:
                     if stopping.done():
-                        # A failed shutdown cannot reopen the still-owned row.
-                        # Successful shutdown removes it before this future ends.
+                        if self._process_confirmed_dead(row):
+                            await self._release_dead_row(sid, row, include_reader=True)
+                            yield
+                            return
+                        # A failed shutdown cannot reopen an unconfirmed live row.
                         raise RuntimeError('Worker shutdown was not confirmed. No new command was sent; inspect shutdown before retrying.')
                     pending = stopping
                 elif retirement is not None and not retirement.done():
@@ -1653,7 +1656,7 @@ class RuntimeManager:
                     diagnostic = await asyncio.to_thread(save_startup_failure, row, code)
                     if diagnostic:
                         error += f" Startup details were saved locally to {diagnostic}."
-                await row["emit"]("runtime.error", {"sessionId": sid, "error": error, "errorType": "WorkerExitedError" if row["ready"].done() else "RuntimeStartupError", "exitCode": code,
+                await self._emit_best_effort(sid, row, "runtime.error", {"sessionId": sid, "error": error, "errorType": "WorkerExitedError" if row["ready"].done() else "RuntimeStartupError", "exitCode": code,
                     **({'phase': 'worker_startup'} if not row['ready'].done() else {}),
                     **({"diagnosticReceipt": diagnostic.name} if diagnostic else {})})
                 if not row["ready"].done():
@@ -1662,7 +1665,14 @@ class RuntimeManager:
                         failure.diagnostic_path = diagnostic
                     row["ready"].set_exception(failure)
             reader_phase = 'settle_execution'
-            await self._execution_ended(sid, row, "stopped" if row["closing"] else "interrupted")
+            try:
+                await self._execution_ended(sid, row, "stopped" if row["closing"] else "interrupted")
+            except Exception:
+                _LOG.warning('Failed to publish runtime.ended for dead worker %s', sid, exc_info=True)
+            if (not row.get('executionEnded') and not row.get('closing')
+                    and not row.get('paused_release') and not row.get('stop_task')
+                    and not row.get('windows_owner')):
+                await self._release_dead_row(sid, row)
         except asyncio.CancelledError as exc:
             from .worker_diagnostics import command_failure_facts
             reader_reason, reader_facts = 'cancelled', command_failure_facts(exc)
@@ -1700,7 +1710,7 @@ class RuntimeManager:
                 platform = 'Windows' if row.get('windows_owner') else 'POSIX'
                 error += f' {platform} worker cleanup is unconfirmed; ownership is retained.'
             if not row['closing'] and not row.get('startup_failure_reported'):
-                await row['emit']('runtime.error', {'sessionId':sid,'error':error,'errorType':'WorkerCommunicationError' if row['ready'].done() else 'RuntimeStartupError',
+                await self._emit_best_effort(sid, row, 'runtime.error', {'sessionId':sid,'error':error,'errorType':'WorkerCommunicationError' if row['ready'].done() else 'RuntimeStartupError',
                     **({'phase': 'worker_startup'} if not row['ready'].done() else {})})
             if not row["ready"].done():
                 row["ready"].set_exception(RuntimeError(error))
@@ -1708,27 +1718,15 @@ class RuntimeManager:
                 raise cleanup_error
             # A reader/publication failure can skip the normal EOF path even
             # after the exact process has exited. Settle its routing authority
-            # through the same owner-bound event. An exception alone is not
-            # process-death evidence: termination must confirm exit first.
-            # The Windows observation publishes a returncode only after its
-            # owner proves zero processes AND finalized I/O; failed cleanup
-            # above must never reach this boundary.
+            # through the same owner-bound event, and always release a
+            # confirmed-dead worker even if event publication fails (e.g. ENOSPC).
             if row['process'].returncode is not None:
-                await self._execution_ended(sid, row, 'stopped' if row['closing'] else 'interrupted')
+                try:
+                    await self._execution_ended(sid, row, 'stopped' if row['closing'] else 'interrupted')
+                except Exception:
+                    _LOG.warning('Failed to publish runtime.ended for dead worker %s', sid, exc_info=True)
                 if not row.get('windows_owner'):
-                    # No future EOF can release this failed reader's row. Keep
-                    # the owner mounted through settlement and bridge teardown,
-                    # then release only this exact dead worker and its lease.
-                    tasks = [task for task in (row.get('stderr_task'), row.get('heartbeat'),
-                                              *row.get('bridge_tasks', ())) if task is not None]
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    if self.workers.get(sid) is row:
-                        self.workers.pop(sid)
-                        if row.get('generation_lease'):
-                            row['generation_lease'].unlink(missing_ok=True)
+                    await self._release_dead_row(sid, row)
         finally:
             try:
                 await finish_owned(lines.close())
@@ -1754,6 +1752,62 @@ class RuntimeManager:
                                 'cleanup': reader_cleanup}}
                         future.set_exception(error)
 
+    def _process_confirmed_dead(self, row):
+        proc = row.get('process')
+        if proc is None or proc.returncode is None:
+            return False
+        windows_owner = row.get('windows_owner')
+        if windows_owner is None:
+            return True
+        return (isinstance(windows_owner, _WindowsWorkerOwner)
+                and proc is windows_owner.process
+                and windows_owner.result is not None
+                and windows_owner.result.active_processes == 0
+                and windows_owner.job.tree_empty
+                and windows_owner.job.io_finalized)
+
+    def _row_settling(self, row, *, settling=None):
+        if row is None:
+            return False
+        if not self._process_confirmed_dead(row):
+            return True
+        stop_task = row.get('stop_task')
+        if (stop_task is not None and not stop_task.done()
+                and not (row is settling and stop_task is asyncio.current_task())):
+            return True
+        if any(not task.done() for task in row.get('bridge_tasks', ())):
+            return True
+        reader = row.get('reader')
+        if reader is not None:
+            return not reader.done()
+        return not row.get('executionEnded')
+
+    async def _emit_best_effort(self, sid, row, kind, payload):
+        try:
+            await row["emit"](kind, payload)
+            return True
+        except Exception:
+            _LOG.warning('Failed to publish %s for dead worker %s', kind, sid, exc_info=True)
+            return False
+
+    async def _release_dead_row(self, sid, row, *, include_reader=False):
+        current = asyncio.current_task()
+        tasks = [task for task in (
+            row.get('reader') if include_reader else None,
+            row.get('stderr_task'),
+            row.get('heartbeat'),
+            *row.get('bridge_tasks', ()),
+        ) if task is not None and task is not current]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.workers.get(sid) is row:
+            self.workers.pop(sid, None)
+            if row.get('generation_lease'):
+                row['generation_lease'].unlink(missing_ok=True)
+
     async def _execution_ended(self, sid, row, status):
         """Only confirmed process exit settles its native children/background calls."""
         if row.get("executionEnded"): return
@@ -1770,13 +1824,7 @@ class RuntimeManager:
         if status == 'paused' and pause_proof is None:
             status = 'interrupted'
         shutdown = row.get('stop_reason') == 'shutdown'
-        windows_owner = row.get('windows_owner')
-        operations_released = (
-            isinstance(windows_owner, _WindowsWorkerOwner)
-            and row['process'] is windows_owner.process
-            and windows_owner.process.returncode is not None
-            and windows_owner.result is not None and windows_owner.result.active_processes == 0
-            and windows_owner.job.tree_empty and windows_owner.job.io_finalized)
+        operations_released = bool(row.get('windows_owner')) and self._process_confirmed_dead(row)
         await row["emit"]("runtime.ended", {"sessionId": sid, "status": 'interrupted' if shutdown and status != 'paused' else status,
             **({'epoch': saved['epoch'], 'generation_id': (saved['envelope']['generation'] or {}).get('id'),
                 'interruptionRevision': saved['interruptionRevision']} if status == 'paused' else {}),
@@ -2371,10 +2419,7 @@ class RuntimeManager:
         self._check_execution(sid, session, allow_fenced=allow_fenced)
         row = self.workers.get(sid)
         lock = self._locks.get(sid)
-        if (self._closed or sid in self._preparations or lock and lock.locked()
-                or row and (row['process'].returncode is None or not row.get('executionEnded')
-                            or any(not task.done() for task in row.get('bridge_tasks', ()))
-                            or row.get('stop_task') and not row['stop_task'].done())):
+        if self._closed or sid in self._preparations or (lock and lock.locked()) or self._row_settling(row):
             raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
         native = session.get('runtimeSessionId') or session.get('nativeIdentity') or sid
         store = (SharedSessionStore.from_identity({'version': 1,
@@ -2626,11 +2671,7 @@ class RuntimeManager:
                     or (current is not None and not current())):
                 raise RuntimeError('The Stop owner changed before saved execution cancellation settled')
             row = self.workers.get(sid)
-            if (sid in self._preparations or row and (
-                    row['process'].returncode is None or not row.get('executionEnded')
-                    or any(not task.done() for task in row.get('bridge_tasks', ()))
-                    or row.get('stop_task') and not row['stop_task'].done()
-                    and not (row is settling and row['stop_task'] is asyncio.current_task()))):
+            if sid in self._preparations or self._row_settling(row, settling=settling):
                 raise RuntimeError('Wait for this chat and its workers to settle before continuing.')
             if read(home, identity) != saved:
                 raise RuntimeError('The saved execution changed during cancellation')
@@ -2904,7 +2945,7 @@ class RuntimeManager:
             retirement.cancel()
             await asyncio.gather(retirement, return_exceptions=True)
         previous = row.get('stop_task')
-        if previous and previous.done() and row['process'].returncode is not None:
+        if previous and previous.done() and self._process_confirmed_dead(row):
             failure = None if previous.cancelled() else previous.exception()
             if previous.cancelled() or failure is not None:
                 # Retry only settlement for this confirmed-dead process, never
@@ -2987,28 +3028,33 @@ class RuntimeManager:
             if not task.done():
                 task.cancel()
         await asyncio.gather(row["reader"], row["stderr_task"], row["heartbeat"], *row["bridge_tasks"], return_exceptions=True)
-        await self._execution_ended(session_id, row, "stopped")
-        if pause and (row.get('stop_reason') == 'stopped'
-                      or not row.get('paused_release') or proc.returncode != 0):
-            # Explicit Cancel wins even if it arrived after the release write.
-            # A forced/unconfirmed release likewise cannot leave Resume ready.
-            # Reuse cancellation's original root/child writer, with this exact
-            # confirmed-dead stop task as the only in-progress settlement.
-            async with self._locks.setdefault(session_id, asyncio.Lock()):
-                def current():
-                    saved = read(home, row['runtime_id'])
-                    return (self.workers.get(session_id) is row and saved is not None
-                            and all(saved[key] == pause[key]
-                                    for key in ('epoch', 'runtime', 'interruptionRevision')))
-                await self._cancel_suspended_locked(row['start_session'], current=current, settling=row)
-        cold = row.get('stop_reason') in {'configuration', 'shutdown', 'retention', 'update'}
-        await row["emit"]("runtime.warmth" if cold else "runtime.status",
-                          {"sessionId": session_id, "status": "cold" if cold else "stopped",
-                           **({'phase': 'worker_startup'} if row.get('stop_reason') == 'startup' else {})})
-        if self.workers.get(session_id) is row:
-            self.workers.pop(session_id, None)
-            if row.get('generation_lease'):
-                row['generation_lease'].unlink(missing_ok=True)
+        try:
+            try:
+                await self._execution_ended(session_id, row, "stopped")
+            except Exception:
+                _LOG.warning('Failed to publish runtime.ended while stopping dead worker %s', session_id, exc_info=True)
+            if pause and (row.get('stop_reason') == 'stopped'
+                          or not row.get('paused_release') or proc.returncode != 0):
+                # Explicit Cancel wins even if it arrived after the release write.
+                # A forced/unconfirmed release likewise cannot leave Resume ready.
+                # Reuse cancellation's original root/child writer, with this exact
+                # confirmed-dead stop task as the only in-progress settlement.
+                async with self._locks.setdefault(session_id, asyncio.Lock()):
+                    def current():
+                        saved = read(home, row['runtime_id'])
+                        return (self.workers.get(session_id) is row and saved is not None
+                                and all(saved[key] == pause[key]
+                                        for key in ('epoch', 'runtime', 'interruptionRevision')))
+                    await self._cancel_suspended_locked(row['start_session'], current=current, settling=row)
+            cold = row.get('stop_reason') in {'configuration', 'shutdown', 'retention', 'update'}
+            await self._emit_best_effort(session_id, row, "runtime.warmth" if cold else "runtime.status",
+                              {"sessionId": session_id, "status": "cold" if cold else "stopped",
+                               **({'phase': 'worker_startup'} if row.get('stop_reason') == 'startup' else {})})
+        finally:
+            if self._process_confirmed_dead(row) and self.workers.get(session_id) is row:
+                self.workers.pop(session_id, None)
+                if row.get('generation_lease'):
+                    row['generation_lease'].unlink(missing_ok=True)
 
     def begin_shutdown(self):
         """Synchronously fence admission and classify only our live owners."""
