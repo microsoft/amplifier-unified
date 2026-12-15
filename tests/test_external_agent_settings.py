@@ -246,3 +246,21 @@ async def test_external_settings_page_is_discoverable_and_opens_on_its_browser(a
     assert browser['view']['panel'] == 'settings'
     assert browser['view']['settingsExpanded'] == ['external-agents']
     assert not service.runtime.started and not load_server_config(service.data_dir).get('externalAgents')
+
+
+async def test_outbox_settings_private_persistent_and_do_not_rebind_acp(app_factory, tmp_path):
+    service = app_factory()
+    row = {**peer(tmp_path), 'externalOutbox': True, 'externalQuestions': True,
+           'outbox': {'enabled': True, 'url': 'http://127.0.0.1:47821',
+                      'tokenFile': '/private/secrets/outbox-token', 'pollIntervalSeconds': 15}}
+    await save(service, row)
+    inspected = await detail(service, 'fixture')
+    assert inspected['agent']['outbox'] == row['outbox']
+    assert load_server_config(service.data_dir)['externalAgents'][0]['outbox'] == row['outbox']
+    created = await service.dispatch('session.create', {
+        'externalAgentId': 'fixture', 'workspace': service.default_workspace})
+    session = service._session(created['sessionId'])
+    row['outbox']['pollIntervalSeconds'] = 30
+    await save(service, row, expectedRevision=inspected['revision'])
+    service.external_conversations.selected(session)  # polling cadence is not ACP identity
+    assert '/private/secrets/outbox-token' not in json.dumps(service.browser_state())

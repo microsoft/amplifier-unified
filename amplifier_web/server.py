@@ -997,6 +997,7 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         from .auth import watch_sessions
         app["session_watch"] = asyncio.create_task(watch_sessions(app, streams))
         if background_work:
+            service.external_outbox.start()
             # Resume only durable, positively unsubmitted shared-room work.
             # Configuration and runtime ownership are installed before attach.
             service._task(service.external_conversations.resume_pending())

@@ -404,5 +404,8 @@ def endpoint(config, identity):
     if 'instanceId' in selected and (not isinstance(selected['instanceId'], str)
                                      or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
         raise ValueError('Choose an exact Instance identity.')
+    if 'outbox' in selected:
+        from .external_outbox import outbox_config
+        outbox_config(selected['outbox'])
     return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
-                                          'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId') if key in selected}
+                                          'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox') if key in selected}

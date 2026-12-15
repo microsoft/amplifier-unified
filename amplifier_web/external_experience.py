@@ -10,7 +10,9 @@ from .external_canvas import ACCESS, _optional_args
 def register_tools(mcp, owner):
     @mcp.tool(structured_output=True)
     async def owner_outbox_submit(requestId: str, kind: str, title: str, content: str,
-                                 options: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                                 options: list[dict[str, Any]] | None = None,
+                                 notify: bool = True, untrusted: bool = False,
+                                 sourceOutboxId: str | int | None = None) -> dict[str, Any]:
         """Retain a private assistant notice; requires externalOutbox.
 
         kind: briefing, decision, interrupt or fyi. Decisions also require
@@ -22,7 +24,8 @@ def register_tools(mcp, owner):
         try:
             return await ingest(owner, ACCESS.get(), _optional_args({
                 'requestId': requestId, 'kind': kind, 'title': title,
-                'content': content, 'options': options}))
+                'content': content, 'options': options, 'notify': notify,
+                'untrusted': untrusted, 'sourceOutboxId': sourceOutboxId}))
         except (AppError, PermissionError, ValueError, KeyError):
             raise ToolError('Owner-outbox item is invalid, conflicting or unavailable.') from None
 
