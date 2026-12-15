@@ -1635,8 +1635,14 @@ async def dispatch(app, action, args, origin, caller, authority):
     )
     if use_coexisting_sandbox:
         config, availability, reason = sandbox_config, sandbox_availability, sandbox_reason
-    historical = action.rsplit('.', 1)[-1] in {'execute', 'stop', 'remove', 'finishCleanup', 'reconcile', 'exportArtifacts'}
+    historical = action.rsplit('.', 1)[-1] in {'open', 'execute', 'stop', 'remove', 'finishCleanup', 'reconcile', 'exportArtifacts'}
     row = None
+    def _active_for_row(base_config, current_sandbox=None):
+        if row is not None and row.get('backendType') == 'sandbox':
+            sb = current_sandbox if current_sandbox is not None else sandbox_configuration(app)[0]
+            return sb if sb is not None else base_config
+        return base_config
+
     def guard():
         current = app._session(source['id'], hydrate=False)
         if peer:
@@ -1659,7 +1665,7 @@ async def dispatch(app, action, args, origin, caller, authority):
         app.configuration_authority.check(authority)
         current_config, _, _ = sandbox_configuration(app) if use_coexisting_sandbox else configuration(app)
         if historical and row is not None:
-            current_config = resolve_configuration(app, row, current_config)
+            current_config = resolve_configuration(app, row, _active_for_row(current_config))
         if current_config != config:
             raise AppError('The approved test environment configuration changed.', 409)
         if action.endswith('.start'):
@@ -1740,7 +1746,7 @@ async def dispatch(app, action, args, origin, caller, authority):
             if row['revision'] != args['expectedRevision']:
                 raise AppError('The environment changed. Inspect its current revision.', 409)
             if historical:
-                config = await asyncio.to_thread(resolve_configuration, app, row, config)
+                config = await asyncio.to_thread(resolve_configuration, app, row, _active_for_row(config, sandbox_config))
         if config is None:
             raise AppError(reason, 409)
         sandbox = config.get('backend') == 'sandbox'

@@ -187,6 +187,7 @@ async def sandbox_dispatch(app, action, args, authority):
                               'detail': 'Checking Sandbox availability. No guest is being started.',
                               'createdAt': time.time(), 'updatedAt': time.time(),
                               'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
+                              'priorSandboxConfiguration': read_json(Path(app.data_dir) / 'sandbox-environment.json'),
                               'stateRoot': (current['inspection']['stateRoot'] if selected else
                                             args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
                     if action == 'testing.sandbox.setup':
@@ -278,7 +279,9 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                 config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
                 sandbox.validate_configuration(app, config)
                 current_primary = read_json(Path(app.data_dir) / 'test-environments.json')
-                if current_primary != record['priorConfiguration']:
+                current_sibling = read_json(Path(app.data_dir) / 'sandbox-environment.json')
+                if (current_primary != record['priorConfiguration']
+                        or current_sibling != record.get('priorSandboxConfiguration')):
                     raise ValueError('Another environment was selected. Its settings were kept.')
                 record['candidateConfiguration'] = config
                 record['phase'] = 'saving'
