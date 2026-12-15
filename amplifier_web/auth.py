@@ -701,7 +701,8 @@ async def auth_required(request: web.Request, handler):
         return await handler(request)
     if request.headers.get("Authorization", "").lower().startswith("bearer ali_"):
         return web.json_response({"error": "A link cannot access that operation."}, status=403)
-    if request.path in {'/api/room-context/mcp', '/api/external-canvas/mcp'} and request.method == 'POST':
+    if request.path in {'/api/room-context/mcp', '/api/external-canvas/mcp',
+                        '/api/external-canvas/mcp/outbox'} and request.method == 'POST':
         # These exact handlers check conversation/participant-bound transport capabilities.
         # Neither that capability nor an owner cookie grants other API access.
         return await handler(request)

@@ -56,7 +56,7 @@ def requirement(action, args):
         return 'host_defaults', 'global'
     if action in {'instanceBranding.update', 'instanceBranding.reset'}:
         return 'host_defaults', 'global'
-    if action in {'externalAgents.get', 'externalAgents.save', 'externalAgents.remove'}:
+    if action in {'externalAgents.get', 'externalAgents.save', 'externalAgents.remove', 'externalAgents.discoverInstance'}:
         return 'connections', 'global'
     if action in {'testing.capacity.save', 'testing.machine.save', 'testing.runners.register', 'testing.runners.refresh', 'testing.runners.enable', 'testing.runners.enrollment.cancel', 'testing.runners.enrollment.reconcile', 'testing.runners.machine.save', 'testing.runners.capacity.save', 'testing.execution.save'}:
         return 'host_defaults', 'global'

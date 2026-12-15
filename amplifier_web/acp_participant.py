@@ -5,6 +5,7 @@ import asyncio
 from copy import deepcopy
 import inspect
 from pathlib import Path
+import re
 
 ATTENTION = 'com.microsoft.amplifier.attention'
 INSTANCE = 'io.github.bkrabach.agent-instance'
@@ -178,6 +179,9 @@ class ACPParticipant:
             if initialized.protocol_version != PROTOCOL_VERSION:
                 raise ValueError('The external agent selected an unsupported ACP protocol version.')
             self.initialization_metadata = deepcopy(initialized.field_meta or {})
+            if (self.endpoint.get('instanceId') and self.initialization_metadata.get(
+                    INSTANCE, {}).get('instanceId') != self.endpoint['instanceId']):
+                raise ProjectWorkspaceError('The ACP peer identity does not match the enrolled Instance. Nothing was prompted.')
             profile = self.initialization_metadata.get(AGENT_INSTANCE)
             agent_id = (profile.get('agentId') if isinstance(profile, dict)
                         and type(profile.get('version')) is int and profile['version'] == 1 else None)
@@ -194,7 +198,15 @@ class ACPParticipant:
             self.capabilities = {'text': True, 'streaming': True, 'stop': True,
                                  'resume': bool(sessions and sessions.resume is not None),
                                  'nativeControls': False}
+            prompts = initialized.agent_capabilities.prompt_capabilities
+            self.capabilities.update(
+                image=bool(prompts and prompts.image),
+                audio=bool(prompts and prompts.audio),
+                embeddedContext=bool(prompts and prompts.embedded_context))
             servers = await self._mcp_servers(initialized, room_context, mcp_providers)
+            for capability in ('externalOutputs', 'externalQuestions', 'externalOutbox'):
+                self.capabilities[capability] = bool(
+                    self.capabilities.get('externalCanvas') and self.endpoint.get(capability))
             identity = binding.get('sessionId')
             if identity and not self.capabilities['resume']:
                 raise ValueError('This agent cannot resume its saved session. The binding was preserved.')
@@ -247,14 +259,15 @@ class ACPParticipant:
             'input': {'id': input_id, 'revision': 0, 'actor': actor,
                       'audience': ['conversation'], 'replyTo': conversation_id}}}
 
-    async def prompt(self, text, *, context=None, metadata=None):
+    async def prompt(self, text, *, context=None, metadata=None, content=None):
         from acp.schema import TextContentBlock
 
         if self.connection is None or self.session_id is None:
             raise RuntimeError('The external participant is not connected.')
         if self._prompt_running:
             raise RuntimeError('The external participant already has an active prompt.')
-        blocks = ([TextContentBlock(text=context)] if context else []) + [TextContentBlock(text=text)]
+        blocks = (([TextContentBlock(text=context)] if context else [])
+                  + list(content or ()) + [TextContentBlock(text=text)])
         self._prompt_running = True
         try:
             # The public SDK maps keyword metadata directly to the wire _meta.
@@ -385,4 +398,11 @@ def endpoint(config, identity):
     if 'includeChatWorkspace' in selected and (type(selected['includeChatWorkspace']) is not bool
             or (selected['includeChatWorkspace'] and not selected.get('sessionCwd'))):
         raise ValueError('Sharing the selected project requires a configured agent workspace.')
-    return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace') if key in selected}
+    for key in ('externalOutputs', 'externalQuestions', 'externalOutbox'):
+        if key in selected and type(selected[key]) is not bool:
+            raise ValueError('External experience capabilities must be explicit booleans.')
+    if 'instanceId' in selected and (not isinstance(selected['instanceId'], str)
+                                     or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', selected['instanceId'])):
+        raise ValueError('Choose an exact Instance identity.')
+    return {key: selected[key] for key in ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+                                          'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId') if key in selected}

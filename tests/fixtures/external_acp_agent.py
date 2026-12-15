@@ -11,7 +11,7 @@ from acp.schema import (AgentCapabilities, AgentMessageChunk, AgentThoughtChunk,
                         InitializeResponse, NewSessionResponse, PromptResponse, ResumeSessionResponse,
                         SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionResumeCapabilities,
                         SessionUpdateCompactionUpdate, TextContentBlock, ToolCallProgress, ToolCallStart,
-                        ToolCallUpdate, PermissionOption, Usage, UsageUpdate)
+                        ToolCallUpdate, PermissionOption, PromptCapabilities, Usage, UsageUpdate)
 
 
 class Fixture:
@@ -38,6 +38,12 @@ class Fixture:
                 'version': 1, 'owner': 'instance', 'producer': 'fixture/v1', 'reusableRequests': True}})
         if (self.home / 'allowed-project').exists():
             result.agent_capabilities.session_capabilities.additional_directories = SessionAdditionalDirectoriesCapabilities()
+        if (self.home / 'media-capabilities').exists():
+            result.agent_capabilities.prompt_capabilities = PromptCapabilities(image=True, embedded_context=True, audio=True)
+        if (self.home / 'awareness').exists():
+            result.field_meta.update(steering={'supported': True})
+            result.field_meta['io.github.bkrabach.agent-instance'] = {
+                'inputContinuity': {'awareness': {'version': 1, 'activeOnly': True, 'promptIdRequired': True}}}
         if (self.home / 'advertise-instance').exists():
             namespace = 'com.microsoft.amplifier.agent-instance'
             self.record('instance-offer', offered=kwargs.get(namespace))
@@ -67,7 +73,11 @@ class Fixture:
     async def prompt(self, session_id, prompt, **kwargs):
         text = prompt[-1].text
         self.record('prompt', sessionId=session_id, text=text,
-                    **({'context': [block.text for block in prompt[:-1]]} if len(prompt) > 1 else {}))
+                    **({'context': [block.text for block in prompt[:-1] if block.type == 'text']}
+                       if len(prompt) > 1 else {}))
+        if (self.home / 'media-capabilities').exists():
+            self.record('content', blocks=[block.model_dump(mode='json', by_alias=True, exclude_none=True)
+                                           for block in prompt])
         self.cancelled.clear()
         if text == 'read project marker':
             text = (self.project / 'marker.txt').read_text() if self.project else 'no project'
@@ -202,6 +212,13 @@ class Fixture:
         if text == 'wait-for-stop':
             await self.cancelled.wait()
             return PromptResponse(stop_reason='cancelled')
+        if text in {'wait-for-release', 'wait-then-drop'}:
+            while not (self.home / 'release').exists() and not self.cancelled.is_set():
+                await asyncio.sleep(.01)
+            if self.cancelled.is_set():
+                return PromptResponse(stop_reason='cancelled')
+            if text == 'wait-then-drop':
+                os._exit(7)
         await self.client.session_update(session_id=session_id,
             update=AgentMessageChunk(content=TextContentBlock(text=text)))
         return PromptResponse(stop_reason='end_turn')
@@ -209,6 +226,18 @@ class Fixture:
     async def cancel(self, session_id, **kwargs):
         self.record('cancel', sessionId=session_id)
         self.cancelled.set()
+
+    async def ext_method(self, method, params):
+        if method != 'session/steering':
+            raise RequestError(-32601, 'Unsupported fixture method')
+        steering = params['_meta']['steering']
+        self.record('steering', inputId=steering['inputId'], activePromptId=steering['activePromptId'],
+                    text=params['prompt'][0]['text'])
+        text = params['prompt'][0]['text']
+        if text == 'steering-drop':
+            os._exit(7)
+        return {'status': 'promptRequired' if text == 'steering-refuse' else 'injected',
+                '_meta': {'steering': {'inputId': steering['inputId']}}}
 
 
 if __name__ == '__main__':

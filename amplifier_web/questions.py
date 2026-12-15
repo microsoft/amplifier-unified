@@ -222,10 +222,15 @@ class Questions:
         if not options and not allow_text:
             raise AppError("A question needs options or free text.")
         now = time.time()
+        from .external_canvas import ACCESS
+        access = ACCESS.get(None)
+        creator = {"origin": origin, "clientId": client_id}
+        if origin == 'agent' and access is not None and access.session_id == args['sessionId']:
+            creator.update(conversationId=access.session_id, participantId=access.participant)
         return {"id": str(uuid.uuid4()), "sessionId": args["sessionId"], "revision": 1,
                 "status": "pending", "createdAt": now, "updatedAt": now, "prompt": prompt,
                 "options": options, "allowFreeText": allow_text, "required": args["required"],
-                "dependency": dependency, "createdBy": {"origin": origin, "clientId": client_id},
+                "dependency": dependency, "createdBy": creator,
                 "artifacts": self._artifacts(args["sessionId"], args.get("artifacts", [])),
                 "contentRevision": 1, "answer": None, "delivery": None}
 
@@ -469,7 +474,7 @@ class Questions:
         elif action == "question.cancel":
             record.update(status="cancelled", cancellation={"reason": args.get("reason", ""), "origin": origin, "clientId": client_id})
         elif action == "question.answer":
-            if not app.runtime:
+            if not app.runtime and not session.get('externalAgent'):
                 raise AppError("The Amplifier runtime is unavailable. The question is still pending.", 409)
             has_option, has_text = "optionId" in args, "text" in args
             if has_option == has_text:
@@ -511,6 +516,20 @@ class Questions:
             # IDs/revisions/provenance live in metadata; the conversation keeps
             # a readable user answer, using the same content delivered to runtime.
             prompt = f'Answer to “{record["prompt"]}”:\n{text}\n\nFor: {record["dependency"]}'
+            if session.get('externalAgent'):
+                from .message_queue import enqueue
+                from .external_queue import drain
+                if attachments:
+                    raise AppError('This external decision card currently accepts text answers only.', 409)
+                enqueue(app, session, {
+                    'text': prompt, 'preserveDraft': True,
+                    'recipientAgentId': record['createdBy'].get('participantId'),
+                    'deliveryMode': 'after_turn'}, input_id, 'user')
+                record['delivery']['status'] = 'queued'
+                record.update(revision=record['revision'] + 1, updatedAt=time.time())
+                self.store.put(record)
+                pending.append((drain, (app, session['id'])))
+                return copy.deepcopy(record)
             session["historyManaged"] = False
             from .chat_navigation import recent_activity
             previous_activity = recent_activity(session)

@@ -337,6 +337,9 @@ class Outputs:
             value={'kind':args.get('kind','writing' if action=='outputs.write' else 'file' if action=='outputs.attachImage' else 'git_review'),
                 'title':args.get('title') or 'Saved Git review','origin':{'source':origin,'messageId':args.get('messageId')},
                 'parentId':args.get('parentId'),'evidenceIds':args.get('evidenceIds',[])}
+            from .external_canvas import ACCESS
+            if origin == 'agent' and (access := ACCESS.get(None)) is not None and access.session_id == session['id']:
+                value['origin'].update(conversationId=access.session_id, participantId=access.participant)
             workspace=session.get('workingDirectory') or session.get('workspace')
             if action=='outputs.attachImage':
                 from .image_receipts import read_image_receipt
@@ -396,6 +399,8 @@ class Outputs:
                 data=review.pop('text').encode();value.update(review=review,filename='review.diff',versionEvidence='snapshot')
             async with self.app.lock:
                 current = self.app._session(session['id'], hydrate=bool(args.get('messageId')))
+                if origin == 'agent' and access is not None:
+                    self.app.external_canvas.require_action(access, action)
                 # File/Git reads above can outlive a task transfer. Recheck
                 # authority under the same lock that commits its source fence.
                 if portability and portability.write_context(session['id']) != transfer_context:

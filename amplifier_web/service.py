@@ -23,6 +23,7 @@ from .execution_working_set import current as current_execution, exact as execut
 from .updates import CHECK_INTERVAL_HOURS, DEFAULT_CHECK_INTERVAL_HOURS, new_work_paused, work_paused
 from .managed_chats import LOCATION
 from .attachments import MAX_ENCODED_BYTES
+from .external_queue import queue_send as queue_external_send
 from .performance_diagnostics import PerformanceDiagnostics, measure, measured, TimedLock
 from .action_schema import schema, string
 
@@ -2386,6 +2387,9 @@ class AppService:
                 return {'accepted': True, 'result': result, 'effects': []}
         if action == 'instanceBranding.get':
             return {'accepted': True, 'result': self.instance_branding.snapshot(), 'effects': []}
+        if action == 'externalAgents.discoverInstance':
+            from .external_agent_settings import discover_instance
+            return await discover_instance(self, args, origin, configuration_authority, admission_check)
         if action in {'externalAgents.list', 'externalAgents.get'}:
             from .external_agent_settings import catalog, read
             async with self.lock:
@@ -3828,7 +3832,8 @@ class AppService:
                     pending.append((deliver, (self, dispatch_session, item, captured, previous)))
                 elif action == 'conversation.queue.resume':
                     pending.append((drain, (self, session['id'], True)))
-            elif action == 'conversation.send' and args.get('deliveryMode') == 'after_turn':
+            elif action == 'conversation.send' and (args.get('deliveryMode') == 'after_turn'
+                    or queue_external_send(self, self._session(args.get('sessionId'), hydrate=False), args)):
                 from .message_queue import enqueue
                 from .queued_delivery import drain
                 if origin not in {'ui', 'user'}:
@@ -4004,6 +4009,9 @@ class AppService:
                 session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
                 from .message_queue import hold as hold_message_queue
                 hold_message_queue(session)
+                if session.get('externalAgent'):
+                    from .external_queue import clear
+                    clear(self, session)
                 if session.get('externalAgent', {}).get('status') not in {'unknown', 'error'}:
                     session["status"] = "stopping"
                 from .input_status import interrupt as interrupt_input_status
@@ -5065,6 +5073,12 @@ class AppService:
         # Reconcile their canonical record even after its message left the view.
         if status == 'accepted' and (questions := getattr(self, 'questions', None)):
             questions.accept_delivery(session['id'], input_id)
+        elif (session.get('externalAgent') and status in {'unknown', 'failed'}
+              and (questions := getattr(self, 'questions', None))):
+            record = questions.for_input(session['id'], input_id)
+            if record and record['delivery']['status'] in {'sending', 'queued'}:
+                record['delivery']['status'] = 'unknown' if status == 'unknown' else 'rejected'
+                questions.store.put(record)
         message = next((row for row in session['messages'] if row.get('inputId') == input_id and row.get('role') == 'user'), None)
         row = self.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
         parsed_receipt = receipt_mapping(row[0]) if row else None

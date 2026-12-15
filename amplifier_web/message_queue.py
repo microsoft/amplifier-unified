@@ -45,6 +45,8 @@ def _check_revision(session, expected):
 
 
 def _source(session):
+    if session.get('externalAgent'):
+        return {'kind': 'external', 'workspace': session.get('workspace'), 'conversationId': session['id']}
     return {'workspace': session.get('workspace'),
             'nativeIdentity': session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']}
 
@@ -65,8 +67,11 @@ def enqueue(service, session, args, input_id, origin):
     from .message_interactions import resolve_quote, resolve_document, document_text
     from .next_message_configuration import _startup_inputs
 
-    if session.get('externalAgent') or session.get('sessionKind', 'root') != 'root':
+    if session.get('sessionKind', 'root') != 'root':
         raise AppError('Waiting messages are available in Amplifier chats.', 409)
+    external = bool(session.get('externalAgent'))
+    from .external_queue import capture
+    external_capture = capture(service, session, args) if external else None
     if args.get('expectedGenerationId') is not None or args.get('recoveryAllowance') is not None:
         raise AppError('Queue a new message without a current-run or recovery request.', 400)
     if ('expectedInterruptionRevision' in args
@@ -79,6 +84,8 @@ def enqueue(service, session, args, input_id, origin):
             and args['expectedConfigurationRevision'] != session.get('nextMessageRevision', 0)):
         raise AppError('Next message settings changed. Review them before adding the message.', 409)
     queue = _queue(session)
+    if external and not queue['items']:
+        queue = {**queue, 'status': 'ready'}  # Fresh post-Stop intent, not release of older intent.
     private = session.get('_queuedMessageInputs', {})
     if not isinstance(input_id, str) or not input_id or input_id in private or any(
             item['id'] == input_id for item in queue['items']):
@@ -106,8 +113,8 @@ def enqueue(service, session, args, input_id, origin):
         text = 'Please review the attached files.'
     # Queue settings, not one transcript copy per waiting item. A fork's
     # eventual turn uses its current history, including intervening replies.
-    captured = copy.deepcopy({key: value for key, value in _startup_inputs(session).items()
-                              if key != 'messages'})
+    captured = (external_capture if external else copy.deepcopy({
+        key: value for key, value in _startup_inputs(session).items() if key != 'messages'}))
     captured.update(queueSource=_source(session), queueOrigin=origin,
                     queueSurfaceInput=copy.deepcopy(service.surface_context.bind_input(session['id'])),
                     queueConfigurationRevision=service.state.get('configurationRevision', 0))
@@ -141,6 +148,14 @@ def _waiting(session, queue, item_id):
 
 def _check_source(session, captured):
     from .next_message_configuration import target
+    if session.get('externalAgent'):
+        from .external_conversation import addressed
+        binding = addressed(session, captured.get('queueParticipant'))
+        sources = session['_externalAgentSource']
+        source = sources['participants'][binding['id']] if 'participants' in sources else sources
+        if captured.get('queueSource') == _source(session) and captured.get('queueEndpoint') == source:
+            return
+        raise AppError('The queued agent binding changed. Nothing was sent.', 409, code='source_changed')
     if captured.get('queueSource') != _source(session) or target(captured) != target(session):
         raise AppError('The conversation source changed. Edit this waiting message before sending it.',
                        409, code='source_changed')

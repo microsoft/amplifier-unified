@@ -208,9 +208,10 @@ async def test_stop_fences_admitted_message_before_connection_and_overlapping_in
         {'sessionId': session['id'], 'text': 'stopped before launch'}, command_id='fenced-external'))
     try:
         await asyncio.wait_for(entered.wait(), 5)
-        with pytest.raises(AppError, match='still working'):
-            await app.dispatch('conversation.send', {'sessionId': session['id'], 'text': 'overlap'}, command_id='overlap-external')
+        queued = await app.dispatch('conversation.send', {'sessionId': session['id'], 'text': 'overlap'}, command_id='overlap-external')
+        assert queued['delivery'] == 'queued'
         await app.dispatch('conversation.stop', {'sessionId': session['id']}, command_id='fence-stop')
+        assert not session['queuedMessages']['items']
         release.set()
         receipt = await sending
         assert receipt['delivery'] == 'failed'
