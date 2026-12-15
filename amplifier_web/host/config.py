@@ -286,7 +286,7 @@ class HostConfig:
         for original in originals:
             identity = original.get('id') or original.get('instance_id') or original['module'].removeprefix('provider-')
             patch = merge(overrides.get(original['module'], {}), overrides.get(identity, {}))
-            row = merge(original, {key:value for key,value in patch.items() if key in {'source','config'}})
+            row = merge(original, {key:value for key,value in patch.items() if key in {'source','config','label'}})
             row['enabled'] = original.get('enabled', True) and patch.get('enabled') is not False and identity not in disabled
             rows.append(row)
         return sorted(rows, key=lambda row: row.get('config', {}).get('priority', 100))

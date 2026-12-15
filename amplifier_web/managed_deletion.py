@@ -1,4 +1,4 @@
-"""Reviewed, recoverable deletion of explicitly allocated managed conversations.
+"""Recoverable permanent deletion of managed chats, workspace chats, and reviewed history.
 
 The journal records ownership, not chat content. A confirmed tombstone is saved
 before any files move. Startup resumes incomplete cleanup before hydrating views.
@@ -26,7 +26,7 @@ from .managed_chats import is_managed, metadata
 from .session_files import amplifier_home, project_slug, validate_id
 
 ACTIVE = {'working', 'running', 'starting', 'ready', 'queued', 'pending', 'stopping', 'cancel_requested'}
-BUSY = 'Finish or stop this chat’s active work and pending interactions before deleting it.'
+BUSY = 'Finish or stop this chat\u2019s active work and pending interactions before deleting it.'
 UNOWNED = 'The saved chat ownership could not be verified. Its files were preserved.'
 LOG = logging.getLogger(__name__)
 
@@ -47,9 +47,9 @@ def tombstones(db):
 class CatalogSuppression:
     """Interpret the existing deletion journal; never mutate the native catalog.
 
-    Managed-chat deletion owns its whole project. History cleanup owns only its
-    reviewed identities, including descendants, even when the review selected
-    every then-existing session. Future sessions in that workspace remain valid.
+    Managed-chat deletion owns its whole project. Workspace-chat deletion and
+    history cleanup own only their specific identities (including descendants).
+    Future sessions in that workspace remain valid.
     """
     def __init__(self, db):
         self.projects, self.ids = set(), set()
@@ -144,6 +144,7 @@ def _safe_contained_link(root, item):
 
 
 def _inventory(path):
+    """Strict recursive file inventory kept for storage_usage and backup cleanup."""
     path = _safe(path)
     if not path.exists():
         return None
@@ -170,44 +171,217 @@ def _inventory(path):
             'fileCount': sum(1 for row in rows if row[4]), 'fileBytes': sum(row[2] for row in rows)}
 
 
-def _scope(app, sid):
-    row = app._session(sid)
-    if not is_managed(row):
-        raise ValueError('Only chats created without a workspace can be deleted. Archive this workspace chat instead.')
-    folder = Path(row.get('workspace', '')).absolute()
+def _mountpoints():
+    """Return active mountpoint paths from /proc/self/mountinfo (covers bind mounts)."""
+    mountinfo = Path('/proc/self/mountinfo')
+    if not mountinfo.is_file():
+        return ()
+    mounts = []
     try:
-        canonical = str(uuid.UUID(folder.parent.name)) == folder.parent.name
-    except ValueError:
-        canonical = False
-    if not canonical or folder != app.data_dir.resolve()/'chats'/folder.parent.name/'files':
-        raise ValueError(UNOWNED)
-    _safe(folder)
-    marker = metadata(folder)
-    if marker is None or folder != app.data_dir.resolve()/'chats'/marker['id']/'files':
-        raise ValueError(UNOWNED)
-    root = folder.parent
-    _safe(root/'managed-chat.json')
-    native_id = row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
+        for line in mountinfo.read_text(errors='replace').splitlines():
+            parts = line.split(' ')
+            if len(parts) < 5:
+                continue
+            raw = parts[4]
+            # Decode octal escape sequences (\040, \011, \012, \134) used by mountinfo.
+            decoded = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), raw)
+            mounts.append(Path(decoded))
+    except OSError:
+        return ()
+    return tuple(mounts)
+
+
+def _check_no_mounts(path, root_dev=None):
+    """Refuse mounted filesystems (including same-fs bind mounts) without refusing symlinks.
+
+    In-tree symlinks (e.g. node_modules/.bin, .venv/bin/python) are unlinked
+    safely by shutil.rmtree (avoids_symlink_attacks) without following targets,
+    while mountpoints (sshfs, tmpfs, bind mounts) must never be traversed or emptied.
+    """
+    info = path.lstat()
+    if root_dev is None:
+        root_dev = info.st_dev
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    resolved_root = path.resolve()
+    for mount in _mountpoints():
+        if mount != resolved_root and mount.is_relative_to(resolved_root):
+            raise ValueError('This chat contains a mounted filesystem. Its files were preserved.')
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            for item in it:
+                if item.is_symlink():
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    child_info = item.stat(follow_symlinks=False)
+                    if child_info.st_dev != root_dev:
+                        raise ValueError('This chat contains a mounted filesystem. Its files were preserved.')
+                    stack.append(Path(item.path))
+
+
+def _file_stamp(path, info):
+    """Lightweight deterministic stamp of owned files (allows in-tree symlinks)."""
+    if stat.S_ISREG(info.st_mode):
+        return hashlib.sha256(_json([[info.st_ino, info.st_size, info.st_mtime_ns]]).encode()).hexdigest()
+    rows = []
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for item in entries:
+            rel = str(Path(item.path).relative_to(path))
+            if item.is_symlink():
+                rows.append([rel, 'L', os.readlink(item.path)])
+                continue
+            st = item.stat(follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                rows.append([rel, 'D', st.st_ino])
+                stack.append(Path(item.path))
+            else:
+                rows.append([rel, 'F', st.st_ino, st.st_size, st.st_mtime_ns])
+    rows.sort()
+    return hashlib.sha256(_json(rows).encode()).hexdigest()
+
+
+def _target_stat(path, *, include_counts=False, include_stamp=False):
+    """Stat only the top-level target path; allow in-tree symlinks, refuse mounts.
+
+    Top-level root/ancestor symlinks are still refused via _safe(). Inside an
+    owned directory (e.g. node_modules/.bin or .venv/bin/python), shutil.rmtree
+    uses avoids_symlink_attacks (openat/unlinkat O_NOFOLLOW) and unlinks links
+    without following them or touching external targets.
+    """
+    path = _safe(path)
+    if not path.exists():
+        return None
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError('This chat contains a symbolic link or special file. Its files were preserved.')
+    if stat.S_ISDIR(info.st_mode):
+        _check_no_mounts(path, info.st_dev)
+    entry = {'path': str(path), 'device': info.st_dev, 'inode': info.st_ino}
+    if include_counts:
+        count, size = _count_files(path, info)
+        entry['fileCount'] = count
+        entry['fileBytes'] = size
+    if include_stamp:
+        entry['fileStamp'] = _file_stamp(path, info)
+    return entry
+
+
+def _count_files(path, info, *, max_entries=10000):
+    if stat.S_ISREG(info.st_mode):
+        return 1, info.st_size
+    count = size = seen = 0
+    stack = [path]
+    while stack and seen < max_entries:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for item in it:
+                    seen += 1
+                    if seen > max_entries:
+                        break
+                    try:
+                        if item.is_symlink():
+                            continue
+                        if item.is_dir(follow_symlinks=False):
+                            stack.append(Path(item.path))
+                        elif item.is_file(follow_symlinks=False):
+                            count += 1
+                            size += item.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return count, size
+
+
+def _lookup_session(app, sid, *, allow_deleting=False):
+    if not allow_deleting:
+        return app._session(sid)
+    for row in app.state.get('sessions', []):
+        if row['id'] == sid:
+            return row
+    return app._session(sid)
+
+
+def _scope(app, sid, *, allow_deleting=False):
+    row = _lookup_session(app, sid, allow_deleting=allow_deleting)
     from .session_navigation import is_top_level
-    if native_id != marker['id'] or not is_top_level(row):
-        raise ValueError('Delete the managed conversation that owns this worker instead.')
+    if is_managed(row):
+        folder = Path(row.get('workspace', '')).absolute()
+        try:
+            canonical = str(uuid.UUID(folder.parent.name)) == folder.parent.name
+        except ValueError:
+            canonical = False
+        if not canonical or folder != app.data_dir.resolve()/'chats'/folder.parent.name/'files':
+            raise ValueError(UNOWNED)
+        _safe(folder)
+        marker = metadata(folder)
+        if marker is None or folder != app.data_dir.resolve()/'chats'/marker['id']/'files':
+            raise ValueError(UNOWNED)
+        root = folder.parent
+        _safe(root/'managed-chat.json')
+        native_id = row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
+        if native_id != marker['id'] or not is_top_level(row):
+            raise ValueError('Delete the managed conversation that owns this worker instead.')
+        directory = getattr(app, 'directory', None)
+        sessions = ([app._admit_session(item) for item in directory.select('workspace=?', (str(folder),), limit=-1)]
+                    if directory is not None else [item for item in app.state['sessions'] if item.get('workspace') == str(folder)])
+        ids = {row['id'], marker['id']}
+        for item in sessions:
+            if item['id'] != row['id'] and is_top_level(item):
+                raise ValueError('Another conversation uses this chat folder. Archive it instead; no files were removed.')
+            ids.update(filter(None, (item['id'], item.get('nativeIdentity'), item.get('runtimeSessionId'))))
+        children = (directory.select('parent_id IN (SELECT value FROM json_each(?))', (json.dumps(sorted(ids)),), limit=-1)
+                    if directory is not None else app.state['sessions'])
+        for item in children:
+            if item.get('parentId') in ids and not is_top_level(item) and item.get('workspace') != str(folder):
+                raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
+        marker = {**marker, 'managed': True}
+        return row, marker, sessions, ids
+
+    # Workspace chat: delete only this conversation's history/records; preserve workspace files.
+    if not is_top_level(row):
+        raise ValueError('Delete the conversation that owns this worker instead.')
+    workspace = row.get('workspace', '')
+    if not isinstance(workspace, str) or not workspace:
+        raise ValueError(UNOWNED)
+    native_id = row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id']
+    validate_id(row['id'])
+    validate_id(native_id)
     directory = getattr(app, 'directory', None)
-    sessions = ([app._admit_session(item) for item in directory.select('workspace=?', (str(folder),), limit=-1)]
-                if directory is not None else [item for item in app.state['sessions'] if item.get('workspace') == str(folder)])
-    ids = {row['id'], marker['id']}
-    for item in sessions:
-        if item['id'] != row['id'] and is_top_level(item):
-            raise ValueError('Another conversation uses this chat folder. Archive it instead; no files were removed.')
-        ids.update(filter(None, (item['id'], item.get('nativeIdentity'), item.get('runtimeSessionId'))))
-    children = (directory.select('parent_id IN (SELECT value FROM json_each(?))', (json.dumps(sorted(ids)),), limit=-1)
-                if directory is not None else app.state['sessions'])
-    for item in children:
-        if item.get('parentId') in ids and not is_top_level(item) and item.get('workspace') != str(folder):
-            raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
-    return row, marker, sessions, ids
+    ids = {row['id'], native_id}
+    sessions_by_id = {row['id']: row}
+    while True:
+        children = (directory.select('parent_id IN (SELECT value FROM json_each(?))', (json.dumps(sorted(ids)),), limit=-1)
+                    if directory is not None else app.state['sessions'])
+        added = False
+        for item in children:
+            if item.get('parentId') in ids and not is_top_level(item):
+                if item.get('workspace') and item.get('workspace') != workspace:
+                    raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
+                admitted = app._admit_session(item) if directory is not None and item['id'] not in sessions_by_id else item
+                if admitted['id'] not in sessions_by_id:
+                    sessions_by_id[admitted['id']] = admitted
+                    added = True
+                before = len(ids)
+                ids.update(filter(None, (admitted['id'], admitted.get('nativeIdentity'), admitted.get('runtimeSessionId'))))
+                if len(ids) != before:
+                    added = True
+        if not added:
+            break
+    marker = {'id': native_id, 'workspace': workspace, 'managed': False}
+    if row.get('nativeProject'):
+        marker['project'] = row['nativeProject']
+    return row, marker, list(sessions_by_id.values()), ids
 
 
-def _idle(app, sessions, ids):
+def _idle(app, sessions, ids, *, ignore_deleting=False):
     from .execution_suspension import read, retained
     publishing = getattr(app, 'publishing', None)
     if publishing and any(publishing.owns_records(sid) for sid in ids):
@@ -217,7 +391,7 @@ def _idle(app, sessions, ids):
     for row in sessions:
         if row.get('naming', {}).get('status') == 'working':
             raise ValueError(BUSY)
-        if row.get('status') in ACTIVE or row.get('configurationBusy') or row.get('_deleting') or row.get('ownership', {}).get('status') in {'blocked','yielding','yielded','yield-failed','taking-over'}:
+        if row.get('status') in ACTIVE or row.get('configurationBusy') or (not ignore_deleting and row.get('_deleting')) or row.get('ownership', {}).get('status') in {'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'}:
             raise ValueError(BUSY)
         if any(item.get('status') in ACTIVE or item.get('persistent') and item.get('status') == 'idle' for item in row.get('workers', [])):
             raise ValueError(BUSY)
@@ -228,12 +402,12 @@ def _idle(app, sessions, ids):
     # Include the exact native IDs in this deletion, even without an open view.
     for identity in ids:
         if retained(read(app.data_dir, identity)):
-            raise ValueError('Cancel this chat’s paused response before deleting it.')
+            raise ValueError('Cancel this chat\u2019s paused response before deleting it.')
     # Scheduling can create new conversations. Until its ownership is explicitly
     # detached, refuse instead of deleting an independent destination or replaying.
     for record in app.schedules.store.list():
         if record.get('sessionId') in ids and record.get('status') != 'cancelled':
-            raise ValueError('Cancel this chat’s schedules before deleting it, or archive the chat.')
+            raise ValueError('Cancel this chat\u2019s schedules before deleting it, or archive the chat.')
     from amplifier_scheduling.store import ACTIVE_RUNS
     for encoded, in app.schedules.store.db.execute('SELECT value FROM schedule_runs'):
         run = json.loads(encoded)
@@ -241,85 +415,155 @@ def _idle(app, sessions, ids):
             raise ValueError(BUSY)
     journal = app.operations.journal
     with journal.lock:
-        for encoded, in journal.db.execute('SELECT value FROM operations WHERE session_id IN ('+','.join('?'*len(ids))+')', tuple(ids)):
-            if json.loads(encoded).get('state', json.loads(encoded).get('status')) in ACTIVE | {'outcome_unknown'}:
+        for encoded, in journal.db.execute('SELECT value FROM operations WHERE session_id IN (' + ','.join('?' * len(ids)) + ')', tuple(ids)):
+            entry = json.loads(encoded)
+            if entry.get('state', entry.get('status')) in ACTIVE | {'outcome_unknown'}:
                 raise ValueError(BUSY)
     if 'smart_tool_operations' in _tables(app.db):
         for encoded, in app.db.execute('SELECT value FROM smart_tool_operations'):
             item = json.loads(encoded)
             if _owned(item, ids) and item.get('status', item.get('phase')) in ACTIVE:
                 raise ValueError(BUSY)
-    if (_owned(app.state.get('voice'), ids) and app.state['voice'].get('status') not in {'disconnected','error'}) or any(_owned(item, ids) for item in app.state.get('voice', {}).get('calls', [])):
+    if (_owned(app.state.get('voice'), ids) and app.state['voice'].get('status') not in {'disconnected', 'error'}) or any(_owned(item, ids) for item in app.state.get('voice', {}).get('calls', [])):
         raise ValueError(BUSY)
+    reservations = app.data_dir / 'workspace-resources' / 'reservations.sqlite3'
+    if reservations.exists() and ids:
+        from contextlib import closing
+        _safe(reservations)
+        id_list = sorted(ids)
+        marks = ','.join('?' * len(id_list))
+        with closing(sqlite3.connect(reservations, timeout=5)) as rdb:
+            if 'allocations' in _tables(rdb):
+                active_env = rdb.execute(
+                    f"SELECT 1 FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment' LIMIT 1",
+                    id_list,
+                ).fetchone()
+                if active_env is not None:
+                    raise ValueError('Stop or remove this chat\u2019s active test environment before deleting it.')
+
+
+def _owned_orphan_paths(home, ids):
+    result = []
+    for identity in sorted(ids):
+        validate_id(identity)
+        result.append(home / 'runtime-reports' / identity)
+        result.append(home / 'workspace-resources' / 'owned' / hashlib.sha256(identity.encode()).hexdigest())
+    return result
 
 
 def _paths(app, marker, sessions, ids):
+    managed = marker.get('managed', True)
     folder = Path(marker['workspace'])
-    project = project_slug(folder)
-    native = _safe(amplifier_home()/'projects'/project/'sessions')
-    paths = [folder.parent]
+    project = marker.get('project') or project_slug(folder)
+    native = _safe(amplifier_home() / 'projects' / project / 'sessions')
+    paths = [folder.parent] if managed else []
     native_ids = {marker['id']}
     native_meta = {}
-    if native.exists():
-        for directory in native.iterdir():
-            # Foundation keeps stable metadata locks beside session directories.
-            # They contain no chat content and must keep their lock inode.
-            if directory.name.startswith('.') and directory.name.endswith('.metadata.lock'):
-                identity = directory.name[1:-len('.metadata.lock')]
+    if managed:
+        if native.exists():
+            for directory in native.iterdir():
+                # Foundation keeps stable metadata locks beside session directories.
+                # They contain no chat content and must keep their lock inode.
+                if directory.name.startswith('.') and directory.name.endswith('.metadata.lock'):
+                    identity = directory.name[1:-len('.metadata.lock')]
+                    validate_id(identity)
+                    if not _safe(directory).is_file() or not (native / identity).is_dir():
+                        raise ValueError(UNOWNED)
+                    continue
+                validate_id(directory.name)
+                _safe(directory)
+                if not directory.is_dir():
+                    raise ValueError(UNOWNED)
+                meta_path = directory / 'metadata.json'
+                if meta_path.exists():
+                    info = json.loads(_safe(meta_path).read_text())
+                    if info.get('working_dir', info.get('workspace')) != str(folder):
+                        raise ValueError(UNOWNED)
+                    native_meta[directory.name] = info
+                elif directory.name not in ids:
+                    raise ValueError(UNOWNED)
+                native_ids.add(directory.name)
+            for identity, info in native_meta.items():
+                seen = {identity}
+                while identity != marker['id']:
+                    identity = native_meta.get(identity, {}).get('parent_id')
+                    if not identity or identity in seen:
+                        raise ValueError('Unrelated history uses this folder. Archive the chat instead; its history was preserved.')
+                    seen.add(identity)
+            paths.extend(native / identity for identity in native_ids)
+    else:
+        # Workspace chat: locate only this root and its descendant worker dirs,
+        # leaving sibling conversations in the same project completely untouched.
+        if native.is_dir():
+            records = {}
+            for directory in native.iterdir():
+                if directory.name.startswith('.') or not directory.is_dir() or directory.is_symlink():
+                    continue
+                meta_path = directory / 'metadata.json'
+                if meta_path.is_file() and not meta_path.is_symlink():
+                    try:
+                        info = json.loads(meta_path.read_text())
+                        if isinstance(info, dict):
+                            records[directory.name] = info
+                    except (OSError, ValueError):
+                        continue
+            from .native_history import classify_session
+            while True:
+                children = {
+                    sid for sid, info in records.items()
+                    if sid not in native_ids
+                    and info.get('parent_id') in native_ids
+                    and classify_session(sid, info)[0] != 'root'
+                }
+                if not children:
+                    break
+                native_ids |= children
+            for identity in sorted(native_ids):
                 validate_id(identity)
-                if not _safe(directory).is_file() or not (native/identity).is_dir():
-                    raise ValueError(UNOWNED)
-                continue
-            validate_id(directory.name)
-            _safe(directory)
-            if not directory.is_dir():
-                raise ValueError(UNOWNED)
-            meta_path = directory/'metadata.json'
-            if meta_path.exists():
-                info = json.loads(_safe(meta_path).read_text())
-                if info.get('working_dir', info.get('workspace')) != str(folder):
-                    raise ValueError(UNOWNED)
-                native_meta[directory.name] = info
-            elif directory.name not in ids:
-                raise ValueError(UNOWNED)
-            native_ids.add(directory.name)
-        for identity, info in native_meta.items():
-            seen = {identity}
-            while identity != marker['id']:
-                identity = native_meta.get(identity, {}).get('parent_id')
-                if not identity or identity in seen:
-                    raise ValueError('Unrelated history uses this folder. Archive the chat instead; its history was preserved.')
-                seen.add(identity)
-        paths.extend(native/identity for identity in native_ids)
+                target = native / identity
+                if target.exists():
+                    _safe(target)
+                    if not target.is_dir():
+                        raise ValueError(UNOWNED)
+                    info = records.get(identity)
+                    if info is not None:
+                        recorded_ws = info.get('working_dir') or info.get('workspace')
+                        if recorded_ws and recorded_ws != str(folder):
+                            raise ValueError(UNOWNED)
+                        native_meta[identity] = info
+                    paths.append(target)
+
     ids.update(native_ids)
     from amplifier_foundation.session.shared_state import SharedSessionStore
     for identity in ids:
         validate_id(identity)
-        paths.append(app.data_dir/'sessions'/identity)
+        paths.append(app.data_dir / 'sessions' / identity)
+    paths.extend(_owned_orphan_paths(app.data_dir, ids))
     # Native workers run under their verified root's execution lease. Their IDs
     # need not be shared-store addresses. Keep every native path in the plan;
     # only checkpoint/lease addresses use Foundation's stricter root grammar.
     shared_ids = {identity for identity in native_ids if shared_identity(identity)}
-    if marker['id'] not in shared_ids or any(identity not in native_meta for identity in native_ids - shared_ids):
+    if managed and (marker['id'] not in shared_ids or any(identity not in native_meta for identity in native_ids - shared_ids)):
         raise ValueError(UNOWNED)
     for identity in native_ids - shared_ids:
-        fence = _safe(native/identity/'transfer-fence.json')
+        fence = native / identity / 'transfer-fence.json'
         if fence.exists():
+            _safe(fence)
             raise ValueError('A native worker has a transfer fence. Its history was preserved.')
     for identity in sorted(shared_ids):
-        store = SharedSessionStore(folder, identity)
+        store = (SharedSessionStore(folder, identity) if managed
+                 else SharedSessionStore.from_identity({'version': 1, 'workspace': str(folder), 'sessionId': identity}))
         _safe(store.checkpoint_path)
         if store.checkpoint_path.exists():
             store.read()  # validates workspace/session identity before deletion
             paths.append(store.checkpoint_path)
     ci_root = os.environ.get('AMPLIFIER_CONTEXT_INTELLIGENCE_BASE_PATH', '').strip()
     if ci_root:
-        ci = _safe(Path(ci_root).expanduser().absolute()/project/'sessions')
+        ci = _safe(Path(ci_root).expanduser().absolute() / project / 'sessions')
         if ci != native:
-            # Only this chat's native IDs; a foreign capture directory is a blocker.
-            if ci.exists() and any(item.name not in native_ids for item in ci.iterdir()):
+            if managed and ci.exists() and any(item.name not in native_ids for item in ci.iterdir()):
                 raise ValueError('Unexpected capture history uses this folder. Its files were preserved.')
-            paths.extend(ci/identity for identity in native_ids)
+            paths.extend(ci / identity for identity in native_ids)
     return list(dict.fromkeys(paths)), project, native_ids, shared_ids
 
 
@@ -328,7 +572,7 @@ def _scrub_local(record, ids, artifacts):
     for key in ('drafts', 'attachments', 'canvasTabs'):
         value = result.get(key)
         if isinstance(value, dict):
-            result[key] = {k:v for k,v in value.items() if k not in ids}
+            result[key] = {k: v for k, v in value.items() if k not in ids}
     if 'questionAttachments' in result:
         result['questionAttachments'] = {
             key: value for key, value in result['questionAttachments'].items()
@@ -354,12 +598,50 @@ def _prune(value, ids, artifacts):
     return None if isinstance(value, str) and value in ids | artifacts else value
 
 
+def _retained_view(state, plan):
+    """Non-mutating, shallowly filtered retained state for reference checks.
+
+    Avoids deep-copying megabytes of unrelated conversations during planning.
+    """
+    ids, artifacts = set(plan['ids']), set(plan['artifactIds'])
+    retained = dict(state)
+    retained['sessions'] = [
+        row for row in state.get('sessions', [])
+        if row['id'] not in ids and (plan.get('preserveWorkspace') or row.get('workspace') != plan['workspace'])
+    ]
+    retained['pinnedSessionIds'] = [sid for sid in state.get('pinnedSessionIds', []) if sid not in ids]
+    if 'conversationOrganization' in state:
+        library = dict(state['conversationOrganization'])
+        library['archived'] = {sid: v for sid, v in library.get('archived', {}).items() if sid not in ids}
+        library['collections'] = [
+            {**row, 'sessionIds': [sid for sid in row['sessionIds'] if sid not in ids]}
+            for row in library.get('collections', [])
+        ]
+        retained['conversationOrganization'] = library
+    retained['canvasArtifacts'] = [row for row in state.get('canvasArtifacts', []) if row.get('id') not in artifacts]
+    for key in ('runtimeControl', 'canvasApps', 'smartTools'):
+        if key in state:
+            retained[key] = _prune(state[key], ids, artifacts)
+    if 'events' in state:
+        retained['events'] = [row for row in state['events'] if not _mentions(row, ids)]
+    if state.get('selectedSessionId') in ids:
+        retained['selectedSessionId'] = None
+        retained['selectedWorkspaceId'] = None
+        retained['canvas'] = {}
+    elif state.get('canvas', {}).get('id') in artifacts or _owned(state.get('canvas'), ids):
+        retained['canvas'] = {}
+    for key in ('canvasViews', 'canvasTabs'):
+        if key in state:
+            retained[key] = _prune(state[key], ids, artifacts)
+    return retained
+
+
 def scrub_state(state, plan):
     ids, artifacts = set(plan['ids']), set(plan['artifactIds'])
     state['sessions'] = [row for row in state.get('sessions', []) if row['id'] not in ids and (plan.get('preserveWorkspace') or row.get('workspace') != plan['workspace'])]
     state['pinnedSessionIds'] = [sid for sid in state.get('pinnedSessionIds', []) if sid not in ids]
     library = state.get('conversationOrganization', {})
-    library['archived'] = {sid:v for sid,v in library.get('archived', {}).items() if sid not in ids}
+    library['archived'] = {sid: v for sid, v in library.get('archived', {}).items() if sid not in ids}
     for row in library.get('collections', []):
         row['sessionIds'] = [sid for sid in row['sessionIds'] if sid not in ids]
     state['canvasArtifacts'] = [row for row in state.get('canvasArtifacts', []) if row.get('id') not in artifacts]
@@ -374,10 +656,12 @@ def scrub_state(state, plan):
 
 def _app_rows(app, ids):
     rows = []
+    tables = _tables(app.db)
+    marks = ','.join('?' * len(ids))
     for table in ('conversation_shares', 'questions', 'output_records'):
-        if table in _tables(app.db):
-            rows += [[table, identity, json.loads(value)] for identity, value in app.db.execute('SELECT id,value FROM '+table+' WHERE session_id IN ('+','.join('?'*len(ids))+')', tuple(ids))]
-    if 'smart_tool_operations' in _tables(app.db):
+        if table in tables:
+            rows += [[table, identity, json.loads(value)] for identity, value in app.db.execute('SELECT id,value FROM ' + table + ' WHERE session_id IN (' + marks + ')', tuple(ids))]
+    if 'smart_tool_operations' in tables:
         rows += [['smart_tool_operations', identity, json.loads(value)] for identity, value in app.db.execute('SELECT id,value FROM smart_tool_operations') if _owned(json.loads(value), ids)]
     return rows
 
@@ -401,25 +685,22 @@ def _resources(app, removed_values, retained):
     # Owned DB rows are omitted explicitly; other durable stores keep references.
     retained_values = [retained]
     tables = _tables(app.db)
+    removed_encoded = getattr(app, '_delete_removed_values', set())
     for table in ('client_views', 'smart_tool_operations', 'conversation_shares', 'output_records'):
         if table in tables:
-            retained_values.extend(json.loads(value) for value, in app.db.execute('SELECT value FROM '+table) if value not in app._delete_removed_values)
+            retained_values.extend(json.loads(value) for value, in app.db.execute('SELECT value FROM ' + table) if value not in removed_encoded)
     kept = expand(list(references(retained_values)))
     return sorted(candidates - kept), kept
 
-def _cold_roots(app, ids):
-    """Exact payload manifests remain deletion-owned after snapshot hydration.
 
-    Explicit read snapshots materialize bodies without their private markers.
-    Consult both live manifests and the last committed roots, partitioned by
-    the same confirmed conversation scope. Unrelated chats retain shared blobs.
-    """
+def _cold_roots(app, ids):
+    """Exact payload manifests remain deletion-owned after snapshot hydration."""
     states = [app._state]
     from .state_records import load
     committed = load(app.db)
     if committed:
         states.append(committed)
-    removed, retained = [], []
+    removed_list, retained_list = [], []
     for state in states:
         records = [(row['id'], row) for row in state.get('sessions', [])]
         records.extend(state.get('runtimeControl', {}).items())
@@ -428,114 +709,196 @@ def _cold_roots(app, ids):
             if row.get('$viewPayload'):
                 manifest = {**manifest, '$viewPayload': row['$viewPayload']}
             if manifest:
-                (removed if identity in ids else retained).append(copy.deepcopy(manifest))
-    return removed, retained
+                (removed_list if identity in ids else retained_list).append(copy.deepcopy(manifest))
+    return removed_list, retained_list
 
 
-def plan(app, sid, history=None):
-    if history is not None:
-        from .history_cleanup import scope
-        row, marker, sessions, ids, paths, project, native_ids = scope(app, history)
-        shared_ids = native_ids  # history cleanup refuses unsupported identities
-    else:
-        row, marker, sessions, ids = _scope(app, sid)
-        paths, project, native_ids, shared_ids = _paths(app, marker, sessions, ids)
-    artifacts = [item for item in app.state.get('canvasArtifacts', []) if _owned(item, ids)]
-    artifact_ids = [item['id'] for item in artifacts]
-    owned_rows = _app_rows(app, ids)
-    provisional = {'ids': sorted(ids), 'workspace': marker['workspace'], 'artifactIds': artifact_ids, **({'preserveWorkspace': True, 'historySelection': history} if history is not None else {})}
-    retained = copy.deepcopy(app._state)
-    scrub_state(retained, provisional)
-    retained_clients = [_scrub_local(value, ids, set(artifact_ids)) for value in app.clients.records.values()]
+def _compute_resources_and_attachments(app, ids, sessions, artifacts, owned_rows, provisional, paths):
+    retained = _retained_view(app._state, provisional)
+    artifact_id_set = set(provisional['artifactIds'])
+    retained_clients = [_scrub_local(value, ids, artifact_id_set) for value in app.clients.records.values()]
     values = [sessions, artifacts, [item[2] for item in owned_rows], [value for value in app.clients.records.values() if value.get('selectedSessionId') in ids]]
     # Private question drafts are keyed by question, not current selection.
-    # Include only this deletion's bindings even when their browser is elsewhere.
     values.extend(binding for client in app.clients.records.values()
                   for binding in client.get('questionAttachments', {}).values()
                   if (binding.get('owner') or {}).get('sessionId') in ids)
     cold_removed, cold_retained = _cold_roots(app, ids)
     values.extend(cold_removed)
     retained_clients.extend(cold_retained)
-    # Resource graph retention is evaluated using scrubbed client values.
     removed_encoded = set()
+    tables = _tables(app.db)
     for table, identity, _ in owned_rows:
-        removed_encoded.add(app.db.execute('SELECT value FROM '+table+' WHERE id=?', (identity,)).fetchone()[0])
-    removed_encoded.update(value for value, in app.db.execute('SELECT value FROM client_views'))
+        row_enc = app.db.execute('SELECT value FROM ' + table + ' WHERE id=?', (identity,)).fetchone()
+        if row_enc:
+            removed_encoded.add(row_enc[0])
+    if 'client_views' in tables:
+        removed_encoded.update(value for value, in app.db.execute('SELECT value FROM client_views'))
     app._delete_removed_values = removed_encoded
     try:
         resources, kept_resources = _resources(app, values, [retained, retained_clients])
     finally:
         del app._delete_removed_values
-    paths.extend(app.data_dir/'artifacts'/(identity+'.json') for identity in resources)
-    # Attachments are shared globally. Preserve references in other chat records,
-    # immutable bodies and native transcripts, including independent copies.
+
+    # Attachments are shared globally. Only scan if this chat references any attachments.
     encoded = _json(values)
     candidates = {identity for identity in re.findall(r'(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])', encoded)
-                  if (app.data_dir/'attachments'/identity).exists()}
+                  if (app.data_dir / 'attachments' / identity).exists()}
+    if not candidates:
+        return resources, []
+
     retained_tables = []
-    for table, column in (('feedback_attachments','metadata'), ('feedback_requests','payload'), ('feedback_requests','receipt'), ('feedback_followups','payload'), ('feedback_followups','receipt')):
-        if table in _tables(app.db):
-            retained_tables.extend(value for value, in app.db.execute('SELECT '+column+' FROM '+table))
+    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
+        if table in tables:
+            retained_tables.extend(value for value, in app.db.execute('SELECT ' + column + ' FROM ' + table))
     keep_text = _json([retained, retained_clients, retained_tables])
-    shared = {identity for identity in candidates if identity in keep_text}
-    if candidates - shared:
-        for source in (amplifier_home()/'projects').glob('*/sessions/*'):
-            if source in paths:
-                continue
-            for name in ('transcript.jsonl', 'transcript.jsonl.backup', 'unified/view.json'):
-                path = _safe(source/name)
-                if path.exists():
-                    content = path.read_text(errors='replace')
-                    shared.update(identity for identity in candidates if identity in content)
-        # An indexed old snapshot is not a retaining owner. Only resources
-        # reachable from the post-scrub live/durable roots can protect files.
-        # This is read-only reachability, not garbage collection during preview.
-        from .state_storage import resource
+    remaining = {identity for identity in candidates if identity not in keep_text}
+    # Check reachable kept state_resources (both inline and file-backed artifacts).
+    if remaining and kept_resources and 'state_resources' in tables:
+        from .state_storage import resource as read_resource
+        artifacts_dir = app.data_dir / 'artifacts'
+        cand_bytes = {cand: cand.encode('ascii') for cand in remaining}
         for identity in kept_resources:
-            content = _json(resource(app.db, identity))
-            shared.update(candidate for candidate in candidates if candidate in content)
-    attachments = sorted(candidates-shared)
+            if not remaining:
+                break
+            artifact_file = artifacts_dir / (identity + '.json')
+            if artifact_file.is_file() and not artifact_file.is_symlink():
+                try:
+                    raw = artifact_file.read_bytes()
+                    found = {cand for cand in remaining if cand_bytes[cand] in raw}
+                    if found:
+                        remaining -= found
+                    continue
+                except OSError:
+                    pass
+            content = _json(read_resource(app.db, identity))
+            found = {cand for cand in remaining if cand in content}
+            if found:
+                remaining -= found
+    # Only scan other native transcripts if candidates are STILL unmatched, using
+    # binary read + short-circuiting. Any unreadable transcript conservatively
+    # preserves remaining attachments rather than risking deletion of a shared file.
+    if remaining:
+        excluded_paths = set(paths)
+        cand_bytes = {cand: cand.encode('ascii') for cand in remaining}
+        projects_root = amplifier_home() / 'projects'
+        if projects_root.is_dir():
+            for source in projects_root.glob('*/sessions/*'):
+                if not remaining:
+                    break
+                if source in excluded_paths:
+                    continue
+                for name in ('transcript.jsonl', 'transcript.jsonl.backup', 'unified/view.json'):
+                    if not remaining:
+                        break
+                    target = source / name
+                    if not target.exists() and not target.is_symlink():
+                        continue
+                    if target.is_symlink() or not target.is_file():
+                        remaining.clear()
+                        break
+                    try:
+                        data = target.read_bytes()
+                    except OSError:
+                        remaining.clear()
+                        break
+                    found = {cand for cand in remaining if cand_bytes[cand] in data}
+                    if found:
+                        remaining -= found
+    return resources, sorted(remaining)
+
+
+def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False):
+    if history is not None:
+        from .history_cleanup import scope
+        row, marker, sessions, ids, paths, project, native_ids = scope(app, history)
+        shared_ids = native_ids  # history cleanup refuses unsupported identities
+        paths.extend(_owned_orphan_paths(app.data_dir, ids))
+        paths = list(dict.fromkeys(paths))
+        preserve_workspace = True
+    else:
+        row, marker, sessions, ids = _scope(app, sid)
+        paths, project, native_ids, shared_ids = _paths(app, marker, sessions, ids)
+        preserve_workspace = not marker.get('managed', True)
+    artifacts = [item for item in app.state.get('canvasArtifacts', []) if _owned(item, ids)]
+    artifact_ids = [item['id'] for item in artifacts]
+    owned_rows = _app_rows(app, ids)
+    provisional = {
+        'ids': sorted(ids),
+        'workspace': marker['workspace'],
+        'artifactIds': artifact_ids,
+        **({'preserveWorkspace': True} if preserve_workspace else {}),
+        **({'historySelection': history} if history is not None else {}),
+    }
+    resources, attachments = _compute_resources_and_attachments(app, ids, sessions, artifacts, owned_rows, provisional, paths)
+    paths.extend(app.data_dir / 'artifacts' / (identity + '.json') for identity in resources)
     for identity in attachments:
         from .attachments import metadata as attachment_metadata
         attachment_metadata(app.data_dir, identity)
-        paths.append(app.data_dir/'attachments'/identity)
-    entries = [entry for path in paths if (entry := _inventory(path))]
+        paths.append(app.data_dir / 'attachments' / identity)
+    entries = [entry for path in paths if (entry := (_inventory(path) if history is not None else _target_stat(path, include_counts=include_file_stats, include_stamp=include_file_stamp)))]
+    owned_file_stamps = (
+        [[item['path'], item.get('fileStamp')] for item in entries if 'fileStamp' in item and not item['path'].startswith(str(app.data_dir / 'artifacts')) and not item['path'].startswith(str(app.data_dir / 'attachments'))]
+        if include_file_stamp else None
+    )
     from amplifier_foundation.session.shared_state import SharedSessionStore
-    coordination = [str((SharedSessionStore.from_identity({'version':1, 'workspace':marker['workspace'], 'sessionId':identity}) if history is not None else SharedSessionStore(marker['workspace'], identity)).checkpoint_path.with_name('session.lock')) for identity in sorted(shared_ids)]
-    native = amplifier_home()/'projects'/project/'sessions'
-    metadata_locks = [str(_safe(native/f'.{identity}.metadata.lock')) for identity in sorted(native_ids)
-                      if (native/identity).is_dir()]
+    coordination = [str((SharedSessionStore.from_identity({'version': 1, 'workspace': marker['workspace'], 'sessionId': identity}) if preserve_workspace else SharedSessionStore(marker['workspace'], identity)).checkpoint_path.with_name('session.lock')) for identity in sorted(shared_ids)]
+    checkpoint_dirs = sorted({str((SharedSessionStore.from_identity({'version': 1, 'workspace': marker['workspace'], 'sessionId': identity}) if preserve_workspace else SharedSessionStore(marker['workspace'], identity)).checkpoint_path.parent) for identity in sorted(shared_ids)})
+    native = amplifier_home() / 'projects' / project / 'sessions'
+    metadata_locks = [str(_safe(native / f'.{identity}.metadata.lock')) for identity in sorted(native_ids)
+                      if (native / identity).is_dir()]
     review_identity = {'scope': 'project' if history is not None and not history.get('nativeId') else 'session',
                        'workspace': marker['workspace'],
                        'sessionId': history.get('nativeId') if history is not None else row['id']}
     if row.get('reviewActivityAt') is not None:
         review_identity['lastActivityAt'] = row['reviewActivityAt']
-    return {**provisional, 'reviewIdentity': review_identity, 'id': sid, 'title': row['title'], 'rootId': marker['id'], 'project': project, 'coordinationLocks': coordination,
-        'nativeIds': sorted(native_ids), 'sharedIds': sorted(shared_ids), 'metadataLocks': metadata_locks, 'paths': entries,
-        'contentStamp': hashlib.sha256(_json([sessions, artifacts, owned_rows]).encode()).hexdigest(), 'resourceIds': resources, 'attachmentIds': attachments,
+    return {
+        **provisional,
+        'reviewIdentity': review_identity,
+        'id': sid,
+        'title': row['title'],
+        'rootId': marker['id'],
+        'project': project,
+        'coordinationLocks': coordination,
+        'checkpointDirs': checkpoint_dirs,
+        'nativeIds': sorted(native_ids),
+        'sharedIds': sorted(shared_ids),
+        'metadataLocks': metadata_locks,
+        'paths': entries,
+        'contentStamp': hashlib.sha256(_json([sessions, artifacts, owned_rows]).encode()).hexdigest(),
+        **({'fileStamp': hashlib.sha256(_json(owned_file_stamps).encode()).hexdigest()} if owned_file_stamps is not None else {}),
+        'resourceIds': resources,
+        'attachmentIds': attachments,
         'rows': [[table, identity] for table, identity, _ in owned_rows],
-        'summary': {'conversationCount': len(native_ids) if history is not None else 1, 'workerCount': max(0, len(native_ids)-1),
-                    'fileCount': sum(item['fileCount'] for item in entries), 'fileBytes': sum(item['fileBytes'] for item in entries),
-                    'attachmentCount': len(attachments), 'artifactCount': len(artifact_ids),
-                    'shareCount': sum(table == 'conversation_shares' for table, _, _ in owned_rows)}}
+        'summary': {
+            'conversationCount': len(native_ids) if history is not None else 1,
+            'workerCount': max(0, len(native_ids) - 1),
+            'fileCount': sum(item.get('fileCount', 0) for item in entries),
+            'fileBytes': sum(item.get('fileBytes', 0) for item in entries),
+            'attachmentCount': len(attachments),
+            'artifactCount': len(artifact_ids),
+            'shareCount': sum(table == 'conversation_shares' for table, _, _ in owned_rows),
+        },
+    }
 
 
 def _cleanup_db(db, plan):
     ids, tables = set(plan['ids']), _tables(db)
+    id_list = sorted(ids)
+    marks = ','.join('?' * len(id_list))
     for table, identity in plan['rows']:
         if table in tables:
             if table == 'output_records' and 'output_comments' in tables:
                 db.execute('DELETE FROM output_comments WHERE output_id=?', (identity,))
-            db.execute('DELETE FROM '+table+' WHERE id=?', (identity,))
+            db.execute('DELETE FROM ' + table + ' WHERE id=?', (identity,))
     for identity in plan['resourceIds']:
         db.execute('DELETE FROM state_resources WHERE id=?', (identity,))
     for identity, value in db.execute('SELECT id,value FROM client_views').fetchall() if 'client_views' in tables else []:
         db.execute('UPDATE client_views SET value=? WHERE id=?', (_json(_scrub_local(json.loads(value), ids, set(plan['artifactIds']))), identity))
     # Preserve the old embedded board's deletion scope: a mention in its header
     # or any current task invalidates the assignment and all current children.
-    # Recovery runs here before app assembly; retain IDs, not decoded bodies.
     from .assignment_tasks import ASSIGNMENT_RECORD, RECORD
     assignments = set()
+    deleted_command_ids = set()
     for identity, encoded in db.execute("""SELECT id,receipt FROM commands
             WHERE json_extract(receipt,'$.commandAction') IN (?,?)""", (ASSIGNMENT_RECORD, RECORD)):
         value = json.loads(encoded)
@@ -545,69 +908,234 @@ def _cleanup_db(db, plan):
         value = json.loads(encoded)
         if (_mentions(value, ids) or identity in assignments or value.get('commandAction') == RECORD
                 and value.get('assignmentId') in assignments):
+            deleted_command_ids.add(identity)
             from .computers import deleted_connection_fence
             db.execute('UPDATE commands SET receipt=? WHERE id=?', (_json({'accepted': False, 'deleted': True, 'error': 'This conversation was permanently deleted. Its work was not replayed.',
                 **deleted_connection_fence(identity, value)}), identity))
-    for table, column in (('output_receipts','value'), ('feedback_requests','receipt'), ('feedback_followups','receipt')):
+    for table, column in (('output_receipts', 'value'), ('feedback_requests', 'receipt'), ('feedback_followups', 'receipt')):
         if table not in tables:
             continue
-        for identity, value in db.execute('SELECT id,'+column+' FROM '+table).fetchall():
+        for identity, value in db.execute('SELECT id,' + column + ' FROM ' + table).fetchall():
             if _mentions(json.loads(value), ids | set(plan['artifactIds'])):
-                db.execute('UPDATE '+table+' SET '+column+'=? WHERE id=?', (_json({'deleted': True}), identity))
-    # Prune auxiliary per-session caches/records (never touching managed_deletions tombstones).
-    marks = ','.join('?' * len(ids))
-    id_list = list(ids)
-    for table, column in (('suggestion_cache', 'session_id'), ('automatic_naming_attempts', 'id')):
-        if table in tables and id_list:
-            db.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', id_list)
-    if 'new_chat_handoffs' in tables and id_list:
-        db.execute(
-            f"DELETE FROM new_chat_handoffs WHERE status='cancelled' AND source IN ({marks})",
-            id_list,
-        )
+                db.execute('UPDATE ' + table + ' SET ' + column + '=? WHERE id=?', (_json({'deleted': True}), identity))
+    # Prune auxiliary session-scoped tables in app.sqlite3 so no orphans remain.
+    if id_list:
+        for table, column in (
+            ('suggestion_cache', 'session_id'),
+            ('automatic_naming_attempts', 'id'),
+            ('feedback_excerpts', 'session_id'),
+            ('publishing_targets', 'session'),
+            ('publishing_target_selection', 'session'),
+            ('publishing_target_requests', 'session'),
+            ('publishing_build_requests', 'session'),
+        ):
+            if table in tables:
+                db.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', id_list)
+        if 'new_chat_handoffs' in tables:
+            db.execute(f'DELETE FROM new_chat_handoffs WHERE source IN ({marks})', id_list)
+            for identity, encoded in db.execute('SELECT id,value FROM new_chat_handoffs').fetchall():
+                try:
+                    if _mentions(json.loads(encoded), ids):
+                        db.execute('DELETE FROM new_chat_handoffs WHERE id=?', (identity,))
+                except ValueError:
+                    continue
+        if 'collaboration_preparations' in tables:
+            for req_id, encoded in db.execute('SELECT request_id,configuration FROM collaboration_preparations').fetchall():
+                if req_id in deleted_command_ids:
+                    db.execute('DELETE FROM collaboration_preparations WHERE request_id=?', (req_id,))
+                    continue
+                try:
+                    if _mentions(json.loads(encoded), ids):
+                        db.execute('DELETE FROM collaboration_preparations WHERE request_id=?', (req_id,))
+                except ValueError:
+                    continue
+        for table in ('smart_tool_task_bindings', 'history_navigation_tasks'):
+            if table in tables:
+                if table == 'history_navigation_tasks':
+                    db.execute(f'DELETE FROM history_navigation_tasks WHERE id IN ({marks})', id_list)
+                for identity, encoded in db.execute(f'SELECT id,value FROM {table}').fetchall():
+                    try:
+                        parsed = json.loads(encoded)
+                        if _owned(parsed, ids) or _mentions(parsed, ids):
+                            db.execute(f'DELETE FROM {table} WHERE id=?', (identity,))
+                    except ValueError:
+                        continue
+
+
+def _prune_native_catalog(home, plan):
+    catalog = home / 'native-catalog.sqlite3'
+    if not catalog.exists():
+        return
+    try:
+        _safe(catalog)
+        all_ids = sorted(set(plan.get('ids', ())) | set(plan.get('nativeIds', ())))
+        project = plan.get('project')
+        if not project or not all_ids:
+            return
+        marks = ','.join('?' * len(all_ids))
+        namespace = hashlib.sha256(str(amplifier_home()).encode()).hexdigest()
+        with sqlite3.connect(catalog, timeout=10) as db:
+            tables = _tables(db)
+            if 'native_rows' not in tables:
+                return
+            db.execute(
+                f'DELETE FROM native_rows WHERE namespace=? AND project=? AND (identity IN ({marks}) OR public_id IN ({marks}))',
+                [namespace, project, *all_ids, *all_ids],
+            )
+            if 'native_query_recency' in tables:
+                db.execute(
+                    f'DELETE FROM native_query_recency WHERE namespace=? AND project=? AND identity IN ({marks})',
+                    [namespace, project, *all_ids],
+                )
+            if 'native_projects' in tables:
+                if not plan.get('preserveWorkspace'):
+                    db.execute('DELETE FROM native_projects WHERE namespace=? AND project=?', (namespace, project))
+                else:
+                    for ns, encoded in db.execute('SELECT namespace,value FROM native_projects WHERE namespace=? AND project=?', (namespace, project)).fetchall():
+                        counts = dict(db.execute(
+                            'SELECT kind,count(*) FROM native_rows WHERE namespace=? AND project=? GROUP BY kind',
+                            (ns, project),
+                        ).fetchall())
+                        if not counts:
+                            db.execute('DELETE FROM native_projects WHERE namespace=? AND project=?', (ns, project))
+                        else:
+                            try:
+                                summary = json.loads(encoded)
+                                ws = summary.get('workspace')
+                                if isinstance(ws, dict):
+                                    ws['sessionCount'] = counts.get('root', 0)
+                                    ws['workerSessionCount'] = counts.get('worker', 0)
+                                    ws['internalSessionCount'] = counts.get('internal', 0)
+                                    db.execute('UPDATE native_projects SET value=? WHERE namespace=? AND project=?',
+                                               (_json(summary), ns, project))
+                            except (ValueError, TypeError):
+                                pass
+            native_root = str(amplifier_home() / 'projects' / project / 'sessions')
+            prefixes = [native_root + os.sep + nid for nid in plan.get('nativeIds', ())]
+            for table in ('native_files', 'native_file_sources'):
+                if table in tables and prefixes:
+                    for prefix in prefixes:
+                        sub = prefix + os.sep
+                        db.execute(
+                            f'DELETE FROM {table} WHERE namespace=? AND (path=? OR substr(path,1,?)=?)',
+                            (namespace, prefix, len(sub), sub),
+                        )
+            if 'native_revisions' in tables:
+                cols = {row[1] for row in db.execute('PRAGMA table_info(native_revisions)')}
+                updates = [f'{col}={col}+1' for col in ('revision', 'observation_sessions', 'observation_membership', 'navigation', 'root_navigation') if col in cols]
+                if updates:
+                    db.execute('UPDATE native_revisions SET ' + ', '.join(updates) + ' WHERE namespace=?', (namespace,))
+    except (OSError, ValueError, sqlite3.Error):
+        LOG.debug('Best-effort native-catalog prune skipped for %s', plan.get('id'), exc_info=True)
+
+
+def _cleanup_workspace_resources(home, plan):
+    """Remove retired or passive allocation rows and unowned directories.
+
+    Active test-environment allocations are refused in _idle before confirmation;
+    never delete an active test-environment ledger row or unlink lock files we do not hold.
+    """
+    ids = sorted(set(plan.get('ids', ())))
+    if not ids:
+        return
+    res_dir = home / 'workspace-resources'
+    reservations = res_dir / 'reservations.sqlite3'
+    active_roots = set()
+    if reservations.exists():
+        try:
+            from contextlib import closing
+            _safe(reservations)
+            marks = ','.join('?' * len(ids))
+            with closing(sqlite3.connect(reservations, timeout=5)) as db:
+                if 'allocations' in _tables(db):
+                    active_roots = {
+                        row[0] for row in db.execute(
+                            f"SELECT DISTINCT root FROM allocations WHERE root IN ({marks}) AND status != 'retired' AND json_extract(body, '$.kind') = 'test-environment'",
+                            ids,
+                        ).fetchall()
+                    }
+                    db.execute(
+                        f"DELETE FROM allocations WHERE root IN ({marks}) AND (status = 'retired' OR json_extract(body, '$.kind') != 'test-environment')",
+                        ids,
+                    )
+                    db.commit()
+        except (OSError, ValueError, sqlite3.Error):
+            LOG.debug('Best-effort workspace-resources ledger cleanup skipped', exc_info=True)
+    # Remove owned resource/report dirs only for sessions without live allocations.
+    for identity in ids:
+        if identity in active_roots:
+            continue
+        for path in _owned_orphan_paths(home, [identity]):
+            try:
+                if path.is_dir() and not path.is_symlink() and shutil.rmtree.avoids_symlink_attacks:
+                    _check_no_mounts(path)
+                    shutil.rmtree(path)
+            except (OSError, ValueError):
+                pass
+
+
+def _cleanup_empty_dirs(plan):
+    candidates = []
+    for folder in plan.get('checkpointDirs', ()):
+        candidates.append(Path(folder))
+    project = plan.get('project')
+    if project:
+        sessions_dir = amplifier_home() / 'projects' / project / 'sessions'
+        candidates.append(sessions_dir)
+        candidates.append(sessions_dir.parent)
+    for folder in candidates:
+        try:
+            if folder.is_dir() and not folder.is_symlink():
+                folder.rmdir()  # Only succeeds if completely empty
+        except OSError:
+            pass
 
 
 def _cleanup_aux(home, plan):
-    ids = plan['ids']; marks = ','.join('?'*len(ids))
+    ids = plan['ids']
+    marks = ','.join('?' * len(ids))
     def connect(path):
         _safe(path)
         return sqlite3.connect(path, timeout=10)
-    operation = home/'operations.sqlite3'
+    operation = home / 'operations.sqlite3'
     if operation.exists():
         with connect(operation) as db:
             for table in ('operation_events', 'operation_output'):
-                db.execute('DELETE FROM '+table+' WHERE operation_id IN (SELECT id FROM operations WHERE session_id IN ('+marks+'))', ids)
-            db.execute('DELETE FROM operations WHERE session_id IN ('+marks+')', ids)
+                db.execute('DELETE FROM ' + table + ' WHERE operation_id IN (SELECT id FROM operations WHERE session_id IN (' + marks + '))', ids)
+            db.execute('DELETE FROM operations WHERE session_id IN (' + marks + ')', ids)
             if 'operation_requests' in _tables(db):
-                db.execute('DELETE FROM operation_requests WHERE session_id IN ('+marks+')', ids)
-    recall = home/'recall.sqlite3'
+                db.execute('DELETE FROM operation_requests WHERE session_id IN (' + marks + ')', ids)
+    recall = home / 'recall.sqlite3'
     if recall.exists():
         with connect(recall) as db:
-            db.execute('DELETE FROM sources WHERE id IN ('+marks+')', ids)
-            db.execute('DELETE FROM messages WHERE session_id IN ('+marks+')', ids)
-            memories = [row[0] for row in db.execute("SELECT id FROM memories WHERE (scope='task' AND target IN ("+marks+")) OR (scope='workspace' AND target=?)", [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])]
+            db.execute('DELETE FROM sources WHERE id IN (' + marks + ')', ids)
+            db.execute('DELETE FROM messages WHERE session_id IN (' + marks + ')', ids)
+            memories = [row[0] for row in db.execute("SELECT id FROM memories WHERE (scope='task' AND target IN (" + marks + ")) OR (scope='workspace' AND target=?)", [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])]
             for identity in memories:
                 db.execute('DELETE FROM memory_versions WHERE id=?', (identity,))
                 db.execute('DELETE FROM memories WHERE id=?', (identity,))
             for identity, encoded in db.execute('SELECT id,result FROM memory_receipts').fetchall():
-                if _mentions(json.loads(encoded), set(ids+memories)):
-                    db.execute('UPDATE memory_receipts SET result=? WHERE id=?', (_json({'deleted':True}), identity))
-    schedules = home/'schedules.sqlite3'
+                if _mentions(json.loads(encoded), set(ids + memories)):
+                    db.execute('UPDATE memory_receipts SET result=? WHERE id=?', (_json({'deleted': True}), identity))
+    schedules = home / 'schedules.sqlite3'
     if schedules.exists():
         with connect(schedules) as db:
-            db.execute('DELETE FROM schedule_runs WHERE session_id IN ('+marks+')', ids)
-            db.execute('DELETE FROM schedules WHERE session_id IN ('+marks+')', ids)
+            db.execute('DELETE FROM schedule_runs WHERE session_id IN (' + marks + ')', ids)
+            db.execute('DELETE FROM schedules WHERE session_id IN (' + marks + ')', ids)
             for identity, encoded in db.execute('SELECT id,result FROM schedule_commands').fetchall():
                 if _mentions(json.loads(encoded), set(ids)):
                     db.execute('UPDATE schedule_commands SET result=? WHERE id=?', (_json({'deleted': True}), identity))
-    diagnostics = home/'diagnostics'/'events.sqlite3'
+    diagnostics = home / 'diagnostics' / 'events.sqlite3'
     if diagnostics.exists():
         with connect(diagnostics) as db:
-            db.execute('DELETE FROM deliveries WHERE record_id IN (SELECT id FROM records WHERE session IN ('+marks+') OR workspace=?)', [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])
-            db.execute('DELETE FROM records WHERE session IN ('+marks+') OR workspace=?', [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])
+            db.execute('DELETE FROM deliveries WHERE record_id IN (SELECT id FROM records WHERE session IN (' + marks + ') OR workspace=?)', [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])
+            db.execute('DELETE FROM records WHERE session IN (' + marks + ') OR workspace=?', [*ids, None if plan.get('preserveWorkspace') else plan['workspace']])
             for path, in db.execute('SELECT path FROM captures').fetchall():
                 if any(Path(path).is_relative_to(item['path']) for item in plan['paths']):
                     db.execute('DELETE FROM captures WHERE path=?', (path,))
+    _prune_native_catalog(home, plan)
+    _cleanup_workspace_resources(home, plan)
+    _cleanup_empty_dirs(plan)
     _cleanup_session_dirs(home, plan)
 
 
@@ -663,7 +1191,7 @@ def _hold(plan):
     held = []
     try:
         for identity in plan.get('sharedIds', plan['nativeIds']):
-            store = (SharedSessionStore.from_identity({'version':1, 'workspace':plan['workspace'], 'sessionId':identity}) if plan.get('preserveWorkspace') else SharedSessionStore(plan['workspace'], identity))
+            store = (SharedSessionStore.from_identity({'version': 1, 'workspace': plan['workspace'], 'sessionId': identity}) if plan.get('preserveWorkspace') else SharedSessionStore(plan['workspace'], identity))
             _safe(store.checkpoint_path)
             held.append(store.acquire(app='amplifier-unified', operation='managed-chat-delete'))
         # These sibling flocks match Foundation metadata_lock's filelock protocol,
@@ -720,8 +1248,6 @@ async def _acquire(plan):
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError as cancelled:
-        # Exception variables are cleared after except; bind the cancellation
-        # into the callback so late cleanup can retain its diagnostics.
         def release_result(finished, cause=cancelled):
             if not finished.cancelled() and finished.exception() is None:
                 _release_all(finished.result(), cause=cause)
@@ -730,7 +1256,7 @@ async def _acquire(plan):
 
 
 def _done_value(plan):
-    return _json({key:plan[key] for key in ('id','ids','rootId','workspace','project','preserveWorkspace','historySelection') if key in plan})
+    return _json({key: plan[key] for key in ('id', 'ids', 'rootId', 'workspace', 'project', 'preserveWorkspace', 'historySelection') if key in plan})
 
 
 def _stage(plan, *, db=None):
@@ -738,7 +1264,7 @@ def _stage(plan, *, db=None):
     # now safely create a new original path while old bytes purge off-loop.
     for item in plan['paths']:
         path = _safe(item['path'])
-        target = _safe(path.with_name('.unified-delete-'+plan['token']+'-'+path.name))
+        target = _safe(path.with_name('.unified-delete-' + plan['token'] + '-' + path.name))
         resource = path.parent.name == 'artifacts' and re.fullmatch('[a-f0-9]{64}\\.json', path.name)
         if resource and not target.exists():
             if db is None or not db.in_transaction:
@@ -748,7 +1274,7 @@ def _stage(plan, *, db=None):
         current = target if target.exists() else path
         if not current.exists():
             continue
-        info = current.stat()
+        info = current.lstat()
         if (info.st_dev, info.st_ino) != (item['device'], item['inode']):
             raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
         if current == path:
@@ -756,33 +1282,30 @@ def _stage(plan, *, db=None):
 
 
 def _purge(home, plan):
-    with sqlite3.connect(Path(home)/'app.sqlite3') as db:
+    with sqlite3.connect(Path(home) / 'app.sqlite3') as db:
         db.execute('BEGIN IMMEDIATE')
         _stage(plan, db=db)  # recovery rechecks hashes before staging original paths
     for item in plan['paths']:
         path = Path(item['path'])
-        target = _safe(path.with_name('.unified-delete-'+plan['token']+'-'+path.name))
+        target = _safe(path.with_name('.unified-delete-' + plan['token'] + '-' + path.name))
         if not target.exists():
             continue
-        info = target.stat()
+        info = target.lstat()
         if (info.st_dev, info.st_ino) != (item['device'], item['inode']):
             raise ValueError('A chat folder changed during deletion; remaining files were preserved.')
-        _inventory(target)
-        if target.is_dir():
+        if stat.S_ISDIR(info.st_mode):
             if not shutil.rmtree.avoids_symlink_attacks:
                 raise ValueError('This host cannot safely remove chat folders.')
+            _check_no_mounts(target, info.st_dev)
             shutil.rmtree(target)
         else:
             target.unlink()
-    _cleanup_aux(home, plan)
+    _cleanup_aux(Path(home), plan)
 
 
 def recover(home, db, state):
     """Resume only already-confirmed plans, before any saved view can reappear."""
     initialize(db)
-    # Startup admits no confirmation requests. Runtime expiry could remove a
-    # preview while confirmation is awaiting its locks, losing the durable plan.
-    # Preserve unknown/malformed expiry values rather than guessing their age.
     db.execute("""DELETE FROM managed_deletions WHERE phase='preview' AND
         CASE WHEN json_valid(value) THEN
             json_type(value, '$.expiresAt') IN ('integer', 'real')
@@ -801,9 +1324,6 @@ def recover(home, db, state):
         recovery_error = None
         try:
             held = _recovery_hold(value)
-            # A confirmed cleanup may have stopped between directory batches.
-            # Startup is offline; finish that same reconciliation before marking
-            # the durable deletion receipt complete.
             from .resource_files import marked_references, sweep_unindexed_locked
             db.execute('BEGIN IMMEDIATE')
             cursor = None
@@ -828,14 +1348,14 @@ def recover(home, db, state):
         db.commit()
 
 
-def _read_plan(home, state, clients, sid, history=None):
-    db = sqlite3.connect(home/'app.sqlite3')
+def _read_plan(home, state, clients, sid, history=None, *, include_file_stats=False, include_file_stamp=False):
+    db = sqlite3.connect(home / 'app.sqlite3')
     try:
         db.execute('BEGIN')
         context = SimpleNamespace(data_dir=home, db=db, state=state, _state=state,
             clients=SimpleNamespace(records=clients))
         context._session = lambda identity: next(row for row in state['sessions'] if row['id'] == identity)
-        return plan(context, sid, history)
+        return plan(context, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
     finally:
         db.close()
 
@@ -862,17 +1382,39 @@ async def _reconcile_resources(app):
         app.db.rollback()  # files only, no database mutation
 
 
-async def reviewed_plan(app, sid, history=None):
+def _snapshot_for_plan(app, *, strip_deleting=False):
+    """Detached state copy for thread-safe off-loop planning."""
+    state = copy.deepcopy(app._state)
+    if strip_deleting:
+        for row in state.get('sessions', []):
+            row.pop('_deleting', None)
+            row.pop('_deleting_preserve_workspace', None)
+    return state, copy.deepcopy(app.clients.records)
+
+
+def _preview_scope_changed(saved_preview, current, *, history=None):
+    if history is not None:
+        return current != {key: saved_preview.get(key) for key in current}
+    # For token-bearing single-chat deletion (Storage settings / agent callers),
+    # enforce the reviewed chat's own scope, records AND owned-file stamp while
+    # ignoring unrelated app revisions and allowing newly adopted shared resources.
+    for key in ('id', 'ids', 'rootId', 'workspace', 'project', 'preserveWorkspace', 'nativeIds', 'sharedIds', 'artifactIds', 'rows', 'contentStamp', 'fileStamp'):
+        if current.get(key) != saved_preview.get(key):
+            return True
+    return False
+
+
+async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False):
     async with app.lock:
         if history is None:
-            _, _, sessions, ids = _scope(app, sid)
-            _idle(app, sessions, ids)
-        state, clients = copy.deepcopy(app._state), copy.deepcopy(app.clients.records)
-    result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history)
+            _, _, sessions, ids = _scope(app, sid, allow_deleting=strip_deleting)
+            _idle(app, sessions, ids, ignore_deleting=strip_deleting)
+        state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
+    result = await asyncio.to_thread(_read_plan, app.data_dir, state, clients, sid, history, include_file_stats=include_file_stats, include_file_stamp=include_file_stamp)
     if history is not None:
         async with app.lock:
             ids = set(result['ids'])
-            _idle(app, [row for row in app.state['sessions'] if row['id'] in ids], ids)
+            _idle(app, [row for row in app.state['sessions'] if row['id'] in ids], ids, ignore_deleting=strip_deleting)
     return result
 
 
@@ -882,83 +1424,181 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     held = []
     fenced_ids = set()
     try:
+        if action == 'session.deletePreview':
+            current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None))
+            async with app.lock:
+                if history is None:
+                    _, _, sessions, ids = _scope(app, sid)
+                else:
+                    ids = set(current['ids'])
+                    sessions = [row for row in app.state['sessions'] if row['id'] in ids]
+                _idle(app, sessions, ids)
+                value = {**current, 'token': uuid.uuid4().hex, 'expiresAt': time.time() + 600}
+                app.db.execute('INSERT OR REPLACE INTO managed_deletions VALUES (?,?,?,?)', (sid, value['token'], 'preview', _json(value)))
+                app.db.commit()
+                result = {key: value[key] for key in ('id', 'title', 'expiresAt', 'summary', 'reviewIdentity')}
+                result['confirmationToken'] = value['token']
+                if history is not None:
+                    result.update(
+                        description='Permanently delete the reviewed sessions and their worker history from both CLI and Amplifier, along with their unshared saved outputs and attachments. Project working files and CLI configuration remain.',
+                        preserved=['Project working files and Git history', 'CLI settings and credentials', 'Other sessions, shared outputs, memories, exports and backups'],
+                    )
+                elif value.get('preserveWorkspace'):
+                    result.update(
+                        description='Permanently delete this chat and its saved history. All workspace files remain untouched.',
+                        preserved=['Workspace files and Git history', 'Other chats, shared outputs, memories, exports, and backups'],
+                    )
+                else:
+                    result.update(
+                        description='Permanently delete this chat, its managed files, saved history, and unshared attachments and artifacts. Published links from this chat stop working.',
+                        preserved=['Independent copies and files saved outside this chat', 'Separately saved global memories, exports, and existing backups'],
+                    )
+                return {'accepted': True, 'result': result}
+
+        # session.delete: direct single-chat confirmation is allowed for interactive
+        # UI/user callers; non-UI callers (agents/integrations) and bulk history
+        # cleanups require an explicit confirmationToken from deletePreview.
+        token = args.get('confirmationToken')
+        saved_preview = None
         async with app.lock:
-            if action == 'session.delete':
-                saved = app.db.execute('SELECT token,phase,value FROM managed_deletions WHERE id=?', (sid,)).fetchone()
-                if not saved or saved[0] != args.get('confirmationToken'):
+            saved = app.db.execute('SELECT token,phase,value FROM managed_deletions WHERE id=?', (sid,)).fetchone()
+            if saved and saved[1] in {'confirmed', 'done'}:
+                if token and saved[0] != token:
                     raise ValueError('Review this chat with session.deletePreview before confirming deletion.')
-                value = json.loads(saved[2])
-                if saved[1] in {'confirmed', 'done'}:
-                    return {'accepted': True, 'result': {'id':sid, 'deleted':True, 'cleanupPending':saved[1]=='confirmed'}, **({'state':app.browser_state()} if include_state else {})}
-                if value['expiresAt'] < time.time():
+                return {'accepted': True, 'result': {'id': sid, 'deleted': True, 'cleanupPending': saved[1] == 'confirmed'}, **({'state': app.browser_state()} if include_state else {})}
+            if not token and (history is not None or origin not in {'ui', 'user'}):
+                raise ValueError('Review this session history before confirming deletion.' if history is not None else 'Review this chat with session.deletePreview before confirming deletion.')
+            if token:
+                if not saved or saved[0] != token:
+                    raise ValueError('Review this chat with session.deletePreview before confirming deletion.')
+                saved_preview = json.loads(saved[2])
+                if saved_preview['expiresAt'] < time.time():
                     raise ValueError('The deletion preview expired. Review this chat again.')
-                # A saved answer may have committed immediately before a crash
-                # or failed metadata publication. Settle its ordinary file
-                # lifetime before retiring the canonical question; no input is
-                # resent. Changed file inventory needs the usual fresh preview.
-                for identity in value['ids']:
-                    for question in app.questions.store.all(identity):
-                        app.questions.publish_attachments(question)
-        current = await reviewed_plan(app, sid, history)
+                settle_ids = saved_preview['ids']
+            else:
+                _, _, _, settle_ids = _scope(app, sid)
+            # Settle any ordinary question attachment publication before retiring.
+            for identity in settle_ids:
+                for question in app.questions.store.all(identity):
+                    app.questions.publish_attachments(question)
+
+        # Compute initial scope & lock targets, then fence sessions BEFORE retiring runtimes.
+        check_files = saved_preview is not None and history is None
+        initial = await reviewed_plan(app, sid, history, include_file_stats=False, include_file_stamp=check_files)
+        if saved_preview is not None and _preview_scope_changed(saved_preview, initial, history=history):
+            raise ValueError('The chat changed since this preview. Review it again before deleting.')
         async with app.lock:
-            # State may have changed while file enumeration yielded. The next
-            # confirmed preview also rechecks the full scope and byte stamps.
             if history is None:
                 _, _, sessions, ids = _scope(app, sid)
             else:
-                ids = set(current['ids'])
+                ids = set(initial['ids'])
                 sessions = [row for row in app.state['sessions'] if row['id'] in ids]
             _idle(app, sessions, ids)
-            ids = set(current['ids'])
-            if hashlib.sha256(_json([sessions, [item for item in app.state.get('canvasArtifacts', []) if _owned(item, ids)], _app_rows(app, ids)]).encode()).hexdigest() != current['contentStamp']:
-                raise ValueError('The chat changed during review. Review it again.')
-            if action == 'session.deletePreview':
-                value = {**current, 'token': uuid.uuid4().hex, 'expiresAt':time.time()+600}
-                app.db.execute('INSERT OR REPLACE INTO managed_deletions VALUES (?,?,?,?)', (sid,value['token'],'preview',_json(value)))
-                app.db.commit()
-                result = {key:value[key] for key in ('id','title','expiresAt','summary','reviewIdentity')}
-                result.update(confirmationToken=value['token'],
-                    description='Permanently delete this chat, its managed files, saved history, and unshared attachments and artifacts. Published links from this chat stop working.',
-                    preserved=['Independent copies and files saved outside this chat', 'Separately saved global memories, exports, and existing backups'])
-                if history is not None:
-                    result.update(description='Permanently delete the reviewed sessions and their worker history from both CLI and Amplifier, along with their unshared saved outputs and attachments. Project working files and CLI configuration remain.', preserved=['Project working files and Git history', 'CLI settings and credentials', 'Other sessions, shared outputs, memories, exports and backups'])
-                return {'accepted':True, 'result':result}
-            if current != {key:value.get(key) for key in current}:
-                raise ValueError('The chat changed since this preview. Review it again before deleting.')
-            for identity in current['ids']:
+            for identity in initial['ids']:
                 app.canvas_views.guard_transition('session.delete', {'id': identity})
-            # Admission fence takes effect before awaiting worker retirement.
-            fenced_ids = set(current['ids'])
+            fenced_ids = set(initial['ids'])
             for row in app.state['sessions']:
                 if row['id'] in fenced_ids:
                     row['_deleting'] = True
-        for identity in current['ids']:
+                    if initial.get('preserveWorkspace'):
+                        row['_deleting_preserve_workspace'] = True
+
+        # Retire active runtime/warmups and acquire Foundation locks.
+        for identity in initial['ids']:
             task = app.warmup.pending.get(identity)
             if task:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             if app.runtime:
                 await app.runtime.stop(identity)
-        held = await _acquire(value)
-        # A runtime may checkpoint during retirement. Any changed content needs
-        # a fresh user preview; stable shared locks keep other hosts out now.
-        for item in value['paths']:
-            if await asyncio.to_thread(_inventory, item['path']) != item:
-                raise ValueError('The chat changed while closing its runtime. Review it again before deleting.')
+        held = await _acquire(initial)
         if app.operations.pending:
             await asyncio.gather(*list(app.operations.pending), return_exceptions=True)
         async with app.diagnostics.flush_lock:
-            app.diagnostics.pending = [item for item in app.diagnostics.pending if item[3] not in current['ids'] and (current.get('preserveWorkspace') or item[4] != current['workspace'])]
+            app.diagnostics.pending = [
+                item for item in app.diagnostics.pending
+                if item[3] not in initial['ids'] and (initial.get('preserveWorkspace') or item[4] != initial['workspace'])
+            ]
+
+        # Build the authoritative final deletion plan ONCE after locks are held
+        # and runtime is stopped. Unrelated app revisions never fail deletion;
+        # newly shared artifacts/attachments are automatically preserved.
+        final_plan = await reviewed_plan(app, sid, history, include_file_stats=False, include_file_stamp=check_files, strip_deleting=True)
+        if saved_preview is not None and _preview_scope_changed(saved_preview, final_plan, history=history):
+            raise ValueError('The chat changed since this preview. Review it again before deleting.')
+        if set(final_plan['sharedIds']) - set(initial['sharedIds']) or set(final_plan['metadataLocks']) - set(initial['metadataLocks']):
+            raise ValueError('The chat changed while closing its runtime. Review it again before deleting.')
+        value = {**final_plan, 'token': token or uuid.uuid4().hex}
+
         async with app.lock:
-            final_revision = app.state['revision']
-            final_state, final_clients = copy.deepcopy(app._state), copy.deepcopy(app.clients.records)
-            for row in final_state['sessions']:
-                row.pop('_deleting', None)
-        final_plan = await asyncio.to_thread(_read_plan, app.data_dir, final_state, final_clients, sid, history)
-        async with app.lock:
-            if app.state['revision'] != final_revision or final_plan != current:
-                raise ValueError('The chat or shared files changed during confirmation. Review deletion again.')
-            app.db.execute("UPDATE managed_deletions SET phase='confirmed' WHERE id=?", (sid,))
+            if history is None:
+                _, _, sessions, ids = _scope(app, sid, allow_deleting=True)
+            else:
+                ids = set(value['ids'])
+                sessions = [row for row in app.state['sessions'] if row['id'] in ids]
+            _idle(app, sessions, ids, ignore_deleting=True)
+            for identity in value['ids']:
+                app.canvas_views.guard_transition('session.delete', {'id': identity})
+            # Re-verify BOTH resource and attachment retention under app.lock so
+            # anything adopted by another chat during off-thread planning is
+            # preserved cleanly instead of deleted or rejected with a 409.
+            if value['resourceIds'] or value['attachmentIds']:
+                tables = _tables(app.db)
+                retained = _retained_view(app._state, value)
+                retained_clients = [_scrub_local(c, set(value['ids']), set(value['artifactIds'])) for c in app.clients.records.values()]
+                _, cold_retained = _cold_roots(app, set(value['ids']))
+                retained_clients.extend(cold_retained)
+                app._delete_removed_values = {v for (v,) in app.db.execute('SELECT value FROM client_views')} if 'client_views' in tables else set()
+                for table, identity in value['rows']:
+                    if table in tables:
+                        enc = app.db.execute('SELECT value FROM ' + table + ' WHERE id=?', (identity,)).fetchone()
+                        if enc:
+                            app._delete_removed_values.add(enc[0])
+                try:
+                    _, kept_now = _resources(app, [], [retained, retained_clients])
+                finally:
+                    del app._delete_removed_values
+                if value['resourceIds'] and kept_now:
+                    adopted_res = set(value['resourceIds']) & kept_now
+                    if adopted_res:
+                        value['resourceIds'] = [rid for rid in value['resourceIds'] if rid not in adopted_res]
+                        adopted_paths = {str(app.data_dir / 'artifacts' / (rid + '.json')) for rid in adopted_res}
+                        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_paths]
+                if value['attachmentIds']:
+                    retained_tables = []
+                    for table, column in (('feedback_attachments', 'metadata'), ('feedback_requests', 'payload'), ('feedback_requests', 'receipt'), ('feedback_followups', 'payload'), ('feedback_followups', 'receipt')):
+                        if table in tables:
+                            retained_tables.extend(v for v, in app.db.execute('SELECT ' + column + ' FROM ' + table))
+                    keep_text = _json([retained, retained_clients, retained_tables])
+                    adopted_att = {aid for aid in value['attachmentIds'] if aid in keep_text}
+                    remaining_att = set(value['attachmentIds']) - adopted_att
+                    if remaining_att and kept_now and 'state_resources' in tables:
+                        from .state_storage import resource as read_resource
+                        artifacts_dir = app.data_dir / 'artifacts'
+                        cand_bytes = {aid: aid.encode('ascii') for aid in remaining_att}
+                        for rid in kept_now:
+                            if not remaining_att:
+                                break
+                            af = artifacts_dir / (rid + '.json')
+                            if af.is_file() and not af.is_symlink():
+                                try:
+                                    raw = af.read_bytes()
+                                    hit = {aid for aid in remaining_att if cand_bytes[aid] in raw}
+                                    adopted_att |= hit
+                                    remaining_att -= hit
+                                    continue
+                                except OSError:
+                                    pass
+                            content = _json(read_resource(app.db, rid))
+                            hit = {aid for aid in remaining_att if aid in content}
+                            adopted_att |= hit
+                            remaining_att -= hit
+                    if adopted_att:
+                        value['attachmentIds'] = [aid for aid in value['attachmentIds'] if aid not in adopted_att]
+                        adopted_att_paths = {str(app.data_dir / 'attachments' / aid) for aid in adopted_att}
+                        value['paths'] = [item for item in value['paths'] if item['path'] not in adopted_att_paths]
+
+            app.db.execute("INSERT OR REPLACE INTO managed_deletions VALUES (?,?,'confirmed',?)", (sid, value['token'], _json(value)))
             app.db.commit()  # deletion authorization survives process interruption
             app._deleted_session_ids.update(value['ids'])
             scrub_state(app._state, value)
@@ -983,24 +1623,30 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             except (OSError, ValueError) as exc:
                 staging_error = str(exc)
             app._publish_changes()
+
         error = staging_error
         try:
             if not error:
                 await asyncio.to_thread(_purge, app.data_dir, value)
+                history_owner = getattr(app, 'history', None)
+                index = getattr(history_owner, 'index', None)
+                if index is not None and hasattr(index, 'invalidate_project'):
+                    index.invalidate_project(value.get('project'))
         except (OSError, ValueError, sqlite3.Error) as exc:
             error = str(exc)
         async with app.lock:
             if not error:
                 app.db.execute("UPDATE managed_deletions SET phase='done', value=? WHERE id=?", (_done_value(value), sid))
                 app.db.commit()
-            result = {'id':sid, 'deleted':True, 'cleanupPending':bool(error)}
+            result = {'id': sid, 'deleted': True, 'cleanupPending': bool(error)}
             if error:
-                result['warning'] = 'The chat is deleted, but some file cleanup is pending: '+error
-            return {'accepted':True, 'result':result, **({'state':app.browser_state()} if include_state else {})}
+                result['warning'] = 'The chat is deleted, but some file cleanup is pending: ' + error
+            return {'accepted': True, 'result': result, **({'state': app.browser_state()} if include_state else {})}
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AppError(str(exc), 409) from None
     finally:
         for row in app.state['sessions']:
             if row['id'] in fenced_ids:
                 row.pop('_deleting', None)
+                row.pop('_deleting_preserve_workspace', None)
         _release_all(held, cause=sys.exception())

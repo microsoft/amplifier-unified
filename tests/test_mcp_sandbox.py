@@ -545,3 +545,104 @@ async def test_agent_authored_mcp_app_full_lifecycle_durability_and_versions(tmp
         await service2.close()
 
 
+@pytest.mark.parametrize(
+    ("platform", "config_bind", "setting", "expected"),
+    [
+        ("win32", ["127.0.0.1", "192.168.1.157"], None, ["127.0.0.1"]),
+        ("win32", ["127.0.0.1", "::1", "192.168.1.157"], {"mode": "auto"}, ["127.0.0.1", "::1"]),
+        ("win32", ["localhost", "192.168.1.157"], None, ["localhost"]),
+        ("win32", ["192.168.1.157"], None, ["127.0.0.1"]),
+        ("win32", ["0.0.0.0"], None, ["127.0.0.1"]),
+        ("win32", ["::"], None, ["::1"]),
+        ("win32", ["0.0.0.0", "::1"], None, ["127.0.0.1", "::1"]),
+        ("win32", ["::", "0.0.0.0"], None, ["::1", "127.0.0.1"]),
+        # Explicit mcp_sandbox.bind is always honored even on Windows.
+        ("win32", ["127.0.0.1", "192.168.1.157"], {"mode": "auto", "bind": ["127.0.0.1", "192.168.1.157"]}, ["127.0.0.1", "192.168.1.157"]),
+        # Non-Windows keeps inheriting config["bind"] in auto mode.
+        ("linux", ["127.0.0.1", "192.168.1.157"], None, ["127.0.0.1", "192.168.1.157"]),
+        ("darwin", ["127.0.0.1", "192.168.1.157"], {"mode": "auto"}, ["127.0.0.1", "192.168.1.157"]),
+    ],
+)
+def test_auto_mode_binds_loopback_only_on_windows_unless_explicit(
+    monkeypatch, platform, config_bind, setting, expected
+):
+    from amplifier_web import mcp_sandbox
+
+    monkeypatch.setattr(mcp_sandbox.sys, "platform", platform)
+    assert mcp_sandbox._auto_binds(setting, config_bind) == expected
+
+
+def test_windows_auto_sandbox_validate_keeps_non_loopback_tls_invariant(monkeypatch):
+    from amplifier_web import mcp_sandbox
+
+    monkeypatch.setattr(mcp_sandbox.sys, "platform", "win32")
+    base = {
+        "bind": ["127.0.0.1", "192.168.1.157"],
+        "port": 8942,
+        "public_origins": ["https://127.0.0.1:8942", "https://192.168.1.157:8942"],
+        "tls": {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"},
+    }
+    # Auto mode without explicit bind stays loopback-only on Windows, so tls: False is valid.
+    assert validate_server({**base, "mcp_sandbox": {"mode": "auto", "tls": False}})["mcp_sandbox"] == {
+        "mode": "auto",
+        "tls": False,
+    }
+    # Explicit non-loopback mcp_sandbox.bind without TLS is still rejected on Windows.
+    with pytest.raises(ValueError, match="requires TLS"):
+        validate_server({**base, "mcp_sandbox": {"mode": "auto", "bind": ["192.168.1.157"], "tls": False}})
+
+
+async def test_windows_auto_sandbox_lifetime_skips_lan_binds_and_reports_lan_unavailable(tmp_path, monkeypatch):
+    from amplifier_web import mcp_sandbox
+    from amplifier_web.tls import setup_local_ca
+
+    static_root = tmp_path / "static"
+    (static_root / "assets").mkdir(parents=True)
+    (static_root / "sandbox.html").write_text("<!doctype html><script src='/assets/sandbox-proxy.js'></script>")
+    (static_root / "assets/sandbox-proxy.js").write_text("// proxy")
+
+    data_dir = tmp_path / "app"
+    config = validate_server({
+        "bind": ["127.0.0.1", "192.168.1.157"],
+        "port": 8942,
+        "public_origins": [
+            "https://127.0.0.1:8942",
+            "https://192.168.1.157:8942",
+            "https://workstation.local:8942",
+        ],
+        "tls": {"method": "ca", "cert": "config/tls/leaf.crt", "key": "config/tls/leaf.key"},
+    })
+    setup_local_ca(data_dir, config, constrain_names=False)
+
+    monkeypatch.setattr(mcp_sandbox, "_auto_binds", lambda setting, cfg_bind: ["127.0.0.1"] if not (isinstance(setting, dict) and setting.get("bind")) else list(setting["bind"]))
+    seen_binds = []
+    real_bind = mcp_sandbox._bind_auto_sockets
+
+    def capture_bind(binds, app_port, preferred_port):
+        seen_binds.append(list(binds))
+        return real_bind(binds, app_port, preferred_port)
+
+    monkeypatch.setattr(mcp_sandbox, "_bind_auto_sockets", capture_bind)
+    sandbox = Sandbox(config, static_root)
+    life = sandbox.lifetime({"service": SimpleNamespace(data_dir=data_dir)})
+    await anext(life)
+    try:
+        assert sandbox.ready
+        assert seen_binds == [["127.0.0.1"]]
+        # Local browser on 127.0.0.1 gets a working loopback sandbox.
+        local_status = sandbox.status_for("https://127.0.0.1:8942")
+        assert local_status["ready"] is True
+        assert local_status["proxyOrigin"] == f"https://mcp-sandbox.localhost:{sandbox.port}"
+        # Remote LAN clients (both IP literals and DNS aliases) must NOT get an unreachable sandbox origin.
+        for lan_origin in ("https://192.168.1.157:8942", "https://workstation.local:8942"):
+            lan_status = sandbox.status_for(lan_origin)
+            assert lan_status["ready"] is False
+            assert "mcp_sandbox.bind" in lan_status["message"]
+            assert "Windows Defender Firewall" in lan_status["message"]
+            with pytest.raises(ValueError, match="mcp_sandbox.bind"):
+                sandbox.descriptor(lan_origin)
+    finally:
+        with pytest.raises(StopAsyncIteration):
+            await anext(life)
+    assert sandbox.dropped_non_loopback_binds == frozenset()
+

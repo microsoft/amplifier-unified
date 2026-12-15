@@ -99,7 +99,8 @@ def sandbox_snapshot(app, operation_id=None):
         return {'supported': False, 'package': package, 'selected': None, 'operation': None,
                 'reason': 'Sandbox task integration on native Windows is not qualified yet.'}
     config = read_json(Path(app.data_dir) / 'test-environments.json')
-    revision = hashlib.sha256(json.dumps([config, package], sort_keys=True).encode()).hexdigest()
+    coexisting_sandbox = read_json(Path(app.data_dir) / 'sandbox-environment.json')
+    revision = hashlib.sha256(json.dumps([config, coexisting_sandbox, package], sort_keys=True).encode()).hexdigest()
     folder = root(app, create=False)
     latest = read_json(folder / 'sandbox-latest.json')
     identity = operation_id or (latest['id'] if latest else None)
@@ -115,9 +116,14 @@ def sandbox_snapshot(app, operation_id=None):
         if operation['canContinue']:
             operation['request'] = {key: record['intent'][key] for key in ('requestId', 'expectedRevision', 'stateRoot')
                                     if key in record['intent']}
-    selected = config.get('sandbox') if config and config.get('backend') == 'sandbox' else None
+    if config and config.get('backend') == 'sandbox':
+        selected = config.get('sandbox')
+    elif coexisting_sandbox and coexisting_sandbox.get('backend') == 'sandbox' and coexisting_sandbox.get('enabled') is True:
+        selected = coexisting_sandbox.get('sandbox')
+    else:
+        selected = None
     return {'supported': True, 'package': package, 'revision': revision,
-            'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else None,
+            'selected': selected, 'selectedBackend': config.get('backend', 'docker') if config else ('sandbox' if selected else None),
             'operation': operation,
             'inspection': record.get('inspection') if record and record['state'] == 'completed' else None,
             'reason': ('Sandbox software is included. Set up prepares Ubuntu on a supported Mac or Linux computer, or checks the Windows desktop capability. No guest starts until you request one.'
@@ -181,6 +187,7 @@ async def sandbox_dispatch(app, action, args, authority):
                               'detail': 'Checking Sandbox availability. No guest is being started.',
                               'createdAt': time.time(), 'updatedAt': time.time(),
                               'priorConfiguration': read_json(Path(app.data_dir) / 'test-environments.json'),
+                              'priorSandboxConfiguration': read_json(Path(app.data_dir) / 'sandbox-environment.json'),
                               'stateRoot': (current['inspection']['stateRoot'] if selected else
                                             args.get('stateRoot') or (current['selected'] or {}).get('stateRoot'))}
                     if action == 'testing.sandbox.setup':
@@ -271,12 +278,19 @@ async def _run_sandbox_settings(app, record, lock, authority, *, recovering=Fals
                                       'location': 'This computer', 'retention': 'persistent', 'network': 'none', 'profile': 'automation'})
                 config = {'enabled': True, 'backend': 'sandbox', 'sandboxPackage': included_contract(), 'sandbox': settings}
                 sandbox.validate_configuration(app, config)
-                if read_json(Path(app.data_dir) / 'test-environments.json') != record['priorConfiguration']:
+                current_primary = read_json(Path(app.data_dir) / 'test-environments.json')
+                current_sibling = read_json(Path(app.data_dir) / 'sandbox-environment.json')
+                if (current_primary != record['priorConfiguration']
+                        or current_sibling != record.get('priorSandboxConfiguration')):
                     raise ValueError('Another environment was selected. Its settings were kept.')
                 record['candidateConfiguration'] = config
                 record['phase'] = 'saving'
                 write_json(path, record)
-                write_json(Path(app.data_dir) / 'test-environments.json', config)
+                coexist = (isinstance(current_primary, dict)
+                           and current_primary.get('enabled') is True
+                           and current_primary.get('backend', 'docker') != 'sandbox')
+                target_file = 'sandbox-environment.json' if coexist else 'test-environments.json'
+                write_json(Path(app.data_dir) / target_file, config)
             if selected:
                 subject = 'Windows desktop' if selected['id'] == 'windows-desktop' else 'Starting image'
                 detail = f'{subject} selected for future work. Existing environments keep their original connections. No guest was started.'
@@ -743,6 +757,9 @@ async def _run(app, record, lock, guard):
             raise ValueError('The runner configuration changed during setup. The new setup result was retained without replacing it.')
         retain_verification(app, config, proof)
         write_json(Path(app.data_dir) / 'test-environments.json', config)
+        annotate = getattr(getattr(app, 'smart_tools', None), '_annotate_installations', None)
+        if callable(annotate):
+            annotate()
         record.update(state='completed', phase='ready', detail='Isolated tests are ready. Queue a check to prepare this project’s dependencies automatically.', proof=proof)
     except asyncio.CancelledError:
         record.update(state='outcome_unknown', detail='Setup was interrupted. Its retained resources were not repeated or removed.')

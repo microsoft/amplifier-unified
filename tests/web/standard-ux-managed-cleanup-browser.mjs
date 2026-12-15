@@ -29,18 +29,17 @@ try{
  const initial=await info(),pinned=page.locator('[data-sidebar-section="pinned"]');
  await expect(pinned.locator('[data-session-id]')).toHaveCount(5);await composer.fill('Selected chat draft stays local');
  const openDelete=async record=>{const row=pinned.locator(`[data-session-id="${record.id}"]`);if(!await row.isVisible())await click('Open navigation',page.getByRole('button',{name:'Open navigation',exact:true}));await row.hover();await click('Open exact chat row actions',row.getByRole('button',{name:'Details and actions for '+record.title,exact:true}));await click('Delete managed chat',page.getByRole('dialog',{name:'Details for '+record.title,exact:true}).getByRole('button',{name:'Delete '+record.title,exact:true}));};
- const review=page.locator('.a-nav-form .a-chat-delete:visible'),remove=review.getByRole('button',{name:'Delete permanently',exact:true});
+ const review=page.locator('[role="dialog"] .a-chat-delete:visible'),remove=review.getByRole('button',{name:'Delete',exact:true});
  await probe('managed-delete-review-cancel-and-unknown-reconcile',['nav.delete-managed'],async()=>{
   const previews=()=>actions.filter(c=>c.action==='session.deletePreview').length;
-  await openDelete(initial.records.delete);await expect(remove).toBeEnabled();assert.equal(previews(),1,'One editor owns the initial review token');await expect(review).toContainText('This cannot be undone.');await expect(review).toContainText(initial.records.delete.title);await expect(review).toContainText('saved conversation');
-  await click('Reveal exact delete identity',review.getByText('Exact data being removed',{exact:true}));await expect(review.locator('code')).toHaveText(initial.records.delete.id);
-  assert.deepEqual((await info()).records,initial.records);await click('Cancel permanent deletion',review.getByRole('button',{name:'Keep chat',exact:true}));assert.deepEqual((await info()).records,initial.records);assert.equal(actions.filter(c=>c.action==='session.delete').length,0);
-  await openDelete(initial.records.delete);await expect(remove).toBeEnabled();assert.equal(previews(),2,'Reopening creates exactly one fresh preview');let lost=false,accepted;
+  await openDelete(initial.records.delete);await expect(remove).toBeEnabled();assert.equal(previews(),0,'Direct single-chat confirmation requires no preview roundtrip');await expect(review).toContainText('This cannot be undone.');await expect(review).toContainText(initial.records.delete.title);
+  assert.deepEqual((await info()).records,initial.records);await click('Cancel permanent deletion',review.getByRole('button',{name:'Cancel',exact:true}));assert.deepEqual((await info()).records,initial.records);assert.equal(actions.filter(c=>c.action==='session.delete').length,0);
+  await openDelete(initial.records.delete);await expect(remove).toBeEnabled();let lost=false,accepted;
   await page.route('**/api/actions',async route=>{const c=command(route.request());if(!lost&&c.action==='session.delete'){lost=true;const response=await route.fetch();accepted=await response.json();await writeFile(out+'/delete-receipt.json',JSON.stringify(accepted,null,2));if(accepted.accepted===false){await route.fulfill({response});return}await route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic acknowledgement lost after completed deletion'})})}else await route.continue()});
-  await click('Confirm reviewed managed deletion once',remove);await expect(review.getByRole('alert')).toBeVisible();assert.equal(accepted.accepted,true);await expect(remove).toHaveCount(0);
+  await click('Confirm managed deletion once',remove);await expect(review.getByRole('alert')).toBeVisible();assert.equal(accepted.accepted,true);
   await expect.poll(async()=>(await info()).records.delete.fileSha).toBe(null);const after=await info();assert.equal(after.records.delete.historySha,null);assert.equal(after.records.delete.present,false);
   for(const key of ['selected','active','main','old'])assert.deepEqual(after.records[key],initial.records[key]);
-  await click('Dismiss unknown receipt without replay',review.getByRole('button',{name:'Keep chat',exact:true}));await expect(pinned.locator(`[data-session-id="${initial.records.delete.id}"]`)).toHaveCount(0);await expect(composer).toHaveDraft('Selected chat draft stays local');
+  await click('Dismiss unknown receipt without replay',review.getByRole('button',{name:'Cancel',exact:true}));await expect(pinned.locator(`[data-session-id="${initial.records.delete.id}"]`)).toHaveCount(0);await expect(composer).toHaveDraft('Selected chat draft stays local');
   await page.unrouteAll({behavior:'wait'});await page.reload();await expect(pinned.locator('[data-session-id]')).toHaveCount(4);await expect(pinned.locator(`[data-session-id="${initial.records.delete.id}"]`)).toHaveCount(0);await expect(composer).toHaveDraft('Selected chat draft stays local');
   assert.equal(actions.filter(c=>c.action==='session.delete').length,1);assert.equal((await info()).deletions.find(r=>r.id===initial.records.delete.id).phase,'done');
  });
@@ -49,16 +48,15 @@ try{
   const main=page.locator('.a-work-browser');await main.getByRole('searchbox',{name:'Search chats',exact:true}).fill(initial.records.main.title);
   const row=main.locator(`[data-session-id="${initial.records.main.id}"]`);await expect(row).toBeVisible();await row.hover();
   await click('Open main browser row actions',row.getByRole('button',{name:'Details and actions for '+initial.records.main.title,exact:true}));
-  const before=actions.filter(c=>c.action==='session.deletePreview').length;
-  await click('Review main browser managed deletion',page.getByRole('dialog',{name:'Details for '+initial.records.main.title,exact:true}).getByRole('button',{name:'Delete '+initial.records.main.title,exact:true}));
-  await expect(main.locator('.a-chat-delete')).toBeVisible();await expect(remove).toBeEnabled();assert.equal(actions.filter(c=>c.action==='session.deletePreview').length,before+1);
+  await click('Open main browser managed deletion modal',page.getByRole('dialog',{name:'Details for '+initial.records.main.title,exact:true}).getByRole('button',{name:'Delete '+initial.records.main.title,exact:true}));
+  await expect(review).toBeVisible();await expect(remove).toBeEnabled();
   await click('Confirm main browser managed deletion',remove);await expect.poll(async()=>(await info()).records.main.fileSha).toBe(null);assert.equal((await info()).records.main.historySha,null);await expect(row).toHaveCount(0);
   await click('Return to original selected chat',pinned.locator(`[data-session-id="${initial.records.selected.id}"] [data-navigation-select]`));await expect(composer).toHaveDraft('Selected chat draft stays local');
  });
  await probe('active-managed-chat-refuses-review-and-late-confirmation',['nav.delete-managed'],async()=>{
-  await openDelete(initial.records.active);await expect(review.getByRole('alert')).toContainText('active work');await expect(remove).toHaveCount(0);assert.deepEqual((await info()).records.active,initial.records.active);
-  await status('active','idle');await click('Review now idle managed chat',review.getByRole('button',{name:'Review again',exact:true}));await expect(remove).toBeEnabled();await status('active','working');
-  await click('Reject newly active owner at confirmation',remove);await expect(review.getByRole('alert')).toContainText('active work');await expect(remove).toHaveCount(0);assert.deepEqual((await info()).records.active,initial.records.active);await click('Keep protected managed chat',review.getByRole('button',{name:'Keep chat',exact:true}));
+  await openDelete(initial.records.active);await click('Reject active managed chat deletion',remove);await expect(review.getByRole('alert')).toContainText('active work');assert.deepEqual((await info()).records.active,initial.records.active);
+  await status('active','idle');await status('active','working');
+  await click('Reject newly active owner at confirmation',remove);await expect(review.getByRole('alert')).toContainText('active work');assert.deepEqual((await info()).records.active,initial.records.active);await click('Keep protected managed chat',review.getByRole('button',{name:'Cancel',exact:true}));
  });
  const openPrivacy=async()=>{
   const options=page.getByRole('button',{name:'App options',exact:true});

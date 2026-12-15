@@ -75,6 +75,11 @@ def doctor(home):
         checks.extend(certificate_checks(home, config))
     except (OSError, ValueError, NotImplementedError) as error:
         checks.append({"ok": False, "message": "The connection certificate needs attention. Check your TLS settings.", "detail": str(error)})
+    if sys.platform == 'win32':
+        from .windows_firewall import doctor as firewall_check
+        row = firewall_check(home, config)
+        if row is not None:
+            checks.append(row)
     return {"ok": all(row['ok'] for row in checks), "version": __version__, "checks": checks}
 
 

@@ -26,12 +26,14 @@ in place with an error; an unconfirmed outcome is not retried automatically.
 Raw `session.archive` calls, including `app_control` and browser integrations,
 keep their selection-preserving contract and do not trigger this UI navigation.
 
-Workspace conversations support Archive and Restore. Chats created without a
-workspace also support permanent Delete after reviewing the exact deletion
-scope. `session.deletePreview` supplies that review, and `session.delete`
-requires its confirmation token. See [managed chats](MANAGED-CHATS.md) for
-ownership checks, independent copies and deletion recovery. The old Remove
-action is no longer exposed.
+Both managed chats and workspace conversations support Archive, Restore, and
+permanent Delete. Deleting a managed chat removes its chat history and owned
+managed folder; deleting a workspace chat removes its saved chat history while
+keeping all workspace files on disk. Interactive UI confirmation calls
+`session.delete {id}` directly; non-UI/agent callers and Storage settings
+require an unexpired `confirmationToken` from `session.deletePreview`. See
+[managed chats](MANAGED-CHATS.md) for ownership checks, independent copies and
+deletion recovery. The old Remove action is no longer exposed.
 
 The sidebar exposes active, archived and all-conversation filters. A filter
 change does not select or resume a conversation. Collections are retired:

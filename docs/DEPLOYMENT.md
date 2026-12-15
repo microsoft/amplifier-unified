@@ -1006,6 +1006,16 @@ above in three places.
 2. In place of step 5, an administrator adds a Windows Firewall rule that lets
    TCP port `<port>` in, for private networks only. Amplifier does not add
    this rule and does not ask for administrator rights.
+
+   On Windows, the automatic MCP App sandbox listener stays on loopback addresses
+   only by default, so MCP App views do not open from other LAN devices unless
+   you explicitly configure `mcp_sandbox.bind` in `server.yaml` (setting a fixed
+   `mcp_sandbox.port` and adding its Windows Defender Firewall TCP Allow rule
+   before restarting is recommended so Windows Firewall does not prompt or block
+   again). This keeps in-app updates from opening an unallowed LAN port and
+   triggering a Windows Defender Firewall Block rule for `pythonw.exe`. Run
+   `amplifier doctor` to check whether an enabled inbound Windows Defender
+   Firewall Block rule matches Amplifier's LAN executable.
 3. To turn remote access off, do these four things in this order. The
    administrator removes the firewall rule. Set both lists back with the
    command below. Stop Amplifier and start it again. Sign out all browsers
