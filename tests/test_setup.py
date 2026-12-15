@@ -975,3 +975,141 @@ async def test_provider_remove_in_owning_scope_deletes_without_ghost_stub(manage
     stored=manager.store.read(tmp_path,'global')
     assert stored['config']['providers']==[]
     assert 'temp-conn' not in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+
+
+@pytest.mark.asyncio
+async def test_provider_scoped_ownership_blocks_narrower_scope_mutations(manager,tmp_path):
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'local','id':'local-only',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    with pytest.raises(ValueError,match='does not exist'):
+        await manager.perform('providers.remove',{
+            'workspace':str(tmp_path),'scope':'project','id':'local-only',
+        })
+    with pytest.raises(ValueError,match='does not exist'):
+        await manager.perform('providers.rename',{
+            'workspace':str(tmp_path),'scope':'project','id':'local-only','label':'Wrong Scope',
+        })
+    with pytest.raises(ValueError,match='no longer exists'):
+        await manager.perform('providers.save',{
+            'workspace':str(tmp_path),'scope':'project','id':'moved-conn','previousId':'local-only',
+            'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+        })
+    # Original local connection remains intact and no project stub was written
+    assert [r['id'] for r in manager.store.read(tmp_path,'local')['config']['providers']]==['local-only']
+    assert manager.store.read(tmp_path,'project').get('config',{}).get('providers',[])==[]
+
+
+@pytest.mark.asyncio
+async def test_provider_rename_migrates_credentials_and_preserves_order_and_blocks_disabled_collision(manager,tmp_path):
+    # Create two equal-priority connections so ordering is observable
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'conn-a',
+        'module':'provider-anthropic','apiKey':'sk-secret-alpha',
+        'config':{'default_model':'claude-opus-5-5','priority':10},
+    })
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'conn-b',
+        'module':'provider-anthropic','apiKey':'sk-secret-beta',
+        'config':{'default_model':'claude-fable-5-2','priority':10},
+    })
+    # Rename conn-a -> conn-a2 in place
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'conn-a2','previousId':'conn-a',
+        'module':'provider-anthropic',
+        'config':{'api_key':'[REDACTED]','default_model':'claude-opus-5-5','priority':10},
+    })
+    stored=manager.store.read(tmp_path,'global')['config']['providers']
+    # Order preserved: conn-a2 stays before conn-b
+    assert [r['id'] for r in stored]==['conn-a2','conn-b']
+    # Credential migrated to a new env var owned by conn-a2
+    assert stored[0]['config']['api_key']=='${AMPLIFIER_CONN_A2_API_KEY}'
+    assert os.environ.get('AMPLIFIER_CONN_A2_API_KEY')=='sk-secret-alpha'
+
+    # Reusing the old ID conn-a with a DIFFERENT secret must not overwrite conn-a2's credential
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'conn-a',
+        'module':'provider-anthropic','apiKey':'sk-secret-brand-new',
+        'config':{'default_model':'claude-opus-5-5','priority':20},
+    })
+    assert os.environ.get('AMPLIFIER_CONN_A2_API_KEY')=='sk-secret-alpha'
+    assert os.environ.get('AMPLIFIER_CONN_A_API_KEY')=='sk-secret-brand-new'
+
+    # Disabled destination cannot be overwritten or re-enabled by renaming onto it
+    def disable_conn_b(settings):
+        settings.setdefault('configurator',{}).setdefault('disabled',{})['providers']=['conn-b']
+    manager.store.update(tmp_path,'global',disable_conn_b)
+    with pytest.raises(ValueError,match='already exists'):
+        await manager.perform('providers.save',{
+            'workspace':str(tmp_path),'scope':'global','id':'conn-b','previousId':'conn-a2',
+            'module':'provider-anthropic','config':{'api_key':'[REDACTED]','default_model':'claude-opus-5-5'},
+        })
+    assert 'conn-b' in manager.store.read(tmp_path,'global')['configurator']['disabled']['providers']
+
+
+@pytest.mark.asyncio
+async def test_provider_rename_migrates_chatgpt_token_file_and_preserves_cleared_inherited_label(manager,tmp_path):
+    # ChatGPT token file ownership migrates with ID rename
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'gpt-old',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    old_token=Path(manager.store.read(tmp_path,'global')['config']['providers'][0]['config']['token_file_path'])
+    old_token.parent.mkdir(parents=True,exist_ok=True)
+    old_token.write_text('{"access_token":"tok-old","auth_mode":"chatgpt_codex"}',encoding='utf-8')
+
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'gpt-new','previousId':'gpt-old',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    new_token=Path(manager.store.read(tmp_path,'global')['config']['providers'][0]['config']['token_file_path'])
+    assert new_token!=old_token
+    assert 'gpt-new' in new_token.name
+    assert new_token.exists() and 'tok-old' in new_token.read_text(encoding='utf-8')
+
+    # Inherited label cleared in project scope stays cleared across subsequent ordinary save
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'shared-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-opus-5-5'},
+    })
+    await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'global','id':'shared-conn','label':'Global Label',
+    })
+    await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'project','id':'shared-conn','label':'',
+    })
+    # Project-scoped label override does NOT append a credential-less stub to project config.providers
+    assert manager.store.read(tmp_path,'project').get('config',{}).get('providers',[])==[]
+    assert manager.store.read(tmp_path,'project')['overrides']['shared-conn']['label']==''
+    after_save=await manager.perform('providers.finishSetup',{
+        'workspace':str(tmp_path),'scope':'project','id':'shared-conn','model':'claude-fable-5-2',
+    })
+    row=next(r for r in after_save['providers'] if r['id']=='shared-conn')
+    assert row['displayName']=='Anthropic API'
+    assert manager.store.read(tmp_path,'project')['config']['providers'][0]['label']==''
+
+    # Control characters / newlines in connection labels are rejected
+    with pytest.raises(ValueError,match='control characters'):
+        await manager.perform('providers.rename',{
+            'workspace':str(tmp_path),'scope':'global','id':'shared-conn','label':'Line1\nLine2',
+        })
+
+
+@pytest.mark.asyncio
+async def test_project_scope_label_rename_then_global_remove_creates_no_ghost(manager,tmp_path):
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'global-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-opus-5-5'},
+    })
+    renamed=await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'project','id':'global-conn','label':'Project Alias',
+    })
+    assert next(r for r in renamed['providers'] if r['id']=='global-conn')['displayName']=='Project Alias'
+    assert manager.store.read(tmp_path,'project').get('config',{}).get('providers',[])==[]
+
+    removed=await manager.perform('providers.remove',{
+        'workspace':str(tmp_path),'scope':'global','id':'global-conn',
+    })
+    assert [r for r in removed['providers'] if r['id']=='global-conn']==[]
+    assert [r for r in manager.provider_rows(tmp_path) if r['id']=='global-conn']==[]
