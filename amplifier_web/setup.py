@@ -791,8 +791,10 @@ class SetupManager:
                     if _contains_redacted(args.get('config', {})) and args.get('apiKey') is None and args.get('apiKeyEnv') is None:
                         raise ValueError('This connection belongs to a narrower scope. Select its owning scope or provide credentials to save it here.')
         tokens_to_retire = []
+        staged_token_dests = []
         def mutate(settings):
             tokens_to_retire.clear()
+            staged_token_dests.clear()
             if image_mode is not None:
                 settings['image_generation']={'mode':image_mode}
             from .decision_namespace import connections, decision_only, key
@@ -907,6 +909,8 @@ class SetupManager:
                         remove_old_token = not self._exists_in_broader_scope(workspace, scope, previous_id)
                         if old_path == old_shared:
                             new_token_path = self.store.shared_home / ('openai-chatgpt-' + identity + '-oauth.json')
+                            if new_token_path.exists() or new_token_path.is_symlink():
+                                new_token_path = self.store.shared_home / ('openai-chatgpt-' + identity + '-' + uuid.uuid4().hex[:8] + '-oauth.json')
                             if old_path.is_symlink():
                                 raise ValueError('Refusing to copy a symlinked token file.')
                             if old_path.exists():
@@ -914,6 +918,8 @@ class SetupManager:
                             token_path = str(new_token_path)
                         elif old_path.is_relative_to(old_local_dir):
                             new_token_path = self.home / 'config' / 'chatgpt-sign-in' / identity / old_path.name
+                            if new_token_path.exists() or new_token_path.is_symlink():
+                                new_token_path = self.home / 'config' / 'chatgpt-sign-in' / identity / (uuid.uuid4().hex + '.json')
                             if old_path.is_symlink():
                                 raise ValueError('Refusing to copy a symlinked token file.')
                             if old_path.exists():
@@ -955,8 +961,10 @@ class SetupManager:
                 # Stage credential writes only after all label/source/config validation passes.
                 if staged_token_copy is not None:
                     src_tok, dst_tok, retire_src = staged_token_copy
-                    if self._copy_private_token_file(src_tok, dst_tok, remove_source=False) and retire_src:
-                        tokens_to_retire.append(src_tok)
+                    if self._copy_private_token_file(src_tok, dst_tok, remove_source=False):
+                        staged_token_dests.append(dst_tok)
+                        if retire_src:
+                            tokens_to_retire.append(src_tok)
                 if updates:self._keys(updates)
             if existing and not existing.get('id') and not renaming:
                 row.pop('id', None)
@@ -1063,11 +1071,19 @@ class SetupManager:
                     prev_override.pop('label',None)
                     if not prev_override:
                         settings['overrides'].pop(previous_id,None)
-        self.store.update(workspace,scope,mutate,migrate_decisions=True)
+        try:
+            self.store.update(workspace,scope,mutate,migrate_decisions=True)
+        except Exception:
+            for staged_tok in staged_token_dests:
+                try:
+                    staged_tok.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
         for old_token in tokens_to_retire:
             try:
                 old_token.unlink()
-            except FileNotFoundError:
+            except OSError:
                 pass
         with self.read_snapshot(workspace):
             current=self.config(workspace)

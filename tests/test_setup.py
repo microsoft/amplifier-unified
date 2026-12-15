@@ -1192,3 +1192,37 @@ async def test_private_key_namespace_collision_and_chatgpt_token_move_keep_accou
     assert not old_tok.exists()
     new_tok=Path(next(r for r in manager.store.read(tmp_path,'global')['config']['providers'] if r['id']=='cgpt-two')['config']['token_file_path'])
     assert new_tok.exists() and 'tok-one' in new_tok.read_text(encoding='utf-8')
+
+    # Renaming a signed-out ChatGPT connection to an ID whose default token file already
+    # exists on disk allocates a fresh non-colliding path rather than adopting the stale file.
+    stale_tok=manager.store.shared_home/'openai-chatgpt-cgpt-reused-oauth.json'
+    stale_tok.write_text('{"access_token":"stale-foreign-login","auth_mode":"chatgpt_codex"}',encoding='utf-8')
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'cgpt-signed-out',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'cgpt-reused','previousId':'cgpt-signed-out',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    adopted_path=Path(next(r for r in manager.store.read(tmp_path,'global')['config']['providers'] if r['id']=='cgpt-reused')['config']['token_file_path'])
+    assert adopted_path!=stale_tok
+    assert not adopted_path.exists()
+
+    # Failed settings commit cleans up staged copied token file and preserves original token
+    real_update=manager.store.update
+    def failing_update(workspace, scope, mutator, **kwargs):
+        data=manager.store.read(workspace, scope)
+        mutator(data)
+        raise OSError('simulated commit failure')
+    manager.store.update=failing_update
+    try:
+        with pytest.raises(OSError,match='simulated commit failure'):
+            await manager.perform('providers.save',{
+                'workspace':str(tmp_path),'scope':'global','id':'cgpt-three','previousId':'cgpt-two',
+                'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+            })
+    finally:
+        manager.store.update=real_update
+    assert new_tok.exists() and 'tok-one' in new_tok.read_text(encoding='utf-8')
+    assert not (manager.store.shared_home/'openai-chatgpt-cgpt-three-oauth.json').exists()
