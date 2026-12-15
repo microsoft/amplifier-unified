@@ -227,46 +227,28 @@ def test_prune_runtime_orphans_requires_age_and_removes_only_genuinely_empty_dir
     assert live_dir.exists()
 
 
-def test_prune_source_store_builds_unseals_and_never_touches_objects_or_external(tmp_path, monkeypatch):
-    home = tmp_path / 'home'
-    store = home / 'source-store'
-    (store / 'builds').mkdir(parents=True)
-    (store / 'objects').mkdir(parents=True)
+async def test_unreadable_active_generation_fails_closed_for_retired_shells(tmp_path, monkeypatch):
+    """Corrupt/unreadable active-generation receipt must skip retired-shell deletion."""
+    from amplifier_web import application_generations as generations
 
-    old_build = store / 'builds' / 'old-build'
-    old_build.mkdir()
-    (old_build / 'wheel.whl').write_bytes(b'w' * 200)
-    (old_build / 'wheel.whl').chmod(0o444)
-    old_build.chmod(0o555)
-    _age(old_build, 10 * 86400)
+    retired_gen = tmp_path / 'updates/applications' / ('a' * 40) / ('a' * 32)
+    retired_gen.mkdir(parents=True)
+    (retired_gen / 'validated.json').write_text('{}')
+    manifest = retired_gen / 'bundle.manifest.json'
+    manifest.write_bytes(b'm' * 4096)
+    _age(manifest, 10 * 86400)
 
-    fresh_build = store / 'builds' / 'fresh-build'
-    fresh_build.mkdir()
+    assert hk.prune_retired_shells(tmp_path, hk.ACTIVE_GENERATION_UNKNOWN)['removed'] == 0
+    assert manifest.exists()
 
-    # Objects must NEVER be touched by housekeeping.
-    old_obj = store / 'objects' / 'sealed-obj'
-    old_obj.mkdir()
-    (old_obj / 'file.py').write_bytes(b'x' * 300)
-    _age(old_obj, 60 * 86400)
+    def broken(_home):
+        raise ValueError('corrupt active pointer')
 
-    # External override outside home must NEVER be touched.
-    ext = tmp_path / 'external-store'
-    (ext / 'builds/ext-old').mkdir(parents=True)
-    _age(ext / 'builds/ext-old', 30 * 86400)
-    monkeypatch.setenv('AMPLIFIER_SOURCE_STORE', str(ext))
-    assert hk.prune_source_store_builds(home, process_text='')['removed'] == 0
-    assert (ext / 'builds/ext-old').exists()
-
-    monkeypatch.delenv('AMPLIFIER_SOURCE_STORE', raising=False)
-    # Fails closed when process_text is None.
-    assert hk.prune_source_store_builds(home, process_text=None)['removed'] == 0
-
-    res = hk.prune_source_store_builds(home, process_text='')
-    assert res['removed'] == 1
-    assert res['reclaimedBytes'] == 200
-    assert not old_build.exists()
-    assert fresh_build.exists()
-    assert old_obj.exists()
+    monkeypatch.setattr(generations, 'active', broken)
+    app = SimpleNamespace(data_dir=tmp_path, state={'sessions': []}, update_manager=None)
+    res = await hk.run(app, budget_seconds=2.0)
+    assert res['categories']['retiredShells']['removed'] == 0
+    assert manifest.exists()
 
 
 def test_runtime_reports_preserves_dormant_sessions_and_logs_refuse_symlinks(tmp_path):
@@ -428,9 +410,9 @@ def test_managed_deletion_contained_symlinks_and_safe_cascade(tmp_path):
     assert [r[0] for r in db.execute('SELECT id FROM new_chat_handoffs').fetchall()] == ['h2']
 
 
-def test_append_event_bounds_oversized_string_fields_without_mutating_caller(tmp_path, monkeypatch):
+def test_append_event_preserves_full_payload_for_lossless_migration(tmp_path, monkeypatch):
     monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
-    big = 'A' * (session_files.MAX_EVENT_FIELD_BYTES + 10_000)
+    big = 'A' * (300 * 1024)
     payload = {
         'event_id': 'evt-1',
         'timestamp': '2026-12-15T00:00:00Z',
@@ -438,8 +420,6 @@ def test_append_event_bounds_oversized_string_fields_without_mutating_caller(tmp
         'output': big,
     }
     ref = session_files.append_event(tmp_path / 'ws', 'sess-1', 'tool:post', payload)
-    assert len(payload['output']) == len(big)
     loaded = session_files.read_event(ref)
     assert loaded['data']['event_id'] == 'evt-1'
-    assert loaded['data']['output'].endswith('[truncated 10000 bytes]')
-    assert len(loaded['data']['output']) < len(big)
+    assert loaded['data']['output'] == big

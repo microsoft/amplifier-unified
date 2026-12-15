@@ -24,6 +24,7 @@ _HEX32 = re.compile(r'[a-f0-9]{32}')
 _HEX40 = re.compile(r'[a-f0-9]{40}')
 _RUNTIME_LOCK = re.compile(r'^\.(?:q-[a-f0-9]{32}(?:-[a-f0-9]{8})?|[a-f0-9]{16})\.lock$')
 _GHOST_QUAL_PROJECT = re.compile(r'.*-updates-releases-([a-f0-9]{32})-qualification-workspace$')
+ACTIVE_GENERATION_UNKNOWN = object()
 
 
 def _unlinked_ancestors(path: Path) -> bool:
@@ -183,13 +184,15 @@ def prune_failed_releases(
 
 def prune_retired_shells(
     home: Path,
-    active_generation: str | None = None,
+    active_generation: str | None | object = None,
     *,
     min_age_seconds: float = 7 * 86400,
     now: float | None = None,
     deadline: float | None = None,
 ) -> dict[str, int]:
     """Trim bulky bundle.manifest.json from already-retired shells and empty download dirs."""
+    if active_generation is ACTIVE_GENERATION_UNKNOWN:
+        return {'removed': 0, 'reclaimedBytes': 0}
     now = time.time() if now is None else now
     deadline = (time.monotonic() + 2.0) if deadline is None else deadline
     removed, reclaimed = 0, 0
@@ -320,61 +323,6 @@ def prune_runtime_orphans(
     return {'removed': removed, 'reclaimedBytes': reclaimed}
 
 
-def prune_source_store_builds(
-    home: Path,
-    *,
-    process_text: str | None = None,
-    builds_age_seconds: float = 7 * 86400,
-    now: float | None = None,
-    deadline: float | None = None,
-) -> dict[str, int]:
-    """Atomic GC for local source-store/builds only (never sweeps objects/ or external stores)."""
-    if process_text is None:
-        return {'removed': 0, 'reclaimedBytes': 0}
-    home = Path(home).resolve()
-    env_store = os.environ.get('AMPLIFIER_SOURCE_STORE')
-    if env_store:
-        try:
-            if not Path(env_store).resolve().is_relative_to(home):
-                return {'removed': 0, 'reclaimedBytes': 0}
-        except OSError:
-            return {'removed': 0, 'reclaimedBytes': 0}
-        store = Path(env_store)
-    else:
-        store = home / 'source-store'
-        if not store.exists() and (home / 's').is_dir():
-            store = home / 's'
-    if not store.is_dir() or not _unlinked_ancestors(store):
-        return {'removed': 0, 'reclaimedBytes': 0}
-
-    now = time.time() if now is None else now
-    deadline = (time.monotonic() + 2.0) if deadline is None else deadline
-    trash = store / '.trash'
-    removed = 0
-    reclaimed = _drain_trash(trash, deadline=deadline)
-    folded_procs = os.path.normcase(process_text)
-
-    builds = store / 'builds'
-    if builds.is_dir() and _unlinked_ancestors(builds):
-        for entry in sorted(builds.iterdir()):
-            if time.monotonic() >= deadline:
-                break
-            if entry.is_symlink():
-                continue
-            try:
-                if now - entry.stat().st_mtime < builds_age_seconds:
-                    continue
-            except OSError:
-                continue
-            if folded_procs and os.path.normcase(str(entry)) in folded_procs:
-                continue
-            ok, freed = _atomic_remove_tree(entry, trash)
-            if ok:
-                removed += 1
-                reclaimed += freed
-    return {'removed': removed, 'reclaimedBytes': reclaimed}
-
-
 def _all_known_session_ids(home: Path, resident_ids: set[str]) -> set[str] | None:
     """Collect resident + dormant + native catalog session IDs; fail closed on DB error."""
     known = set(resident_ids)
@@ -468,7 +416,13 @@ def _atomic_write_private(target: Path, data: bytes) -> bool:
     try:
         fd = os.open(temp, flags, 0o600)
         try:
-            os.write(fd, data)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError('Short write during log backup')
+                written += chunk
         finally:
             os.close(fd)
         os.replace(temp, target)
@@ -634,7 +588,7 @@ def maintain_sqlite(home: Path) -> int:
                 db.execute('PRAGMA wal_checkpoint(PASSIVE)')
                 mode = db.execute('PRAGMA auto_vacuum').fetchone()
                 if mode and mode[0] == 2:
-                    db.execute('PRAGMA incremental_vacuum(200)')
+                    db.execute('PRAGMA incremental_vacuum(200)').fetchall()
                 checked += 1
         except sqlite3.Error:
             pass
@@ -647,7 +601,7 @@ def run_sync(
     shared_home: Path | None = None,
     protected_releases: set[str] | None = None,
     referenced_runtimes: set[str] | None = None,
-    active_generation: str | None = None,
+    active_generation: str | None | object = ACTIVE_GENERATION_UNKNOWN,
     known_session_ids: set[str] | None = None,
     process_text: str | None = None,
     budget_seconds: float = 4.0,
@@ -663,7 +617,6 @@ def run_sync(
         ),
         'retiredShells': prune_retired_shells(home, active_generation, deadline=deadline),
         'runtimeOrphans': prune_runtime_orphans(home, referenced_runtimes, deadline=deadline),
-        'sourceStoreBuilds': prune_source_store_builds(home, process_text=process_text, deadline=deadline),
         'runtimeReports': prune_runtime_reports(home, known_session_ids, deadline=deadline),
         'logs': rotate_logs(home),
         'ghostProjects': prune_ghost_qualification_projects(
@@ -691,7 +644,7 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
     manager = getattr(app, 'update_manager', None)
     protected_releases: set[str] | None = None
     referenced_runtimes: set[str] | None = None
-    active_gen: str | None = None
+    active_gen: str | None | object = ACTIVE_GENERATION_UNKNOWN
     if manager is not None:
         try:
             protected_releases = set(upd_ret.protected_generations(manager))
@@ -703,9 +656,13 @@ async def run(app, *, budget_seconds: float = 4.0) -> dict[str, object]:
             LOG.warning('Housekeeping failed closed on referenced runtimes: %s', exc)
     try:
         active = generations.active(home)
-        active_gen = active.get('generation') if isinstance(active, dict) else None
-    except Exception:
-        active_gen = None
+        if active is None:
+            active_gen = None
+        elif isinstance(active, dict) and isinstance(active.get('generation'), str):
+            active_gen = active['generation']
+    except Exception as exc:
+        LOG.warning('Housekeeping failed closed on active generation: %s', exc)
+        active_gen = ACTIVE_GENERATION_UNKNOWN
 
     resident_ids: set[str] = set()
     for row in list(app.state.get('sessions', [])):
