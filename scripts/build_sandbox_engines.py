@@ -95,12 +95,15 @@ def acquire_sources(selection, cache, sources, target, record=None):
     sources.mkdir(parents=True, exist_ok=True)
     excluded = {(v['source'], v['path']): v['target'] for v in selection['excludedSourceLinks']}
     for row in rows:
-        # GNU's rotating mirror can redirect to a host with a broken TLS
-        # chain. Use its canonical archive for this already-pinned source,
-        # never an unverified retry or a different content selection.
+        # Use canonical archives for pinned sources whose mirror endpoints
+        # redirect to broken TLS chains (ftpmirror.gnu.org) or return 404
+        # (mirrors.edge.kernel.org for dtc-1.8.1), without changing the
+        # pinned SHA-256, size, or content selection.
         download_url = {
             'https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz':
                 'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz',
+            'https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz':
+                'https://www.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz',
         }.get(row['url'], row['url'])
         acquisition = {'source': row['name'], 'url': row['url'], 'downloadUrl': download_url,
                        'sha256': row['sha256'], 'size': row['size']}
