@@ -1209,6 +1209,17 @@ async def test_private_key_namespace_collision_and_chatgpt_token_move_keep_accou
     assert adopted_path!=stale_tok
     assert not adopted_path.exists()
 
+    # Chained scoped rename after a suffixed fallback still establishes independent credential storage
+    adopted_path.write_text('{"access_token":"tok-reused-active","auth_mode":"chatgpt_codex"}',encoding='utf-8')
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'project','id':'cgpt-project-c','previousId':'cgpt-reused',
+        'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},
+    })
+    chained_path=Path(next(r for r in manager.store.read(tmp_path,'project')['config']['providers'] if r['id']=='cgpt-project-c')['config']['token_file_path'])
+    assert chained_path!=adopted_path
+    assert chained_path.exists() and 'tok-reused-active' in chained_path.read_text(encoding='utf-8')
+    assert adopted_path.exists()  # Broader-scope source token preserved for global scope
+
     # Failed settings commit cleans up staged copied token file and preserves original token
     real_update=manager.store.update
     def failing_update(workspace, scope, mutator, **kwargs):

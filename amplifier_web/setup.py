@@ -904,10 +904,16 @@ class SetupManager:
                         not config.get('token_file_path') or config.get('token_file_path') == old.get('token_file_path')
                     ):
                         old_path = Path(token_path).expanduser()
-                        old_shared = self.store.shared_home / ('openai-chatgpt-' + previous_id + '-oauth.json')
+                        is_old_shared = (
+                            old_path.parent == self.store.shared_home
+                            and (
+                                old_path.name == 'openai-chatgpt-' + previous_id + '-oauth.json'
+                                or bool(re.fullmatch(r'openai-chatgpt-' + re.escape(previous_id) + r'-[0-9a-f]{8}-oauth\.json', old_path.name))
+                            )
+                        )
                         old_local_dir = self.home / 'config' / 'chatgpt-sign-in' / previous_id
                         remove_old_token = not self._exists_in_broader_scope(workspace, scope, previous_id)
-                        if old_path == old_shared:
+                        if is_old_shared:
                             new_token_path = self.store.shared_home / ('openai-chatgpt-' + identity + '-oauth.json')
                             if new_token_path.exists() or new_token_path.is_symlink():
                                 new_token_path = self.store.shared_home / ('openai-chatgpt-' + identity + '-' + uuid.uuid4().hex[:8] + '-oauth.json')
