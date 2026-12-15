@@ -243,3 +243,137 @@ async def test_malformed_mutation_suggests_discovery_and_never_echoes_action_arg
     assert result.error['recovery'] == {'operation': 'list_actions', 'args': {'prefix': 'theme.'}}
     assert 'private payload' not in str(result.error)
     bridge.assert_not_awaited()
+
+
+async def mounted_tools(bridge):
+    capabilities, tools = {}, {}
+
+    async def mount(kind, tool, name):
+        tools[name] = tool
+
+    coordinator = SimpleNamespace(
+        get=lambda kind: tools if kind == 'tools' else None,
+        get_capability=capabilities.get, register_capability=capabilities.__setitem__,
+        mount=mount, hooks=SimpleNamespace(register=lambda *args, **kwargs: None))
+    await install_app_access(coordinator, bridge, execution_role='root')
+    return tools
+
+
+@pytest.mark.parametrize('payload,path,fragment', [
+    (None, '', 'must be an object'),
+    ({}, '/operation', 'operation must be one of'),
+    ({'operation': ['status']}, '/operation', 'operation must be one of'),
+    ({'operation': 'unknown'}, '/operation', 'operation must be one of'),
+    ({'operation': 'call', 'parameters': {}}, '/parameters', 'Use params, not parameters'),
+    ({'operation': 'call', 'extra': 1}, '', 'Unsupported field'),
+    ({'operation': 'call', 'method': 'browser.observe', 'target': {'id': 'tab-1'}}, '', 'Unsupported field'),
+    ({'operation': 'targets', 'method': 'browser.targets'}, '', 'Unsupported field'),
+    ({'operation': 'call'}, '/method', 'nonempty method string'),
+    ({'operation': 'call', 'method': 'browser.open', 'params': 'bad'}, '/params', 'must be an object'),
+    ({'operation': 'perform'}, '/params', 'requires a params object'),
+    ({'operation': 'decide'}, '/params', 'requires a params object'),
+    ({'operation': 'targets', 'kind': 'invalid'}, '/kind', 'all, browser, desktop'),
+    ({'operation': 'targets', 'kind': ['browser']}, '/kind', 'all, browser, desktop'),
+    ({'operation': 'targets', 'kind': {'browser': True}}, '/kind', 'all, browser, desktop'),
+    ({'operation': 'targets', 'kind': None}, '/kind', 'all, browser, desktop'),
+    ({'operation': 'targets', 'offset': -1}, '/offset', 'non-negative integer'),
+    ({'operation': 'targets', 'offset': True}, '/offset', 'non-negative integer'),
+    ({'operation': 'targets', 'limit': 0}, '/limit', 'between 1 and 200'),
+    ({'operation': 'targets', 'limit': True}, '/limit', 'between 1 and 200'),
+    ({'operation': 'targets', 'includeHidden': 'yes'}, '/includeHidden', 'must be a boolean'),
+    ({'operation': 'preview', 'target': 'not-an-object'}, '/target', 'must be an object'),
+    ({'operation': 'targets', 'deviceId': ' '}, '/deviceId', 'nonempty string'),
+    ({'operation': 'interrupt', 'deviceId': 'reach-1'}, '', 'Unsupported field'),
+])
+async def test_computers_tool_rejects_malformed_input_without_calling_bridge(payload, path, fragment):
+    bridge = AsyncMock()
+    tools = await mounted_tools(bridge)
+    assert 'computer' not in tools
+    result = await tools['computers'].execute(payload)
+    assert result.success is False
+    assert result.error['code'] == 'invalid_computer_input'
+    assert result.error['path'] == path
+    assert result.error['effect'] == 'none'
+    assert fragment in result.error['message']
+    bridge.assert_not_awaited()
+
+
+async def test_computers_tool_routes_flat_operations_and_returns_typed_images():
+    from tests.test_computer_visual import PNG
+
+    bridge = AsyncMock(side_effect=[
+        {'accepted': True, 'result': {'devices': [{'id': 'reach-local', 'state': 'ready'}]}},
+        {'accepted': True, 'result': {'targets': [{'kind': 'browser', 'label': 'App'}], 'total': 1, 'offset': 0, 'nextOffset': None, 'truncated': False}},
+        {'accepted': True, 'result': {'content': [{'type': 'text', 'text': '{"methods": []}'}]}},
+        {'accepted': True, 'result': {'content': [{'type': 'text', 'text': '{"ok": true}'}, {'type': 'image', 'mimeType': 'image/png', 'data': PNG}]}},
+        {'accepted': True, 'result': {'image': {'type': 'image', 'mimeType': 'image/png', 'data': PNG}}},
+        {'accepted': True, 'result': {'selected': {'deviceId': 'reach-local'}}},
+        {'accepted': True, 'result': {'state': 'interrupted'}},
+        {'accepted': True, 'result': {'content': [{'type': 'text', 'text': '{"done": true}'}]}},
+        {'accepted': True, 'result': {'content': [{'type': 'text', 'text': '{"choice": "a"}'}]}},
+    ])
+    tools = await mounted_tools(bridge)
+    computers = tools['computers']
+    for op in ('status', 'targets', 'methods', 'interrupt'):
+        assert computers.allows_concurrent_execution({'operation': op}) is True
+    for op in ('call', 'preview', 'select', 'perform', 'decide'):
+        assert computers.allows_concurrent_execution({'operation': op}) is False
+
+    assert (await computers.execute({'operation': 'status'})).success is True
+    assert (await computers.execute({'operation': 'targets', 'kind': 'browser', 'query': 'app', 'offset': 5, 'limit': 10})).success is True
+    assert (await computers.execute({'operation': 'methods'})).success is True
+    observed = await computers.execute({'operation': 'call', 'method': ' browser.observe ', 'params': {'target': {'id': 'tab-1'}}, 'id': 'obs-1'})
+    assert observed.success is True and observed.content[-1].type == 'image'
+    assert 'iVBOR' not in observed.content[0].text
+    preview = await computers.execute({'operation': 'preview', 'target': {'id': 'tab-1'}})
+    assert preview.success is True and preview.content[-1].type == 'image'
+    assert (await computers.execute({'operation': 'select', 'target': {'id': 'tab-1'}})).success is True
+    assert (await computers.execute({'operation': 'interrupt'})).success is True
+    assert (await computers.execute({'operation': 'perform', 'params': {'goal': 'check'}})).success is True
+    assert (await computers.execute({'operation': 'decide', 'params': {'question': 'ready?'}})).success is True
+
+    assert [call.args for call in bridge.await_args_list] == [
+        ('dispatch', {'action': 'computers.list', 'args': {}}),
+        ('dispatch', {'action': 'computers.targets', 'args': {'kind': 'browser', 'query': 'app', 'offset': 5, 'limit': 10}}),
+        ('dispatch', {'action': 'computers.call', 'args': {'name': 'amplifier_reach_methods', 'arguments': {}}}),
+        ('dispatch', {'action': 'computers.call', 'args': {'name': 'amplifier_reach_call', 'arguments': {'method': 'browser.observe', 'params': {'target': {'id': 'tab-1'}}}}, 'id': 'obs-1'}),
+        ('dispatch', {'action': 'computers.preview', 'args': {'target': {'id': 'tab-1'}}}),
+        ('dispatch', {'action': 'computers.select', 'args': {'target': {'id': 'tab-1'}}}),
+        ('dispatch', {'action': 'computers.interrupt', 'args': {}}),
+        ('dispatch', {'action': 'computers.call', 'args': {'name': 'amplifier_reach_perform', 'arguments': {'goal': 'check'}}}),
+        ('dispatch', {'action': 'computers.call', 'args': {'name': 'amplifier_reach_decide', 'arguments': {'question': 'ready?'}}}),
+    ]
+
+
+async def test_computers_tool_works_under_production_work_wrapper_without_double_consuming():
+    import asyncio
+
+    capabilities, tools = {}, {}
+    bridge = AsyncMock(return_value={'accepted': True, 'result': {'devices': []}})
+
+    async def work_check(name, arguments):
+        return {'allowed': True}
+
+    capabilities['web.work_effect_check'] = work_check
+
+    async def mount(kind, tool, name):
+        tools[name] = tool
+
+    coordinator = SimpleNamespace(
+        get=lambda kind: tools if kind == 'tools' else None,
+        get_capability=capabilities.get, register_capability=capabilities.__setitem__,
+        mount=mount, hooks=SimpleNamespace(register=lambda *args, **kwargs: None),
+        _tool_dispatch_contexts={})
+    await install_app_access(coordinator, bridge, execution_role='root')
+
+    task = asyncio.current_task()
+    coordinator._tool_dispatch_contexts[task] = {'tool_call_id': 'call-1'}
+    first = await tools['computers'].execute({'operation': 'status'})
+    assert first.success is True
+    bridge.assert_awaited_once_with('dispatch', {'action': 'computers.list', 'args': {}})
+
+    # Re-invoking the same consumed tool_call_id must still be fenced by WorkCheckedTool.
+    replay = await tools['computers'].execute({'operation': 'status'})
+    assert replay.success is False
+    assert replay.error['code'] == 'tool_call_already_consumed'
+    assert bridge.await_count == 1
