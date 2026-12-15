@@ -68,8 +68,8 @@ await runJourney({name:'first-chat',fixture:'empty_host_ui_server.py',args:['--c
  });
  await step('Go Home and open the conversation again from the list',async()=>{
   await banner.getByRole('button',{name:'Home',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'Your work, at a glance.',exact:true})).toBeVisible();
-  await expect(page.getByRole('button',{name:name+' Continue chat',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Home',exact:true,level:1})).toBeVisible();
+  await expect(page.locator('.a-adaptive-home').getByRole('button',{name,exact:true})).toBeVisible();
   await chat(name).click();
   await conversation();
  });

@@ -55,7 +55,7 @@ async def main():
             session.update(bundle='fixture-bundle',
                            selection={'instance': 'fixture-provider', 'model': 'fixture-model', 'effort': 'high'})
         service.state.update(selectedSessionId=target['id'], selectedWorkspaceId=target['workspaceId'])
-        service.state['view'].update(navPinned=True, navChatScope='all')
+        service.state['view'].update(navPinned=True, navChatScope='all', navAge='all')
         service.state.setdefault('setup', {}).update(providersLoadedAt=time.time(),
                                                      providersWorkspace=target['workspace'])
         service._publish()

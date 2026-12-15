@@ -88,7 +88,7 @@ DEFAULT = {'instances': [
 BUILTINS = {name: {'id': name, 'version': '1.0.0', 'apiVersion': API, 'profile': PROFILE, 'stateSchema': 'navigation-v1', 'capabilities': CAPABILITIES}
             for name in ['builtin.workspaces', 'builtin.chats']}
 BUILTINS.update(components.BUILTINS)
-VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
+VIEW_KEYS = {'navSimple', 'navSectionsCollapsed', 'navRecentView', 'navShowAgentCreated', 'navHidePinned', 'navRecentLimit', 'navPinnedPage', 'navSort', 'navGroup', 'navAge', 'navLocationFilter', 'navWorkspaceList', 'navStatusFilter', 'navArchive', 'navCollection', 'navWorkspaceMode', 'navWorkspaceArchive', 'navFilter', 'navChatScope', 'navChatPage', 'navWorkspacePath', 'navWorkspaceFilter', 'navWorkspacePage', 'navWorkspaceAncestorsOpen', 'workspaceDraft', 'locationPicker'}
 VIEW_KEYS.add('navPinnedWorkspaceLocation')
 EDIT_STATE = {'type': 'object', 'additionalProperties': False, 'properties': {
     'mode': {'enum': ['add', 'rename', 'remove', 'chat-rename', 'chat-delete']}, 'id': {'type': 'string', 'maxLength': 200},
@@ -506,8 +506,9 @@ class ShellModules:
         view.update({key: state.get('view', {}).get(key) for key in fields if key != 'navAge'})
         view['navStatusPages'] = state.get('view', {}).get('navStatusPages', {})
         if instance['package'] in BUILTINS:
-            view['navAge'] = state.get('view', {}).get('navAge', 'all')
-            for key, default in (('navShowAgentCreated', False), ('navPinnedWorkspaceLocation', 'pinned')):
+            from .chat_navigation import DEFAULT_AGE
+            view['navAge'] = state.get('view', {}).get('navAge', DEFAULT_AGE)
+            for key, default in (('navShowAgentCreated', False), ('navHidePinned', False), ('navPinnedWorkspaceLocation', 'pinned')):
                 view[key] = state.get('view', {}).get(key, view.get(key, default))
         view.setdefault('navWorkspaceMode', 'recent')
         scope = instance.get('scope', {})
@@ -528,7 +529,7 @@ class ShellModules:
         requested = resources_for(instance, navigation_resources)
         wants = lambda name: requested is None or name in requested
         from .conversation_library import projection as organization_projection
-        from .chat_navigation import SIDEBAR_FILTER_KEYS
+        from .chat_navigation import SIDEBAR_FILTER_KEYS, DEFAULT_AGE
         from .workspace_navigation import workspace_pins
         from .pinned_navigation import ordered_ids
         state = self.service.state
@@ -564,13 +565,13 @@ class ShellModules:
             and isinstance(row.get('path'), str) and row['path']), None)
         recent_scope = {'mode': sidebar_home['navChatScope'],
             'workspaceId': recent_workspace['id'] if pinned_scope and recent_workspace else None,
-            'filter': '', 'age': view.get('navAge', 'all'),
+            'filter': '', 'age': view.get('navAge', DEFAULT_AGE),
             'clientId': identity if identity is not None else self.service.clients.current.get(),
             'instanceId': instance['id'],
             'generation': client['views'].get(instance['id'], {}).get('generation', 0)}
         recent_view = {**sidebar_home, **view.get('navRecentView', {})}
         if instance['package'] in BUILTINS:
-            recent_view['navAge'] = view.get('navAge', 'all')
+            recent_view['navAge'] = view.get('navAge', DEFAULT_AGE)
         pins = projections.chats({**scoped, 'view': sidebar_home}, section='pinned') if wants('sidebarPinned') else None
         recent = projections.chats({**scoped, 'view': recent_view}, section='recent') if wants('sidebarRecent') else None
         search = projections.chats({**scoped, 'view': recent_view}, section='search') if wants('sidebarSearch') else None
@@ -966,7 +967,7 @@ class ShellModules:
                     self.recent_limits.pop(key, None)
                 patch = {**patch, 'navRecentLimit': min(100, requested)}
             item['view'].update(patch)
-            if set(patch) & {'navShowAgentCreated', 'navRecentLimit'}:
+            if set(patch) & {'navShowAgentCreated', 'navHidePinned', 'navRecentLimit'}:
                 # Host-owned ordering fence for late read responses. This is
                 # presentation only, not a task/input revision or replay token.
                 item['view']['navRecentRevision'] = item['view'].get('navRecentRevision', 0) + 1

@@ -40,16 +40,18 @@ try{
   const box=node.getBoundingClientRect(),style=getComputedStyle(node);
   return {x:box.x,y:box.y,width:box.width,height:box.height,padding:style.padding,background:style.backgroundColor,color:style.color,font:style.font,borderRadius:style.borderRadius};
  });
- const choose=mode=>home.getByRole('group',{name:'Work view'}).getByRole('button',{name:mode,exact:true}).click();
+ const choose=mode=>home.getByRole('group',{name:'Work view'}).getByRole('button',{name:{Brief:'Overview',Focus:'One at a time'}[mode]||mode,exact:true}).click();
  const switchTo=mode=>sidebarView.getByRole('button',{name:mode,exact:true}).click();
- const ready=()=>expect(home.locator('.a-home-filters')).toBeVisible();
+ const ready=async()=>{await expect(home).toBeVisible();await expect(home).not.toContainText('Loading your work\u2026')};
  const goHome=async()=>{await homeButton.click();await ready()};
  const settled=()=>expect.poll(async()=>Object.keys((await shell()).navigationResourcePending||{}).length).toBe(0);
- await page.goto(`http://127.0.0.1:${port}`);await ready();await choose('Brief');
+ await page.goto(`http://127.0.0.1:${port}`);await ready();await choose('Overview');
  await page.getByRole('button',{name:'Open navigation',exact:true}).click();
  // Compact sidebar qualification uses the same production fixture and actions.
  const baseline=await info(),originalPins=[...baseline.state.pinnedSessionIds];
- const slider=sidebar.getByRole('slider',{name:'Filter conversations by age',exact:true});
+ const openFilters=async()=>{const toggle=sidebar.getByRole('button',{name:/^Recent chat filters/});if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click()};
+ await openFilters();
+ const slider=sidebar.getByRole('slider',{name:'Show chats active within',exact:true});
  const ageValue=()=>sidebar.locator('.a-chat-age-filter strong');
  const scroller=sidebar.locator('.a-nav-content');
  const options=sidebar.getByRole('button',{name:'App options',exact:true});
@@ -86,7 +88,7 @@ try{
   await expect.poll(async()=>(await state()).view.navAge).toBe(ages[index]);
  }
  await act('view.update',{patch:{navAge:'1y'}});await expect(ageValue()).toHaveText('1y');
- await page.reload();await ready();await expect(ageValue()).toHaveText('1y');
+ await page.reload();await ready();await openFilters();await expect(ageValue()).toHaveText('1y');
  await slider.focus();await page.keyboard.press('ArrowLeft');await expect(ageValue()).toHaveText('90d');
  await act('view.update',{patch:{navAge:'1y'}});await slider.focus();await page.keyboard.press('ArrowRight');await expect(ageValue()).toHaveText('All');
  report.checks.push('Six unlabeled native tick stops work with pointer and keyboard, 14d is canonical; saved 1y remains truthful through reload and arrows choose 90d/All');
@@ -174,10 +176,12 @@ try{
  const boxes=await headings.evaluateAll(nodes=>nodes.map(node=>({x:node.getBoundingClientRect().x,y:node.getBoundingClientRect().y})));
  assert.ok(boxes[1].x>boxes[0].x&&Math.abs(boxes[1].y-boxes[0].y)<2);
  await page.screenshot({path:join(output,'desktop-status-brief.png')});
- await choose('Studio');
- await expect(home.locator('.a-home-studio>.a-work-group h2')).toHaveText(['Needs you','Ready for you','Working']);
- await page.screenshot({path:join(output,'desktop-status-studio.png')});
- report.checks.push('Brief pairs waiting/ready work; Studio separates three status columns; both sidebar actions remain accessible on Home');
+ await expect(home.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Studio',exact:true})).toHaveCount(0);
+ await choose('One at a time');
+ await expect(home).toHaveAttribute('data-view','focus');
+ await choose('Overview');
+ await expect(home).toHaveAttribute('data-view','brief');
+ report.checks.push('Overview pairs waiting/ready work; Studio is retired in favor of Overview and One at a time; both sidebar actions remain accessible on Home');
 
  // Both views use the same chat row and respect the existing path preference.
  const completed=before.state.sessions.find(row=>row.nativeIdentity==='alpha-198');
@@ -361,7 +365,7 @@ try{
  await page.setViewportSize({width:390,height:844});
  await page.getByRole('button',{name:'Open navigation',exact:true}).click();
  await sidebar.getByRole('button',{name:'New chat',exact:true}).click();await expect(sidebar).toBeHidden();await expect(composer).toBeVisible();
- await goHome();await choose('Brief');
+ await goHome();await choose('Overview');
  for(const width of [320,820]){
   await page.setViewportSize({width,height:900});await page.getByRole('button',{name:'Open navigation',exact:true}).click();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));

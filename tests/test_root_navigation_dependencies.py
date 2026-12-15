@@ -41,14 +41,14 @@ async def test_only_recent_cutoff_expires_through_settled_browser_delivery(servi
         assert service.browser_state() is first
         revision = service.state['revision']
         now[0] += 60
-        # Search still refreshes date-group labels. Only Recent loses membership;
-        # Home, Status and workspace aggregates have no age-clock dependency.
+        # Search still refreshes date-group labels. Recent and Home lose membership
+        # when their shared age cutoff expires; Status and workspace aggregates do not.
         changed = service.browser_state()
-        assert (changed is not first) == (resource in {'recentNavigation', 'sidebarSearch', 'sidebarWorkspace'})
+        assert (changed is not first) == (resource in {'recentNavigation', 'workHome', 'sidebarSearch', 'sidebarWorkspace'})
         await settled_resources(service, 'age-client')
         service._client_snapshots.pop('age-client', None)
         expired = service.browser_state()
-        if resource == 'recentNavigation':
+        if resource in {'recentNavigation', 'workHome'}:
             assert page(expired)['total'] == 0
             assert page(expired)['items'] == []
         else:
@@ -169,7 +169,7 @@ async def test_native_root_revision_alias_and_suppression_controls(service, tmp_
     catalog = NativeCatalog(tmp_path / 'native.sqlite3', tmp_path / 'native')
     project, workspace = seed(catalog, tmp_path / 'workspace', 3)
     service.state['workspaces'].append(workspace)
-    service.state['view']['navChatScope'] = 'all'
+    service.state['view'].update(navChatScope='all', navAge='all')
     service._save_changes(sessions={'alpha', 'beta'}, globals={'workspaces'})
     service.directory.bind(catalog)
     base = CatalogRows(catalog, project)
@@ -241,9 +241,10 @@ async def test_workspace_pin_reorder_does_not_accumulate_mixed_pages(service):
 
 @pytest.mark.parametrize('count', [270, 2700, 27000])
 async def test_scale_six_queries_reuse_100_observations(service, tmp_path, monkeypatch, count):
-    from amplifier_web import chat_navigation
+    from amplifier_web import chat_navigation, history_directory_query
     # The reuse oracle changes child facts only, not relative-time inputs.
     monkeypatch.setattr(chat_navigation, 'list_clock', lambda: 1_800_000_000)
+    monkeypatch.setattr(history_directory_query, 'list_clock', lambda: 1_800_000_000)
     from amplifier_web.native_catalog import CatalogRows, CatalogPatchRows
     from test_native_directory import seed
     from test_history_directory_query_budget import measure_sql
@@ -262,7 +263,7 @@ async def test_scale_six_queries_reuse_100_observations(service, tmp_path, monke
             (None, {'navSort':'name'}), (None, {'navChatScope':'workspace'}),
             ('search', {'navStatusFilter':'idle'})]:
         states.append((section, {**service.state, 'selectedWorkspaceId': workspace['id'],
-            'view': {**service.state['view'], 'navChatScope':'all', **patch}}))
+            'view': {**service.state['view'], 'navChatScope':'all', 'navAge':'all', **patch}}))
     queries = []
     original = service.directory.chats
     def query(*args, **kwargs):
@@ -310,7 +311,7 @@ async def test_search_clock_transition_invalidates_only_its_relative_time_identi
     now = [1_800_000_000]
     monkeypatch.setattr(chat_navigation, 'list_clock', lambda: now[0])
     service._save_changes(sessions={'alpha', 'beta'}, globals={'workspaces'})
-    state = {**service.state, 'view': {**service.state['view'], 'navChatScope': 'all'}}
+    state = {**service.state, 'view': {**service.state['view'], 'navChatScope': 'all', 'navAge': 'all'}}
     first = service.projections.chats(state, section='search')
     shortcuts = service.projections.chats(state, section='shortcuts')
     assert service.projections.chats(state, section='search') is first

@@ -61,21 +61,45 @@ def test_warm_catalog_pin_changes_rebuild_age_membership_and_group_metadata(monk
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: 1_800_000_000)
     state = state_fixture()
     state['view'].update(navChatScope='all', navAge='24h', navGroup='status')
-    state['sessions'] = [chat('fresh', recent=1_800_000_000), chat('expired', recent=1),
-                         chat('old-pin', recent=2)]
-    state['pinnedSessionIds'] = ['old-pin']
+    state['sessions'] = [chat('fresh', recent=1_800_000_000), chat('fresh-pin', recent=1_800_000_000 - 3600),
+                         chat('expired', recent=1), chat('old-pin', recent=2)]
+    state['pinnedSessionIds'] = ['old-pin', 'fresh-pin']
     projections = StateProjections()
     first = projections.chats(state, section=section)
-    for pins in [['expired'], [], ['old-pin', 'expired']]:
+    for pins in [['expired'], [], ['old-pin', 'expired', 'fresh-pin']]:
         state['pinnedSessionIds'] = pins
         projections.pins_changed(state)
         actual = projections.chats(state, section=section)
         assert actual == chat_navigation.snapshot(state, section=section)
-        assert set(ids(actual)) == ({'fresh', *pins} if section == 'shortcuts'
-                                    else {'fresh', 'expired', 'old-pin'})
+        assert set(ids(actual)) == ({'fresh', 'fresh-pin'} if section in {'shortcuts', 'recent'}
+                                    else {'fresh', 'fresh-pin', 'expired', 'old-pin'})
         if section in {'search', 'workspace'}:
             assert all(row['group']['id'] == 'pin' for row in actual['items'] if row['pinned'])
     assert first['items'][0]['pinned'] == (section in {'search', 'workspace'})
+
+
+def test_default_recent_age_is_7d_and_filters_old_pinned_chats_out_of_shortcuts(monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(chat_navigation.time, 'time', lambda: now)
+    state = state_fixture()
+    state['view']['navChatScope'] = 'all'
+    state['sessions'] = [
+        chat('fresh-pin', recent=now - 3 * 86400),
+        chat('boundary', recent=now - 7 * 86400),
+        chat('old-pin', recent=now - 7 * 86400 - 1),
+        chat('old', recent=now - 30 * 86400),
+    ]
+    state['pinnedSessionIds'] = ['old-pin', 'fresh-pin']
+    shortcuts = chat_navigation.snapshot(state, section='shortcuts')
+    assert shortcuts['scope']['age'] == '7d'
+    assert shortcuts['scope']['hidePinned'] is False
+    assert set(ids(shortcuts)) == {'fresh-pin', 'boundary'}
+    state['view']['navHidePinned'] = True
+    hidden_pins = chat_navigation.snapshot(state, section='shortcuts')
+    assert hidden_pins['scope']['hidePinned'] is True
+    assert ids(hidden_pins) == ['boundary']
+    pinned = chat_navigation.snapshot(state, section='pinned')
+    assert ids(pinned) == ['old-pin', 'fresh-pin']
 
 
 @pytest.mark.parametrize('nested', [False, True])
@@ -471,7 +495,7 @@ def test_visibility_and_selection_have_independent_projection_cache_keys():
 
 def test_quiet_recent_filters_before_uniform_slicing_counts_and_never_forces_current_rank25():
     state = state_fixture()
-    state['view']['navChatScope'] = 'all'
+    state['view'].update(navChatScope='all', navAge='all')
     evidence = {'creatorSessionId': 'creator', 'requestId': 'request', 'brief': 'Never public'}
     state['sessions'] = [chat(f'human-{i}', recent=130-i) for i in range(130)] + [
         chat('current-agent', recent=106.5, collaboration=evidence),
@@ -507,7 +531,7 @@ def test_quiet_recent_limit_has_its_own_cache_and_no_full_browser_page_counter(l
     from amplifier_web.state_projections import StateProjections
     state = state_fixture()
     state['sessions'] = [chat(str(i), recent=250-i) for i in range(250)]
-    state['view'].update(navChatScope='all', navRecentLimit=limit)
+    state['view'].update(navChatScope='all', navAge='all', navRecentLimit=limit)
     projections = StateProjections()
     full = projections.chats(state)
     state['view']['navChatPage'] = {**full['scope'], 'index': 2}
@@ -528,14 +552,14 @@ def test_recent_limit_rejects_unbounded_or_adaptive_saved_values(limit):
         chat_navigation.view_patch({'navRecentLimit': limit})
     state = state_fixture()
     state['sessions'] = [chat(str(i)) for i in range(40)]
-    state['view']['navRecentLimit'] = limit
+    state['view'].update(navAge='all', navRecentLimit=limit)
     assert len(chat_navigation.snapshot(state, section='shortcuts')['items']) == 20
 
 
 def test_recent_requested_steps_keep_scope_limit_at_101_and_catalog_shrink():
     state = state_fixture()
     state['sessions'] = [chat(str(i), recent=200-i) for i in range(101)]
-    state['view']['navChatScope'] = 'all'
+    state['view'].update(navChatScope='all', navAge='all')
     for requested in (20, 40, 60, 80, 100, 120):
         assert chat_navigation.view_patch({'navRecentLimit': requested})['navRecentLimit'] == requested
         state['view']['navRecentLimit'] = requested
@@ -819,7 +843,7 @@ def test_search_includes_matching_pins_without_promoting_unrelated_pins():
 def test_pin_changes_do_not_change_recent_membership_order_or_cached_ties(sort):
     from amplifier_web.state_projections import StateProjections
     state = state_fixture()
-    state['view'].update(navChatScope='all', navSort=sort)
+    state['view'].update(navChatScope='all', navSort=sort, navAge='all')
     state['sessions'] = [chat('new', recent=20, createdAt=20),
                          chat('old-a', recent=10, createdAt=10, title='Same'),
                          chat('old-b', recent=10, createdAt=10, title='Same')]

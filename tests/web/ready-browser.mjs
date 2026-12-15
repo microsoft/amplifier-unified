@@ -595,7 +595,7 @@ try{
   await action('view.update',{patch:{workSurface:surface,workWorkspaceId:workspace.id,workWorkspaceTab:'chats',
    workHomeScope:'all',workHomeFilter:'all',workHomeQuery:'',navExpanded:false,navPinned:false}});
   await expect(work).toHaveAttribute('data-landing',surface);
-  const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Brief',exact:true});
+  const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
   await brief.click();await expect(work).toHaveAttribute('data-view','brief');
   await expect.poll(()=>work.locator('.a-work-card,.a-landing-chat').count()).toBeGreaterThan(0);
  };
@@ -606,7 +606,7 @@ try{
   for(const surface of ['home','workspace']){
    phase('landing',{scheme,width,surface});await enter(surface);
    await textLeaves(work.getByRole('heading',{level:1}),'Native '+surface+' heading');
-   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Brief',exact:true});
+   const brief=work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true});
    await contrast(brief,surface+' selected view');await focus(brief,surface+' view');
    await noOverflow(work,surface);await staticArt(surface);
    if(width===1600&&((surface==='home'&&scheme==='light')||(surface==='workspace'&&scheme==='dark')))

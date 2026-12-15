@@ -36,7 +36,7 @@ try{
  const info=async()=>(await page.request.get(`http://127.0.0.1:${port}/api/fixture/info`)).json();
  const landing=page.locator('.a-adaptive-home:visible'),sidebar=page.locator('#workspace-navigation');
  const homeButton=page.getByRole('navigation',{name:'Site navigation',exact:true}).getByRole('button',{name:'Home',exact:true});
- const choose=mode=>landing.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:mode,exact:true}).click();
+ const choose=mode=>landing.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:{Brief:'Overview',Studio:'Overview',Focus:'One at a time'}[mode]||mode,exact:true}).click();
  const settled=()=>expect.poll(async()=>{const snapshot=await shell();return !!snapshot&&Array.isArray(snapshot.navigationResources)&&Object.keys(snapshot.navigationResourcePending||{}).length===0},{timeout:15000}).toBe(true);
  const openSidebar=async()=>{if(!await sidebar.isVisible())await page.locator('#navigation-toggle').click()};
  const destinationCommands=new Set();
@@ -89,31 +89,24 @@ try{
  await expect(sidebar.getByRole('button',{name:'New chat',exact:true})).toBeVisible();
  assert.equal(await page.locator('header #navigation-toggle').count(),1);
  await expect(page.locator('header')).not.toContainText('Home');
- await landing.getByRole('button',{name:'Home appearance',exact:true}).click();
- report.appearanceChoices=[];
- await settledAppearance(page);
- for(const [detail,level] of [['Focused','minimal'],['Detailed','detailed'],['Balanced','standard']]){
-  const choice=landing.getByRole('group',{name:'App display detail'}).getByRole('button',{name:detail,exact:true});
-  await choice.click();
-  await expect(choice).toHaveAttribute('aria-pressed','true');
-  await expect(page.locator('#amp-one')).toHaveAttribute('data-interface-detail',level);
-  await expect(landing).toHaveAttribute('data-level',level);
-  const confirmed=await settledAppearance(page);
-  assert.equal(confirmed.effective.interfaceDetail,level);
-  assert.equal(confirmed.effective.executionDetail,level);
-  report.appearanceChoices.push({detail,level,compositionId:confirmed.composition.id,
-   observedCompositionId:confirmed.observedCompositionId,scope:confirmed.activeScope,
-   revision:confirmed.source.revision});
-  await expect(landing.getByRole('group',{name:'Work view',exact:true}).getByRole('button')).toHaveCount(3);
- }
- await landing.getByRole('button',{name:'Close home appearance',exact:true}).click();
+ await expect(landing.getByRole('button',{name:'Home appearance',exact:true})).toHaveCount(0);
+ await expect(landing.getByRole('group',{name:'Work view',exact:true}).getByRole('button')).toHaveCount(2);
+ const chatFilters=landing.getByRole('button',{name:/^Chat filters/});
+ await chatFilters.click();
+ await expect(landing.getByRole('checkbox',{name:'Hide agent-created chats',exact:true})).toBeChecked();
+ await expect(landing.getByRole('checkbox',{name:'Hide pinned chats',exact:true})).not.toBeChecked();
+ await expect(landing.getByRole('button',{name:'Show all',exact:true})).toBeVisible();
+ // Clear date filter so older fixture chats remain visible for the rest of this landing journey.
+ await landing.getByRole('button',{name:'Show all',exact:true}).click();
+ await settled();
+ await chatFilters.click();
  await landing.getByRole('group',{name:'Filter work'}).getByRole('button',{name:/^Working/}).click();
  await expect(landing.getByRole('button',{name:'Clear status filter'})).toBeVisible();
- await choose('Brief');await settled();await expect(landing.getByRole('button',{name:'Clear status filter'})).toBeVisible();
- await choose('Studio');await settled();await expect(landing.getByRole('button',{name:'Clear status filter'})).toBeVisible();
+ await choose('One at a time');await settled();await expect(landing.getByRole('button',{name:'Clear status filter'})).toBeVisible();
+ await choose('Overview');await settled();await expect(landing.getByRole('button',{name:'Clear status filter'})).toBeVisible();
  await landing.getByRole('button',{name:'Clear status filter'}).click();
- await page.screenshot({path:join(output,'home-studio.png')});
- report.checks.push('Home has no visible Layout label but retains the accessible Work view group; Home icon and header toggle remain available; view choices stay stable across display detail and status remains visible');
+ await page.screenshot({path:join(output,'home-overview.png')});
+ report.checks.push('Home has no visible Layout label or redundant Display popover, exposes shared chat Filters tray, and simplifies Work view to Overview and One at a time');
 
  await allChats();await expect(page).toHaveTitle('All chats - '+branding.name);
  await choose('Focus');await expect(focusRow()).toHaveCount(1);
@@ -216,7 +209,7 @@ try{
  }
  await workspaceTabs.getByRole('button',{name:'Chats',exact:true}).click();await workspaceReady();
  await expect(landing.locator('.a-workspace-work-entry')).toHaveCount(0);
- await choose('Studio');await expect(landing.locator('.a-home-studio')).toBeVisible();
+ await choose('Overview');await expect(landing).toHaveAttribute('data-view','brief');
  await choose('Focus');await expect(workspaceCards()).toHaveCount(1);
  await landing.getByRole('button',{name:'Next Focus item',exact:true}).click();
  const workspaceChat=await workspaceCards().getAttribute('data-session-id');
@@ -267,13 +260,13 @@ try{
  await page.reload();await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','focus');
  await expect(workspaceCards()).toHaveAttribute('data-session-id',alphaCursor);
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:otherWorkspace.id}});
- await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','studio');
- await expect(landing.getByRole('group',{name:'Filter work'}).getByRole('button',{name:'Overview',exact:true})).toHaveAttribute('aria-pressed','true');
+ await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','brief');
+ await expect(landing.getByRole('group',{name:'Filter work'}).getByRole('button',{name:'All',exact:true})).toHaveAttribute('aria-pressed','true');
  assert.equal((await shell()).workHome.groups.idle.index,0);
  await pickUpAgain().click();await choose('Focus');
  await expect(workspaceCards()).toHaveAttribute('data-session-id',betaCursor);
  await choose('Studio');await landing.getByRole('button',{name:'Clear status filter'}).click();
- await page.reload();await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','studio');
+ await page.reload();await workspaceReady('Beta',otherWorkspace.id);await expect(landing).toHaveAttribute('data-view','brief');
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});
  await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','focus');
  await expect(workspaceCards()).toHaveAttribute('data-session-id',alphaCursor);
@@ -338,7 +331,7 @@ try{
  await expect(pickUpAgain()).toHaveAttribute('aria-pressed','true');
  await expect(workspaceCards()).toHaveAttribute('data-session-id',homeChat);
  await act('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId}});
- await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','studio');
+ await workspaceReady('Alpha');await expect(landing).toHaveAttribute('data-view','brief');
  await expect.poll(()=>landing.evaluate(node=>node.scrollTop)).toBe(workspaceTop);
  await page.evaluate(()=>window.__workReadingTrace.snapshot('returned-before-reload'));
  await expect(pickUpAgain()).toHaveAttribute('aria-pressed','true');
@@ -399,7 +392,7 @@ try{
  await expect(landing).toHaveAttribute('data-landing','home');await expect(sidebar).toBeHidden();
  await page.screenshot({path:join(output,'phone-home-forced-colors.png')});
  await page.emulateMedia({forcedColors:'none'});await page.setViewportSize({width:1440,height:1000});
- await allChats();await choose('Studio');await page.reload();await expect(landing).toHaveAttribute('data-landing','chats');await expect(landing).toHaveAttribute('data-view','studio');
+ await allChats();await choose('Studio');await page.reload();await expect(landing).toHaveAttribute('data-landing','chats');await expect(landing).toHaveAttribute('data-view','brief');
  // Single-process Chromium needs another process for another isolated context.
  // Ordinary runs retain the normal separate-context behavior.
  isolatedBrowser=process.env.DTU_CHROMIUM_SINGLE_PROCESS==='1'?await chromium.launch(launchOptions):undefined;

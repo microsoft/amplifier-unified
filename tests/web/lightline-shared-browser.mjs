@@ -326,7 +326,7 @@ try{
   await action('view.update',{patch:{workSurface:surface,workWorkspaceId:project.id,workWorkspaceTab:'chats',
    workHomeScope:'all',workHomeFilter:'all',workHomeQuery:'',navPinned:false,navExpanded:false}});
   await expect(work).toHaveAttribute('data-landing',surface);
-  await work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Brief',exact:true}).click();
+  await work.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true}).click();
   await expect(work).toHaveAttribute('data-view','brief');
   await expect.poll(()=>work.locator('.a-work-card,.a-landing-chat').count()).toBeGreaterThan(0);
  };
@@ -337,7 +337,7 @@ try{
    for(const surface of ['home','workspace']){
     await enter(surface);await noOverflow();
     const focus=await keyboardFocus(work.getByRole('group',{name:'Work view',exact:true})
-     .getByRole('button',{name:'Brief',exact:true}),`${surface} work-view`);
+     .getByRole('button',{name:'Overview',exact:true}),`${surface} work-view`);
     if(width===1600){await media(surface);await shot(`lightline-${surface}-${scheme}`)}
     report.cases.push({kind:'landing',scheme,width,surface,focus});
    }

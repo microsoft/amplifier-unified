@@ -23,8 +23,8 @@ await runJourney({name:'across-workspaces',fixture:'chat_library_server.py'},asy
  const main=page.getByRole('region',{name:'Shared conversation',exact:true});
  // A workspace's page lists the chats to pick up again in that workspace.
  const chats=main.getByRole('region',{name:'Workspace chats',exact:true});
- const listed=chats.getByRole('button',{name:/ Continue chat$/});
- const chat=name=>chats.getByRole('button',{name:`${name} Continue chat`,exact:true});
+ const listed=chats.locator('article.a-work-card button[data-action="session.select"]');
+ const chat=name=>chats.getByRole('button',{name,exact:true});
  const send=async text=>{await box.click();await page.keyboard.type(text);await page.keyboard.press('Enter')};
  const request=main.getByRole('region',{name:'New chat requests',exact:true});
  const brief='Carry on here with the venue question: which hall fits forty people?';

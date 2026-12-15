@@ -28,7 +28,7 @@ await runJourney({name:'update',fixture:'chat_library_server.py'},async({page,ba
 
  await step('Open Amplifier and continue a chat',async()=>{
   await page.goto(base);
-  await page.getByRole('button',{name:'Beta 002 Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Beta 002',exact:true}).click();
   await expect(title('Beta 002')).toBeVisible();
   await expect(answers).toHaveCount(1);
  });

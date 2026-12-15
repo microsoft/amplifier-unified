@@ -31,7 +31,7 @@ def test_catalog_extracts_each_live_scalar_once_per_statement(tmp_path, automati
     state['workspaces'] = [workspace]
     state['selectedWorkspaceId'] = workspace['id']
     state['selectedSessionId'] = state['sessions'][0]['id']
-    state['view'].update(navChatScope='all', navArchive='all')
+    state['view'].update(navChatScope='all', navArchive='all', navAge='all')
     # This remains metadata, not transcript history. Manager summaries can be
     # wide even when only a few rows are admitted. VM-step counts alone do not
     # account for reparsing those strings inside each catalog-row lookup.

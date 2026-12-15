@@ -31,7 +31,7 @@ try{
  const state=()=>page.evaluate(()=>window.amplifier.getState());
  const info=async()=>{const response=await page.request.get(`http://127.0.0.1:${port}/api/fixture/info`);assert.equal(response.status(),200);return response.json()};
  const snapshot=()=>page.evaluate(()=>window.amplifier.getShellState().snapshots.chats.workHome);
- const ready=()=>expect(page.locator('.a-home-filters')).toBeVisible();
+ const ready=async()=>{await expect(page.locator('.a-adaptive-home')).toBeVisible();await expect(page.locator('.a-adaptive-home')).not.toContainText('Loading your work\u2026')};
  const card=page.locator('.a-home-focus .a-work-card');
  const identity=()=>card.getAttribute('data-session-id');
  const next=page.locator('[data-focus-move=next]'),previous=page.locator('[data-focus-move=previous]');
@@ -39,7 +39,7 @@ try{
  const home=async()=>{await page.getByRole('navigation',{name:'Site navigation'}).getByRole('button',{name:'Home',exact:true}).click();await ready()};
  await page.goto(`http://127.0.0.1:${port}`);await ready();
  const branding=(await state()).instanceBranding;assert.ok(branding?.name);
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Focus',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'One at a time',exact:true}).click();
  await expect(card).toHaveCount(1);await expect(previous).toBeDisabled();
  const initial=await info(),selected=(await state()).selectedSessionId,first=await identity();
  const actionStart=actions.length;
@@ -118,7 +118,7 @@ try{
  const project=listed.result.items.find(row=>row.path===initial.paths.two);
  assert.ok(project,'The registered research project is available through the workspace catalog');
  await page.getByLabel('Work scope',{exact:true}).selectOption(project.id);await ready();
- await filters.getByRole('button',{name:'Overview',exact:true}).click();
+ await filters.getByRole('button',{name:'All',exact:true}).click();
  await expect(card).toHaveAttribute('data-kind','idle');
  await expect(page.locator('.a-focus-navigation [role=status]')).toContainText('1 of 3');
  const scopedFirst=await identity();
@@ -142,11 +142,11 @@ try{
  await page.getByRole('button',{name:'Clear work search',exact:true}).click();
  await expect(page.locator('.a-focus-navigation [role=status]')).toContainText('1 of 3');
  await next.click();
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Brief',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Overview',exact:true}).click();
  await page.getByLabel('Work scope',{exact:true}).selectOption('managed');
  await expect(page.getByRole('heading',{name:'A fresh place to begin.',exact:true})).toBeVisible();
  await page.getByLabel('Work scope',{exact:true}).selectOption(project.id);await ready();
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Focus',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'One at a time',exact:true}).click();
  await expect(page.locator('.a-focus-navigation [role=status]')).toContainText('1 of 3');
  await next.click();
  await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{workHomeScope:'focus-unavailable-project',workHomePages:{}}}));
@@ -158,7 +158,7 @@ try{
  await page.getByRole('button',{name:'See all 3',exact:true}).click();
  await expect(page.locator('.a-adaptive-home')).toHaveAttribute('data-view','brief');
  await expect(page.locator('.a-home-filtered .a-work-card')).toHaveCount(3);
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Focus',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'One at a time',exact:true}).click();
  await page.setViewportSize({width:390,height:844});
  await expect(page.locator('.a-work-brand')).toBeVisible();
  await expect(page.locator('header')).not.toContainText('Home');

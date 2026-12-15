@@ -8,12 +8,13 @@ from amplifier_web.workspace_navigation import snapshot as workspaces
 from test_chat_navigation import state_fixture, chat
 
 
-def test_age_applies_only_to_recent_shortcuts_not_search_or_status():
+def test_age_applies_to_recent_views_not_search_or_workspace():
     value = state_fixture()
     value['view'].update(navChatScope='all', navAge='24h')
     value['sessions'] = [chat('old', recentActivityAt=1), chat('new', recentActivityAt=9999999999)]
-    assert [row['id'] for row in snapshot(value, section='shortcuts')['items']] == ['new']
-    for section in (None, 'recent', 'search', 'workspace'):
+    for section in ('shortcuts', 'recent'):
+        assert [row['id'] for row in snapshot(value, section=section)['items']] == ['new']
+    for section in (None, 'search', 'workspace'):
         assert len(snapshot(value, section=section)['items']) == 2
 
 

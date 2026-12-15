@@ -130,7 +130,7 @@ try {
  await expect(ownerCard).toBeVisible();
  await expect(ownerCard.getByRole('heading',{name:'Synthetic Work owner',exact:true})).toBeVisible();
  const entryBefore=calls.length;
- await ownerCard.getByRole('button',{name:/Continue chat/}).click();
+ await ownerCard.locator('button[data-action="session.select"]').click();
  await expect.poll(async()=>(await state()).selectedSessionId).toBe(manifest.ownerSessionId);
  await expect.poll(async()=>(await state()).view.workSurface).toBe('chat');
  await page.getByRole('textbox',{name:'Message Amplifier'}).waitFor();

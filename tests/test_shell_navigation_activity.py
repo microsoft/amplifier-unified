@@ -86,7 +86,7 @@ async def test_reading_owner_ids_do_not_cross_retention_fences(service, monkeypa
     elif fence == 'host':
         service.instance_id += '-new-host'
     elif fence == 'age':
-        service.clients.records['browser']['view']['navAge'] = '7d'
+        service.clients.records['browser']['view']['navAge'] = '24h'
     elif fence == 'released':
         snapshot(service, wanted=(), demand=2)
     elif fence == 'client':

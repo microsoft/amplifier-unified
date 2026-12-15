@@ -28,7 +28,7 @@ await runJourney({name:'watch-work',fixture:'browser_detail_server.py',args:[fil
 
  await step('Open Amplifier and continue a chat',async()=>{
   await page.goto(base);
-  await page.getByRole('button',{name:'Alpha conversation Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Alpha conversation',exact:true}).click();
   await expect(title('Alpha conversation')).toBeVisible();
   await expect(answers).toHaveCount(1);
  });

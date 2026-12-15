@@ -28,7 +28,7 @@ GLOBAL_KEYS = frozenset({'workspaces', 'settings', 'workspaceDefaults', 'pinnedS
     'hiddenNativeWorkspaces'})
 CHAT_GLOBALS = GLOBAL_KEYS - {'sharedHistory', 'locationListing', 'actionStatus'}
 CHAT_FILTERS = ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
-    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navGroup', 'navAge')
+    'navArchive', 'navCollection', 'navChatPage', 'navShowAgentCreated', 'navHidePinned', 'navGroup', 'navAge')
 WORKSPACE_FILTERS = ('navWorkspaceBrowseFor', 'navWorkspacePath', 'navWorkspaceFilter',
     'navWorkspacePage', 'navWorkspaceMode', 'navWorkspaceArchive')
 READING_RESOURCES = frozenset({'recentNavigation', 'pinnedNavigation'})
@@ -136,12 +136,12 @@ class ShellResources:
         return identity in self.clients
 
     def list_clock(self, identity):
-        from .chat_navigation import list_clock
+        from .chat_navigation import list_clock, DEFAULT_AGE
         registration = self.clients.get(identity)
         view = self.shell.service.clients.records.get(identity, {}).get('view', {})
         return (list_clock() if registration is not None
                 and (registration['wanted'] & {'sidebarSearch', 'sidebarWorkspace'}
-                     or view.get('navAge', 'all') != 'all' and 'recentNavigation' in registration['wanted']) else None)
+                     or view.get('navAge', DEFAULT_AGE) != 'all' and bool(registration['wanted'] & {'recentNavigation', 'sidebarRecent', 'workHome'})) else None)
 
     def _bound(self, identity):
         service = self.shell.service
@@ -238,6 +238,7 @@ class ShellResources:
                     encoded({'index': (view.get('navStatusPages') or {}).get(STATUS_RESOURCES[name], 0)}), None)
         if name == 'workHome':
             from .adaptive_work import work_home_inputs, WORK_QUERY_FIELDS
+            from .chat_navigation import DEFAULT_AGE
             from .shell_modules import BUILTINS
             work_state, work_pin = work_home_inputs(scoped,
                 pinned_workspace_id=instance.get('scope', {}).get('workspaceId') if instance.get('scope', {}).get('mode') == 'pinned' else None,
@@ -246,9 +247,12 @@ class ShellResources:
             return (((root_navigation_revision, workspace_revision), None), self._epochs(CHAT_GLOBALS),
                     query.get('workHomeScope'), scoped.get('selectedSessionId'),
                     encoded({**{key: query.get(key) for key in WORK_QUERY_FIELDS},
-                             'pinnedWorkspaceId': work_pin}), None)
+                             'navAge': query.get('navAge', DEFAULT_AGE),
+                             'navShowAgentCreated': query.get('navShowAgentCreated') is True,
+                             'navHidePinned': query.get('navHidePinned') is True,
+                             'pinnedWorkspaceId': work_pin}), self._age_clock(work_state))
         saved = view.get('navRecentLimit', 20)
-        from .chat_navigation import RECENT_LIMITS
+        from .chat_navigation import RECENT_LIMITS, DEFAULT_AGE
         saved = saved if type(saved) is int and saved in RECENT_LIMITS else 20
         view['navRecentLimit'] = self.shell.recent_limits.get(self.shell.recent_key(client, instance), saved)
         workspace = scoped.get('selectedWorkspaceId')
@@ -275,7 +279,7 @@ class ShellResources:
         home.pop('navChatPage', None)
         sidebar = {**home, 'navChatScope': 'workspace' if mode == 'pinned' else 'all'}
         if name in {'sidebarRecent', 'sidebarSearch'}:
-            query = {**sidebar, **view.get('navRecentView', {}), 'navAge': view.get('navAge', 'all')}
+            query = {**sidebar, **view.get('navRecentView', {}), 'navAge': view.get('navAge', DEFAULT_AGE)}
         elif name in {'sidebarPinned', 'pinnedNavigation', 'recentNavigation'}:
             query = sidebar
         elif name == 'sidebarWorkspace':
@@ -285,7 +289,7 @@ class ShellResources:
         else:
             query = view
         fields = (*CHAT_FILTERS, 'navPinnedPage', 'navRecentLimit', 'navRecentRevision')
-        if name != 'recentNavigation':
+        if name not in {'recentNavigation', 'sidebarRecent'}:
             fields = tuple(key for key in fields if key != 'navAge')
         if name == 'pinnedNavigation':
             fields = (*fields, 'navPinnedWorkspaceLocation')
@@ -293,7 +297,7 @@ class ShellResources:
         return (navigation_revision, globals_key,
                 workspace if query.get('navChatScope') != 'all' else None,
                 scoped.get('selectedSessionId'), encoded({key: query.get(key) for key in fields}),
-                list_clock() if name in {'sidebarSearch', 'sidebarWorkspace'} else self._age_clock(scoped) if name == 'recentNavigation' else None)
+                list_clock() if name in {'sidebarSearch', 'sidebarWorkspace'} else self._age_clock(scoped) if name in {'recentNavigation', 'sidebarRecent'} else None)
 
     @staticmethod
     def _age_clock(state):
@@ -321,9 +325,11 @@ class ShellResources:
         workspace = next((row['id'] for row in self.shell.service.state.get('workspaces', [])
             if row['id'] == scoped.get('selectedWorkspaceId') and row.get('available') is True
             and isinstance(row.get('path'), str) and row['path']), None) if pinned else None
+        from .chat_navigation import DEFAULT_AGE
         return (bootstrap, 'workspace' if pinned else 'all', workspace,
-                view.get('navAge', 'all') if resource == 'recentNavigation' else view.get('navPinnedWorkspaceLocation', 'pinned'),
+                view.get('navAge', DEFAULT_AGE) if resource == 'recentNavigation' else view.get('navPinnedWorkspaceLocation', 'pinned'),
                 bool(view.get('navShowAgentCreated')) if resource == 'recentNavigation' else None,
+                bool(view.get('navHidePinned')) if resource == 'recentNavigation' else None,
                 (view.get('navPinnedPage') or 0) if resource == 'pinnedNavigation' else None)
 
     @staticmethod

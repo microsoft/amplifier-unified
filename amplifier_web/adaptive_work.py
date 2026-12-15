@@ -1,7 +1,9 @@
 """Bounded arrival views over the canonical chat catalog; no runtime hydration."""
+from .chat_navigation import DEFAULT_AGE
 
 WORK_QUERY_FIELDS = ('workHomeScope', 'workHomeQuery', 'workHomePages')
 BUNDLED_WORK_QUERY_FIELDS = ('workSurface', 'workWorkspaceId', 'workWorkspaceChats')
+SHARED_CHAT_FILTER_FIELDS = ('navAge', 'navShowAgentCreated', 'navHidePinned')
 STATUS_RESOURCES = {
     'workStatusAttention': 'attention', 'workStatusUnread': 'unread',
     'workStatusWorking': 'working', 'workStatusIdle': 'idle',
@@ -17,9 +19,11 @@ def work_home_inputs(state, *, pinned_workspace_id=None, workspace_chats=False):
         request = view.get('workWorkspaceChats') or {}
         if request.get('workspaceId') != workspace_id:
             request = {}
+        shared = {key: view[key] for key in SHARED_CHAT_FILTER_FIELDS if key in view}
         return ({**state, 'view': {'workHomeScope': workspace_id,
                                   'workHomeQuery': request.get('query'),
-                                  'workHomePages': request.get('pages')}},
+                                  'workHomePages': request.get('pages'),
+                                  **shared}},
                 workspace_id)
     return state, pinned_workspace_id
 
@@ -39,13 +43,15 @@ def work_home_context(state, *, pinned_workspace_id=None):
             'unavailable': unavailable}
 
 
-def status_page(service, state, context, status, *, query='', index=0):
+def status_page(service, state, context, status, *, query='', index=0,
+                age='all', show_agent_created=True, hide_pinned=False):
     """One existing catalog page, shared by Home and the independent sidebar."""
     scope, workspace = context['scope'], context['workspace']
     filters = {'navChatScope': 'workspace' if scope not in ('all', 'managed') else 'all',
                'navLocationFilter': 'managed' if scope == 'managed' else 'all',
                'navFilter': query, 'navArchive': 'active', 'navSort': 'activity',
-               'navShowAgentCreated': True, 'navStatusFilter': status}
+               'navAge': age, 'navShowAgentCreated': show_agent_created,
+               'navHidePinned': hide_pinned, 'navStatusFilter': status}
     scoped = {**state, 'selectedWorkspaceId': workspace['id'] if workspace else None}
     page = service.projections.chats({**scoped, 'view': filters}, section='recent')
     if index:
@@ -67,10 +73,21 @@ def work_home(service, state, *, pinned_workspace_id=None):
     context = work_home_context(state, pinned_workspace_id=pinned_workspace_id)
     view = state.get('view', {})
     query = view.get('workHomeQuery') or ''
+    age = view.get('navAge', DEFAULT_AGE)
+    show_agent_created = view.get('navShowAgentCreated') is True
+    hide_pinned = view.get('navHidePinned') is True
     pages = {status: status_page(service, state, context, status, query=query,
-                                index=(view.get('workHomePages') or {}).get(status, 0))
+                                index=(view.get('workHomePages') or {}).get(status, 0),
+                                age=age, show_agent_created=show_agent_created,
+                                hide_pinned=hide_pinned)
              for status in STATUS_RESOURCES.values()}
+    total = sum(page['total'] for page in pages.values())
+    unfiltered_total = total
+    if total == 0 and not context['unavailable'] and (age != 'all' or not show_agent_created or hide_pinned):
+        unfiltered_total = status_page(service, state, context, 'all', query=query,
+                                       age='all', show_agent_created=True, hide_pinned=False)['total']
     return {**context,
-            'query': query, 'requestedPages': view.get('workHomePages') or {},
-            'groups': pages,
+            'query': query, 'age': age, 'showAgentCreated': show_agent_created,
+            'hidePinned': hide_pinned, 'unfilteredTotal': unfiltered_total,
+            'requestedPages': view.get('workHomePages') or {}, 'groups': pages,
             'items': [row for page in pages.values() for row in page['items']]}
