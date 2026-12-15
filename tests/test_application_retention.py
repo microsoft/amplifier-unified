@@ -90,6 +90,75 @@ def test_windows_process_observer_reports_only_numeric_cim_failure():
         applications._windows_process_text('{"error":"cim","code":-2146233087,"message":"private"}', pids=[42])
 
 
+def test_windows_process_observer_preserves_tokens_after_embedded_nul_in_native_command_line(monkeypatch):
+    from unittest.mock import Mock
+    from amplifier_web import windows_task_runtime as runtime
+
+    class NativeString(runtime.C.Structure):
+        _fields_ = [('length', runtime.C.c_uint16), ('maximum', runtime.C.c_uint16),
+                    ('buffer', runtime.C.c_void_p)]
+
+    commands = {
+        91: '"C:\\Windows\\System32\\rdpinput.EXE" \x00pid:4784 \x00handle:652',
+        92: 'python.exe\x00C:\\Users\\Owner\\AppData\\Local\\Amplifier\\gen-1\\python.exe',
+    }
+    images = {91: r'C:\Windows\System32\rdpinput.exe', 92: r'C:\Windows\System32\helper.exe'}
+    handles = {5568: 91, 5569: 92}
+
+    def open_process(access, inherit, pid):
+        assert access == 0x1000 and inherit is False
+        return handles[pid]
+
+    def get_times(handle, created, *_rest):
+        created._obj.dwLowDateTime, created._obj.dwHighDateTime = 10, 20
+        return 1
+
+    def query_image(handle, flags, buf, size):
+        text = images[handle]
+        buf.value = text
+        size._obj.value = len(text)
+        return 1
+
+    def query_info(handle, kind, buffer, capacity, returned):
+        assert kind == 60
+        encoded = commands[handle].encode('utf-16-le')
+        needed = runtime.C.sizeof(NativeString) + len(encoded) + 2
+        if not capacity:
+            returned._obj.value = needed
+            return 0xc0000004
+        val = NativeString.from_buffer(buffer)
+        val.length, val.maximum = len(encoded), len(encoded) + 2
+        val.buffer = runtime.C.addressof(buffer) + runtime.C.sizeof(NativeString)
+        runtime.C.memmove(val.buffer, encoded, len(encoded))
+        returned._obj.value = needed
+        return 0
+
+    kernel = SimpleNamespace(
+        OpenProcess=Mock(side_effect=open_process),
+        CloseHandle=Mock(return_value=1),
+        GetProcessTimes=Mock(side_effect=get_times),
+        QueryFullProcessImageNameW=Mock(side_effect=query_image),
+        WaitForSingleObject=Mock(),
+    )
+    ntdll = SimpleNamespace(NtQueryInformationProcess=Mock(side_effect=query_info))
+    monkeypatch.setattr(runtime.os, 'name', 'nt')
+    monkeypatch.setattr(runtime.C, 'WinDLL', lambda name, **k: kernel if name == 'kernel32' else ntdll, raising=False)
+
+    payload = {
+        'values': [],
+        'seen': [5568, 5569],
+        'missing': [
+            {'pid': 5568, 'name': 'rdpinput.exe', 'missingImage': True, 'missingCommand': True},
+            {'pid': 5569, 'name': 'helper.exe', 'missingImage': True, 'missingCommand': True},
+        ],
+    }
+    observed = applications._windows_process_text(json.dumps(payload), pids=[5568, 5569])
+    assert r'C:\Windows\System32\rdpinput.exe' in observed
+    assert 'pid:4784' in observed and 'handle:652' in observed
+    assert r'C:\Users\Owner\AppData\Local\Amplifier\gen-1\python.exe' in observed
+    assert '\x00' not in observed
+
+
 def test_binding_raw_compare_replace_never_interprets_corrupt_original(tmp_path):
     home = tmp_path / 'home'
     original = b'not JSON\xff\x00'
