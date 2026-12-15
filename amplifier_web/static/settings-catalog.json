@@ -17,6 +17,7 @@
           ],
           "writeActions": [
             "providers.save",
+            "providers.rename",
             "providers.remove",
             "providers.reorder",
             "providers.finishSetup",
@@ -28,7 +29,8 @@
             "provider",
             "API key",
             "account",
-            "default model"
+            "default model",
+            "rename connection"
           ],
           "sections": [
             {
@@ -61,6 +63,20 @@
                     "providers.save",
                     "providers.login",
                     "providers.credentials"
+                  ]
+                },
+                {
+                  "label": "Rename connection",
+                  "keywords": [
+                    "connection name",
+                    "custom label",
+                    "display name"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.rename"
                   ]
                 },
                 {

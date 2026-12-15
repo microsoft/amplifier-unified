@@ -888,3 +888,90 @@ async def test_naming_completion_uses_isolated_default_provider(manager,tmp_path
     child.write_text("import json; print(json.dumps({'info':{},'configSchema':{'fields':[]},'naming':{'error':'Model not found'}}))")
     with pytest.raises(ValueError,match='Model not found'):
         await manager.probe('naming.complete',{'id':'one','prompt':'Name this'},str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_provider_rename_updates_display_label_without_touching_config(manager,tmp_path,monkeypatch):
+    monkeypatch.setenv('ANTHROPIC_OPUS_KEY','secret-opus-value')
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'anthropic-a',
+        'module':'provider-anthropic','apiKeyEnv':'ANTHROPIC_OPUS_KEY',
+        'config':{'default_model':'claude-opus-5-5','priority':2},
+    })
+    renamed=await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'global','id':'anthropic-a','label':'Anthropic Opus',
+    })
+    assert renamed['configurationChanged'] is False
+    row=next(r for r in renamed['providers'] if r['id']=='anthropic-a')
+    assert row['displayName']=='Anthropic Opus'
+    saved=manager.store.read(tmp_path,'global')['config']['providers'][0]
+    assert saved['label']=='Anthropic Opus'
+    assert saved['config']['api_key']=='${ANTHROPIC_OPUS_KEY}'
+    assert saved['config']['default_model']=='claude-opus-5-5'
+
+    # Subsequent model edit preserves the custom display label
+    after_model=await manager.perform('providers.finishSetup',{
+        'workspace':str(tmp_path),'scope':'global','id':'anthropic-a','model':'claude-fable-5-2',
+    })
+    assert next(r for r in after_model['providers'] if r['id']=='anthropic-a')['displayName']=='Anthropic Opus'
+    assert manager.store.read(tmp_path,'global')['config']['providers'][0]['label']=='Anthropic Opus'
+
+    # Clearing label restores the default service display name
+    cleared=await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'global','id':'anthropic-a','label':'   ',
+    })
+    assert next(r for r in cleared['providers'] if r['id']=='anthropic-a')['displayName']=='Anthropic API'
+    assert 'label' not in manager.store.read(tmp_path,'global')['config']['providers'][0]
+
+
+@pytest.mark.asyncio
+async def test_provider_save_previous_id_renames_in_place_without_duplicates(manager,tmp_path):
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'old-anthropic',
+        'module':'provider-anthropic','apiKey':'sk-secret-keep-me',
+        'config':{'default_model':'claude-fable-5-2','priority':4},
+    })
+    await manager.perform('providers.rename',{
+        'workspace':str(tmp_path),'scope':'global','id':'old-anthropic','label':'Anthropic Fable',
+    })
+    result=await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global',
+        'id':'anthropic-fable','previousId':'old-anthropic',
+        'module':'provider-anthropic',
+        'config':{'api_key':'[REDACTED]','default_model':'claude-fable-5-2','priority':4},
+    })
+    ids=[row['id'] for row in result['providers'] if row['enabled']]
+    assert ids==['anthropic-fable']
+    stored=manager.store.read(tmp_path,'global')
+    assert [row['id'] for row in stored['config']['providers']]==['anthropic-fable']
+    assert stored['config']['providers'][0]['label']=='Anthropic Fable'
+    assert stored['config']['providers'][0]['config']['api_key'].startswith('${AMPLIFIER_')
+    assert 'old-anthropic' not in stored.get('configurator',{}).get('disabled',{}).get('providers',[])
+
+    # Renaming onto an already-enabled connection ID is rejected without mutating either row
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'anthropic-opus',
+        'module':'provider-anthropic','config':{'default_model':'claude-opus-5-5'},
+    })
+    with pytest.raises(ValueError,match='already exists'):
+        await manager.perform('providers.save',{
+            'workspace':str(tmp_path),'scope':'global',
+            'id':'anthropic-opus','previousId':'anthropic-fable',
+            'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+        })
+    assert sorted(row['id'] for row in manager.store.read(tmp_path,'global')['config']['providers'])==['anthropic-fable','anthropic-opus']
+
+
+@pytest.mark.asyncio
+async def test_provider_remove_in_owning_scope_deletes_without_ghost_stub(manager,tmp_path):
+    await manager.perform('providers.save',{
+        'workspace':str(tmp_path),'scope':'global','id':'temp-conn',
+        'module':'provider-anthropic','config':{'default_model':'claude-fable-5-2'},
+    })
+    result=await manager.perform('providers.remove',{
+        'workspace':str(tmp_path),'scope':'global','id':'temp-conn',
+    })
+    assert result['providers']==[]
+    stored=manager.store.read(tmp_path,'global')
+    assert stored['config']['providers']==[]
+    assert 'temp-conn' not in stored.get('configurator',{}).get('disabled',{}).get('providers',[])

@@ -1408,14 +1408,14 @@ class Management:
                     entry=self.provider_catalog.entry(('providers.models',probe_key))
                     publish_catalogs(self,{probe_key:entry})
                 self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'setup','modelCatalogs'})
-            if action in {'providers.list','providers.save','providers.finishSetup','providers.remove','providers.move','providers.reorder','providers.loginStatus'}:
+            if action in {'providers.list','providers.save','providers.rename','providers.finishSetup','providers.remove','providers.move','providers.reorder','providers.loginStatus'}:
                 async with self.service.lock:
                     from .configuration_target import state_for
                     provider_rows, _ = self.catalog_roster(manager,session['workspace'])
                     state_for(self.service,'setup',args).update(providers=provider_rows,providersWorkspace=session['workspace'],providersLoadedAt=time.time(), providersLocation={'kind':'managed' if managed_draft else 'workspace'}, configurationTarget=args.get('configurationTarget'))
                     self.service._publish_progress(session_ids=set(), record_only=True, global_keys={'setup'})
                 self.background(self.refresh_service_catalog())
-            if action in {'providers.save','providers.finishSetup','providers.remove','providers.move','providers.reorder','routing.save','routing.use'} and result.get('configurationChanged',True):
+            if action in {'providers.save','providers.rename','providers.finishSetup','providers.remove','providers.move','providers.reorder','routing.save','routing.use'} and result.get('configurationChanged',True):
                 await self.invalidate_configuration(publish=False,warm=action not in {'providers.save','providers.finishSetup','providers.remove','providers.move','providers.reorder','routing.save','routing.use'},session_ids=routing_sessions)
         elif action in {'bundle.preview', 'bundle.switch', 'bundle.fork'}:
             from .bundle_actions import perform

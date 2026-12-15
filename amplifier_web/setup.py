@@ -652,16 +652,59 @@ class SetupManager:
         # generations inherit these values; no browser state includes them.
         os.environ.update(updates)
 
+    def _exists_in_broader_scope(self, workspace, scope, identity):
+        broader = () if scope == 'global' else ('global',) if scope == 'project' else ('global', 'project')
+        from .decision_namespace import connections, key
+        for name in broader:
+            data = self.store.read(workspace, name)
+            for row in data.get('config', {}).get('providers', []):
+                if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-')) == identity:
+                    return True
+            for account_key, row in connections(data).items():
+                row_id = row.get('id') or row.get('instance_id') or row.get('module', '').removeprefix('provider-')
+                if account_key == identity or row_id == identity or key(row) == identity:
+                    return True
+        return False
+
+    def _broader_label(self, workspace, scope, identity):
+        broader = () if scope == 'global' else ('global',) if scope == 'project' else ('global', 'project')
+        from .decision_namespace import connections, key
+        for name in reversed(broader):
+            data = self.store.read(workspace, name)
+            for row in data.get('config', {}).get('providers', []):
+                if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-')) == identity:
+                    if row.get('label') or row.get('name'):
+                        return row.get('label') or row.get('name')
+            for account_key, row in connections(data).items():
+                row_id = row.get('id') or row.get('instance_id') or row.get('module', '').removeprefix('provider-')
+                if account_key == identity or row_id == identity or key(row) == identity:
+                    if row.get('label') or row.get('name'):
+                        return row.get('label') or row.get('name')
+        return None
+
     def _provider_mutation(self,args,workspace,scope,remove=False,*,image_mode=None):
         from .provider_catalog import fingerprint,configuration_key
         identity=safe_name(args.get('id') or args.get('module','').removeprefix('provider-'))
+        previous_id=safe_name(args['previousId']) if not remove and args.get('previousId') else None
+        renaming=bool(previous_id and previous_id!=identity)
         effective=self.config(workspace)
         def signature(config):
             return fingerprint([config.connections,
                 [configuration_key(workspace,row['module'],row.get('config',{}),config.module_sources.get(row['module']) or row.get('source'),home=self.home) for row in config.connections],
                 config.settings.get('configurator',{}).get('disabled',{}).get('providers',[]), config.settings.get('image_generation')])
         before=signature(effective)
-        existing=next((row for row in effective.connections if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==identity),None)
+        effective_disabled=set(effective.settings.get('configurator',{}).get('disabled',{}).get('providers',[]))
+        def find_connection(conn_id):
+            return next((row for row in effective.connections if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==conn_id),None)
+        if renaming:
+            existing=find_connection(previous_id)
+            if not existing:
+                raise ValueError('The connection to rename no longer exists. Refresh your connections and try again.')
+            target_existing=find_connection(identity)
+            if target_existing and identity not in effective_disabled:
+                raise ValueError(f'A connection named "{identity}" already exists. Choose a different name.')
+        else:
+            existing=find_connection(identity)
         def mutate(settings):
             if image_mode is not None:
                 settings['image_generation']={'mode':image_mode}
@@ -679,11 +722,12 @@ class SetupManager:
             dedicated = decision_only(candidate, definitions) or previously_dedicated
             if dedicated:
                 accounts = settings.setdefault('decision_models', {}).setdefault('connections', {})
-                account_key = key(existing) if existing else identity
+                account_key = identity if renaming else (key(existing) if existing else identity)
                 rows = [accounts[account_key]] if account_key in accounts else []
             else:
                 rows=settings.setdefault('config',{}).setdefault('providers',[])
             index=next((i for i,row in enumerate(rows) if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==identity),None)
+            inherited_remove = remove and self._exists_in_broader_scope(workspace, scope, identity)
             if remove:
                 if not existing: raise ValueError('Provider instance does not exist.')
                 row={'id':identity,'module':existing['module']}
@@ -740,6 +784,14 @@ class SetupManager:
                         config['token_file_path']=str(self.store.shared_home/('openai-chatgpt-'+identity+'-oauth.json'))
                     config['login_on_mount']=False
                 row={'id':identity,'module':module,'config':private(config)}
+                if 'label' in args:
+                    cleaned_label=str(args['label']).strip()
+                    if len(cleaned_label)>120:
+                        raise ValueError('Connection name must be 120 characters or fewer.')
+                    if cleaned_label:
+                        row['label']=cleaned_label
+                elif existing and (existing.get('label') or existing.get('name')):
+                    row['label']=existing.get('label') or existing.get('name')
                 source=args.get('source') or (existing or {}).get('source') or (KNOWN_PROVIDER_SOURCES.get(module) if module in {'provider-chat-completions','provider-azure-openai','provider-ollama','provider-vllm'} else None)
                 if source:
                     # A model/config edit can retain a local source already
@@ -748,39 +800,86 @@ class SetupManager:
                     unchanged_source = existing and existing['module'] == module and existing.get('source') == source
                     row['source'] = source if unchanged_source else validate_uri(source)
                 if updates:self._keys(updates)
-            if existing and not existing.get('id'):
+            if existing and not existing.get('id') and not renaming:
                 row.pop('id', None)
                 if existing.get('instance_id'):
                     row['instance_id'] = existing['instance_id']
-            if index is None:rows.append(row)
-            else:rows[index]=row
-            if dedicated:
-                # A removal remains a scoped tombstone; it cannot reveal an
-                # inherited account or change a saved backend's connection.
-                if existing:
-                    row.pop('id', None)
-                    row.update({name: existing[name] for name in ('id', 'instance_id') if name in existing})
-                accounts[account_key] = row
-            elif not remove and 'decisions' in row.get('config', {}):
-                # The advanced editor accepts a complete logical connection.
-                # Route its explicit decision edit to the same scoped owner;
-                # do not treat an intentional save as a legacy collision.
-                identity_key = key(row)
-                decisions = row['config'].pop('decisions')
-                settings.setdefault('decision_models', {}).setdefault('connections', {})[identity_key] = {
-                    'provider': identity_key, 'module': row['module'], 'config': {'decisions': decisions}}
-            elif not remove:
-                # The advanced editor replaces this scope's complete config.
-                # Omitting its decision field removes this scope's reference,
-                # just as omitting it from the old provider config did; broader
-                # scope options still inherit through the ordinary overlay.
-                identity_key = key(row)
-                scoped_accounts = settings.get('decision_models', {}).get('connections', {})
-                if scoped_accounts.get(identity_key, {}).get('provider') == identity_key:
-                    del scoped_accounts[identity_key]
+            if remove and not inherited_remove:
+                if dedicated:
+                    accounts.pop(account_key, None)
+                else:
+                    if index is not None:
+                        rows.pop(index)
+                    scoped_accounts = settings.get('decision_models', {}).get('connections', {})
+                    if scoped_accounts.get(identity, {}).get('provider') == identity:
+                        del scoped_accounts[identity]
+            else:
+                if index is None:rows.append(row)
+                else:rows[index]=row
+                if dedicated:
+                    # A removal remains a scoped tombstone; it cannot reveal an
+                    # inherited account or change a saved backend's connection.
+                    if existing and not renaming:
+                        row.pop('id', None)
+                        row.update({name: existing[name] for name in ('id', 'instance_id') if name in existing})
+                    accounts[account_key] = row
+                elif not remove and 'decisions' in row.get('config', {}):
+                    # The advanced editor accepts a complete logical connection.
+                    # Route its explicit decision edit to the same scoped owner;
+                    # do not treat an intentional save as a legacy collision.
+                    identity_key = key(row)
+                    decisions = row['config'].pop('decisions')
+                    settings.setdefault('decision_models', {}).setdefault('connections', {})[identity_key] = {
+                        'provider': identity_key, 'module': row['module'], 'config': {'decisions': decisions}}
+                elif not remove:
+                    # The advanced editor replaces this scope's complete config.
+                    # Omitting its decision field removes this scope's reference,
+                    # just as omitting it from the old provider config did; broader
+                    # scope options still inherit through the ordinary overlay.
+                    identity_key = key(row)
+                    scoped_accounts = settings.get('decision_models', {}).get('connections', {})
+                    if scoped_accounts.get(identity_key, {}).get('provider') == identity_key:
+                        del scoped_accounts[identity_key]
             disabled=set(overlay(effective.settings,settings).get('configurator',{}).get('disabled',{}).get('providers',[]))
-            if remove:disabled.add(identity)
-            else:disabled.discard(identity)
+            if renaming:
+                prev_inherited = self._exists_in_broader_scope(workspace, scope, previous_id)
+                if dedicated:
+                    prev_account_key = key(existing)
+                    if prev_account_key != account_key:
+                        if prev_inherited:
+                            stub = {'module': existing['module']}
+                            stub.update({name: existing[name] for name in ('id', 'instance_id') if name in existing})
+                            if existing.get('config', {}).get('chat_enabled') is False:
+                                stub['config'] = {'chat_enabled': False}
+                            accounts[prev_account_key] = stub
+                        else:
+                            accounts.pop(prev_account_key, None)
+                else:
+                    prev_index = next((i for i, r in enumerate(rows) if (r.get('id') or r.get('instance_id') or r['module'].removeprefix('provider-')) == previous_id), None)
+                    if prev_inherited:
+                        stub = {'id': previous_id, 'module': existing['module']}
+                        if prev_index is None:
+                            rows.append(stub)
+                        else:
+                            rows[prev_index] = stub
+                    elif prev_index is not None:
+                        rows.pop(prev_index)
+                    scoped_accounts = settings.get('decision_models', {}).get('connections', {})
+                    if scoped_accounts.get(previous_id, {}).get('provider') == previous_id:
+                        migrated = scoped_accounts.pop(previous_id)
+                        if identity not in scoped_accounts:
+                            migrated['provider'] = identity
+                            scoped_accounts[identity] = migrated
+                if prev_inherited:
+                    disabled.add(previous_id)
+                else:
+                    disabled.discard(previous_id)
+                settings.get('overrides', {}).get(previous_id, {}).pop('enabled', None)
+            if remove:
+                if inherited_remove:disabled.add(identity)
+                else:disabled.discard(identity)
+            else:
+                disabled.discard(identity)
             settings.setdefault('configurator',{}).setdefault('disabled',{})['providers']=sorted(disabled)
             # Clear the older Unified-only flag when editing an existing entry.
             settings.get('overrides',{}).get(identity,{}).pop('enabled',None)
@@ -978,6 +1077,42 @@ class SetupManager:
                 if not token:raise ValueError('GitHub CLI sign-in is no longer available. Sign in on the Amplifier host or enter a token.')
                 args={**args,'apiKey':token}
             return self._provider_mutation(args,workspace,scope)
+        if action=='providers.rename':
+            identity=safe_name(args['id'])
+            label=str(args.get('label','')).strip()
+            if len(label)>120:
+                raise ValueError('Connection name must be 120 characters or fewer.')
+            effective=self.config(workspace)
+            effective_disabled=set(effective.settings.get('configurator',{}).get('disabled',{}).get('providers',[]))
+            existing=next((row for row in effective.connections if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-'))==identity),None)
+            if not existing or identity in effective_disabled:
+                raise ValueError('Provider instance does not exist.')
+            broader_label=self._broader_label(workspace,scope,identity)
+            def rename(settings):
+                from .decision_namespace import connections, key
+                previously_dedicated=any('provider' not in value and key(value)==key(existing) for value in connections(effective.settings).values())
+                if previously_dedicated:
+                    accounts=settings.setdefault('decision_models',{}).setdefault('connections',{})
+                    account_key=key(existing)
+                    row=accounts.get(account_key)
+                    if row is None:
+                        row={k:existing[k] for k in ('id','instance_id','module') if k in existing}
+                        accounts[account_key]=row
+                else:
+                    rows=settings.setdefault('config',{}).setdefault('providers',[])
+                    row=next((r for r in rows if (r.get('id') or r.get('instance_id') or r['module'].removeprefix('provider-'))==identity),None)
+                    if row is None:
+                        row={k:existing[k] for k in ('id','instance_id','module') if k in existing}
+                        rows.append(row)
+                row.pop('name',None)
+                if label:
+                    row['label']=label
+                elif broader_label:
+                    row['label']=''
+                else:
+                    row.pop('label',None)
+            self.store.update(workspace,scope,rename,migrate_decisions=True)
+            return {'providers':self.provider_rows(workspace),'takesEffect':'immediate','scope':scope,'configurationChanged':False}
         if action=='providers.finishSetup':
             identity=safe_name(args['id']);model=args['model'].strip()
             if not model:raise ValueError('Choose a model before finishing setup.')
