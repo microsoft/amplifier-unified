@@ -74,8 +74,8 @@ try{
  await shortcut(a).click();await expectWorkspace(a,b);
  // Brief hides working-card footers. Choose Studio through its public control
  // before checking the visible status, never infer visibility from its CSS.
- await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Studio',exact:true}).click();
- workspaceModes.set(a.id,'Studio');await expectWorkspace(a,b);
+ await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Overview',exact:true}).click();
+ workspaceModes.set(a.id,'Overview');await expectWorkspace(a,b);
  const activeCardStatus=body.locator(`article.a-work-card[data-session-id="${aChat}"] .a-work-status`);
  await expect(activeCardStatus).toBeVisible();
  await expect(activeCardStatus).toHaveAttribute('data-kind','working');await expect(activeCardStatus).toHaveText('Working');
@@ -83,8 +83,8 @@ try{
  // Force optimistic UI to lead the persisted action, as on a busy host.
  await page.route('**/api/actions',async route=>{const request=route.request().postDataJSON();if(request?.action==='view.update'&&request.args?.patch?.workSurface==='workspace')await new Promise(resolve=>setTimeout(resolve,250));await route.continue()});
  await shortcut(b).click();await expectWorkspace(b,a);
- await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'Focus',exact:true}).click();
- workspaceModes.set(b.id,'Focus');await expectWorkspace(b,a);
+ await body.getByRole('group',{name:'Work view',exact:true}).getByRole('button',{name:'One at a time',exact:true}).click();
+ workspaceModes.set(b.id,'One at a time');await expectWorkspace(b,a);
  await shortcut(a).click();await expectWorkspace(a,b);
  // Agent-visible shared action uses the same navigation state as sidebar clicks.
  await action('view.update',{patch:{workSurface:'workspace',workWorkspaceId:b.id,workWorkspaceTab:'chats'}});await expectWorkspace(b,a);

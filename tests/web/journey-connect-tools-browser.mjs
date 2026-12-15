@@ -55,7 +55,7 @@ await runJourney({name:'connect-tools',fixture:'standard_tool_lifecycle_ui_serve
 
  await step('Open Amplifier, continue a chat and leave an unsent message',async()=>{
   await page.goto(base);
-  await page.getByRole('button',{name:'Settings test Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Settings test',exact:true}).click();
   await expect(title('Settings test')).toBeVisible();
   await box.click();
   await page.keyboard.type('Find the notes from Monday');

@@ -180,18 +180,19 @@ switch are replaced by these shared sections.
 Browsing folders, searching, filtering, and opening details never mount a runtime,
 send a message, change recency, or acknowledge an unread response.
 
-Recent hides agent-created independent roots by default. **Show agent-created**
-reveals them for this client's mounted chat-list instance; reload retains that
-instance's choice. Positive host-retained evidence establishes this origin:
-either `collaboration.creatorSessionId` and `requestId` (`coordination.create`)
-or autonomous Full-access `session.handoff.start` provenance (`handoffProvenance`
-with `mode='full'`, `origin` in `agent`/`system`, and `intent='autonomous'`).
-User-directed handoffs — human-confirmed proposals (`review`), Ask-mode starts
-(`direct`), human UI starts, and Full-mode root starts explicitly marked
-`intent='user_directed'` with an admitted human request — remain visible.
-Pre-upgrade Full-mode agent/system handoff records default to `autonomous` on
-migration. Navigation exposes an `agentCreated` boolean, never the creation
-brief, grant, or raw `handoffProvenance`. Missing/corrupt evidence and human
+Recent hides agent-created independent roots by default. **Hide agent-created chats**
+(checked by default) controls whether they are hidden for this client's mounted
+chat-list instance; reload retains that instance's choice. Positive host-retained
+evidence establishes this origin: either `collaboration.creatorSessionId` and
+`requestId` (`coordination.create`) or autonomous Full-access
+`session.handoff.start` provenance (`handoffProvenance` with `mode='full'`,
+`origin` in `agent`/`system`, and `intent='autonomous'`). User-directed handoffs —
+human-confirmed proposals (`review`), Ask-mode starts (`direct`), human UI starts,
+and Full-mode root starts explicitly marked `intent='user_directed'` with an
+admitted human request — remain visible. Pre-upgrade Full-mode agent/system
+handoff records default to `autonomous` on migration. Navigation exposes an
+`agentCreated` boolean, never the creation brief, grant, or raw
+`handoffProvenance`. Missing/corrupt evidence and human
 fork lineage remain visible; workers and internal sessions retain their existing
 classification and exclusion. All chats, full history and direct access remain
 available regardless of this toggle. Pins stay in Pinned without duplicates.
@@ -491,13 +492,18 @@ Agents use the same `shell.view.update` and `shell.command` paths as the UI:
   hidden and off-page pins. The original chat-only pinned projection is unchanged.
 - Workspace instance: `navWorkspaceMode` (`recent`, `folders`), plus the existing
   folder path, wildcard search, and page keys.
-- The bundled sidebar's **Last activity** slider owns the attached client's
-  `view.navAge` (`24h`, `7d`, `14d`, `30d`, `90d`, or default `all`).
-  Saved/API `1y` retains its year meaning for existing clients and custom modules;
-  the bundled control shows that current value until an explicit six-stop choice.
-  Home/status cards, workspace chats, All chats/search, Recent, and workspace
-  session counts use that same age before counting or paging. Pins bypass age;
-  unknown activity dates appear under All. Folder registrations stay navigable.
+- The shared chat filters (`view.navAge` — `24h`, `7d`, `14d`, `30d`, `90d`,
+  `all`, default `7d`; `view.navShowAgentCreated` — default `false`, shown as
+  **Hide agent-created chats**; and `view.navHidePinned` — default `false`,
+  shown as **Hide pinned chats**) apply to **Recent chats**, **Home**, and
+  **Workspace Home** before counting or paging, with a one-click **Show all**
+  reset inside the filter tray. Saved/API `1y` retains its year meaning for
+  existing clients and custom modules; the bundled control shows that current
+  value until an explicit six-stop choice. Pinned chats do not bypass the age
+  cutoff in Recent/Home (while remaining visible in Pinned); unknown activity
+  dates appear under All. Search chats ignores the Recent date window and
+  Hide-pinned toggle while honoring Hide agent-created. Folder registrations
+  and Sidebar Activity remain unfiltered by these toggles.
   This does not filter transcript messages, Work tasks, Files, notifications,
   or change the selected chat, draft, read state, or runtime.
   Reload imports the former builtin list's age once (current list first, then

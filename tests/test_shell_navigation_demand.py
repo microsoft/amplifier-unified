@@ -44,9 +44,12 @@ async def test_each_requested_resource_matches_complete_snapshot(service, resour
     assert scoped['navigationResources'] == [resource]
     if resource in STATUS_RESOURCES:
         # Status is explicit bundled demand; third-party full snapshots do not
-        # acquire additional pages. Its rows still come from the same catalog.
+        # acquire additional pages. Its rows still come from the same catalog
+        # (unfiltered by Home/Recent chat filters).
         assert resource not in full
-        expected = full['workHome']['groups'][STATUS_RESOURCES[resource]]
+        unfiltered = {**service.state, 'view': {**service.state['view'], 'navAge': 'all', 'navShowAgentCreated': True, 'navHidePinned': False}}
+        from amplifier_web.adaptive_work import work_home
+        expected = work_home(service, unfiltered, pinned_workspace_id='two')['groups'][STATUS_RESOURCES[resource]]
         assert {key: scoped[resource][key] for key in expected} == expected
         assert scoped[resource]['workScope'] == 'two'
     elif resource.startswith('sidebar'):
@@ -115,7 +118,7 @@ async def test_recent_controller_scope_does_not_depend_on_page(service, monkeypa
                 'scope': {'mode': 'pinned', 'workspaceId': workspace} if pinned else {'mode': 'all'}}
     full = service.shell.navigation(client, instance, identity='recent-controller')
     expected_scope = {'mode': 'workspace' if pinned else 'all', 'workspaceId': expected,
-        'filter': '', 'age': 'all', 'clientId': 'recent-controller', 'instanceId': 'chats',
+        'filter': '', 'age': '7d', 'clientId': 'recent-controller', 'instanceId': 'chats',
         'generation': client['views'].get('chats', {}).get('generation', 0)}
     assert full['recentScope'] == expected_scope
     assert {key: full['recentNavigation']['scope'][key] for key in expected_scope} == expected_scope
@@ -147,7 +150,7 @@ async def test_pending_recent_resource_keeps_exact_controller_identity(service, 
     assert entry['pending']['recentNavigation']['status'] == 'pending'
     assert 'recentNavigation' not in entry['resources']
     assert entry['resources']['context']['value']['recentScope'] == {
-        'mode': 'all', 'workspaceId': None, 'filter': '', 'age': 'all', 'clientId': 'recent-pending',
+        'mode': 'all', 'workspaceId': None, 'filter': '', 'age': '7d', 'clientId': 'recent-pending',
         'instanceId': 'chats', 'generation': entry['generation']}
 
 

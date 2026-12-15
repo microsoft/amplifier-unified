@@ -52,6 +52,7 @@ def make_catalog(path):
                  'nativeProject': project_slug(path), 'path': str(path), 'name': 'Recent fixture',
                  'available': True, 'sessionCount': 134, 'workerSessionCount': 2}
     rows = []
+    now = int(time.time())
     for index in range(136):
         native_id = f'recent-fixture-{index:03}'
         # Reconnect observes actual native bytes, never an invented revision.
@@ -67,7 +68,7 @@ def make_catalog(path):
             'nativeIdentity': native_id, 'nativeProject': workspace['nativeProject'],
             'title': f'Recent fixture {index:03}', 'description': '', 'bundle': 'anchors',
             'sessionKind': 'root' if index < 134 else 'worker', 'parentId': None if index < 134 else 'recent-fixture-000',
-            'createdAt': 900-index, 'recentActivityAt': 1000-index, 'turnCount': 1,
+            'createdAt': now-100-index, 'recentActivityAt': now-index, 'turnCount': 1,
             'transcriptAvailable': True, 'transcriptRevision': [info.st_mtime_ns, info.st_size],
             'workspace': str(path), 'workspaceId': workspace['id'], 'canResume': index < 134})
     return {'workspaces': [workspace], 'sessions': rows, 'sessionCount': 134, 'workerSessionCount': 2, 'issues': []}
@@ -107,15 +108,16 @@ async def main():
         await service.history.refresh(force=False)
         assert native.count() == 136
         assert not service.state['sharedHistory'].get('error')
+        now = int(time.time())
         sessions = [service._session(row['id']) for row in catalog['sessions']]
         for index, session in enumerate(sessions):
             session.update(historyManaged=False, historyLoaded=True, historyLoading=False,
-                           title=f'Recent fixture {index:03}', recentActivityAt=1000-index,
-                           navigationActivityAt=1000-index, messages=[])
+                           title=f'Recent fixture {index:03}', recentActivityAt=now-index,
+                           navigationActivityAt=now-index, messages=[])
         creator, selected, commissioned, pinned, legacy, fork = sessions[:6]
         origin = {'creatorSessionId': creator['id'], 'requestId': 'fixture-commission',
                   'brief': 'Private commissioning brief', 'grantId': 'fixture-grant'}
-        commissioned.update(collaboration=copy.deepcopy(origin), recentActivityAt=974.5, navigationActivityAt=974.5)
+        commissioned.update(collaboration=copy.deepcopy(origin), recentActivityAt=now-25.5, navigationActivityAt=now-25.5)
         pinned['collaboration'] = copy.deepcopy(origin)
         legacy['collaboration'] = {'creatorSessionId': creator['id']}  # Unknown is visible.
         fork['parentId'] = creator['id']  # Human independent fork is still a root.

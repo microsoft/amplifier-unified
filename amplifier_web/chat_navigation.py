@@ -44,6 +44,7 @@ SIDEBAR_FILTER_KEYS = {'navSort', 'navArchive', 'navCollection', 'navLocationFil
                        'navStatusFilter', 'navFilter', 'navChatPage', 'navGroup', 'navAge'}
 AGE_SECONDS = {'24h': 86400, '7d': 7*86400, '14d': 14*86400, '30d': 30*86400,
                '90d': 90*86400, '1y': 365*86400}
+DEFAULT_AGE = '7d'
 DATE_SECONDS = (86400, 7*86400, 30*86400, 90*86400, 365*86400)
 DATE_GROUPS = ('Last 24 hours', '1–7 days ago', '7–30 days ago', '30–90 days ago',
                '90 days–1 year ago', 'Over 1 year ago', 'Activity time unavailable')
@@ -60,14 +61,8 @@ def list_clock():
 
 def age_scope(state):
     """One age/clock witness for discovery, not transcript or registry membership."""
-    age = state.get('view', {}).get('navAge', 'all')
+    age = state.get('view', {}).get('navAge', DEFAULT_AGE)
     return age, state.get('_navigationListClock', list_clock()) if age in AGE_SECONDS else None
-
-
-def within_age(session, state, *, witness=None, pins=None):
-    age, now = age_scope(state) if witness is None else witness
-    return (age not in AGE_SECONDS or session['id'] in (state.get('pinnedSessionIds', ()) if pins is None else pins)
-            or 0 < navigation_activity(session) >= now - AGE_SECONDS[age])
 
 
 @contextmanager
@@ -324,7 +319,7 @@ def view_patch(patch):
         view_patch({'workHomeScope': request['workspaceId'], 'workHomeQuery': request['query'],
                     'workHomePages': request['pages']})
     if 'workHomeView' in patch and patch['workHomeView'] not in ('focus', 'brief', 'studio'):
-        raise ValueError('Choose Focus, Brief or Studio.')
+        raise ValueError('Choose Overview or One at a time.')
     if 'workHomeFilter' in patch and patch['workHomeFilter'] not in ('all', 'attention', 'unread', 'working', 'idle', 'waiting', 'paused'):
         raise ValueError('Choose a work status.')
     if 'workHomeScope' in patch and (not isinstance(patch['workHomeScope'], str) or not 1 <= len(patch['workHomeScope']) <= 100):
@@ -349,6 +344,8 @@ def view_patch(patch):
         raise ValueError('Pinned page index must be a nonnegative integer.')
     if 'navShowAgentCreated' in patch and type(patch['navShowAgentCreated']) is not bool:
         raise ValueError('Show agent-created chats must be a boolean.')
+    if 'navHidePinned' in patch and type(patch['navHidePinned']) is not bool:
+        raise ValueError('Hide pinned chats must be a boolean.')
     if 'navRecentLimit' in patch and not valid_recent_limit(patch['navRecentLimit']):
         raise ValueError('Recent limit must be a safe integer multiple of 20 chats.')
     if 'navRecentView' in patch:
@@ -437,7 +434,7 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
     sort = view.get('navSort', 'activity')
     grouped_catalog = section in {'search', 'workspace'}
     group = view.get('navGroup', 'recent')
-    age = view.get('navAge', 'all') if section == 'shortcuts' else 'all'
+    age = view.get('navAge', DEFAULT_AGE) if section == 'shortcuts' else (view.get('navAge', 'all') if section == 'recent' else 'all')
     now = state.get('_navigationListClock', list_clock())
     scope['age'] = age
     if grouped_catalog:
@@ -482,7 +479,7 @@ def catalog(state, *, indexed=None, pin_first=True, section=None):
         shared_id = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
         if not _matches((title, description, session['id'], shared_id, workspace['path'], workspace.get('name', '')), query):
             continue
-        if age in AGE_SECONDS and session['id'] not in pins:
+        if age in AGE_SECONDS:
             at = navigation_activity(session)
             if at <= 0 or at < now - AGE_SECONDS[age]:
                 continue
@@ -526,6 +523,7 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
     catalog_state = {**state, 'view': {**view, 'navStatusFilter': 'all'}} if section else state
     rows, scope, counts = catalog(catalog_state, pin_first=section not in ('recent', 'shortcuts'), section=section) if indexed is None else indexed
     scope = {**scope, 'selectedSessionId': state.get('selectedSessionId')}
+    unfiltered_total = None
     if section:
         scope['section'] = section
         if section == 'pinned':
@@ -534,6 +532,11 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
             scope['showAgentCreated'] = view.get('navShowAgentCreated') is True
             rows = [row for row in rows if scope['showAgentCreated']
                     or not row['agentCreated'] or row['id'] == scope['selectedSessionId']]
+        if section in ('recent', 'shortcuts'):
+            unfiltered_total = len(catalog({**catalog_state, 'view': {**catalog_state['view'], 'navAge': 'all'}}, pin_first=False, section=section)[0])
+            scope['hidePinned'] = view.get('navHidePinned') is True
+            if scope['hidePinned']:
+                rows = [row for row in rows if not row['pinned']]
         counts = {kind: sum(row['activity']['kind'] == kind for row in rows)
                   for kind in counts}
         status = view.get('navStatusFilter', 'all')
@@ -547,9 +550,10 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
         limit = limit if valid_recent_limit(limit) else 20
         scope.update(limit=limit, viewRevision=view.get('navRecentRevision', 0))
         end = min(len(rows), limit)
-        return {'items': rows[:end], 'total': len(rows), 'remaining': len(rows) - end,
-                'limit': limit, 'start': 0, 'end': end, 'scope': scope,
-                'dataRevision': state.get('revision', 0), 'activityCounts': counts}
+        return {'items': rows[:end], 'total': len(rows), 'unfilteredTotal': unfiltered_total,
+                'remaining': len(rows) - end, 'limit': limit, 'start': 0, 'end': end,
+                'scope': scope, 'dataRevision': state.get('revision', 0),
+                'activityCounts': counts}
     page_size = (40 if len(rows) > 50 else 50) if section else PAGE_SIZE
     mode = scope['mode']
     saved = view.get('navChatPage')
@@ -561,5 +565,7 @@ def snapshot(state: dict[str, Any], *, indexed=None, section: str | None = None)
     pages = max(1, (len(rows) + page_size - 1) // page_size)
     index = max(0, min(pages - 1, requested))
     start, end = index * page_size, min(len(rows), (index + 1) * page_size)
-    return {'items': rows[start:end], 'total': len(rows), 'index': index, 'pages': pages,
-            'start': start, 'end': end, 'scope': scope, 'activityCounts': counts}
+    result = {'items': rows[start:end], 'total': len(rows), 'index': index, 'pages': pages,
+              'start': start, 'end': end, 'scope': scope, 'activityCounts': counts}
+    if unfiltered_total is not None: result['unfilteredTotal'] = unfiltered_total
+    return result

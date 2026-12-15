@@ -63,7 +63,7 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
  });
  await step('Close Settings and open the chat: its message is there',async()=>{
   await settings.getByRole('button',{name:'Close panel',exact:true}).click();
-  await page.getByRole('button',{name:'Portable browser task Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Portable browser task',exact:true}).click();
   await expect(title('Portable browser task')).toBeVisible();
   await expect(mine.getByText('Preserve this task',{exact:true})).toBeVisible();
  });
@@ -115,7 +115,7 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
  await step('Close Settings and go Home: the chat is still in the list of chats and readable',async()=>{
   await settings.getByRole('button',{name:'Close panel',exact:true}).click();
   await banner.getByRole('button',{name:'Home',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'Your work, at a glance.',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Home',exact:true,level:1})).toBeVisible();
   await banner.getByRole('button',{name:'Open navigation',exact:true}).click();
   await expect(chat('Portable browser task')).toBeVisible();
   await chat('Portable browser task').click();

@@ -32,7 +32,7 @@ try{
  page.on('request',request=>{if(request.method()==='POST'&&new URL(request.url()).pathname==='/api/actions'){const body=request.postDataJSON();if(body?.action==='session.draft')draftRequests.push(body.args)}});
  const state=()=>page.evaluate(()=>window.amplifier.getState());
  const act=(action,args={})=>page.evaluate(([action,args])=>window.amplifier.dispatch(action,args),[action,args]);
- const ready=async()=>{await expect(page.locator('.a-home-filters')).toBeVisible();await expect(page.locator('.a-adaptive-home')).not.toContainText('Loading your work…')};
+ const ready=async()=>{await expect(page.locator('.a-adaptive-home')).toBeVisible();await expect(page.locator('.a-adaptive-home')).not.toContainText('Loading your work');};
  const home=async()=>{await page.getByRole('navigation',{name:'Site navigation'}).getByRole('button',{name:'Home',exact:true}).click();await ready()};
  const composer=page.getByRole('textbox',{name:'Message Amplifier'});
  await page.goto(url);await ready();
@@ -57,7 +57,7 @@ try{
   const created=await act('session.create',{workspace:path,title,select:false});chats.push(created.sessionId||created.result.sessionId);
  }
  await act('view.update',{patch:{workSurface:'home'}});await ready();
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Studio',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Overview',exact:true}).click();
  await page.getByLabel('Work scope',{exact:true}).selectOption(projects[0].id);await ready();
   await expect(page.locator('.a-work-card h3')).toHaveText('Home launch notes');
  await page.getByLabel('Search your work',{exact:true}).fill('launch');
@@ -74,7 +74,7 @@ try{
  assert.equal(draftRequests.at(-1).workspaceId,projects[0].id);
  await home();await expect(page.getByLabel('Search your work',{exact:true})).toHaveValue('launch');
  await expect(page.getByLabel('Work scope',{exact:true})).toHaveValue(projects[0].id);
- await expect(page.locator('.a-adaptive-home')).toHaveAttribute('data-view','studio');
+ await expect(page.locator('.a-adaptive-home')).toHaveAttribute('data-view','brief');
  check('Immediate search departure is saved; new chat uses the confirmed project; Home restores its choices');
 
  // Exercise the actual host PendingQuery envelope, which drops an obsolete

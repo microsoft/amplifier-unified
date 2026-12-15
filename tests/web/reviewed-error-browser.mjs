@@ -90,7 +90,7 @@ try{
  await expect(details.getByRole('button',{name:'Mark unread',exact:true})).toHaveCount(0);
  await page.keyboard.press('Escape');
  // Home uses the same receipts, including explicit manual unread marks.
- await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Brief',exact:true}).click();
+ await page.getByRole('group',{name:'Work view'}).getByRole('button',{name:'Overview',exact:true}).click();
  const card=page.locator('.a-work-card[data-session-id="'+completed.id+'"]');
  await card.getByRole('button',{name:/Mark response reviewed/}).click();
  await expect.poll(async()=>(await info()).state.attention.items.filter(item=>item.sessionId===completed.id).every(item=>item.read)).toBe(true);

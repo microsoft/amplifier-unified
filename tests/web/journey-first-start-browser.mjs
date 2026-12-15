@@ -13,8 +13,8 @@ await runJourney({name:'first-start',fixture:'empty_host_ui_server.py',args:['--
  const title=name=>banner.getByRole('heading',{name,exact:true});
  const box=page.getByRole('textbox',{name:'Message Amplifier',exact:true});
  const answers=page.getByRole('article',{name:'Amplifier message',exact:true});
- const home=page.getByRole('heading',{name:'Your work, at a glance.',exact:true});
- const setupChat=page.getByRole('button',{name:'Getting started with Amplifier Continue chat',exact:true});
+ const home=page.getByRole('heading',{name:'Home',exact:true,level:1});
+ const setupChat=page.getByRole('button',{name:'Getting started with Amplifier',exact:true});
  // The first screen is the Settings window with a "Get started" part on top.
  const settings=page.getByRole('dialog',{name:'Settings',exact:true});
  const getStarted=page.getByRole('region',{name:'Get started',exact:true});

@@ -36,7 +36,7 @@ await runJourney({name:'everyday-settings',fixture:'settings_ui_server.py'},asyn
 
  await step('Open Amplifier, continue a chat and leave an unsent message',async()=>{
   await page.goto(base);
-  await page.getByRole('button',{name:'Settings test Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Settings test',exact:true}).click();
   await expect(title('Settings test')).toBeVisible();
   await box.click();
   await page.keyboard.type('Ask Dana about the budget');

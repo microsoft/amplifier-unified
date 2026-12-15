@@ -22,7 +22,7 @@ await runJourney({name:'return-to-work',fixture:'chat_library_server.py'},async(
   await expect(page.getByRole('heading',{name:'Pick up again',exact:true})).toBeVisible();
  });
  await step('Continue a chat from Home and type at once',async()=>{
-  await page.getByRole('button',{name:'Beta 002 Continue chat',exact:true}).click();
+  await page.locator('.a-adaptive-home').getByRole('button',{name:'Beta 002',exact:true}).click();
   await shows('Beta 002');
   await typesAtOnce('Where did we stop?');
  });
@@ -50,7 +50,7 @@ await runJourney({name:'return-to-work',fixture:'chat_library_server.py'},async(
  });
  await step('Go Home',async()=>{
   await banner.getByRole('button',{name:'Home',exact:true}).click();
-  await expect(page.getByRole('heading',{name:'Your work, at a glance.',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Home',exact:true,level:1})).toBeVisible();
  });
  // The keyboard steps come last. They are where a client without
  // amplifier-client-web#204 lost the focus after a chat was chosen.

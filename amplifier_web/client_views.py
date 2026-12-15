@@ -173,7 +173,7 @@ class ClientViews:
             # Import only the former builtin list choice, once. Prefer the list
             # being viewed; retain all other filters and custom module state.
             from .shell_components import resolved
-            from .chat_navigation import AGE_SECONDS
+            from .chat_navigation import AGE_SECONDS, DEFAULT_AGE
             shell = (self.service.shell.get('client', identity)
                      or (self.service.shell.get('client', resume) if resume else None) or {})
             composition = shell.get('composition', {'instances': []})
@@ -187,7 +187,7 @@ class ClientViews:
                 choices.extend([search.get('navAge'), local.get('navAge')]
                                if view.get('workSurface') == 'chats'
                                else [local.get('navAge'), search.get('navAge')])
-            choices.extend([view.get('navRecentView', {}).get('navAge'), 'all'])
+            choices.extend([view.get('navRecentView', {}).get('navAge'), DEFAULT_AGE])
             view['navAge'] = next(age for age in choices if isinstance(age, str) and age in (*AGE_SECONDS, 'all'))
             self.dirty.add(identity)
         self.reconcile(identity)

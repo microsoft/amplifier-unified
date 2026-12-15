@@ -222,7 +222,7 @@ class StateProjections:
         return (state.get('selectedSessionId'), state.get('selectedWorkspaceId'),
                 cls.view_scope(state, ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter',
                                       'navArchive', 'navCollection', 'navChatPage', 'navPinnedPage', 'navShowAgentCreated',
-                                      'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge')))
+                                      'navHidePinned', 'navRecentLimit', 'navRecentRevision', 'navGroup', 'navAge')))
 
     @classmethod
     def workspace_scope(cls, state):
@@ -280,15 +280,15 @@ class StateProjections:
         return self.get(('workspaces', *dependencies, *self.workspace_scope(state)), lambda: snapshot(state, index=index))
 
     def chat_catalog(self, state, *, section=None):
-        if section != 'shortcuts':
+        if section not in {'shortcuts', 'recent'}:
             state = {**state, 'view': {key: value for key, value in state.get('view', {}).items() if key != 'navAge'}}
         self.refresh_navigation(state)
         from .chat_navigation import catalog, registry, snapshot
         view = state.get('view', {})
         workspace = None if view.get('navChatScope') == 'all' else state.get('selectedWorkspaceId')
         filters = {key: view.get(key) for key in ('navChatScope', 'navSort', 'navFilter', 'navStatusFilter', 'navLocationFilter', 'navArchive', 'navCollection', 'navGroup', 'navAge')}
-        from .chat_navigation import list_clock
-        filters['listClock'] = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or view.get('navAge', 'all') != 'all' else None
+        from .chat_navigation import list_clock, DEFAULT_AGE
+        filters['listClock'] = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or (section == 'shortcuts' and view.get('navAge', DEFAULT_AGE) != 'all') or (section == 'recent' and view.get('navAge', 'all') != 'all') else None
         if section:
             filters['navStatusFilter'] = 'all'
         catalog_state = {**state, 'view': {**view, 'navStatusFilter': 'all'}} if section else state
@@ -315,10 +315,11 @@ class StateProjections:
         return stamp
 
     def chats(self, state, *, section=None):
-        if section != 'shortcuts':
+        if section not in {'shortcuts', 'recent'}:
             state = {**state, 'view': {key: value for key, value in state.get('view', {}).items() if key != 'navAge'}}
-        from .chat_navigation import list_clock
-        clock = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or state.get('view', {}).get('navAge', 'all') != 'all' else None
+        from .chat_navigation import list_clock, DEFAULT_AGE
+        view = state.get('view', {})
+        clock = state.get('_navigationListClock', list_clock()) if section in {'search', 'workspace'} or (section == 'shortcuts' and view.get('navAge', DEFAULT_AGE) != 'all') or (section == 'recent' and view.get('navAge', 'all') != 'all') else None
         if clock is not None:
             state = {**state, '_navigationListClock': clock}
         directory = self.directory

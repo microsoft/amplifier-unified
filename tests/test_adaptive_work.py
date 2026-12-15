@@ -47,16 +47,17 @@ def test_workspace_normalization_is_explicit_not_a_context_side_effect():
     normalized, pin = work_home_inputs(state, pinned_workspace_id='one', workspace_chats=True)
     assert work_home_context(normalized, pinned_workspace_id=pin)['workspace']['id'] == 'two'
     assert normalized['view']['workHomeQuery'] == 'beta'
-    assert 'navAge' not in normalized['view']
+    assert normalized['view']['navAge'] == '24h'
     assert normalized['_navigationListClock'] == state['_navigationListClock']
     assert state == before
 
 
 async def test_status_sidebar_is_independent_bounded_and_uses_same_catalog(service, monkeypatch):
     monkeypatch.setattr(service, '_session', lambda *a, **k: pytest.fail('Browsing hydrated a session'))
-    initial = work_home(service, service.state)['groups']['idle']
+    unfiltered = {**service.state, 'view': {**service.state['view'], 'navAge': 'all', 'navShowAgentCreated': True, 'navHidePinned': False}}
+    initial = work_home(service, unfiltered)['groups']['idle']
     sidebar = work_status(service, service.state, 'idle')
-    assert sidebar['items'] is initial['items'], 'An identical Home query reuses its cached page'
+    assert sidebar['items'] is initial['items'], 'An identical unfiltered Home query reuses its cached page'
     changed = {**service.state, 'view': {'workHomeScope': 'two', 'workHomeQuery': 'no-match',
                                        'workHomePages': {'idle': 50}, 'navFilter': 'ignored'}}
     assert work_status(service, changed, 'idle')['items'] == initial['items']
@@ -65,37 +66,54 @@ async def test_status_sidebar_is_independent_bounded_and_uses_same_catalog(servi
     assert missing['unavailable'] and not missing['items']
 
 
-async def test_recent_age_does_not_hide_home_or_status_chats(service, monkeypatch):
+async def test_shared_chat_filters_apply_to_home_and_workspace_home_but_not_sidebar_status(service, monkeypatch):
     from amplifier_web import chat_navigation
     now = 1_800_000_000
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now)
-    service.state['sessions'] = [chat('fresh', recent=now, workspace='one'),
-        chat('old-pin', recent=1), chat('old', recent=1), chat('unknown', recent=0)]
+    evidence = {'creatorSessionId': 'creator', 'requestId': 'req-1'}
+    service.state['sessions'] = [
+        chat('fresh', recent=now, workspace='one'),
+        chat('fresh-pin', recent=now - 3600, workspace='one'),
+        chat('fresh-agent', recent=now - 120, workspace='one', collaboration=evidence),
+        chat('old-pin', recent=1, workspace='one'),
+        chat('old', recent=1, workspace='one'),
+        chat('unknown', recent=0, workspace='one'),
+    ]
     for row in service.state['sessions']:
         row.update(workspace=service.state['workspaces'][0]['path'], messages=[])
-    service.state['pinnedSessionIds'] = ['old-pin']
+    service.state['pinnedSessionIds'] = ['fresh-pin', 'old-pin']
     service.projections.invalidate()
     before = deepcopy(service.state)
-    filtered = {**service.state, 'view': {'navAge': '24h', 'workHomePages': {'idle': 9},
-                                        'navStatusPages': {'idle': 8}}}
-    home = work_home(service, filtered)
-    sidebar = work_status(service, filtered, 'idle')
-    assert 'age' not in home and sidebar['scope']['age'] == 'all'
-    assert home['groups']['idle']['total'] == sidebar['total'] == 4
-    assert {row['id'] for row in home['items']} == {'fresh', 'old-pin', 'old', 'unknown'}
+    # Default Home filters: 7d, hide agent-created ON, hide pinned OFF.
+    default_home = work_home(service, service.state)
+    assert (default_home['age'], default_home['showAgentCreated'], default_home['hidePinned']) == ('7d', False, False)
+    assert {row['id'] for row in default_home['items']} == {'fresh', 'fresh-pin'}
+    # Hide pinned chats excludes fresh-pin from Home while keeping sidebar status unfiltered.
+    hide_pinned = {**service.state, 'view': {'navAge': '24h', 'navHidePinned': True, 'workHomePages': {'idle': 9},
+                                             'navStatusPages': {'idle': 8}}}
+    home = work_home(service, hide_pinned)
+    sidebar = work_status(service, hide_pinned, 'idle')
+    assert home['age'] == '24h' and home['hidePinned'] is True and sidebar['scope']['age'] == 'all'
+    assert {row['id'] for row in home['items']} == {'fresh'}
+    assert sidebar['total'] == 6
     assert home['groups']['idle']['index'] == sidebar['index'] == 0
-    assert work_home(service, service.state)['groups']['idle']['total'] == 4
+    # Show all (navAge='all', navShowAgentCreated=True, navHidePinned=False) reveals every chat.
+    show_all = work_home(service, {**service.state, 'view': {'navAge': 'all', 'navShowAgentCreated': True, 'navHidePinned': False}})
+    assert {row['id'] for row in show_all['items']} == {'fresh', 'fresh-pin', 'fresh-agent', 'old-pin', 'old', 'unknown'}
     assert service.state == before
 
 
-async def test_recent_age_and_group_do_not_filter_home_workspace_or_search(service):
+async def test_shared_chat_filters_apply_to_home_and_workspace_not_search(service):
     from amplifier_web.chat_navigation import frozen_list_clock
+    now = 1_800_000_000
+    for row in service.state['sessions']:
+        row.update(recentActivityAt=now - 100, navigationActivityAt=now - 100)
     client = service.shell.client('catalog-home-integration')
     instance = {'id': 'chats', 'package': 'builtin.chats', 'slot': 'navigation'}
     client['views']['chats'] = {'view': {'navRecentView': {'navAge': '24h', 'navGroup': 'status'}}, 'generation': 0}
     service.state['view'].update(workSurface='home', workHomeScope='all', navAge='all')
     before = deepcopy(client['views'])
-    with frozen_list_clock(1_800_000_000):
+    with frozen_list_clock(now):
         home = service.shell.navigation(client, instance, navigation_resources=frozenset({'workHome'}))['workHome']
         assert {row['id'] for row in home['items']} == {'alpha', 'beta'}
         service.state['view']['workSurface'] = 'chats'
@@ -106,10 +124,10 @@ async def test_recent_age_and_group_do_not_filter_home_workspace_or_search(servi
         service.state['view'].update(workSurface='workspace', workWorkspaceId='two',
                                      workWorkspaceChats={'workspaceId': 'two', 'query': 'beta', 'pages': {}})
         workspace = service.shell.navigation(client, instance, navigation_resources=frozenset({'workHome'}))['workHome']
-        assert workspace['scope'] == 'two' and {row['id'] for row in workspace['items']} == {'beta'}
+        assert workspace['scope'] == 'two' and workspace['age'] == 'all' and {row['id'] for row in workspace['items']} == {'beta'}
         service.state['view']['navAge'] = '24h'
         finite = service.shell.navigation(client, instance, navigation_resources=frozenset({'workHome'}))['workHome']
-        assert finite == workspace
+        assert finite['age'] == '24h' and {row['id'] for row in finite['items']} == {'beta'}
         service.state['view']['navAge'] = 'all'
         assert all('group' not in row for row in workspace['items']), 'Home cards retain their status-grouped producer'
         service.state['view']['workSurface'] = 'home'
@@ -160,11 +178,11 @@ async def test_scope_search_and_unavailable_project_never_widen(service, monkeyp
 async def test_independent_status_pages_are_bounded_and_idle_is_not_completion(service):
     base=service.state['sessions'][0]
     service.state['sessions']=[{**deepcopy(base), 'id': f'item-{i}', 'title': f'Work {i}', 'recentActivityAt': i+1} for i in range(125)]
-    first=work_home(service, service.state)
+    first=work_home(service, {**service.state, 'view': {'navAge': 'all'}})
     page=first['groups']['idle']
     assert page['total']==125 and len(page['items'])<=50 and page['pages']>1
     assert first['groups']['unread']['total']==0
-    second=work_home(service, {**service.state, 'view': {'workHomePages': {'idle': 1}}})
+    second=work_home(service, {**service.state, 'view': {'navAge': 'all', 'workHomePages': {'idle': 1}}})
     assert not {row['id'] for row in page['items']} & {row['id'] for row in second['groups']['idle']['items']}
 
 
@@ -226,9 +244,10 @@ async def test_workspace_chat_resource_key_tracks_only_effective_query_scope_and
         before = key()
         service.state['view'][field] = value
         assert key() != before
-    before = key()
-    service.state['view']['navAge'] = '24h'
-    assert key() == before
+    for field, value in [('navAge', '24h'), ('navShowAgentCreated', True), ('navHidePinned', True)]:
+        before = key()
+        service.state['view'][field] = value
+        assert key() != before
 
 
 async def test_late_workspace_query_never_becomes_another_workspaces_query(service):
@@ -333,3 +352,49 @@ async def test_home_choices_survive_navigation_and_client_resume_without_leaking
     assert 'workHomeQuery' not in independent['view']
     assert 'workHomePages' not in independent['view']
     assert 'workWorkspaceChats' not in independent['view']
+
+
+def test_search_stays_unfiltered_and_unfiltered_total_distinguishes_empty_states(service, monkeypatch):
+    from amplifier_web import chat_navigation, history_directory_query
+    now = 1_800_000_000
+    monkeypatch.setattr(chat_navigation, 'list_clock', lambda: now)
+    monkeypatch.setattr(history_directory_query, 'list_clock', lambda: now)
+    # Truly empty workspace reports unfilteredTotal=0 so UI keeps first-run welcome.
+    empty_state = {**service.state, 'sessions': [], 'pinnedSessionIds': [], 'view': {'navAge': '7d', 'navShowAgentCreated': False}}
+    empty_home = work_home(service, empty_state)
+    assert sum(p['total'] for p in empty_home['groups'].values()) == 0
+    assert empty_home['unfilteredTotal'] == 0
+    empty_shortcuts = chat_navigation.snapshot(empty_state, section='shortcuts')
+    assert empty_shortcuts['total'] == 0 and empty_shortcuts['unfilteredTotal'] == 0
+    # Non-selected old and agent-created chats: Search stays unfiltered in both in-memory & SQLite;
+    # Home/shortcuts report unfilteredTotal > 0 when filtered down to 0.
+    state = service.state
+    state['sessions'] = [
+        {'id': 'selected-old', 'title': 'Selected old', 'workspaceId': 'one', 'workspace': '/alpha',
+         'workspaceName': 'Alpha', 'sessionKind': 'root', 'recentActivityAt': now - 30 * 86400},
+        {'id': 'agent-fresh', 'title': 'Agent worker', 'workspaceId': 'one', 'workspace': '/alpha',
+         'workspaceName': 'Alpha', 'sessionKind': 'root',
+         'collaboration': {'creatorSessionId': 'selected-old', 'requestId': 'req-1'},
+         'recentActivityAt': now - 60},
+    ]
+    state['selectedSessionId'] = 'selected-old'
+    state['pinnedSessionIds'] = []
+    state['view'] = {'navAge': '7d', 'navShowAgentCreated': False, 'navHidePinned': False}
+    service._save_changes(sessions={'alpha', 'beta', 'selected-old', 'agent-fresh'}, globals={'pinnedSessionIds'})
+    service.projections.invalidate()
+    # Search ignores the Recent date cutoff while honoring Hide agent-created (#542).
+    mem_search = chat_navigation.snapshot(state, section='search')
+    assert {row['id'] for row in mem_search['items']} == {'selected-old'}
+    sql_search = service.projections.chats(state, section='search')
+    assert {row['id'] for row in sql_search['items']} == {'selected-old'}
+    shown_state = {**state, 'view': {**state['view'], 'navShowAgentCreated': True}}
+    assert {row['id'] for row in chat_navigation.snapshot(shown_state, section='search')['items']} == {'selected-old', 'agent-fresh'}
+    assert {row['id'] for row in service.projections.chats(shown_state, section='search')['items']} == {'selected-old', 'agent-fresh'}
+    # Home & shortcuts filter out old + agent-created chats, but expose unfilteredTotal > 0.
+    filtered_home = work_home(service, state)
+    assert sum(p['total'] for p in filtered_home['groups'].values()) == 0
+    assert filtered_home['unfilteredTotal'] == 2
+    sql_shortcuts = service.projections.chats(state, section='shortcuts')
+    assert sql_shortcuts['total'] == 0 and sql_shortcuts['unfilteredTotal'] == 2
+    mem_shortcuts = chat_navigation.snapshot(state, section='shortcuts')
+    assert mem_shortcuts['total'] == 0 and mem_shortcuts['unfilteredTotal'] == 2

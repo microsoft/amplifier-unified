@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 import {chromium,expect} from '@playwright/test';
 const root=fileURLToPath(new URL('../../',import.meta.url));
-const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python',['-u',root+'tests/fixtures/chat_library_server.py'],{stdio:['ignore','pipe','inherit']});
+const fixture=spawn(process.env.AMPLIFIER_TEST_PYTHON||root+'.venv/bin/python',['-u',root+'tests/fixtures/chat_library_server.py'],{stdio:['ignore','pipe','inherit'],env:{...process.env,AMPLIFIER_CHAT_LIBRARY_OLD:'1'}});
 let browser,page;
 try{
  const port=await new Promise((resolve,reject)=>{let output='';const timer=setTimeout(()=>reject(Error('Fixture startup timed out')),30000);fixture.once('exit',code=>{clearTimeout(timer);reject(Error('Fixture exit '+code))});fixture.stdout.on('data',chunk=>{output+=chunk;const match=output.match(/\{"port":\s*(\d+)\}/);if(match){clearTimeout(timer);resolve(Number(match[1]))}})});
@@ -26,30 +26,33 @@ try{
  assert.equal(await page.locator('.a-browser-pins').count(),0);
  assert.ok((await search.boundingBox()).y<300,'search appears above results without scrolling');
  await expect(area.locator('details')).not.toHaveAttribute('open','');
- // Organization controls are outside Filters. The entire fixture is old, so
- // finite ranges keep only the selected pin, independent of current page.
- const grouping=area.getByRole('combobox',{name:'Group conversations'}),age=page.locator('#workspace-navigation').getByRole('slider',{name:'Filter conversations by age'});
- await expect(page.getByRole('slider',{name:'Filter conversations by age'})).toHaveCount(1);
+ // Organization controls are outside Filters. Full-history Search stays
+ // unfiltered by age, while Recent and Home apply the shared age cutoff
+ // without preserving old pinned chats.
+ const openRecentFilters=async target=>{const toggle=target.locator('#workspace-navigation').getByRole('button',{name:/^Recent chat filters/});if(await toggle.getAttribute('aria-expanded')!=='true')await toggle.click()};
+ await openRecentFilters(page);
+ const grouping=area.getByRole('combobox',{name:'Group conversations'}),age=page.locator('#workspace-navigation').getByRole('slider',{name:'Show chats active within'});
+ await expect(page.getByRole('slider',{name:'Show chats active within'})).toHaveCount(1);
  await expect(area.getByRole('slider')).toHaveCount(0);
- await expect(grouping).toBeVisible();await expect(age).toBeVisible();await expect(age).toHaveValue('10');
+ await expect(grouping).toBeVisible();await expect(age).toBeVisible();await expect(age).toHaveValue('2');
  const sliderBox=await age.boundingBox();
  await page.mouse.click(sliderBox.x+8,sliderBox.y+sliderBox.height/2);
- await expect(age).toHaveValue('0');await expect(results).toHaveCount(1);
+ await expect(age).toHaveValue('0');await expect(area.getByRole('status')).toHaveText('206 chats');
  await age.focus();await age.press('End');await expect(area.getByRole('status')).toHaveText('206 chats');
  await area.getByRole('button',{name:'Show more conversations'}).click();
  await expect(area.locator('.a-nav-pagination')).toContainText('41–80');
  await grouping.selectOption('workspace');await expect(area.locator('.a-nav-pagination')).toContainText('1–40');
  await age.focus();await age.press('Home');await expect(age).toHaveValue('0');await expect(age).toHaveAttribute('aria-valuetext','Within the last 24 hours');
- await expect(area.getByRole('status')).toHaveText('1 chat');await expect(results).toHaveCount(1);await expect(area.getByRole('heading',{name:'Pinned',exact:true})).toBeVisible();
- // The sidebar choice governs arrival cards, Status, shortcuts and workspace
- // aggregates, not just a filter on this previously loaded second page.
+ await expect(area.getByRole('status')).toHaveText('206 chats');
+ // The sidebar choice governs Home cards, Recent shortcuts, and Workspace Chats,
+ // while Search and Status/Activity remain unfiltered.
  await action('view.update',{patch:{workSurface:'home',workHomeView:'brief',workHomePages:{idle:9}}});
- await expect(page.locator('.a-home-recent .a-work-card')).toHaveCount(1);
- await expect(page.locator('[data-sidebar-section=recent] .a-nav-chat')).toHaveCount(1);
+ await expect(page.locator('.a-home-recent .a-work-card')).toHaveCount(0);
+ await expect(page.locator('[data-sidebar-section=recent] .a-nav-chat')).toHaveCount(0);
  await page.getByRole('button',{name:'Status',exact:true}).click();
  await expect(page.locator('[data-status-group=idle] .a-nav-chat')).toHaveCount(1);
- await expect(age).toHaveValue('0');
  await page.getByRole('button',{name:'Browse',exact:true}).click();
+ await openRecentFilters(page);await expect(age).toHaveValue('0');
  await page.screenshot({path:'/tmp/unified-age-home.png'});
  await action('session.pin',{id:selected,pinned:false});
  await expect(page.locator('.a-home-recent .a-work-card')).toHaveCount(0);
@@ -58,11 +61,12 @@ try{
  assert.equal(await page.evaluate(()=>window.amplifier.getState().view.draft),'Keep this unfinished draft.');
  await action('session.pin',{id:selected,pinned:true});
  await action('view.update',{patch:{workSurface:'chats'}});
- await page.reload();await expect(age).toHaveValue('0');await expect(grouping).toHaveValue('workspace');await expect(results).toHaveCount(1);
+ await page.reload();await openRecentFilters(page);await expect(age).toHaveValue('0');await expect(grouping).toHaveValue('workspace');await expect(area.getByRole('status')).toHaveText('206 chats');
  const other=await browser.newPage({extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
  await other.goto(`http://127.0.0.1:${port}`);await showFixtureConversation(other,{navPinned:true});
  await other.getByRole('button',{name:'Search chats',exact:true}).click();
- await expect(other.getByRole('slider',{name:'Filter conversations by age'})).toHaveValue('10');
+ await openRecentFilters(other);
+ await expect(other.getByRole('slider',{name:'Show chats active within'})).toHaveValue('2');
  await expect(other.getByRole('combobox',{name:'Group conversations'})).toHaveValue('recent');await other.close();
  await grouping.selectOption('status');await age.focus();await age.press('End');await expect(age).toHaveValue('10');
  await age.press('ArrowLeft');await expect(age).toHaveValue('8');await expect(age).toHaveAttribute('aria-valuetext','Within the last 90 days');
@@ -96,7 +100,7 @@ try{
  // Wait for the responsive navigation state to follow the resized viewport.
  await expect.poll(()=>area.evaluate(el=>el.scrollWidth>el.clientWidth+1)).toBe(false);
  await page.emulateMedia({forcedColors:'active'});await expect(grouping).toBeVisible();await expect(age).toBeVisible();
- await age.focus();await age.press('Home');await expect(age).toHaveValue('0');await expect(results).toHaveCount(0);await expect(area.getByRole('heading',{name:'No chats found'})).toBeVisible();
+ await age.focus();await age.press('Home');await expect(age).toHaveValue('0');await expect(area.getByRole('status')).toHaveText('3 chats found');
  await page.screenshot({path:'/tmp/unified-age-mobile-forced-colors.png'});
  await age.press('End');await expect(age).toHaveValue('10');await expect(area.getByRole('status')).toHaveText('3 chats found');
  await page.emulateMedia({forcedColors:'none'});
@@ -112,24 +116,24 @@ try{
  // Workspace Chats uses Home's cards, not the All Chats catalog controls.
  // Its query remains independent, but the sidebar age is shared.
  await grouping.selectOption('status');await age.focus();await age.press('Home');
- await expect(results).toHaveCount(0);
+ await expect(area.getByRole('status')).toHaveText('3 chats found');
  const workspaceId=await page.evaluate(()=>window.amplifier.getState().selectedWorkspaceId);
  await action('view.update',{patch:{workSurface:'workspace',workWorkspaceId:workspaceId,workWorkspaceTab:'chats'}});
  const workspaceArea=page.locator('[data-landing="workspace"]'),workspaceCards=workspaceArea.locator('.a-work-card[data-session-id]');
  await expect(workspaceArea.getByRole('searchbox',{name:'Search your work',exact:true})).toHaveValue('');
  await expect.poll(()=>page.evaluate(id=>{const snapshot=window.amplifier?.getShellState?.()?.snapshots?.chats;
   return snapshot?.navigationResources?.includes('workHome')===true&&snapshot.workHome?.scope===id&&snapshot.workHome?.query===''&&!snapshot.navigationResourcePending?.workHome},workspaceId),{timeout:15000}).toBe(true);
- await expect(workspaceCards).toHaveCount(1);
+ await expect(workspaceCards).toHaveCount(0);
  await expect(age).toHaveValue('0');
- await expect(workspaceArea.getByRole('slider',{name:'Filter conversations by age'})).toHaveCount(0);
+ await expect(workspaceArea.getByRole('button',{name:/^Chat filters/})).toBeVisible();
  await expect(workspaceArea.getByRole('combobox',{name:'Group conversations'})).toHaveCount(0);
  assert.ok((await workspaceCards.evaluateAll(cards=>cards.map(card=>card.dataset.sessionId))).every(id=>!id.startsWith('beta-')));
  await age.focus();await age.press('End');
  await expect.poll(()=>workspaceCards.count()).toBeGreaterThan(1);
- await age.press('Home');await expect(workspaceCards).toHaveCount(1);
+ await age.press('Home');await expect(workspaceCards).toHaveCount(0);
  assert.equal(await workspaceArea.locator('.a-home-toolbar').count(),1);
  await action('view.update',{patch:{workSurface:'chats'}});
- await expect(grouping).toHaveValue('status');await expect(age).toHaveValue('0');await expect(search).toHaveValue('Beta');await expect(results).toHaveCount(0);
+ await expect(grouping).toHaveValue('status');await expect(age).toHaveValue('0');await expect(search).toHaveValue('Beta');await expect(area.getByRole('status')).toHaveText('3 chats found');
  await age.focus();await age.press('End');await grouping.selectOption('recent');
  await expect(area.getByRole('status')).toHaveText('3 chats found');
  await search.focus();await search.press('Escape');await expect(search).toHaveValue('');

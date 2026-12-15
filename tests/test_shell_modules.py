@@ -1,6 +1,7 @@
 from copy import deepcopy
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -15,7 +16,8 @@ async def service(tmp_path):
     app = AppService(tmp_path / 'app', workspace=tmp_path)
     app.state.update(state_fixture())
     app.state['view']['draft'] = 'Keep this unsent message'
-    app.state['sessions'] = [chat('alpha'), chat('beta', 'two')]
+    now = int(time.time())
+    app.state['sessions'] = [chat('alpha', recent=now), chat('beta', 'two', recent=now - 1)]
     paths = {workspace['id']: workspace['path'] for workspace in app.state['workspaces']}
     for session in app.state['sessions']:
         session.update(workspace=paths[session['workspaceId']], messages=[])
@@ -147,7 +149,7 @@ async def test_age_import_is_narrow_once_and_survives_reload(service, surface, l
     assert service.shell.get('client', 'old-client') == old_shell
     reloaded['view']['navAge'] = 'all'
     assert service.clients.attach('reload')['view']['navAge'] == 'all'
-    assert service.clients.attach('unrelated')['view']['navAge'] == 'all'
+    assert service.clients.attach('unrelated')['view']['navAge'] == '7d'
 
 
 @pytest.mark.asyncio

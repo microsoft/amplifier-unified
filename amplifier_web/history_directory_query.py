@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from .chat_navigation import (ChatPageResult, PAGE_SIZE, valid_recent_limit, _matches,
-                              AGE_SECONDS, list_clock, list_group, group_row)
+                              AGE_SECONDS, DEFAULT_AGE, list_clock, list_group, group_row)
 from .navigation_summary import path_labels
 
 
@@ -117,7 +117,7 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     if status != 'all': scope['statusFilter'] = status
     grouped = section in {'search', 'workspace'}
     group = view.get('navGroup', 'recent')
-    age = view.get('navAge', 'all') if section == 'shortcuts' else 'all'
+    age = view.get('navAge', DEFAULT_AGE) if section == 'shortcuts' else (view.get('navAge', 'all') if section == 'recent' else 'all')
     now = list_clock() if now is None else now
     scope['age'] = age
     if grouped:
@@ -131,25 +131,47 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
     if query:
         where.append('directory_match(?,title,description,id,COALESCE(native_id,id),resolved_workspace,workspace_name)')
         params.append(query)
+    unfiltered_where, unfiltered_params, filter_where, filter_params = list(where), list(params), [], []
     if age in AGE_SECONDS:
-        where.append('(pin_position IS NOT NULL OR (recent>0 AND recent>=?))')
+        where.append('(recent>0 AND recent>=?)')
         params.append(now-AGE_SECONDS[age])
+        filter_where.append('(recent>0 AND recent>=?)')
+        filter_params.append(now-AGE_SECONDS[age])
     if section:
         scope['section'] = section
         if section == 'pinned':
             where.append('pin_position IS NOT NULL')
+            filter_where.append('pin_position IS NOT NULL')
         if section in {'recent', 'shortcuts', 'search'}:
             scope['showAgentCreated'] = view.get('navShowAgentCreated') is True
             if not scope['showAgentCreated']:
                 where.append('(NOT agent_created OR id=?)')
                 params.append(state.get('selectedSessionId'))
-    sql += ', eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(where) + ')'
+                filter_where.append('(NOT agent_created OR id=?)')
+                filter_params.append(state.get('selectedSessionId'))
+        if section in {'recent', 'shortcuts'}:
+            scope['hidePinned'] = view.get('navHidePinned') is True
+            if scope['hidePinned']:
+                where.append('pin_position IS NULL')
+                filter_where.append('pin_position IS NULL')
+    if section in {'recent', 'shortcuts'}:
+        sql += ', base_eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(unfiltered_where) + ')'
+        sql += ', eligible AS (SELECT * FROM base_eligible' + (' WHERE ' + ' AND '.join(filter_where) if filter_where else '') + ')'
+        params = unfiltered_params + filter_params
+    else:
+        sql += ', eligible AS (SELECT * FROM navigation_rows WHERE ' + ' AND '.join(where) + ')'
     counts = dict.fromkeys(('attention', 'working', 'unread', 'idle'), 0)
-    total = 0
+    total, unfiltered_total = 0, None
     if activity_counts:
-        for kind, count in directory.db.execute(sql + ' SELECT activity_kind,COUNT(*) FROM eligible GROUP BY activity_kind', params):
-            counts[kind] = count
-            if status == 'all' or kind == status: total += count
+        count_query = sql + ' SELECT activity_kind,COUNT(*) FROM eligible GROUP BY activity_kind'
+        if section in {'recent', 'shortcuts'}:
+            count_query += " UNION ALL SELECT '__unfiltered__',COUNT(*) FROM base_eligible"
+        for kind, count in directory.db.execute(count_query, params):
+            if kind == '__unfiltered__':
+                unfiltered_total = count
+            else:
+                counts[kind] = count
+                if status == 'all' or kind == status: total += count
     if status != 'all':
         sql += ', filtered AS (SELECT * FROM eligible WHERE activity_kind=?)'
         params.append(status)
@@ -168,7 +190,7 @@ def _chat_query(directory, state, section, *, activity_counts=True, now=None):
         if group == 'workspace':
             prefix += ",CASE WHEN pin_position IS NULL THEN directory_lower(workspace_name) END,CASE WHEN pin_position IS NULL THEN COALESCE(resolved_workspace_id,'') END"
         order = prefix + ',' + order
-    return sql, params, scope, counts, order, workspaces, total
+    return sql, params, scope, counts, order, workspaces, total, unfiltered_total
 
 
 def _chat_row(directory, row, labels):
@@ -192,7 +214,7 @@ def _chat_row(directory, row, labels):
 
 def chats(directory, state: dict[str, Any], *, section: str | None = None) -> ChatPageResult:
     now = state.get('_navigationListClock', list_clock())
-    sql, params, scope, counts, order, workspaces, total = _chat_query(directory, state, section, now=now)
+    sql, params, scope, counts, order, workspaces, total, unfiltered_total = _chat_query(directory, state, section, now=now)
     view = state.get('view', {})
     result: ChatPageResult
     if section == 'shortcuts':
@@ -200,7 +222,7 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         limit = limit if valid_recent_limit(limit) else 20
         scope.update(limit=limit, viewRevision=view.get('navRecentRevision', 0))
         start, end = 0, min(total, limit)
-        result = {'total': total, 'remaining': total-end, 'limit': limit, 'start': start, 'end': end,
+        result = {'total': total, 'unfilteredTotal': unfiltered_total, 'remaining': total-end, 'limit': limit, 'start': start, 'end': end,
                   'scope': scope, 'dataRevision': state.get('revision', 0), 'activityCounts': counts, 'items': []}
     else:
         size = (40 if total > 50 else 50) if section else PAGE_SIZE
@@ -217,6 +239,7 @@ def chats(directory, state: dict[str, Any], *, section: str | None = None) -> Ch
         index = max(0, min(pages-1, requested))
         start, end = index*size, min(total, (index+1)*size)
         result = {'total':total,'index':index,'pages':pages,'start':start,'end':end,'scope':scope,'activityCounts':counts,'items':[]}
+        if unfiltered_total is not None: result['unfilteredTotal'] = unfiltered_total
     labels = path_labels(row['path'] for row in workspaces)
     rows = _rows(directory, sql + f' SELECT * FROM filtered ORDER BY {order} LIMIT ? OFFSET ?', [*params,end-start,start])
     result['items'] = [_chat_row(directory,row,labels) for row in rows]
@@ -278,7 +301,7 @@ def pinned_navigation(directory, state, workspaces):
     """Combine typed pin identities in SQL before decoding the visible page."""
     from .pinned_navigation import ordered_ids
     scoped = {**state, 'view': {**state.get('view', {}), 'navStatusFilter': 'all'}}
-    sql, params, _, _, _, registrations, _ = _chat_query(directory, scoped, 'pinned', activity_counts=False)
+    sql, params, _, _, _, registrations, _, _ = _chat_query(directory, scoped, 'pinned', activity_counts=False)
     workspace_rows = {f'workspace:{row["workspaceId"]}': row for row in workspaces}
     sql += """, pin_order AS (SELECT value id,CAST(key AS INTEGER) position FROM json_each(?)),
       pin_members AS (SELECT 'session:'||id id FROM filtered UNION ALL SELECT value id FROM json_each(?)),

@@ -49,7 +49,7 @@ def directory_fixture(tmp_path, count=240):
 @pytest.mark.parametrize('sort',['activity','created','name'])
 def test_directory_pin_changes_preserve_recent_membership_and_order(tmp_path, section, sort):
     state, directory = directory_fixture(tmp_path)
-    state['view'].update(navSort=sort, navRecentLimit=100)
+    state['view'].update(navSort=sort, navRecentLimit=100, navAge='all')
     from amplifier_web.state_projections import StateProjections
     projections = StateProjections(service=SimpleNamespace(directory=directory))
     first = projections.chats({**state, 'sessions': []}, section=section)
@@ -105,8 +105,8 @@ def test_recent_age_filters_shortcuts_not_other_pages_or_workspace_aggregates(tm
     actual = chats(directory, dormant, section=section)
     expected = chat_navigation.snapshot(state, section=section)
     assert actual == expected
-    assert actual['scope']['age'] == ('24h' if section == 'shortcuts' else 'all')
-    if section == 'shortcuts':
+    assert actual['scope']['age'] == ('24h' if section in {'shortcuts', 'recent'} else 'all')
+    if section in {'shortcuts', 'recent'}:
         assert 50 < actual['total'] < 100
     else:
         assert actual['total'] > 100
@@ -118,7 +118,12 @@ def test_recent_age_filters_shortcuts_not_other_pages_or_workspace_aggregates(tm
     assert sum(row['chatCount'] for row in aggregates.values()) == chats(directory, dormant)['total']
     state['pinnedSessionIds'] = []
     dormant['pinnedSessionIds'] = []
-    assert chats(directory, dormant, section=section)['total'] == actual['total']-(2 if section == 'shortcuts' else 0)
+    assert chats(directory, dormant, section=section)['total'] == actual['total']
+    if section == 'shortcuts':
+        # Old pinned chats (s10, s3) are filtered out of shortcuts by age, while
+        # recent pinned chats (s140, within 24h) remain eligible regardless of pin state.
+        assert 's10' not in [row['id'] for row in actual['items']]
+        assert 's3' not in [row['id'] for row in actual['items']]
 
 
 @pytest.mark.parametrize('group', ['recent', 'workspace', 'status'])
@@ -274,6 +279,7 @@ def test_warm_workspace_projection_observes_archive_and_restore(tmp_path):
 
 def test_large_directory_does_not_decode_outside_page(tmp_path):
     complete,directory=directory_fixture(tmp_path,27000)
+    complete['view']['navAge']='all'
     working={**complete,'sessions':[]}
     expected=chat_navigation.snapshot(complete,section='shortcuts')
     page_ids=[row['id'] for row in expected['items']]

@@ -150,10 +150,9 @@ try{
  await expect(workspaceCard.getByRole('heading',{name:'Plan demo',exact:true})).toBeVisible();
  await expect(page.getByRole('region',{name:'Workspace chats',exact:true})
   .getByRole('region',{name:'Pick up again',exact:true}).locator(`article[data-session-id="${info.sessionId}"]`)).toBeVisible();
- // Compact idle cards omit their status footer visually; the visible saved-chat
- // group above, not that hidden label, carries the retained-work meaning.
- await expect(workspaceCard.locator('.a-work-status')).toHaveAttribute('data-kind','idle');
- await expect(workspaceCard.locator('.a-work-status')).toHaveText('Saved conversation');
+ // Compact idle cards omit redundant status/CTA footers; the visible
+ // Pick up again group above carries the retained-work meaning.
+ await expect(workspaceCard.locator('button[data-action="session.select"]')).toBeVisible();
  // Completed todo steps are agent reports, not a completed durable task.
  // Current workspace cards retain the chat; its checklist lives in Overview.
  const planReceipt=await dispatch(page,'session.plans',{ids:[info.sessionId],includeItems:true});

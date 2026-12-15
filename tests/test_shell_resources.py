@@ -137,14 +137,25 @@ def test_only_demanded_grouped_pages_expire_the_settled_envelope(owner, monkeypa
     from amplifier_web import chat_navigation
     now = [1_800_000_000]
     monkeypatch.setattr(chat_navigation.time, 'time', lambda: now[0])
+    # Default navAge ('7d') expires recentNavigation alongside grouped pages on clock ticks.
     register(owner, ('sidebarSearch', 'recentNavigation'))
     first = owner.snapshot('one')
     calls = len(owner.shell.calls)
     assert owner.snapshot('one') is first
     now[0] += 60
     owner.snapshot('one')
+    assert set(owner.shell.calls[calls:]) == {frozenset({'sidebarSearch'}), frozenset({'recentNavigation'})}
+    # Under navAge='all', only grouped pages expire on clock ticks.
+    owner.shell.service.clients.records['one']['view'] = {'navAge': 'all'}
+    owner.shell.saved['baselineView']['navAge'] = 'all'
+    register(owner, ('sidebarSearch', 'recentNavigation'), 2)
+    unfiltered = owner.snapshot('one')
+    calls = len(owner.shell.calls)
+    assert owner.snapshot('one') is unfiltered
+    now[0] += 60
+    owner.snapshot('one')
     assert owner.shell.calls[calls:] == [frozenset({'sidebarSearch'})]
-    register(owner, ('recentNavigation',), 2)
+    register(owner, ('recentNavigation',), 3)
     hidden = owner.snapshot('one')
     calls = len(owner.shell.calls)
     now[0] += 60
@@ -702,3 +713,25 @@ def test_bootstrap_tracks_descriptor_revision_and_preview_identity_only(owner):
     client['views']['nav'] = {'generation': 0, 'viewRevision': 99, 'view': {'navFilter': 'private filter'}}
     owner.shell.service.state.update(revision=999, execution={'text': 'progress'})
     assert owner.bootstrap_key('one') == applied
+
+
+def test_sidebar_recent_page_key_and_clock_track_nav_age(owner, monkeypatch):
+    from amplifier_web import chat_navigation
+    clock = [1_800_000_000]
+    monkeypatch.setattr(chat_navigation, 'list_clock', lambda: clock[0])
+    state = owner.shell.service.state
+    instance = {'id': 'nav', 'scope': {'mode': 'all'}}
+    client = {'id': 'one'}
+    state['view'] = {'navAge': 'all'}
+    key_all = owner._page_key('sidebarRecent', state, instance, 0, client, 0, 0)
+    state['view'] = {'navAge': '7d'}
+    key_7d = owner._page_key('sidebarRecent', state, instance, 0, client, 0, 0)
+    assert key_7d != key_all, 'Changing navAge from all to 7d must invalidate sidebarRecent cache key'
+    clock[0] += 60
+    key_7d_next = owner._page_key('sidebarRecent', state, instance, 0, client, 0, 0)
+    assert key_7d_next != key_7d, 'Advancing list clock must invalidate sidebarRecent when navAge is finite'
+    owner.clients['one'] = {'wanted': {'sidebarRecent'}, 'demandId': 1, 'scope': None, 'lastSeen': 0.0}
+    owner.shell.service.clients.records['one'] = {'view': {'navAge': '7d'}}
+    assert owner.list_clock('one') == clock[0]
+    owner.shell.service.clients.records['one'] = {'view': {'navAge': 'all'}}
+    assert owner.list_clock('one') is None

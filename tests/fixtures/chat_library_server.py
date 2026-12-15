@@ -82,19 +82,20 @@ async def main():
         paths = {'one': temp / 'folders/development/playground',
                  'two': temp / 'folders/research/playground',
                  'missing': temp / 'folders/deleted/playground'}
+        base_at = 1_700_000_000 if os.environ.get('AMPLIFIER_CHAT_LIBRARY_OLD') == '1' else int(time.time()) - 3600
         for index in range(202):
             title = 'Review very long workspace navigation names without changing the height of neighboring rows' if index == 201 and os.environ.get('AMPLIFIER_NAVIGATION_PROOF') == '1' else f'Alpha {index:03}'
-            native_chat(home, paths['one'], f'alpha-{index:03}', title, 1_700_000_000 + index)
+            native_chat(home, paths['one'], f'alpha-{index:03}', title, base_at + index)
         for index in range(3):
-            native_chat(home, paths['two'], f'beta-{index:03}', f'Beta {index:03}', 1_700_001_000 + index)
-        native_chat(home, paths['one'], 'worker-only', 'Hidden worker', 1_700_009_000, worker=True)
-        native_chat(home, paths['missing'], 'missing-root', 'Deleted workspace chat', 1_700_010_000, exists=False)
+            native_chat(home, paths['two'], f'beta-{index:03}', f'Beta {index:03}', base_at + 1000 + index)
+        native_chat(home, paths['one'], 'worker-only', 'Hidden worker', base_at + 1500, worker=True)
+        native_chat(home, paths['missing'], 'missing-root', 'Deleted workspace chat', base_at + 1600, exists=False)
         if os.environ.get('AMPLIFIER_NAVIGATION_GAPS') == '1':
             # Opt-in page boundary and ancestor-only folder, isolated from all
             # existing fixtures and never backed by a user's workspace.
             for index in range(105):
                 native_chat(home, temp / f'folders/paged/team-{index:03}',
-                            f'paged-{index:03}', f'Paged {index:03}', 1_700_020_000 + index)
+                            f'paged-{index:03}', f'Paged {index:03}', base_at + 2000 + index)
         from configured_browser import seed_connection
         seed_connection(home)
         runtime = ObservedRuntime()

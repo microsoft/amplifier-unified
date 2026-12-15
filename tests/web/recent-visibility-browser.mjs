@@ -89,13 +89,36 @@ try{
  assert.ok((await fallback.boundingBox()).height>=44);
  assert.equal((await projection()).limit,20);
  await page.setViewportSize({width:1280,height:1000});
- await showAgentCreated(!(await projection()).scope.showAgentCreated);
+ // Exercise the real Recent chat filters tray: Hide agent-created, Hide pinned, and Show all reset.
+ const filterToggle=sidebar().getByRole('button',{name:/^Recent chat filters/});
+ await filterToggle.click();
+ const hideAgentBox=sidebar().getByRole('checkbox',{name:'Hide agent-created chats',exact:true});
+ const hidePinnedBox=sidebar().getByRole('checkbox',{name:'Hide pinned chats',exact:true});
+ await expect(hideAgentBox).toBeChecked();
+ await expect(hidePinnedBox).not.toBeChecked();
  await expect(sidebar().getByRole('button',{name:'Show agent-created',exact:true})).toHaveCount(0);
+ await hideAgentBox.click();
  await expect.poll(async()=>(await projection())?.total).toBe(134);
  await waitForRows(20);
  assert.ok((await order()).includes(initial.pinned));
  await expect(page.locator(`[data-shell-instance="chats"] [data-sidebar-section="pinned"] [data-session-id="${initial.pinned}"]`)).toHaveCount(1);
- await showAgentCreated(!(await projection()).scope.showAgentCreated);
+ await hidePinnedBox.click();
+ await expect.poll(async()=>(await projection())?.scope?.hidePinned).toBe(true);
+ await expect.poll(async()=>(await projection())?.total).toBe(133);
+ assert.ok(!(await order()).includes(initial.pinned),'Hide pinned chats omits pinned chat from Recent');
+ await expect(page.locator(`[data-shell-instance="chats"] [data-sidebar-section="pinned"] [data-session-id="${initial.pinned}"]`)).toHaveCount(1);
+ const resetButton=sidebar().getByRole('button',{name:'Show all',exact:true});
+ await expect(resetButton).toBeVisible();
+ await resetButton.click();
+ await expect.poll(async()=>(await projection())?.scope?.age).toBe('all');
+ await expect.poll(async()=>(await projection())?.scope?.showAgentCreated).toBe(true);
+ await expect.poll(async()=>(await projection())?.scope?.hidePinned).toBe(false);
+ await expect(filterToggle).toHaveAttribute('data-active','false');
+ await expect(resetButton).toHaveCount(0);
+ // Restore default filters (7d + Hide agent-created ON) before continuing pagination checks.
+ await hideAgentBox.click();
+ await dispatch(page,'view.update',{patch:{navAge:'7d'}});
+ await filterToggle.click();
  await expect.poll(async()=>(await projection())?.total).toBe(total);
  assert.deepEqual(await order(),firstOrder);
  // Passive browse setup: real current draft, attachment, Canvas and model/bundle.

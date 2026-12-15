@@ -1,5 +1,6 @@
 """Browsing changes client presentation, never a running chat's execution scope."""
 from copy import deepcopy
+import time
 
 import pytest
 
@@ -119,7 +120,8 @@ async def test_previews_are_bounded_and_independent_of_full_browser_filters(app,
     paths, ids = await make_work(app, tmp_path)
     exemplar=deepcopy(app.state['sessions'][0])
     app.forget_session_records({row['id'] for row in app.directory.select(limit=-1)})
-    app.state['sessions']=[dict(exemplar,id=f'chat-{i}',title=f'Chat {i}',recentActivityAt=i,createdAt=i) for i in range(70)]
+    now=int(time.time())
+    app.state['sessions']=[dict(exemplar,id=f'chat-{i}',title=f'Chat {i}',recentActivityAt=now-70+i,createdAt=now-70+i) for i in range(70)]
     app.state['pinnedSessionIds']=['chat-0']
     app.state['selectedSessionId']=None
     app.clients.attach('reader')
@@ -150,8 +152,9 @@ async def test_quiet_recent_preferences_survive_two_clients_two_modules_and_relo
     paths, ids = await make_work(app, tmp_path)
     exemplar = deepcopy(app.state['sessions'][0])
     app.forget_session_records({row['id'] for row in app.directory.select(limit=-1)})
+    now = int(time.time())
     app.state['sessions'] = [dict(exemplar, id=f'quiet-{i}', title=f'Quiet {i}',
-                                  recentActivityAt=140-i, navigationActivityAt=140-i) for i in range(140)]
+                                  recentActivityAt=now-i, navigationActivityAt=now-i) for i in range(140)]
     app.state['sessions'][0]['collaboration'] = {
         'creatorSessionId': 'fixture-creator', 'requestId': 'fixture-request', 'brief': 'Private fixture'}
     app.state['selectedSessionId'] = 'quiet-139'
@@ -206,8 +209,9 @@ async def test_recent_scope_and_count_bound_shrink_without_changing_other_views(
     paths, ids = await make_work(app, tmp_path)
     exemplar = deepcopy(app.state['sessions'][0])
     app.forget_session_records({row['id'] for row in app.directory.select(limit=-1)})
+    now = int(time.time())
     app.state['sessions'] = [dict(exemplar, id=f'prefix-{i}', title=f'Prefix {i}',
-                                  recentActivityAt=200-i) for i in range(101)]
+                                  recentActivityAt=now-i) for i in range(101)]
     app.state['selectedSessionId'] = None
     app._publish()
     app.clients.attach('prefix-a'); app.clients.attach('prefix-b')
@@ -249,8 +253,9 @@ async def recent_catalog(app, tmp_path):
     paths, ids = await make_work(app, tmp_path)
     exemplar = deepcopy(app.state['sessions'][0])
     app.forget_session_records({row['id'] for row in app.directory.select(limit=-1)})
+    now = int(time.time())
     app.state['sessions'] = [dict(exemplar, id=f'transient-{i}', title=f'Transient {i}',
-                                  recentActivityAt=200-i) for i in range(160)]
+                                  recentActivityAt=now-i) for i in range(160)]
     app.state['selectedSessionId'] = None
     app._publish()
     return paths, ids
