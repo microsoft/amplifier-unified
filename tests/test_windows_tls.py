@@ -745,6 +745,51 @@ def test_missing_sans_fail_unless_explicit_leaf_rotation(simulated, sample):
     handshake(tls.ssl_context(root, configured), sample[1]["ca.crt"])
 
 
+@pytest.mark.parametrize("mcp_sandbox", [None, {"mode": "auto"}, {"mode": "auto", "tls": False}])
+def test_pre_upgrade_unconstrained_leaf_without_auto_sandbox_san_starts_and_rotates(
+    simulated, sample, mcp_sandbox
+):
+    root, pinned, state = simulated
+    config = {**sample[0], "mcp_sandbox": mcp_sandbox}
+    ca, ca_key = wt._new_ca()
+    # Issue a leaf using mode="off" to match pre-0.144.0 Windows leaves (no mcp-sandbox.localhost SAN).
+    legacy_leaf, legacy_key = wt._new_leaf(ca, ca_key, {**sample[0], "mcp_sandbox": {"mode": "off"}})
+    legacy_sans = legacy_leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    assert "mcp-sandbox.localhost" not in legacy_sans
+
+    ca_pem, ca_key_pem = wt._encoded_pair(ca, ca_key)
+    leaf_pem, leaf_key_pem = wt._encoded_pair(legacy_leaf, legacy_key)
+    for name, content in (("ca.crt", ca_pem), ("ca.key", ca_key_pem), ("leaf.crt", leaf_pem), ("leaf.key", leaf_key_pem)):
+        (pinned.path / name).write_bytes(content)
+
+    # Server startup and non-forced setup must accept the pre-upgrade leaf unchanged.
+    configured = {**config, "tls": {"method": "ca", **wt._LAYOUT}}
+    handshake(tls.ssl_context(root, configured), ca_pem)
+    tls.setup_local_ca(root, config, force=False)
+    assert not state["publications"]
+
+    # Explicit custom TLS sandbox origins (including mcp-sandbox.localhost itself) must still be enforced.
+    for origin in ("https://sandbox.example:8943", "https://mcp-sandbox.localhost:8943"):
+        custom = {
+            **config,
+            "mcp_sandbox": {
+                "origin": origin,
+                "bind": ["127.0.0.1"],
+                "port": 8943,
+                "tls": True,
+            },
+        }
+        with pytest.raises(ValueError, match="leaf"):
+            tls.ssl_context(root, {**custom, "tls": {"method": "ca", **wt._LAYOUT}})
+
+    # Explicit leaf rotation adds mcp-sandbox.localhost to the new leaf.
+    rotated = tls.setup_local_ca(root, config, force=True)
+    rotated_cert = x509.load_pem_x509_certificate((pinned.path / "leaf.crt").read_bytes())
+    rotated_sans = rotated_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName)
+    assert "mcp-sandbox.localhost" in rotated_sans
+    handshake(tls.ssl_context(root, rotated), ca_pem)
+
+
 @pytest.mark.parametrize("name", ["ca.crt", "leaf.crt"])
 def test_failed_multifile_publication_is_explicit_and_not_success(simulated, sample, name):
     root, pinned, state = simulated
