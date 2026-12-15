@@ -1265,3 +1265,289 @@ async def test_startup_adopts_once_respects_removal_and_handles_bad_cli_quietly(
     configure_spy.assert_not_awaited()
     assert restarted_manual.computers.rows() == []
     await restarted_manual.smart_tools.close()
+
+
+async def test_work_handles_tokenize_hydrate_and_preserve_duplicate_replay(service, monkeypatch):
+    import copy
+    import re
+    from amplifier_web.app_guidance import _computer_dispatch_payload
+
+    raw_work = {
+        'incarnation': '2ed8f93a-1111-4222-8333-444455556666',
+        'generations': {
+            'device': 299,
+            'task:unified-abc123': 0,
+            'extension_5664c80b-6524-4f3a-9777-da1704198bdb_1566163786': 0,
+            'browser': 0,
+        },
+    }
+    raw_target = {'id': 'owned-page', 'kind': 'browser', 'document': 'exact-document'}
+    forwarded = []
+
+    async def fake_tool(identity, name, arguments, *, independent=False, guard=None):
+        forwarded.append((identity, name, copy.deepcopy(arguments)))
+        if name == CALL and arguments.get('method') == 'browser.observe':
+            body = {'request_id': arguments.get('request_id'), 'result': {'target': raw_target, 'work': copy.deepcopy(raw_work)}}
+            return {
+                'isError': False,
+                'structuredContent': copy.deepcopy(body),
+                'content': [
+                    {'type': 'text', 'text': json.dumps(body)},
+                    {'type': 'text', 'text': 'not-json { status'},
+                    {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='},
+                ],
+            }
+        if name == CALL and arguments.get('method') == 'browser.action':
+            return {
+                'isError': False,
+                'content': [{'type': 'text', 'text': json.dumps({'ok': True, 'work': {'note': 'not-a-reach-handle'}})}],
+            }
+        return {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'ok': True})}]}
+
+    monkeypatch.setattr(service.computers, 'tool', fake_tool)
+
+    # 1. browser.observe via computers.call (and via top-level computers payload shape) tokenizes work handle.
+    observe_dispatch = _computer_dispatch_payload({'operation': 'call', 'method': 'browser.observe', 'params': {'target': raw_target}})
+    observed = await service.computers.dispatch(observe_dispatch['action'], {'sessionId': 'chat-a', **observe_dispatch['args']}, 'agent', 'chat-a')
+    result = observed['result']
+    handle = result['structuredContent']['result']['work']
+    text_body = json.loads(result['content'][0]['text'])
+    assert isinstance(handle, str) and re.fullmatch(r'work_[0-9a-f]{12}', handle)
+    assert ':' not in handle and '-' not in handle
+    assert text_body['result']['work'] == handle
+    assert 'task:unified-abc123' not in result['content'][0]['text']
+    assert result['content'][1]['text'] == 'not-json { status'
+    assert result['content'][2] == {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}
+    converted = tool_result(observed)
+    assert 'task:unified-abc123' not in converted.content[0].text
+    assert handle in converted.content[0].text
+
+    # 2. Passing the opaque handle into browser.action hydrates the exact original raw work dict without mutating caller input.
+    action_args = {'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'action': 'tab_open', 'url': 'https://example.com', 'work': handle}}}
+    caller_snapshot = copy.deepcopy(action_args)
+    first = await service.computers.dispatch('computers.call', action_args, 'agent', 'chat-a', 'tab-open-1')
+    assert action_args == caller_snapshot
+    assert forwarded[-1][2]['params']['work'] == raw_work
+    # Unrelated dict under key 'work' (no incarnation/generations) is untouched.
+    assert payload(first['result'])['work'] == {'note': 'not-a-reach-handle'}
+
+    # 3. Duplicate command_id replay with the opaque handle returns duplicate receipt cleanly (no hydrated/unhydrated mismatch).
+    call_count_before = len(forwarded)
+    replay = await service.computers.dispatch('computers.call', action_args, 'agent', 'chat-a', 'tab-open-1')
+    assert replay['duplicate'] is True
+    assert len(forwarded) == call_count_before
+
+    # 4. Top-level work hydration also works for amplifier_reach_perform / amplifier_reach_decide.
+    await service.computers.dispatch('computers.call', {'sessionId': 'chat-a', 'name': 'amplifier_reach_perform', 'arguments': {'goal': 'open tab', 'work': handle}}, 'agent', 'chat-a')
+    assert forwarded[-1][1] == 'amplifier_reach_perform'
+    assert forwarded[-1][2]['work'] == raw_work
+
+    # 5. Backwards compatibility: raw dict work passes through unchanged.
+    await service.computers.dispatch('computers.call', {'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'action': 'tab_open', 'work': copy.deepcopy(raw_work)}}}, 'agent', 'chat-a')
+    assert forwarded[-1][2]['params']['work'] == raw_work
+
+    # 6. Even after interrupt invalidates live handles, replaying an already-completed command_id still returns its saved receipt.
+    await service.computers.interrupt('chat-a')
+    post_interrupt_replay = await service.computers.dispatch('computers.call', action_args, 'agent', 'chat-a', 'tab-open-1')
+    assert post_interrupt_replay['duplicate'] is True
+
+
+async def test_work_handles_preview_and_error_receipts_tokenize_and_hydrate(service, monkeypatch):
+    import copy
+    import re
+
+    preview_work = {'incarnation': 'inc-preview', 'generations': {'device': 10, 'task:unified-p1': 2}}
+    error_work = {'incarnation': 'inc-error', 'generations': {'device': 11, 'extension_aaa-bbb': 3}}
+    raw_target = {'id': 'owned-page', 'kind': 'browser', 'document': 'exact-document'}
+    forwarded = []
+
+    async def fake_tool(identity, name, arguments, *, independent=False, guard=None):
+        forwarded.append((identity, name, copy.deepcopy(arguments)))
+        method = arguments.get('method')
+        if method == 'browser.observe':
+            return {
+                'isError': False,
+                'content': [
+                    {'type': 'text', 'text': json.dumps({'target': raw_target, 'geometry': {'width': 10, 'height': 10}, 'work': copy.deepcopy(preview_work)})},
+                    {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='},
+                ],
+            }
+        if method == 'browser.action' and arguments.get('params', {}).get('fail_reobserve'):
+            err_body = {'error': {'code': 'reobserve_required', 'work': copy.deepcopy(error_work)}}
+            return {
+                'isError': True,
+                'structuredContent': {'code': 'reobserve_required', 'work': copy.deepcopy(error_work)},
+                'content': [{'type': 'text', 'text': json.dumps(err_body)}],
+            }
+        return {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'ok': True})}]}
+
+    monkeypatch.setattr(service.computers, 'tool', fake_tool)
+
+    # Preview returns tokenized observation['work'] and preserves image.
+    preview = await service.computers.dispatch('computers.preview', {'sessionId': 'chat-a', 'target': raw_target}, 'agent', 'chat-a')
+    preview_handle = preview['result']['observation']['work']
+    assert isinstance(preview_handle, str) and re.fullmatch(r'work_[0-9a-f]{12}', preview_handle)
+    assert preview['result']['image'] == {'type': 'image', 'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}
+
+    # Preview handle hydrates in follow-up call; isError/reobserve_required receipt tokenizes both structuredContent.work and error.work to the same handle.
+    err_resp = await service.computers.dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL,
+        'arguments': {'method': 'browser.action', 'params': {'fail_reobserve': True, 'work': preview_handle}},
+    }, 'agent', 'chat-a')
+    assert forwarded[-1][2]['params']['work'] == preview_work
+    err_result = err_resp['result']
+    assert err_result['isError'] is True
+    err_handle = err_result['structuredContent']['work']
+    assert isinstance(err_handle, str) and re.fullmatch(r'work_[0-9a-f]{12}', err_handle)
+    assert json.loads(err_result['content'][0]['text'])['error']['work'] == err_handle
+
+    # Handle from isError receipt hydrates cleanly on retry.
+    await service.computers.dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL,
+        'arguments': {'method': 'browser.action', 'params': {'work': err_handle}},
+    }, 'agent', 'chat-a')
+    assert forwarded[-1][2]['params']['work'] == error_work
+
+
+async def test_work_handles_fail_closed_on_interrupt_select_forged_cross_session_and_device(service, monkeypatch):
+    import copy
+    from amplifier_web.errors import AppError
+
+    forwarded = []
+    counter = [0]
+
+    async def fake_tool(identity, name, arguments, *, independent=False, guard=None):
+        forwarded.append((identity, name, copy.deepcopy(arguments)))
+        counter[0] += 1
+        raw_work = {'incarnation': f'inc-{counter[0]}', 'generations': {'device': counter[0], 'task:unified-x': counter[0]}}
+        return {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'work': raw_work})}]}
+
+    monkeypatch.setattr(service.computers, 'tool', fake_tool)
+
+    async def mint_for(sid, device_id='fixture'):
+        resp = await service.computers.dispatch('computers.call', {
+            'sessionId': sid, 'deviceId': device_id, 'name': CALL,
+            'arguments': {'method': 'browser.observe', 'params': {}},
+        }, 'agent', sid)
+        return payload(resp['result'])['work']
+
+    handle_a = await mint_for('chat-a')
+
+    # Forged/unknown handle fails closed with 409 before touching Reach.
+    before = len(forwarded)
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL,
+            'arguments': {'method': 'browser.action', 'params': {'work': 'work_deadbeef0000'}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+
+    # Cross-session handle (chat-b using chat-a's handle) fails closed with 409 before touching Reach.
+    await service.computers.dispatch('computers.select', {'sessionId': 'chat-b', 'deviceId': 'fixture'}, 'ui')
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-b', 'name': CALL,
+            'arguments': {'method': 'browser.action', 'params': {'work': handle_a}},
+        }, 'agent', 'chat-b')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+
+    # Wrong device fails closed with 409 before touching Reach.
+    await service.smart_tools.configure({'id': 'second', 'name': 'Second computer', 'integration': 'amplifier-reach',
+        'command': sys.executable, 'args': [str(Path(__file__).parent / 'fixtures/reach_mcp_server.py'), str(service.data_dir / 'second')]})
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'deviceId': 'second', 'name': CALL,
+            'arguments': {'method': 'browser.action', 'params': {'work': handle_a}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+
+    # computers.interrupt invalidates prior handles for chat-a (not chat-b).
+    handle_b = await mint_for('chat-b')
+    await service.computers.interrupt('chat-a')
+    before = len(forwarded)
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL,
+            'arguments': {'method': 'browser.action', 'params': {'work': handle_a}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+    await service.computers.dispatch('computers.call', {
+        'sessionId': 'chat-b', 'name': CALL,
+        'arguments': {'method': 'browser.action', 'params': {'work': handle_b}},
+    }, 'agent', 'chat-b')
+    assert len(forwarded) == before + 1
+
+    # computers.select invalidates prior handles for chat-a.
+    handle_before_select = await mint_for('chat-a')
+    await service.computers.dispatch('computers.select', {'sessionId': 'chat-a', 'deviceId': 'fixture', 'target': {'id': 'second-page', 'kind': 'browser'}}, 'ui')
+    before = len(forwarded)
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL,
+            'arguments': {'method': 'browser.action', 'params': {'work': handle_before_select}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+
+
+async def test_work_handles_raced_interrupt_and_lru_eviction(service, monkeypatch):
+    import copy
+    import re
+    from amplifier_web.computers import WORK_HANDLE_LIMIT
+    from amplifier_web.errors import AppError
+
+    forwarded = []
+    counter = [0]
+
+    async def fake_tool(identity, name, arguments, *, independent=False, guard=None):
+        forwarded.append((identity, name, copy.deepcopy(arguments)))
+        counter[0] += 1
+        raw_work = {'incarnation': f'inc-{counter[0]}', 'generations': {'device': counter[0], 'task:unified-x': counter[0]}}
+        return {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'work': raw_work})}]}
+
+    # If interrupt races with an in-flight tool response, raw keys are still tokenized away and the handle is NOT usable.
+    async def racing_tool(identity, name, arguments, *, independent=False, guard=None):
+        await service.computers.interrupt('chat-a')
+        raw_work = {'incarnation': 'inc-raced', 'generations': {'task:unified-raced': 9}}
+        return {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'work': raw_work})}]}
+
+    monkeypatch.setattr(service.computers, 'tool', racing_tool)
+    raced = await service.computers.dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.observe', 'params': {}},
+    }, 'agent', 'chat-a')
+    raced_handle = payload(raced['result'])['work']
+    assert isinstance(raced_handle, str) and re.fullmatch(r'work_[0-9a-f]{12}', raced_handle)
+    assert 'task:unified-raced' not in raced['result']['content'][0]['text']
+
+    monkeypatch.setattr(service.computers, 'tool', fake_tool)
+    before = len(forwarded)
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'work': raced_handle}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+
+    # LRU cap bounds stored handles per session and evicts the oldest.
+    minted = []
+    for _ in range(WORK_HANDLE_LIMIT + 3):
+        resp = await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.observe', 'params': {}},
+        }, 'agent', 'chat-a')
+        minted.append(payload(resp['result'])['work'])
+    assert len(service.computers.work_handles['chat-a']) == WORK_HANDLE_LIMIT
+    before = len(forwarded)
+    with pytest.raises(AppError) as err:
+        await service.computers.dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'work': minted[0]}},
+        }, 'agent', 'chat-a')
+    assert err.value.status == 409
+    assert len(forwarded) == before
+    await service.computers.dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'browser.action', 'params': {'work': minted[-1]}},
+    }, 'agent', 'chat-a')
+    assert len(forwarded) == before + 1
