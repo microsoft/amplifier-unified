@@ -125,3 +125,24 @@ def context_summary(usage):
     if not usage or 'inputTokens' not in usage:
         return None
     return {k: usage[k] for k in ('model', 'instance', 'inputTokens', 'modelWindow') if k in usage}
+
+
+def context_limit_summary(receipt):
+    """Build a truthful context badge for a rejected oversized request, or None."""
+    if not isinstance(receipt, dict):
+        return None
+    rejected = receipt.get('rejectedInputTokens')
+    model = receipt.get('model')
+    if (type(rejected) is not int or rejected <= 0
+            or not isinstance(model, str) or not 0 < len(model) <= 160):
+        return None
+    basis = receipt.get('promptCostBasis') or {}
+    result = {'model': model, 'inputTokens': rejected}
+    if isinstance(basis, dict):
+        instance = basis.get('instance')
+        if isinstance(instance, str) and 0 < len(instance) <= 160:
+            result['instance'] = instance
+        window = basis.get('modelWindow') or (receipt.get('limits') or {}).get('modelWindow')
+        if type(window) is int and window > 0:
+            result['modelWindow'] = window
+    return result

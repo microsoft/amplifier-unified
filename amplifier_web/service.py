@@ -5669,6 +5669,20 @@ class AppService:
                 session['lastRequestContext'] = context_summary(usage)
                 choices = (session.get('runtimeReport') or {}).get('provider_choices', ())
                 session['nextMessageImpact'] = impact(usage, choices)
+        elif foreground_model and payload.get('phase') == 'error':
+            failure_info = payload.get('failure') if isinstance(payload.get('failure'), dict) else {}
+            if (failure_info.get('category') == 'context_limit'
+                    or payload.get('errorCode') == 'context_limit'
+                    or payload.get('errorType') == 'ContextLengthError'):
+                from .next_message_impact import context_limit_summary
+                previous = session.get('_lastPromptUsage') or {}
+                started = payload.get('startedAt', 0)
+                if isinstance(started, (int, float)) and started >= previous.get('startedAt', 0):
+                    # Never leave an earlier smaller call's percentage badge (e.g. 9%)
+                    # displayed right beneath a context_limit failure.
+                    session['_lastPromptUsage'] = {'startedAt': started}
+                    session['lastRequestContext'] = context_limit_summary(payload)
+                    session.pop('nextMessageImpact', None)
         if (payload.get('incompleteHistoryDispatched') is True and payload.get('kind') == 'llm'
                 and payload.get('phase') == 'running' and not payload.get('purpose')
                 and payload.get('sessionId') == payload.get('rootSessionId') == session['id']):
@@ -6114,6 +6128,15 @@ class AppService:
                             'stage': (failure or {}).get('stage', 'manager_turn')}
                     from .input_status import record_failure
                     record_failure(session, session.get('failure') or {})
+                    recorded_failure = session.get('failure') or {}
+                    if (recorded_failure.get('category') == 'context_limit'
+                            and recorded_failure.get('stage') == 'context_preparation'):
+                        previous = session.get('_lastPromptUsage') or {}
+                        failed_at = event['at']
+                        if isinstance(failed_at, (int, float)) and failed_at >= previous.get('startedAt', 0):
+                            session['_lastPromptUsage'] = {'startedAt': failed_at}
+                            session['lastRequestContext'] = None
+                            session.pop('nextMessageImpact', None)
                 if root_generation and current_generation and payload.get("event") == "generation.finished":
                     suspended = session.get('executionSuspension') or {}
                     if (not payload.get('active_job_ids') and suspended.get('generationId') == payload.get('generation_id')

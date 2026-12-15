@@ -365,6 +365,22 @@ class ExecutionEvents:
                 and row.get("generationId") and row.get("admissionInputId")
                 and not CALL_PURPOSE.get() and _incomplete_history(request))
 
+    @staticmethod
+    def _provider_error_fields(exc: BaseException) -> dict:
+        if isinstance(exc, asyncio.CancelledError):
+            return {}
+        try:
+            from .session_health import exception_details
+            detail = exception_details(exc)
+        except Exception:
+            return {}
+        fields: dict = {'failure': detail}
+        if detail.get('category') == 'context_limit':
+            rejected = getattr(exc, 'context_input_tokens', None)
+            if type(rejected) is int and rejected > 0:
+                fields['rejectedInputTokens'] = rejected
+        return fields
+
     async def _observed_provider_call(self, sid, provider, request, invoke, *, label=None, run_id=None,
                                       request_options=None, foreground=False):
         row = await self._begin_provider_call(sid, provider, request, label=label, run_id=run_id, request_options=request_options)
@@ -387,8 +403,7 @@ class ExecutionEvents:
             self.publish(terminal)
             return response
         except BaseException as exc:
-            from .session_health import exception_details
-            failure = {} if isinstance(exc, asyncio.CancelledError) else {'failure': exception_details(exc)}
+            failure = self._provider_error_fields(exc)
             if isinstance(exc, _ImageOperationResult):
                 # A received unsuccessful artifact can still report paid usage.
                 # Retain only normalized public evidence, never its payload.
@@ -478,6 +493,7 @@ class ExecutionEvents:
             self.streaming_calls.add(row["id"])
             iterator = None
             phase = "completed"
+            failure_fields = {}
             returned_text = False
             admission = AdmittedProviderCall(row['id'], self.root_id, sid, self.admission_guard is not None)
             async def scoped(awaitable):
@@ -517,6 +533,8 @@ class ExecutionEvents:
                 raise
             except BaseException as exc:
                 phase = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+                if phase == "error":
+                    failure_fields = self._provider_error_fields(exc)
                 raise
             finally:
                 try:
@@ -526,7 +544,7 @@ class ExecutionEvents:
                     phase = "error"
                     raise
                 finally:
-                    terminal = {**self.nodes[row["id"]], "phase": phase, "endedAt": time.time()}
+                    terminal = {**self.nodes[row["id"]], "phase": phase, "endedAt": time.time(), **failure_fields}
                     if returned_text and phase == 'completed':
                         terminal['modelOutcome'] = {'text': True}
                     from .context_inspection_adapter import safe_observe
