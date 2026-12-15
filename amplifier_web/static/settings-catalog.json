@@ -2,6 +2,103 @@
   "version": 1,
   "categories": [
     {
+      "id": "ai",
+      "title": "AI connections",
+      "pages": [
+        {
+          "id": "ai-connections",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
+          "readActions": [
+            "providers.list",
+            "providers.decisionModels",
+            "providers.models",
+            "routing.list"
+          ],
+          "writeActions": [
+            "providers.save",
+            "providers.remove",
+            "providers.reorder",
+            "providers.finishSetup",
+            "providers.login",
+            "providers.credentials"
+          ],
+          "keywords": [
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
+          ],
+          "sections": [
+            {
+              "title": "AI connections",
+              "controls": [
+                {
+                  "label": "Preferred chat connection",
+                  "keywords": [
+                    "AI service",
+                    "default AI"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.reorder"
+                  ]
+                },
+                {
+                  "label": "Connect AI",
+                  "keywords": [
+                    "connect account",
+                    "sign in",
+                    "API key"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.save",
+                    "providers.login",
+                    "providers.credentials"
+                  ]
+                },
+                {
+                  "label": "Choose a model",
+                  "keywords": [
+                    "model selection",
+                    "available models"
+                  ],
+                  "readActions": [
+                    "providers.list",
+                    "providers.models"
+                  ],
+                  "writeActions": [
+                    "providers.finishSetup"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "overview",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
+          ],
+          "sections": []
+        }
+      ]
+    },
+    {
       "id": "general",
       "title": "General",
       "pages": [
@@ -465,166 +562,9 @@
       ]
     },
     {
-      "id": "ai",
+      "id": "connected-apps",
       "title": "Connected apps",
       "pages": [
-        {
-          "id": "ai-connections",
-          "title": "AI connections",
-          "scope": "Across workspaces on this Amplifier",
-          "readActions": [
-            "providers.list",
-            "providers.decisionModels",
-            "providers.models",
-            "routing.list"
-          ],
-          "writeActions": [
-            "providers.save",
-            "providers.remove",
-            "providers.reorder",
-            "providers.finishSetup",
-            "providers.login",
-            "providers.credentials"
-          ],
-          "keywords": [
-            "AI service",
-            "provider",
-            "API key",
-            "account",
-            "default model"
-          ],
-          "sections": [
-            {
-              "title": "AI connections",
-              "controls": [
-                {
-                  "label": "Preferred chat connection",
-                  "keywords": [
-                    "AI service",
-                    "default AI"
-                  ],
-                  "readActions": [
-                    "providers.list"
-                  ],
-                  "writeActions": [
-                    "providers.reorder"
-                  ]
-                },
-                {
-                  "label": "Connect AI",
-                  "keywords": [
-                    "connect account",
-                    "sign in",
-                    "API key"
-                  ],
-                  "readActions": [
-                    "providers.list"
-                  ],
-                  "writeActions": [
-                    "providers.save",
-                    "providers.login",
-                    "providers.credentials"
-                  ]
-                },
-                {
-                  "label": "Choose a model",
-                  "keywords": [
-                    "model selection",
-                    "available models"
-                  ],
-                  "readActions": [
-                    "providers.list",
-                    "providers.models"
-                  ],
-                  "writeActions": [
-                    "providers.finishSetup"
-                  ]
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "id": "overview",
-          "title": "AI connections",
-          "scope": "Across workspaces on this Amplifier",
-          "readActions": [],
-          "writeActions": [],
-          "keywords": [
-            "AI service",
-            "provider",
-            "API key",
-            "account",
-            "default model"
-          ],
-          "sections": []
-        },
-        {
-          "id": "testing",
-          "title": "Environments",
-          "scope": "Across workspaces on this Amplifier installation",
-          "readActions": [
-            "testing.capacity.read",
-            "testing.sandbox.read",
-            "testing.machine.read"
-          ],
-          "writeActions": [
-            "testing.capacity.save",
-            "testing.sandbox.setup",
-            "testing.sandbox.check",
-            "testing.sandbox.select",
-            "testing.machine.save"
-          ],
-          "keywords": [
-            "Sandbox",
-            "isolated work",
-            "testing",
-            "test resources",
-            "starting image",
-            "CPU",
-            "memory"
-          ],
-          "sections": [
-            {
-              "title": "Development environments",
-              "controls": [
-                {
-                  "label": "Sandbox",
-                  "keywords": [
-                    "test runner",
-                    "starting image"
-                  ],
-                  "readActions": [
-                    "testing.sandbox.read"
-                  ],
-                  "writeActions": [
-                    "testing.sandbox.setup",
-                    "testing.sandbox.check",
-                    "testing.sandbox.select"
-                  ]
-                },
-                {
-                  "label": "Test execution limits",
-                  "keywords": [
-                    "CPU",
-                    "memory",
-                    "queue",
-                    "runner resources"
-                  ],
-                  "readActions": [
-                    "testing.capacity.read",
-                    "testing.machine.read"
-                  ],
-                  "writeActions": [
-                    "testing.capacity.save",
-                    "testing.machine.save"
-                  ]
-                }
-              ]
-            }
-          ],
-          "parent": "advanced"
-        },
         {
           "id": "smart-tools",
           "title": "Smart Tools",
@@ -691,6 +631,72 @@
               ]
             }
           ]
+        },
+        {
+          "id": "testing",
+          "title": "Environments",
+          "scope": "Across workspaces on this Amplifier installation",
+          "readActions": [
+            "testing.capacity.read",
+            "testing.sandbox.read",
+            "testing.machine.read"
+          ],
+          "writeActions": [
+            "testing.capacity.save",
+            "testing.sandbox.setup",
+            "testing.sandbox.check",
+            "testing.sandbox.select",
+            "testing.machine.save"
+          ],
+          "keywords": [
+            "Sandbox",
+            "isolated work",
+            "testing",
+            "test resources",
+            "starting image",
+            "CPU",
+            "memory"
+          ],
+          "sections": [
+            {
+              "title": "Development environments",
+              "controls": [
+                {
+                  "label": "Sandbox",
+                  "keywords": [
+                    "test runner",
+                    "starting image"
+                  ],
+                  "readActions": [
+                    "testing.sandbox.read"
+                  ],
+                  "writeActions": [
+                    "testing.sandbox.setup",
+                    "testing.sandbox.check",
+                    "testing.sandbox.select"
+                  ]
+                },
+                {
+                  "label": "Test execution limits",
+                  "keywords": [
+                    "CPU",
+                    "memory",
+                    "queue",
+                    "runner resources"
+                  ],
+                  "readActions": [
+                    "testing.capacity.read",
+                    "testing.machine.read"
+                  ],
+                  "writeActions": [
+                    "testing.capacity.save",
+                    "testing.machine.save"
+                  ]
+                }
+              ]
+            }
+          ],
+          "parent": "advanced"
         },
         {
           "id": "external-agents",
