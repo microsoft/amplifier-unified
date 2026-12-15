@@ -22,6 +22,20 @@ import uuid
 import yaml
 
 CATALOG_REPOSITORY = "https://github.com/microsoft/amplifier-smart-tools-catalog.git"
+PLATFORM_SMART_TOOLS = {
+    "reality-check": {
+        "repository": "https://github.com/microsoft/amplifier-smart-tool-reality-check",
+        "ref": "main",
+        "path": ".",
+        "internalRole": "platform-verifier",
+    },
+    "smart-tool-creator": {
+        "repository": "https://github.com/microsoft/amplifier-smart-tool-creator",
+        "ref": "main",
+        "path": ".",
+        "internalRole": "platform-builder",
+    },
+}
 APP_MIME = "text/html;profile=mcp-app"
 MAX_RESULT_BYTES = 2_000_000
 MAX_HTML_BYTES = 2_000_000
@@ -386,6 +400,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
     async def _change(self, callback, *, defer_publish=False):
         async with self.service.lock:
             result = callback(self.state)
+            self._annotate_installations()
             if defer_publish:
                 self.service._publish_smart_tool_update(defer_publish=True)
             else:
@@ -419,7 +434,7 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
         args["_commandId"] = command_id
         operation = {
             "id": command_id, "action": action, "origin": origin,
-            "target": {key: args[key] for key in ("id", "name", "repository", "ref", "path", "sessionId", "uri", "names", "query") if key in args},
+            "target": {key: args[key] for key in ("id", "name", "tool", "repository", "ref", "path", "sessionId", "uri", "names", "query") if key in args},
             "status": "running", "createdAt": time.time(), "updatedAt": time.time(),
         }
         event_control = action in {"smartTools.eventsCancel", "smartTools.eventsReconnect"}
@@ -609,6 +624,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             return await self.inspect(args)
         if name == "install":
             return await self.install(args)
+        if name == "ensure":
+            return await self.ensure(args)
         raise ValueError("Unknown Smart Tool action.")
 
     async def resource_request(self, identity, kind, *, uri=None, cursor=None, expected_configuration=None, operation_id=None, dispatch_guard=None):
@@ -800,6 +817,10 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 if args.get('_runner_qualification') is True:
                     row['runnerCandidate'] = True
                     row['internalRole'] = 'test-runner'
+                else:
+                    role = self._platform_role(repository, info["path"])
+                    if role:
+                        row['internalRole'] = role
                 if args.get('_update_from'): row['stagedFrom'] = args['_update_from']
                 await self._change(lambda state: state.update(installations=[item for item in state["installations"] if item["id"] != identity] + [row]))
                 if not args.get('_update_from') and args.get('_runner_qualification') is not True:
@@ -821,6 +842,97 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
                 raise
             finally:
                 shutil.rmtree(checkout, ignore_errors=True)
+
+    @staticmethod
+    def _platform_role(repository, path="."):
+        canonical = _canonical_repository(repository)
+        rel_path = path or "."
+        for spec in PLATFORM_SMART_TOOLS.values():
+            if _canonical_repository(spec["repository"]) == canonical and (spec.get("path") or ".") == rel_path:
+                return spec["internalRole"]
+        return None
+
+    @staticmethod
+    def _cli_path(installation):
+        bin_dir = installation.get("binDir")
+        argv = (installation.get("descriptor") or {}).get("cli_argv")
+        if not bin_dir or not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
+            return None
+        candidate = Path(bin_dir) / argv[0]
+        if candidate.is_file():
+            return str(candidate)
+        exe = candidate.with_suffix(".exe")
+        if exe.is_file():
+            return str(exe)
+        return str(candidate)
+
+    def find_active_installation(self, repository, *, path=".", extras=()):
+        canonical = _canonical_repository(repository)
+        rel_path = _relative(path)
+        wanted_extras = sorted(extras or ())
+        for row in reversed(self.state["installations"]):
+            if row.get("status") != "installed" or row.get("supersededBy") or row.get("stagedFrom"):
+                continue
+            if _canonical_repository(row.get("repository")) != canonical or (row.get("path") or ".") != rel_path:
+                continue
+            if sorted(row.get("extras") or ()) != wanted_extras:
+                continue
+            python_path = row.get("python")
+            if python_path and Path(python_path).is_file():
+                return row
+            install_dir = self.root / "installs" / str(row.get("id", ""))
+            if (install_dir / "venv" / "bin" / "python").is_file() or (install_dir / "venv" / "Scripts" / "python.exe").is_file():
+                return row
+        return None
+
+    async def ensure(self, args):
+        """Return an active installation for a platform/catalog/git tool, installing once if absent."""
+        tool_name = (args.get("tool") or "").strip()
+        repository = (args.get("repository") or "").strip()
+        ref = args.get("ref")
+        path = args.get("path")
+        extras = args.get("extras", [])
+        if not isinstance(extras, list) or len(extras) > 20 or any(not isinstance(extra, str) or not EXTRA_NAME.fullmatch(extra) for extra in extras):
+            raise ValueError("Package extras must be simple names such as mcp.")
+        if tool_name and not repository:
+            spec = PLATFORM_SMART_TOOLS.get(tool_name)
+            if spec is not None:
+                repository = spec["repository"]
+                ref = ref or spec.get("ref")
+                path = path or spec.get("path", ".")
+            else:
+                catalog = self.state.get("catalog") or []
+                match = next((item for item in catalog if item.get("id") == tool_name or item.get("name") == tool_name), None)
+                if match is None and not catalog:
+                    await self.catalog()
+                    match = next((item for item in self.state.get("catalog", []) if item.get("id") == tool_name or item.get("name") == tool_name), None)
+                if match is None:
+                    raise ValueError(f"Unknown Smart Tool '{tool_name}'. Supply a platform or catalog tool name, or a repository URL.")
+                repository = match["repository"]
+                ref = ref or match.get("ref")
+                path = path or match.get("path", ".")
+        if not repository:
+            raise ValueError("Specify a Smart Tool name (tool) or repository URL.")
+        repository = _repository(repository)
+        rel_path = _relative(path)
+        existing = self.find_active_installation(repository, path=rel_path, extras=extras)
+        if existing is not None:
+            return {
+                "installation": copy.deepcopy(existing),
+                "alreadyInstalled": True,
+                "binDir": existing.get("binDir"),
+                "cliPath": self._cli_path(existing),
+            }
+        install_args = {"repository": repository, "path": rel_path, "extras": extras}
+        if ref:
+            install_args["ref"] = ref
+        installed = await self.install(install_args)
+        return {
+            "installation": copy.deepcopy(installed),
+            "alreadyInstalled": False,
+            "binDir": installed.get("binDir"),
+            "cliPath": self._cli_path(installed),
+        }
 
     def _runner_installation_ids(self):
         runner_ids = set()
@@ -846,8 +958,12 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             item["cliReady"] = isinstance(argv, list) and bool(argv)
             if item.get("runnerCandidate") or item.get("id") in runner_ids:
                 item["internalRole"] = "test-runner"
-            elif item.get("internalRole") == "test-runner":
-                item.pop("internalRole", None)
+            else:
+                role = self._platform_role(item.get("repository"), item.get("path") or ".")
+                if role:
+                    item["internalRole"] = role
+                elif item.get("internalRole") == "test-runner":
+                    item.pop("internalRole", None)
 
     def _protected_installation_ids(self):
         protected = {server["installationId"] for server in self.state["servers"] if server.get("installationId")}

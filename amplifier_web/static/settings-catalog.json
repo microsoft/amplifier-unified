@@ -2,119 +2,6 @@
   "version": 1,
   "categories": [
     {
-      "id": "ai",
-      "title": "AI connections",
-      "pages": [
-        {
-          "id": "ai-connections",
-          "title": "AI connections",
-          "scope": "Across workspaces on this Amplifier",
-          "readActions": [
-            "providers.list",
-            "providers.decisionModels",
-            "providers.models",
-            "routing.list"
-          ],
-          "writeActions": [
-            "providers.save",
-            "providers.rename",
-            "providers.remove",
-            "providers.reorder",
-            "providers.finishSetup",
-            "providers.login",
-            "providers.credentials"
-          ],
-          "keywords": [
-            "AI service",
-            "provider",
-            "API key",
-            "account",
-            "default model",
-            "rename connection"
-          ],
-          "sections": [
-            {
-              "title": "AI connections",
-              "controls": [
-                {
-                  "label": "Preferred chat connection",
-                  "keywords": [
-                    "AI service",
-                    "default AI"
-                  ],
-                  "readActions": [
-                    "providers.list"
-                  ],
-                  "writeActions": [
-                    "providers.reorder"
-                  ]
-                },
-                {
-                  "label": "Connect AI",
-                  "keywords": [
-                    "connect account",
-                    "sign in",
-                    "API key"
-                  ],
-                  "readActions": [
-                    "providers.list"
-                  ],
-                  "writeActions": [
-                    "providers.save",
-                    "providers.login",
-                    "providers.credentials"
-                  ]
-                },
-                {
-                  "label": "Rename connection",
-                  "keywords": [
-                    "connection name",
-                    "custom label",
-                    "display name"
-                  ],
-                  "readActions": [
-                    "providers.list"
-                  ],
-                  "writeActions": [
-                    "providers.rename"
-                  ]
-                },
-                {
-                  "label": "Choose a model",
-                  "keywords": [
-                    "model selection",
-                    "available models"
-                  ],
-                  "readActions": [
-                    "providers.list",
-                    "providers.models"
-                  ],
-                  "writeActions": [
-                    "providers.finishSetup"
-                  ]
-                }
-              ]
-            }
-          ]
-        },
-        {
-          "id": "overview",
-          "title": "AI connections",
-          "scope": "Across workspaces on this Amplifier",
-          "readActions": [],
-          "writeActions": [],
-          "keywords": [
-            "AI service",
-            "provider",
-            "API key",
-            "account",
-            "default model"
-          ],
-          "sections": []
-        }
-      ]
-    },
-    {
       "id": "general",
       "title": "General",
       "pages": [
@@ -578,75 +465,99 @@
       ]
     },
     {
-      "id": "connected-apps",
+      "id": "ai",
       "title": "Connected apps",
       "pages": [
         {
-          "id": "smart-tools",
-          "title": "Smart Tools",
-          "scope": "Smart Tools installed or connected on this Amplifier",
+          "id": "ai-connections",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
           "readActions": [
-            "smartTools.catalog"
+            "providers.list",
+            "providers.decisionModels",
+            "providers.models",
+            "routing.list"
           ],
           "writeActions": [
-            "smartTools.installBatch",
-            "smartTools.configure",
-            "smartTools.connect",
-            "smartTools.disconnect",
-            "smartTools.install",
-            "smartTools.uninstall"
+            "providers.save",
+            "providers.remove",
+            "providers.reorder",
+            "providers.finishSetup",
+            "providers.login",
+            "providers.credentials"
           ],
           "keywords": [
-            "tools",
-            "MCP",
-            "connected tools",
-            "tool catalog"
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
           ],
           "sections": [
             {
-              "title": "Smart Tools",
+              "title": "AI connections",
               "controls": [
                 {
-                  "label": "Installed Smart Tools",
+                  "label": "Preferred chat connection",
                   "keywords": [
-                    "installed tools",
-                    "tool catalog"
-                  ],
-                  "readActions": [],
-                  "writeActions": [
-                    "smartTools.installBatch",
-                    "smartTools.uninstall"
-                  ]
-                },
-                {
-                  "label": "MCP connections",
-                  "keywords": [
-                    "connected services",
-                    "MCP servers"
-                  ],
-                  "readActions": [],
-                  "writeActions": [
-                    "smartTools.configure",
-                    "smartTools.connect",
-                    "smartTools.disconnect"
-                  ]
-                },
-                {
-                  "label": "Add from GitHub URL",
-                  "keywords": [
-                    "install from Git",
-                    "repository URL"
+                    "AI service",
+                    "default AI"
                   ],
                   "readActions": [
-                    "smartTools.inspect"
+                    "providers.list"
                   ],
                   "writeActions": [
-                    "smartTools.install"
+                    "providers.reorder"
+                  ]
+                },
+                {
+                  "label": "Connect AI",
+                  "keywords": [
+                    "connect account",
+                    "sign in",
+                    "API key"
+                  ],
+                  "readActions": [
+                    "providers.list"
+                  ],
+                  "writeActions": [
+                    "providers.save",
+                    "providers.login",
+                    "providers.credentials"
+                  ]
+                },
+                {
+                  "label": "Choose a model",
+                  "keywords": [
+                    "model selection",
+                    "available models"
+                  ],
+                  "readActions": [
+                    "providers.list",
+                    "providers.models"
+                  ],
+                  "writeActions": [
+                    "providers.finishSetup"
                   ]
                 }
               ]
             }
           ]
+        },
+        {
+          "id": "overview",
+          "title": "AI connections",
+          "scope": "Across workspaces on this Amplifier",
+          "readActions": [],
+          "writeActions": [],
+          "keywords": [
+            "AI service",
+            "provider",
+            "API key",
+            "account",
+            "default model"
+          ],
+          "sections": []
         },
         {
           "id": "testing",
@@ -713,6 +624,73 @@
             }
           ],
           "parent": "advanced"
+        },
+        {
+          "id": "smart-tools",
+          "title": "Smart Tools",
+          "scope": "Smart Tools installed or connected on this Amplifier",
+          "readActions": [
+            "smartTools.catalog"
+          ],
+          "writeActions": [
+            "smartTools.installBatch",
+            "smartTools.configure",
+            "smartTools.connect",
+            "smartTools.disconnect",
+            "smartTools.install",
+            "smartTools.uninstall"
+          ],
+          "keywords": [
+            "tools",
+            "MCP",
+            "connected tools",
+            "tool catalog"
+          ],
+          "sections": [
+            {
+              "title": "Smart Tools",
+              "controls": [
+                {
+                  "label": "Installed Smart Tools",
+                  "keywords": [
+                    "installed tools",
+                    "tool catalog"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "smartTools.installBatch",
+                    "smartTools.uninstall"
+                  ]
+                },
+                {
+                  "label": "MCP connections",
+                  "keywords": [
+                    "connected services",
+                    "MCP servers"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "smartTools.configure",
+                    "smartTools.connect",
+                    "smartTools.disconnect"
+                  ]
+                },
+                {
+                  "label": "Add from GitHub URL",
+                  "keywords": [
+                    "install from Git",
+                    "repository URL"
+                  ],
+                  "readActions": [
+                    "smartTools.inspect"
+                  ],
+                  "writeActions": [
+                    "smartTools.install"
+                  ]
+                }
+              ]
+            }
+          ]
         },
         {
           "id": "external-agents",
