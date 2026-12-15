@@ -5,6 +5,7 @@ No browser driver, device credentials, input lock or model runtime lives here.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import copy
 import hashlib
 import json
@@ -21,6 +22,8 @@ CALL = 'amplifier_reach_call'
 INTERRUPT = 'amplifier_reach_interrupt'
 TOOLS = frozenset({CALL, INTERRUPT, 'amplifier_reach_methods',
                    'amplifier_reach_perform', 'amplifier_reach_decide'})
+WORK_HANDLE_LIMIT = 32
+WORK_HANDLE_TOOLS = frozenset({CALL, 'amplifier_reach_perform', 'amplifier_reach_decide'})
 
 # The canonical commands ledger retains request identities. This partial index
 # contains only unresolved Connect targets, not the growing completed history.
@@ -162,6 +165,36 @@ def _rank_target(entry):
     return (active, awake, 0 if is_browser else 1, recency)
 
 
+def _is_reach_work_handle(value):
+    return isinstance(value, dict) and ('incarnation' in value or 'generations' in value)
+
+
+def _replace_work_in_value(value, mint):
+    if isinstance(value, dict):
+        changed = False
+        out = {}
+        for key, item in value.items():
+            if key == 'work' and _is_reach_work_handle(item):
+                out[key] = mint(item)
+                changed = True
+            else:
+                new_item, sub_changed = _replace_work_in_value(item, mint)
+                out[key] = new_item
+                if sub_changed:
+                    changed = True
+        return (out if changed else value), changed
+    if isinstance(value, list):
+        changed = False
+        out = []
+        for item in value:
+            new_item, sub_changed = _replace_work_in_value(item, mint)
+            out.append(new_item)
+            if sub_changed:
+                changed = True
+        return (out if changed else value), changed
+    return value, False
+
+
 def payload(result):
     """Read MCP structured output without flattening its separately typed images."""
     if result.get('isError'):
@@ -183,6 +216,7 @@ class Computers:
         self.epochs = {}
         self.perform_locks = {}
         self.selection_epochs = {}
+        self.work_handles = {}
         self.readiness_checked = {}
         self.connect_tasks = {}
         if getattr(service, 'db', None) is not None:
@@ -616,6 +650,7 @@ class Computers:
 
     async def interrupt(self, sid):
         self.epochs[sid] = self.epochs.get(sid, 0) + 1
+        self.work_handles.pop(sid, None)
         active = list(self.running.get(sid, {}).values())
         receipts = []
         seen = set()
@@ -771,6 +806,107 @@ class Computers:
                 # Retain the last observed setup issue; a timeout is not readiness.
                 pass
 
+    def _mint_work_handle(self, sid, identity, epoch, selection_epoch, raw_work, *, local_seen=None):
+        canonical = json.dumps(raw_work, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+        if local_seen is not None and canonical in local_seen:
+            return local_seen[canonical]
+        still_current = (
+            bool(sid)
+            and self.epochs.get(sid, 0) == epoch
+            and self.selection_epochs.get(sid, 0) == selection_epoch
+        )
+        store = self.work_handles.setdefault(sid, OrderedDict()) if still_current else None
+        if store is not None:
+            for existing_id, entry in store.items():
+                if (entry['deviceId'] == identity
+                        and entry['epoch'] == epoch
+                        and entry['selectionEpoch'] == selection_epoch
+                        and entry['canonical'] == canonical):
+                    store.move_to_end(existing_id)
+                    if local_seen is not None:
+                        local_seen[canonical] = existing_id
+                    return existing_id
+        handle_id = 'work_' + uuid.uuid4().hex[:12]
+        if store is not None:
+            while handle_id in store:
+                handle_id = 'work_' + uuid.uuid4().hex[:12]
+            store[handle_id] = {
+                'work': copy.deepcopy(raw_work),
+                'canonical': canonical,
+                'deviceId': identity,
+                'epoch': epoch,
+                'selectionEpoch': selection_epoch,
+            }
+            while len(store) > WORK_HANDLE_LIMIT:
+                store.popitem(last=False)
+        if local_seen is not None:
+            local_seen[canonical] = handle_id
+        return handle_id
+
+    def _resolve_work_handle(self, sid, identity, handle):
+        store = self.work_handles.get(sid)
+        entry = store.get(handle) if store is not None else None
+        if (entry is None
+                or entry['deviceId'] != identity
+                or entry['epoch'] != self.epochs.get(sid, 0)
+                or entry['selectionEpoch'] != self.selection_epochs.get(sid, 0)):
+            raise AppError(
+                'This computer work handle is no longer valid for the current selection or attempt. Observe the target again before continuing.',
+                409,
+            )
+        store.move_to_end(handle)
+        return copy.deepcopy(entry['work'])
+
+    def _hydrate_work_arguments(self, sid, identity, name, arguments):
+        if name not in WORK_HANDLE_TOOLS or not isinstance(arguments, dict):
+            return arguments
+        hydrated = None
+        if isinstance(arguments.get('work'), str):
+            hydrated = copy.deepcopy(arguments)
+            hydrated['work'] = self._resolve_work_handle(sid, identity, arguments['work'])
+        params = (hydrated if hydrated is not None else arguments).get('params')
+        if isinstance(params, dict) and isinstance(params.get('work'), str):
+            if hydrated is None:
+                hydrated = copy.deepcopy(arguments)
+            hydrated['params']['work'] = self._resolve_work_handle(sid, identity, params['work'])
+        return hydrated if hydrated is not None else arguments
+
+    def _tokenize_work_text_item(self, item, mint):
+        if (not isinstance(item, dict) or item.get('type') != 'text'
+                or not isinstance(item.get('text'), str) or '"work"' not in item['text']):
+            return item, False
+        if not item['text'].lstrip().startswith(('{', '[')):
+            return item, False
+        try:
+            parsed = json.loads(item['text'])
+        except (ValueError, TypeError):
+            return item, False
+        new_parsed, changed = _replace_work_in_value(parsed, mint)
+        if not changed:
+            return item, False
+        return {**item, 'text': json.dumps(new_parsed, ensure_ascii=False)}, True
+
+    def _tokenize_work_result(self, sid, identity, epoch, selection_epoch, result):
+        if not sid or not isinstance(result, dict):
+            return result
+        local_seen = {}
+
+        def mint(raw_work):
+            return self._mint_work_handle(sid, identity, epoch, selection_epoch, raw_work, local_seen=local_seen)
+
+        updated = {}
+        structured = result.get('structuredContent')
+        if isinstance(structured, (dict, list)):
+            new_structured, changed = _replace_work_in_value(structured, mint)
+            if changed:
+                updated['structuredContent'] = new_structured
+        content = result.get('content')
+        if isinstance(content, list):
+            pairs = [self._tokenize_work_text_item(item, mint) for item in content]
+            if any(changed for _, changed in pairs):
+                updated['content'] = [item for item, _ in pairs]
+        return {**result, **updated} if updated else result
+
     async def dispatch(self, action, args, origin, caller=None, command_id=None):
         if action == 'computers.connect':
             return await self.connect_request(args, origin, caller, command_id)
@@ -789,6 +925,7 @@ class Computers:
             if previous.get('target') != expected or previous.get('arguments') != self.manager._redact(args['arguments']):
                 raise AppError('This command identity belongs to a different computer request. Inspect its receipt before issuing new work.', 409)
             return {'accepted': True, 'effects': [], 'result': previous, 'duplicate': True}
+        self._hydrate_work_arguments(sid, identity, args['name'], args['arguments'])
         result = await self.manager.command('smartTools.call', call_args,
             command_id or uuid.uuid4().hex, origin)
         return {'accepted': True, 'effects': [], 'result': result}
@@ -812,6 +949,7 @@ class Computers:
                     raise AppError('Choose a conversation first.', 409)
                 async with self.service.lock:
                     self.selection_epochs[sid] = self.selection_epochs.get(sid, 0) + 1
+                    self.work_handles.pop(sid, None)
                     self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, **({'target': copy.deepcopy(args['target'])} if args.get('target') else {})}
                     self.service._publish_changes(globals={'computerSelections'})
                 result = self.project(sid)
@@ -882,6 +1020,7 @@ class Computers:
                     raise AppError('Unknown computer operation.')
                 if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip() == 'caller.handoff':
                     raise AppError('Use Computers → Manage for private setup. Handoff credentials do not belong in agent transcripts.', 403)
+                arguments = self._hydrate_work_arguments(sid, identity, name, arguments)
                 task_id = 'unified-' + hashlib.sha256((str(sid) + ':' + str(self.epochs.get(sid, 0))).encode()).hexdigest()[:32]
                 # The caller executes one attempt using this task fence. A later
                 # call is new work; neither transport nor host replays effects.
@@ -917,6 +1056,7 @@ class Computers:
                         acquired = True
                     current()
                     result = await self.tool(identity, name, arguments, guard=current)
+                    result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
                     observed_result = payload(result) if not result.get('isError') else {}
                     if isinstance(observed_result, dict) and 'request_id' in observed_result and isinstance(observed_result.get('result'), dict):
                         observed_result = observed_result['result']
