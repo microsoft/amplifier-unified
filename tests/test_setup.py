@@ -1177,6 +1177,14 @@ async def test_private_key_namespace_collision_and_chatgpt_token_move_keep_accou
     old_tok=Path(next(r for r in manager.store.read(tmp_path,'global')['config']['providers'] if r['id']=='cgpt-one')['config']['token_file_path'])
     old_tok.parent.mkdir(parents=True,exist_ok=True)
     old_tok.write_text('{"access_token":"tok-one","auth_mode":"chatgpt_codex"}',encoding='utf-8')
+    # Rejected rename (invalid label) must NOT delete or corrupt the original token file
+    with pytest.raises(ValueError,match='control characters'):
+        await manager.perform('providers.save',{
+            'workspace':str(tmp_path),'scope':'global','id':'cgpt-two','previousId':'cgpt-one',
+            'module':'provider-openai-chatgpt','label':'Bad\nLabel',
+            'config':{'default_model':'gpt-6.3-astra'},
+        })
+    assert old_tok.exists() and 'tok-one' in old_tok.read_text(encoding='utf-8')
     await manager.perform('providers.save',{
         'workspace':str(tmp_path),'scope':'global','id':'cgpt-two','previousId':'cgpt-one',
         'module':'provider-openai-chatgpt','config':{'default_model':'gpt-6.3-astra'},

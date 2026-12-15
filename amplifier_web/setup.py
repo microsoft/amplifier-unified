@@ -790,7 +790,9 @@ class SetupManager:
                         return node in ('[REDACTED]', '<redacted>')
                     if _contains_redacted(args.get('config', {})) and args.get('apiKey') is None and args.get('apiKeyEnv') is None:
                         raise ValueError('This connection belongs to a narrower scope. Select its owning scope or provide credentials to save it here.')
+        tokens_to_retire = []
         def mutate(settings):
+            tokens_to_retire.clear()
             if image_mode is not None:
                 settings['image_generation']={'mode':image_mode}
             from .decision_namespace import connections, decision_only, key
@@ -890,6 +892,7 @@ class SetupManager:
                     else:
                         credential=environment_credential(module)
                         if credential['supported'] and credential['available']:config[field]='${'+credential['envVar']+'}' 
+                staged_token_copy = None
                 if module=='provider-openai-chatgpt':
                     same_provider=existing is not None and existing['module']==module
                     if same_provider and 'auth_mode' not in config and old.get('auth_mode'):
@@ -904,11 +907,17 @@ class SetupManager:
                         remove_old_token = not self._exists_in_broader_scope(workspace, scope, previous_id)
                         if old_path == old_shared:
                             new_token_path = self.store.shared_home / ('openai-chatgpt-' + identity + '-oauth.json')
-                            self._copy_private_token_file(old_path, new_token_path, remove_source=remove_old_token)
+                            if old_path.is_symlink():
+                                raise ValueError('Refusing to copy a symlinked token file.')
+                            if old_path.exists():
+                                staged_token_copy = (old_path, new_token_path, remove_old_token)
                             token_path = str(new_token_path)
                         elif old_path.is_relative_to(old_local_dir):
                             new_token_path = self.home / 'config' / 'chatgpt-sign-in' / identity / old_path.name
-                            self._copy_private_token_file(old_path, new_token_path, remove_source=remove_old_token)
+                            if old_path.is_symlink():
+                                raise ValueError('Refusing to copy a symlinked token file.')
+                            if old_path.exists():
+                                staged_token_copy = (old_path, new_token_path, remove_old_token)
                             token_path = str(new_token_path)
                     if token_path:
                         config['token_file_path']=token_path
@@ -943,6 +952,11 @@ class SetupManager:
                     # pass through this surface's URI admission policy.
                     unchanged_source = existing and existing['module'] == module and existing.get('source') == source
                     row['source'] = source if unchanged_source else validate_uri(source)
+                # Stage credential writes only after all label/source/config validation passes.
+                if staged_token_copy is not None:
+                    src_tok, dst_tok, retire_src = staged_token_copy
+                    if self._copy_private_token_file(src_tok, dst_tok, remove_source=False) and retire_src:
+                        tokens_to_retire.append(src_tok)
                 if updates:self._keys(updates)
             if existing and not existing.get('id') and not renaming:
                 row.pop('id', None)
@@ -1050,6 +1064,11 @@ class SetupManager:
                     if not prev_override:
                         settings['overrides'].pop(previous_id,None)
         self.store.update(workspace,scope,mutate,migrate_decisions=True)
+        for old_token in tokens_to_retire:
+            try:
+                old_token.unlink()
+            except FileNotFoundError:
+                pass
         with self.read_snapshot(workspace):
             current=self.config(workspace)
             changed=before!=signature(current)
