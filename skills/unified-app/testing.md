@@ -3,7 +3,11 @@
 Read only the section relevant to the task. Discover current action schemas before
 using examples; host receipts and current permissions determine supported behavior.
 
-For NEW ordinary testing, prefer the managed Docker Compose Smart Tool runner.
+For NEW ordinary testing, use Amplifier's unified Test Environments capability (`workspace.environments.read` shows both available substrates and profiles):
+- **Container substrate (Docker/DTU profiles such as `python-project`, `browser-test`, `linux-python`, `app-preview`, or custom `composeFile`)**: fast, multi-service Linux app stacks, APIs, CLIs, and web apps. Auto-enabled by default on Linux when Docker is available.
+- **Guest OS substrate (`sandbox` profile)**: isolated guest VM / Windows desktop for desktop apps, OS installers, or full OS boundaries. Can coexist alongside Docker/Incus when both are ready.
+- **Verification layer (`reality-check`)**: sits above both substrates. Ensure it in one call via `smartTools.ensure {tool:"reality-check"}` and point it at your local dev server or an active Amplifier Test Environment's reachable URL (with `keep_running:true`) rather than spawning a second competing DTU.
+
 Setup defaults to Docker; Incus must be chosen explicitly for a specialized native
 workflow. Registered remote machines currently support Incus only. Profiles choose
 workload preparation, not backend migration. Preserve existing installations,
