@@ -758,7 +758,7 @@ async def test_queued_send_behind_retirement_reports_shutdown_not_task_cancellat
         await service.close()
 
 
-async def test_shutdown_settles_dead_worker_after_reader_error_preserving_unknown_input(tmp_path, caplog):
+async def test_dead_worker_settles_after_reader_error_publication_failure_preserving_unknown_input(tmp_path, caplog):
     manager = RuntimeManager(command=[sys.executable, '-c', SCRIPT])
     manager.retention.wake = lambda: None
     service = AppService(tmp_path, runtime=manager, workspace=tmp_path)
@@ -785,19 +785,19 @@ async def test_shutdown_settles_dead_worker_after_reader_error_preserving_unknow
         fail_reporting = True
         row['process'].terminate()
         await asyncio.wait_for(row['process'].wait(), 3)
-        with pytest.raises(OSError, match='retained reader publication failure'):
-            await row['reader']
+        await asyncio.wait_for(row['reader'], 3)
         with pytest.raises(RuntimeError):
             await sending
-        reader_failure = row['reader'].exception()
-        await manager.close()
-        assert not manager.workers
-        assert row['executionEnded'] and row['reader'].exception() is reader_failure
-        assert not row['generation_lease'].exists()
+        # Publication failure for runtime.error must not abort runtime.ended
+        # settlement or leave the dead worker wedged until server shutdown.
+        assert row['executionEnded']
         assert 'retained reader publication failure' in caplog.text
         assert session['status'] == 'error' and session['error'] == 'Original saved failure'
         assert len(session['messages']) == 1
         assert session['messages'][0]['delivery']['status'] == 'unknown'
+        await manager.close()
+        assert not manager.workers
+        assert not row['generation_lease'].exists()
     finally:
         fail_reporting = False
         await service.close()
@@ -805,7 +805,7 @@ async def test_shutdown_settles_dead_worker_after_reader_error_preserving_unknow
 
 
 @pytest.mark.parametrize('failed_event', ['runtime.ended', 'runtime.warmth'])
-async def test_failed_stop_retries_only_dead_worker_settlement(tmp_path, failed_event, caplog):
+async def test_dead_worker_releases_ownership_even_when_terminal_publication_fails(tmp_path, failed_event, caplog):
     events = []
     fail_publication = False
     async def emit(kind, data):
@@ -821,21 +821,15 @@ async def test_failed_stop_retries_only_dead_worker_settlement(tmp_path, failed_
     try:
         row['process'].terminate()
         await asyncio.wait_for(row['process'].wait(), 3)
-        await asyncio.gather(row['reader'], return_exceptions=True)
-        with pytest.raises(OSError, match='retained settlement publication failure'):
-            await manager.stop('owned', reason='shutdown')
-        first_stop = row['stop_task']
-        assert manager.workers['owned'] is row and lease.exists()
-        assert row.get('executionEnded', False) is (failed_event == 'runtime.warmth')
-        await manager.close()
-        assert manager.workers['owned'] is row and lease.exists()
-        fail_publication = False
-        await manager.close()
+        await asyncio.wait_for(row['reader'], 3)
+        await manager.stop('owned', reason='shutdown')
+        # Confirmed process death must release the worker slot and lease even
+        # when terminal event publication fails (e.g. ENOSPC), rather than
+        # stranding a dead row that permanently blocks future sends.
         assert not manager.workers and not lease.exists()
-        assert isinstance(first_stop.exception(), OSError)
         assert 'retained settlement publication failure' in caplog.text
         ended = [data for kind, data in events if kind == 'runtime.ended']
-        assert len(ended) == 1 and ended[0]['runtimeOwnerId'] == row['runtimeOwnerId']
+        assert len(ended) == (0 if failed_event == 'runtime.ended' else 1)
     finally:
         fail_publication = False
         await manager.close()
