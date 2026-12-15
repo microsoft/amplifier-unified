@@ -1,139 +1,117 @@
 # Cut a release
 
-Releases run on GitHub-hosted runners. A maintainer needs repository access and
-authored release notes; no access to a contributor's computer, SSH session, local
-build environment or signing keys is needed for an application release that
-reuses compatible public runtimes.
+Releases run on GitHub-hosted runners. Maintainers only need repository access
+and user-facing release notes—no local build machine, SSH session, or signing
+keys are needed for routine application releases that reuse compatible public
+runtimes.
 
-## Request, merge, watch
+## 1. Request, merge, watch
 
-1. Merge the intended changes and their exact component selections into `main`.
-   Check that another release request or delivery is not already in progress.
-   Open **Actions → Request release → Run workflow**, choose `main`, and enter:
+1. Merge the intended changes (and any component updates) into `main`. Make sure
+   no other release request or delivery run is already in progress.
+2. Start **Actions → Request release → Run workflow** on `main`:
 
    | Input | What to enter |
    | --- | --- |
-   | Version | `patch` normally; `minor` or an explicit `X.Y.Z` when appropriate |
-   | Notes | One user-facing summary, or a title on the first line followed by one change per line |
-   | Notice assessment | `none`, or `structured-entry` for an authored high-impact notice |
-   | Notices | Leave empty for `none`; otherwise supply the notice array described in the [release guide](validation/release-qualification.md) |
+   | **Version** | `patch` normally, or `minor` / explicit `X.Y.Z` when needed |
+   | **Notes** | One user-facing summary, or a title line followed by one change per line |
+   | **Notice assessment** | `none`, or `structured-entry` for a high-impact user notice |
+   | **Notices** | Empty for `none`; otherwise the notice JSON described in the [release guide](validation/release-qualification.md) |
 
-2. Follow the draft PR link in the run summary. GitHub prepares the version,
-   notes and selected web assets and starts **Fast release checks**. Inspect the
-   changes and check results, mark the PR ready, and merge through the normal
-   repository rules. No local preparation or second build is needed.
-3. Watch **Publish application release**, its automatic **Release smoke and
-   nightly verification** (`post-release.yml`), and **Deliver application release**. Delivery finishes only
-   when its final completion receipt is successful. A published tag alone is
-   not a completed release.
+   Or from the CLI (save notes to a UTF-8 file with real newlines):
 
-For an agent or command-line maintainer, save the notes as a UTF-8 text file with
-actual newlines, then run the same request:
+   ```sh
+   gh workflow run release-request.yml \
+     --repo microsoft/amplifier-unified --ref main \
+     -f version=patch \
+     -F notes=@release-notes.txt \
+     -f notice_assessment=none
+   ```
 
-```sh
-gh workflow run release-request.yml \
-  --repo microsoft/amplifier-unified --ref main \
-  -f version=patch \
-  -F notes=@release-notes.txt \
-  -f notice_assessment=none
-```
+3. Open the draft PR linked in the run summary. GitHub prepares the version,
+   notes, and bundled web assets and starts **Fast release checks**. Review the
+   PR and check results, mark it ready, and merge through normal repository
+   rules. (Do not add `--admin` to general release recipes.)
+4. Watch the three automatic workflows complete:
+   - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
+   - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
+   - **Deliver application release** (`release-delivery.yml`) — composes and smoke-tests all six platforms (Mac ARM64/x64, Linux ARM64/x64, Windows ARM64/x64), then promotes **Experimental**, **Preview**, and **Recommended** together on `release-channels`.
 
-Use the Actions run link returned/listed by GitHub to find the exact prepared PR
-and Fast run. An agent follows the same source inspection, required checks and
-normal merge rules as a person. Do not add `--admin` to a general release recipe:
-an individual's existing exception is not authority for other maintainers.
+   A release is complete only when **Deliver application release** succeeds and
+   writes its `delivery-completion.json` receipt. A published tag alone is not
+   complete.
 
-## What GitHub does
+## 2. Update consumer download links (installer releases only)
 
-The request freezes the selected `main` commit, chooses an unused version,
-validates the authored notes, builds the selected client once, and checks locked
-dependencies. Its write job accepts only the resulting release metadata and
-generated assets. It creates one recoverable request branch and draft PR. It
-explicitly starts the ordinary Fast workflow because a PR created with
-`GITHUB_TOKEN` does not automatically trigger pull-request workflows.
+**Routine service/web releases need no download-link changes:** existing installs
+update automatically via `release-channels`, and new installs pull the current
+channel release.
 
-After the normal merge, the existing publisher creates immutable application
-assets. The automatic installed-package smoke verifies those public bytes.
-Delivery freezes one plan, reuses each compatible public runtime and composes
-the same application/source for all six declared targets: Apple silicon and Intel
-Mac, Linux ARM64 and x64, and Windows ARM64 and x64. Native runner jobs check the
-exact public packages in parallel. A failed target leaves the delivery open.
+**Whenever a new native installer (`.exe`, `.dmg`, `.deb`) or `install.sh` is
+published** (including Mac releases from `microsoft/amplifier-client-macos`),
+update the single download manifest so all docs and
+[microsoft.github.io/amplifier](https://microsoft.github.io/amplifier/) stay in
+sync:
 
-Only after every target and the original package smoke pass does the delivery
-owner move Experimental, Preview and Recommended together in one catalog update.
-Merging the release request is the maintainer's recommendation, conditional on
-these checks. Public readback and the complete-payload advertisements used by
-older installations are part of the final result. Published tags and assets are
-never replaced.
+1. Edit [`docs/downloads.json`](downloads.json) with the new immutable GitHub
+   release download URL (never `/releases/latest/download/`).
+2. Sync Markdown docs and verify every link returns HTTP 200:
 
-This routine path does not rebuild native applications, sign changed native code,
-or silently retain an incompatible runtime. A changed runtime closure or a recipe
-with a native installer binding needs its qualified producer inputs through the
-existing [platform release owners](validation/release-qualification.md#online-installers-and-release-channels).
-Reusing a runtime retains its qualified dependency/provider snapshot; it does not
-refresh moving upstream branches. A requested provider or dependency upgrade
-needs its own qualified runtime selection before it can be included.
-Cross-repository signing and environment approvals remain with those repositories;
-a Unified token does not grant access to their secrets. Installed-machine
-adoption, real model/installer journeys and the broad nightly remain separate
-operations, not routine per-release campaigns.
+   ```sh
+   python scripts/sync_downloads.py --check-urls
+   pytest tests/test_installation_guidance.py
+   ```
 
-## Access and repository settings
+   This automatically updates the table in `docs/INSTALL.md` and the `install.sh`
+   links in `docs/INSTALL.md` and `docs/DEPLOYMENT.md`.
+3. Merge the PR to `main`.
+4. Refresh the public website immediately (otherwise its scheduled workflow
+   rebuilds automatically every 6 hours):
 
-Current maintainers can trigger the workflows. The workflows use GitHub's
-short-lived repository token with job-specific permissions; maintainers do not
-need personal release credentials. Preparation is read-only, publication jobs
-receive the required write permission, and native smoke receives no publication
-token in its process environment.
+   ```sh
+   gh workflow run consumer-site.yml --repo microsoft/amplifier --ref main
+   ```
 
-The repository must allow Actions to create pull requests. If that setting is
-disabled, the request retains its exact prepared branch and reports the refusal;
-a maintainer can open that branch's PR in GitHub. An administrator can enable
-the normal Actions setting. The workflow never changes repository permissions,
-required checks, review rules or merge settings. Existing approvals still apply,
-and normal maintainer merge is the deliberate final source approval.
+   Wait for the deploy job to finish, then confirm the updated links on
+   <https://microsoft.github.io/amplifier/>.
 
-If PR creation fails, inspect the run summary and check for an existing PR from
-its exact branch first. If none exists, use the summary's prepared-branch link
-and `maintainer-pr-body.md` in the request-result artifact to open it. Ordinary
-PR checks then start automatically. Keep the failed original; do not repeat the
-build or request a new version. A CLI/API error is not by itself proof that the
-repository setting is disabled; the retained failure includes the HTTP status
-when GitHub supplies one.
+> **Why this prevents drift:** `docs/downloads.json` is the single source of
+> truth. CI in `amplifier-unified` (`test_installation_guidance.py`) fails if
+> `docs/INSTALL.md` or `docs/DEPLOYMENT.md` drifts from it, and
+> `microsoft/amplifier` builds the website straight from `docs/downloads.json`
+> without manual commit/SHA pinning or Markdown scraping. Platform repos like
+> `amplifier-client-macos` link to `https://microsoft.github.io/amplifier/`
+> instead of duplicating versioned URLs.
 
-## Find the result or recover a stopped run
+## 3. Scope and limits of the routine path
 
-The **Request release** summary links the prepared-source and request-result
-artifacts, including the exact source, PR and original Fast check. **Deliver
-application release** retains its frozen plan, each platform's composition/archive
-and smoke receipts, and the final `delivery-completion.json`. Keep the original
-run/attempt when reporting a failure or success.
+- The routine workflow reuses compatible public runtimes; it does not rebuild or
+  sign native desktop apps or refresh moving upstream dependencies.
+- Native installer changes, runtime closure changes, or provider/dependency
+  upgrades go through their [platform release owners](validation/release-qualification.md#online-installers-and-release-channels).
+- Published tags and release assets are immutable and never replaced.
+- Target turnaround is five minutes or less from preparation through
+  published-package smoke; report preparation/CI/queue, publication/smoke, and
+  all-platform delivery times separately when overruns happen.
 
-Before repeating anything, inspect the original run and public result. If the
-version was published, do not create another release request for it. Fix the
-concrete cause, then use **Deliver application release → Run workflow** with
-the original application publisher's run ID:
+## 4. Access and troubleshooting
 
-```sh
-gh workflow run release-delivery.yml \
-  --repo microsoft/amplifier-unified --ref main \
-  -f publication_run_id=ORIGINAL_PUBLISHER_RUN_ID
-```
+- **Repository settings:** Actions must be allowed to create pull requests. If
+  PR creation fails, check the run summary for an existing PR on that branch
+  before opening one manually using `maintainer-pr-body.md` from the
+  `request-result` artifact. Do not re-run the build or pick a new version.
+- **Recovering a stopped delivery:** Always inspect the original run and public
+  release before retrying. If the version tag was already published, do **not**
+  start another release request. Fix the root cause (merging any tooling fix to
+  `main`), then resume delivery with the original publisher run ID:
 
-Recovery keeps the original plan, selected runtimes, sequence and immutable
-assets. It must refuse changed bytes, a different source, missing qualification
-or a raced channel parent. Do not force the catalog, delete a receipt, replace
-an asset, or retry an uncertain request without checking its effect. A request
-whose `main` changed before publication stops with its prepared evidence; start
-a new request from the intended accepted source after reconciling the old one.
+  ```sh
+  gh workflow run release-delivery.yml \
+    --repo microsoft/amplifier-unified --ref main \
+    -f publication_run_id=ORIGINAL_PUBLISHER_RUN_ID
+  ```
 
-For an automation defect, merge its checked tooling correction into `main`, then
-dispatch recovery with the same original publisher ID. The new run records its
-tooling revision separately and still checks out the immutable application source.
-Retrying failed jobs of an existing run keeps that run's original tooling; use it
-only when the cause does not require a source correction.
-
-Report preparation/CI/queue, application publication/smoke, and all-platform
-delivery times separately. The [five-minute routine target](validation/release-qualification.md)
-covers preparation through package smoke; record overruns rather than omitting
-waits. Native signing, when needed, has its own clock.
+  Recovery reuses the original frozen plan, runtimes, and immutable assets.
+  Never force-push `release-channels`, delete receipts, or overwrite assets.
+  For full recovery and qualification details, see the
+  [Fast Release Guide](validation/release-qualification.md).
