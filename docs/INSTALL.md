@@ -14,8 +14,8 @@ Connect your AI account when Amplifier opens.
 
 | Computer | Download |
 | --- | --- |
-| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/AmplifierSetup-0.142.20-windows-x86_64.exe) |
-| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/AmplifierSetup-0.142.20-windows-aarch64.exe) |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.12/AmplifierSetup-0.144.12-windows-x86_64.exe) |
+| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.12/AmplifierSetup-0.144.12-windows-aarch64.exe) |
 | Mac, Apple silicon | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/Amplifier-macOS-full-darwin-aarch64.dmg) |
 | Mac, Intel | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/Amplifier-macOS-full-darwin-x86_64.dmg) — preview. |
 | Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.20/amplifier_0.142.20_amd64.deb) — preview. |
