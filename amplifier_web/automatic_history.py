@@ -5,10 +5,13 @@ import asyncio
 from collections import Counter, deque
 import copy
 import json
+import logging
 import sqlite3
 from pathlib import Path
 import time
 import uuid
+
+LOG = logging.getLogger(__name__)
 
 from .history_read_retry import retry_indexed_read
 from .performance_diagnostics import measured, measure, count, TimedLock
@@ -422,6 +425,8 @@ class AutomaticHistory:
         self._public_ids = set()
         self._local_revision = None
         self._availability_cursor = 0
+        self._consecutive_catalog_failures = 0
+        self._warned_selected_errors = set()
         service.state.setdefault('sharedHistory', {}).update(loading=True, error=None)
 
     def start(self):
@@ -435,30 +440,47 @@ class AutomaticHistory:
         await asyncio.to_thread(self.index.close)
 
     async def loop(self):
+        loop_failures = 0
         while not self.service.closed:
-            known = workspace_inputs(self.service.state)
-            if await asyncio.to_thread(self.index.needs_scan, known):
-                await self.refresh(force=False)
-            if hasattr(self.service, 'cold_display'):
-                async with self.service.lock:
-                    try:
-                        self.service.cold_display.retire()
-                    except (OSError, ValueError, sqlite3.Error):
-                        # Exact fields remain resident on failed storage. This
-                        # optional retirement must not stop canonical discovery.
-                        pass
             try:
-                if self.naming is None:
-                    from .automatic_naming import AutomaticNaming
+                known = workspace_inputs(self.service.state)
+                pending_recovery = (
+                    bool(self.service.state.get('sharedHistory', {}).get('error'))
+                    or self._consecutive_catalog_failures > 0
+                )
+                if pending_recovery or await asyncio.to_thread(self.index.needs_scan, known):
+                    await self.refresh(force=False)
+                if hasattr(self.service, 'cold_display'):
                     async with self.service.lock:
-                        self.naming = AutomaticNaming(self.service)
-                await self.naming.schedule()
-            except (OSError, ValueError, sqlite3.Error):
-                # Optional naming cannot stop native catalog discovery.
-                pass
+                        try:
+                            self.service.cold_display.retire()
+                        except (OSError, ValueError, sqlite3.Error):
+                            # Exact fields remain resident on failed storage. This
+                            # optional retirement must not stop canonical discovery.
+                            pass
+                try:
+                    if self.naming is None:
+                        from .automatic_naming import AutomaticNaming
+                        async with self.service.lock:
+                            self.naming = AutomaticNaming(self.service)
+                    await self.naming.schedule()
+                except (OSError, ValueError, sqlite3.Error):
+                    # Optional naming cannot stop native catalog discovery.
+                    pass
+                loop_failures = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                loop_failures += 1
+                LOG.exception('AutomaticHistory background loop failed (attempt %d); will retry', loop_failures)
+                await asyncio.sleep(min(30.0, float(2 ** min(loop_failures, 5))))
+                continue
             # Prioritize targeted watcher backlog. Ordinary cold discovery
             # gets one cooperative 64-step/25ms slice per second; it must not
             # keep the host busy reconciling thousands of dormant histories.
+            if self._consecutive_catalog_failures > 0:
+                await asyncio.sleep(min(30.0, float(2 ** min(self._consecutive_catalog_failures, 5))))
+                continue
             targeted = (bool(getattr(self.index, '_recovery_urgent', ()))
                         or bool(getattr(self.index, '_pending_invalidations', ())))
             recovering = getattr(self.index, '_recovery', None) is not None
@@ -487,7 +509,9 @@ class AutomaticHistory:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                await self._refresh_error()
+                # Per-chat transcript refresh errors must never poison global
+                # sharedHistory.error; log and keep the catalog healthy.
+                LOG.exception('Failed to refresh selected chat history')
 
     @measured('catalog.refresh.metadata')
     async def refresh_catalog(self, *, force=True):
@@ -882,11 +906,16 @@ class AutomaticHistory:
                         # Advance only after the durable publication succeeded.
                         self._native_revision = revision_token
                         self._local_revision = self.service._history_local_revision
+                self._consecutive_catalog_failures = 0
                 return True
             except asyncio.CancelledError:
                 raise
             except Exception:
+                self._consecutive_catalog_failures += 1
+                LOG.exception('Failed to refresh shared chat history catalog (consecutive=%d, force=%s)',
+                              self._consecutive_catalog_failures, force)
                 await self._refresh_error()
+                return False
 
     async def _refresh_error(self):
         if not self.service.closed:
@@ -952,42 +981,56 @@ class AutomaticHistory:
                  if hasattr(self.service, 'projections') else
                  {row['id']: row for row in self.service.state['sessions']})
         for session_id in selected_ids:
-            selected = by_id.get(session_id)
-            if selected is None:
-                if not session_id or getattr(self.service, 'directory', None) is None:
-                    continue
-                async with self.service.lock:
-                    # An explicit stream may name a catalog-only owner without
-                    # changing selection. Admit only that live demand, not every
-                    # dormant history; it may have disconnected while we waited.
-                    if session_id not in subscribed_sessions(self.service):
+            try:
+                selected = by_id.get(session_id)
+                if selected is None:
+                    if not session_id or getattr(self.service, 'directory', None) is None:
                         continue
-                    try:
-                        selected = self.service._session(session_id, hydrate=False)
-                    except AppError as exc:
-                        if exc.status == 404:
+                    async with self.service.lock:
+                        # An explicit stream may name a catalog-only owner without
+                        # changing selection. Admit only that live demand, not every
+                        # dormant history; it may have disconnected while we waited.
+                        if session_id not in subscribed_sessions(self.service):
                             continue
-                        raise
-            if (selected.get('nativeProject')
-                    and session_id in self.service.queue_sessions.values()):
-                # A simultaneous web observer needs a display window, but must
-                # not redirect a terminal stream away from canonical messages.
-                # This remains canonical even during a web-bound refresh.
-                await self.load(selected['id'], only_if_changed=True, canonical=True)
-                if not self.windows.observed(selected['id']):
+                        try:
+                            selected = self.service._session(session_id, hydrate=False)
+                        except AppError as exc:
+                            if exc.status in {404, 409}:
+                                continue
+                            raise
+                if (selected.get('nativeProject')
+                        and session_id in self.service.queue_sessions.values()):
+                    # A simultaneous web observer needs a display window, but must
+                    # not redirect a terminal stream away from canonical messages.
+                    # This remains canonical even during a web-bound refresh.
+                    await self.load(selected['id'], only_if_changed=True, canonical=True)
+                    if not self.windows.observed(selected['id']):
+                        continue
+                if self.windows.observed(selected['id']):
+                    await self.load(selected['id'], only_if_changed=True, display=True)
                     continue
-            if self.windows.observed(selected['id']):
-                await self.load(selected['id'], only_if_changed=True, display=True)
-                continue
-            if not selected.get('nativeProject') or selected.get('status') in BUSY or selected.get('configurationBusy'):
-                continue
-            current = await asyncio.to_thread(revision, selected)
-            if not selected.get('historyLoaded', True) or current != selected.get('nativeRevision'):
-                # Selection/reconnect may already own the reader. Recheck the
-                # canonical stamp after its load lock, so a queued catalog poll
-                # consumes that result while still observing a later append.
-                await self.load(selected['id'], only_if_changed=True,
-                                display=self.windows.observed(selected['id']))
+                if not selected.get('nativeProject') or selected.get('status') in BUSY or selected.get('configurationBusy'):
+                    continue
+                current = await asyncio.to_thread(revision, selected)
+                if not selected.get('historyLoaded', True) or current != selected.get('nativeRevision'):
+                    # Selection/reconnect may already own the reader. Recheck the
+                    # canonical stamp after its load lock, so a queued catalog poll
+                    # consumes that result while still observing a later append.
+                    await self.load(selected['id'], only_if_changed=True,
+                                    display=self.windows.observed(selected['id']))
+                self._warned_selected_errors.discard(session_id)
+            except asyncio.CancelledError:
+                raise
+            except AppError as exc:
+                if exc.status in {404, 409}:
+                    continue
+                if session_id not in self._warned_selected_errors:
+                    self._warned_selected_errors.add(session_id)
+                    LOG.warning('Selected chat history refresh skipped for %s: %s', session_id, exc)
+            except Exception:
+                if session_id not in self._warned_selected_errors:
+                    self._warned_selected_errors.add(session_id)
+                    LOG.warning('Selected chat history refresh failed for %s', session_id, exc_info=True)
 
     async def refresh_session(self, session_id):
         await self.load(session_id, only_if_changed=True)
