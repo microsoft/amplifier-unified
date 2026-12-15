@@ -1776,12 +1776,6 @@ class UpdateManager:
         except Exception as exc:
             LOG.warning('Application retention deferred: %s', exc)
         try:
-            if not self.closed and not self.awaiting_restart() and getattr(self.service, 'data_dir', None) is not None:
-                from . import app_housekeeping
-                await app_housekeeping.run(self.service, budget_seconds=4.0)
-        except Exception as exc:
-            LOG.warning('App housekeeping deferred: %s', exc)
-        try:
             # Tool result retention is its own existing promise, independent of
             # whether unused-code cleanup is enabled in Settings.
             smart_tools = getattr(self.service, 'smart_tools', None)

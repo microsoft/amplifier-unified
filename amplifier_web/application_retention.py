@@ -16,7 +16,6 @@ import sys
 from . import application_generations as generations, update_retention as retention
 
 LOG = logging.getLogger(__name__)
-_BUNDLED_SOURCES_RE = re.compile(r'[/\\]updates[/\\](?:applications[/\\][a-f0-9]{40}|a)[/\\][a-f0-9]{32}[/\\]payload[/\\]runtime[/\\]sources(?:[/\\]|$)')
 
 
 def folders(home):
@@ -100,7 +99,7 @@ def inspect_payload(item):
             raise ValueError('The saved repair backup changed')
     elif item.get('delivery'):
         manifest = validate_bundle(path, expected_sha256=item['delivery']['manifestSha256'],
-                                   target=item['delivery']['target'], verify_digests=False)
+                                   target=item['delivery']['target'])
         if manifest['source'] != item['revision'] or manifest['version'] != item['version']:
             raise ValueError('Application payload differs from its qualification')
     else:
@@ -305,7 +304,6 @@ def references(home, workspaces, paths):
                 return
             import yaml
             value = yaml.safe_load(text)
-        is_effective = path.name == 'effective-configuration.json'
         pending = [value]
         while pending:
             row = pending.pop()
@@ -314,11 +312,6 @@ def references(home, workspaces, paths):
             elif isinstance(row, list):
                 pending.extend(row)
             elif isinstance(row, str):
-                # Derived effective-configuration snapshots embed bundled runtime/sources
-                # paths from whichever generation last ran that idle chat; Unified always
-                # re-resolves bundled sources against the active generation on startup.
-                if is_effective and _BUNDLED_SOURCES_RE.search(row):
-                    continue
                 match(row)
         if path.name in {'configuration.json', 'effective-configuration.json'} or path.suffix == '.yaml':
             if value is None and path.suffix == '.yaml':
@@ -328,8 +321,6 @@ def references(home, workspaces, paths):
             for row in declarations(value):
                 source = row.get('source') if isinstance(row, dict) else None
                 if isinstance(source, str):
-                    if is_effective and _BUNDLED_SOURCES_RE.search(source):
-                        continue
                     for resolved in retention.local_source_paths(source, workspaces):
                         match(resolved)
     processes = process_text()

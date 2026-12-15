@@ -414,14 +414,13 @@ async def run(app, identity, *, expected_revision=None, automatic=False, authori
                     and settings.get('operationOutputKeepDays') is not None and policy(app) == settings):
                 result['operationOutput'] = await app.operations.expire_outputs(settings, after=operation_cursor, authority=authority)
                 result['operationOutputCursor'] = result['operationOutput']['nextCursor']
-            if result['status'] == 'running' and not automatic and getattr(app, 'data_dir', None) is not None:
-                try:
-                    from . import app_housekeeping
-                    housekeeping = await app_housekeeping.run(app, budget_seconds=6.0)
-                    result['housekeeping'] = housekeeping
-                    result['removedFileBytes'] += housekeeping.get('reclaimedBytes', 0)
-                except Exception:
-                    pass
+            if (result['status'] == 'running' and policy(app) == settings
+                    and not update_retention.maintenance_blocked(app.update_manager)
+                    and getattr(app, 'data_dir', None) is not None):
+                from . import app_housekeeping
+                housekeeping = await app_housekeeping.run(app, budget_seconds=6.0 if not automatic else 4.0)
+                result['housekeeping'] = housekeeping
+                result['removedFileBytes'] += housekeeping.get('reclaimedBytes', 0)
             if result['status'] == 'running':
                 result['status'] = 'needs-inspection' if any(row['status'] == 'attempting' for row in result['effects']) else 'completed'
         finally:

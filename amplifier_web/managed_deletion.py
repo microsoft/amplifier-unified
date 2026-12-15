@@ -562,7 +562,7 @@ def _cleanup_db(db, plan):
             db.execute(f'DELETE FROM {table} WHERE {column} IN ({marks})', id_list)
     if 'new_chat_handoffs' in tables and id_list:
         db.execute(
-            f"DELETE FROM new_chat_handoffs WHERE status IN ('delivered','failed','cancelled','completed') AND source IN ({marks})",
+            f"DELETE FROM new_chat_handoffs WHERE status='cancelled' AND source IN ({marks})",
             id_list,
         )
 
@@ -612,22 +612,26 @@ def _cleanup_aux(home, plan):
 
 
 def _cleanup_session_dirs(home, plan):
-    """Best-effort removal of per-session runtime reports, owned resource dirs, and empty CLI state."""
+    """Best-effort removal of per-session runtime reports and empty CLI state dirs."""
     from .session_files import validate_id
     all_ids = set(plan.get('ids', ())) | set(plan.get('nativeIds', ()))
-    reports_root = (Path(home) / 'runtime-reports').resolve()
-    owned_root = (Path(home) / 'workspace-resources' / 'owned').resolve()
+    reports_root = Path(home) / 'runtime-reports'
+    reports_safe = False
+    if reports_root.exists():
+        try:
+            _safe(reports_root)
+            reports_safe = reports_root.is_dir()
+        except ValueError:
+            reports_safe = False
     for identity in all_ids:
         try:
             validate_id(identity)
         except ValueError:
             continue
-        report_dir = Path(home) / 'runtime-reports' / identity
-        if report_dir.exists() and not report_dir.is_symlink() and report_dir.resolve().parent == reports_root:
-            shutil.rmtree(report_dir, ignore_errors=True)
-        owned_dir = Path(home) / 'workspace-resources' / 'owned' / hashlib.sha256(identity.encode()).hexdigest()
-        if owned_dir.exists() and not owned_dir.is_symlink() and owned_dir.resolve().parent == owned_root:
-            shutil.rmtree(owned_dir, ignore_errors=True)
+        if reports_safe:
+            report_dir = reports_root / identity
+            if report_dir.exists() and not report_dir.is_symlink() and report_dir.parent == reports_root:
+                shutil.rmtree(report_dir, ignore_errors=True)
         cli_state = Path.home() / '.local' / 'state' / 'amplifier' / 'sessions' / identity
         if cli_state.is_dir() and not cli_state.is_symlink():
             try:
