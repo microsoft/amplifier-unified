@@ -465,7 +465,12 @@ def api_catalog(selected, desired, *, change=None):
     if change == 'already-done':
         state.update(commit='f' * 40, catalog=delivery.encoded(desired))
     elif change == 'competing':
-        state['commit'] = 'e' * 40
+        competing = copy.deepcopy(selected.snapshot['catalog'])
+        competing['channels']['experimental'] = {}
+        state.update(commit='e' * 40, catalog=delivery.encoded(competing))
+    elif change == 'unrelated-file':
+        state['commit'] = '9' * 40
+    expected_parent = state['commit']
     def api(*args, payload=None):
         calls.append((args, payload))
         endpoint = args[-1]
@@ -479,7 +484,7 @@ def api_catalog(selected, desired, *, change=None):
             assert payload['base_tree'] == 'd' * 40
             return {'sha': 'e' * 40}
         if endpoint.endswith('/git/commits'):
-            assert payload['parents'] == [selected.snapshot['commit']]
+            assert payload['parents'] == [expected_parent]
             return {'sha': 'f' * 40}
         if endpoint.endswith('/git/refs/heads/release-channels'):
             assert payload == {'sha': 'f' * 40, 'force': False}
@@ -494,7 +499,7 @@ def api_catalog(selected, desired, *, change=None):
     return api, calls
 
 
-@pytest.mark.parametrize('change', [None, 'already-done', 'uncertain', 'competing', 'racing'])
+@pytest.mark.parametrize('change', [None, 'already-done', 'unrelated-file', 'uncertain', 'competing', 'racing'])
 def test_one_cas_update_handles_reentry_and_uncertain_write_without_force(selected, tmp_path, change):
     desired = delivery.promoted_catalog(selected.plan, new_selections(selected, tmp_path))
     api, calls = api_catalog(selected, desired, change=change)

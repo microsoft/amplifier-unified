@@ -109,7 +109,15 @@ def bind_linux_native(home):
         installation._write(root / installation.RECORD, {**value, "nativeDesktop": selected})
 
 
-def native_application(recipe, *, home):
+def _selected_native(recipe, shell=None):
+    """Return (native_dict, is_shell_selection) without conflating host/shell sequences."""
+    if shell is not None:
+        from .consumer_composition import validate_shell_entry
+        return validate_shell_entry(shell, target=recipe["target"]), True
+    return recipe["native"], False
+
+
+def native_application(recipe, *, home, shell=None):
     from . import consumer_installation as installation
     value = installation.record(home)
     if "nativeDesktop" not in value:
@@ -118,15 +126,25 @@ def native_application(recipe, *, home):
     saved = value["nativeDesktop"]
     if not isinstance(saved, dict):
         raise ValueError("The native installation association is invalid")
-    floor = saved.get("releaseSelection") or {}
-    if recipe["sequence"] < floor.get("sequence", 0):
-        comparison = "ahead"
+    native, is_shell = _selected_native(recipe, shell)
+    if is_shell:
+        floor = saved.get("shellSelection") or {}
+        if native["sequence"] < floor.get("shellSequence", 0):
+            comparison = "ahead"
+        else:
+            if native["sequence"] == floor.get("shellSequence") and native != floor.get("shell"):
+                raise ValueError("The native shell release sequence changed")
+            comparison = release_channels.compare_shell(native, installed=installed)
     else:
-        if recipe["sequence"] == floor.get("sequence") and recipe["native"] != floor.get("native"):
-            raise ValueError("The native release sequence changed")
-        comparison = release_channels.compare_native(recipe, installed=installed)
+        floor = saved.get("releaseSelection") or {}
+        if recipe["sequence"] < floor.get("sequence", 0):
+            comparison = "ahead"
+        else:
+            if recipe["sequence"] == floor.get("sequence") and recipe["native"] != floor.get("native"):
+                raise ValueError("The native release sequence changed")
+            comparison = release_channels.compare_native(recipe, installed=installed)
     return {"id": "native-application", "name": "Amplifier desktop app",
-            "latest": recipe["native"]["version"], "current": installed["version"],
+            "latest": native["version"], "current": installed["version"],
             **{key: installed[key] for key in ("source", "target", "manifestSha256")},
             "status": "current" if comparison == "ahead" else comparison,
             "releaseBehind": comparison == "ahead", "updateAvailable": comparison == "update",
@@ -167,13 +185,16 @@ def _native_saved(home, operation):
     from . import consumer_installation as installation, consumer_composition as composition
     value, folder = _native_folder(home, operation)
     request = installation._read(folder / "request.json")
-    if (set(request) != {"schemaVersion", "operation", "home", "delivery", "channel", "previous", "host"}
+    required = {"schemaVersion", "operation", "home", "delivery", "channel", "previous", "host"}
+    if (not required <= set(request) <= required | {"shellSelection"}
             or request["schemaVersion"] != 1 or request["operation"] != operation
             or request["home"] != str(Path(home))):
         raise ValueError("The saved desktop update differs from its original request")
     recipe = composition.validate_recipe(request["delivery"]["recipe"], target=value["target"])
     if request["delivery"] != release_channels.delivery({"recipe": recipe}):
         raise ValueError("The saved desktop update has a different delivery")
+    if "shellSelection" in request:
+        composition.validate_shell_entry(request["shellSelection"], target=value["target"])
     release_channels.channel(request["channel"])
     raw = (folder / "request.json").read_bytes()
     if json.loads(raw, object_pairs_hook=_object) != request:
@@ -197,17 +218,30 @@ def _native_host(home, recipe=None):
             "pointerSha256": hashlib.sha256(pointer).hexdigest() if pointer is not None else None}
 
 
-def _native_package(path, recipe):
-    """Verify the complete package's native inventory without running package code."""
+def _native_package(path, recipe, *, shell=None):
+    """Verify the package's native inventory without running package code."""
     import subprocess
     import tarfile
     from . import consumer_composition as composition
     before = Path(path).stat()
-    composition.verify_artifact(path, recipe["native"]["installer"])
+    native, is_shell = _selected_native(recipe, shell)
+    if is_shell:
+        composition.verify_shell_artifact(path, native["installer"])
+    else:
+        composition.verify_artifact(path, native["installer"])
     metadata = subprocess.run(["/usr/bin/dpkg-deb", "--field", str(path), "Package", "Architecture"],
                               check=True, capture_output=True, text=True, timeout=30).stdout
     architecture = {"linux-aarch64": "arm64", "linux-x86_64": "amd64"}[recipe["target"]]
-    if metadata.splitlines() != ["Package: amplifier-setup", "Architecture: " + architecture]:
+    lines = metadata.splitlines()
+    if native.get("packageKind") == "ubuntu-thin-installer":
+        valid_meta = (
+            len(lines) == 2
+            and lines[0] in {"Package: amplifier-setup", "Package: amplifier"}
+            and lines[1] in {"Architecture: all", "Architecture: " + architecture}
+        )
+    else:
+        valid_meta = lines == ["Package: amplifier-setup", "Architecture: " + architecture]
+    if not valid_meta:
         raise ValueError("The selected native package targets another installation")
     found, raw = {}, None
     process = subprocess.Popen(["/usr/bin/dpkg-deb", "--fsys-tarfile", str(path)],
@@ -240,7 +274,6 @@ def _native_package(path, recipe):
     # Setup's branding icon may share the native owner's exact icon path.
     if any(found.get(row["path"]) != row for row in identity["files"]):
         raise ValueError("The native package differs from its declared inventory")
-    native = recipe["native"]
     if (any(identity[key] != native[key] for key in ("version", "source"))
             or hashlib.sha256(raw).hexdigest() != native["manifestSha256"]):
         raise ValueError("The native package differs from the selected release")
@@ -254,7 +287,7 @@ class NativePreparationCancelled(asyncio.CancelledError):
     """The package download settled without an admitted package-manager effect."""
 
 
-async def prepare_native_update(home, delivery, channel, operation):
+async def prepare_native_update(home, delivery, channel, operation, *, shell=None):
     import threading
     from filelock import FileLock
     from . import consumer_installation as installation, consumer_composition as composition
@@ -263,10 +296,11 @@ async def prepare_native_update(home, delivery, channel, operation):
     recipe = composition.validate_recipe(delivery["recipe"], target=value["target"])
     if delivery != release_channels.delivery({"recipe": recipe}):
         raise ValueError("The desktop update requires its exact selected release")
+    native, is_shell = _selected_native(recipe, shell)
     with FileLock(Path(value["root"]) / ".consumer-install.lock", timeout=0, mode=0o600):
         if folder.exists():
             return await observe_native_update(home, operation)
-        if native_application(recipe, home=home).get("status") != "update":
+        if native_application(recipe, home=home, shell=native if is_shell else None).get("status") != "update":
             raise ValueError("No native update is available")
         previous = linux_native_installed(value["target"], contents=True)
         host = _native_host(home, recipe)
@@ -275,13 +309,16 @@ async def prepare_native_update(home, delivery, channel, operation):
         folder.mkdir(mode=0o700)
         request = {"schemaVersion": 1, "operation": operation, "home": str(Path(home)),
                    "delivery": delivery, "channel": release_channels.channel(channel),
-                   "previous": previous, "host": host}
+                   "previous": previous, "host": host,
+                   **({"shellSelection": native} if is_shell else {})}
         installation._write(folder / "request.json", request)
         try:
             cancelled = threading.Event()
-            await _settled_thread(release_channels.fetch, recipe["native"]["installer"], folder / "installer.deb",
+            fetcher = release_channels.fetch_shell if is_shell else release_channels.fetch
+            await _settled_thread(fetcher, native["installer"], folder / "installer.deb",
                                   cancelled=cancelled, on_cancel=cancelled.set)
-            await _settled_thread(_native_package, folder / "installer.deb", recipe)
+            await _settled_thread(_native_package, folder / "installer.deb", recipe,
+                                  shell=native if is_shell else None)
             if _native_host(home, recipe) != host or linux_native_installed(value["target"]) != previous:
                 raise ValueError("The installed selection changed during preparation")
             installation._write(folder / "result.json", {"status": "native-ready"})
@@ -318,7 +355,7 @@ def verify_native_update_completion(home, operation, *, current_check=False):
     status = result.get("status", "unknown")
     if status == "installed":
         current = linux_native_installed(value["target"], contents=True)
-        native = request["delivery"]["recipe"]["native"]
+        native = request.get("shellSelection") or request["delivery"]["recipe"]["native"]
         if (any(current[key] != native[key] for key in ("source", "version", "manifestSha256"))
                 or result.get("desktop") != current
                 or any(value["nativeDesktop"].get(key) != item for key, item in current.items())):
@@ -351,7 +388,10 @@ async def observe_native_update(home, operation):
         if result.get("status") != "native-ready":
             return await asyncio.to_thread(verify_native_update_completion, home, operation, current_check=True)
         recipe = request["delivery"]["recipe"]
-        await asyncio.to_thread(composition.verify_artifact, folder / "installer.deb", recipe["native"]["installer"])
+        shell = request.get("shellSelection")
+        native, is_shell = _selected_native(recipe, shell)
+        verifier = composition.verify_shell_artifact if is_shell else composition.verify_artifact
+        await asyncio.to_thread(verifier, folder / "installer.deb", native["installer"])
         if linux_native_installed(value["target"]) != request["previous"] or _native_host(home, recipe) != request["host"]:
             raise ValueError("The installed selection changed before native completion")
         return _native_result(operation, "native-ready", requestSha256=digest)
@@ -418,7 +458,8 @@ def apply_native_update_after_exit(home, operation, parent_pid, parent_created, 
         with _native_install_lock(value["root"]) as descriptor:
             if installation._read(folder / "result.json").get("status") != "native-ready":
                 return terminal("unknown")
-            _native_package(folder / "installer.deb", request["delivery"]["recipe"])
+            shell = request.get("shellSelection")
+            _native_package(folder / "installer.deb", request["delivery"]["recipe"], shell=shell)
             if _native_host(home, request["delivery"]["recipe"]) != request["host"]:
                 return terminal("unknown")
             if linux_native_installed(value["target"], contents=True) != request["previous"]:
@@ -437,8 +478,9 @@ def apply_native_update_after_exit(home, operation, parent_pid, parent_created, 
             if _native_saved(home, operation)[3] != digest:
                 return terminal("unknown")
             recipe = request["delivery"]["recipe"]
-            from .consumer_composition import verify_artifact
-            verify_artifact(folder / "installer.deb", recipe["native"]["installer"])
+            native, is_shell = _selected_native(recipe, shell)
+            from .consumer_composition import verify_artifact, verify_shell_artifact
+            (verify_shell_artifact if is_shell else verify_artifact)(folder / "installer.deb", native["installer"])
             if _native_host(home, recipe) != request["host"]:
                 return terminal("unknown")
             installation._write(folder / "result.json", {"status": "installing"})
@@ -447,12 +489,18 @@ def apply_native_update_after_exit(home, operation, parent_pid, parent_created, 
             current = linux_native_installed(value["target"], contents=True)
             if installed in {126, 127} and current == request["previous"]:
                 status = "cancelled"
-            elif installed == 0 and all(current[key] == recipe["native"][key]
+            elif installed == 0 and all(current[key] == native[key]
                     for key in ("source", "version", "manifestSha256")):
                 latest = installation.record(home)
                 if _native_host(home, recipe) != request["host"]:
                     return terminal("unknown")
-                selection = {**current, "releaseSelection": {"sequence": recipe["sequence"], "native": recipe["native"]}}
+                if is_shell:
+                    prev_floor = (latest.get("nativeDesktop") or {}).get("releaseSelection")
+                    selection = {**current,
+                                 **({"releaseSelection": prev_floor} if prev_floor is not None else {}),
+                                 "shellSelection": {"shellSequence": native["sequence"], "shell": native}}
+                else:
+                    selection = {**current, "releaseSelection": {"sequence": recipe["sequence"], "native": recipe["native"]}}
                 installation._write(Path(value["root"]) / installation.RECORD, {**latest, "nativeDesktop": selection})
                 status = "installed"
             else:

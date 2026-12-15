@@ -151,6 +151,9 @@ jobs:
     needs: [resolve, plan, deliver]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    concurrency:
+      group: release-channels-write
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: read

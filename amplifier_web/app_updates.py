@@ -257,28 +257,42 @@ _RELEASE_CHECK_DETAILS = {
 }
 
 
-def native_application(recipe, *, home=None):
+def _windows_native_comparison(recipe, shell, saved, installed, desktop, release_channels):
+    if shell is not None:
+        floor = saved.get('shellSelection') or {}
+        if shell['sequence'] < floor.get('shellSequence', 0):
+            return 'ahead'
+        desktop.shell_release_selection(shell, previous=saved)
+        return release_channels.compare_shell(shell, installed=installed)
+    floor = saved.get('releaseSelection') or {}
+    if recipe['sequence'] < floor.get('sequence', 0):
+        return 'ahead'
+    desktop.release_selection(recipe, previous=saved)
+    return release_channels.compare_native(recipe, installed=installed)
+
+
+def native_application(recipe, *, home=None, shell=None):
     """Observe this installation's native app at a check boundary, never a render.
 
     The host and desktop have different installed identities. This observation
     reads the setup-owned inventory, not a viewer's version or the host receipt.
     Full file verification belongs to the later explicit replacement operation.
     """
-    if sys.platform not in {'win32', 'linux'} or recipe.get('native') is None:
+    native = shell if shell is not None else recipe.get('native')
+    if sys.platform not in {'win32', 'linux'} or native is None:
         return None
     if sys.platform == 'linux':
         from .consumer_online_setup import native_application as observe
         from .host.config import app_home
         try:
-            return observe(recipe, home=Path(home) if home is not None else app_home())
+            return observe(recipe, home=Path(home) if home is not None else app_home(), shell=shell)
         except (ValueError, KeyError, TypeError, RuntimeError, OSError):
             return {'id': 'native-application', 'name': 'Amplifier desktop app',
-                    'latest': recipe['native']['version'], 'status': 'unverified', 'updateAvailable': False,
+                    'latest': native['version'], 'status': 'unverified', 'updateAvailable': False,
                     'detail': 'The desktop app installed on this computer has not been verified.'}
     from . import release_channels, windows_consumer_desktop as desktop
     from .host.config import app_home
     from .windows_consumer_paths import from_home
-    native = recipe['native']
     observed = {'id': 'native-application', 'name': 'Amplifier desktop app',
                 'latest': native['version'], 'status': 'unverified',
                 'updateAvailable': False,
@@ -297,12 +311,7 @@ def native_application(recipe, *, home=None):
             return observed
         installed = {key: saved[key] for key in desktop.SELECTION_FIELDS}
         desktop.verified(root, installed, contents=False)
-        floor = saved.get('releaseSelection') or {}
-        if recipe['sequence'] < floor.get('sequence', 0):
-            comparison = 'ahead'
-        else:
-            desktop.release_selection(recipe, previous=saved)
-            comparison = release_channels.compare_native(recipe, installed=installed)
+        comparison = _windows_native_comparison(recipe, shell, saved, installed, desktop, release_channels)
         return {**observed, 'current': installed['version'], 'source': installed['source'],
                 'target': installed['target'], 'manifestSha256': installed['manifestSha256'],
                 'status': 'current' if comparison == 'ahead' else comparison,
@@ -407,7 +416,8 @@ async def _observe_native_update(manager, *, completion_only):
         # This is a current selected-channel comparison, not the original
         # operation's outcome. Losing it cannot undo verified completion.
         try:
-            native = await asyncio.to_thread(native_application, recipe, home=manager.home)
+            native = await asyncio.to_thread(
+                native_application, recipe, home=manager.home, shell=previous.get('shellSelection'))
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             native = None
     # Settings and replacement can change while disk work or publication waits.
@@ -460,7 +470,9 @@ def native_update_request(manager, request_id):
         return {**result, 'status': 'unavailable',
                 'message': 'Check for updates to verify this installation’s desktop app.'}
     operation = request_id if isinstance(request_id, str) and re.fullmatch('[a-f0-9]{32}', request_id) else uuid.uuid4().hex
+    shell = application.get('shellSelection')
     return {**result, 'operation': operation, 'delivery': copy.deepcopy(delivery),
+            **({'shellSelection': copy.deepcopy(shell)} if isinstance(shell, dict) else {}),
             'status': 'waiting-for-service',
             'message': 'Updating this installation. The desktop app follows its service update.'}
 
@@ -511,7 +523,8 @@ async def stage_native_application(manager):
         # Recheck only the captured desktop at this operation boundary. A new
         # channel/catalog lookup, or unrelated failed component work, is not a
         # prerequisite. The preparation owner proves the exact host and files.
-        native = await asyncio.to_thread(native_application, recipe, home=manager.home)
+        shell = prior.get('shellSelection')
+        native = await asyncio.to_thread(native_application, recipe, home=manager.home, shell=shell)
         if native is None or native.get('status') != 'update':
             await manager.publish(nativeUpdate={**prior,
                 'status': 'current' if native and native.get('status') == 'current' else 'unavailable',
@@ -527,7 +540,9 @@ async def stage_native_application(manager):
         await manager.publish(nativeUpdate=result)
         manager.wakeup.set()  # Use the existing owner loop for this original's completion.
         try:
-            prepared = await owner.prepare_native_update(manager.home, delivery, channel, prior['operation'])
+            prepare_kwargs = {'shell': shell} if shell is not None else {}
+            prepared = await owner.prepare_native_update(
+                manager.home, delivery, channel, prior['operation'], **prepare_kwargs)
             result = {**result, **{key: prepared[key] for key in
                       ('status', 'readyToExit', 'requestSha256', 'message') if key in prepared}}
         except owner.NativePreparationCancelled:
@@ -561,7 +576,17 @@ async def check(*, channel=None):
         current_recipe = installed.get('recipe') if installed else None
         comparison = release_channels.compare(recipe, version=__version__, installed_recipe=current_recipe)
         available = comparison == 'update'
-        native = await asyncio.to_thread(native_application, recipe)
+        shell, shell_error = None, False
+        if sys.platform in {'win32', 'linux'}:
+            try:
+                shell = await asyncio.to_thread(release_channels.resolve_shell, chosen)
+            except (ValueError, KeyError, RuntimeError, TimeoutError, OSError):
+                shell_error = True
+        native = await asyncio.to_thread(native_application, recipe, shell=shell)
+        if native is None and shell_error:
+            native = {'id': 'native-application', 'name': 'Amplifier desktop app',
+                      'status': 'unverified', 'updateAvailable': False,
+                      'detail': 'Could not check desktop app updates right now. Host updates remain available.'}
         launcher_ready = not available or not base['canInstall'] or await _composed_bootstrap_ready()
         if version_tuple(recipe['version']) > version_tuple(__version__):
             from .release_notes import MAX_BYTES, parse, history
@@ -574,6 +599,7 @@ async def check(*, channel=None):
                 base['releaseNotesWarning'] = 'Release notes could not be loaded. Installed history is still available.'
         return {**base, 'status': 'update' if available else 'current',
                 **({'native': native} if native is not None else {}),
+                **({'shellSelection': shell} if shell is not None else {}),
                 'canInstall': base['canInstall'] and launcher_ready,
                 'latest': 'v' + recipe['version'], 'revision': recipe['revision'],
                 'consumerBundle': release_channels.delivery(selected),
