@@ -77,7 +77,7 @@ class InstallationGuidanceTests(unittest.TestCase):
                     continue
                 self.assertEqual(len(links), 1)
                 match = re.fullmatch(
-                    r"https://github\.com/microsoft/amplifier-unified/releases/download/v(\d+\.\d+\.\d+)/([^/?#]+)",
+                    r"https://github\.com/microsoft/amplifier(?:-unified|-client-macos|-client-windows|-client-linux)?/releases/download/v(\d+\.\d+\.\d+)/([^/?#]+)",
                     links[0])
                 self.assertIsNotNone(match, links[0])
                 version, basename = match.groups()
@@ -87,6 +87,17 @@ class InstallationGuidanceTests(unittest.TestCase):
         self.assertIn("shell/headless", wsl)
         self.assertEqual(re.findall(r"\[[^\]]+\]\(([^)]+)\)", wsl), ["#wsl"])
         self.assertNotRegex(wsl, r"https?://|\.exe|\.deb")
+
+    def test_downloads_manifest_is_in_sync_and_no_retired_site_links_remain(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("sync_downloads", ROOT / "scripts/sync_downloads.py")
+        sync_downloads = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sync_downloads)
+        self.assertEqual(sync_downloads.main(["--check"]), 0)
+        for rel in ("README.md", "docs/INSTALL.md", "docs/RESET.md", "docs/RELEASING.md", "docs/ecosystem-map.json"):
+            content = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("unified.amplifier.ms", content, f"Retired site reference in {rel}")
 
     def test_windows_details_are_linked_and_state_the_preview_limits(self):
         def source(path):

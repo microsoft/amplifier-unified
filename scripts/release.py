@@ -928,9 +928,10 @@ def publish(root, repository, tag, revision, dist, *, assets_only=False):
         # latest marker necessarily has the installer for the person's device.
         guides = f'https://github.com/{repository}/blob/main/docs'
         notes_file.write_text(
-            f'**[Download Amplifier]({guides}/INSTALL.md)** · '
+            '**[Download Amplifier](https://microsoft.github.io/amplifier/)** · '
+            f'[Installation help]({guides}/INSTALL.md) · '
             f'[Help repairing Amplifier]({guides}/RESET.md)\n\n'
-            'Already installed? Open **Settings → Updates**.\n\n' + notes)
+            'Already installed? Open **Settings → Updates & repair**.\n\n' + notes)
     if release is None:
         run("gh", "release", "create", tag, "--repo", repository, "--verify-tag", "--draft", "--title",
             "Amplifier " + tag[1:], *(['--notes-file', str(notes_file)] if notes else ['--generate-notes']))

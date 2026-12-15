@@ -1045,7 +1045,8 @@ def test_new_release_publishes_only_after_draft_assets_are_uploaded(repository,m
     assert '--notes-file' in mutations[1] and '--generate-notes' not in mutations[1]
     assert mutations[1][mutations[1].index('--title') + 1] == 'Amplifier 1.2.3'
     body = (dist/'RELEASE_NOTES.md').read_text()
-    assert body.startswith('**[Download Amplifier](https://github.com/example/app/blob/main/docs/INSTALL.md)**')
+    assert body.startswith('**[Download Amplifier](https://microsoft.github.io/amplifier/)**')
+    assert '(https://github.com/example/app/blob/main/docs/INSTALL.md)' in body
     assert '(https://github.com/example/app/blob/main/docs/RESET.md)' in body
     assert body.endswith(release.release_notes(repository, '1.2.3'))  # Keep all authored guidance.
     assert 'What to do:' in body

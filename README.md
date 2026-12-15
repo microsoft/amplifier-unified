@@ -1,48 +1,46 @@
 # Amplifier
 
-Amplifier is a workspace for working with AI. Chat or talk with an assistant,
-give it tasks, and follow its work. Use the AI accounts you already have.
+Amplifier is an AI workspace for your ideas, projects, and everyday work. Chat or
+talk with an assistant, hand off tasks, and follow progress using the AI accounts
+you already have.
 
-[Explore Amplifier](https://unified.amplifier.ms/)
+## [Get Amplifier →](https://microsoft.github.io/amplifier/)
 
-## Install
+Download the Amplifier app for [Mac](docs/INSTALL.md#mac),
+[Windows 11](docs/INSTALL.md#windows), or [Ubuntu](docs/INSTALL.md#linux) from
+the [Amplifier website](https://microsoft.github.io/amplifier/). Everything you
+need is included—no Python, Git, or developer tools required.
 
-Choose the native Amplifier app for [Windows](docs/INSTALL.md#windows),
-[Mac](docs/INSTALL.md#mac) or [Ubuntu](docs/INSTALL.md#linux).
-For a server, WSL or terminal-only computer, use the
-[shell/headless installation](docs/INSTALL.md#script-installation) and open its
-web workspace in a browser. See the [available downloads](docs/INSTALL.md#downloads).
+For a server, WSL, or terminal-only machine, use the
+[shell/headless installer](docs/INSTALL.md#script-installation) and open
+Amplifier in your browser. See all [installation options](docs/INSTALL.md#downloads).
 
-The complete packages include the service, web workspace and built-in tools.
-The default install and first-use setup of these included parts do not download
-Python dependencies.
-
-Already installed? Use **Settings → Updates & repair**. Older installations need
-[one installation of the complete package](docs/INSTALL.md#keep-your-existing-chats),
-keeping your existing chats and settings.
+Already installed? Open **Settings → Updates & repair**. Upgrading from an older
+setup? Run the current installer once—your existing chats and settings stay in
+place.
 
 ## Start a conversation
 
-1. Open Amplifier and sign in.
-2. Connect an AI account if you haven't already.
+1. Open **Amplifier** and sign in.
+2. Connect an AI account when prompted.
 3. Start a chat and describe what you want done.
 
-Use **Enter** to send and **Shift+Enter** for a new line. Inside a code block,
-use the Send button. You can also attach files or images.
+Press **Enter** to send and **Shift+Enter** for a new line. You can attach files
+or images directly in chat.
 
-To return later, open **Amplifier** from the Windows Start menu, Mac Applications
-folder or Ubuntu app menu. For a headless installation, use the browser address
-Setup provides.
+To return later, open **Amplifier** from your Mac Applications folder, Windows
+Start menu, or Ubuntu app menu.
 
-## More options
+## Help and more options
 
-- **Settings:** connect AI accounts, choose tools, and manage updates and repair.
-- [Repair Amplifier](docs/RESET.md): get running again while keeping your chats.
-- [Use another device](docs/DEPLOYMENT.md): connect over your network or Tailscale.
+- **Settings:** connect AI accounts, add tools, and manage updates.
+- [Installation help](docs/INSTALL.md): platform setup notes and downloads.
+- [Repair Amplifier](docs/RESET.md): fix a broken install while keeping your chats.
+- [Use from another device](docs/DEPLOYMENT.md): connect over your network or Tailscale.
 
 ## Advanced installation and development
 
-For script or manual installation and custom services, see the
+For manual installation and custom services, see the
 [deployment guide](docs/DEPLOYMENT.md#manual-installation).
 
 To work on Amplifier, see [Contributing](CONTRIBUTING.md).
@@ -60,7 +58,7 @@ Roles: Experience, Conversation. Supports: Agent Instance, Tool, Connection.
 
 ![Ecosystem roles and component relationships](docs/ecosystem-map.svg)
 
-[Product website](https://unified.amplifier.ms/) · [Ecosystem map](https://microsoft.github.io/amplifier-constellation/projects/amplifier-unified/) · [Open the map](docs/ecosystem-map.svg) · [Map guide](https://github.com/microsoft/amplifier-constellation/blob/main/docs/ecosystem-maps.md)
+[Product website](https://microsoft.github.io/amplifier/) · [Ecosystem map](https://microsoft.github.io/amplifier-constellation/projects/amplifier-unified/) · [Open the map](docs/ecosystem-map.svg) · [Map guide](https://github.com/microsoft/amplifier-constellation/blob/main/docs/ecosystem-maps.md)
 
 <details>
 <summary>The five shared building blocks</summary>
