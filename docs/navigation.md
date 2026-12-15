@@ -182,9 +182,16 @@ send a message, change recency, or acknowledge an unread response.
 
 Recent hides agent-created independent roots by default. **Show agent-created**
 reveals them for this client's mounted chat-list instance; reload retains that
-instance's choice. Only the host-retained `collaboration.creatorSessionId` and
-`requestId` together establish this origin. Navigation exposes an `agentCreated`
-boolean, never the creation brief or grant. Missing/legacy evidence and human
+instance's choice. Positive host-retained evidence establishes this origin:
+either `collaboration.creatorSessionId` and `requestId` (`coordination.create`)
+or autonomous Full-access `session.handoff.start` provenance (`handoffProvenance`
+with `mode='full'`, `origin` in `agent`/`system`, and `intent='autonomous'`).
+User-directed handoffs — human-confirmed proposals (`review`), Ask-mode starts
+(`direct`), human UI starts, and Full-mode root starts explicitly marked
+`intent='user_directed'` with an admitted human request — remain visible.
+Pre-upgrade Full-mode agent/system handoff records default to `autonomous` on
+migration. Navigation exposes an `agentCreated` boolean, never the creation
+brief, grant, or raw `handoffProvenance`. Missing/corrupt evidence and human
 fork lineage remain visible; workers and internal sessions retain their existing
 classification and exclusion. All chats, full history and direct access remain
 available regardless of this toggle. Pins stay in Pinned without duplicates.

@@ -21,7 +21,7 @@ consent flag bypasses ordinary runtime or file-permission checks.
 
 In Ask mode, new agent starts require the actual root coordinator, current
 nonterminal transport generation and an explicit user request, not a connected
-client. Full starts can instead come from a current root, qualified native
+client; `system` starts require Full access. Full starts can instead come from a current root, qualified native
 descendant or authenticated
 system with an explicit calling conversation, without a fresh human message.
 Descendants retain their actual principal and assigned inputs;
@@ -153,7 +153,17 @@ replayed. Ordinary runtime capacity and deliberately configured limits still app
 - Independent clients may use the public handoff actions with their authenticated
   client identity; the bundled browser supplies receipts and optional review.
 - This is not a new session store, automatic task continuation, a hidden worker,
-  or a mechanism for changing another chat's permissions.
+  or a mechanism for changing another chat's permissions. Autonomous Full-access
+  starts (`origin` in `agent`/`system`, default `intent="autonomous"`) are still
+  ordinary independent roots, classified as `agentCreated: true` so Recent chats
+  hides them behind **Show agent-created chats** by default. User-directed
+  handoffs (`review`, Ask/`direct`, human UI starts, and Full-mode root starts
+  explicitly marked `intent="user_directed"` while backed by a current admitted
+  human request) stay visible (`agentCreated: false`). The `intent` field affects
+  Recent chats visibility only; it never grants permissions, widens access
+  inheritance, or turns agent input into a human post. Legacy Full-mode
+  agent/system handoffs without a stored `intent` default to `autonomous` on
+  migration.
 
 Qualification and measured limits belong in the additive smoke record, not in
 this behavioral decision. Historical results in

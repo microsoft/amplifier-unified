@@ -16,6 +16,58 @@ def view_path(home, session):
     return store.directory(session.get('runtimeSessionId') or session['id']) / 'unified' / 'view.json'
 
 
+def _provenance_from_directory(db, identity):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_local_rows'").fetchone():
+        return None
+    found = db.execute('SELECT summary FROM history_local_rows WHERE id=?', (identity,)).fetchone()
+    if not found or not isinstance(found[0], str):
+        return None
+    try:
+        decoded = json.loads(found[0])
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    saved = decoded.get('handoffProvenance')
+    from .session_navigation import valid_handoff_provenance
+    return saved if valid_handoff_provenance(saved) else None
+
+
+def _provenance_from_handoff(db, identity, handoff):
+    from .session_navigation import valid_token
+    if not isinstance(handoff, dict) or not all(valid_token(handoff.get(k)) for k in ('sessionId', 'requestId', 'createCommandId')):
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='new_chat_handoffs'").fetchone():
+        return None
+    record = db.execute("SELECT id, source, value FROM new_chat_handoffs WHERE id=?", (handoff['requestId'],)).fetchone()
+    if not record:
+        return None
+    try:
+        row = json.loads(record[2])
+    except (TypeError, ValueError):
+        return None
+    if (not isinstance(row, dict) or record[0] != row.get('requestId') or record[1] != row.get('sourceSessionId')
+            or row.get('sourceSessionId') != handoff['sessionId'] or row.get('targetSessionId') != identity
+            or identity == handoff['sessionId'] or row.get('creation') == 'not_started'
+            or row.get('createCommandId') != handoff['createCommandId'] or row.get('mode') != 'full'):
+        return None
+    from .new_chat_handoffs import NewChatHandoffs
+    return NewChatHandoffs.provenance(row)
+
+
+def _backfill_handoff_provenance(session, db):
+    """Populate missing handoffProvenance for pre-upgrade roots without mutating blobs."""
+    from .session_navigation import valid_handoff_provenance
+    if not isinstance(session, dict) or not db or valid_handoff_provenance(session.get('handoffProvenance')):
+        return
+    identity = session.get('id')
+    if not isinstance(identity, str) or not identity:
+        return
+    provenance = _provenance_from_directory(db, identity) or _provenance_from_handoff(db, identity, session.get('handoffOrigin'))
+    if provenance is not None:
+        session['handoffProvenance'] = provenance
+
+
 def hydrate(home, state, db, *, file_reader=None):
     from .cold_display import ColdRecord, MARKER
     canvas = state.get('canvas', {})
@@ -31,9 +83,11 @@ def hydrate(home, state, db, *, file_reader=None):
             session.update(workers=[], approvals=[], status='idle', historyLoaded=False, historyLoading=False)
             if 'messages' not in session.get(MARKER, {}):
                 session['messages'] = []
+            _backfill_handoff_provenance(session, db)
             state['sessions'][index] = ColdRecord(session, db)
             continue
         if not session.get('$view'):
+            _backfill_handoff_provenance(session, db)
             state['sessions'][index] = ColdRecord(session, db)
             continue
         path = view_path(home, session)
@@ -50,6 +104,7 @@ def hydrate(home, state, db, *, file_reader=None):
             # Reconcile older UI copies with the current display policy on open,
             # even when the canonical transcript has not changed since restart.
             value['historyLoaded'] = False
+        _backfill_handoff_provenance(value, db)
         state['sessions'][index] = ColdRecord(value, db)
     state['runtimeControl'] = {identity: ColdRecord(value, db)
                                for identity, value in state.get('runtimeControl', {}).items()}
@@ -301,6 +356,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 or bool(session.get('messageAnnotations')) or bool(session.get('messageQuotes'))
                 or '_reportedPlan' in session
                 or session.get('recentActivityAt', 0) > baseline
+                or bool(session.get('handoffProvenance'))
                 or bool(dict.get(session, MARKER)))
             if customized:
                 # Keep an explicit Stop revision in this saved reference only;

@@ -833,3 +833,65 @@ def test_pin_changes_do_not_change_recent_membership_order_or_cached_ties(sort):
         for section in ['recent', 'shortcuts']:
             assert ids(projections.chats(state, section=section)) == expected
             assert ids(chat_navigation.snapshot(state, section=section)) == expected
+
+
+def test_autonomous_handoff_provenance_classification_and_malformed_shapes():
+    from amplifier_web.session_navigation import is_agent_created
+
+    def prov(**overrides):
+        return {'sessionId': 'source', 'requestId': 'req', 'createCommandId': 'cmd',
+                'mode': 'full', 'origin': 'agent', 'intent': 'autonomous', **overrides}
+
+    state = state_fixture()
+    state['view']['navChatScope'] = 'all'
+    state['sessions'] = [
+        chat('human', recent=20),
+        chat('full-auto-agent', recent=19, handoffProvenance=prov()),
+        chat('full-auto-system', recent=18, handoffProvenance=prov(origin='system')),
+        chat('full-user-directed', recent=17, handoffProvenance=prov(intent='user_directed')),
+        chat('full-ui', recent=16, handoffProvenance=prov(origin='ui', intent='user_directed')),
+        chat('ask-direct', recent=15, handoffProvenance=prov(mode='direct', intent='user_directed')),
+        chat('confirmed-review', recent=14, handoffProvenance=prov(mode='review', origin='ui', intent='user_directed')),
+        chat('worker-auto', recent=99, sessionKind='worker', handoffProvenance=prov()),
+        chat('internal-auto', recent=99, sessionKind='internal', handoffProvenance=prov()),
+    ]
+    recent = chat_navigation.snapshot(state, section='recent')
+    assert ids(recent) == ['human', 'full-user-directed', 'full-ui', 'ask-direct', 'confirmed-review']
+    assert recent['scope']['showAgentCreated'] is False
+    for section in ('shortcuts', 'search'):
+        assert ids(chat_navigation.snapshot(state, section=section)) == ids(recent)
+    all_chats = chat_navigation.snapshot(state)
+    by_id = {row['id']: row for row in all_chats['items']}
+    assert by_id['full-auto-agent']['agentCreated'] is True
+    assert by_id['full-auto-system']['agentCreated'] is True
+    assert by_id['full-user-directed']['agentCreated'] is False
+    assert by_id['full-ui']['agentCreated'] is False
+    assert by_id['ask-direct']['agentCreated'] is False
+    assert by_id['confirmed-review']['agentCreated'] is False
+    assert all('handoffProvenance' not in row and 'handoffOrigin' not in row for row in all_chats['items'])
+    state['selectedSessionId'] = 'full-auto-agent'
+    assert 'full-auto-agent' in ids(chat_navigation.snapshot(state, section='recent'))
+    state['pinnedSessionIds'] = ['full-auto-system']
+    assert ids(chat_navigation.snapshot(state, section='pinned')) == ['full-auto-system']
+    state['selectedSessionId'] = None
+    state['view']['navShowAgentCreated'] = True
+    assert ids(chat_navigation.snapshot(state, section='recent')) == [
+        'human', 'full-auto-agent', 'full-auto-system', 'full-user-directed',
+        'full-ui', 'ask-direct', 'confirmed-review']
+    for bad in (
+        None, {}, 'full', ['agent'],
+        prov(origin=['agent']),
+        prov(intent={'a': 1}),
+        prov(mode=['full']),
+        prov(requestId='   '),
+        prov(createCommandId=''),
+        prov(sessionId=None),
+        prov(mode='unknown'),
+        prov(origin='external'),
+        prov(intent='other'),
+    ):
+        assert is_agent_created(chat('bad', handoffProvenance=bad)) is False
+    assert is_agent_created(chat('w', sessionKind='worker', handoffProvenance=prov())) is False
+    assert is_agent_created(chat('i', sessionKind='internal', handoffProvenance=prov())) is False
+    # Existing collaboration classification keeps unconstrained identifier lengths
+    assert is_agent_created(chat('long-comm', collaboration={'creatorSessionId': 'c', 'requestId': 'r' * 250})) is True

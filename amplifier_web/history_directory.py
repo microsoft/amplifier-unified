@@ -37,7 +37,7 @@ FIELDS = {
     'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
     'historyReadOnlyReason', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
     'preparation', 'pendingConfiguration', 'ownership', 'completion', 'manualUnread', 'unreadCompletion',
-    'error', 'errorAt', 'approvals', 'questions', 'collaboration', 'coordinationReference',
+    'error', 'errorAt', 'approvals', 'questions', 'collaboration', 'handoffProvenance', 'coordinationReference',
     '_catalogId', '_catalogRecentAt', '_deleting', '_navigationInput', '_navigationWaiting', '_navigationEndedGeneration',
 }
 PUBLIC_ID_BATCH = 128
@@ -87,6 +87,103 @@ def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS history_navigation_tasks(id TEXT PRIMARY KEY,value TEXT NOT NULL)')
     from .navigation_waiting import refresh_directory
     refresh_directory(db)
+    refresh_handoff_provenance(db)
+
+
+def _collect_full_handoff_provenance(db):
+    """Page through Full handoff records; reject corrupt, contradictory or ambiguous target mappings."""
+    from .new_chat_handoffs import NewChatHandoffs
+    candidates = {}
+    after = ''
+    while True:
+        rows = db.execute(
+            'SELECT id, source, value FROM new_chat_handoffs WHERE id>? ORDER BY id LIMIT 128',
+            (after,)).fetchall()
+        if not rows:
+            break
+        for identity, source, raw in rows:
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            target_id = record.get('targetSessionId')
+            if not isinstance(target_id, str) or not target_id.strip():
+                continue
+            if record.get('mode') != 'full':
+                candidates[target_id] = None
+                continue
+            valid = (
+                identity == record.get('requestId')
+                and source == record.get('sourceSessionId')
+                and target_id != source
+                and record.get('creation') != 'not_started'
+            )
+            provenance = NewChatHandoffs.provenance(record) if valid else None
+            if target_id in candidates or provenance is None:
+                candidates[target_id] = None  # Ambiguous or contradictory; never guess.
+            elif db.execute('SELECT 1 FROM history_local_rows WHERE id=?', (target_id,)).fetchone():
+                candidates[target_id] = provenance
+        after = rows[-1][0]
+    return {target_id: prov for target_id, prov in candidates.items() if prov is not None}
+
+
+def _apply_handoff_provenance(db, target_id, provenance):
+    from .session_navigation import is_agent_created, valid_handoff_provenance
+    from .history_directory_observations import parts as observation_parts
+    row = db.execute(
+        'SELECT session_kind, base_activity_kind, base_activity_label, summary '
+        'FROM history_local_rows WHERE id=?', (target_id,)).fetchone()
+    if not row:
+        return False
+    session_kind, base_kind, base_label, raw_summary = row
+    try:
+        decoded = json.loads(raw_summary) if isinstance(raw_summary, str) else {}
+    except ValueError:
+        return False
+    if not isinstance(decoded, dict) or valid_handoff_provenance(decoded.get('handoffProvenance')):
+        return False
+    decoded['handoffProvenance'] = provenance
+    decoded.setdefault('id', target_id)
+    decoded.setdefault('sessionKind', session_kind)
+    agent_flag = int(is_agent_created(decoded))
+    db.execute(
+        "UPDATE history_local_rows SET agent_created=?, "
+        "summary=json_set(summary,'$.handoffProvenance',json(?)) WHERE id=?",
+        (agent_flag, json.dumps(provenance, separators=(',', ':'), ensure_ascii=False), target_id))
+    fact = {'kind': base_kind or 'idle', 'label': base_label or 'Idle'}
+    if decoded.get('_navigationWaiting'):
+        fact['waiting'] = decoded['_navigationWaiting']
+    current = observation_parts(decoded, activity_fact=fact)
+    db.execute(
+        'INSERT OR REPLACE INTO history_observation_rows '
+        '(id,sessions,attention,activity,navigation,workspace,root_navigation) VALUES(?,?,?,?,?,?,?)',
+        (target_id, *current))
+    return True
+
+
+def refresh_handoff_provenance(db):
+    """One-time atomic migration backfilling handoffProvenance and agent_created for legacy Full handoffs."""
+    db.execute('CREATE TABLE IF NOT EXISTS navigation_fact_versions(version INTEGER PRIMARY KEY)')
+    if db.execute('SELECT 1 FROM navigation_fact_versions WHERE version=4').fetchone():
+        return
+    db.execute('SAVEPOINT handoff_provenance_refresh')
+    try:
+        changed = False
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='new_chat_handoffs'").fetchone():
+            for target_id, provenance in _collect_full_handoff_provenance(db).items():
+                changed |= _apply_handoff_provenance(db, target_id, provenance)
+        if changed:
+            db.execute('UPDATE history_directory_layout SET revision=revision+1 WHERE version=1')
+            db.execute("UPDATE history_observation_revisions SET revision=revision+1 "
+                       "WHERE collection IN ('sessions','attention','navigation','root_navigation')")
+        db.execute('INSERT INTO navigation_fact_versions VALUES(4)')
+        db.execute('RELEASE handoff_provenance_refresh')
+    except BaseException:
+        db.execute('ROLLBACK TO handoff_provenance_refresh')
+        db.execute('RELEASE handoff_provenance_refresh')
+        raise
 
 
 def ready(db):
