@@ -227,13 +227,25 @@ def test_selected_mac_floor_is_required_before_acquisition(tmp_path, monkeypatch
     assert json.loads(args.preparation_receipt.read_bytes())['macosDeploymentTarget'] == '26.0'
 
 
+@pytest.mark.parametrize('pinned_url,canonical_url', [
+    (
+        'https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz',
+        'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz',
+    ),
+    (
+        'https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz',
+        'https://www.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz',
+    ),
+])
 @pytest.mark.parametrize('refused', [False, True])
-def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(tmp_path, monkeypatch, refused):
+def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(
+    tmp_path, monkeypatch, pinned_url, canonical_url, refused
+):
     import package_consumer_host
     import ssl
     selection, cache, sources, source, archive = source_fixture(tmp_path)
     row = selection['sources'][0]
-    row['url'] = 'https://ftpmirror.gnu.org/xorriso/xorriso-1.5.8.pl02.tar.gz'
+    row['url'] = pinned_url
     original = json.loads(json.dumps(selection))
     payload = archive.read_bytes()
     archive.unlink()
@@ -243,7 +255,7 @@ def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(tmp_path, 
 
     def open_url(request, **kwargs):
         calls.append((request.full_url, kwargs))
-        assert request.full_url == 'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz'
+        assert request.full_url == canonical_url
         assert kwargs == {'timeout': 120}  # Keep urllib's verifying TLS default.
         if refused:
             raise ssl.SSLCertVerificationError('fixture: certificate refused')
@@ -262,7 +274,7 @@ def test_pinned_gnu_archive_uses_canonical_https_without_tls_fallback(tmp_path, 
     assert len(calls) == 1 and selection == original
     assert record['acquisitionSources'] == [{
         'source': row['name'], 'url': row['url'],
-        'downloadUrl': 'https://ftp.gnu.org/gnu/xorriso/xorriso-1.5.8.pl02.tar.gz',
+        'downloadUrl': canonical_url,
         'sha256': row['sha256'], 'size': row['size']}]
 
 
