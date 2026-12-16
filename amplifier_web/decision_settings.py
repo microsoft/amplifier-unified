@@ -53,8 +53,9 @@ def _backends(row):
 def describe(settings, providers=None):
     definitions = catalogs()
     from .decision_namespace import logical_rows
+    from .host.config import disabled_providers
     providers = logical_rows(settings)
-    disabled = settings.get('configurator', {}).get('disabled', {}).get('providers', [])
+    disabled = disabled_providers(settings)
     available, backends = [], {}
     for row in providers:
         identity = row_id(row)

@@ -418,5 +418,58 @@ class NativeHomeBoundaryTests(unittest.TestCase):
                         (before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode))
                     self.assertEqual([path.name for path in (unrelated / "config").iterdir()], ["server.yaml"])
 
+    def test_null_yaml_configurator_and_overrides_do_not_crash_provider_loading(self):
+        from amplifier_web import decision_settings, naming_backfill
+        from amplifier_web.host.config import (
+            disabled_providers,
+            provider_dropped,
+            provider_mount_sources,
+            set_disabled_providers,
+        )
+        from amplifier_web.setup import SetupManager
+
+        yaml_cases = [
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n    providers:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\noverrides:\nsources:\nbundle:\n",
+        ]
+        for raw_yaml in yaml_cases:
+            with self.subTest(raw_yaml=raw_yaml):
+                settings = yaml.safe_load(raw_yaml)
+                self.assertEqual(disabled_providers(settings), [])
+                config = HostConfig(Path("/app"), Path("/workspace"), settings, Path("/registry"))
+                configured = config.configured_connections
+                saved = config.saved_connections
+                self.assertEqual(len(configured), 1)
+                self.assertEqual(configured[0]["id"], "primary")
+                self.assertTrue(configured[0]["enabled"])
+                self.assertEqual(len(saved), 1)
+                self.assertFalse(provider_dropped(configured[0], settings))
+                self.assertIn("primary", provider_mount_sources(configured, settings))
+                self.assertEqual(config.active_bundle, "work")
+                self.assertEqual(config.bundle_sources, {})
+                self.assertIsInstance(config.module_sources, dict)
+                self.assertIn("work", config.registrations)
+                self.assertIsInstance(decision_settings.describe(settings), dict)
+                fake_setup = SimpleNamespace(config=lambda _ws: config)
+                self.assertEqual(naming_backfill.default_provider(fake_setup, "/workspace"), ("primary", "gpt-5"))
+
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    shared = root / "shared"
+                    shared.mkdir()
+                    (shared / "settings.yaml").write_text(raw_yaml, encoding="utf-8")
+                    home = root / "home"
+                    home.mkdir()
+                    ws = root / "ws"
+                    ws.mkdir()
+                    manager = SetupManager(home, shared_home=shared)
+                    rows = manager.provider_rows(str(ws), ordinary_only=True)
+                    self.assertEqual(len(rows), 1)
+                    self.assertTrue(rows[0]["enabled"])
+                    # Saving/mutating through SetupManager repairs null configurator/disabled sections cleanly.
+                    set_disabled_providers(settings, {"legacy"})
+                    self.assertEqual(disabled_providers(settings), ["legacy"])
+
 
 if __name__=='__main__':unittest.main()

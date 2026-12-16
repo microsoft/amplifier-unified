@@ -1707,17 +1707,39 @@ class UpdateManager:
                 if self.service.closed and isinstance(error, RuntimeHostClosingError):
                     return  # Normal shutdown closed admission before async cleanup.
                 from .update_diagnostics import exception_facts, failure_guidance
-                last=self.diagnostics.state.get('latest',{})
-                if last.get('status') not in {'failed','interrupted'} or last.get('id')==previous_event:
-                    self.diagnostics.record('background-update','failed',**exception_facts(error))
-                phase=self.diagnostics.state['latest']['phase']
-                await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
-                if self.diagnostics.state['latest'].get('kind') == 'application':
-                    self._storage_policy_due = True
+                try:
+                    last=self.diagnostics.state.get('latest',{})
+                    if last.get('status') not in {'failed','interrupted'} or last.get('id')==previous_event:
+                        self.diagnostics.record('background-update','failed',**exception_facts(error))
+                    latest = self.diagnostics.state.get('latest', {})
+                    if latest.get('kind') == 'application':
+                        self._storage_policy_due = True
+                    phase = latest.get('phase') or 'background-update'
+                    await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
+                except (asyncio.CancelledError, AssertionError):
+                    raise
+                except Exception as report_error:
+                    if self.service.closed and isinstance(report_error, RuntimeHostClosingError):
+                        return
+                    LOG.warning(
+                        'Failed to report background update failure (%s); keeping updater loop alive.',
+                        type(report_error).__name__,
+                    )
             if self.service.closed:
                 return
             from .windows_launcher_follow import consider
-            await consider(self)  # After the except: a failing tick must not starve an open launcher request.
+            try:
+                await consider(self)  # After the except: a failing tick must not starve an open launcher request.
+            except (asyncio.CancelledError, AssertionError):
+                raise
+            except Exception as follow_error:
+                from .runtime import RuntimeHostClosingError
+                if self.service.closed and isinstance(follow_error, RuntimeHostClosingError):
+                    return
+                LOG.warning(
+                    'Launcher follow pass failed (%s); keeping updater loop alive.',
+                    type(follow_error).__name__,
+                )
             # A new host has no proof of the installed components until a pass
             # reads it (tick), and a hold (awaiting_restart) keeps a pass from
             # that read. The hold can end above, for example when a launcher

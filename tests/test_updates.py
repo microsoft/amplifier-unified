@@ -121,6 +121,60 @@ async def test_update_loop_still_records_errors_other_than_shutdown_refusal(app,
     assert app.state['updates']['error']
 
 
+async def test_update_loop_survives_publish_error_in_failure_handler_and_consider_error(app, monkeypatch):
+    from amplifier_web import windows_launcher_follow
+    manager = app.update_manager
+    events, waits = [], []
+    tick_count = 0
+    publish_failed = False
+    consider_failed = False
+
+    async def wait(delay):
+        waits.append(delay)
+        if tick_count >= 3:
+            manager.closed = True
+
+    async def tick():
+        nonlocal tick_count
+        tick_count += 1
+        events.append(f'tick-{tick_count}')
+        if tick_count == 1:
+            raise AppError('This chat is being deleted. No new work was started.', 409)
+
+    original_publish = manager.publish
+    async def flaky_publish(**values):
+        nonlocal publish_failed
+        if not publish_failed:
+            publish_failed = True
+            events.append('publish-error')
+            raise AppError('This chat is being deleted. No new work was started.', 409)
+        return await original_publish(**values)
+
+    async def flaky_consider(owner):
+        nonlocal consider_failed
+        assert owner is manager
+        if not consider_failed and tick_count == 2:
+            consider_failed = True
+            events.append('consider-error')
+            raise RuntimeError('transient launcher follow error')
+        events.append(f'consider-{tick_count}')
+
+    monkeypatch.setattr(manager, 'wait_for_work', wait)
+    monkeypatch.setattr(manager, 'tick', tick)
+    monkeypatch.setattr(manager, 'publish', flaky_publish)
+    monkeypatch.setattr(windows_launcher_follow, 'consider', flaky_consider)
+
+    await manager.loop()
+
+    assert events == [
+        'tick-1', 'publish-error', 'consider-1',
+        'tick-2', 'consider-error',
+        'tick-3', 'consider-3',
+    ]
+    assert manager.diagnostics.state['lastFailure']['phase'] == 'background-update'
+    assert manager.diagnostics.state['lastFailure']['status'] == 'failed'
+
+
 def git(path,*args):
     return subprocess.check_output(['git',*args],cwd=path,text=True,stderr=subprocess.DEVNULL).strip()
 

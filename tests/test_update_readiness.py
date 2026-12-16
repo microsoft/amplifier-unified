@@ -218,6 +218,44 @@ async def test_same_version_settlement_requires_exact_stable_installation(tmp_pa
         await service.close()
 
 
+async def test_restart_ack_preserves_newer_application_offer_without_waiting_flag(tmp_path, monkeypatch):
+    """Activating an older staged release must not mark a newer observed offer as current."""
+    service, manager = make_manager(
+        tmp_path,
+        monkeypatch,
+        state={
+            'phase': 'activating',
+            'pendingRestart': deepcopy(TARGET),
+            'application': {
+                'id': 'application',
+                'status': 'update',
+                'current': '0.0.1',
+                'latest': 'v9999.0.0',
+                'revision': 'f' * 40,
+                'detail': 'An update is available.',
+            },
+            'items': [{
+                'id': 'application',
+                'status': 'update',
+                'current': '0.0.1',
+                'latest': 'v9999.0.0',
+                'revision': 'f' * 40,
+            }],
+        },
+    )
+    try:
+        assert await manager.confirm_readiness(health(manager), expected=TARGET) is True
+        state = service.state['updates']
+        assert state['applicationResult']['phase'] == 'restart-ack'
+        assert state['application']['current'] == __version__
+        assert state['application']['status'] == 'update'
+        assert state['appAvailable'] is True
+        assert state['available'] == 1
+        assert state['sequence']['nextStage'] == 'application'
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize('auto_install, install, can_install', [
     (False, False, True), (True, False, True), (False, True, True),
     (True, True, True), (True, False, False), (False, True, False),

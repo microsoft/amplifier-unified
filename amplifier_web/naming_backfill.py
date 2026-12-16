@@ -24,8 +24,9 @@ def _hook():
 
 def default_provider(setup, workspace):
     """The enabled provider Foundation would select first (lowest priority)."""
+    from .host.config import disabled_providers
     config = setup.config(workspace)
-    disabled = set(config.settings.get('configurator', {}).get('disabled', {}).get('providers', []))
+    disabled = set(disabled_providers(config.settings))
     rows = []
     for row in config.providers:
         identity = row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-')
