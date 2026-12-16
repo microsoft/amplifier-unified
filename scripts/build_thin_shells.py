@@ -178,7 +178,8 @@ def verify_windows_native_stage(installer_exe: Path, *, target: str, desktop: di
     """Execute the thin Inno Setup with /NATIVESTAGE and verify extracted desktop files."""
     from amplifier_web import windows_consumer_desktop as desktop_mod
 
-    with tempfile.TemporaryDirectory(prefix="thin-shell-stage-") as temp_root:
+    stage_parent = Path(installer_exe).resolve().parent.parent
+    with tempfile.TemporaryDirectory(prefix="thin-shell-stage-", dir=stage_parent) as temp_root:
         stage_dir = Path(temp_root) / "stage"
         stage_dir.mkdir()
         command = [
@@ -229,7 +230,7 @@ def build_ubuntu_thin(
     arch = ubuntu_pkg.ARCHITECTURES[target]
     deb_output = output_dir / f"amplifier_{shell_version}_{arch}.deb"
 
-    with tempfile.TemporaryDirectory(prefix="thin-ubuntu-work-") as temp_root:
+    with tempfile.TemporaryDirectory(prefix="thin-ubuntu-work-", dir=output_dir.parent) as temp_root:
         work = Path(temp_root)
         boot_path = work / "amplifier-unified-bootstrap.pyz"
         boot_meta = bootstrap_pkg.build(boot_path, version=shell_version, source=unified_source)
@@ -313,7 +314,7 @@ def build_windows_thin(
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="thin-windows-work-") as temp_root:
+    with tempfile.TemporaryDirectory(prefix="thin-windows-work-", dir=output_dir.parent) as temp_root:
         work = Path(temp_root)
         boot_path = work / "amplifier-unified-bootstrap.pyz"
         boot_meta = bootstrap_pkg.build(boot_path, version=shell_version, source=unified_source)
