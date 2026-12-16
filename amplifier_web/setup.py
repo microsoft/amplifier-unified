@@ -673,7 +673,7 @@ class SetupManager:
         merged = {}
         for name in self._scopes_through(scope):
             merged = merge_settings(merged, self.store.read(workspace, name))
-        rows = sorted(logical_rows(merged), key=lambda row: row.get('config', {}).get('priority', 100))
+        rows = sorted(logical_rows(merged), key=lambda row: (row.get('config') if isinstance(row.get('config'), dict) else {}).get('priority', 100))
         disabled = set(disabled_providers(merged))
         return merged, rows, disabled
 
@@ -745,10 +745,13 @@ class SetupManager:
         from .decision_namespace import connections, key
         for name in reversed(broader):
             data = self.store.read(workspace, name)
-            override_label = data.get('overrides', {}).get(identity, {}).get('label')
+            overrides = data.get('overrides') if isinstance(data.get('overrides'), dict) else {}
+            entry = overrides.get(identity) if isinstance(overrides.get(identity), dict) else {}
+            override_label = entry.get('label')
             if isinstance(override_label, str):
                 return override_label or None
-            for row in data.get('config', {}).get('providers', []):
+            config_block = data.get('config') if isinstance(data.get('config'), dict) else {}
+            for row in (config_block.get('providers') or []):
                 if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-')) == identity:
                     if 'label' in row:
                         return row['label'] or None
@@ -957,7 +960,9 @@ class SetupManager:
                         row['label']=''
                 elif existing:
                     source_id = previous_id if renaming else identity
-                    effective_label = scoped_settings.get('overrides', {}).get(source_id, {}).get('label')
+                    scoped_overrides = scoped_settings.get('overrides') if isinstance(scoped_settings.get('overrides'), dict) else {}
+                    scoped_entry = scoped_overrides.get(source_id) if isinstance(scoped_overrides.get(source_id), dict) else {}
+                    effective_label = scoped_entry.get('label')
                     if effective_label is None:
                         effective_label = existing.get('label') if 'label' in existing else existing.get('name')
                     if effective_label:
@@ -1321,18 +1326,25 @@ class SetupManager:
                         row['label']=''
                     else:
                         row.pop('label',None)
-                    override=settings.get('overrides',{}).get(identity)
+                    overrides=settings.get('overrides') if isinstance(settings.get('overrides'),dict) else {}
+                    override=overrides.get(identity)
                     if isinstance(override,dict):
                         override.pop('label',None)
                         if not override:
-                            settings['overrides'].pop(identity,None)
+                            overrides.pop(identity,None)
                 else:
                     # Inherited connection: store the scoped display-name override
                     # under overrides instead of appending a credential-less stub
                     # row to config.providers (which would resurrect as a ghost if
                     # the owning broader scope removes the connection).
-                    overrides=settings.setdefault('overrides',{})
-                    override=overrides.setdefault(identity,{})
+                    overrides=settings.get('overrides')
+                    if not isinstance(overrides,dict):
+                        overrides={}
+                        settings['overrides']=overrides
+                    override=overrides.get(identity)
+                    if not isinstance(override,dict):
+                        override={}
+                        overrides[identity]=override
                     if label:
                         override['label']=label
                     elif broader_label:

@@ -218,8 +218,16 @@ async def test_same_version_settlement_requires_exact_stable_installation(tmp_pa
         await service.close()
 
 
-async def test_restart_ack_preserves_newer_application_offer_without_waiting_flag(tmp_path, monkeypatch):
-    """Activating an older staged release must not mark a newer observed offer as current."""
+@pytest.mark.parametrize('latest_value, expected_status, expected_next', [
+    ('v9999.0.0', 'update', 'application'),
+    (f'v{__version__}', 'current', 'included'),
+    ('v0.0.1', 'current', 'included'),
+    ('not-a-version', 'current', 'included'),
+    (123, 'current', 'included'),
+])
+async def test_restart_ack_preserves_only_strictly_newer_application_offer(
+        tmp_path, monkeypatch, latest_value, expected_status, expected_next):
+    """Activating an older staged release preserves strictly newer offers without breaking equal/older/malformed rows."""
     service, manager = make_manager(
         tmp_path,
         monkeypatch,
@@ -230,7 +238,7 @@ async def test_restart_ack_preserves_newer_application_offer_without_waiting_fla
                 'id': 'application',
                 'status': 'update',
                 'current': '0.0.1',
-                'latest': 'v9999.0.0',
+                'latest': latest_value,
                 'revision': 'f' * 40,
                 'detail': 'An update is available.',
             },
@@ -238,7 +246,7 @@ async def test_restart_ack_preserves_newer_application_offer_without_waiting_fla
                 'id': 'application',
                 'status': 'update',
                 'current': '0.0.1',
-                'latest': 'v9999.0.0',
+                'latest': latest_value,
                 'revision': 'f' * 40,
             }],
         },
@@ -248,10 +256,10 @@ async def test_restart_ack_preserves_newer_application_offer_without_waiting_fla
         state = service.state['updates']
         assert state['applicationResult']['phase'] == 'restart-ack'
         assert state['application']['current'] == __version__
-        assert state['application']['status'] == 'update'
-        assert state['appAvailable'] is True
-        assert state['available'] == 1
-        assert state['sequence']['nextStage'] == 'application'
+        assert state['application']['status'] == expected_status
+        assert state['appAvailable'] is (expected_status == 'update')
+        assert state['available'] == (1 if expected_status == 'update' else 0)
+        assert state['sequence']['nextStage'] == expected_next
     finally:
         await service.close()
 

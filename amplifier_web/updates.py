@@ -1651,7 +1651,9 @@ class UpdateManager:
             # Retiring a fence is not permission to install stale inventory.
             # Fresh discovery still obeys the ordinary install/admission policy.
             await self.check(fresh=True, automatic=True)
-        elif sequence.get('nextStage') and state.get('phase') not in {'error','interrupted'}:
+        elif (sequence.get('nextStage') and state.get('phase') not in {'error','interrupted'}
+              and not (sequence['nextStage'] == 'application' and isinstance(state.get('checkRetry'), dict)
+                       and time.time() < state['checkRetry'].get('after', 0))):
             # App-first checking deliberately skips component discovery. After
             # the new app starts, refresh those refs rather than inheriting a
             # cached result from before its required components were published.
@@ -1711,10 +1713,18 @@ class UpdateManager:
                     last=self.diagnostics.state.get('latest',{})
                     if last.get('status') not in {'failed','interrupted'} or last.get('id')==previous_event:
                         self.diagnostics.record('background-update','failed',**exception_facts(error))
-                    latest = self.diagnostics.state.get('latest', {})
-                    if latest.get('kind') == 'application':
-                        self._storage_policy_due = True
-                    phase = latest.get('phase') or 'background-update'
+                except (asyncio.CancelledError, AssertionError):
+                    raise
+                except Exception as record_error:
+                    LOG.warning(
+                        'Failed to record background update diagnostic (%s); continuing error publication.',
+                        type(record_error).__name__,
+                    )
+                latest = self.diagnostics.state.get('latest', {})
+                if latest.get('kind') == 'application':
+                    self._storage_policy_due = True
+                phase = latest.get('phase') or 'background-update'
+                try:
                     await self.publish(phase='activating' if self.service.state['updates'].get('pendingRestart') else 'error',error=failure_guidance(self.diagnostics.state.get('lastFailure', {})) or 'Background update failed during '+phase.replace('-',' ')+'. Review its diagnostic receipt; no work was replayed.')
                 except (asyncio.CancelledError, AssertionError):
                     raise
@@ -1722,7 +1732,7 @@ class UpdateManager:
                     if self.service.closed and isinstance(report_error, RuntimeHostClosingError):
                         return
                     LOG.warning(
-                        'Failed to report background update failure (%s); keeping updater loop alive.',
+                        'Failed to publish background update failure (%s); keeping updater loop alive.',
                         type(report_error).__name__,
                     )
             if self.service.closed:

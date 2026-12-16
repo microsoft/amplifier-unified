@@ -451,16 +451,10 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 phase = 'restart-ack'
             application = state.get('application', {})
             from .app_updates import version_tuple
-            latest_version = version_tuple(application.get('latest'))
+            raw_latest = application.get('latest')
+            latest_version = version_tuple(raw_latest) if isinstance(raw_latest, str) else None
             running_version = version_tuple(identity['version'])
-            newer_offer = bool(
-                latest_version and running_version and (
-                    latest_version > running_version
-                    or (latest_version == running_version
-                        and application.get('revision') and identity.get('revision')
-                        and application['revision'] != identity['revision'])
-                )
-            )
+            newer_offer = bool(latest_version and running_version and latest_version > running_version)
             # Settling the running release only completes the prerequisite of
             # a newer offer. Let the ordinary sequence check that offer again;
             # this acknowledgment cannot declare the newer release installed.

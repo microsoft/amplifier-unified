@@ -121,17 +121,16 @@ async def test_update_loop_still_records_errors_other_than_shutdown_refusal(app,
     assert app.state['updates']['error']
 
 
-async def test_update_loop_survives_publish_error_in_failure_handler_and_consider_error(app, monkeypatch):
+async def test_update_loop_survives_record_publish_and_consider_errors(app, monkeypatch, caplog):
+    import logging
     from amplifier_web import windows_launcher_follow
     manager = app.update_manager
     events, waits = [], []
     tick_count = 0
-    publish_failed = False
-    consider_failed = False
 
     async def wait(delay):
         waits.append(delay)
-        if tick_count >= 3:
+        if tick_count >= 4:
             manager.closed = True
 
     async def tick():
@@ -140,39 +139,78 @@ async def test_update_loop_survives_publish_error_in_failure_handler_and_conside
         events.append(f'tick-{tick_count}')
         if tick_count == 1:
             raise AppError('This chat is being deleted. No new work was started.', 409)
+        if tick_count == 2:
+            raise RuntimeError('transient diagnostic-write failure case')
 
-    original_publish = manager.publish
-    async def flaky_publish(**values):
-        nonlocal publish_failed
-        if not publish_failed:
-            publish_failed = True
+    original_record = manager.diagnostics.record
+    def flaky_record(*args, **kwargs):
+        if tick_count == 2:
+            events.append('record-error')
+            raise OSError('disk temporarily unavailable')
+        return original_record(*args, **kwargs)
+
+    original_publish_changes = app._publish_changes
+    def flaky_publish_changes(*args, **kwargs):
+        if tick_count == 1:
             events.append('publish-error')
             raise AppError('This chat is being deleted. No new work was started.', 409)
-        return await original_publish(**values)
+        return original_publish_changes(*args, **kwargs)
 
     async def flaky_consider(owner):
-        nonlocal consider_failed
         assert owner is manager
-        if not consider_failed and tick_count == 2:
-            consider_failed = True
+        if tick_count == 3:
             events.append('consider-error')
             raise RuntimeError('transient launcher follow error')
         events.append(f'consider-{tick_count}')
 
     monkeypatch.setattr(manager, 'wait_for_work', wait)
     monkeypatch.setattr(manager, 'tick', tick)
-    monkeypatch.setattr(manager, 'publish', flaky_publish)
+    monkeypatch.setattr(manager.diagnostics, 'record', flaky_record)
+    monkeypatch.setattr(app, '_publish_changes', flaky_publish_changes)
     monkeypatch.setattr(windows_launcher_follow, 'consider', flaky_consider)
 
-    await manager.loop()
+    with caplog.at_level(logging.WARNING, logger='amplifier_web.updates'):
+        await manager.loop()
 
     assert events == [
         'tick-1', 'publish-error', 'consider-1',
-        'tick-2', 'consider-error',
-        'tick-3', 'consider-3',
+        'tick-2', 'record-error', 'consider-2',
+        'tick-3', 'consider-error',
+        'tick-4', 'consider-4',
     ]
+    assert app.state['updates']['phase'] == 'error'
     assert manager.diagnostics.state['lastFailure']['phase'] == 'background-update'
     assert manager.diagnostics.state['lastFailure']['status'] == 'failed'
+    assert 'Failed to publish background update failure (AppError)' in caplog.text
+    assert 'Failed to record background update diagnostic (OSError)' in caplog.text
+    assert 'Launcher follow pass failed (RuntimeError)' in caplog.text
+
+
+async def test_update_loop_next_stage_application_respects_check_retry_backoff(app, monkeypatch):
+    manager = app.update_manager
+    manager._update_health_initial = False
+    manager._storage_last_pass = time.time()
+    app.state['updates']['phase'] = 'installed'
+    app.state['updates']['sequence'] = {
+        'stage': 'application',
+        'nextStage': 'application',
+        'install': False,
+    }
+    app.state['updates']['checkRetry'] = {
+        'at': time.time(),
+        'after': time.time() + 600,
+        'reason': 'unavailable',
+    }
+    checks = []
+    async def fake_check(*args, **kwargs):
+        checks.append((args, kwargs))
+    monkeypatch.setattr(manager, 'check', fake_check)
+    await manager.tick()
+    assert checks == []
+    app.state['updates']['checkRetry']['after'] = time.time() - 1
+    await manager.tick()
+    assert len(checks) == 1
+    assert checks[0][1]['tier'] == 'application'
 
 
 def git(path,*args):

@@ -302,8 +302,8 @@ class Management:
                 scopes.add((workspace, False))
                 continue
             paths = settings_paths(workspace, shared_home=self.settings.shared_home)
+            from .host.config import disabled_providers
             for scope in ('project', 'local'):
-                from .host.config import disabled_providers
                 values = read_yaml(paths[scope]) if scope in paths else {}
                 if ((values.get('config') or {}).get('providers')
                         or disabled_providers(values)

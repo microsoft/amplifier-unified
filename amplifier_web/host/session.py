@@ -467,7 +467,8 @@ def _apply_settings(bundle, config):
                 if routing.get("overrides"):
                     patch["overrides"] = routing["overrides"]
                 hook["config"] = merge(hook.get("config", {}), patch)
-    overrides = settings.get("overrides", {})
+    from .config import _as_dict
+    overrides = _as_dict(settings.get("overrides"))
     unavailable_image_providers = []
     for kind in ("providers", "tools", "hooks"):
         values = []
@@ -475,13 +476,13 @@ def _apply_settings(bundle, config):
             override_id = row.get("id") or row.get("instance_id")
             if kind == "providers" and not override_id:
                 override_id = row["module"].removeprefix("provider-")
-            override = merge(overrides.get(row.get("module"), {}), overrides.get(override_id, {}))
+            override = merge(_as_dict(overrides.get(row.get("module"))), _as_dict(overrides.get(override_id)))
             if provider_dropped(row, settings) if kind == "providers" else override.get("enabled") is False:
                 if kind == "providers":
                     # Removing a connection must not erase its old image intent
                     # and silently authorize another account through routing.
                     # Keep only the migration's image fields, never credentials.
-                    effective_config = merge(row.get("config", {}), override.get("config", {}))
+                    effective_config = merge(_as_dict(row.get("config")), _as_dict(override.get("config")))
                     image = effective_config.get("image_generation")
                     if isinstance(image, dict) and image:
                         unavailable_image_providers.append({
@@ -1603,7 +1604,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                                         copy.deepcopy(coordinator.config.get("agents", {})))
         with startup_timing.phase('manager.settings'):
             if not snapshot:
-                settings = config.settings.get("configurator") or {}
+                from .config import normalize_configurator
+                settings = normalize_configurator(config.settings)
                 if settings:
                     with hook_configuration(coordinator):
                         await configurator.apply_saved_settings(settings)

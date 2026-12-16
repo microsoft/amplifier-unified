@@ -36,13 +36,15 @@ def resource_root():
 
 
 def app_behaviors(settings):
-    bundle = settings.get("bundle", {})
-    metadata = settings.get("web_bundles", {})
-    disabled = set(metadata.get("excluded", []))
-    disabled.update(row.get("uri") for row in metadata.get("entries", [])
-                    if row.get("enabled") is False)
+    bundle = settings.get("bundle") if isinstance(settings.get("bundle"), dict) else {}
+    metadata = settings.get("web_bundles") if isinstance(settings.get("web_bundles"), dict) else {}
+    excluded = metadata.get("excluded")
+    entries = metadata.get("entries")
+    disabled = set(excluded) if isinstance(excluded, list) else set()
+    disabled.update(row.get("uri") for row in (entries if isinstance(entries, list) else ())
+                    if isinstance(row, dict) and row.get("enabled") is False)
     disabled = {default_behavior_uri(uri) or uri for uri in disabled}
-    if "app" in bundle:
+    if "app" in bundle and isinstance(bundle["app"], list):
         behaviors, seen = [], set()
         for uri in bundle["app"]:
             if (isinstance(uri, str) and uri.startswith("git+https://github.com/microsoft/amplifier-bundle-computer-use")
