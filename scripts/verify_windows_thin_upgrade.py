@@ -189,6 +189,42 @@ def _task_state_snapshot(root: Path) -> dict:
         return {"available": False, "stdout": proc.stdout[-500:]}
 
 
+def _launch_installed_host(root: Path) -> dict:
+    """Run the installed host's first ordinary launch so its scheduled task is registered and listening."""
+    host_python = root / "host" / "python" / "python.exe"
+    if not host_python.is_file():
+        return {"ok": False, "error": f"Missing {host_python}"}
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [
+            str(host_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import asyncio, json, sys; from pathlib import Path; "
+                "from amplifier_web import windows_consumer as c; "
+                "res = asyncio.run(c.launch(Path(sys.argv[1]), open_browser=False)); "
+                "print(json.dumps(res, default=str))"
+            ),
+            str(root),
+        ],
+        timeout=5 * 60,
+        capture_output=True,
+        text=True,
+    )
+    out: dict = {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "seconds": round(time.monotonic() - t0, 2),
+    }
+    if proc.stdout.strip():
+        out["stdoutTail"] = proc.stdout.strip()[-1000:]
+    if proc.stderr.strip():
+        out["stderrTail"] = proc.stderr.strip()[-1000:]
+    return out
+
+
 def _collect_temp_failures(root: Path) -> dict[str, str]:
     temp_dir = root / "temp"
     if not temp_dir.is_dir():
@@ -212,6 +248,10 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     root = account.installation_folder()
     install_receipt = root / "consumer-install.json"
     account.need(install_receipt.is_file(), f"Missing {install_receipt} after prior install")
+    launch_res = _launch_installed_host(root)
+    report["priorLaunch"] = launch_res
+    account.need(launch_res["ok"], f"Prior host first launch failed: {launch_res}")
+
     before = json.loads(install_receipt.read_text(encoding="utf-8"))
     report["beforeInstall"] = {
         "version": before.get("version"),
