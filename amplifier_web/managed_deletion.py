@@ -1348,6 +1348,153 @@ def recover(home, db, state):
         db.commit()
 
 
+def _git_repo_risk(repo_path, *, deadline=None):
+    """Inspect a single Git repository strictly read-only without honoring
+    repo-local hooks/fsmonitor/filters or taking optional index locks."""
+    import subprocess
+    env = {
+        **os.environ,
+        'GIT_OPTIONAL_LOCKS': '0',
+        'GIT_TERMINAL_PROMPT': '0',
+    }
+    safe_flags = (
+        '--no-optional-locks',
+        '-c', 'core.fsmonitor=false',
+        '-c', 'core.hooksPath=/dev/null',
+        '-c', 'core.sshCommand=false',
+        '-c', 'diff.external=',
+        '-c', 'filter.lfs.smudge=',
+        '-c', 'filter.lfs.clean=',
+    )
+
+    def _run(*cmd):
+        remaining = 2.0 if deadline is None else max(0.2, min(2.0, deadline - time.monotonic()))
+        if deadline is not None and time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        return subprocess.run(
+            ['git', *safe_flags, '-C', str(repo_path), *cmd],
+            capture_output=True, text=True, timeout=remaining, check=False, env=env,
+        )
+
+    try:
+        status = _run('status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=all')
+        if status.returncode != 0:
+            return {'path': str(repo_path), 'status': 'unknown', 'error': 'git status failed'}
+        lines = [line for line in status.stdout.splitlines() if line.strip()]
+        untracked = sum(1 for line in lines if line.startswith('?? '))
+        dirty = bool(lines)
+        branch_proc = _run('rev-parse', '--abbrev-ref', 'HEAD')
+        branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ''
+        upstream_proc = _run('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
+        has_upstream = upstream_proc.returncode == 0 and bool(upstream_proc.stdout.strip())
+        unpushed = 0
+        if has_upstream:
+            ahead = _run('rev-list', '--count', '@{u}..HEAD')
+            if ahead.returncode == 0 and ahead.stdout.strip().isdigit():
+                unpushed = int(ahead.stdout.strip())
+        else:
+            commits = _run('rev-list', '--count', 'HEAD')
+            if commits.returncode == 0 and commits.stdout.strip().isdigit():
+                unpushed = int(commits.stdout.strip())
+        return {
+            'path': str(repo_path),
+            'status': 'inspected',
+            'branch': branch,
+            'dirty': dirty,
+            'untrackedCount': untracked,
+            'unpushedCommits': unpushed,
+            'hasUpstream': has_upstream,
+        }
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {
+            'path': str(repo_path),
+            'status': 'unknown',
+            'error': type(exc).__name__,
+        }
+
+
+def _inspect_deletion_risks(home, workspace, ids, preserve_workspace):
+    """Collect ownership-aware Git and linked-worktree deletion risks without mutating files."""
+    git_repos = []
+    git_truncated = False
+    linked_worktrees = []
+    worktree_check_unknown = False
+    warnings = []
+    deadline = time.monotonic() + 4.0
+    try:
+        from amplifier_worktrees import GitWorktrees
+        wt_root = Path(home) / 'managed-worktrees'
+        if wt_root.is_dir() and not wt_root.is_symlink():
+            for rec in GitWorktrees(wt_root).records():
+                if rec.get('sessionId') in ids and rec.get('status') != 'removed':
+                    linked_worktrees.append({
+                        'id': rec.get('id'),
+                        'path': rec.get('path'),
+                        'branch': rec.get('branch') or '',
+                        'status': rec.get('status') or '',
+                    })
+    except Exception:
+        worktree_check_unknown = True
+
+    if not preserve_workspace and workspace:
+        root = Path(workspace)
+        if root.is_dir() and not root.is_symlink():
+            candidates = []
+            if (root / '.git').exists() and not (root / '.git').is_symlink():
+                candidates.append(root)
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        if entry.name == '.git' or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        child = Path(entry.path)
+                        git_marker = child / '.git'
+                        if git_marker.exists() and not git_marker.is_symlink():
+                            if len(candidates) >= 16:
+                                git_truncated = True
+                                break
+                            candidates.append(child)
+            except OSError:
+                warnings.append('Could not scan all child directories for Git repositories; verify files manually before deleting.')
+            for repo_path in candidates:
+                git_repos.append(_git_repo_risk(repo_path, deadline=deadline))
+
+    for repo in git_repos:
+        label = Path(repo['path']).name or repo['path']
+        if repo.get('status') != 'inspected':
+            warnings.append(
+                f"Repository '{label}' Git status could not be verified ({repo.get('error', 'unknown')}); check uncommitted or unpushed work manually before deleting."
+            )
+            continue
+        if repo['dirty']:
+            warnings.append(
+                f"Repository '{label}' has uncommitted changes or {repo['untrackedCount']} untracked file(s) that will be permanently deleted."
+            )
+        if repo['unpushedCommits'] > 0:
+            if repo['hasUpstream']:
+                warnings.append(
+                    f"Repository '{label}' has {repo['unpushedCommits']} unpushed commit(s) that will be permanently deleted."
+                )
+            else:
+                warnings.append(
+                    f"Repository '{label}' has {repo['unpushedCommits']} local-only commit(s) with no upstream remote that will be permanently deleted."
+                )
+    if git_truncated:
+        warnings.append('More than 16 Git repositories were found in this folder; inspection was truncated. Review remaining repositories before deleting.')
+    if worktree_check_unknown:
+        warnings.append('Linked managed worktrees could not be inspected; verify worktree status before deleting.')
+    if linked_worktrees:
+        warnings.append(
+            f"This conversation owns {len(linked_worktrees)} linked managed worktree(s). Review or remove them separately if no longer needed."
+        )
+    return {
+        'gitRepositories': git_repos,
+        'gitRepositoriesTruncated': git_truncated,
+        'linkedWorktrees': linked_worktrees,
+        'warnings': warnings,
+    }
+
+
 def _read_plan(home, state, clients, sid, history=None, *, include_file_stats=False, include_file_stamp=False):
     db = sqlite3.connect(home / 'app.sqlite3')
     try:
@@ -1426,6 +1573,13 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     try:
         if action == 'session.deletePreview':
             current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None))
+            risks = await asyncio.to_thread(
+                _inspect_deletion_risks,
+                app.data_dir,
+                current.get('workspace'),
+                set(current.get('ids', ())),
+                bool(current.get('preserveWorkspace') or history is not None),
+            )
             async with app.lock:
                 if history is None:
                     _, _, sessions, ids = _scope(app, sid)
@@ -1438,6 +1592,9 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                 app.db.commit()
                 result = {key: value[key] for key in ('id', 'title', 'expiresAt', 'summary', 'reviewIdentity')}
                 result['confirmationToken'] = value['token']
+                existing_warnings = list(result.get('warnings') or [])
+                result.update({k: v for k, v in risks.items() if k != 'warnings'})
+                result['warnings'] = existing_warnings + list(risks.get('warnings') or [])
                 if history is not None:
                     result.update(
                         description='Permanently delete the reviewed sessions and their worker history from both CLI and Amplifier, along with their unshared saved outputs and attachments. Project working files and CLI configuration remain.',

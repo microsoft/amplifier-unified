@@ -142,7 +142,8 @@ ACTION_DEFINITIONS = {
     "session.naming.backfill": ("Name existing chats that still have a fallback or placeholder title and Auto naming on, without starting a conversation worker or replaying work: one naming call per chat with the default provider, at most two at a time. Manual and generated names, Auto=false, busy chats and worker/internal sessions are skipped. Omit ids to take the most recent eligible chats up to limit (default 20, max 200). Progress is each chat's naming.status; the summary (named, skipped and failed with reasons) is /namingBackfill.", schema({"ids": {"type": "array", "items": string(100), "maxItems": 200}, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}, [])),
     "session.naming": ("Enable or disable future automatic naming, or generate a name once without sending a chat turn. Regeneration preserves the Auto preference and rejects late results after a newer edit.", schema({"id": string(100), "automatic": {"type": "boolean"}, "regenerate": {"const": True}}, ["id"])),
     "session.pin": ("Pin or unpin a top-level chat in workspace and All chats lists. This app preference does not change shared conversation files.", schema({"id": {**string(200), "minLength": 1}, "pinned": {"type": "boolean"}}, ["id", "pinned"])),
-    "session.deletePreview": ("Inspect permanent deletion scope for an idle chat. Managed chats remove their owned files and history; workspace chats remove saved chat history while keeping all workspace files on disk.", schema({"id": string(100)})),
+    "session.deletePreview": ("Inspect permanent deletion scope for an idle chat. Managed chats remove their owned files and history; workspace chats remove saved chat history while keeping all workspace files on disk. Includes ownership-aware Git status and linked worktree warnings.", schema({"id": string(100)})),
+    "session.promoteToWorkspace": ("Promote an idle managed chat folder in place into a registered workspace, preserving its conversation ID, history, files, and Git repositories so future chats and worktrees can share the folder and chat deletion preserves workspace files.", schema({"id": string(100), "name": string(200)}, ["id"])),
     "session.delete": ("Permanently delete an idle chat after explicit user confirmation. Interactive UI callers may omit confirmationToken; non-UI/agent callers must supply an unexpired confirmationToken from session.deletePreview. Managed chats remove their owned folder and history; workspace chats remove saved chat history while keeping all workspace files on disk. Active work refuses.", schema({"id": string(100), "confirmationToken": string(100)}, ["id"])),
     "session.export": ("Freeze user-visible Markdown history. Optional scope=all/from/range uses exact fromMessageId/throughMessageId boundaries; minimal omits nonessential metadata. destination=none previews an immutable snapshot with counts/size; read result.statePath with get_state and follow every nextOffset for exact text, then session.exportDeliver can deliver those reviewed bytes. Use format=markdown for readable text; the snapshot stays unchanged as the conversation continues. Hidden instructions, reasoning and tool payloads are omitted; visible text is not automatically redacted. Default JSON is unchanged.", schema({"id": string(200), "format": {"enum": ["json", "markdown"]}, "scope": {"enum": ["all", "from", "range"]}, "fromMessageId": string(200), "throughMessageId": string(200), "minimal": {"type": "boolean"}, "includeExecution": {"type": "boolean"}, "includeConversationId": {"type": "boolean"}, "includeTimestamps": {"type": "boolean"}, "includeReferenceIds": {"type": "boolean"}, "destination": {"enum": ["download", "clipboard", "none"]}}, ["id"])),
     "session.exportDeliver": ("Copy or download an existing reviewed Markdown snapshot without rereading or rerunning its conversation. Delivery requires a connected browser; inspect view.conversationExport for its delivery report. A download receipt means started, not proof of a saved file.", schema({"id": string(200), "clientId": string(200), "snapshotId": string(200), "destination": {"enum": ["download", "clipboard"]}}, ["id", "snapshotId", "destination"])),
@@ -439,7 +440,7 @@ for _access, _actions in {
         "conversation.send", "conversation.stop", "conversation.retry", "conversation.configure", "worker.spawn",
         "conversation.pause", "conversation.resume",
         "worker.message", "worker.steer", "worker.stop", "runtime.control", "message.edit",
-        "session.warm", "session.takeover", "session.fork", "configuration.apply",
+        "session.warm", "session.takeover", "session.fork", "session.promoteToWorkspace", "configuration.apply",
         "configuration.cancel", "bundle.switch", "bundle.fork", "bundle.save", "bundle.export",
         "call.start", "permissions.save", "permissions.reset", "providers.save", "providers.rename", "providers.finishSetup",
         "providers.remove", "providers.move", "providers.reorder", "providers.login",
@@ -2609,6 +2610,14 @@ class AppService:
         if action in {'storage.inspect','workspace.deleteFilesPreview','workspace.deleteFiles'}:
             from .storage_usage import dispatch as storage_dispatch
             return await storage_dispatch(self, action, args, include_state)
+        if action == 'session.promoteToWorkspace':
+            from .managed_chats import promote_to_workspace
+            async with self.lock:
+                try:
+                    result = promote_to_workspace(self, args['id'], name=args.get('name'))
+                except ValueError as exc:
+                    raise AppError(str(exc), 409) from None
+                return {'accepted': True, 'result': result, **({'state': self.browser_state()} if include_state else {})}
         if action in {'session.deletePreview', 'session.delete'}:
             from .managed_deletion import dispatch as delete_managed_chat
             return await delete_managed_chat(self, action, args, origin, include_state)

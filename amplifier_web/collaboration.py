@@ -10,6 +10,7 @@ import copy
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 import json
+from pathlib import Path
 import time
 import uuid
 
@@ -155,10 +156,11 @@ def definitions(schema, string):
             **sid, "proposalId": string(200), "decision": {"enum": ["allow", "deny"]},
         }, ["sessionId", "proposalId", "decision"])),
         "coordination.send": ("Commit attributed task input to an exact existing root in this user's Unified installation, including other workspaces and managed chats. Discover IDs with coordination.list scope=all. No assignment, permissions, files or resume authority transfers. Auto (the default) delivers at the next supported model request boundary or when idle. Explicit queue waits for idle; notify never wakes. Preparation continues under service ownership. Read results, never replay uncertain input. For an agent-recorded dependency block, use ordinary auto/queue WITHOUT resume or humanInput: the recipient may inspect fresh input and deliberately resume its own task once the dependency is verified resolved. Human blocks, unknown block provenance and actual Stop remain protected. Reserve resume for a stopped/paused/failed commissioned same-workspace member after an explicit human instruction; use queue with resume={sourceMessageId, expectedInterruptionRevision}; the host binds the current human input and exact Stop/task/assignment boundaries. This admits one fresh input without resetting budgets, permissions or replaying old work. For explicit human repair of existing same-workspace schedules, scheduleRepair scopes the sourceMessageId and exact target IDs/revisions; the owner may resume those schedules unchanged.", schema(message, ["sessionId", "text"])),
-        "coordination.create": ("Commission a manager-owned durable worker without a browser; repeat for parallel deliverables. Inherits the calling manager's configuration and workspace, with a saved result return. Optional execution creates a clean isolated checkout and optional objective saves its goal before the brief runs. Use session.handoff.start instead for genuinely independent work in a destination folder, without manager ownership or automatic return. Inspect this operation's requestId for its initial result. Returns before preparation; preserves selection and drafts. Set returnNotification:false only when no automatic return is wanted.", schema({
+        "coordination.create": ("Commission a manager-owned durable worker without a browser; repeat for parallel deliverables. Inherits the calling manager's configuration and workspace, with a saved result return. Optional execution creates a clean isolated checkout and optional objective saves its goal before the brief runs. Optional isolation defaults to auto: when another active worker already runs in the same Git repository, the new worker automatically receives a clean managed worktree; pass isolation=worktree to always isolate or isolation=shared to share the checkout explicitly. Use session.handoff.start instead for genuinely independent work in a destination folder, without manager ownership or automatic return. Inspect this operation's requestId for its initial result. Returns before preparation; preserves selection and drafts. Set returnNotification:false only when no automatic return is wanted.", schema({
             "senderSessionId": string(200), "grantId": string(200), "title": {**string(100), "minLength": 1},
             "text": {**string(16000), "minLength": 1}, "references": references,
             "returnNotification": {"type": "boolean", "default": True},
+            "isolation": {"enum": ["auto", "worktree", "shared"]},
             "workReferences": references_schema(schema, string),
             "objective": {**string(16000), "minLength": 1,
                           "description": "Authorized durable goal to pursue through completion, saved before the initial brief."},
@@ -2438,6 +2440,129 @@ class Collaboration:
             self.service._task(self.drain(receipt["target"]["sessionId"]))
         return self.send_result(receipt) if action == 'coordination.send' else receipt
 
+    def _has_concurrent_repo_writer(self, source, repo_root, *, exclude_request_id=None):
+        """True if another active worker/session or pending commission already
+        executes directly inside the same Git repository root.
+
+        Must be called while holding ``self.service.lock`` so concurrent
+        ``coordination.create`` calls serialize writer detection against
+        pending-receipt insertion.
+        """
+        target_path = Path(repo_root).expanduser().resolve()
+        target = str(target_path)
+        for row in self.service.state.get("sessions", []):
+            if row["id"] == source["id"]:
+                continue
+            active = row.get("collaborationGeneration") or {}
+            is_busy = (
+                row.get("status") in {"starting", "working", "running", "busy", "stopping"}
+                or bool(active.get("id") and not active.get("terminal"))
+                or row["id"] in getattr(self.service.runtime, "_preparations", {})
+            )
+            if not is_busy:
+                continue
+            row_dir = row.get("workingDirectory") or row.get("workspace")
+            if not row_dir:
+                continue
+            try:
+                resolved = Path(row_dir).expanduser().resolve()
+                if str(resolved) == target or resolved.is_relative_to(target_path):
+                    return True
+            except (OSError, ValueError):
+                continue
+        pending = self.service.db.execute(
+            """SELECT id, receipt FROM commands
+               WHERE json_extract(receipt,'$.commandAction')='coordination.create'
+               AND json_extract(receipt,'$.protocol')=?
+               AND json_extract(receipt,'$.delivery') IN ('creation_pending','created_initial_pending')""",
+            (PROTOCOL,),
+        ).fetchall()
+        for req_id, encoded in pending:
+            if exclude_request_id and req_id == exclude_request_id:
+                continue
+            try:
+                rec = json.loads(encoded)
+            except ValueError:
+                continue
+            if rec.get("execution"):
+                continue
+            wd = (rec.get("result") or {}).get("workingDirectory") or rec.get("workspace")
+            if not wd:
+                continue
+            try:
+                resolved = Path(wd).expanduser().resolve()
+                if str(resolved) == target or resolved.is_relative_to(target_path):
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    @staticmethod
+    def _has_git_ancestor(cwd):
+        """True if ``cwd`` or any ancestor contains a ``.git`` marker."""
+        try:
+            current = Path(cwd).expanduser().resolve()
+        except (OSError, ValueError):
+            return False
+        for directory in (current, *current.parents):
+            if (directory / ".git").exists():
+                return True
+        return False
+
+    async def _inspect_repo_for_isolation(self, source, isolation):
+        """Inspect clean Git metadata off-loop before acquiring ``self.service.lock``."""
+        if isolation == 'shared':
+            return None
+        cwd = source.get('workingDirectory') or source.get('workspace')
+        if not cwd or not Path(cwd).is_dir():
+            if isolation == 'worktree':
+                self.error('Isolated worktree execution requires an existing Git repository.', 400)
+            return None
+        if not self._has_git_ancestor(cwd):
+            if isolation == 'worktree':
+                self.error('Isolated worktree execution requires an existing Git repository.', 400)
+            return None
+        try:
+            inspected = await asyncio.to_thread(self.service.worktrees.git.inspect, Path(cwd), mode='clean')
+        except Exception as exc:
+            # Distinguish confirmed non-Git folders from unexpected Git errors:
+            # a Git repository whose inspection fails must not silently fall open
+            # into shared concurrent writes.
+            return {'error': str(exc), 'cwd': str(Path(cwd).expanduser().resolve())}
+        repo_root = inspected.get('root')
+        head = inspected.get('head')
+        if not repo_root or not head:
+            if isolation == 'worktree':
+                self.error('Isolated worktree execution requires a Git repository with an initial commit.', 400)
+            return None
+        return {'root': str(Path(repo_root).resolve()), 'head': head}
+
+    def _finalize_auto_worktree_execution(self, source, isolation, inspected, *, exclude_request_id=None):
+        """Decide isolated vs shared execution under ``self.service.lock``."""
+        if isolation == 'shared' or inspected is None:
+            return None
+        if 'error' in inspected:
+            if isolation == 'worktree':
+                self.error(f"Isolated worktree execution requires a Git repository with a valid commit: {inspected['error']}", 400)
+            if self._has_concurrent_repo_writer(source, inspected['cwd'], exclude_request_id=exclude_request_id):
+                self.error(f"Cannot verify Git repository for concurrent-writer isolation: {inspected['error']}", 409)
+            return None
+        repo_root, head = inspected['root'], inspected['head']
+        if isolation == 'auto' and not self._has_concurrent_repo_writer(source, repo_root, exclude_request_id=exclude_request_id):
+            return None
+        try:
+            self.service.worktrees.check_host(source)
+        except Exception as exc:
+            if isolation == 'worktree':
+                raise
+            # Auto isolation never breaks an ordinary create on an unsupported host.
+            return None
+        return {
+            'kind': 'worktree',
+            'repositoryPath': repo_root,
+            'expectedCommit': head,
+        }
+
     async def create(self, source, args, origin, identity, digest, lineage):
         from .session_creation import template
         try:
@@ -2454,12 +2579,16 @@ class Collaboration:
         if 'objective' in args and not args['objective'].strip():
             self.error('Enter a nonempty commissioned objective.', 400)
         execution = copy.deepcopy(args.get('execution'))
+        auto_inspected = None
+        isolation = args.get('isolation', 'auto')
         if execution:
             from amplifier_worktrees.git import source_binding
             source_binding(execution.get('sourceRevision'), execution.get('expectedCommit'), 'clean')
             self.service.worktrees.check_host(source)
             execution['repositoryPath'] = await asyncio.to_thread(
                 self.service.worktrees.repository_path, source, execution.get('repositoryPath'))
+        else:
+            auto_inspected = await self._inspect_repo_for_isolation(source, isolation)
         new_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "collaborative-task:" + source["id"] + ":" + identity))
         metadata = {"creatorSessionId": source["id"], "creatorTitle": source["title"], "requestId": identity,
             "configurationHash": summary["configurationHash"], **lineage,
@@ -2535,8 +2664,15 @@ class Collaboration:
                 self.capture_blocked_creation(receipt, source, task)
             if summary.get('warnings'):
                 receipt['warnings'] = summary['warnings']
+            if not execution and auto_inspected is not None:
+                execution = self._finalize_auto_worktree_execution(
+                    source, isolation, auto_inspected, exclude_request_id=identity
+                )
             if execution:
                 receipt['execution'] = execution
+                receipt['isolation'] = 'worktree'
+            else:
+                receipt['isolation'] = 'shared'
             if args.get('objective'):
                 receipt['objective'] = {'objective': args['objective'], 'constraints': args.get('constraints', [])}
             if args.get('workReferences'):
