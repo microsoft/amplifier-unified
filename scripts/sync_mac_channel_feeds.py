@@ -93,8 +93,11 @@ def verify_feed(data: bytes, expected_digest: str, tag: str, name: str, repo: st
         raise ValueError(f'{name}: release version/build does not match {tag}')
     target = TARGETS[FEEDS.index(name)]
     enclosures = item.findall('enclosure')
-    expected_url = f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-full-{target}.zip'
-    if len(enclosures) != 1 or enclosures[0].get('url') != expected_url:
+    allowed_urls = {
+        f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-full-{target}.zip',
+        f'https://github.com/{repo}/releases/download/{tag}/Amplifier-macOS-thin.zip',
+    }
+    if len(enclosures) != 1 or enclosures[0].get('url') not in allowed_urls:
         raise ValueError(f'{name}: archive must match this release and architecture')
     return int(build)
 
@@ -187,6 +190,12 @@ def delivery_is_active(target_repo: str = TARGET_REPO, *, api=gh_json) -> list[i
     return active
 
 
+def _is_thin_feed(data: bytes) -> bool:
+    enclosure = ET.fromstring(data).find('./channel/item/enclosure')
+    url = enclosure.get('url', '') if enclosure is not None else ''
+    return url.endswith('/Amplifier-macOS-thin.zip')
+
+
 def _diff_channel_feeds(
     existing_entries: dict[str, dict],
     desired_paths: list[tuple[str, str]],
@@ -194,9 +203,10 @@ def _diff_channel_feeds(
     incoming_build: int,
     prefix: str,
     *,
+    incoming_feeds: dict[str, bytes] | None = None,
     api,
 ) -> list[tuple[str, str]]:
-    """Return channel paths needing update after enforcing regular-file and monotonic-build checks."""
+    """Return channel paths needing update after enforcing regular-file, monotonic-build, and no-fat-over-thin checks."""
     changed: list[tuple[str, str]] = []
     for path, name in desired_paths:
         entry = existing_entries.get(path)
@@ -214,6 +224,8 @@ def _diff_channel_feeds(
         previous_build = ET.fromstring(previous_bytes).findtext('./channel/item/' + SPARKLE + 'version', '')
         if not previous_build.isdigit() or int(previous_build) >= incoming_build:
             raise ValueError(f'{path}: refusing a backward or changed same-build feed')
+        if incoming_feeds and _is_thin_feed(previous_bytes) and not _is_thin_feed(incoming_feeds[name]):
+            raise ValueError(f'{path}: refusing to replace a thin Mac feed with a legacy full feed')
         changed.append((path, name))
     return changed
 
@@ -331,7 +343,7 @@ def publish_feeds(
     expected_shas = {name: git_blob_sha(data) for name, data in feeds.items()}
     desired_paths = [(f'macos/{channel}/{name}', name) for channel in selected_channels for name in FEEDS]
     changed_paths = _diff_channel_feeds(
-        existing_entries, desired_paths, expected_shas, incoming_build, prefix, api=api
+        existing_entries, desired_paths, expected_shas, incoming_build, prefix, incoming_feeds=feeds, api=api
     )
 
     if not changed_paths:

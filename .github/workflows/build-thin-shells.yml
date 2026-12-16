@@ -135,3 +135,29 @@ jobs:
           path: ${{ runner.temp }}/thin-shell-${{ matrix.target }}
           if-no-files-found: error
           retention-days: 14
+
+  verify-windows-arm64:
+    if: inputs.windows_arm64_client_json != ''
+    needs: build-windows
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@fa0a91b85d4f404e444500e354a2232c1919c8e9 # v4
+        with:
+          name: thin-shell-windows-aarch64
+          path: ${{ runner.temp }}/thin-shell-windows-aarch64
+      - name: Verify /NATIVESTAGE extraction on native Windows ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem -Path "$env:RUNNER_TEMP/thin-shell-windows-aarch64" -Filter 'AmplifierSetup-*-windows-aarch64.exe' | Select-Object -First 1
+          if (-not $exe) { throw 'Missing thin ARM64 Windows installer' }
+          $stage = Join-Path $env:RUNNER_TEMP 'arm64-nativestage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NATIVESTAGE=$stage" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "ARM64 /NATIVESTAGE failed with exit code $($p.ExitCode)" }
+          Get-ChildItem -Path $stage
+          if (-not (Test-Path -LiteralPath (Join-Path $stage 'Amplifier.exe'))) { throw "Missing staged Amplifier.exe in $stage" }

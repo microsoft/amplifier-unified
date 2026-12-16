@@ -14,7 +14,6 @@ import platform
 import re
 import ssl
 import sys
-import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
@@ -248,12 +247,10 @@ def _fetch_verified(artifact, destination, *, open_url=_open, cancelled=None):
         continuing()
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         owned = True
-        deadline, size, checksum = time.monotonic() + 900, 0, hashlib.sha256()
+        size, checksum = 0, hashlib.sha256()
         with os.fdopen(fd, "wb") as output, open_url(artifact["url"]) as response:
             while True:
                 continuing()
-                if time.monotonic() > deadline:
-                    raise TimeoutError("The release download timed out.")
                 chunk = response.read(1024 * 1024)
                 continuing()
                 if not chunk:

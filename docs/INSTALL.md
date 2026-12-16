@@ -1,9 +1,9 @@
 # Install Amplifier
 
 **Easiest option:** visit **[microsoft.github.io/amplifier](https://microsoft.github.io/amplifier/)**,
-download Amplifier for your computer, and open it. Everything you need is
-included—no Python, Git, or developer tools required. Connect your AI account
-when Amplifier opens.
+download Amplifier for your computer, and open it. First-time setup downloads
+the latest Amplifier automatically over the internet—no Python, Git, or
+developer tools required. Connect your AI account when Amplifier opens.
 
 ## Downloads
 

@@ -277,6 +277,7 @@ def test_workflow_uses_zero_pat_pinned_actions_and_safe_concurrency():
     raw = (ROOT / '.github/workflows/sync-mac-channel-feeds.yml').read_text()
     assert 'RELEASE_CHANNELS_TOKEN' not in raw
     assert 'secrets.' not in raw
+    assert "inputs.channels || 'experimental'" in raw
     for job in workflow['jobs'].values():
         for step in job['steps']:
             uses = step.get('uses')
@@ -285,3 +286,35 @@ def test_workflow_uses_zero_pat_pinned_actions_and_safe_concurrency():
                 assert len(ref) == 40 and all(ch in '0123456789abcdef' for ch in ref)
             if uses and uses.startswith('actions/checkout@'):
                 assert step['with']['persist-credentials'] is False
+
+
+def _thin_feed(name: str, version: str = '0.1.30', build: str = '31') -> bytes:
+    return signed(
+        f'''<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+<channel><item><title>Amplifier — synthetic thin fixture</title>
+<sparkle:shortVersionString>{version}</sparkle:shortVersionString>
+<sparkle:version>{build}</sparkle:version>
+<enclosure url="https://github.com/{sync.SOURCE_REPO}/releases/download/v{version}/Amplifier-macOS-thin.zip" />
+</item></channel></rss>
+'''.encode()
+    )
+
+
+def test_verify_feed_accepts_universal_thin_zip_and_blocks_fat_over_thin():
+    for name in sync.FEEDS:
+        data = _thin_feed(name, version='0.1.30', build='31')
+        assert sync.verify_feed(data, digest(data), 'v0.1.30', name) == 31
+
+    prev_thin = {
+        f'macos/experimental/{name}': _thin_feed(name, version='0.1.30', build='31')
+        for name in sync.FEEDS
+    }
+    gh = FakeGitHub(initial_files=prev_thin)
+    fat_next = {name: feed(name, version='0.1.31', build='32') for name in sync.FEEDS}
+    with pytest.raises(ValueError, match='refusing to replace a thin Mac feed'):
+        sync.publish_feeds(fat_next, 'v0.1.31', 32, selected_channels=('experimental',), api=gh.api)
+
+    thin_next = {name: _thin_feed(name, version='0.1.31', build='32') for name in sync.FEEDS}
+    result = sync.publish_feeds(thin_next, 'v0.1.31', 32, selected_channels=('experimental',), api=gh.api)
+    assert result['status'] == 'published'

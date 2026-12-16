@@ -3,34 +3,44 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: Comma-separated targets (windows-x86_64, windows-aarch64, darwin-universal, linux-all, etc.)
+        description: Comma-separated targets (all, windows-all, darwin-universal, linux-all, or exact targets)
         type: string
         required: true
       channels:
-        description: Comma-separated channels (e.g. experimental or experimental,preview,recommended)
+        description: Comma-separated destination channels (e.g. experimental or preview,recommended)
         type: string
         required: true
         default: experimental
+      promote_from:
+        description: Optional source channel (e.g. experimental) to promote exact verified entries without re-entering metadata
+        type: string
+        required: false
+        default: ''
       installer_url:
-        description: Immutable GitHub release download URL for the shell installer
+        description: Immutable GitHub release download URL for the shell installer (required unless promote_from is set)
         type: string
-        required: true
+        required: false
+        default: ''
       version:
-        description: Shell SemVer version (e.g. 1.0.0)
+        description: Shell SemVer version (required unless promote_from is set)
         type: string
-        required: true
+        required: false
+        default: ''
       source:
-        description: Full 40-character Git commit SHA of the shell source
+        description: Full 40-character Git commit SHA of the shell source (required unless promote_from is set)
         type: string
-        required: true
+        required: false
+        default: ''
       manifest_sha256:
-        description: 64-character SHA-256 digest of the shell manifest/identity
+        description: 64-character SHA-256 digest of the shell manifest/identity (required unless promote_from is set)
         type: string
-        required: true
+        required: false
+        default: ''
       package_kind:
-        description: Package kind (windows-inno-thin-installer, ubuntu-thin-installer, macos-universal-thin-dmg, etc.)
+        description: Package kind (required unless promote_from is set)
         type: string
-        required: true
+        required: false
+        default: ''
       preview:
         description: Mark entry as preview on the website
         type: boolean
@@ -71,6 +81,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TARGETS: ${{ inputs.targets }}
           INPUT_CHANNELS: ${{ inputs.channels }}
+          INPUT_PROMOTE_FROM: ${{ inputs.promote_from }}
           INPUT_INSTALLER_URL: ${{ inputs.installer_url }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SOURCE: ${{ inputs.source }}
@@ -83,13 +94,19 @@ jobs:
           args=(
             --targets "$INPUT_TARGETS"
             --channels "$INPUT_CHANNELS"
-            --installer-url "$INPUT_INSTALLER_URL"
-            --version "$INPUT_VERSION"
-            --source "$INPUT_SOURCE"
-            --manifest-sha256 "$INPUT_MANIFEST_SHA256"
-            --package-kind "$INPUT_PACKAGE_KIND"
           )
-          if [ "$INPUT_PREVIEW" = "true" ]; then args+=(--preview); fi
-          if [ -n "$INPUT_MIN_INSTALLER" ]; then args+=(--min-installer-version "$INPUT_MIN_INSTALLER"); fi
+          if [ -n "$INPUT_PROMOTE_FROM" ]; then
+            args+=(--promote-from "$INPUT_PROMOTE_FROM")
+          else
+            args+=(
+              --installer-url "$INPUT_INSTALLER_URL"
+              --version "$INPUT_VERSION"
+              --source "$INPUT_SOURCE"
+              --manifest-sha256 "$INPUT_MANIFEST_SHA256"
+              --package-kind "$INPUT_PACKAGE_KIND"
+            )
+            if [ "$INPUT_PREVIEW" = "true" ]; then args+=(--preview); fi
+            if [ -n "$INPUT_MIN_INSTALLER" ]; then args+=(--min-installer-version "$INPUT_MIN_INSTALLER"); fi
+          fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
           python3 -B scripts/publish_shells.py "${args[@]}"

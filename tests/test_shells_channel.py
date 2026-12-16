@@ -333,6 +333,54 @@ class ShellsChannelTests(unittest.TestCase):
         saved2 = json.loads(gh.commits[gh.head]["shells.json"])
         self.assertEqual(saved2["channels"]["experimental"]["linux-x86_64"]["sequence"], 2)
 
+    def test_cross_channel_sequences_are_globally_monotonic_and_preserved_on_promotion(self):
+        gh = FakeBranchGitHub()
+        payload_v1 = b"thin-shell-v1"
+        payload_v2 = b"thin-shell-v2"
+        url_v1 = "https://github.com/microsoft/amplifier/releases/download/v1.0.0/amplifier_1.0.0_amd64.deb"
+        url_v2 = "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_amd64.deb"
+        open_v1 = lambda _u: io.BytesIO(payload_v1)
+        open_v2 = lambda _u: io.BytesIO(payload_v2)
+
+        # Publish v1 (seq 1) then v2 (seq 2) to experimental.
+        publish_shells.publish(
+            targets=["linux-x86_64"],
+            selected_channels=["experimental"],
+            installer_url=url_v1,
+            version="0.1.3",
+            source="a" * 40,
+            manifest_sha256="b" * 64,
+            package_kind="ubuntu-thin-installer",
+            skip_readback=True,
+            api=gh.api,
+            open_url=open_v1,
+        )
+        publish_shells.publish(
+            targets=["linux-x86_64"],
+            selected_channels=["experimental"],
+            installer_url=url_v2,
+            version="0.1.4",
+            source="c" * 40,
+            manifest_sha256="d" * 64,
+            package_kind="ubuntu-thin-installer",
+            skip_readback=True,
+            api=gh.api,
+            open_url=open_v2,
+        )
+        # Promote experimental (seq 2) -> preview + recommended: must preserve seq 2 (NOT reset to 1!).
+        promoted = publish_shells.promote(
+            targets=["linux-x86_64"],
+            source_channel="experimental",
+            dest_channels=["preview", "recommended"],
+            skip_readback=True,
+            api=gh.api,
+        )
+        self.assertEqual(promoted["status"], "published")
+        saved = json.loads(gh.commits[gh.head]["shells.json"])
+        for ch in ("experimental", "preview", "recommended"):
+            self.assertEqual(saved["channels"][ch]["linux-x86_64"]["sequence"], 2)
+            self.assertEqual(saved["channels"][ch]["linux-x86_64"]["version"], "0.1.4")
+
     def test_sync_downloads_from_shells_updates_recommended_urls(self):
         manifest = sync_downloads.load_manifest()
         shells = _shells_catalog(
@@ -350,7 +398,9 @@ class ShellsChannelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             shells_path = Path(folder) / "shells.json"
             shells_path.write_text(json.dumps(shells), encoding="utf-8")
-            updated = sync_downloads.update_from_shells(manifest, str(shells_path))
+            with self.assertRaises(ValueError):
+                sync_downloads.update_from_shells(manifest, str(shells_path))
+            updated = sync_downloads.update_from_shells(manifest, str(shells_path), allow_partial=True)
         ubuntu_row = next(r for r in updated["downloads"] if r["id"] == "ubuntu-x64")
         self.assertTrue(ubuntu_row["url"].endswith("/v0.145.0/amplifier_1.0.0_all.deb"))
 
