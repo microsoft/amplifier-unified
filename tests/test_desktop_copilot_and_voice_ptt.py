@@ -275,7 +275,12 @@ async def test_ptt_forwards_exact_realtime_events(voice_http, action, events):
     assert response.status == 200
     assert await response.json() == {
         'accepted': True, 'id': 'call-one', 'action': action, 'micMode': 'push_to_talk'}
-    assert socket.sent == [{'type': kind} for kind in events]
+    expected = [{'type': kind} for kind in events]
+    if action == 'commit':
+        event_id = manager.call.pending_ptt_response_event_id
+        assert event_id.startswith('ptt-create-') and len(event_id) == len('ptt-create-') + 32
+        expected[-1]['event_id'] = event_id
+    assert socket.sent == expected
     assert manager.service.calls == []  # Control is not a new backend delegation.
 
 
@@ -335,6 +340,7 @@ async def test_ptt_commit_reserves_delayed_response_slot_and_rejects_double_comm
     assert len(socket.sent) == 2
     await call.handle({'type': 'response.created', 'response': {'id': 'manual-response'}})
     assert call.realtime_responding and not call.realtime_awaiting_vad_response
+    assert call.pending_ptt_response_event_id is None
     await call.flush_realtime_response()
     assert len(socket.sent) == 2 and call.realtime_pending_response
     duplicate = await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
@@ -384,16 +390,94 @@ async def test_ptt_cancel_resumes_real_deferred_narration(ptt_http):
     assert not call.realtime_pending_response
 
 
-async def test_realtime_error_releases_manual_response_reservation(ptt_http):
+@pytest.mark.parametrize('mic_mode', ['push_to_talk', 'open_mic'])
+@pytest.mark.parametrize('error_event_id', [None, 'unrelated-create', 'matching'])
+async def test_realtime_error_only_releases_matching_manual_response_reservation(
+        ptt_http, mic_mode, error_event_id):
     client, call, socket = ptt_http
     await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
     assert call.realtime_awaiting_vad_response
+    pending_id = socket.sent[-1]['event_id']
+    assert call.pending_ptt_response_event_id == pending_id
+    call.mic_mode = mic_mode
     call.realtime_pending_response = True
-    await call.handle({'type': 'error', 'error': {'code': 'invalid_request_error'}})
-    assert not call.realtime_awaiting_vad_response
+    error = {'code': 'invalid_request_error'}
+    if error_event_id is not None:
+        error['event_id'] = pending_id if error_event_id == 'matching' else error_event_id
+    await call.handle({'type': 'error', 'error': error})
+    released = mic_mode == 'push_to_talk' and error_event_id == 'matching'
+    assert call.realtime_awaiting_vad_response is not released
+    assert call.pending_ptt_response_event_id == (None if released else pending_id)
     await call.flush_realtime_response()
-    assert len(socket.sent) == 3 and socket.sent[-1]['type'] == 'response.create'
+    assert len(socket.sent) == (3 if released else 2)
+    assert call.realtime_pending_response is not released
+
+
+async def test_realtime_error_without_manual_request_preserves_reservation(ptt_http):
+    _, call, _ = ptt_http
+    call.realtime_awaiting_vad_response = True
+    assert call.pending_ptt_response_event_id is None
+    await call.handle({'type': 'error', 'error': {'code': 'invalid_request_error'}})
+    assert call.realtime_awaiting_vad_response
+
+
+@pytest.mark.parametrize('kind', ['response.created', 'response.done'])
+async def test_realtime_response_confirmation_clears_manual_event_id(ptt_http, kind):
+    client, call, _ = ptt_http
+    await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
+    assert call.pending_ptt_response_event_id is not None
+    await call.handle({'type': kind})
+    assert call.pending_ptt_response_event_id is None
+
+
+async def test_ptt_busy_commit_releases_held_speech_and_resumes_narration(ptt_http):
+    client, call, socket = ptt_http
+    call.realtime_responding = True
+    call.realtime_pending_response = True
+    response = await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'begin'})
+    assert response.status == 200 and call.realtime_speaking
+    socket.sent.clear()
+    original_flush = call.flush_realtime_response
+
+    async def flush_after_unlock():
+        assert not call.response_lock.locked()
+        await original_flush()
+
+    call.flush_realtime_response = AsyncMock(side_effect=flush_after_unlock)
+    response = await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
+    assert response.status == 409 and (await response.json())['code'] == 'response_in_progress'
+    assert not call.realtime_speaking and call.realtime_pending_response
+    assert socket.sent == []
+    call.flush_realtime_response.assert_awaited_once_with()
+    await call.handle({'type': 'response.done'})
+    assert len(socket.sent) == 1 and socket.sent[0]['response']['tool_choice'] == 'none'
     assert not call.realtime_pending_response
+
+
+async def test_ptt_begin_cancels_requested_response_before_creation(ptt_http):
+    client, call, socket = ptt_http
+    await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
+    assert call.realtime_awaiting_vad_response and not call.realtime_responding
+    assert call.pending_ptt_response_event_id is not None
+    socket.sent.clear()
+    response = await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'begin'})
+    assert response.status == 200 and call.realtime_speaking
+    assert socket.sent == [{'type': 'input_audio_buffer.clear'}, {'type': 'response.cancel'}]
+    assert not call.realtime_awaiting_vad_response
+    assert call.pending_ptt_response_event_id is None
+
+
+async def test_ptt_refused_admission_releases_held_speech_and_flushes(ptt_http):
+    client, call, socket = ptt_http
+    await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'begin'})
+    assert call.realtime_speaking
+    call.realtime_pending_response = True
+    socket.sent.clear()
+    call.service.state['sessions'][0]['fileAccessPending'] = True
+    response = await client.post('/api/voice/ptt', json={'id': call.id, 'action': 'commit'})
+    assert response.status == 409 and (await response.json())['code'] == 'task_unavailable'
+    assert not call.realtime_speaking and not call.realtime_pending_response
+    assert len(socket.sent) == 1 and socket.sent[0]['response']['tool_choice'] == 'none'
 
 
 @pytest.mark.parametrize('error', [ValueError, TypeError])

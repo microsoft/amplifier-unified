@@ -380,6 +380,7 @@ class VoiceCall:
         self.realtime_speaking = False
         self.realtime_playing = False
         self.realtime_awaiting_vad_response = False
+        self.pending_ptt_response_event_id: str | None = None
         self.realtime_pending_response = False
         self.pending_realtime_responses: set[str] = set()
         self.response_lock = asyncio.Lock()
@@ -727,6 +728,7 @@ class VoiceCall:
                     self.background(self.complete_result_delivery(result_id))
         if kind == "response.created":
             self.realtime_awaiting_vad_response = False
+            self.pending_ptt_response_event_id = None
             self.realtime_responding = True
             response=event.get('response',{})
             if self.provider == 'realtime' and isinstance(response.get('id'), str):
@@ -735,6 +737,7 @@ class VoiceCall:
                 await self.service.record_voice_usage(self.session_id,self.id,response['id'],MODELS[self.provider],{},'running',
                     **({'transfer_id': self.transfer_id} if hasattr(self.service, 'portability') else {}))
         elif kind == "response.done":
+            self.pending_ptt_response_event_id = None
             response=event.get('response',{})
             if response.get('id') and hasattr(self.service,'record_voice_usage'):
                 await self.service.record_voice_usage(self.session_id,self.id,response['id'],MODELS[self.provider],response.get('usage'),
@@ -793,10 +796,13 @@ class VoiceCall:
             if not self.closing:
                 self.background(self.close())
         elif kind == "error":
-            # A rejected manual/VAD response.create must not reserve the slot forever.
-            self.realtime_awaiting_vad_response = False
             self.manager.protocol_diagnostics.record(self, event)
             error = event.get('error', {})
+            # Only rejection of this manual create settles its reservation.
+            if (self.mic_mode == 'push_to_talk' and self.pending_ptt_response_event_id is not None
+                    and error.get('event_id') == self.pending_ptt_response_event_id):
+                self.realtime_awaiting_vad_response = False
+                self.pending_ptt_response_event_id = None
             pending = self.append_events.get(error.get('client_event_id') or event.get('client_event_id'))
             if pending:
                 pending.update(status='rejected', error_code=error.get('code'))
@@ -1481,38 +1487,52 @@ class VoiceService:
             if call.provider != 'realtime':
                 raise VoiceError('This provider does not support manual audio turns.', 409, 'unsupported_mic_mode')
             if action == 'commit':
-                await call.require_admission()
+                try:
+                    await call.require_admission()
+                except VoiceError:
+                    call.realtime_speaking = False
+                    await call.flush_realtime_response()
+                    raise
+            response_busy = False
             # Serialize manual turns with result narration and call replacement.
             async with call.response_lock:
                 if action == 'begin':
                     call.realtime_speaking = True
                     await call.send({'type': 'input_audio_buffer.clear'})
-                    if call.realtime_responding:
+                    if call.realtime_responding or call.realtime_awaiting_vad_response:
                         await call.send({'type': 'response.cancel'})
+                        call.realtime_awaiting_vad_response = False
+                        call.pending_ptt_response_event_id = None
                     if call.realtime_playing:
                         await call.send({'type': 'output_audio_buffer.clear'})
                 elif action == 'commit':
-                    if call.realtime_responding or call.realtime_awaiting_vad_response:
-                        raise VoiceError('Wait for the current voice response to finish or cancel before committing another turn.',
-                                         409, 'response_in_progress')
                     call.realtime_speaking = False
-                    call.realtime_awaiting_vad_response = True
-                    try:
-                        await call.send({'type': 'input_audio_buffer.commit'})
-                    except BaseException:
-                        # No response.create was attempted, so no response slot
-                        # is reserved. The audio commit itself may be uncertain.
-                        call.realtime_awaiting_vad_response = False
-                        raise
-                    # Once attempted, retain the reservation even on an uncertain
-                    # send. response.created/error (or cancel) settles it.
-                    await call.send({'type': 'response.create'})
+                    response_busy = call.realtime_responding or call.realtime_awaiting_vad_response
+                    if not response_busy:
+                        call.realtime_awaiting_vad_response = True
+                        try:
+                            await call.send({'type': 'input_audio_buffer.commit'})
+                        except BaseException:
+                            # No response.create was attempted, so no response slot
+                            # is reserved. The audio commit itself may be uncertain.
+                            call.realtime_awaiting_vad_response = False
+                            raise
+                        # Once attempted, retain the reservation even on an uncertain
+                        # send. response.created/error (or cancel) settles it.
+                        event_id = f"ptt-create-{uuid.uuid4().hex}"
+                        call.pending_ptt_response_event_id = event_id
+                        await call.send({'type': 'response.create', 'event_id': event_id})
                 else:
                     call.realtime_speaking = False
                     await call.send({'type': 'input_audio_buffer.clear'})
                     if call.realtime_responding or call.realtime_awaiting_vad_response:
                         await call.send({'type': 'response.cancel'})
                         call.realtime_awaiting_vad_response = False
+                        call.pending_ptt_response_event_id = None
+            if response_busy:
+                await call.flush_realtime_response()
+                raise VoiceError('Wait for the current voice response to finish or cancel before committing another turn.',
+                                 409, 'response_in_progress')
             if action == 'cancel':
                 await call.flush_realtime_response()
             # Acceptance is a successful send, not provider completion or playback.
