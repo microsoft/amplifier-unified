@@ -656,6 +656,9 @@ def _expand_module_configuration(node, in_provider=False):
     return result
 
 
+_WINDOWS = os.name == "nt"
+
+
 def provision_scratch_dir(home, session_id):
     """Provision a session-owned scratch directory without modifying TMPDIR.
 
@@ -674,18 +677,31 @@ def provision_scratch_dir(home, session_id):
         or Path(sid).name != sid
     ):
         raise ValueError("Invalid session_id for scratch directory.")
-    sessions_root = Path(home).expanduser().resolve() / "sessions"
-    sessions_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sessions_root.is_symlink():
-        raise ValueError("Sessions root must not be a symbolic link.")
+    home_root = Path(home).expanduser().resolve()
+    sessions_root = home_root / "sessions"
     session_root = sessions_root / sid
     if session_root.parent != sessions_root:
         raise ValueError("Session scratch directory escapes sessions root.")
-    session_root.mkdir(mode=0o700, exist_ok=True)
     scratch_dir = session_root / "scratch"
-    if session_root.is_symlink() or scratch_dir.is_symlink():
-        raise ValueError("Session scratch directory must not be a symbolic link.")
-    scratch_dir.mkdir(mode=0o700, exist_ok=True)
+    if _WINDOWS:
+        # On native Windows, plain Path.mkdir(mode=0o700) inherits broad parent
+        # ACLs and causes private_acl_validate to fail closed when runtime
+        # private files are subsequently written under sessions/<id>. Create
+        # privately through windows_files.directory instead.
+        from ..windows_files import address as windows_address, directory as windows_directory
+        win_home = windows_address(home_root)
+        win_scratch = win_home / "sessions" / sid / "scratch"
+        with windows_directory(win_scratch, owned_root=win_home, create=True):
+            pass
+        scratch_dir = Path(win_scratch)
+    else:
+        sessions_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if sessions_root.is_symlink():
+            raise ValueError("Sessions root must not be a symbolic link.")
+        session_root.mkdir(mode=0o700, exist_ok=True)
+        if session_root.is_symlink() or scratch_dir.is_symlink():
+            raise ValueError("Session scratch directory must not be a symbolic link.")
+        scratch_dir.mkdir(mode=0o700, exist_ok=True)
     if scratch_dir.resolve(strict=True) != sessions_root / sid / "scratch":
         raise ValueError("Session scratch directory must not be a symbolic link.")
     return scratch_dir

@@ -116,6 +116,31 @@ def test_provision_scratch_dir_creates_session_owned_folder_without_touching_tmp
         provision_scratch_dir(tmp_path, 'sess-symlink')
 
 
+def test_provision_scratch_dir_uses_windows_private_directory_on_nt(tmp_path, monkeypatch):
+    """On Windows (os.name == 'nt'), provision_scratch_dir must create
+    sessions/<id>/scratch via windows_files.directory(create=True) so
+    private_acl_validate passes for subsequent runtime private writes."""
+    from contextlib import contextmanager
+    import amplifier_web.host.session as host_session
+    import amplifier_web.windows_files as windows_files
+
+    calls = []
+
+    @contextmanager
+    def fake_directory(path, *, owned_root, create=False, allow_missing=False):
+        calls.append((Path(path), Path(owned_root), create))
+        Path(path).mkdir(parents=True, exist_ok=True)
+        yield None
+
+    monkeypatch.setattr(host_session, '_WINDOWS', True)
+    monkeypatch.setattr(windows_files, 'address', lambda p: Path(p).resolve())
+    monkeypatch.setattr(windows_files, 'directory', fake_directory)
+
+    scratch = provision_scratch_dir(tmp_path, 'sess-win')
+    assert scratch == tmp_path.resolve() / 'sessions' / 'sess-win' / 'scratch'
+    assert calls == [(scratch, tmp_path.resolve(), True)]
+
+
 async def test_coordination_delivery_routes_turn_scoped_system_only_for_supporting_providers():
     class Previous:
         async def prepare(self, request, provider, *, commit=False):
