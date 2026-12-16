@@ -68,6 +68,10 @@ def signature(manager):
     ).hexdigest()
 
 
+def _has_failed_checks(rows):
+    return any(row.get("status") == "check_failed" for row in rows)
+
+
 async def inventory(manager, scan):
     from .host.config import write_private
 
@@ -86,6 +90,8 @@ async def inventory(manager, scan):
                 not isinstance(row, dict) for row in rows
             ):
                 raise ValueError("Invalid component index")
+            if _has_failed_checks(rows):
+                raise ValueError("Index contains failed source checks")
             manager.inventory_evidence = {
                 "source": "index",
                 "scannedAt": saved["scannedAt"],
@@ -95,10 +101,18 @@ async def inventory(manager, scan):
         pass
     rows = await scan()
     # A concurrent registry edit must not be blessed with the new signature.
+    # Transient local check failures (such as a startup Git timeout) must not
+    # be cached for hours as if the source were permanently broken.
     if signature(manager) == key:
-        write_private(
-            path,
-            json.dumps({"schema": 1, "signature": key, "scannedAt": now, "rows": rows}),
-        )
+        if _has_failed_checks(rows):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            write_private(
+                path,
+                json.dumps({"schema": 1, "signature": key, "scannedAt": now, "rows": rows}),
+            )
     manager.inventory_evidence = {"source": "reconciliation", "scannedAt": now}
     return rows
