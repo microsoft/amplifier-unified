@@ -121,7 +121,8 @@ def definitions(schema, string):
         }, [])),
         'computers.connect': ('Connect an authorized computer using a retained command ID. Explicit user Connect requests missing access; observe uncertain requests with computers.status instead of repeating setup.', schema(selection, [])),
         'computers.manage': ('Open Amplifier Reach setup for this computer with a short-lived handoff.', schema({**selection, 'section': {'enum': ['workspace', 'profiles', 'access', 'connections', 'settings']}}, [])),
-        'computers.preview': ('Explicitly observe the selected target; returns typed image content and geometry.', schema({**selection, 'target': target}, [])),
+        'computers.preview': ('Explicitly observe the selected window, display or region; returns typed image content and geometry.', schema({**selection, 'target': target, 'accessibility': {'type': 'boolean'}, 'denylist': {'type': 'array', 'items': string(500), 'maxItems': 64}}, [])),
+        'computers.mode': ('Read or enable deterministic computer calls and answer ink instead of delegated Reach perform; only the UI can disable it. Off by default.', schema({'sessionId': string(200), 'deterministicOnly': {'type': 'boolean'}}, ['sessionId'])),
         'computers.interrupt': ('Interrupt this chat’s current computer attempt. New work needs no Resume.', schema(selection, ['sessionId'])),
         'computers.call': ('Call a discovered public Amplifier Reach tool. Read its current schema and methods first; preserve work/request identities.', schema({**selection, 'name': {'enum': sorted(TOOLS)}, 'arguments': {'type': 'object'}}, ['sessionId', 'name', 'arguments'])),
     }
@@ -219,6 +220,7 @@ class Computers:
         self.work_handles = {}
         self.readiness_checked = {}
         self.connect_tasks = {}
+        self.deterministic_only = set()
         if getattr(service, 'db', None) is not None:
             # Construct once at service initialization, never on a status poll.
             service.db.execute(f'CREATE INDEX IF NOT EXISTS computer_connect_pending ON commands({CONNECT_TARGET}) WHERE {CONNECT_PENDING}')
@@ -254,6 +256,7 @@ class Computers:
                 'canManage': row.get('connectionState') == 'ready',
                 'device': ready.get('device'), 'issues': ready.get('issues', [])})
         return {'sessionId': sid, 'devices': devices, 'selected': copy.deepcopy(self.selections.get(sid)),
+                'deterministicOnly': bool(sid in self.deterministic_only),
                 'activity': copy.deepcopy(self.activity.get(sid, {'state': 'idle', 'canInterrupt': False})),
                 'setup': {'available': True, 'kind': 'reach-setup'}}
 
@@ -907,6 +910,71 @@ class Computers:
                 updated['content'] = [item for item, _ in pairs]
         return {**result, **updated} if updated else result
 
+    def _inject_overlay_exclusions(self, identity, name, arguments):
+        ink = getattr(self.service, 'ink_overlay', None)
+        if name != CALL or ink is None or not isinstance(arguments, dict):
+            return arguments
+        ready = self.readiness.get(identity, {})
+        if not isinstance(ready, dict):
+            return arguments
+        capabilities = ready.get('capabilities', {})
+        native = capabilities.get('native', {}) if isinstance(capabilities, dict) else {}
+        device = ready.get('device', {})
+        protocol = device.get('protocol', {}) if isinstance(device, dict) else {}
+        features = protocol.get('features', []) if isinstance(protocol, dict) else []
+        if not (isinstance(features, list) and 'overlay-exclusion' in features
+                or isinstance(native, dict) and native.get('overlay_exclusion') is True):
+            return arguments
+        is_local = self.manager._server(identity).get('reachLocal') is not False
+        ids = ink.overlay_window_ids(identity, is_local=is_local)
+        if not ids:
+            return arguments
+        result = copy.deepcopy(arguments)
+        params = result.get('params')
+        if result.get('method') == 'operations.batch':
+            steps = params.get('steps', []) if isinstance(params, dict) else []
+        else:
+            steps = [result]
+        if not isinstance(steps, list):
+            return result
+        for step in steps:
+            if isinstance(step, dict) and step.get('method') == 'desktop.observe':
+                params = step.get('params', {})
+                if not isinstance(params, dict):
+                    continue
+                excluded = params.get('exclude_window_ids', [])
+                if not isinstance(excluded, list) or any(type(wid) is not int for wid in excluded):
+                    continue
+                step['params'] = {**params, 'exclude_window_ids': sorted(set(excluded) | set(ids))}
+        return result
+
+    @staticmethod
+    def _is_mutating_computer_call(name, arguments):
+        # Unknown or malformed operations fail safe; suffix matching would let
+        # future mutating methods accidentally bypass the click-through lease.
+        if name != CALL or not isinstance(arguments, dict):
+            return True
+        readonly = {'desktop.observe', 'desktop.targets', 'desktop.displays', 'desktop.foreground',
+                    'browser.observe', 'browser.targets', 'system.info', 'system.capabilities',
+                    'system.connection', 'control.status', 'files.read', 'files.list', 'environment.list'}
+        method = arguments.get('method')
+        if method == 'operations.batch':
+            params = arguments.get('params')
+            steps = params.get('steps') if isinstance(params, dict) else None
+            if not isinstance(steps, list):
+                return True
+            return any(not isinstance(step, dict) or not isinstance(step.get('method'), str)
+                       or step['method'] not in readonly
+                       or not isinstance(step.get('params', {}), dict) for step in steps)
+        return (not isinstance(method, str) or method not in readonly
+                or not isinstance(arguments.get('params', {}), dict))
+
+    def _check_deterministic_mode(self, sid, name):
+        if sid in self.deterministic_only and name == 'amplifier_reach_perform':
+            raise AppError('Reach perform is disabled for this conversation. Use deterministic computers.call '
+                           '(desktop.displays, desktop.targets, desktop.observe, operations.batch) and ink.* instead.',
+                           409, code='perform_disabled_in_deterministic_mode')
+
     async def dispatch(self, action, args, origin, caller=None, command_id=None):
         if action == 'computers.connect':
             return await self.connect_request(args, origin, caller, command_id)
@@ -925,6 +993,7 @@ class Computers:
             if previous.get('target') != expected or previous.get('arguments') != self.manager._redact(args['arguments']):
                 raise AppError('This command identity belongs to a different computer request. Inspect its receipt before issuing new work.', 409)
             return {'accepted': True, 'effects': [], 'result': previous, 'duplicate': True}
+        self._check_deterministic_mode(sid, args['name'])
         self._hydrate_work_arguments(sid, identity, args['name'], args['arguments'])
         result = await self.manager.command('smartTools.call', call_args,
             command_id or uuid.uuid4().hex, origin)
@@ -940,6 +1009,14 @@ class Computers:
         if operation in {'list', 'status'}:
             await self.refresh_setup()
             result = self.project(sid)
+        elif operation == 'mode':
+            if args.get('deterministicOnly') is False and origin != 'ui':
+                raise AppError('Only the UI may disable deterministic computer mode.', 403)
+            if args.get('deterministicOnly') is True:
+                self.deterministic_only.add(sid)
+            elif args.get('deterministicOnly') is False:
+                self.deterministic_only.discard(sid)
+            result = {'sessionId': sid, 'deterministicOnly': sid in self.deterministic_only}
         elif operation == 'interrupt':
             result = await self.interrupt(sid)
         else:
@@ -1016,11 +1093,18 @@ class Computers:
                         raise AppError('Choose a window to preview.', 409)
                     arguments = {'method': ('browser' if target.get('kind') == 'browser' else 'desktop') + '.observe',
                                  'params': {'target': target, 'screenshot': True}}
+                    arguments['params'].update({key: args[key] for key in ('accessibility', 'denylist') if key in args})
                 if operation not in {'preview', 'call'}:
                     raise AppError('Unknown computer operation.')
+                if not isinstance(arguments, dict) or not isinstance(arguments.get('params', {}), dict):
+                    raise AppError('Computer arguments and params must be objects.')
+                if name == CALL and not isinstance(arguments.get('method'), str):
+                    raise AppError('Computer method must be a string.')
                 if name == CALL and isinstance(arguments.get('method'), str) and arguments['method'].strip() == 'caller.handoff':
                     raise AppError('Use Computers → Manage for private setup. Handoff credentials do not belong in agent transcripts.', 403)
                 arguments = self._hydrate_work_arguments(sid, identity, name, arguments)
+                self._check_deterministic_mode(sid, name)
+                arguments = self._inject_overlay_exclusions(identity, name, arguments)
                 task_id = 'unified-' + hashlib.sha256((str(sid) + ':' + str(self.epochs.get(sid, 0))).encode()).hexdigest()[:32]
                 # The caller executes one attempt using this task fence. A later
                 # call is new work; neither transport nor host replays effects.
@@ -1039,22 +1123,32 @@ class Computers:
                         raise AppError('This attempt was interrupted before dispatch. Observe again for new work.', 409)
                     if self.selection_epochs.get(sid, 0) != selection_epoch:
                         raise AppError('The selected computer or window changed before dispatch. Observe the new selection before continuing.', 409)
+                    self._check_deterministic_mode(sid, name)
                 task = asyncio.current_task()
                 record = {'taskId': task_id, 'deviceId': identity, 'epoch': epoch,
                           'target': arguments.get('target') or arguments.get('params', {}).get('target') or (target if operation == 'preview' else {})}
                 if record['target']:
                     self.service.state.setdefault('computerSelections', {})[sid] = {'deviceId': identity, 'target': copy.deepcopy(record['target'])}
-                self.running.setdefault(sid, {})[task] = record
-                self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer', 'canInterrupt': True, 'deviceId': identity, 'target': record['target']}
-                self.service._publish_changes(globals={'computerSelections'})
                 perform_lock = self.perform_locks.setdefault(sid, asyncio.Lock()) if name == 'amplifier_reach_perform' else None
                 acquired = False
+                ink = getattr(self.service, 'ink_overlay', None)
+                lease_holder = uuid.uuid4().hex if ink and self._is_mutating_computer_call(name, arguments) else None
                 outcome = 'unavailable'
+                self.running.setdefault(sid, {})[task] = record
                 try:
+                    self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer', 'canInterrupt': True, 'deviceId': identity, 'target': record['target']}
+                    self.service._publish_changes(globals={'computerSelections'})
                     if perform_lock is not None:
                         await perform_lock.acquire()
                         acquired = True
                     current()
+                    if lease_holder:
+                        generation = ink.acquire_control_lease(identity, lease_holder)
+                        if not await ink.wait_for_lease_ack(identity, generation,
+                                is_local=self.manager._server(identity).get('reachLocal') is not False):
+                            raise AppError('The native overlay did not confirm click-through. No computer input was dispatched.',
+                                           409, code='ink_lease_ack_timeout')
+                        current()
                     result = await self.tool(identity, name, arguments, guard=current)
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
                     observed_result = payload(result) if not result.get('isError') else {}
@@ -1078,17 +1172,23 @@ class Computers:
                     await asyncio.shield(self.interrupt(sid))
                     raise
                 finally:
-                    if acquired:
-                        perform_lock.release()
-                    self.running.get(sid, {}).pop(task, None)
-                    pending = [row for row in self.running.get(sid, {}).values()
-                               if row['epoch'] == self.epochs.get(sid, 0)]
-                    if pending:
-                        remaining = pending[-1]
-                        self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer',
-                            'canInterrupt': True, 'deviceId': remaining['deviceId'], 'target': remaining['target']}
-                    elif self.epochs.get(sid, 0) == epoch:
-                        self.activity[sid] = {'state': outcome, 'summary': 'Computer operation returned', 'canInterrupt': False}
-                    self.service._publish_changes(globals={'computerSelections'})
+                    try:
+                        if lease_holder:
+                            ink.release_control_lease(identity, lease_holder)
+                    finally:
+                        if acquired:
+                            perform_lock.release()
+                        self.running.get(sid, {}).pop(task, None)
+                        if not self.running.get(sid):
+                            self.running.pop(sid, None)
+                        pending = [row for row in self.running.get(sid, {}).values()
+                                   if row['epoch'] == self.epochs.get(sid, 0)]
+                        if pending:
+                            remaining = pending[-1]
+                            self.activity[sid] = {'state': 'working', 'summary': 'Using the selected computer',
+                                'canInterrupt': True, 'deviceId': remaining['deviceId'], 'target': remaining['target']}
+                        elif self.epochs.get(sid, 0) == epoch:
+                            self.activity[sid] = {'state': outcome, 'summary': 'Computer operation returned', 'canInterrupt': False}
+                        self.service._publish_changes(globals={'computerSelections'})
         self.service._publish_changes(globals={'computerSelections'})
         return {'accepted': True, 'revision': self.service.state['revision'], 'effects': [], 'result': result}

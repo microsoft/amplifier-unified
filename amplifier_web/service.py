@@ -308,6 +308,8 @@ from .smart_canvas import definitions as smart_tool_definitions
 ACTION_DEFINITIONS.update(smart_tool_definitions(schema, string))
 from .computers import Computers, definitions as computer_definitions
 ACTION_DEFINITIONS.update(computer_definitions(schema, string))
+from .ink_overlay import InkOverlayManager, definitions as ink_definitions
+ACTION_DEFINITIONS.update(ink_definitions(schema, string))
 from .conversation_library import definitions as library_definitions
 LIBRARY_ACTIONS = library_definitions(schema, string)
 ACTION_DEFINITIONS.update(LIBRARY_ACTIONS)
@@ -433,6 +435,7 @@ from .session_identity import ID_ACTIONS as SESSION_ID_ACTIONS
 ACTION_POLICIES = {}
 for _access, _actions in {
     "caller_controlled": {
+        *ink_definitions(schema, string), 'computers.mode',
         "conversation.send", "conversation.stop", "conversation.retry", "conversation.configure", "worker.spawn",
         "conversation.pause", "conversation.resume",
         "worker.message", "worker.steer", "worker.stop", "runtime.control", "message.edit",
@@ -586,6 +589,7 @@ class AppService:
         self.voice_service = None
         self.voice_visual = VoiceVisual(self)
         self.computer_visual = ComputerVisuals(self)
+        self.ink_overlay = InkOverlayManager(self)
         self.update_manager = None
         self.management = None
         self.smart_tools = None
@@ -1623,6 +1627,7 @@ class AppService:
         client_id = self.queue_clients.pop(queue, None)
         if client_id and client_id not in self.queue_clients.values():
             self.computer_visual.reconcile(client_id, disconnect=True)
+            self.ink_overlay.disconnect_if_idle(client_id)
         self.queue_sessions.pop(queue, None)
 
     def _admit_session(self, metadata):
@@ -2616,6 +2621,10 @@ class AppService:
                 origin, caller_session_id, command_id)
         if action.startswith('computers.'):
             return await self.computers.dispatch(action, args, origin, caller_session_id, command_id)
+        if action.startswith('ink.'):
+            if origin == 'agent' and (not caller_session_id or args.get('sessionId') != caller_session_id):
+                raise AppError('Ink operations belong to the calling conversation.', 403)
+            return await self.ink_overlay.dispatch(action, args)
         if action in INTEGRATION_EVIDENCE_ACTIONS:
             from .integration_evidence import dispatch as integration_dispatch
             return await integration_dispatch(self, action, args, origin, command_id, caller_session_id)
@@ -6806,7 +6815,7 @@ class AppService:
                 if action_args.get('sessionId',session_id) != session_id:
                     raise AppError('Recall actions must identify the calling conversation.',409)
                 action_args['sessionId'] = session_id
-            if args['action'].startswith('computers.'):
+            if args['action'].startswith(('computers.', 'ink.')):
                 if action_args.get('sessionId', session_id) != session_id:
                     raise AppError('Computer access must target the calling conversation.', 409)
                 action_args['sessionId'] = session_id
