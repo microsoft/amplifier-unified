@@ -14,6 +14,7 @@ import base64
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -193,6 +194,69 @@ class _StoppedService:
         return False
 
 
+def _is_reparse_or_link(path):
+    if os.path.islink(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _valid_consumer_receipts(root, old, consumer):
+    from . import windows_consumer_paths as locations
+    from .app_component_graph import digest as graph_digest, validate_graph
+    from .consumer_updates import validate_delivery
+    if not isinstance(consumer, dict) or set(consumer) != set(refresh.RECEIPTS):
+        return False
+    decoded = {}
+    for name, raw in consumer.items():
+        if not isinstance(raw, str) or len(raw) > 2 * 1024 * 1024:
+            return False
+        data = base64.b64decode(raw.encode("ascii"), validate=True)
+        if not data or len(data) > 1024 * 1024:
+            return False
+        decoded[name] = json.loads(data)
+    receipt = decoded[payload.RECEIPT]
+    if (not isinstance(receipt, dict) or set(receipt) not in ({
+            "schema", "kind", "version", "revision", "delivery", "launcherSha256", "uv", "git"},
+            {"schema", "kind", "version", "revision", "delivery", "launcherSha256", "uv", "git", "paths", "adoption"})
+            or type(receipt.get("schema")) is not int or receipt["schema"] != 2
+            or receipt.get("kind") != payload.KIND
+            or not isinstance(receipt.get("version"), str)
+            or not isinstance(receipt.get("revision"), str) or not re.fullmatch("[a-f0-9]{40}", receipt["revision"])
+            or not isinstance(receipt.get("launcherSha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", receipt["launcherSha256"])
+            or receipt.get("uv") != str(root / "uv/uv.exe")
+            or receipt.get("git") != str(root / "git/cmd/git.exe")):
+        return False
+    locations.paths(root, receipt)
+    if validate_delivery(receipt["delivery"], version=receipt["version"], target=payload.target()) != receipt["delivery"]:
+        return False
+    proof = decoded[payload.QUALIFICATION]
+    if (not isinstance(proof, dict)
+            or set(proof) != {"schema", "receiptDigest", "installation", "qualification"}
+            or type(proof.get("schema")) is not int or proof["schema"] != 2
+            or proof.get("receiptDigest") != payload._digest(receipt)
+            or proof.get("installation") != old):
+        return False
+    qualified = proof.get("qualification")
+    flags = ("ok", "isolated", "packageInEnvironment", "frontendPresent", "loginAvailable", "workerImportsAvailable")
+    if (not isinstance(qualified, dict) or set(qualified) != {
+            "consumerBundle", "version", "revision", "probe", "componentGraph", "componentDigest", "extras"}
+            or qualified["consumerBundle"] != receipt["delivery"]
+            or qualified["version"] != receipt["version"]
+            or qualified["revision"] != receipt["revision"]
+            or not isinstance(qualified["probe"], dict)
+            or any(qualified["probe"].get(flag) is not True for flag in flags)
+            or qualified["probe"].get("version") != receipt["version"]
+            or qualified["probe"].get("stage") != "complete"
+            or graph_digest(validate_graph(qualified["componentGraph"])) != qualified["componentDigest"]):
+        return False
+    return True
+
+
 def _maintenance_journal(root, setup, journal):
     """A Setup journal can restore only this installation's retained names."""
     try:
@@ -202,6 +266,9 @@ def _maintenance_journal(root, setup, journal):
         version = journal["from"]["version"]
         valid = (journal.get("setup") == setup and journal.get("packaged") is True
                  and journal.get("root") == str(root)
+                 and journal.get("wheel") is None
+                 and type(journal.get("entries")) is dict and journal.get("entries") == {}
+                 and journal.get("wasRunning") is False
                  and Path(journal["prefix"]) == payload.prefix(root)
                  and old["prefix"] == str(payload.prefix(root))
                  and re.fullmatch("[a-f0-9]{64}", old["digest"])
@@ -210,10 +277,11 @@ def _maintenance_journal(root, setup, journal):
                      "launcher-" + re.escape(version) + "-" + old["digest"][:8]
                      + r"(-(\d{2,}|[2-9]))?", kept.name)
                  and unused.parent == root and re.fullmatch(r"launcher-not-used(-(\d{2,}|[2-9]))?", unused.name)
+                 and not _is_reparse_or_link(kept) and not _is_reparse_or_link(unused)
                  and isinstance(journal.get("setupTask"), str)
-                 and set(journal.get("consumer", {})) == set(refresh.RECEIPTS))
+                 and _valid_consumer_receipts(root, old, journal.get("consumer")))
         refresh._saved_pointer(journal)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OSError):
         valid = False
     if not valid:
         raise refresh.Refused("The saved Setup repair does not belong to this installation. It was kept unchanged.")

@@ -53,7 +53,7 @@ def _bounded_events(events, generation):
         recent = [selected, *recent[-49:]]
     return recent
 ERROR_TYPES = {'Exception','CommandFailure','CommandTimeout','AssertionError','ImportError','ModuleNotFoundError','FileNotFoundError','PermissionError',
-               'OSError','RuntimeError','ValueError','TimeoutError','CancelledError','ModuleActivationError',
+               'OSError','RuntimeError','ValueError','TimeoutError','TimeoutExpired','CalledProcessError','SubprocessError','CancelledError','ModuleActivationError',
                'BundleNotFoundError','BundleLoadError','BundleValidationError','BundleDependencyError','HostComponentConflict','AmbiguousBundleReferenceError',
                'ProtectedRuntimeSource','RuntimeDependencyError'}
 PREPARATION_REASONS = {'ModuleActivationError':'module-prepare-failed','BundleNotFoundError':'bundle-not-found',

@@ -775,8 +775,15 @@ def main(argv=None):
             if value.get("schemaVersion") == 1 and value.get("action") in ("discover", "plan", "install"):
                 phase = value["action"]
             result = asyncio.run(run(value))
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
-        result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": str(error),
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        message = (
+            "Setup did not finish in time. Check the saved operation before trying again."
+            if isinstance(error, subprocess.TimeoutExpired) else
+            "Setup could not finish its helper step. Check the saved operation before trying again."
+            if isinstance(error, subprocess.SubprocessError) else
+            str(error)
+        )
+        result = {"schemaVersion": 1, "ok": False, "status": "failed", "message": message,
                   "failurePhase": phase, **exception_facts(error)}
     print(json.dumps(result, sort_keys=True))
     return 1 if result.get("ok") is False else 0

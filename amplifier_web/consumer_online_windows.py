@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -90,6 +91,13 @@ def _preparation(root, started):
                 or not isinstance(evidence.get('stage'), list) or len(evidence['stage']) != 5
                 or any(type(part) is not int or part < 0 for part in evidence['stage'])):
             raise ValueError('The saved preparation cleanup identity changed.')
+        if 'setupBaseline' in evidence:
+            baseline = evidence['setupBaseline']
+            if (not isinstance(baseline, dict)
+                    or not isinstance(baseline.get('manifestSha256'), str)
+                    or not re.fullmatch('[a-f0-9]{64}', baseline['manifestSha256'])
+                    or not isinstance(baseline.get('snapshot'), dict)):
+                raise ValueError('The saved preparation cleanup identity changed.')
         if selected is None:
             if os.path.lexists(root / 'new'):
                 raise ValueError('The saved selection is missing while its stage still exists.')
@@ -276,6 +284,47 @@ def _verified(value):
     return folder, delivery, manifest
 
 
+def _pending_journal_current(root, home, operation):
+    """Derive pre-maintenance version order only from a verified unfinished setup journal."""
+    from . import windows_files as files, windows_launcher_refresh as refresh
+    started = _started(root)
+    if started is None or operation != {'id': started['id'], 'root': str(root)}:
+        raise ValueError('The earlier setup operation changed. Check it again.')
+    _request, _raw_request, selection, _previous, _evidence = _preparation(root, started)
+    if selection is None:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+    with files.directory(home / 'config/services', owned_root=home) as services:
+        try:
+            raw_journal = services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+        except FileNotFoundError as error:
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+    journal = json.loads(raw_journal)
+    owner = refresh.TaskService(home)
+    refresh._outside(owner)
+    expected_setup = {
+        'root': str(root), 'selection': str(root / 'new.json'),
+        'payload': str(root / 'new'), 'selectionSha256': hashlib.sha256(selection).hexdigest(),
+    }
+    registration = getattr(owner, 'registration', None) or owner.spec.registration_id
+    if (not isinstance(journal, dict) or journal.get('schema') != 1 or journal.get('done') is True
+            or journal.get('setup') != expected_setup or journal.get('registration') != registration):
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+    try:
+        upgrade._maintenance_journal(root, expected_setup, journal)
+    except (ValueError, refresh.Refused) as error:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+    saved_pointer = refresh._saved_pointer(journal)
+    if saved_pointer is not None:
+        pointer_value = json.loads(saved_pointer)
+        if isinstance(pointer_value, dict) and isinstance(pointer_value.get('version'), str):
+            return pointer_value
+    receipt_b64 = journal['consumer'].get(payload.RECEIPT)
+    if receipt_b64 is None:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+    saved_receipt = json.loads(base64.b64decode(receipt_b64.encode('ascii'), validate=True))
+    return payload.read(root, saved_receipt)
+
+
 def _current(found):
     """Use the installed owner for both the offer and locked order check."""
     if found['kind'] == 'fresh':
@@ -286,10 +335,15 @@ def _current(found):
     # The pointer and its qualification identify the selected version. Repair
     # replaces it with independently verified bytes; damaged old code need not
     # be executable merely to establish ordering.
-    current = generations.active(home)
-    if current is None and found['kind'] == 'consumer':
-        current = payload.record(home)
-    elif current is None and found['kind'] == 'script':
+    try:
+        current = generations.active(home)
+        if current is None and found['kind'] == 'consumer':
+            current = payload.record(home)
+    except (ValueError, FileNotFoundError):
+        if found['kind'] != 'consumer' or found.get('status') != 'repair-available':
+            raise
+        return _pending_journal_current(Path(found['root']), home, found.get('operation'))
+    if current is None and found['kind'] == 'script':
         binding = found['selection']['bootstrap']
         current = launcher_facts(binding['prefix'])
         if current['identity'] != binding:
@@ -425,6 +479,9 @@ def _initial(root, source, delivery, manifest, value):
         _write(root, payload.RECEIPT, receipt)
 
 
+CHILD_TIMEOUT = 7200  # Real Windows Defender scanning can push multi-GB maintenance past 30 min; inner commands keep tight timeouts.
+
+
 async def _child(root, python, request, phase):
     from .windows_files import directory
     name = 'online-' + request['operation'] + '-' + phase + '.json'
@@ -434,7 +491,7 @@ async def _child(root, python, request, phase):
     command = [str(python), '-I', '-B', '-m', 'amplifier_web.consumer_online_windows',
                '--request', str(root / 'temp' / name)]
     result = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True,
-        timeout=1800, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        timeout=CHILD_TIMEOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'UV_NO_INDEX': '1', 'PIP_NO_INDEX': '1'})
     if len(result.stdout) > 128 * 1024:
         raise ValueError('Setup returned an invalid result. Its saved operation was retained.')
@@ -559,8 +616,8 @@ def _settled_preparation_journal(root, owner, selection, raw_journal):
     """Classify an existing launcher-refresh journal during abandoned-setup retirement.
 
     Returns ``(settled_setup_journal, should_delete_journal)``. Fails closed on
-    any unfinished, malformed, rolled-back, or mismatched setup journal so
-    unfinished maintenance can never be discarded.
+    any unfinished, malformed, or mismatched setup journal so unfinished
+    maintenance can never be discarded.
     """
     if raw_journal is None or _completed_non_setup_journal(raw_journal):
         return None, False
@@ -577,7 +634,8 @@ def _settled_preparation_journal(root, owner, selection, raw_journal):
     }
     registration = getattr(owner, 'registration', None) or owner.spec.registration_id
     if (not isinstance(journal, dict) or journal.get('schema') != 1
-            or journal.get('done') is not True or journal.get('result') != 'refreshed'
+            or journal.get('done') is not True
+            or journal.get('result') not in {'refreshed', 'rolled-back', 'unchanged'}
             or journal.get('setup') != expected_setup or journal.get('registration') != registration):
         raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
     from . import windows_launcher_refresh as refresh
@@ -588,6 +646,131 @@ def _settled_preparation_journal(root, owner, selection, raw_journal):
     return journal, True
 
 
+_ROLLBACK_AUTHORITY_FILES = frozenset({payload.RECEIPT, payload.QUALIFICATION, 'application'})
+
+
+def _rebind_after_rollback(confirmed, before_found, before_authority):
+    """Rebind confirmation after rollback, allowing only rollback-owned receipt/pointer deltas."""
+    from .consumer_online_setup import confirmation
+    after_found, after_authority = _bound_discovery(confirmed['destination'])
+    if (after_found.get('root') != before_found.get('root')
+            or after_found.get('home') != before_found.get('home')
+            or after_found.get('operation') != before_found.get('operation')
+            or after_found.get('status') != 'repair-available'
+            or after_authority.get('channel') != before_authority.get('channel')
+            or after_authority.get('root') != before_authority.get('root')
+            or after_authority.get('service') != before_authority.get('service')
+            or set(after_authority.get('files', {})) != set(before_authority.get('files', {}))
+            or any(after_authority['files'][key] != before_authority['files'][key]
+                   for key in before_authority['files'] if key not in _ROLLBACK_AUTHORITY_FILES)):
+        raise ValueError('The installation changed unexpectedly while restoring its unfinished repair. Its files were kept.')
+    rebound = {**confirmed, 'selection': after_found['selection']}
+    rebound['confirmation'] = confirmation(rebound, after_found, after_authority)
+    return rebound
+
+
+async def _recover_unfinished_preparation_journal_locked(root, home, operation, *, confirmed=None):
+    """Roll back an interrupted matching setup-owned refresh journal under the held install/refresh locks.
+
+    Called inside `_retire_preparation`'s single exclusion scope before pinning
+    `RECEIPT`/`QUALIFICATION` or validating `host/`, because an interrupted
+    maintenance child can leave `host/` and receipts mid-replacement alongside
+    `done: None`. Fails closed on any malformed, foreign, active, or unverified
+    journal.
+    """
+    from contextlib import ExitStack
+    from . import windows_files as files, windows_launcher_refresh as refresh
+    from . import application_retention
+    from .reset import repair_lock
+    with ExitStack() as pins:
+        _require_bound(confirmed)
+        started = _started(root)
+        if started is None or operation != {'id': started['id'], 'root': str(root)}:
+            raise ValueError('The earlier setup operation changed. Check it again.')
+        request, _raw_request, selection, _previous, _evidence = _preparation(root, started)
+        services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
+
+        def _read_journal_bytes():
+            try:
+                return services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+            except FileNotFoundError:
+                return None
+
+        raw_journal = _read_journal_bytes()
+        if raw_journal is None or _completed_non_setup_journal(raw_journal):
+            return False
+        try:
+            journal = json.loads(raw_journal)
+        except ValueError as error:
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+        if isinstance(journal, dict) and journal.get('done') is True:
+            return False
+        if selection is None:
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+        owner = refresh.TaskService(home)
+        refresh._outside(owner)
+        selection_hash = hashlib.sha256(selection).hexdigest()
+        expected_setup = {
+            'root': str(root), 'selection': str(root / 'new.json'),
+            'payload': str(root / 'new'), 'selectionSha256': selection_hash,
+        }
+        registration = getattr(owner, 'registration', None) or owner.spec.registration_id
+        if (not isinstance(journal, dict) or journal.get('schema') != 1
+                or journal.get('setup') != expected_setup or journal.get('registration') != registration):
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+        try:
+            upgrade._maintenance_journal(root, expected_setup, journal)
+        except (ValueError, refresh.Refused) as error:
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+        if owner.run() is not None or owner.handoff_in_flight() or uninstall.unfinished(root):
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+        pins.enter_context(files.directory(root, owned_root=root))
+        guarded = upgrade._StoppedService(root, home, owner, journal['setupTask'])
+        guarded.running()
+        pins.enter_context(repair_lock(home))
+        prev_path, host_path, unused_path = Path(journal['previous']), root / 'host', Path(journal['unused'])
+
+        def _dir_identity(path):
+            if os.path.islink(path):
+                raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            if getattr(st, 'st_file_attributes', 0) & 0x400:
+                raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+            return (st.st_dev, st.st_ino)
+
+        before_dirs = (_dir_identity(prev_path), _dir_identity(host_path), _dir_identity(unused_path))
+        stem = 'online-' + started['id']
+        references = [
+            str(root / 'new'),
+            str(host_path),
+            str(root / 'temp' / (stem + '-maintenance.json')),
+            str(Path(request['payload'])),
+            str(prev_path),
+            str(unused_path),
+            *_home_process_references(home),
+        ]
+        if await asyncio.to_thread(application_retention.process_references, references):
+            raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
+        if (paths.home(root) != home or _read_journal_bytes() != raw_journal
+                or _started(root) != started or owner.run() is not None
+                or owner.handoff_in_flight() or uninstall.unfinished(root)
+                or (_dir_identity(prev_path), _dir_identity(host_path), _dir_identity(unused_path)) != before_dirs):
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+        try:
+            upgrade._maintenance_journal(root, expected_setup, journal)
+        except (ValueError, refresh.Refused) as error:
+            raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+        guarded.running()
+        _require_bound(confirmed)
+        result = await refresh._undo(guarded, home, journal, 0, earlier=True)
+        if result.get('settled') is not True or result.get('state') == 'rollback-incomplete':
+            raise ValueError('The unfinished installation repair could not be restored. Its files were kept.')
+        return True
+
+
 def _home_process_references(home):
     """Executable/runtime directories under `home` owned by Amplifier.
 
@@ -595,6 +778,18 @@ def _home_process_references(home):
     apps launched from `<home>/chats/.../files/` would falsely block Setup.
     """
     return [str(home / name) for name in ('updates', 'runtime', 'bin')]
+
+
+def _validate_restored_baseline(root, current, settled_journal):
+    """Validate a rolled-back setup baseline against its saved observed-byte proof."""
+    baseline = settled_journal.get('setupBaseline')
+    if (not isinstance(baseline, dict)
+            or baseline.get('manifestSha256') != current['delivery'].get('manifestSha256')
+            or not isinstance(baseline.get('snapshot'), dict)):
+        raise ValueError('The restored installation baseline does not match its saved repair proof.')
+    observed = payload.repair_snapshot(root / 'host', expected_sha256=baseline['manifestSha256'])
+    if observed != baseline['snapshot']:
+        raise ValueError('The restored installation baseline changed. Its files were kept.')
 
 
 async def _retire_preparation(root, operation, *, confirmed=None):
@@ -610,129 +805,155 @@ async def _retire_preparation(root, operation, *, confirmed=None):
     from .consumer_bundles import validate_bundle
     from . import windows_service as service
     home = paths.home(root)
-    with _one_at_a_time(root), refresh._lock(home), ExitStack() as pins:
-        _require_bound(confirmed)
-        started = _started(root)
-        if started is None or operation != {'id': started['id'], 'root': str(root)}:
-            raise ValueError('The earlier setup operation changed. Check it again.')
-        request, raw_request, selection, previous, evidence = _preparation(root, started)
-        stem = 'online-' + started['id']
-        root_pin = pins.enter_context(files.directory(root, owned_root=root))
-        temporary = pins.enter_context(files.directory(root / 'temp', owned_root=root))
-        raw_started = root_pin.read_private(uninstall.STARTED, limit=1024 * 1024)
-        delete_started = pins.enter_context(root_pin.removal_private(
-            uninstall.STARTED, hashlib.sha256(raw_started).hexdigest()))
-        pins.enter_context(temporary.removal_private(stem + '-maintenance.json', hashlib.sha256(raw_request).hexdigest()))
-        if selection is not None:
-            delete_selection = pins.enter_context(root_pin.removal_private('new.json', hashlib.sha256(selection).hexdigest()))
-        if previous is not None:
-            pins.enter_context(temporary.removal_private(stem + '-previous.json', hashlib.sha256(previous).hexdigest()))
-        # Keep the current software/qualification and completion witnesses
-        # unchanged while checking health and deleting only abandoned staging.
-        for name in (payload.RECEIPT, payload.QUALIFICATION, uninstall.COMPLETE):
-            saved = root_pin.read_private(name, limit=1024 * 1024)
-            pins.enter_context(root_pin.removal_private(name, hashlib.sha256(saved).hexdigest()))
-        current = payload.record(home)
-        payload.runtime(root)
-        target = generations.active(home)
-        if target is not None:
-            if target['bootstrap'] != current['installation']:
-                raise ValueError('The active app belongs to another installation.')
-            generations.verify_candidate(target)
-        owner = refresh.TaskService(home)
-        refresh._outside(owner)
-        run = owner.run()
-        if owner.launcher != payload.prefix(root):
-            raise ValueError('The current installation and its task launcher differ.')
-        services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
-
-        def _read_journal_bytes():
-            try:
-                return services.read_private(refresh.JOURNAL, limit=1024 * 1024)
-            except FileNotFoundError:
-                return None
-
-        raw_journal = _read_journal_bytes()
-        settled_journal, retire_journal = _settled_preparation_journal(root, owner, selection, raw_journal)
-        delete_journal = (
-            pins.enter_context(services.removal_private(refresh.JOURNAL, hashlib.sha256(raw_journal).hexdigest()))
-            if retire_journal else None
-        )
-        stopped_task = None
-        if run is None:
-            observed, spec = upgrade._stopped(root, home=home)
-            if spec != owner.spec:
-                raise ValueError('The current installation task changed. Its files were kept.')
-            stopped_task = observed['xml']
-
-        def unchanged():
-            observed, spec = (upgrade._stopped(root, stopped_task, home=home)
-                              if run is None else service._read(home))
-            pending = refresh.read_json(home, refresh.REQUEST)
-            if (paths.home(root) != home or spec != owner.spec
-                    or (observed.get('state'), observed.get('instances')) != ((3, 0) if run is None else (4, 1))
-                    or owner.run() != run or owner.handoff_in_flight() or uninstall.unfinished(root)
-                    or _read_journal_bytes() != raw_journal
-                    or pending is not None and pending.get('status') != 'closed'
-                    or generations.active(home) != target or payload.record(home) != current
-                    or _started(root) != started):
-                raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
-
-        unchanged()
-        if run is not None:
-            selected = target or current
-            health = await installation_health.status(home, expected={
-                key: selected[key] for key in ('version', 'revision')})
-            if (health.get('ok') is not True or health.get('processVerified') is not True
-                    or health.get('pid') != run['pid'] or health.get('created') != run['created']):
-                raise ValueError('The current installation did not confirm its private authenticated health.')
-        references = [str(root / 'new'), str(root / 'temp' / (stem + '-maintenance.json')),
-                      str(Path(request['payload']))]
-        if run is None:
-            # Task state alone cannot establish that its old host or workers
-            # exited. Acquire the exclusive repair_lock so a manually launched
-            # foreground host (holding repair_lock(home, shared=True)) blocks
-            # stopped recovery, while narrower subpath references avoid false
-            # matches on unrelated user apps under <home>/chats/.../files/.
-            from .reset import repair_lock
-            pins.enter_context(repair_lock(home))
-            references.extend((str(root / 'host'), *_home_process_references(home)))
-            if target is not None:
-                references.append(str(target['prefix']))
-        with removal.folder(root) as owned:
-            if evidence is None:
-                identity = owned.identity('new')
-                with files.directory(root / 'new', owned_root=root):
-                    manifest = validate_bundle(root / 'new', expected_sha256=request['delivery']['manifestSha256'], target=payload.target())
-                if (manifest['version'] != request['version'] or manifest['source'] != request['revision']
-                        or owned.identity('new') != identity):
-                    raise ValueError('The earlier staged payload changed.')
-                evidence = {'schema': 1, 'kind': 'online-preparation', 'outcome': 'unverified',
-                            'started': started, 'startedSha256': hashlib.sha256(raw_started).hexdigest(),
-                            'requestSha256': hashlib.sha256(raw_request).hexdigest(),
-                            'selection': selection.decode(), 'stage': identity}
-            # Observe processes after the potentially long payload verification,
-            # then recheck the exact task and operation immediately before removal.
-            if await asyncio.to_thread(application_retention.process_references, references):
-                raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
-            unchanged()
+    with _one_at_a_time(root), refresh._lock(home):
+        before_found, before_authority = (None, None)
+        if confirmed is not None:
+            from .consumer_online_setup import require_confirmation
+            before_found, before_authority = _bound_discovery(confirmed['destination'])
+            require_confirmation(confirmed, before_found, before_authority)
+        recovered = await _recover_unfinished_preparation_journal_locked(root, home, operation, confirmed=confirmed)
+        if recovered and confirmed is not None:
+            confirmed = _rebind_after_rollback(confirmed, before_found, before_authority)
+        with ExitStack() as pins:
             _require_bound(confirmed)
-            if previous is None:
-                # This finite copy never supplies authority to stop/replace a
-                # host. Partial removal can continue only for this same identity.
-                temporary.publish_private(stem + '-previous.json', _json(evidence))
-            if settled_journal is not None and settled_journal.get('setupBaseline') is not None:
-                refresh._retain_for_cleanup(home, Path(settled_journal['previous']), proof=settled_journal['setupBaseline'])
+            started = _started(root)
+            if started is None or operation != {'id': started['id'], 'root': str(root)}:
+                raise ValueError('The earlier setup operation changed. Check it again.')
+            request, raw_request, selection, previous, evidence = _preparation(root, started)
+            stem = 'online-' + started['id']
+            root_pin = pins.enter_context(files.directory(root, owned_root=root))
+            temporary = pins.enter_context(files.directory(root / 'temp', owned_root=root))
+            raw_started = root_pin.read_private(uninstall.STARTED, limit=1024 * 1024)
+            delete_started = pins.enter_context(root_pin.removal_private(
+                uninstall.STARTED, hashlib.sha256(raw_started).hexdigest()))
+            pins.enter_context(temporary.removal_private(stem + '-maintenance.json', hashlib.sha256(raw_request).hexdigest()))
+            if selection is not None:
+                delete_selection = pins.enter_context(root_pin.removal_private('new.json', hashlib.sha256(selection).hexdigest()))
+            if previous is not None:
+                pins.enter_context(temporary.removal_private(stem + '-previous.json', hashlib.sha256(previous).hexdigest()))
+            # Keep the current software/qualification and completion witnesses
+            # unchanged while checking health and deleting only abandoned staging.
+            for name in (payload.RECEIPT, payload.QUALIFICATION, uninstall.COMPLETE):
+                saved = root_pin.read_private(name, limit=1024 * 1024)
+                pins.enter_context(root_pin.removal_private(name, hashlib.sha256(saved).hexdigest()))
+            owner = refresh.TaskService(home)
+            refresh._outside(owner)
+            run = owner.run()
+            if owner.launcher != payload.prefix(root):
+                raise ValueError('The current installation and its task launcher differ.')
+            services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
+
+            def _read_journal_bytes():
+                try:
+                    return services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+                except FileNotFoundError:
+                    return None
+
+            raw_journal = _read_journal_bytes()
+            settled_journal, retire_journal = _settled_preparation_journal(root, owner, selection, raw_journal)
+            delete_journal = (
+                pins.enter_context(services.removal_private(refresh.JOURNAL, hashlib.sha256(raw_journal).hexdigest()))
+                if retire_journal else None
+            )
+            current = payload.record(home)
+            rolled_back_journal = (
+                settled_journal is not None
+                and settled_journal.get('result') in {'rolled-back', 'unchanged'}
+                and settled_journal.get('setupBaseline') is not None
+            )
+            baseline_record = (
+                settled_journal if rolled_back_journal else
+                evidence if raw_journal is None and evidence is not None and isinstance(evidence.get('setupBaseline'), dict) else
+                None
+            )
+            rolled_back_baseline = baseline_record is not None
+            if rolled_back_baseline:
+                _validate_restored_baseline(root, current, baseline_record)
+            else:
+                payload.runtime(root)
+            target = generations.active(home)
+            if target is not None:
+                if target['bootstrap'] != current['installation']:
+                    raise ValueError('The active app belongs to another installation.')
+                if not rolled_back_baseline:
+                    generations.verify_candidate(target)
+            stopped_task = None
+            if run is None:
+                observed, spec = upgrade._stopped(root, home=home)
+                if spec != owner.spec:
+                    raise ValueError('The current installation task changed. Its files were kept.')
+                stopped_task = observed['xml']
+
+            def unchanged():
+                observed, spec = (upgrade._stopped(root, stopped_task, home=home)
+                                  if run is None else service._read(home))
+                pending = refresh.read_json(home, refresh.REQUEST)
+                if (paths.home(root) != home or spec != owner.spec
+                        or (observed.get('state'), observed.get('instances')) != ((3, 0) if run is None else (4, 1))
+                        or owner.run() != run or owner.handoff_in_flight() or uninstall.unfinished(root)
+                        or _read_journal_bytes() != raw_journal
+                        or pending is not None and pending.get('status') != 'closed'
+                        or generations.active(home) != target or payload.record(home) != current
+                        or _started(root) != started):
+                    raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+
             unchanged()
-            result = owned.remove(['new'], expected_folders={'new': evidence['stage']})
-            if result['leftCount'] or os.path.lexists(root / 'new'):
-                raise ValueError('The earlier setup files are still in use or changed. Its operation was kept.')
-        unchanged()
-        if delete_journal is not None:
-            delete_journal()
-        if selection is not None:
-            delete_selection()
-        delete_started()
+            if run is not None:
+                selected = target or current
+                health = await installation_health.status(home, expected={
+                    key: selected[key] for key in ('version', 'revision')})
+                if (health.get('ok') is not True or health.get('processVerified') is not True
+                        or health.get('pid') != run['pid'] or health.get('created') != run['created']):
+                    raise ValueError('The current installation did not confirm its private authenticated health.')
+            references = [str(root / 'new'), str(root / 'temp' / (stem + '-maintenance.json')),
+                          str(Path(request['payload']))]
+            if run is None:
+                # Task state alone cannot establish that its old host or workers
+                # exited. Acquire the exclusive repair_lock so a manually launched
+                # foreground host (holding repair_lock(home, shared=True)) blocks
+                # stopped recovery, while narrower subpath references avoid false
+                # matches on unrelated user apps under <home>/chats/.../files/.
+                from .reset import repair_lock
+                pins.enter_context(repair_lock(home))
+                references.extend((str(root / 'host'), *_home_process_references(home)))
+                if target is not None:
+                    references.append(str(target['prefix']))
+            with removal.folder(root) as owned:
+                if evidence is None:
+                    identity = owned.identity('new')
+                    with files.directory(root / 'new', owned_root=root):
+                        manifest = validate_bundle(root / 'new', expected_sha256=request['delivery']['manifestSha256'], target=payload.target())
+                    if (manifest['version'] != request['version'] or manifest['source'] != request['revision']
+                            or owned.identity('new') != identity):
+                        raise ValueError('The earlier staged payload changed.')
+                    evidence = {'schema': 1, 'kind': 'online-preparation', 'outcome': 'unverified',
+                                'started': started, 'startedSha256': hashlib.sha256(raw_started).hexdigest(),
+                                'requestSha256': hashlib.sha256(raw_request).hexdigest(),
+                                'selection': selection.decode(), 'stage': identity,
+                                **({'setupBaseline': settled_journal['setupBaseline']} if rolled_back_journal else {})}
+                # Observe processes after the potentially long payload verification,
+                # then recheck the exact task and operation immediately before removal.
+                if await asyncio.to_thread(application_retention.process_references, references):
+                    raise ValueError('The installation or earlier setup is still in use. Keep its files until it has stopped.')
+                unchanged()
+                _require_bound(confirmed)
+                if previous is None:
+                    # This finite copy never supplies authority to stop/replace a
+                    # host. Partial removal can continue only for this same identity.
+                    temporary.publish_private(stem + '-previous.json', _json(evidence))
+                if (settled_journal is not None and settled_journal.get('result') == 'refreshed'
+                        and settled_journal.get('setupBaseline') is not None):
+                    refresh._retain_for_cleanup(home, Path(settled_journal['previous']), proof=settled_journal['setupBaseline'])
+                unchanged()
+                result = owned.remove(['new'], expected_folders={'new': evidence['stage']})
+                if result['leftCount'] or os.path.lexists(root / 'new'):
+                    raise ValueError('The earlier setup files are still in use or changed. Its operation was kept.')
+            unchanged()
+            if delete_journal is not None:
+                delete_journal()
+            if selection is not None:
+                delete_selection()
+            delete_started()
 
 
 _NATIVE_INPUTS = frozenset({'schemaVersion', 'action', 'nativeOnly', 'destination', 'delivery',
@@ -1768,13 +1989,20 @@ def main(argv=None):
         else:
             request = json.loads(paths.raw(root, request_path.relative_to(root)))
             result = asyncio.run(_effect(request))
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
         try:
             _retain_failure(args.request, error)
         except Exception:
             pass  # Optional diagnostics must not replace the original failure.
+        message = (
+            'Setup did not finish in time. Check the saved operation before trying again.'
+            if isinstance(error, subprocess.TimeoutExpired) else
+            'Setup could not finish its helper step. Check the saved operation before trying again.'
+            if isinstance(error, subprocess.SubprocessError) else
+            str(error)
+        )
         result = {'schemaVersion': 1, 'ok': False, 'status': 'unknown',
-                  'message': str(error)}
+                  'message': message}
     print(json.dumps(result, sort_keys=True))
     return 1 if result.get('ok') is False else 0
 

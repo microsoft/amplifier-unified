@@ -1829,9 +1829,55 @@ def test_explicit_finish_allows_completed_non_setup_journal_but_refuses_setup_jo
     assert not (saved.root / online.uninstall.STARTED).exists() and journal_path.exists()
 
 
+def _valid_consumer_receipt_pair(root, old, version, revision, delivery):
+    import base64
+    from amplifier_web.app_component_graph import digest as graph_digest, validate_graph
+    from amplifier_web.consumer_updates import artifacts
+    canonical_delivery = {
+        **delivery,
+        'url': f"{artifacts.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-{delivery['target']}.zip",
+    }
+    receipt = {
+        'schema': 2, 'kind': online.payload.KIND, 'version': version, 'revision': revision,
+        'delivery': canonical_delivery, 'launcherSha256': 'd' * 64,
+        'uv': str(root / 'uv/uv.exe'), 'git': str(root / 'git/cmd/git.exe'),
+    }
+    graph = validate_graph([{'name': 'amplifier-unified', 'version': version}])
+    proof = {
+        'schema': 2,
+        'receiptDigest': online.payload._digest(receipt),
+        'installation': old,
+        'qualification': {
+            'consumerBundle': canonical_delivery,
+            'version': version,
+            'revision': revision,
+            'probe': {
+                'ok': True, 'isolated': True, 'packageInEnvironment': True,
+                'frontendPresent': True, 'loginAvailable': True, 'workerImportsAvailable': True,
+                'version': version, 'stage': 'complete',
+            },
+            'componentGraph': graph,
+            'componentDigest': graph_digest(graph),
+            'extras': [],
+        },
+    }
+    receipt_bytes = online._json(receipt)
+    proof_bytes = online._json(proof)
+    return receipt, receipt_bytes, proof_bytes, {
+        online.payload.RECEIPT: base64.b64encode(receipt_bytes).decode('ascii'),
+        online.payload.QUALIFICATION: base64.b64encode(proof_bytes).decode('ascii'),
+    }
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tamper', [None, 'escape-previous', 'escape-unused'])
+@pytest.mark.parametrize('tamper', [
+    None, 'escape-previous', 'escape-unused', 'tamper-wheel', 'tamper-entries-dict',
+    'tamper-entries-list', 'tamper-was-running', 'bad-consumer-b64', 'null-consumer-receipt',
+    'empty-json-consumer-receipt', 'mismatched-qual-digest', 'bad-adopted-paths',
+    'incomplete-qualification', 'failed-probe', 'bad-component-digest', 'symlink-previous',
+])
 async def test_repair_real_maintenance_journal_validation_and_unsafe_path_rejection(prepared_repair, monkeypatch, tamper):
+    import base64
     from amplifier_web import windows_launcher_refresh as refresh
     saved = prepared_repair
     selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
@@ -1840,18 +1886,59 @@ async def test_repair_real_maintenance_journal_validation_and_unsafe_path_reject
         'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
     }
     digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest}
     previous_path = str(saved.root.parent / 'outside-dir') if tamper == 'escape-previous' else str(saved.root / 'launcher-0.142.5-eef9dd07')
     unused_path = str(saved.root.parent / 'outside-unused') if tamper == 'escape-unused' else str(saved.root / 'launcher-not-used')
+    if tamper == 'symlink-previous':
+        outside = saved.root.parent / 'outside-target'
+        outside.mkdir()
+        Path(previous_path).symlink_to(outside, target_is_directory=True)
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-0.142.5-windows-x86_64.zip'}
+    valid_receipt, _, valid_proof_bytes, consumer_map = _valid_consumer_receipt_pair(saved.root, old_id, '0.142.5', '1' * 40, orig_delivery)
+    if tamper == 'bad-consumer-b64':
+        consumer_map[online.payload.RECEIPT] = '!!!not-valid-base64!!!'
+    elif tamper == 'null-consumer-receipt':
+        consumer_map[online.payload.RECEIPT] = None
+    elif tamper == 'empty-json-consumer-receipt':
+        consumer_map[online.payload.RECEIPT] = base64.b64encode(b'{}').decode('ascii')
+    elif tamper == 'mismatched-qual-digest':
+        bad_proof = {**json.loads(valid_proof_bytes), 'receiptDigest': '0' * 64}
+        consumer_map[online.payload.QUALIFICATION] = base64.b64encode(online._json(bad_proof)).decode('ascii')
+    elif tamper == 'bad-adopted-paths':
+        adopted_bad = {**valid_receipt, 'paths': {}, 'adoption': {}}
+        bad_proof = {**json.loads(valid_proof_bytes), 'receiptDigest': online.payload._digest(adopted_bad)}
+        consumer_map[online.payload.RECEIPT] = base64.b64encode(online._json(adopted_bad)).decode('ascii')
+        consumer_map[online.payload.QUALIFICATION] = base64.b64encode(online._json(bad_proof)).decode('ascii')
+    elif tamper == 'incomplete-qualification':
+        bad_proof = {**json.loads(valid_proof_bytes), 'qualification': {
+            'consumerBundle': valid_receipt['delivery'], 'version': '0.142.5', 'revision': '1' * 40}}
+        consumer_map[online.payload.QUALIFICATION] = base64.b64encode(online._json(bad_proof)).decode('ascii')
+    elif tamper == 'failed-probe':
+        parsed_proof = json.loads(valid_proof_bytes)
+        parsed_proof['qualification']['probe']['ok'] = False
+        consumer_map[online.payload.QUALIFICATION] = base64.b64encode(online._json(parsed_proof)).decode('ascii')
+    elif tamper == 'bad-component-digest':
+        parsed_proof = json.loads(valid_proof_bytes)
+        parsed_proof['qualification']['componentDigest'] = '0' * 64
+        consumer_map[online.payload.QUALIFICATION] = base64.b64encode(online._json(parsed_proof)).decode('ascii')
+    entries_val = (
+        {'outside.exe': 'a' * 64} if tamper == 'tamper-entries-dict' else
+        ['outside.exe'] if tamper == 'tamper-entries-list' else
+        {}
+    )
     journal = {
         'schema': 1, 'done': True, 'result': 'refreshed', 'packaged': True,
+        'wheel': str(saved.root.parent / 'outside.txt') if tamper == 'tamper-wheel' else None,
+        'entries': entries_val,
+        'wasRunning': True if tamper == 'tamper-was-running' else False,
         'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
         'prefix': str(online.payload.prefix(saved.root)),
-        'old': {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest},
+        'old': old_id,
         'from': {'version': '0.142.5', 'revision': '1' * 40},
         'to': {'version': '0.142.20', 'revision': '2' * 40},
         'previous': previous_path, 'unused': unused_path,
         'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
-        'consumer': {name: '' for name in refresh.RECEIPTS},
+        'consumer': consumer_map,
     }
     journal_path = saved.services / refresh.JOURNAL
     journal_path.write_text(json.dumps(journal))
@@ -1865,6 +1952,422 @@ async def test_repair_real_maintenance_journal_validation_and_unsafe_path_reject
         await online._retire_preparation(saved.root, saved.operation)
         assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
         assert not journal_path.exists() and not (saved.root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.asyncio
+async def test_child_uses_extended_timeout_budget(tmp_path, monkeypatch, private):
+    root = tmp_path / 'Amplifier'
+    (root / 'temp').mkdir(parents=True)
+    python = root / 'host/python/python.exe'
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b'')
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured['command'] = command
+        captured['timeout'] = kwargs.get('timeout')
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'schemaVersion': 1, 'ok': True, 'status': 'installed'}), stderr='')
+
+    monkeypatch.setattr(online.subprocess, 'run', fake_run)
+    response = await online._child(root, python, {'operation': 'a' * 32, 'schemaVersion': 1}, 'maintenance')
+    assert response['ok'] is True
+    assert online.CHILD_TIMEOUT == 7200
+    assert captured['timeout'] == online.CHILD_TIMEOUT
+
+
+def test_setup_entrypoints_capture_subprocess_timeout_without_empty_stdout(tmp_path, monkeypatch, capsys):
+    import subprocess
+    from amplifier_web import consumer_online_setup as setup_cli
+
+    req_file = tmp_path / 'install.json'
+    req_file.write_text(json.dumps({'schemaVersion': 1, 'action': 'install'}))
+    secret_cmd = [str(tmp_path / 'private-python.exe'), '-m', 'amplifier_web.consumer_online_windows', '--request', str(req_file)]
+
+    async def timed_out_run(value):
+        raise subprocess.TimeoutExpired(secret_cmd, 7200)
+
+    monkeypatch.setattr(setup_cli, 'run', timed_out_run)
+    code = setup_cli.main(['--request', str(req_file)])
+    out = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert out['ok'] is False and out['status'] == 'failed' and out['failurePhase'] == 'install'
+    assert out['errorType'] == 'TimeoutExpired'
+    assert out.get('failureLocation', '').startswith('amplifier_web.consumer_online_setup:main:')
+    assert 'private-python.exe' not in out['message'] and str(req_file) not in out['message']
+
+    root = tmp_path / 'Amplifier'
+    child_req = root / 'temp' / ('online-' + 'b' * 32 + '-maintenance.json')
+    child_req.parent.mkdir(parents=True)
+    child_req.write_text(json.dumps({'schemaVersion': 1, 'phase': 'maintenance'}))
+    monkeypatch.setattr(online.paths, 'raw', lambda r, rel: child_req.read_bytes())
+    monkeypatch.setattr(online, '_effect', timed_out_run)
+    monkeypatch.setattr(online, '_retain_failure', lambda *a, **kw: None)
+    win_code = online.main(['--request', str(child_req)])
+    win_out = json.loads(capsys.readouterr().out)
+    assert win_code == 1
+    assert win_out['ok'] is False and win_out['status'] == 'unknown'
+    assert 'private-python.exe' not in win_out['message'] and str(req_file) not in win_out['message']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result_kind', ['rolled-back', 'unchanged'])
+async def test_repair_retires_matching_rolled_back_and_unchanged_setup_journals_without_retaining_previous(
+        prepared_repair, monkeypatch, result_kind):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest}
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-0.142.5-windows-x86_64.zip'}
+    _, _, _, consumer_map = _valid_consumer_receipt_pair(saved.root, old_id, '0.142.5', '1' * 40, orig_delivery)
+    journal = {
+        'schema': 1, 'done': True, 'result': result_kind, 'packaged': True,
+        'wheel': None, 'entries': {}, 'wasRunning': False,
+        'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': old_id,
+        'from': {'version': '0.142.5', 'revision': '1' * 40},
+        'to': {'version': '0.144.21', 'revision': '2' * 40},
+        'previous': str(saved.root / 'launcher-0.142.5-eef9dd07'),
+        'unused': str(saved.root / 'launcher-not-used'),
+        'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
+        'consumer': consumer_map,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(journal))
+    retained = []
+    monkeypatch.setattr(refresh, '_retain_for_cleanup', lambda home, previous, *, proof: retained.append((home, previous, proof)))
+
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+    assert not journal_path.exists() and not (saved.root / online.uninstall.STARTED).exists()
+    assert retained == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['clean', 'tamper-baseline', 'interrupted-after-journal-delete'])
+async def test_repair_retires_rolled_back_damaged_baseline_using_setup_baseline_proof(
+        prepared_repair, monkeypatch, mode):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-1.0.0-windows-x86_64.zip'}
+    saved.state['current']['delivery'] = orig_delivery
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    current = online.payload.record(saved.home)
+    snapshot = {'schema': 1, 'damaged': True, 'digest': '9' * 64}
+    digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest}
+    _, _, _, consumer_map = _valid_consumer_receipt_pair(saved.root, old_id, '1.0.0', '1' * 40, orig_delivery)
+    journal = {
+        'schema': 1, 'done': True, 'result': 'rolled-back', 'packaged': True,
+        'wheel': None, 'entries': {}, 'wasRunning': False,
+        'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': old_id,
+        'from': {'version': '1.0.0', 'revision': '1' * 40},
+        'to': {'version': '2.0.0', 'revision': '2' * 40},
+        'previous': str(saved.root / 'launcher-1.0.0-eef9dd07'),
+        'unused': str(saved.root / 'launcher-not-used'),
+        'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
+        'setupBaseline': {'manifestSha256': current['delivery']['manifestSha256'], 'snapshot': snapshot},
+        'consumer': consumer_map,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(journal))
+    # Simulate damaged original host files where full payload.runtime(root) fails.
+    monkeypatch.setattr(online.payload, 'runtime', lambda root: (_ for _ in ()).throw(ValueError('damaged host file')))
+    monkeypatch.setattr(
+        online.payload, 'repair_snapshot',
+        lambda folder, *, expected_sha256: ({**snapshot, 'digest': '0' * 64} if mode == 'tamper-baseline' else snapshot),
+    )
+
+    if mode == 'tamper-baseline':
+        with pytest.raises(ValueError, match='baseline changed'):
+            await online._retire_preparation(saved.root, saved.operation)
+        assert journal_path.exists() and (saved.root / 'new').exists()
+    elif mode == 'interrupted-after-journal-delete':
+        # Simulate crash immediately after journal deletion, before deleting new.json & started marker.
+        from amplifier_web import windows_files as files
+        orig_directory = files.directory
+        tripped = {'done': False}
+
+        def interrupting_directory(path, **kw):
+            cm = orig_directory(path, **kw)
+            from contextlib import contextmanager
+
+            @contextmanager
+            def wrapped_dir():
+                with cm as pinned:
+                    orig_removal = pinned.removal_private
+
+                    def interrupting_removal(name, digest_hex):
+                        rm_cm = orig_removal(name, digest_hex)
+                        if name != 'new.json' or tripped['done']:
+                            return rm_cm
+
+                        @contextmanager
+                        def wrapped_rm():
+                            with rm_cm as _delete_fn:
+                                def fail_once():
+                                    tripped['done'] = True
+                                    raise OSError('simulated power loss after journal delete')
+                                yield fail_once
+
+                        return wrapped_rm()
+
+                    pinned.removal_private = interrupting_removal
+                    yield pinned
+
+            return wrapped_dir()
+
+        monkeypatch.setattr(files, 'directory', interrupting_directory)
+        with pytest.raises(OSError, match='simulated power loss'):
+            await online._retire_preparation(saved.root, saved.operation)
+        assert not journal_path.exists() and not (saved.root / 'new').exists()
+        assert (saved.root / 'new.json').exists() and (saved.root / online.uninstall.STARTED).exists()
+        assert saved.previous.exists() and 'setupBaseline' in json.loads(saved.previous.read_bytes())
+
+        # Retry after interruption must succeed using setupBaseline persisted in online-<id>-previous.json.
+        await online._retire_preparation(saved.root, saved.operation)
+        assert not (saved.root / 'new.json').exists() and not (saved.root / online.uninstall.STARTED).exists()
+    else:
+        await online._retire_preparation(saved.root, saved.operation)
+        assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+        assert not journal_path.exists() and not (saved.root / online.uninstall.STARTED).exists()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_run_recovers_interrupted_mid_swap_journal_via_real_undo_and_rebinds(
+        prepared_repair, monkeypatch):
+    from amplifier_web import windows_launcher_refresh as refresh, windows_service as service
+    saved = prepared_repair
+    saved.state['run'] = None
+    saved.state['observation'] = {'state': 3, 'instances': 0, 'xml': '<owned-task />'}
+    saved.owner.spec.data_dir = saved.home
+    saved.owner.spec.python = online.payload.prefix(saved.root) / 'pythonw.exe'
+    monkeypatch.setattr(service, '_read', lambda *a, **kw: (saved.state['observation'], saved.owner.spec))
+    monkeypatch.setattr(online.upgrade, '_stopped', lambda root, xml=None, *, home=None: (saved.state['observation'], saved.owner.spec))
+    monkeypatch.setattr(online, '_directory_witness', lambda path, *, owned_root: [1, 2, 3])
+    monkeypatch.setattr(online.payload, 'read', lambda root, value=None: value if value is not None else json.loads((root / online.payload.RECEIPT).read_bytes()))
+
+    orig_digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': orig_digest}
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-1.0.0-windows-x86_64.zip'}
+    orig_receipt, orig_receipt_bytes, orig_qual_bytes, consumer_map = _valid_consumer_receipt_pair(
+        saved.root, old_id, '1.0.0', 'c' * 40, orig_delivery,
+    )
+    prev_dir = saved.root / f"launcher-{orig_receipt['version']}-{orig_digest[:8]}"
+    unused_dir = saved.root / 'launcher-not-used'
+
+    # Simulate an interrupted maintenance swap: original host/ moved to prev_dir, replaced with new/,
+    # consumer-install.json overwritten with 2.0.0 while consumer-qualified.json is still 1.0.0!
+    (prev_dir / 'python').mkdir(parents=True)
+    (prev_dir / 'old-marker.txt').write_text('original-1.0.0-host')
+    shutil.copytree(saved.root / 'new', saved.root / 'host')
+    half_receipt = {**orig_receipt, 'version': '2.0.0', 'revision': 'b' * 40}
+    (saved.root / online.payload.RECEIPT).write_bytes(online._json(half_receipt))
+    (saved.root / online.payload.QUALIFICATION).write_bytes(orig_qual_bytes)
+
+    def dynamic_record(home):
+        rec = json.loads((saved.root / online.payload.RECEIPT).read_bytes())
+        qual = json.loads((saved.root / online.payload.QUALIFICATION).read_bytes())
+        if qual.get('receiptDigest') != online.payload._digest(rec):
+            raise ValueError('The installed qualification does not match consumer-install.json.')
+        return {**saved.state['current'], 'version': rec['version'], 'revision': rec['revision'],
+                'delivery': rec['delivery'], 'bootstrap': str(online.payload.prefix(saved.root))}
+
+    monkeypatch.setattr(online.payload, 'record', dynamic_record)
+    # Verify payload.record(saved.home) genuinely fails on this half-replaced state (Critique P1).
+    with pytest.raises(ValueError, match='qualification'):
+        online.payload.record(saved.home)
+
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    unfinished_journal = {
+        'schema': 1, 'packaged': True,
+        'wheel': None, 'entries': {}, 'wasRunning': False,
+        'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': old_id,
+        'from': {'version': orig_receipt['version'], 'revision': orig_receipt['revision']},
+        'to': {'version': '2.0.0', 'revision': 'b' * 40},
+        'previous': str(prev_dir), 'unused': str(unused_dir),
+        'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
+        'consumer': consumer_map,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(unfinished_journal))
+    monkeypatch.setattr(refresh, '_unused_proof', lambda unused, journal: {'kind': 'unused-launcher', 'verified': True})
+    monkeypatch.setattr(online.payload, 'qualification', lambda root, value=None: {'schema': 2})
+    monkeypatch.setattr(generations, 'bootstrap_identity', lambda prefix: unfinished_journal['old'])
+
+    # 1. Plan must succeed on the half-replaced mid-swap state via _pending_journal_current(),
+    # both when payload.record() raises ValueError and when bootstrap_identity() raises FileNotFoundError
+    # (e.g. an interrupted .dist-info copy missing METADATA).
+    plan_req = {k: v for k, v in saved.request.items() if k not in {'root', 'kind', 'phase', 'operation', 'yes', 'repair'}}
+    plan_req.update(action='plan', confirmPlan=True)
+    orig_active = generations.active
+    monkeypatch.setattr(generations, 'active', lambda h: (_ for _ in ()).throw(FileNotFoundError('METADATA missing')))
+    planned_fnf = await online.run(plan_req)
+    assert planned_fnf['status'] == 'repair-available' and planned_fnf['plan']['canConfirm'] is True
+    assert planned_fnf['plan']['installedVersion'] == orig_receipt['version']
+    monkeypatch.setattr(generations, 'active', orig_active)
+
+    planned = await online.run(plan_req)
+    assert planned['status'] == 'repair-available'
+    assert planned['plan']['canConfirm'] is True
+    assert planned['plan']['action'] == 'repair'
+    assert planned['plan']['installedVersion'] == orig_receipt['version']
+
+    # 2. Confirmed install must run REAL refresh._undo(), rebind under one lock, retire new/ & journal,
+    # and advance cleanly into the new maintenance child.
+    child_calls = []
+
+    async def fake_child(root, python, request, phase):
+        child_calls.append(phase)
+        return {'schemaVersion': 1, 'ok': True, 'status': 'installed' if phase == 'maintenance' else 'ready',
+                'installationComplete': phase == 'finish'}
+
+    monkeypatch.setattr(online, '_child', fake_child)
+    monkeypatch.setattr(
+        online, '_verified',
+        lambda value: (Path(value['payload']), value['delivery'], json.loads((Path(value['payload']) / 'bundle.json').read_bytes())),
+    )
+    install_req = {
+        **plan_req, 'action': 'install', 'yes': True,
+        'selection': planned['selection'], 'confirmation': planned['confirmation'],
+    }
+    installed = await online.run(install_req)
+    assert installed['status'] == 'ready'
+    assert child_calls == ['maintenance', 'finish']
+    assert not journal_path.exists()
+    assert not (saved.root / online.uninstall.STARTED).exists()
+    assert (saved.root / online.payload.RECEIPT).read_bytes() == orig_receipt_bytes
+    assert (saved.root / online.payload.QUALIFICATION).read_bytes() == orig_qual_bytes
+    assert not prev_dir.exists() and (saved.root / 'host' / 'old-marker.txt').read_text() == 'original-1.0.0-host'
+
+
+def test_rebind_after_rollback_rejects_unexpected_non_rollback_changes(prepared_repair, monkeypatch):
+    saved = prepared_repair
+    monkeypatch.setattr(online, '_directory_witness', lambda path, *, owned_root: [1, 2, 3])
+    before_found, before_authority = online._bound_discovery(saved.root)
+    confirmed = {**saved.request, 'destination': str(saved.root), 'selection': before_found['selection']}
+
+    # Changing a non-rollback authority field (service state) must fail closed.
+    bad_authority = {**before_authority, 'service': {**before_authority['service'], 'state': 3, 'instances': 0}}
+    monkeypatch.setattr(online, '_bound_discovery', lambda dest, reserved=None: (before_found, bad_authority))
+    with pytest.raises(ValueError, match='unexpectedly'):
+        online._rebind_after_rollback(confirmed, before_found, before_authority)
+
+    # Changing a non-rollback file (unified-setup-complete.json) must fail closed.
+    bad_files = {**before_authority['files'], online.uninstall.COMPLETE: 'f' * 64}
+    monkeypatch.setattr(online, '_bound_discovery', lambda dest, reserved=None: (before_found, {**before_authority, 'files': bad_files}))
+    with pytest.raises(ValueError, match='unexpectedly'):
+        online._rebind_after_rollback(confirmed, before_found, before_authority)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', [
+    'running-service', 'active-process', 'handoff-in-flight', 'rollback-incomplete',
+    'raced-journal', 'raced-previous-symlink',
+])
+async def test_repair_refuses_unfinished_journal_recovery_when_unsafe(prepared_repair, monkeypatch, case):
+    from amplifier_web import application_retention, windows_launcher_refresh as refresh, windows_service as service
+    saved = prepared_repair
+    if case != 'running-service':
+        saved.state['run'] = None
+        saved.state['service'] = {'state': 3, 'instances': 0, 'xml': '<owned-task />'}
+    monkeypatch.setattr(service, '_read', lambda *a, **kw: (saved.state['service'], saved.owner.spec))
+    monkeypatch.setattr(online.upgrade, '_stopped', lambda root, xml=None, *, home=None: (saved.state['service'], saved.owner.spec))
+    if case == 'handoff-in-flight':
+        monkeypatch.setattr(saved.owner, 'handoff_in_flight', lambda: True)
+
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    digest = 'eef9dd07' + '0' * 56
+    old_id = {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest}
+    orig_delivery = {**saved.request['delivery'], 'url': 'https://example.com/AmplifierHost-0.142.20-windows-x86_64.zip'}
+    _, _, _, consumer_map = _valid_consumer_receipt_pair(saved.root, old_id, '0.142.20', '1' * 40, orig_delivery)
+    prev_dir = saved.root / 'launcher-0.142.20-eef9dd07'
+    prev_dir.mkdir(parents=True)
+    unfinished_journal = {
+        'schema': 1, 'packaged': True,
+        'wheel': None, 'entries': {}, 'wasRunning': False,
+        'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': old_id,
+        'from': {'version': '0.142.20', 'revision': '1' * 40},
+        'to': {'version': '0.144.21', 'revision': '2' * 40},
+        'previous': str(prev_dir),
+        'unused': str(saved.root / 'launcher-not-used'),
+        'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
+        'consumer': consumer_map,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(unfinished_journal))
+
+    undo_calls = []
+
+    async def fake_undo(guarded, home, journal, wait, *, earlier=False):
+        undo_calls.append(True)
+        return {'rolledBack': False, 'state': 'rollback-incomplete', 'changed': True, 'settled': False, 'running': False, 'ready': False}
+
+    monkeypatch.setattr(refresh, '_undo', fake_undo)
+    if case == 'active-process':
+        monkeypatch.setattr(application_retention, 'process_references', lambda refs: [9999])
+    elif case == 'raced-journal':
+        def mutate(refs):
+            journal_path.write_text(json.dumps({**unfinished_journal, 'registration': 'f' * 32}))
+            return []
+        monkeypatch.setattr(application_retention, 'process_references', mutate)
+    elif case == 'raced-previous-symlink':
+        outside = saved.root.parent / 'raced-outside'
+        outside.mkdir()
+        def swap_to_symlink(refs):
+            shutil.rmtree(prev_dir)
+            prev_dir.symlink_to(outside, target_is_directory=True)
+            return []
+        monkeypatch.setattr(application_retention, 'process_references', swap_to_symlink)
+
+    with pytest.raises(ValueError):
+        await online._retire_preparation(saved.root, saved.operation)
+    if case == 'rollback-incomplete':
+        assert undo_calls == [True]
+    else:
+        assert undo_calls == []
+    assert (saved.root / 'new').exists() and (saved.root / 'new.json').exists()
+    assert (saved.root / online.uninstall.STARTED).exists() and journal_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_windows_launcher_refresh_move_refuses_symlinks(tmp_path):
+    from amplifier_web import windows_launcher_refresh as refresh
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    src_link = tmp_path / 'src-link'
+    src_link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        await refresh._move(src_link, tmp_path / 'dst')
+    real_src = tmp_path / 'real-src'
+    real_src.mkdir()
+    dst_link = tmp_path / 'dst-link'
+    dst_link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match='symlink'):
+        await refresh._move(real_src, dst_link)
 
 
 
