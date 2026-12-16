@@ -10,12 +10,12 @@ developer tools required. Connect your AI account when Amplifier opens.
 <!-- downloads-table:start -->
 | Computer | Download |
 | --- | --- |
-| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-x86_64.exe) |
-| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-aarch64.exe) |
-| Mac, Apple silicon | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-aarch64.dmg) |
-| Mac, Intel | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-x86_64.dmg) — preview. |
-| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier_0.142.24_amd64.deb) |
-| Ubuntu, ARM64 | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier_0.142.24_arm64.deb) |
+| Windows 11, Intel or AMD | [Amplifier Setup](https://github.com/microsoft/amplifier/releases/download/v1.0.1/AmplifierSetup-1.0.1-windows-x86_64.exe) |
+| Windows 11, ARM64 | [Amplifier Setup](https://github.com/microsoft/amplifier/releases/download/v1.0.1/AmplifierSetup-1.0.1-windows-aarch64.exe) |
+| Mac, Apple silicon | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.dmg) |
+| Mac, Intel | [Amplifier for Mac (.dmg)](https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.dmg) — preview. |
+| Ubuntu, Intel or AMD | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_amd64.deb) |
+| Ubuntu, ARM64 | [Ubuntu desktop package (.deb)](https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_arm64.deb) |
 | Ubuntu in WSL 2 | Use the [shell/headless installer](#wsl) inside your WSL distribution. |
 <!-- downloads-table:end -->
 
