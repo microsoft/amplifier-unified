@@ -184,7 +184,7 @@ jobs:
           $prior = Join-Path $env:RUNNER_TEMP 'win-installers/prior-fat.exe'
           $thin = Join-Path $env:RUNNER_TEMP 'win-installers/thin.exe'
           $priorLog = Join-Path $env:RUNNER_TEMP 'win-prior-setup.log'
-          $p1 = Start-Process -FilePath $prior -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/NOSTART","/LOG=$priorLog" -Wait -PassThru
+          $p1 = Start-Process -FilePath $prior -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/LOG=$priorLog" -Wait -PassThru
           if (Test-Path -LiteralPath $priorLog) { Get-Content -LiteralPath $priorLog -Tail 30 }
           if ($p1.ExitCode -ne 0) { throw "Prior fat v0.144.14 install failed with exit code $($p1.ExitCode)" }
           $root = Join-Path $env:LOCALAPPDATA 'Amplifier'
@@ -192,9 +192,9 @@ jobs:
           Write-Host "BEFORE UPGRADE: $beforeInstall"
           $canary = Join-Path $root 'canary-chat.txt'
           Set-Content -LiteralPath $canary -Value 'canary-windows-chat-preserved' -Encoding utf8
-          # Run thin installer directly over the existing fat v0.144.14 installation.
+          # Run thin installer directly over the live registered fat v0.144.14 installation.
           $upgradeLog = Join-Path $env:RUNNER_TEMP 'win-upgrade-setup.log'
-          $p2 = Start-Process -FilePath $thin -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/NOSTART","/CHANNEL=$($env:CHANNEL)","/LOG=$upgradeLog" -Wait -PassThru
+          $p2 = Start-Process -FilePath $thin -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/CHANNEL=$($env:CHANNEL)","/LOG=$upgradeLog" -Wait -PassThru
           if (Test-Path -LiteralPath $upgradeLog) { Get-Content -LiteralPath $upgradeLog -Tail 40 }
           if ($p2.ExitCode -ne 0) { throw "Thin upgrade over v0.144.14 failed with exit code $($p2.ExitCode)" }
           $after = (Get-Content -LiteralPath $canary -Raw).Trim()
