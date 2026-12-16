@@ -156,6 +156,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     visual_routes(app)
     from .computer_visual import setup_routes as computer_visual_routes
     computer_visual_routes(app)
+    from .ink_overlay import setup_routes as ink_overlay_routes
+    ink_overlay_routes(app)
     from .terminal_setup import setup_routes as setup_terminal
     setup_terminal(app)
     from .device_pairing import setup_routes as setup_device_pairing
