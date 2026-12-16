@@ -634,8 +634,9 @@ class RecoveryWire:
         assert request.url.path.endswith('/responses'), request.url
         assert not body.get('stream')
         input_text = json.dumps(body['input'])
-        summary_request = (not body.get('tools') and
-                           'Prepare a factual continuation note' in str(body.get('instructions')))
+        summary_request = (not body.get('tools') and (
+                           'Prepare a factual continuation note' in str(body.get('instructions'))
+                           or 'Prepare a factual continuation note' in input_text))
         (self.summaries if summary_request else self.completions).append(copy.deepcopy(body))
         fresh = 'CHECK-FRESH-READ-ONLY' in input_text
         completed = any(item.get('type') == 'function_call_output'
