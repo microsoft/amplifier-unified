@@ -418,6 +418,48 @@ def test_selected_live_loop_routes_count_failures_to_context_preparation(module,
     assert detail['countFailure'] == failure['count_failure']
 
 
+@pytest.mark.parametrize('diagnostic,expected,retryable,guidance_fragment', [
+    pytest.param(
+        {'category': 'connection', 'retryable': True, 'attempts': 3, 'body': 'SECRET'},
+        {'category': 'connection', 'retryable': True, 'attempts': 3},
+        True,
+        'could not be reached',
+        id='gemini-connection',
+    ),
+    pytest.param(
+        {'category': 'quota', 'retryable': False, 'httpStatus': 429, 'attempts': 1, 'body': 'SECRET'},
+        {'category': 'quota', 'retryable': False, 'httpStatus': 429, 'attempts': 1},
+        False,
+        'quota or billing',
+        id='gemini-quota',
+    ),
+])
+def test_selected_live_loop_routes_gemini_token_count_failure_to_context_preparation(
+    diagnostic, expected, retryable, guidance_fragment
+):
+    from amplifier_core.llm_errors import LLMError
+    from amplifier_module_loop_live.failures import turn_failure
+    from amplifier_web.session_health import generation_failure
+
+    error_class = type('TokenCountError', (LLMError,), {'__module__': 'amplifier_module_provider_gemini'})
+    error = error_class('Could not check conversation size.', provider='gemini', retryable=False)
+    error.count_failure = diagnostic
+    failure = turn_failure(error)
+    assert failure['error_category'] == 'context_measurement'
+    assert failure['error_stage'] == 'context_preparation'
+    assert failure['count_failure'] == expected
+    assert failure['retryable'] is retryable
+    assert failure['replayed'] is False
+
+    _, payload = normalize_event({'type': 'generation.failed', **failure}, 'test', 'turn-id')
+    detail = generation_failure(payload)
+    assert detail['summary'] == 'Could not check conversation size.'
+    assert detail['retryable'] is retryable
+    assert detail['countFailure'] == expected
+    assert guidance_fragment in detail['guidance']
+    assert 'SECRET' not in json.dumps(detail)
+
+
 @pytest.mark.parametrize('reason,retryable', [('service', True), ('timeout', True), ('rate_limit', True), ('authentication', False), ('invalid_request', False)])
 def test_count_failure_survives_runtime_normalization_with_safe_details(reason, retryable):
     from amplifier_web.session_health import generation_failure
