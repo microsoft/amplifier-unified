@@ -279,8 +279,33 @@ def test_consumer_host_candidates_darwin_skip_and_compact_metadata():
     scope = next(s for s in steps if s.get('name') == 'Record selected macOS first-chat scope')
     assert scope['if'] == "runner.os == 'macOS'"
     meta_upload = next(s for s in steps if s.get('name') == 'Retain compact runtime dispatch metadata')
-    assert meta_upload['if'] == 'success()'
+    assert meta_upload['if'] == "success() && steps.runtime-meta.outputs.present == 'true'"
     assert meta_upload['with']['name'] == 'consumer-runtime-metadata-${{ matrix.target }}'
+
+
+def test_compact_runtime_metadata_projection_skips_historical_candidates_without_composition(tmp_path):
+    """Historical pre-composition candidates (no composition key) must exit 0 with present=false."""
+    wf = yaml.safe_load((ROOT / '.github/workflows/consumer-host-candidates.yml').read_text(encoding='utf-8'))
+    step = next(s for s in wf['jobs']['native']['steps'] if s.get('id') == 'runtime-meta')
+    script_body = step['run'].split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+
+    native_dir = tmp_path / 'native-consumer'
+    native_dir.mkdir()
+    (native_dir / 'candidate.json').write_text(json.dumps({
+        'version': '0.130.0', 'source': 'a' * 40, 'target': 'linux-x86_64', 'manifestSha256': 'b' * 64,
+    }), encoding='utf-8')
+    (native_dir / 'producer-inputs.json').write_text(json.dumps({'producerSource': 'c' * 40}), encoding='utf-8')
+    gh_out = tmp_path / 'gh_output.txt'
+    gh_out.write_text('', encoding='utf-8')
+
+    import os, subprocess
+    env = {**os.environ, 'RUNNER_TEMP': str(tmp_path), 'GITHUB_OUTPUT': str(gh_out),
+           'EXPECTED_TARGET': 'linux-x86_64', 'PRODUCER_RUN_ID': '10', 'PRODUCER_ATTEMPT': '1',
+           'APPLICATION_RUN_ID': '9', 'APPLICATION_ATTEMPT': '1'}
+    completed = subprocess.run([sys.executable, '-c', script_body], env=env, capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert 'present=false' in gh_out.read_text(encoding='utf-8')
+    assert not (tmp_path / 'runtime-metadata.json').exists()
 
 
 def test_validate_materialized_host_run_accepts_skipped_darwin_first_chat():
@@ -356,8 +381,8 @@ def test_refresh_runtimes_metadata_coherence_candidates_and_resume(tmp_path):
             'darwin-x86_64': {'runId': 16, 'attempt': 1, 'status': 'completed', 'conclusion': 'failure'},
         },
         'signed': {
-            'darwin-aarch64': {'runId': 25, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'},
-            'darwin-x86_64': {'runId': 26, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'},
+            'darwin-aarch64': {'runId': 25, 'attempt': 1, 'originalRun': 15, 'originalAttempt': 1, 'status': 'completed', 'conclusion': 'success'},
+            'darwin-x86_64': {'runId': 26, 'attempt': 1, 'originalRun': 16, 'originalAttempt': 1, 'status': 'completed', 'conclusion': 'success'},
         },
         'delivery': {},
     }
@@ -387,6 +412,178 @@ def test_refresh_runtimes_metadata_coherence_candidates_and_resume(tmp_path):
         'darwin-aarch64': {'run_id': 25, 'attempt': 1},
         'darwin-x86_64': {'run_id': 126, 'attempt': 2},
     }
+
+
+def test_refresh_runtimes_dispatch_ambiguity_and_direct_run_id():
+    prod_sha = 'b' * 40
+    # Direct workflow_run_id returned by REST return_run_details=true bypasses heuristic polling
+    direct_id, direct_att = refresh_runtimes._await_dispatched_run(
+        refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+        dispatched_run_id=205,
+        api_json=lambda path: {'id': 205, 'run_attempt': 1} if path.endswith('/205') else pytest.fail(path),
+    )
+    assert (direct_id, direct_att) == (205, 1)
+
+    # Fallback readback fails closed on two ambiguous concurrent dispatches
+    def ambiguous_api(path):
+        if '/runs?' in path:
+            return {'workflow_runs': [
+                {'id': 102, 'run_attempt': 1, 'head_sha': prod_sha},
+                {'id': 101, 'run_attempt': 1, 'head_sha': prod_sha},
+            ]}
+        return {'jobs': [{'name': 'native (linux-x86_64, ubuntu-24.04, x64)'}]}
+
+    with pytest.raises(RuntimeError, match='Ambiguous concurrent dispatches'):
+        refresh_runtimes._await_dispatched_run(
+            refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+            expected_head_sha=prod_sha, expected_job_prefix='native (linux-x86_64,',
+            api_json=ambiguous_api, sleep=lambda _: None,
+        )
+
+    # Excluding an already-recorded run ID resolves unambiguously to the new run
+    rid, att = refresh_runtimes._await_dispatched_run(
+        refresh_runtimes.UNIFIED_REPO, 'consumer-host-candidates.yml', after_id=100,
+        exclude_ids={101}, expected_head_sha=prod_sha, expected_job_prefix='native (linux-x86_64,',
+        api_json=ambiguous_api, sleep=lambda _: None,
+    )
+    assert (rid, att) == (102, 1)
+
+
+def test_refresh_runtimes_verify_publication_uses_stamped_wheel_not_workflow_head(tmp_path):
+    """When workflow_dispatch publishes an earlier release_revision, source must come from the wheel, not run['head_sha']."""
+    import base64, io
+    workflow_head = 'f' * 40
+    selected_release_rev = 'e' * 40
+    whl_buf = io.BytesIO()
+    with zipfile.ZipFile(whl_buf, 'w') as zf:
+        zf.writestr('amplifier_web/release-source.json', json.dumps({'version': '0.145.9', 'revision': selected_release_rev}))
+    art_buf = io.BytesIO()
+    with zipfile.ZipFile(art_buf, 'w') as zf:
+        zf.writestr('amplifier_unified-0.145.9-py3-none-any.whl', whl_buf.getvalue())
+    dist_zip = art_buf.getvalue()
+
+    pyproj = SAMPLE_PYPROJECT.replace('0.145.2', '0.145.9')
+    channels_doc = {'channels': {'recommended': {'linux-x86_64': {
+        'url': 'https://github.com/microsoft/amplifier-unified/releases/download/v0.145.2/recipe.json'}}}}
+
+    def fake_api(path):
+        if path.endswith('/actions/runs/500'):
+            return {'id': 500, 'path': '.github/workflows/release.yml', 'status': 'completed',
+                    'conclusion': 'success', 'head_sha': workflow_head, 'run_attempt': 1}
+        if '/jobs?' in path:
+            return {'jobs': [{'name': 'release', 'conclusion': 'success'}]}
+        if '/artifacts?' in path:
+            return {'artifacts': [
+                {'id': 1, 'name': 'release-distributions', 'expired': False},
+                {'id': 2, 'name': 'host-source-resolution', 'expired': False},
+            ]}
+        if path.endswith('/git/ref/tags/v0.145.9'):
+            return {'object': {'type': 'commit', 'sha': selected_release_rev}}
+        if path.endswith('/releases/tags/v0.145.9'):
+            return {'draft': False, 'prerelease': False, 'assets': []}
+        if 'channels.json' in path:
+            return {'encoding': 'base64', 'content': base64.b64encode(json.dumps(channels_doc).encode()).decode()}
+        if f'pyproject.toml?ref={selected_release_rev}' in path:
+            return {'encoding': 'base64', 'content': base64.b64encode(pyproj.encode()).decode()}
+        raise AssertionError(f'Unexpected API call: {path}')
+
+    pub = refresh_runtimes.verify_publication(500, api_json=fake_api, api_bytes=lambda _: dist_zip)
+    assert pub['version'] == '0.145.9'
+    assert pub['source'] == selected_release_rev
+    assert pub['source'] != workflow_head
+
+
+def test_refresh_runtimes_strict_resume_config_and_immediate_signing_persist(tmp_path):
+    pub = {'runId': 100, 'attempt': 1, 'version': '0.145.9', 'source': 'a' * 40}
+    state_path = tmp_path / 'state.json'
+    state = refresh_runtimes.init_or_load_state(
+        state_path, pub, producer_source='b' * 40, macos_target='26.0',
+        skip_darwin_first_chat=True, source_overrides_sha256='',
+    )
+    # Rejects resume with changed macos_target, skip flag, overrides, or attempt
+    with pytest.raises(ValueError, match='configuration differs'):
+        refresh_runtimes.init_or_load_state(
+            state_path, pub, producer_source='b' * 40, macos_target='25.0',
+            skip_darwin_first_chat=True, source_overrides_sha256='',
+        )
+    with pytest.raises(ValueError, match='configuration differs'):
+        refresh_runtimes.init_or_load_state(
+            state_path, pub, producer_source='b' * 40, macos_target='26.0',
+            skip_darwin_first_chat=False, source_overrides_sha256='',
+        )
+
+    # Producer attempt change invalidates dependent signed entry on resume
+    state['unified']['darwin-aarch64'] = {'runId': 15, 'attempt': 1, 'status': 'completed', 'conclusion': 'success'}
+    state['signed']['darwin-aarch64'] = {'runId': 25, 'attempt': 1, 'originalRun': 15, 'originalAttempt': 1,
+                                         'status': 'completed', 'conclusion': 'success'}
+    refresh_runtimes._reconcile_resumed_state(
+        state, state_path,
+        api_json=lambda path: {'id': 15, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 2, 'head_sha': 'b' * 40}
+        if path.endswith('/15') else {'id': 25, 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1, 'head_sha': 'c' * 40},
+    )
+    assert 'darwin-aarch64' not in state['signed']
+
+    # _dispatch_signed_darwin immediately persists confirmed signing runId to disk
+    import io
+    meta_buf = io.BytesIO()
+    with zipfile.ZipFile(meta_buf, 'w') as zf:
+        zf.writestr('runtime-metadata.json', json.dumps({
+            'schemaVersion': 1, 'version': '0.145.9', 'source': 'a' * 40, 'producerSource': 'b' * 40,
+            'target': 'darwin-aarch64', 'applicationRunId': '100', 'applicationAttempt': '1',
+            'producerRunId': '15', 'producerAttempt': '2', 'manifestSha256': 'd' * 64,
+            'runtime': {'name': 'amplifier-runtime-0.145.9-darwin-aarch64.zip', 'sha256': 'e' * 64, 'size': 10, 'inputSha256': 'f' * 64},
+        }))
+    refresh_runtimes._dispatch_signed_darwin(
+        state, state_path, pub, 'darwin-aarch64',
+        dispatch_fn=lambda *a, **kw: 901,
+        api_json=lambda path: {'artifacts': [{'id': 7, 'name': 'consumer-runtime-metadata-darwin-aarch64', 'expired': False}]}
+        if '/artifacts?' in path else {'workflow_runs': []} if '/runs?' in path else {'id': 901, 'run_attempt': 1},
+        api_bytes=lambda _: meta_buf.getvalue(),
+        sleep=lambda _: None,
+    )
+    persisted = json.loads(state_path.read_text(encoding='utf-8'))
+    assert persisted['signed']['darwin-aarch64']['dispatchPending'] is False
+    assert persisted['signed']['darwin-aarch64']['runId'] == 901
+
+
+def test_drift_includes_all_authored_pins_and_open_pr_distinguishes_closed_and_tampered(req_candidate, tmp_path):
+    # Verify tool-mcp pin is included in drift allowlist (M1)
+    assert 'microsoft/amplifier-module-tool-mcp' in request._drift_allowlist(ROOT)
+
+    # Verify open_pr distinguishes closed PRs and rejects tampered body markers (M3)
+    chosen = req_prepare(req_candidate)
+    _, output, event, env, api = req_candidate
+    api.refuse_pr = True
+    with pytest.raises(ValueError, match='PR creation was not confirmed'):
+        request.request(clean_writer(req_candidate), output, event, env, api, sleep=lambda _: None)
+    head = git(api.origin, 'rev-parse', chosen['branch'])
+    tree = git(api.origin, 'rev-parse', head + '^{tree}')
+    body = (output / 'maintainer-pr-body.md').read_text(encoding='utf-8')
+
+    def make_api(existing_pr):
+        class _API:
+            repository = api.repository
+            def call(self, path, *, method='GET', value=None):
+                if path == f"actions/runs/{chosen['requestRun']}":
+                    return {'id': chosen['requestRun'], 'run_attempt': 1, 'event': 'workflow_dispatch',
+                            'path': '.github/workflows/release-request.yml', 'head_branch': 'main', 'head_sha': chosen['base']}
+                if path.startswith('git/matching-refs/heads/'):
+                    return [{'ref': f"refs/heads/{chosen['branch']}", 'object': {'sha': head}}]
+                if path == f'git/commits/{head}':
+                    return {'sha': head, 'parents': [{'sha': chosen['base']}], 'tree': {'sha': tree}}
+                raise AssertionError(path)
+            def pages(self, path):
+                return [existing_pr] if path.startswith('pulls?state=all') else []
+        return _API()
+
+    closed = {'number': 88, 'state': 'closed', 'body': body,
+              'head': {'ref': chosen['branch'], 'sha': head}, 'base': {'ref': 'main'}, 'html_url': 'https://example/88'}
+    res = request.open_pr(chosen['requestRun'], api=make_api(closed), artifact_loader=lambda *_: output)
+    assert res['status'] == 'existing-closed-request'
+
+    tampered = {**closed, 'state': 'open', 'body': body.replace(head, '0' * 40)}
+    with pytest.raises(ValueError, match='Existing PR identity differs'):
+        request.open_pr(chosen['requestRun'], api=make_api(tampered), artifact_loader=lambda *_: output)
 
 
 # ---------------------------------------------------------------------------

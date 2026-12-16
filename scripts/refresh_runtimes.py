@@ -3,33 +3,17 @@
 Uses the maintainer's existing `gh` authentication across
 `microsoft/amplifier-unified` and `microsoft/amplifier-client-macos` without
 introducing new workflow secrets or bypassing repository protections.
-
-Flow:
-  1. Verify the published `release.yml` run, its immutable version/source, and
-     retained `release-distributions` + `host-source-resolution` artifacts.
-  2. Preflight authored 40-char Git pins in `pyproject.toml` against upstream
-     `main` so a stale pin (e.g. `amplifier-module-tool-skills`) fails fast.
-  3. Dispatch all 6 `consumer-host-candidates.yml` targets (one run per target)
-     with explicit `macos_engine_deployment_target` and optional
-     `skip_darwin_first_chat` for Darwin signing handoff.
-  4. As each `darwin-*` build succeeds, read its compact
-     `consumer-runtime-metadata-<target>` artifact and dispatch
-     `microsoft/amplifier-client-macos/.github/workflows/signed-host-candidate.yml`
-     using the exact `producerSource` and `runtime.sha256`.
-  5. Verify cross-target frozen-source coherence across each configuration group.
-  6. Emit the 6-target `native_candidates` JSON and, when `--deliver` is passed,
-     dispatch and watch `release-delivery.yml`.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
-import sys
 import tempfile
 import time
 import tomllib
@@ -49,34 +33,43 @@ DARWIN_TARGETS = ('darwin-aarch64', 'darwin-x86_64')
 WINDOWS_TARGETS = ('windows-x86_64', 'windows-aarch64')
 SHA40 = re.compile(r'^[a-f0-9]{40}$')
 SHA64 = re.compile(r'^[a-f0-9]{64}$')
+VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
 
 
-def _gh_run(*args, timeout=120):
-    completed = subprocess.run(['gh', *args], capture_output=True, text=True, timeout=timeout)
+def _gh_run(*args, input_bytes=None, timeout=120):
+    completed = subprocess.run(
+        ['gh', *args], input=input_bytes, capture_output=True, timeout=timeout,
+    )
     if completed.returncode:
-        detail = (completed.stderr or completed.stdout or '').strip()
+        detail = (completed.stderr or completed.stdout or b'').decode('utf-8', errors='replace').strip()
         raise RuntimeError(f"gh {' '.join(args[:3])} failed (exit {completed.returncode}): {detail[:300]}")
     return completed.stdout
 
 
 def gh_json(*args, timeout=120):
-    raw = _gh_run('api', *args, timeout=timeout)
+    raw = _gh_run('api', *args, timeout=timeout).decode('utf-8')
     return json.loads(raw) if raw.strip() else None
 
 
 def gh_bytes(*args, timeout=120):
-    completed = subprocess.run(['gh', 'api', *args], capture_output=True, timeout=timeout)
-    if completed.returncode:
-        raise RuntimeError(f"gh api {' '.join(args[:2])} failed (exit {completed.returncode})")
-    return completed.stdout
+    return _gh_run('api', *args, timeout=timeout)
 
 
-def gh_dispatch(repo, workflow, fields, *, ref='main'):
-    cmd = ['workflow', 'run', workflow, '--repo', repo, '--ref', ref]
-    for key, value in fields.items():
-        if value is not None and str(value) != '':
-            cmd.extend(['-f', f'{key}={value}'])
-    _gh_run(*cmd)
+def gh_dispatch(repo: str, workflow: str, fields: dict[str, str], *, ref: str = 'main') -> int | None:
+    """Dispatch via REST with return_run_details=true, returning exact workflow_run_id when supported."""
+    inputs = {k: str(v) for k, v in fields.items() if v is not None and str(v) != ''}
+    body = json.dumps({'ref': ref, 'inputs': inputs, 'return_run_details': True}).encode('utf-8')
+    raw = _gh_run(
+        'api', '--method', 'POST',
+        f'repos/{repo}/actions/workflows/{workflow}/dispatches',
+        '--input', '-',
+        input_bytes=body,
+    ).decode('utf-8')
+    if raw.strip():
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get('workflow_run_id'), int) and data['workflow_run_id'] > 0:
+            return int(data['workflow_run_id'])
+    return None
 
 
 def atomic_write_json(path: Path, data: dict) -> None:
@@ -115,15 +108,15 @@ def list_run_artifacts(repo: str, run_id: int, *, api_json=gh_json) -> list[dict
     raise RuntimeError(f'Artifact listing for {repo}#{run_id} exceeded pagination bound')
 
 
-def download_artifact_json(repo: str, run_id: int, artifact_name: str, filename: str, *, api_json=gh_json, api_bytes=gh_bytes) -> dict:
+def download_artifact_json(repo: str, run_id: int, artifact_name: str, filename: str, *,
+                           api_json=gh_json, api_bytes=gh_bytes) -> dict:
     matches = [
         row for row in list_run_artifacts(repo, run_id, api_json=api_json)
         if row.get('name') == artifact_name and row.get('expired') is False
     ]
     if len(matches) != 1:
         raise RuntimeError(f'Expected one non-expired artifact {artifact_name!r} on {repo}#{run_id}, found {len(matches)}')
-    art_id = matches[0]['id']
-    raw = api_bytes(f'repos/{repo}/actions/artifacts/{art_id}/zip')
+    raw = api_bytes(f"repos/{repo}/actions/artifacts/{matches[0]['id']}/zip")
     with tempfile.TemporaryDirectory(prefix='refresh-art-') as tmp:
         extracted = safe_extract_zip(raw, Path(tmp))
         target = extracted / filename
@@ -132,9 +125,73 @@ def download_artifact_json(repo: str, run_id: int, artifact_name: str, filename:
         return json.loads(target.read_text(encoding='utf-8'))
 
 
-def verify_publication(run_id: int, *, attempt: int | None = None, api_json=gh_json) -> dict:
-    """Resolve and verify an actually published release.yml run and its required artifacts."""
-    endpoint = f'repos/{UNIFIED_REPO}/actions/runs/{run_id}/attempts/{attempt}' if attempt else f'repos/{UNIFIED_REPO}/actions/runs/{run_id}'
+def _read_published_source_from_distributions(run_id: int, artifacts: list[dict], *, api_bytes=gh_bytes) -> tuple[str, str]:
+    """Extract canonical (version, revision) stamped into the published wheel's release-source.json."""
+    matches = [a for a in artifacts if a.get('name') == 'release-distributions' and a.get('expired') is False]
+    if len(matches) != 1:
+        raise ValueError(f'Publication run {run_id} must retain one non-expired release-distributions artifact')
+    raw = api_bytes(f"repos/{UNIFIED_REPO}/actions/artifacts/{matches[0]['id']}/zip")
+    with tempfile.TemporaryDirectory(prefix='refresh-dist-') as tmp:
+        extracted = safe_extract_zip(raw, Path(tmp))
+        wheels = list(extracted.glob('amplifier_unified-*-py3-none-any.whl'))
+        if len(wheels) != 1:
+            raise ValueError(f'Expected one amplifier_unified wheel in release-distributions, found {len(wheels)}')
+        with zipfile.ZipFile(wheels[0]) as whl:
+            if 'amplifier_web/release-source.json' not in whl.namelist():
+                raise ValueError('Published wheel is missing amplifier_web/release-source.json')
+            record = json.loads(whl.read('amplifier_web/release-source.json').decode('utf-8'))
+    version = str(record.get('version', ''))
+    source = str(record.get('revision', ''))
+    if not VERSION_RE.fullmatch(version) or not SHA40.fullmatch(source):
+        raise ValueError('Invalid version or revision inside published wheel release-source.json')
+    return version, source
+
+
+def _resolve_tag_commit(version: str, *, api_json=gh_json) -> str:
+    ref = api_json(f'repos/{UNIFIED_REPO}/git/ref/tags/v{version}')
+    obj = (ref or {}).get('object') or {}
+    sha = str(obj.get('sha', ''))
+    if obj.get('type') == 'tag' and SHA40.fullmatch(sha):
+        tag_obj = api_json(f'repos/{UNIFIED_REPO}/git/tags/{sha}')
+        sha = str(((tag_obj or {}).get('object') or {}).get('sha', ''))
+    if not SHA40.fullmatch(sha):
+        raise ValueError(f'Published tag v{version} does not resolve to a commit SHA')
+    return sha
+
+
+def _preflight_channel_and_release(version: str, *, api_json=gh_json) -> None:
+    """Fail fast before 1-2h of builds if a plan already exists or channels already serve >= version."""
+    rel = api_json(f'repos/{UNIFIED_REPO}/releases/tags/v{version}')
+    if not isinstance(rel, dict) or rel.get('draft') or rel.get('prerelease'):
+        raise ValueError(f'GitHub release v{version} is not a stable published release')
+    asset_names = {a.get('name') for a in rel.get('assets', []) if a.get('state') == 'uploaded'}
+    if 'release-delivery-plan.json' in asset_names:
+        raise ValueError(
+            f'Release v{version} already has a frozen release-delivery-plan.json; '
+            'resume delivery directly or cut a new deferred release version.'
+        )
+    channels_raw = api_json(f'repos/{UNIFIED_REPO}/contents/channels.json?ref=release-channels')
+    if isinstance(channels_raw, dict) and channels_raw.get('encoding') == 'base64':
+        catalog = json.loads(base64.b64decode(channels_raw['content']).decode('utf-8'))
+        recommended = (catalog.get('channels') or {}).get('recommended') or {}
+        target_ver = tuple(map(int, version.split('.')))
+        for target, entry in recommended.items():
+            url = str((entry or {}).get('url', ''))
+            match = re.search(r'/releases/download/v(\d+\.\d+\.\d+)/', url)
+            if match and tuple(map(int, match[1].split('.'))) >= target_ver:
+                raise ValueError(
+                    f'Recommended channel for {target} already serves v{match[1]} (>= v{version}); '
+                    'cut a newer version with delivery_mode=defer-for-runtime-refresh.'
+                )
+
+
+def verify_publication(run_id: int, *, attempt: int | None = None,
+                       api_json=gh_json, api_bytes=gh_bytes) -> dict:
+    """Resolve and verify an actually published release.yml run using its canonical stamped wheel."""
+    endpoint = (
+        f'repos/{UNIFIED_REPO}/actions/runs/{run_id}/attempts/{attempt}'
+        if attempt else f'repos/{UNIFIED_REPO}/actions/runs/{run_id}'
+    )
     run = api_json(endpoint)
     if (run.get('id') != int(run_id)
             or run.get('path') != '.github/workflows/release.yml'
@@ -151,25 +208,25 @@ def verify_publication(run_id: int, *, attempt: int | None = None, api_json=gh_j
     if len(release_jobs) != 1 or release_jobs[0].get('conclusion') != 'success':
         raise ValueError(f'Run {run_id} did not complete its release publication job cleanly')
 
-    active_names = {
-        row['name'] for row in list_run_artifacts(UNIFIED_REPO, int(run_id), api_json=api_json)
-        if row.get('expired') is False
-    }
+    artifacts = list_run_artifacts(UNIFIED_REPO, int(run_id), api_json=api_json)
+    active_names = {row['name'] for row in artifacts if row.get('expired') is False}
     missing = {'release-distributions', 'host-source-resolution'} - active_names
     if missing:
         raise ValueError(f'Publication run {run_id} is missing required non-expired artifacts: {", ".join(sorted(missing))}')
 
-    source = run['head_sha']
+    # Resolve canonical (version, source) from the stamped wheel, NOT blindly run['head_sha']
+    # (which differs from release_revision on manual workflow_dispatch publications).
+    version, source = _read_published_source_from_distributions(int(run_id), artifacts, api_bytes=api_bytes)
+    tag_commit = _resolve_tag_commit(version, api_json=api_json)
+    if tag_commit != source:
+        raise ValueError(f'Published tag v{version} points to {tag_commit}, not wheel source {source}')
+
+    _preflight_channel_and_release(version, api_json=api_json)
+
     pyproject = api_json(f'repos/{UNIFIED_REPO}/contents/pyproject.toml?ref={source}')
     text = base64.b64decode(pyproject['content']).decode('utf-8')
-    parsed = tomllib.loads(text)
-    version = str(parsed['project']['version'])
-    if not re.fullmatch(r'\d+\.\d+\.\d+', version):
-        raise ValueError(f'Invalid version in published pyproject.toml: {version!r}')
-
-    tag_ref = api_json(f'repos/{UNIFIED_REPO}/git/ref/tags/v{version}')
-    if not tag_ref:
-        raise ValueError(f'Published tag v{version} not found')
+    if str(tomllib.loads(text)['project']['version']) != version:
+        raise ValueError(f'pyproject.toml at {source} does not match published version {version}')
 
     return {
         'runId': int(run_id),
@@ -207,7 +264,7 @@ def check_authored_pins(pyproject_text: str, *, api_json=gh_json) -> list[dict]:
 
 def validate_runtime_metadata(meta: dict, *, expected_source: str, expected_target: str,
                               expected_producer_run: int, expected_app_run: int) -> dict:
-    """Validate compact consumer-runtime-metadata-<target> before dispatching macOS signing."""
+    """Validate compact consumer-runtime-metadata-<target> before signing or delivery."""
     if meta.get('schemaVersion') != 1:
         raise ValueError(f'Unsupported runtime metadata schema: {meta.get("schemaVersion")!r}')
     if meta.get('target') != expected_target:
@@ -269,17 +326,14 @@ def build_native_candidates(state: dict) -> dict[str, dict[str, int]]:
     return result
 
 
+def overrides_digest(overrides_text: str) -> str:
+    return hashlib.sha256(overrides_text.encode('utf-8')).hexdigest() if overrides_text else ''
+
+
 def init_or_load_state(state_path: Path, pub: dict, *, producer_source: str,
-                       macos_target: str, skip_darwin_first_chat: bool) -> dict:
-    if state_path.is_file():
-        state = json.loads(state_path.read_text(encoding='utf-8'))
-        if (state.get('schemaVersion') != 1
-                or state.get('publicationRun') != pub['runId']
-                or state.get('source') != pub['source']
-                or state.get('version') != pub['version']):
-            raise ValueError(f'State file {state_path} belongs to a different release; use a new --state-file')
-        return state
-    state = {
+                       macos_target: str, skip_darwin_first_chat: bool,
+                       source_overrides_sha256: str = '') -> dict:
+    expected_cfg = {
         'schemaVersion': 1,
         'publicationRun': pub['runId'],
         'publicationAttempt': pub['attempt'],
@@ -288,10 +342,22 @@ def init_or_load_state(state_path: Path, pub: dict, *, producer_source: str,
         'producerSource': producer_source,
         'macosDeploymentTarget': macos_target,
         'skipDarwinFirstChat': skip_darwin_first_chat,
-        'unified': {},
-        'signed': {},
-        'delivery': {},
+        'sourceOverridesSha256': source_overrides_sha256,
     }
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        mismatches = [
+            f'{k}: saved={state.get(k)!r} vs requested={v!r}'
+            for k, v in expected_cfg.items()
+            if state.get(k) != v
+        ]
+        if mismatches:
+            raise ValueError(
+                f'State file {state_path} configuration differs ({"; ".join(mismatches)}); '
+                'match the original arguments/producer or start a new --state-file.'
+            )
+        return state
+    state = {**expected_cfg, 'unified': {}, 'signed': {}, 'delivery': {}}
     atomic_write_json(state_path, state)
     return state
 
@@ -302,26 +368,55 @@ def _latest_run_id(repo: str, workflow: str, *, api_json=gh_json) -> int:
     return max((int(r['id']) for r in runs), default=0)
 
 
+def _known_run_ids(state: dict, repo: str) -> set[int]:
+    ids: set[int] = set()
+    if repo == UNIFIED_REPO:
+        for rec in state.get('unified', {}).values():
+            if rec.get('runId'):
+                ids.add(int(rec['runId']))
+        if state.get('delivery', {}).get('runId'):
+            ids.add(int(state['delivery']['runId']))
+    elif repo == MACOS_REPO:
+        for rec in state.get('signed', {}).values():
+            if rec.get('runId'):
+                ids.add(int(rec['runId']))
+    return ids
+
+
 def _await_dispatched_run(repo: str, workflow: str, *, after_id: int,
+                          dispatched_run_id: int | None = None,
+                          exclude_ids: set[int] | None = None,
                           expected_head_sha: str | None = None,
                           expected_job_prefix: str | None = None,
                           api_json=gh_json, sleep=time.sleep) -> tuple[int, int]:
+    """Resolve an exact dispatched run; fail closed on ambiguity rather than guessing."""
+    if dispatched_run_id is not None:
+        run = api_json(f'repos/{repo}/actions/runs/{dispatched_run_id}')
+        return int(run['id']), int(run.get('run_attempt', 1))
+
+    excluded = set(exclude_ids or ())
     for _ in range(18):
         data = api_json(f'repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=10')
-        newer = sorted(
-            [r for r in (data.get('workflow_runs') or []) if int(r['id']) > after_id],
-            key=lambda r: int(r['id']),
-        )
-        for run in newer:
-            if expected_head_sha and run.get('head_sha') != expected_head_sha:
-                continue
-            rid = int(run['id'])
-            attempt = int(run.get('run_attempt', 1))
-            if not expected_job_prefix:
-                return rid, attempt
-            jobs = api_json(f'repos/{repo}/actions/runs/{rid}/jobs?per_page=30').get('jobs') or []
-            if any(j.get('name', '').startswith(expected_job_prefix) for j in jobs):
-                return rid, attempt
+        newer = [
+            r for r in (data.get('workflow_runs') or [])
+            if int(r['id']) > after_id and int(r['id']) not in excluded
+            and (not expected_head_sha or r.get('head_sha') == expected_head_sha)
+        ]
+        if expected_job_prefix:
+            matched = []
+            for run in newer:
+                jobs = api_json(f'repos/{repo}/actions/runs/{int(run["id"])}/jobs?per_page=30').get('jobs') or []
+                if any(j.get('name', '').startswith(expected_job_prefix) for j in jobs):
+                    matched.append(run)
+            newer = matched
+        if len(newer) == 1:
+            return int(newer[0]['id']), int(newer[0].get('run_attempt', 1))
+        if len(newer) > 1:
+            ids = ', '.join(str(r['id']) for r in newer)
+            raise RuntimeError(
+                f'Ambiguous concurrent dispatches for {repo}/{workflow} after {after_id} (found runs: {ids}). '
+                'Inspect GitHub Actions and record the exact runId in the state file before resuming.'
+            )
         sleep(5)
     raise RuntimeError(
         f'Dispatched {repo}/{workflow} after run {after_id}, but run readback was not confirmed. '
@@ -339,7 +434,7 @@ def _refresh_run_status(repo: str, rec: dict, *, api_json=gh_json) -> dict:
 
 
 def _reconcile_resumed_state(state: dict, state_path: Path, *, api_json=gh_json) -> None:
-    """Re-verify recorded runs via GitHub API on resume and clear only failed/cancelled entries."""
+    """Re-verify recorded runs via GitHub API on resume and clear only failed/stale entries."""
     for target in ALL_TARGETS:
         rec = state['unified'].get(target)
         if not rec:
@@ -355,6 +450,13 @@ def _reconcile_resumed_state(state: dict, state_path: Path, *, api_json=gh_json)
                 print(f'[{target}] previous run {rec["runId"]} ended {rec["conclusion"]}; will retry')
                 state['unified'].pop(target)
                 state['signed'].pop(target, None)
+            elif target in DARWIN_TARGETS and target in state['signed']:
+                srec = state['signed'][target]
+                if (srec.get('originalRun') != int(rec['runId'])
+                        or (srec.get('originalAttempt') is not None
+                            and int(srec['originalAttempt']) != int(rec['attempt']))):
+                    print(f'[signed {target}] producer run/attempt changed; invalidating stale signed entry')
+                    state['signed'].pop(target)
     for target in DARWIN_TARGETS:
         rec = state['signed'].get(target)
         if not rec:
@@ -374,11 +476,13 @@ def _reconcile_resumed_state(state: dict, state_path: Path, *, api_json=gh_json)
 
 def _dispatch_missing_unified(state: dict, state_path: Path, pub: dict, *,
                               producer_source: str, macos_target: str,
-                              skip_darwin_first_chat: bool, overrides_text: str) -> None:
+                              skip_darwin_first_chat: bool, overrides_text: str,
+                              dispatch_fn=gh_dispatch, api_json=gh_json, sleep=time.sleep) -> None:
     for target in ALL_TARGETS:
         if target in state['unified']:
             continue
-        after_id = _latest_run_id(UNIFIED_REPO, 'consumer-host-candidates.yml')
+        after_id = _latest_run_id(UNIFIED_REPO, 'consumer-host-candidates.yml', api_json=api_json)
+        known = _known_run_ids(state, UNIFIED_REPO)
         state['unified'][target] = {'dispatchPending': True, 'target': target}
         atomic_write_json(state_path, state)
         fields = {
@@ -393,10 +497,12 @@ def _dispatch_missing_unified(state: dict, state_path: Path, pub: dict, *,
         if overrides_text:
             fields['source_overrides'] = overrides_text
         print(f'Dispatching consumer-host-candidates.yml for {target}...')
-        gh_dispatch(UNIFIED_REPO, 'consumer-host-candidates.yml', fields, ref='main')
+        dispatched_id = dispatch_fn(UNIFIED_REPO, 'consumer-host-candidates.yml', fields, ref='main')
         rid, attempt = _await_dispatched_run(
             UNIFIED_REPO, 'consumer-host-candidates.yml',
-            after_id=after_id, expected_head_sha=producer_source,
+            after_id=after_id, dispatched_run_id=dispatched_id, exclude_ids=known,
+            expected_head_sha=producer_source, expected_job_prefix=f'native ({target},',
+            api_json=api_json, sleep=sleep,
         )
         state['unified'][target] = {
             'dispatchPending': False, 'target': target,
@@ -406,25 +512,29 @@ def _dispatch_missing_unified(state: dict, state_path: Path, pub: dict, *,
         print(f'  -> {target}: run {rid} (attempt {attempt})')
 
 
-def _dispatch_signed_darwin(state: dict, state_path: Path, pub: dict, target: str) -> None:
+def _dispatch_signed_darwin(state: dict, state_path: Path, pub: dict, target: str, *,
+                            dispatch_fn=gh_dispatch, api_json=gh_json, api_bytes=gh_bytes,
+                            sleep=time.sleep) -> None:
     rec = state['unified'][target]
     meta = download_artifact_json(
         UNIFIED_REPO, int(rec['runId']),
         f'consumer-runtime-metadata-{target}', 'runtime-metadata.json',
+        api_json=api_json, api_bytes=api_bytes,
     )
     validate_runtime_metadata(
         meta, expected_source=pub['source'], expected_target=target,
         expected_producer_run=int(rec['runId']), expected_app_run=pub['runId'],
     )
-    after_id = _latest_run_id(MACOS_REPO, 'signed-host-candidate.yml')
+    after_id = _latest_run_id(MACOS_REPO, 'signed-host-candidate.yml', api_json=api_json)
+    known = _known_run_ids(state, MACOS_REPO)
     state['signed'][target] = {
         'dispatchPending': True, 'target': target,
-        'originalRun': int(rec['runId']), 'runtimeSha256': meta['runtime']['sha256'],
-        'producerSource': meta['producerSource'],
+        'originalRun': int(rec['runId']), 'originalAttempt': int(rec['attempt']),
+        'runtimeSha256': meta['runtime']['sha256'], 'producerSource': meta['producerSource'],
     }
     atomic_write_json(state_path, state)
     print(f'Dispatching {MACOS_REPO}/signed-host-candidate.yml for {target} (from run {rec["runId"]})...')
-    gh_dispatch(MACOS_REPO, 'signed-host-candidate.yml', {
+    dispatched_id = dispatch_fn(MACOS_REPO, 'signed-host-candidate.yml', {
         'source': pub['source'],
         'producer_source': meta['producerSource'],
         'original_run': str(rec['runId']),
@@ -435,10 +545,15 @@ def _dispatch_signed_darwin(state: dict, state_path: Path, pub: dict, target: st
         'application_attempt': str(pub['attempt']),
         'target': target,
     }, ref='main')
-    s_rid, s_attempt = _await_dispatched_run(MACOS_REPO, 'signed-host-candidate.yml', after_id=after_id)
+    s_rid, s_attempt = _await_dispatched_run(
+        MACOS_REPO, 'signed-host-candidate.yml',
+        after_id=after_id, dispatched_run_id=dispatched_id, exclude_ids=known,
+        api_json=api_json, sleep=sleep,
+    )
     state['signed'][target].update(
         dispatchPending=False, runId=s_rid, attempt=s_attempt, status='queued', conclusion=None,
     )
+    atomic_write_json(state_path, state)
     print(f'  -> signed {target}: run {s_rid} (attempt {s_attempt})')
 
 
@@ -446,10 +561,12 @@ def _poll_candidates(state: dict, state_path: Path, pub: dict, *, poll_seconds: 
     while True:
         pending = False
         failed = []
+        summary = []
         for target in ALL_TARGETS:
             rec = state['unified'][target]
             if rec.get('status') != 'completed':
                 _refresh_run_status(UNIFIED_REPO, rec)
+            summary.append(f'{target}={rec.get("conclusion") or rec.get("status")}')
             if rec.get('status') != 'completed':
                 pending = True
             elif rec.get('conclusion') != 'success':
@@ -464,11 +581,13 @@ def _poll_candidates(state: dict, state_path: Path, pub: dict, *, poll_seconds: 
                 continue
             if srec.get('status') != 'completed':
                 _refresh_run_status(MACOS_REPO, srec)
+            summary.append(f'signed:{target}={srec.get("conclusion") or srec.get("status")}')
             if srec.get('status') != 'completed':
                 pending = True
             elif srec.get('conclusion') != 'success':
                 failed.append(f'signed:{target}#{srec["runId"]}={srec["conclusion"]}')
         atomic_write_json(state_path, state)
+        print(f'[{time.strftime("%H:%M:%S")}] ' + ', '.join(summary))
         if failed:
             raise RuntimeError(f'Candidate builds failed: {", ".join(failed)}. Resume with --state-file {state_path} after inspecting.')
         if not pending:
@@ -476,39 +595,57 @@ def _poll_candidates(state: dict, state_path: Path, pub: dict, *, poll_seconds: 
         time.sleep(poll_seconds)
 
 
-def _deliver_release(state: dict, state_path: Path, pub: dict, candidates: dict, *, poll_seconds: int) -> int:
+def _deliver_release(state: dict, state_path: Path, pub: dict, candidates: dict, *,
+                     poll_seconds: int, dispatch_fn=gh_dispatch, api_json=gh_json, sleep=time.sleep) -> int:
     if state['delivery'].get('dispatchPending') and not state['delivery'].get('runId'):
         raise RuntimeError(f'Previous delivery dispatch was unconfirmed in {state_path}; inspect Actions before retrying.')
     if not state['delivery'].get('runId'):
-        after_id = _latest_run_id(UNIFIED_REPO, 'release-delivery.yml')
+        after_id = _latest_run_id(UNIFIED_REPO, 'release-delivery.yml', api_json=api_json)
+        known = _known_run_ids(state, UNIFIED_REPO)
         state['delivery'] = {'dispatchPending': True}
         atomic_write_json(state_path, state)
         print(f'\nDispatching release-delivery.yml for v{pub["version"]} (publication_run_id={pub["runId"]})...')
-        gh_dispatch(UNIFIED_REPO, 'release-delivery.yml', {
+        dispatched_id = dispatch_fn(UNIFIED_REPO, 'release-delivery.yml', {
             'publication_run_id': str(pub['runId']),
             'native_candidates': json.dumps(candidates, sort_keys=True, separators=(',', ':')),
         }, ref='main')
-        d_rid, d_attempt = _await_dispatched_run(UNIFIED_REPO, 'release-delivery.yml', after_id=after_id)
+        d_rid, d_attempt = _await_dispatched_run(
+            UNIFIED_REPO, 'release-delivery.yml',
+            after_id=after_id, dispatched_run_id=dispatched_id, exclude_ids=known,
+            api_json=api_json, sleep=sleep,
+        )
         state['delivery'] = {'dispatchPending': False, 'runId': d_rid, 'attempt': d_attempt, 'status': 'queued', 'conclusion': None}
         atomic_write_json(state_path, state)
         print(f'  -> release-delivery.yml run {d_rid}')
     while True:
-        _refresh_run_status(UNIFIED_REPO, state['delivery'])
+        _refresh_run_status(UNIFIED_REPO, state['delivery'], api_json=api_json)
         atomic_write_json(state_path, state)
         if state['delivery']['status'] == 'completed':
             break
-        time.sleep(poll_seconds)
+        sleep(poll_seconds)
     if state['delivery']['conclusion'] != 'success':
-        raise RuntimeError(f'release-delivery.yml run {state["delivery"]["runId"]} ended {state["delivery"]["conclusion"]}')
+        rid = state['delivery']['runId']
+        raise RuntimeError(
+            f'release-delivery.yml run {rid} ended {state["delivery"]["conclusion"]}. '
+            'Inspect that run and any frozen release-delivery-plan.json before resuming manually via '
+            f'gh workflow run release-delivery.yml -f publication_run_id={pub["runId"]} (do not blindly clear delivery state).'
+        )
     return int(state['delivery']['runId'])
 
 
 def orchestrate(args) -> dict:
     pub = verify_publication(args.publication_run, attempt=args.attempt)
-    main_ref = gh_json(f'repos/{UNIFIED_REPO}/git/ref/heads/main')
-    producer_source = str((main_ref.get('object') or {}).get('sha', ''))
+    default_dir = Path(os.environ['AMPLIFIER_SCRATCH_DIR']) if os.environ.get('AMPLIFIER_SCRATCH_DIR') else Path(tempfile.gettempdir())
+    state_path = args.state_file or (default_dir / f'refresh-runtimes-{pub["runId"]}.json')
+
+    if state_path.is_file() and not args.dry_run:
+        saved = json.loads(state_path.read_text(encoding='utf-8'))
+        producer_source = str(saved.get('producerSource', ''))
+    else:
+        main_ref = gh_json(f'repos/{UNIFIED_REPO}/git/ref/heads/main')
+        producer_source = str((main_ref.get('object') or {}).get('sha', ''))
     if not SHA40.fullmatch(producer_source):
-        raise RuntimeError(f'Could not resolve {UNIFIED_REPO} main SHA')
+        raise RuntimeError(f'Could not resolve {UNIFIED_REPO} producer SHA')
 
     overrides_text = Path(args.source_overrides).read_text(encoding='utf-8').strip() if args.source_overrides else ''
     pin_checks = check_authored_pins(pub['pyprojectText'])
@@ -526,17 +663,17 @@ def orchestrate(args) -> dict:
         'source': pub['source'], 'producerSource': producer_source,
         'macosDeploymentTarget': args.macos_deployment_target,
         'skipDarwinFirstChat': args.skip_darwin_first_chat, 'deliver': args.deliver,
-        'pinChecks': pin_checks, 'targets': list(ALL_TARGETS),
+        'stateFile': str(state_path), 'pinChecks': pin_checks, 'targets': list(ALL_TARGETS),
     }
     if args.dry_run:
         print(json.dumps({'dryRun': True, **plan_preview}, indent=2))
         return plan_preview
 
-    default_dir = Path(os.environ['AMPLIFIER_SCRATCH_DIR']) if os.environ.get('AMPLIFIER_SCRATCH_DIR') else Path.cwd()
-    state_path = args.state_file or (default_dir / f'refresh-runtimes-{pub["runId"]}.json')
+    print(f'State file: {state_path}')
     state = init_or_load_state(
         state_path, pub, producer_source=producer_source,
         macos_target=args.macos_deployment_target, skip_darwin_first_chat=args.skip_darwin_first_chat,
+        source_overrides_sha256=overrides_digest(overrides_text),
     )
     _reconcile_resumed_state(state, state_path)
     _dispatch_missing_unified(
@@ -545,6 +682,15 @@ def orchestrate(args) -> dict:
         skip_darwin_first_chat=args.skip_darwin_first_chat, overrides_text=overrides_text,
     )
     _poll_candidates(state, state_path, pub, poll_seconds=args.poll_seconds)
+
+    # Verify compact runtime metadata for ALL 6 unified targets before delivery
+    for target in ALL_TARGETS:
+        rid = int(state['unified'][target]['runId'])
+        meta = download_artifact_json(UNIFIED_REPO, rid, f'consumer-runtime-metadata-{target}', 'runtime-metadata.json')
+        validate_runtime_metadata(
+            meta, expected_source=pub['source'], expected_target=target,
+            expected_producer_run=rid, expected_app_run=pub['runId'],
+        )
 
     frozen_by_target = {
         target: download_artifact_json(
@@ -606,7 +752,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         orchestrate(args)
-    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+    except (ValueError, RuntimeError, KeyError, OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f'Runtime refresh stopped: {exc}\n')
     return 0
 

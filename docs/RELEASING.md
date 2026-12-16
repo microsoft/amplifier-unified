@@ -100,6 +100,9 @@ mandatory when worker declarations change.
    - Automatic `workflow_run` `release-delivery.yml` exits green with
      `status=deferred-for-runtime-refresh` without freezing a stale-runtime plan
      or writing to `release-channels`.
+   - Note: because channels enforce monotonic versions, do not promote a newer
+     ordinary release before delivering the deferred one (otherwise the deferred
+     version cannot be promoted and a newer deferred release is needed).
 3. **Build all 6 fresh runtimes, sign macOS, and deliver in one command**
    (requires existing `gh` auth with workflow-dispatch access on
    `microsoft/amplifier-unified` and `microsoft/amplifier-client-macos`; no new

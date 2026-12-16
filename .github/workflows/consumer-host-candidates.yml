@@ -805,6 +805,7 @@ jobs:
           path: ${{ runner.temp }}/wsl-capabilities.json
           if-no-files-found: warn
       - name: Project compact runtime dispatch metadata
+        id: runtime-meta
         if: success()
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -819,7 +820,12 @@ jobs:
           root = Path(os.environ['RUNNER_TEMP']) / 'native-consumer'
           candidate = json.loads((root / 'candidate.json').read_bytes())
           inputs = json.loads((root / 'producer-inputs.json').read_bytes())
-          runtime = candidate['composition']['runtime']
+          composition = candidate.get('composition')
+          runtime = composition.get('runtime') if isinstance(composition, dict) else None
+          if not isinstance(runtime, dict):
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out_fh:
+                  out_fh.write('present=false\n')
+              raise SystemExit(0)
           metadata = {
               'schemaVersion': 1,
               'version': candidate['version'],
@@ -840,9 +846,11 @@ jobs:
           }
           out = Path(os.environ['RUNNER_TEMP']) / 'runtime-metadata.json'
           out.write_text(json.dumps(metadata, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out_fh:
+              out_fh.write('present=true\n')
           PY
       - name: Retain compact runtime dispatch metadata
-        if: success()
+        if: success() && steps.runtime-meta.outputs.present == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: consumer-runtime-metadata-${{ matrix.target }}

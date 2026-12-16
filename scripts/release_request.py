@@ -364,6 +364,9 @@ def _drift_allowlist(root):
             match = re.match(r'^git\+https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?(?:@|#|$)', str(uri))
             if match and match[1] not in repos:
                 repos.append(match[1])
+    for repo in sorted(_authored_git_pins(root)):
+        if repo not in repos:
+            repos.append(repo)
     return tuple(repos)
 
 
@@ -501,21 +504,24 @@ def drift(root, directory, api, *, delivery_mode='auto-retain-runtime',
     basis = 'declared-fallback'
     basis_error = None
     try:
-        basis, runtime_label, packaged = _packaged_runtime_revisions(api, fetch_url=fetch_url)
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, urllib.error.URLError, json.JSONDecodeError) as exc:
+        basis, runtime_label, packaged = _packaged_runtime_revisions(api, fetch_url=fetch_url, timeout=DRIFT_CALL_TIMEOUT)
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile,
+            subprocess.TimeoutExpired, urllib.error.URLError, json.JSONDecodeError) as exc:
         basis_error = str(exc)
 
+    loop_started = time.monotonic()
     rows = []
     timed_out = False
     for repo in repos:
-        remaining = deadline - (time.monotonic() - started)
+        remaining = deadline - (time.monotonic() - loop_started)
         if remaining <= 0.5:
             timed_out = True
             upstream = None
         else:
             try:
                 upstream = fetch_main(repo, timeout=min(DRIFT_CALL_TIMEOUT, max(1, int(remaining))))
-            except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            except (ValueError, KeyError, OSError, TypeError, AttributeError,
+                    subprocess.TimeoutExpired, json.JSONDecodeError):
                 upstream = None
         pkg_sha = packaged.get(repo)
         pin_info = pins.get(repo)
@@ -656,11 +662,14 @@ def open_pr(run_id, *, repository='microsoft/amplifier-unified', attempt=None,
     tree = branch_res.get('tree')
     if (branch_res.get('branch') != expected_branch or failure.get('branch') != expected_branch
             or chosen.get('branch') != expected_branch or failure.get('head') != head
-            or chosen.get('base') != base or str(chosen.get('requestRun')) != str(run_id)):
-        raise ValueError('Retained release-request artifacts disagree on branch, head, base, or run ID')
+            or chosen.get('base') != base or str(chosen.get('requestRun')) != str(run_id)
+            or chosen.get('repository') != repository
+            or (run_info.get('head_sha') and base != run_info.get('head_sha'))):
+        raise ValueError('Retained release-request artifacts disagree on branch, head, base, repository, or run ID')
     marker = pr_state({'body': body})
     if (str(marker.get('run')) != str(run_id) or marker.get('head') != head
-            or marker.get('base') != base or marker.get('tree') != tree):
+            or marker.get('base') != base or marker.get('tree') != tree
+            or marker.get('inputSha256') != chosen.get('inputSha256')):
         raise ValueError('Retained maintainer-pr-body.md marker does not match branch-result.json')
 
     remote_head = matching_ref(api, 'heads', expected_branch)
@@ -677,9 +686,13 @@ def open_pr(run_id, *, repository='microsoft/amplifier-unified', attempt=None,
         raise ValueError('Multiple PRs claim this release request branch')
     if existing:
         pr = existing[0]
-        if pr['head']['sha'] != head or pr['base']['ref'] != 'main':
+        old = pr_state(pr)
+        expected_state = {k: v for k, v in marker.items() if k != 'fastDispatchRequested'}
+        observed_state = {k: v for k, v in old.items() if k != 'fastDispatchRequested'}
+        if observed_state != expected_state or pr['head']['sha'] != head or pr['base']['ref'] != 'main':
             raise ValueError('Existing PR identity differs from this retained release request')
-        return {'status': 'existing-pr', 'pr': pr['html_url'], 'number': pr['number'],
+        status = 'existing-closed-request' if pr['state'] != 'open' else 'existing-pr'
+        return {'status': status, 'pr': pr['html_url'], 'number': pr['number'],
                 'state': pr['state'], 'head': head, 'version': chosen['version']}
 
     require_available(api, expected_branch, chosen['version'])
@@ -746,8 +759,9 @@ def main():
                     for check in result.get('checks', []):
                         summary.write(f"\n- [Fast run {check['id']}]({check['html_url']}): {check['status']} / {check['conclusion'] or 'pending'}\n")
         print(json.dumps(result))
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
-        write(directory / 'failure.json', {'stage': args.command, 'error': str(error)})
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
+        if args.command != 'drift':
+            write(directory / 'failure.json', {'stage': args.command, 'error': str(error)})
         parser.exit(1, f'Release request stopped: {error}\n')
 
 
