@@ -8,7 +8,7 @@
       "computer": "Windows 11, Intel or AMD",
       "label": "Intel or AMD",
       "link_text": "Amplifier Setup",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-x86_64.exe",
+      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-x86_64.exe",
       "preview": false
     },
     {
@@ -17,7 +17,7 @@
       "computer": "Windows 11, ARM64",
       "label": "ARM64",
       "link_text": "Amplifier Setup",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-aarch64.exe",
+      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-aarch64.exe",
       "preview": false
     },
     {
