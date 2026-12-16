@@ -592,8 +592,8 @@ async def test_http_native_continuation_is_explicit_and_never_replaces_saved_mes
     assert all(row['displayOnly'] and 'nativeIndex' not in row and 'nativeMessageId' not in row for row in first['items'])
     older = await (await client.get('/api/conversation/detail', params={**query, 'native': 'true', 'before': first['before']})).json()
     assert len(older['items']) == 40 and not older['hasEarlier']
-    text = await (await client.get('/api/conversation/detail', params=first['items'][-1]['textDetail'])).json()
-    assert text['value'] == 'native-139' + 'x' * 5000
+    assert first['items'][-1]['text'] == 'native-139' + 'x' * 5000
+    assert 'textDetail' not in first['items'][-1]
     assert json.dumps(session['messages']) == canonical
 
 

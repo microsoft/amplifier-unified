@@ -250,8 +250,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
 
     async def conversation_detail(request):
         from .browser_detail import page, read_text
-        if request.query.get('peerPreview'):
-            return web.json_response(await service.peer_preview.read_text(dict(request.query)))
         session = service._session(request.query.get('sessionId'), hydrate=False)
         from .work_windows import web_context
         windows = service.event_log_view.windows
@@ -355,16 +353,14 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             _raw_window=True)
         if 'messages' in result:
             # SQLite belongs to this event loop, not the transcript-read worker.
-            # Bind raw text before compacting; a >4096-character prompt must not
-            # lose its provenance merely because its display body is deferred.
-            from .browser_detail import compact, TEXT_LIMIT, enrich_recovery
+            from .browser_detail import compact, enrich_recovery
             from .message_interactions import annotate
             from .peer_attribution import derive, display_annotations
             rows = derive(session, result['messages'], service.peer_attribution.resolve)
             annotation_source = {'messageAnnotations': display_annotations(session, (row.get('id') for row in rows))}
             messages = []
             for row in rows:
-                item = compact(annotate(annotation_source, row, status_source=session), session['id'], 'messages', TEXT_LIMIT)
+                item = compact(annotate(annotation_source, row, status_source=session), session['id'], 'messages')
                 if row.get('attribution'):
                     item['attribution'] = row['attribution']
                 messages.append(item)

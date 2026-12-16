@@ -29,10 +29,11 @@ async def test_selected_and_active_histories_are_bounded_with_complete_on_demand
     queue=app.subscribe()
     for panel in ('settings','appearance',None):
         response=await app.dispatch('view.update',{'patch':{'panel':panel}})
-        assert len(json.dumps(response['state']))<950000
-        assert len(json.dumps(queue.get_nowait()))<950000
+        assert len(json.dumps(response['state']))<1100000
+        assert len(json.dumps(queue.get_nowait()))<1100000
     for session in app.browser_state()['sessions']:
         assert len(session['messages'])==60 and len(session['execution']['nodes'])==0
+        assert all('textDetail' not in row for row in session['messages'])
         assert session['execution']['aggregateUsage']['costUsd']==2
     for part,amount in [('messages',520),('nodes',400)]:
         read=[];before=None
@@ -48,19 +49,21 @@ async def test_selected_and_active_histories_are_bounded_with_complete_on_demand
     # remain present in the next frame rather than waiting for a detail fetch.
     for index in range(20):
         await app.on_runtime_event('execution.event',{'sessionId':second['id'],'id':f'burst-{index}','turnId':'turn','kind':'tool','phase':'completed','summary':'burst result '*1000})
-        assert len(json.dumps(queue.get_nowait()))<950000
+        assert len(json.dumps(queue.get_nowait()))<1100000
     await app.on_runtime_event('approval.requested',{'sessionId':second['id'],'id':'permission','title':'Fixture approval'})
     assert next(row for row in queue.get_nowait()['sessions'] if row['id']==second['id'])['approvals'][0]['id']=='permission'
     app.unsubscribe(queue)
 
 def test_text_chunks_use_content_identity_and_reject_stale_or_removed_records():
-    session=heavy();view=project(session);row=view['messages'][0];ref=row['textDetail']
+    session=heavy();view=project(session);row=view['messages'][0]
+    assert row['text']==session['messages'][460]['text'] and 'textDetail' not in row
+    node_row=page(session,'nodes')['items'][0];ref=node_row['summaryDetail']
     text='';offset=0
     while True:
         result=read_text(session,{**ref,'offset':offset});text+=result['value'];offset=result['nextOffset']
         if offset is None:break
-    assert text==session['messages'][460]['text']
-    session['messages'][460]['text']='Changed'
+    assert text==session['execution']['nodes'][300]['summary']
+    session['execution']['nodes'][300]['summary']='Changed'
     with pytest.raises(ValueError,match='changed'):read_text(session,ref)
     with pytest.raises(ValueError,match='history changed'):page(session,'messages','missing')
     assert page(session,'messages')['userOffset']==230

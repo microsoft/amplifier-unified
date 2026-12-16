@@ -105,21 +105,26 @@ async def test_initial_saved_render_budget_keeps_all_older_messages_and_authorit
 
 
 @pytest.mark.asyncio
-async def test_large_body_is_bounded_on_wire_and_read_by_exact_window_owner(tmp_path, monkeypatch):
+async def test_large_body_is_delivered_in_full_and_read_text_enforces_window_owner(tmp_path, monkeypatch):
+    import hashlib
     from amplifier_web import automatic_history
     monkeypatch.setattr(automatic_history, 'amplifier_home', lambda: tmp_path)
     text = 'x' * 10000
     transcript(tmp_path, [{'role': 'assistant', 'content': text}])
     service, session = service_for(tmp_path)
     await service.history.load('app')
-    row = service.history.windows.project(session)['messages'][0]
-    assert len(row['text']) == 4096
-    detail = await service.history.windows.read_text('app', {**row['textDetail'], 'limit': 20000})
+    view = service.history.windows.project(session)
+    row = view['messages'][0]
+    assert row['text'] == text and 'textDetail' not in row
+    ref = {'sessionId': 'app', 'part': 'messages', 'id': row['id'], 'field': 'text',
+           'windowKey': view['messageWindow']['windowKey'],
+           'digest': hashlib.sha256(text.encode()).hexdigest()}
+    detail = await service.history.windows.read_text('app', {**ref, 'limit': 20000})
     assert detail['value'] == text
     with pytest.raises(ValueError):
-        await service.history.windows.read_text('other', row['textDetail'])
+        await service.history.windows.read_text('other', ref)
     with pytest.raises(ValueError):
-        await service.history.windows.read_text('app', {**row['textDetail'], 'windowKey': 'not-owned'})
+        await service.history.windows.read_text('app', {**ref, 'windowKey': 'not-owned'})
 
 
 @pytest.mark.asyncio
@@ -227,8 +232,12 @@ async def test_cold_web_saved_resource_keeps_canonical_ids_without_any_field_hyd
         assert [row['id'] for row in view['messages']] == [str(i) for i in range(220, 240)]
         assert not any(row.get('displayOnly') for row in view['messages'])
         assert dict.get(cold, '_coldFields')['messages'] == reference
-        detail = view['messages'][-1]['textDetail']
-        assert detail['windowKey'] == view['messageWindow']['windowKey']
+        assert view['messages'][-1]['text'] == values[-1]['text']
+        assert 'textDetail' not in view['messages'][-1]
+        import hashlib
+        detail = {'sessionId': 'app', 'part': 'messages', 'id': view['messages'][-1]['id'],
+                  'field': 'text', 'windowKey': view['messageWindow']['windowKey'],
+                  'digest': hashlib.sha256(values[-1]['text'].encode()).hexdigest()}
         text_page = await service.history.windows.read_text('app', {**detail, 'offset': '4096', 'limit': '100'})
         assert text_page['value'] == values[-1]['text'][4096:4196]
         service.history.windows.invalidate({'app'})
@@ -245,13 +254,19 @@ async def test_cold_web_saved_resource_keeps_canonical_ids_without_any_field_hyd
 
 @pytest.mark.asyncio
 async def test_field_rechecks_owner_after_source_stat_await(tmp_path, monkeypatch):
+    import hashlib
     import threading
     from amplifier_web import automatic_history
     monkeypatch.setattr(automatic_history, 'amplifier_home', lambda: tmp_path)
-    transcript(tmp_path, [{'role': 'assistant', 'content': 'x' * 5000}])
+    text = 'x' * 5000
+    transcript(tmp_path, [{'role': 'assistant', 'content': text}])
     service, session = service_for(tmp_path)
     await service.history.load('app')
-    detail = service.history.windows.project(session)['messages'][0]['textDetail']
+    view = service.history.windows.project(session)
+    assert view['messages'][0]['text'] == text and 'textDetail' not in view['messages'][0]
+    detail = {'sessionId': 'app', 'part': 'messages', 'id': view['messages'][0]['id'],
+              'field': 'text', 'windowKey': view['messageWindow']['windowKey'],
+              'digest': hashlib.sha256(text.encode()).hexdigest()}
     entered, release = threading.Event(), threading.Event()
     original = service.history.windows.reader.source_revision
     def held(*args):

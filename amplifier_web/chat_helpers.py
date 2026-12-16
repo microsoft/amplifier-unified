@@ -438,12 +438,66 @@ def _row_text(row):
     return ''
 
 
-def extract_recent_conversation(messages, max_exchanges=8, max_chars=12_000):
+_EXCERPT_OMISSION_MARKER = '\n\n[... middle of message omitted for brevity ...]\n\n'
+_EXCERPT_TAIL_MARKER = '[... earlier text omitted ...]\n'
+
+
+def _trim_head_boundary(text, limit):
+    if limit <= 0 or len(text) <= limit:
+        return text[:max(0, limit)]
+    cut = text[:limit]
+    floor = max(1, (limit * 3) // 4)
+    newline = cut.rfind('\n')
+    if newline >= floor:
+        return cut[:newline].rstrip()
+    space = cut.rfind(' ')
+    if space >= floor:
+        return cut[:space].rstrip()
+    return cut
+
+
+def _trim_tail_boundary(text, limit):
+    if limit <= 0 or len(text) <= limit:
+        return text[max(0, len(text) - max(0, limit)):]
+    cut = text[len(text) - limit:]
+    ceiling = min(len(cut) - 1, limit // 4)
+    newline = cut.find('\n')
+    if 0 <= newline <= ceiling:
+        return cut[newline + 1:].lstrip()
+    space = cut.find(' ')
+    if 0 <= space <= ceiling:
+        return cut[space + 1:].lstrip()
+    return cut
+
+
+def _fit_message_text(text, budget):
+    """Bound a single message while preserving its ending and marking any omission."""
+    if budget <= 0:
+        return ''
+    if len(text) <= budget:
+        return text
+    marker_len = len(_EXCERPT_OMISSION_MARKER)
+    if budget >= marker_len + 40:
+        available = budget - marker_len
+        head_budget = max(20, available // 4)
+        tail_budget = available - head_budget
+        head = _trim_head_boundary(text, head_budget)
+        tail = _trim_tail_boundary(text, tail_budget)
+        return head + _EXCERPT_OMISSION_MARKER + tail
+    tail_marker_len = len(_EXCERPT_TAIL_MARKER)
+    if budget > tail_marker_len + 10:
+        return _EXCERPT_TAIL_MARKER + _trim_tail_boundary(text, budget - tail_marker_len)
+    return text[len(text) - budget:]
+
+
+def extract_recent_conversation(messages, max_exchanges=8, max_chars=48_000):
     """Extract a clean, bounded plain-text recent conversation excerpt for suggestions.
 
     Strips <system-reminder>, <system-reminders>, <context_file>, base64/data URLs,
     and non-public/ephemeral/observation rows. Keeps up to the last ``max_exchanges``
-    user/assistant exchanges within ``max_chars``.
+    user/assistant exchanges within ``max_chars``. When a single message exceeds its
+    budget, preserves its beginning and ending (prioritizing the ending) with an
+    explicit omission marker and reserves room for the preceding human message.
     """
     if not isinstance(messages, (list, tuple)) or max_exchanges < 1 or max_chars < 1:
         return ''
@@ -470,6 +524,21 @@ def extract_recent_conversation(messages, max_exchanges=8, max_chars=12_000):
     if not cleaned:
         return ''
 
+    # Reserve room for the preceding human prompt so oversized or multiple
+    # assistant replies cannot starve out what the human originally asked.
+    prev_user = (
+        next((text for role, text in reversed(cleaned[:-1]) if role == 'user'), None)
+        if cleaned[-1][0] == 'assistant'
+        else None
+    )
+    human_reserve = 0
+    if prev_user is not None:
+        needed = 2 + len('Human:\n') + len(prev_user)
+        max_reserve = max_chars // 4
+        min_needed = 2 + len('Human:\n') + min(32, len(prev_user))
+        if max_reserve >= min_needed:
+            human_reserve = min(needed, max_reserve)
+
     selected = []
     user_count = 0
     total_chars = 0
@@ -479,16 +548,36 @@ def extract_recent_conversation(messages, max_exchanges=8, max_chars=12_000):
         label = 'Human:\n' if role == 'user' else 'Assistant:\n'
         formatted = label + text
         sep = 2 if selected else 0
-        if total_chars + sep + len(formatted) > max_chars:
+        limit = max_chars - human_reserve if (role == 'assistant' and user_count == 0) else max_chars
+        if total_chars + sep + len(formatted) > limit:
             if not selected:
-                budget = max_chars - len(label)
+                budget = limit - len(label)
                 if budget > 0:
-                    selected.append((role, label + text[:budget]))
+                    fitted = label + _fit_message_text(text, budget)
+                    selected.append((role, fitted))
+                    total_chars += len(fitted)
+                    if role == 'user':
+                        user_count += 1
+                continue
+            if role == 'user' and user_count == 0:
+                budget = max_chars - total_chars - sep - len(label)
+                if budget >= min(32, len(text)):
+                    fitted = label + _fit_message_text(text, budget)
+                    selected.append((role, fitted))
+                    total_chars += sep + len(fitted)
+                    user_count += 1
             break
         selected.append((role, formatted))
         total_chars += sep + len(formatted)
         if role == 'user':
             user_count += 1
+
+    if selected and user_count == 0 and prev_user is not None:
+        budget = max_chars - total_chars - 2 - len('Human:\n')
+        if budget >= min(32, len(prev_user)):
+            fitted = 'Human:\n' + _fit_message_text(prev_user, budget)
+            selected.append(('user', fitted))
+            total_chars += 2 + len(fitted)
 
     # Trim leading orphan assistant replies if we have at least one user turn.
     while selected and selected[-1][0] != 'user' and any(r == 'user' for r, _ in selected):

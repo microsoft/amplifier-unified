@@ -8,17 +8,18 @@ from .execution import LIVE_PHASES, rollup, generation_turns
 MESSAGE_LIMIT=60
 NATIVE_MESSAGE_LIMIT=100
 NODE_LIMIT=100
-TEXT_LIMIT=4096
 SUMMARY_LIMIT=512
 PRIVATE_SESSION_FIELDS = frozenset({'_deleting', '_deleting_preserve_workspace', '_externalAgentSource', '_externalRoom', '_lastPromptUsage', '_previousTurnBinding', '_reportedPlan', '_queuedMessageInputs', 'handoffProvenance'})
 
 
 def digest(text):return sha256(text.encode()).hexdigest()
 
-def compact(row, session_id, part, limit):
+def compact(row, session_id, part, limit=None):
     if part == 'messages':
         from .peer_attribution import neutral
         row = neutral(row)
+    elif limit is None:
+        limit = SUMMARY_LIMIT
     fields = {'anchorMessageId','id','parentId','turnId','sessionId','rootSessionId','kind','phase','status','label','tool','toolCallId','workerId','callId','call_id','provider','model','startedAt','endedAt','updatedAt','createdAt','usage','aggregateUsage','summary','detail','name','agent','report','result','persistent','event','parentSessionId','retryAttempt','retryMax','input','output','error','lifecycle','requestInfo','delegate'}
     fields.update({'exchangeOwnerId', 'toolObservationId', 'savedObservations', 'toolDetail', 'inputSummary', 'outcomeSummary', 'inputPreview', 'actionPath', 'contentAvailability', 'routing', 'runId', 'parentProvider', 'requestCapture', 'responseCapture', 'requestRecording', 'responseRecording', 'exchange', 'parentWorkerId', 'ancestors'})
     result = {key:value for key,value in row.items() if part=='messages' or key in fields}
@@ -40,7 +41,7 @@ def compact(row, session_id, part, limit):
         text=row.get(field)
         if part!='messages' and field in result and not isinstance(text,str):
             result.pop(field, None)
-        if isinstance(text,str) and len(text)>limit:
+        if limit is not None and isinstance(text,str) and len(text)>limit:
             result[field]=text[:limit]
             result[field+'Detail']={'sessionId':session_id,'part':part,'id':row.get('id'),'field':field,'digest':digest(text),'length':len(text)}
     return result
@@ -256,7 +257,7 @@ def page(session, part, before=None, group=None, revision=None, *, resolver=None
         selected = derive(session, selected, resolver)
     items=[]
     for row in selected:
-        item=compact(annotate(annotation_source, row, status_source=session) if part == 'messages' else row,session['id'],part,TEXT_LIMIT if part=='messages' else SUMMARY_LIMIT)
+        item=compact(annotate(annotation_source, row, status_source=session) if part == 'messages' else row,session['id'],part,None if part=='messages' else SUMMARY_LIMIT)
         if part == 'messages' and row.get('attribution'):
             item['attribution'] = row['attribution']
         items.append(item)

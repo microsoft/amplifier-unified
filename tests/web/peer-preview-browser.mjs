@@ -135,7 +135,7 @@ try{
  await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(facts.text);
  assert.equal(createHash('sha256').update(await page.evaluate(()=>navigator.clipboard.readText())).digest('hex'),facts.textSha256);
  const receivedLong=article(facts.originals[2]);await receivedLong.locator('.a-peer-summary').click();
- await receivedLong.getByRole('button',{name:'Show full text',exact:true}).click();
+ await expect(receivedLong.getByRole('button',{name:'Show full text',exact:true})).toHaveCount(0);
  await expect(receivedLong.locator('h2').last()).toHaveText('Beyond compact boundary');
  await receivedLong.getByRole('button',{name:'Copy peer message as Markdown'}).click();
  await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(facts.long);
@@ -158,7 +158,8 @@ try{
  const sourceOriginal=panel().locator(`[data-preview-message-id="${facts.sourceText}"]`);
  await formatted(sourceOriginal.locator('.a-markdown'));
  await sourceOriginal.getByRole('button',{name:'Copy preview original as Markdown'}).click();await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(facts.text);
- const sourceLong=panel().locator(`[data-preview-message-id="${facts.sourceLong}"]`);await sourceLong.getByRole('button',{name:'Show full text',exact:true}).click();
+ const sourceLong=panel().locator(`[data-preview-message-id="${facts.sourceLong}"]`);
+ await expect(sourceLong.getByRole('button',{name:'Show full text',exact:true})).toHaveCount(0);
  await expect(sourceLong.locator('h2').last()).toHaveText('Beyond compact boundary');
  await sourceLong.getByRole('button',{name:'Copy preview original as Markdown'}).click();await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(facts.long);
  const previewIds=()=>panel().locator('[data-preview-message-id]').evaluateAll(nodes=>nodes.map(n=>n.dataset.previewMessageId));

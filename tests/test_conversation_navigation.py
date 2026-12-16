@@ -38,9 +38,8 @@ def test_native_index_covers_unloaded_history_and_reads_requested_window(tmp_pat
     assert session['messages']==[]
 
 
-def test_unloaded_native_message_full_text_can_be_read(tmp_path, monkeypatch):
+def test_unloaded_native_message_full_text_is_delivered_inline(tmp_path, monkeypatch):
     from amplifier_web import automatic_history
-    from amplifier_web.browser_detail import read_text
     root=tmp_path/'session';root.mkdir()
     text='long saved message ' * 1000
     (root/'transcript.jsonl').write_text(json.dumps({'role':'user','content':text})+'\n')
@@ -48,10 +47,7 @@ def test_unloaded_native_message_full_text_can_be_read(tmp_path, monkeypatch):
     session={'id':'native','nativeProject':'project','historyManaged':True,'messages':[]}
     target=query(session)['turns'][0]['id']
     message=query(session,message_id=target,window=True)['messages'][0]
-    reference=message['textDetail']
-    first=read_text(session,reference)
-    second=read_text(session,{**reference,'offset':first['nextOffset']})
-    assert first['value']+second['value']==text
+    assert message['text']==text and 'textDetail' not in message
     assert session['messages']==[]
 
 

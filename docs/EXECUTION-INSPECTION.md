@@ -116,10 +116,9 @@ rows. Repeated call IDs stay separate. Clearly unrelated times are excluded;
 unknown timestamps do not become positive identity evidence. Missing, partial,
 unverified and expired details remain distinct, with bounded retry controls.
 
-Assistant replies automatically load complete saved text when approaching the
-viewport, using the existing authenticated 16 KB message-detail pages. Navigation
-cancels pending reads. User messages and large worker summaries keep their
-existing text controls.
+Chat messages in the loaded window are delivered in full inline without deferred
+message-text paging. Large tool, model and worker payloads keep their lazy
+on-demand detail reads and retry controls.
 
 Live timers use host time; completed timing uses recorded start/end timestamps.
 Model details show provider/model, timing and reported usage. Native provider

@@ -206,6 +206,74 @@ def test_extract_recent_conversation_sanitizes_and_bounds_to_12k():
         assert leaked not in excerpt
 
 
+def test_extract_recent_conversation_keeps_25k_reply_untruncated_by_default():
+    user_prompt = 'Audit the performance bottlenecks and give me a prioritized plan.'
+    reply = '### Bottom Line\n\n' + ('Detailed evidence item.\n' * 1000) + '\n### How would you like to proceed?\n1. Option A\n2. Option B'
+    assert 20_000 < len(reply) < 30_000
+    excerpt = extract_recent_conversation([
+        {'role': 'user', 'text': user_prompt},
+        {'role': 'assistant', 'text': reply},
+    ])
+    assert user_prompt in excerpt
+    assert '### Bottom Line' in excerpt
+    assert '### How would you like to proceed?\n1. Option A\n2. Option B' in excerpt
+    assert '[... middle of message omitted for brevity ...]' not in excerpt
+
+
+def test_extract_recent_conversation_preserves_ending_and_human_prompt_when_oversized():
+    user_prompt = 'Please audit the backend bottlenecks and propose a 3-stage plan.'
+    middle = 'Middle finding about ProcessProjector subprocess transports. ' * 400
+    ending = '### How would you like to proceed?\n1. Start with Stage 0\n2. Pick a checkout'
+    reply = f'### Bottom Line\n\n{middle}\n\n{ending}'
+    excerpt = extract_recent_conversation(
+        [
+            {'role': 'user', 'text': user_prompt},
+            {'role': 'assistant', 'text': reply},
+        ],
+        max_chars=12_000,
+    )
+    assert len(excerpt) <= 12_000
+    assert f'Human:\n{user_prompt}' in excerpt
+    assert '### Bottom Line' in excerpt
+    assert ending in excerpt
+    assert '[... middle of message omitted for brevity ...]' in excerpt
+    assert excerpt.endswith(ending)
+
+
+def test_extract_recent_conversation_respects_tight_budget_and_keeps_tail():
+    excerpt = extract_recent_conversation(
+        [
+            {'role': 'user', 'text': 'Question ' * 50},
+            {'role': 'assistant', 'text': ('Intro ' * 100) + 'FINAL_CONCLUSION_TOKEN'},
+        ],
+        max_chars=80,
+    )
+    assert len(excerpt) <= 80
+    assert excerpt.endswith('FINAL_CONCLUSION_TOKEN')
+
+
+def test_extract_recent_conversation_preserves_short_human_prompt_across_multiple_assistant_updates():
+    # Regression for interim assistant updates consuming the reserve and dropping short human prompts.
+    excerpt = extract_recent_conversation([
+        {'role': 'user', 'text': 'Go ahead.'},
+        {'role': 'assistant', 'text': 'Getting started.'},
+        {'role': 'assistant', 'text': ('Final conclusions. ' * 3000) + 'END'},
+    ])
+    assert len(excerpt) <= 48_000
+    assert 'Human:\nGo ahead.' in excerpt
+    assert excerpt.endswith('END')
+
+    # Also verify a very short human prompt with no whitespace in an oversized reply.
+    tight = extract_recent_conversation([
+        {'role': 'user', 'text': 'fix it'},
+        {'role': 'assistant', 'text': 'Working on it...'},
+        {'role': 'assistant', 'text': 'x' * 60_000 + 'DONE'},
+    ])
+    assert len(tight) <= 48_000
+    assert 'Human:\nfix it' in tight
+    assert tight.endswith('DONE')
+
+
 def test_parse_suggestion_response_handles_plain_fenced_null_long_and_invalid():
     assert '240' not in DEFAULT_SUGGESTION_PROMPT
     assert '240' not in SUGGESTION_OUTPUT_CONTRACT

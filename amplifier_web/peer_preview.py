@@ -122,26 +122,11 @@ class PeerPreview:
             if current['id'] != identity:
                 raise ValueError('Preview source changed.')
         result = copy.deepcopy(page)
-        fields = {'id', 'role', 'text', 'textDetail', 'createdAt', 'timestampKnown', 'inputOrigin', 'via'}
+        fields = {'id', 'role', 'text', 'createdAt', 'timestampKnown', 'inputOrigin', 'via'}
         result['items'] = [{key: value for key, value in m.items() if key in fields} |
                            ({'attribution': {'caption': m['attribution']['caption']}}
                             if m.get('attribution') else {}) for m in result['items']]
-        for message in result['items']:
-            # Preview bodies have no mutation actions or navigable file context.
-            if message.get('textDetail'):
-                message['textDetail']['peerPreview'] = proof
         return {'source': self._descriptor(current), 'capturedAt': time.time(), 'page': result}
-
-    async def read_text(self, args):
-        async with self.service.lock:
-            _, target = self.guard(args['peerPreview'])
-            if target['id'] != args.get('sessionId'):
-                from .errors import AppError
-                raise AppError('The field belongs to another source.', 403)
-        result = await self.windows.read_text(target['id'], args)
-        async with self.service.lock:
-            self.guard(args['peerPreview'])
-        return result
 
     def select(self, args, origin):
         from .errors import AppError
