@@ -193,7 +193,7 @@ async def test_native_identity_only_read_never_hydrates_cold_bodies(tmp_path, mo
     service, original = service_for(tmp_path)
     cold = ColdRecord({**original, '_coldFields': {key: {'$resource': 'unread'} for key in ('messages', 'execution', 'configuration')}}, None)
     dict.pop(cold, 'messages')
-    def lookup(identity, *, hydrate=True):
+    def lookup(identity, *, hydrate=True, allow_deleting=False):
         assert hydrate is False
         return cold
     service._session = lookup

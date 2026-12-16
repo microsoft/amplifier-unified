@@ -997,7 +997,7 @@ class AppService:
         selected = session_id or self.state.get('selectedSessionId')
         if selected is not None:
             try:
-                self._session(selected, hydrate=False)
+                self._session(selected, hydrate=False, allow_deleting=True)
             except AppError as exc:
                 if exc.status != 404:
                     raise
@@ -1011,7 +1011,7 @@ class AppService:
                 derived = self.projections.browser(self.state, selected_context=(
                     session_id is None and self.clients.records[client_id]['kind'] == 'web'))
                 if session_id is not None:
-                    self._session(session_id)
+                    self._session(session_id, allow_deleting=True)
                 cached = self.clients.project(snapshot(self.state, derived, session_id=session_id, index=self.projections.sessions(self.state),
                     copies=self._snapshot_copies if session_id is None else None, client_id=client_id,
                     detail_project=self.projections.detail, demand=self.clients.records[client_id]['kind'] == 'web', directory=self.directory))
@@ -1036,7 +1036,7 @@ class AppService:
                                               copies=self._snapshot_copies, detail_project=self.projections.detail, directory=self.directory)
             self._browser_snapshot['shellDataKey'] = self.projections.shell_key(self.state)
         if session_id is not None:
-            self._session(session_id)
+            self._session(session_id, allow_deleting=True)
             from .browser_state import snapshot
             derived = {key: self._browser_snapshot[key] for key in ('attention', 'workspaceExplorer',
                 'chatNavigation', 'headerChatNavigation', 'subagentNavigation')}
@@ -1046,7 +1046,7 @@ class AppService:
     def session_state(self, session_id):
         """Single-session transport projection, independent of browser navigation."""
         try:
-            row = self._session(session_id)
+            row = self._session(session_id, allow_deleting=True)
         except AppError as exc:
             if exc.status != 404:
                 raise
@@ -1426,9 +1426,12 @@ class AppService:
             affected_detail.update(index.by_id[key].get('parentId') for key in session_ids
                                    if key in index.by_id)
             affected_detail.discard(None)
+        failed = set()
         def deliver():
             for queue in self.queues:
                 key = (self.queue_clients.get(queue), self.queue_sessions.get(queue))
+                if key in failed:
+                    continue
                 if session_ids is not None and key[1] is not None and key[1] not in session_ids:
                     continue
                 if detail_only and session_ids is not None and key[1] is None and key[0] is not None:
@@ -1438,8 +1441,20 @@ class AppService:
                     if not interested.intersection(affected_detail):
                         continue
                 if key not in published:
-                    with self.clients.bind(key[0]):
-                        published[key] = self.session_state(key[1]) if key[1] is not None else self.browser_state()
+                    try:
+                        with self.clients.bind(key[0]):
+                            published[key] = self.session_state(key[1]) if key[1] is not None else self.browser_state()
+                    except AssertionError:
+                        raise
+                    except Exception as exc:
+                        # Durable state already committed in _save(); isolate
+                        # one client's projection error from peers and callers.
+                        failed.add(key)
+                        logging.getLogger(__name__).warning(
+                            'Failed to project state for client %s (session %s, %s); skipping queue delivery.',
+                            key[0], key[1], type(exc).__name__,
+                        )
+                        continue
                 snapshot = published[key]
                 if queue.full():
                     queue.get_nowait()
@@ -1718,7 +1733,7 @@ class AppService:
                  'executionRevision': session.get('executionRevision', 0)}
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
-    def _session(self, sid=None, *, hydrate=True):
+    def _session(self, sid=None, *, hydrate=True, allow_deleting=False):
         sid = sid or self.state["selectedSessionId"]
         from .session_identity import resolve
         try:
@@ -1738,7 +1753,7 @@ class AppService:
         except ValueError as exc:
             raise AppError(str(exc), 409) from None
         if session:
-            if session.get('_deleting'):
+            if not allow_deleting and session.get('_deleting'):
                 raise AppError('This chat is being deleted. No new work was started.', 409)
             return self.cold_display.hydrate(session) if hydrate else session
         raise AppError("Select or create a conversation first.", 404)

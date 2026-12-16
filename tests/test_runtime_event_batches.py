@@ -492,13 +492,16 @@ async def test_reducer_fault_preserves_prefix_without_replay(app_factory,monkeyp
     assert calls==['first','bad']
 
 
-async def test_bridge_never_advances_after_failed_batch():
-    async def fail(_): raise OSError('save failed')
+@pytest.mark.parametrize('failure', [OSError('save failed'), None])
+async def test_bridge_never_advances_after_failed_batch(failure):
+    from amplifier_web.errors import AppError
+    error = failure if failure is not None else AppError('batch failed', 409)
+    async def fail(_): raise error
     manager,row,task,_=await reader([event('first')],batch=fail,
         extra=b'{"op":"bridge","id":"blocked","operation":"capacity.admit"}\n')
     calls=[]
-    async def bridge(*args): calls.append(args)
-    manager.app_bridge=bridge
+    async def bridge(*args, **kwargs): calls.append(args)
+    manager._bridge=bridge
     await task
     assert not calls and not row['bridge_tasks']
 

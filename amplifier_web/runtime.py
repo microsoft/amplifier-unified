@@ -1681,6 +1681,10 @@ class RuntimeManager:
             reader_exit = row['process'].returncode
             raise
         except Exception as exc:
+            _LOG.warning(
+                'Worker %s reader failed during %s (%s, frame=%s)',
+                sid, reader_phase, type(exc).__name__, reader_frame,
+            )
             from .worker_diagnostics import command_failure_facts
             reader_reason, reader_facts = 'exception', command_failure_facts(exc)
             # Snapshot BEFORE containment cleanup. Its kill/exit must not be

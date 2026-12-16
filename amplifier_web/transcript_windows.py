@@ -506,7 +506,7 @@ class TranscriptWindows:
         if proof is not None and page.get('_peerSource') is not None:
             from .resource_files import detached_signature
             from .media_saved_aliases import _indexed_evidence
-            current = self.service._session(session_id, hydrate=False)
+            current = self.service._session(session_id, hydrate=False, allow_deleting=True)
             try:
                 reference = dict.get(current, '_coldFields', {}).get('messages', {}).get('$resource')
                 if dict.__contains__(current, 'messages') or reference != page['_peerSource']:
@@ -537,7 +537,7 @@ class TranscriptWindows:
         # Reactions belong to the canonical saved message ID, independently of
         # the disposable body window. Look up only admitted IDs and never copy
         # unsupported annotation fields or decorate native display-only rows.
-        current = self.service._session(session_id, hydrate=False)
+        current = self.service._session(session_id, hydrate=False, allow_deleting=True)
         annotations = dict.get(current, 'messageAnnotations', {})
         from .input_status import annotate as input_annotation
         for index, row in enumerate(result['items']):
