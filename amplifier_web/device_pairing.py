@@ -27,6 +27,12 @@ def challenge(verifier):
 
 async def permits_companion(request):
     """Fail closed before dispatch; never grant a generic action capability."""
+    if (request.method, request.path) in {
+            ('GET', '/api/ink/events'), ('POST', '/api/ink/windows')}:
+        client_id = request.headers.get('X-Amplifier-Client')
+        record = request.app['service'].clients.records.get(client_id, {})
+        return (record.get('kind') == 'native' and bool(request.get('companion_device'))
+                and record.get('deviceOwner') == request['companion_device'])
     if request.method == 'GET':
         if request.path in {'/api/activity', '/api/attention'}:
             return True

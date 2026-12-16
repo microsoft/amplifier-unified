@@ -88,6 +88,7 @@ class InkOverlayManager:
         self.overlay_windows: dict[str, tuple[str, list[int], float]] = {}
         self.lease_holders: dict[str, set[str]] = {}
         self._subscribers: dict[asyncio.Queue, dict] = {}
+        self.last_active_session_id: str | None = None
 
     def _state(self, session_id):
         return self.sessions.setdefault(session_id, {'items': {}, 'status': None})
@@ -102,6 +103,7 @@ class InkOverlayManager:
 
     def disconnect_client(self, client_id):
         self.overlay_windows.pop(client_id, None)
+        self._broadcast_leases()
 
     def disconnect_if_idle(self, client_id):
         if not any(row['client_id'] == client_id for row in self._subscribers.values()):
@@ -124,41 +126,52 @@ class InkOverlayManager:
         if any(type(wid) is not int for wid in data['windowIds']):
             raise AppError('Overlay window IDs must be positive integers.')
         ids = sorted(set(data['windowIds']))
-        if ids:
-            self.overlay_windows[current] = (device, ids, time.monotonic() + 120.0)
-        else:
-            self.disconnect_client(current)
+        # An empty window list still registers the overlay's device binding.
+        self.overlay_windows[current] = (device, ids, time.monotonic() + 120.0)
+        self._broadcast_leases()
         return {'overlayWindowIDs': ids}
 
-    def _lease_active(self):
-        # Conservatively lock all attached overlays while any device is driven.
-        # Holders belong to devices, never to whichever chat a client displays.
-        return any(self.lease_holders.values())
+    def _device_for(self, client_id):
+        registration = self.overlay_windows.get(client_id)
+        return registration[0] if registration and registration[2] > time.monotonic() else 'local'
+
+    def _lease_active(self, device_id='local'):
+        # "local" is a binding to host-local Reach connections, never a remote
+        # connection that happens to have that name.
+        if device_id == 'local':
+            return any(self.lease_holders.get(row['id']) for row in self.service.computers.rows()
+                       if row.get('reachLocal') is True)
+        return bool(self.lease_holders.get(device_id))
+
+    def _broadcast_leases(self):
+        for queue, subscriber in self._subscribers.items():
+            active = self._lease_active(self._device_for(subscriber['client_id']))
+            if active != subscriber['lease_active']:
+                subscriber['lease_active'] = active
+                self._enqueue(queue, {'type': 'ink.lease', 'active': active})
 
     def acquire_control_lease(self, device_id, holder_id):
-        before = self._lease_active()
         self.lease_holders.setdefault(device_id, set()).add(holder_id)
-        if before != self._lease_active():
-            self._broadcast_ink_event({'type': 'ink.lease', 'active': True})
+        self._broadcast_leases()
 
     def release_control_lease(self, device_id, holder_id):
-        before = self._lease_active()
         holders = self.lease_holders.get(device_id)
         if holders is not None:
             holders.discard(holder_id)
             if not holders:
                 self.lease_holders.pop(device_id, None)
-        if before != self._lease_active():
-            self._broadcast_ink_event({'type': 'ink.lease', 'active': False})
+        self._broadcast_leases()
 
     def _session_for(self, subscriber):
         return subscriber['session_id'] or self.service.clients.records.get(
-            subscriber['client_id'], {}).get('selectedSessionId')
+            subscriber['client_id'], {}).get('selectedSessionId') or self.service.state.get(
+                'selectedSessionId') or self.last_active_session_id
 
     def subscribe(self, client_id, session_id=None):
         queue = asyncio.Queue(maxsize=64)
         subscriber = {'client_id': client_id, 'session_id': session_id}
         subscriber['resolved_session_id'] = self._session_for(subscriber)
+        subscriber['lease_active'] = self._lease_active(self._device_for(client_id))
         self._subscribers[queue] = subscriber
         return queue
 
@@ -184,28 +197,42 @@ class InkOverlayManager:
                     self._resync(queue)
 
     def reconciliation(self, queue):
-        state = self.project(self._session_for(self._subscribers[queue]))
-        return [{'type': 'ink.clear'},
+        subscriber = self._subscribers[queue]
+        subscriber['resolved_session_id'] = self._session_for(subscriber)
+        state = self.project(subscriber['resolved_session_id'],
+                             device_id=self._device_for(subscriber['client_id']))
+        subscriber['lease_active'] = state['controlLeaseActive']
+        return [{'type': 'ink.lease', 'active': state['controlLeaseActive']},
+                {'type': 'ink.clear'},
                 *({'type': 'ink.upsert', 'item': item} for item in state['items']),
-                {'type': 'ink.status', 'status': state['status']},
-                {'type': 'ink.lease', 'active': state['controlLeaseActive']}]
+                {'type': 'ink.status', 'status': state['status']}]
+
+    def _enqueue(self, queue, payload):
+        if queue.full():
+            self._resync(queue)
+        else:
+            queue.put_nowait(copy.deepcopy(payload))
 
     def _broadcast_ink_event(self, payload, session_id=None):
         for queue, subscriber in self._subscribers.items():
-            if session_id is not None and self._session_for(subscriber) != session_id:
-                continue
-            if queue.full():
+            sid = self._session_for(subscriber)
+            if sid != subscriber['resolved_session_id']:
+                subscriber['resolved_session_id'] = sid
                 self._resync(queue)
-            else:
-                queue.put_nowait(copy.deepcopy(payload))
+                continue
+            if session_id is not None and sid != session_id:
+                continue
+            self._enqueue(queue, payload)
 
-    def project(self, session_id):
+    def project(self, session_id, *, device_id=None):
         state = self.sessions.get(session_id, {})
         status = state.get('status')
         if status and status.get('expiresAt') and status['expiresAt'] <= _iso(datetime.now(timezone.utc)):
             status = None
         return copy.deepcopy({'sessionId': session_id, 'items': list(state.get('items', {}).values()),
-                              'status': status, 'controlLeaseActive': self._lease_active()})
+                              'status': status, 'controlLeaseActive': self._lease_active(
+                                  device_id if device_id is not None else self._device_for(
+                                      self.service.clients.current.get()))})
 
     async def dispatch(self, action, args):
         if action not in _DEFINITIONS:
@@ -255,6 +282,8 @@ class InkOverlayManager:
                 self._state(sid)['status'] = status
             event = {'type': action, 'status': status}
         if event:
+            if action in {'ink.upsert', 'ink.status'}:
+                self.last_active_session_id = sid
             self._broadcast_ink_event(event, sid)
         return {'accepted': True, 'effects': [], 'result': self.project(sid)}
 
@@ -267,14 +296,24 @@ def setup_routes(app, streams):
         client_id = service.clients.current.get()
         if not client_id or not request.headers.get('X-Amplifier-Client'):
             raise AppError('Attach a client and send X-Amplifier-Client.', 400)
+        require_native(request, client_id)
         return client_id
+
+    def require_native(request, client_id):
+        record = service.clients.records.get(client_id, {})
+        if record.get('kind') != 'native' or (request.get('companion_device')
+                and record.get('deviceOwner') != request['companion_device']):
+            raise AppError('Attach a native client owned by this device.', 403)
 
     async def windows(request):
         # The application's auth and client_context middleware authenticate and
         # bind this request; a body cannot impersonate a different client.
-        if request.get('companion_device'):
-            raise AppError('Overlay windows require the native host client.', 403)
-        return web.json_response(manager.register_windows(await request.json()))
+        require_native(request, service.clients.current.get())
+        data = await request.json()
+        if isinstance(data, dict) and data.get('deviceId') == 'local' and request.remote not in {
+                '127.0.0.1', '::1', 'localhost'}:
+            raise AppError('Remote native clients must supply an explicit computer deviceId.', 403)
+        return web.json_response(manager.register_windows(data))
 
     async def events(request):
         client_id = require_client(request)

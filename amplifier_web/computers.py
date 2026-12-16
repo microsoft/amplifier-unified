@@ -1144,6 +1144,9 @@ class Computers:
                     current()
                     if lease_holder:
                         ink.acquire_control_lease(identity, lease_holder)
+                        # Let local SSE writers flush the click-through lease
+                        # before dispatching input to Reach.
+                        await asyncio.sleep(0)
                     result = await self.tool(identity, name, arguments, guard=current)
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
                     observed_result = payload(result) if not result.get('isError') else {}
