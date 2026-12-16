@@ -3,10 +3,16 @@
 Amplifier uses a **two-track release model** so routine application updates
 ship in minutes without rebuilding or re-signing desktop installers:
 
-- **Track 1 — Runtime & web releases (routine, frequent):** Published from
-  `microsoft/amplifier-unified` to `release-channels/channels.json`. Existing
-  installations auto-update and fresh thin-shell installs automatically pull the
-  newest runtime. **No installer rebuilds or website link edits needed.**
+- **Track 1 — Application & web releases (routine, frequent):** Published from
+  `microsoft/amplifier-unified` to `release-channels/channels.json`, reusing
+  the currently promoted compatible native runtimes (`delivery_mode=auto-retain-runtime`).
+  Existing installations auto-update and fresh thin-shell installs pull the newest
+  release automatically. **No installer or runtime rebuilds needed.**
+- **Track 1.5 — Packaged runtime refresh (when upstream providers, foundation,
+  or default bundles change):** Cuts a release with `delivery_mode=defer-for-runtime-refresh`
+  so automatic channel delivery defers cleanly without freezing an old runtime,
+  rebuilds all 6 native runtimes (`consumer-host-candidates.yml` + Mac signing),
+  and promotes them together via `scripts/refresh_runtimes.py`.
 - **Track 2 — Thin native shell releases (rare, only when a native app or
   bootstrap changes):** Built independently per OS, verified end-to-end, soaked
   on `experimental`, promoted in `release-channels/shells.json` (and Mac Sparkle
@@ -33,6 +39,12 @@ application releases that reuse compatible public runtimes.
    | **Notes** | One user-facing summary, or a title line followed by one change per line |
    | **Notice assessment** | `none`, or `structured-entry` for a high-impact user notice |
    | **Notices** | Empty for `none`; otherwise the notice JSON described in the [release guide](validation/release-qualification.md) |
+   | **Delivery mode** | `auto-retain-runtime` (default Track 1) or `defer-for-runtime-refresh` (Track 1.5; required whenever upstream providers, foundation, bundles, or worker declarations must be rebuilt before promotion) |
+
+   Review the **Advisory: Packaged runtime vs. upstream `main`** table in the
+   `release-request.yml` step summary — it highlights any upstream repo ahead of
+   the currently promoted runtime and any authored commit pin in `pyproject.toml`
+   that lags upstream `main`.
 
    Or from the CLI (save notes to a UTF-8 file with real newlines):
 
@@ -41,12 +53,21 @@ application releases that reuse compatible public runtimes.
      --repo microsoft/amplifier-unified --ref main \
      -f version=patch \
      -F notes=@release-notes.txt \
-     -f notice_assessment=none
+     -f notice_assessment=none \
+     -f delivery_mode=auto-retain-runtime
    ```
 
-3. Open the draft PR linked in the run summary. Review the version, notes,
-   bundled web assets, and **Fast release checks**, then mark ready and merge
-   through normal repository rules.
+3. Open the draft PR linked in the run summary. If repository policy prevents
+   `github-actions[bot]` from opening the PR, run the standalone local helper
+   with your `gh` auth (it verifies the retained artifact, remote commit, and
+   body marker before creating the draft PR — do not repeat preparation):
+
+   ```sh
+   python scripts/release_request.py open-pr --run-id RELEASE_REQUEST_RUN_ID
+   ```
+
+   Review the version, notes, bundled web assets, and **Fast release checks**,
+   then mark ready and merge through normal repository rules.
 4. Watch the three automatic workflows complete:
    - **Publish application release** (`release.yml`) — tags and uploads immutable assets.
    - **Release smoke and nightly verification** (`post-release.yml`) — verifies installed packages.
@@ -54,6 +75,63 @@ application releases that reuse compatible public runtimes.
 
    A release is complete only when **Deliver application release** succeeds and
    writes its `delivery-completion.json` receipt.
+
+---
+
+## Track 1.5: Packaged runtime refresh (fresh upstream providers / foundation / bundles)
+
+Use Track 1.5 whenever a release needs newly merged upstream changes (providers,
+`amplifier-foundation`, `amplifier-bundle-work`, `amplifier-bundle-skills`,
+`context-managed`, or changed worker declarations) baked into the 6 packaged
+native runtimes. Note that an incompatible retained runtime is only detected
+after a plan is frozen, so selecting `defer-for-runtime-refresh` up front is
+mandatory when worker declarations change.
+
+1. **Align pinned host/runtime dependencies first (if needed):** If the drift
+   report flags an authored 40-char Git pin (such as `amplifier-module-tool-skills`)
+   lagging upstream `main`, bump it in **both** `pyproject.toml` and
+   `amplifier_web/runtime_deps/pyproject.toml` plus `uv.lock`, and merge that PR
+   before cutting the release.
+2. **Cut the release with deferral enabled:** Run `release-request.yml` with
+   `-f delivery_mode=defer-for-runtime-refresh`. This stamps
+   `runtime_refresh = { "<version>" = "required" }` in `[tool.amplifier.release]`
+   in `pyproject.toml` so that after merge:
+   - `release.yml` publishes the tag and immutable application assets normally.
+   - Automatic `workflow_run` `release-delivery.yml` exits green with
+     `status=deferred-for-runtime-refresh` without freezing a stale-runtime plan
+     or writing to `release-channels`.
+3. **Build all 6 fresh runtimes, sign macOS, and deliver in one command**
+   (requires existing `gh` auth with workflow-dispatch access on
+   `microsoft/amplifier-unified` and `microsoft/amplifier-client-macos`; no new
+   repository secrets are needed):
+
+   ```sh
+   # Optional non-mutating preflight (validates publisher, artifacts, and pins)
+   python scripts/refresh_runtimes.py --publication-run PUBLISHER_RUN_ID --dry-run
+
+   # Build all 6 targets (skipping duplicate unsigned macOS first-chat), sign
+   # both Darwin targets from consumer-runtime-metadata-<target>, verify
+   # cross-target source coherence, and deliver via release-delivery.yml
+   python scripts/refresh_runtimes.py --publication-run PUBLISHER_RUN_ID --deliver
+   ```
+
+   - **Resuming after a transient target flake:** Re-run the exact command with
+     `--state-file <path>` (printed on startup). It re-verifies every recorded
+     run via GitHub API and retries only failed or missing targets.
+   - **Unsigned Darwin optimization:** `--skip-darwin-first-chat` defaults to
+     `true` because `signed-host-candidate.yml` immediately qualifies the
+     **signed** macOS payload under `sandbox-exec`. Pass
+     `--no-skip-darwin-first-chat` to also run the unsigned macOS first-chat
+     check.
+   - **Manual fallback:** Dispatch `consumer-host-candidates.yml` once per target
+     (passing `-f macos_engine_deployment_target=26.0` on `darwin-*`), sign each
+     Darwin runtime via `microsoft/amplifier-client-macos`'s
+     `signed-host-candidate.yml` using `producerSource` + `runtime.sha256` from
+     the tiny `consumer-runtime-metadata-<target>` artifact, then dispatch
+     `release-delivery.yml` with `-f publication_run_id=<ID>` and
+     `-f native_candidates='<6-target JSON>'`. (Versions marked in
+     `runtime_refresh` refuse fresh delivery plans unless all 6 targets are
+     supplied.)
 
 ---
 
@@ -175,12 +253,14 @@ downgrade already-updated machines):
 
 - **Repository settings:** Actions must be allowed to create pull requests. If
   PR creation fails, check the run summary for an existing PR on that branch
-  before opening one manually using `maintainer-pr-body.md` from the
-  `request-result` artifact. Do not re-run the build or pick a new version.
+  before running `python scripts/release_request.py open-pr --run-id <RUN_ID>`
+  (or opening one manually using `maintainer-pr-body.md` from the
+  `request-result` artifact). Do not re-run the build or pick a new version.
 - **Recovering a stopped delivery:** Always inspect the original run and public
   release before retrying. If the version tag was already published, do **not**
   start another release request. Fix the root cause (merging any tooling fix to
-  `main`), then resume delivery with the original publisher run ID:
+  `main`), then resume delivery with the original publisher run ID (and the same
+  `native_candidates` JSON if a Track 1.5 refresh plan was frozen):
 
   ```sh
   gh workflow run release-delivery.yml \

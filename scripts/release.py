@@ -66,7 +66,52 @@ def replace_version(text, field, old, new):
     return updated
 
 
-def prepare(root, version, notes_file, build=False):
+def replace_runtime_refresh(text, version, *, defer=False):
+    """Record or clear version-scoped runtime-refresh deferral in [tool.amplifier.release]."""
+    section = re.search(r'(?ms)^\[tool\.amplifier\.release\][ \t]*\n.*?(?=^\[|\Z)', text)
+    if section is None:
+        if defer:
+            raise ValueError('Deferring delivery for a runtime refresh requires a [tool.amplifier.release] table')
+        return text
+    block = section[0]
+    target_value = f'{{ "{version}" = "required" }}' if defer else '{}'
+    pattern = re.compile(r'(?m)^([ \t]*runtime_refresh[ \t]*=[ \t]*)\{[^\n]*\}([ \t]*(?:#[^\n]*)?)$')
+    matches = list(pattern.finditer(block))
+    if len(matches) > 1:
+        raise ValueError('Expected one unambiguous runtime_refresh assignment; source left unchanged')
+    if len(matches) == 1:
+        updated_block = pattern.sub(rf'\g<1>{target_value}\2', block, count=1)
+    elif defer:
+        suffix = '' if block.endswith('\n') else '\n'
+        updated_block = block + suffix + f'runtime_refresh = {target_value}\n'
+    else:
+        return text
+    updated = text[:section.start()] + updated_block + text[section.end():]
+    parsed = tomllib.loads(updated).get('tool', {}).get('amplifier', {}).get('release', {})
+    recorded = parsed.get('runtime_refresh')
+    expected = {version: 'required'} if defer else {}
+    if recorded != expected:
+        raise ValueError('Updated runtime_refresh policy did not parse cleanly; source left unchanged')
+    return updated
+
+
+def runtime_refresh_required(pyproject_text, version):
+    """Return True when the published source requires fresh native runtimes for exact version."""
+    policy = tomllib.loads(pyproject_text).get('tool', {}).get('amplifier', {}).get('release', {})
+    if 'runtime_refresh' not in policy:
+        return False
+    recorded = policy['runtime_refresh']
+    if not isinstance(recorded, dict):
+        raise ValueError('runtime_refresh in pyproject.toml must be a table of versions and decisions')
+    for key, value in recorded.items():
+        if not isinstance(key, str) or not VERSION.fullmatch(key):
+            raise ValueError(f'runtime_refresh key is not a stable version: {key!r}')
+        if value != 'required':
+            raise ValueError(f'Unsupported runtime_refresh policy for {key}: {value!r}')
+    return recorded.get(version) == 'required'
+
+
+def prepare(root, version, notes_file, build=False, *, defer_runtime_refresh=False):
     """Prepare local candidate files; no dependency installation or publication."""
     public_client_guard.source(root, validate_assets=not build)
     if not isinstance(version, str) or not VERSION.fullmatch(version):
@@ -93,6 +138,7 @@ def prepare(root, version, notes_file, build=False):
     updated = dict(original)
     for name, block in ((names[0], project), ('uv.lock', roots[0])):
         updated[name] = original[name][:block.start()] + replace_version(block[0], 'version', old, version) + original[name][block.end():]
+    updated[names[0]] = replace_runtime_refresh(updated[names[0]], version, defer=defer_runtime_refresh)
     updated[names[1]] = replace_version(original[names[1]], '__version__', old, version)
 
     validator = notes_module(root)
@@ -972,6 +1018,7 @@ def main():
     parser.add_argument("--releases-file", type=Path, help="Saved GitHub releases API array; import-dates fills only missing dates from stable published_at UTC days")
     parser.add_argument("--expected-notes-sha256", help="Reviewed SHA-256 of release-notes.json before import-dates")
     parser.add_argument("--build", action="store_true", help="Run the canonical frontend build in the current prepared environment (prepare only)")
+    parser.add_argument("--defer-runtime-refresh", action="store_true", help="Mark [tool.amplifier.release].runtime_refresh for this version so automatic delivery defers until fresh native runtimes are built (prepare only)")
     parser.add_argument("--tag")
     parser.add_argument("--revision", help="Full selected commit SHA (plan, stage-source, verify, publish)")
     parser.add_argument("--fetch-tag", action="store_true", help="Fetch only the exact remote version tag before planning")
@@ -993,7 +1040,8 @@ def main():
         if not args.version or not args.notes_file:
             parser.error('prepare requires --version and --notes-file')
         try:
-            result = prepare(root, args.version, args.notes_file, args.build)
+            result = prepare(root, args.version, args.notes_file, args.build,
+                             defer_runtime_refresh=args.defer_runtime_refresh)
         except (ValueError, OSError) as exc:
             parser.exit(1, f'Release preparation failed: {exc}\n')
         print(json.dumps(result))

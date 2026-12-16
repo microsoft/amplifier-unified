@@ -198,3 +198,7 @@ independent_platforms = true
 # takes it only with its decision here, for its own version:
 # { "X.Y.Z" = "pre-floor-updaters-restored" } or { "X.Y.Z" = "pre-floor-updaters-retired" }.
 latest_promotion = {}
+# Track 1.5 packaged runtime refresh: { "X.Y.Z" = "required" } defers automatic
+# workflow_run delivery so this version is delivered only with freshly rebuilt
+# native candidates across every declared target. Ordinary releases reset to {}.
+runtime_refresh = {}

@@ -20,6 +20,12 @@ on:
       notices:
         description: Authored high-impact notices JSON array (only for structured-entry)
         type: string
+      delivery_mode:
+        description: Automatic channel delivery retains the current runtime; choose defer-for-runtime-refresh when upstream providers or bundles must be rebuilt before promotion
+        type: choice
+        options: [auto-retain-runtime, defer-for-runtime-refresh]
+        default: auto-retain-runtime
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -48,6 +54,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/release_request.py plan --directory "$RUNNER_TEMP/release-request"
+      - name: Summarize advisory upstream runtime drift
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_request.py drift --directory "$RUNNER_TEMP/release-request"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
@@ -62,9 +73,14 @@ jobs:
         shell: bash
         env:
           RELEASE_VERSION: ${{ steps.plan.outputs.version }}
+          DELIVERY_MODE: ${{ steps.plan.outputs.delivery_mode }}
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/release-preparation-environment
         run: |
-          python scripts/release.py prepare --version "$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-request/notes.json" --build | tee "$RUNNER_TEMP/release-request/preparation.log"
+          defer_args=()
+          if [[ "$DELIVERY_MODE" == "defer-for-runtime-refresh" ]]; then
+            defer_args=(--defer-runtime-refresh)
+          fi
+          python scripts/release.py prepare --version "$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-request/notes.json" --build "${defer_args[@]}" | tee "$RUNNER_TEMP/release-request/preparation.log"
           uv sync --locked --dry-run --group dev --group artifacts 2>&1 | tee "$RUNNER_TEMP/release-request/locked-dry-run.log"
           python scripts/release_request.py seal --directory "$RUNNER_TEMP/release-request"
       - name: Retain the exact prepared source and result
