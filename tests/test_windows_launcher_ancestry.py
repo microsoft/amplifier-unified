@@ -435,3 +435,46 @@ def test_custody_failure_projection_discards_unbounded_and_private_fields():
     error.ancestry = {"operation": "x" * 10000, "processId": 2 ** 32, "path": "private path"}
     error.__cause__ = PermissionError(13, "private cause", "private filename")
     assert refresh._custody_failure(error) == {"operation": "outside-check", "causeType": "PermissionError", "errno": 13}
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "replaced"])
+def test_outside_settle_retries_transient_exited_host_until_settled(tmp_path, monkeypatch, outcome):
+    tree = Ancestry(tmp_path, monkeypatch)
+    tree.nodes[77] = {**tree.host, "exited": True}
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if outcome == "stopped":
+            tree.running = False
+        else:
+            replacement = {"pid": 88, "created": "400", "image": r"C:\Host\pythonw.exe"}
+            tree.record = dict(replacement)
+            tree.nodes[88] = replacement
+            tree.parents[10] = 0
+
+    monkeypatch.setattr(refresh.time, "sleep", fake_sleep)
+    refresh._outside(tree.adapter, settle=3.0)
+    assert len(sleeps) == 1
+    tree.settled()
+
+
+def test_outside_settle_keeps_fail_closed_on_persistent_mismatch_or_access_denied(tmp_path, monkeypatch):
+    tree = Ancestry(tmp_path, monkeypatch)
+    tree.nodes[77] = PermissionError("synthetic native access denial")
+    sleeps = []
+    monkeypatch.setattr(refresh.time, "sleep", sleeps.append)
+    with pytest.raises(refresh.Refused) as denied:
+        refresh._outside(tree.adapter, settle=3.0)
+    assert denied.value.ancestry["operation"] == "opening-host"
+    assert not sleeps
+
+    tree.nodes[77] = {**tree.host, "exited": True}
+    now = [0.0]
+    monkeypatch.setattr(refresh.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(refresh.time, "sleep", lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)))
+    with pytest.raises(refresh.Refused) as persistent:
+        refresh._outside(tree.adapter, settle=0.4)
+    assert persistent.value.ancestry["operation"] == "matching-host"
+    assert len(sleeps) >= 1
+    tree.settled()

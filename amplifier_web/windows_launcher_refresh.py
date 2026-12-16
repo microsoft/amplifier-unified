@@ -467,8 +467,18 @@ async def refresh(service, home, *, check=False, recover=False, wait=180, proces
         return await _run(service, home, wait, process)
 
 
-def _outside(service):
-    if service.inside_host():
+def _outside(service, *, settle=0.0):
+    deadline = time.monotonic() + max(0.0, settle)
+    while True:
+        try:
+            inside = service.inside_host()
+            break
+        except Refused as error:
+            ancestry = getattr(error, "ancestry", None) or {}
+            if ancestry.get("operation") != "matching-host" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+    if inside:
         error = Refused("This command was started from inside the running app. The refresh stops the app, "
                         "which would end this command too. Start it from outside the app.")
         error.ancestry = {"operation": "host-descendant"}
