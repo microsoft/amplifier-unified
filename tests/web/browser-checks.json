@@ -1438,6 +1438,7 @@
     "journey-connection-lost",
     "journey-update",
     "journey-return-to-work",
+    "transcript-overflow-lifecycle",
     "last-reported-plan",
     "agent-chat-navigation",
     "agent-chat-navigation-settings",

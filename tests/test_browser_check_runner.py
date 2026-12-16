@@ -50,10 +50,11 @@ def test_user_journeys_join_the_nightly_without_changing_existing_checks():
     host = json.loads((ROOT / 'tests/web/browser-checks.json').read_text())
     plan = current_plan()
     additions = user_journey_browser_additions(plan['scenarios'])
+    later = transcript_overflow_lifecycle_browser_addition(plan['scenarios'])
     assert user_journey_browser_additions(host['scenarios']) == additions
     assert host['scenarioOrder'][:len(USER_JOURNEYS)] == list(USER_JOURNEYS)
     assert [row['id'] for row in plan['scenarios']] == host['scenarioOrder']
-    previous = [row for row in plan['scenarios'] if row['id'] not in additions]
+    previous = [row for row in plan['scenarios'] if row['id'] not in additions | later]
     # All 220 accepted 432c24fc commands, environments and ordering stay exact.
     assert len(previous) == 220
     assert hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest() == (
@@ -62,9 +63,10 @@ def test_user_journeys_join_the_nightly_without_changing_existing_checks():
         'journey-*-browser.mjs')} == additions
     # The normal four-part owner gives each journey one result and preserves
     # every existing scenario's part; there is no second journey workflow.
+    plan_without_later = {'schemaVersion': 1, 'scenarios': [row for row in plan['scenarios'] if row['id'] not in later]}
     assigned = []
     for part in range(1, 5):
-        current = runner.plan_part(plan, f'{part}/4')['scenarios']
+        current = runner.plan_part(plan_without_later, f'{part}/4')['scenarios']
         assigned.extend(row['id'] for row in current if row['id'] in additions)
         assert [row for row in current if row['id'] not in additions] == runner.plan_part(
             {'schemaVersion': 1, 'scenarios': previous}, f'{part}/4')['scenarios']
@@ -147,7 +149,8 @@ def test_accessible_ux_composition_preserves_every_prior_owner():
     later = (sidebar_preferences_browser_addition(plan['scenarios'])
              | update_channels_browser_addition(plan['scenarios'])
              | consumer_update_settings_browser_additions(plan['scenarios'])
-             | user_journey_browser_additions(plan['scenarios']))
+             | user_journey_browser_additions(plan['scenarios'])
+             | transcript_overflow_lifecycle_browser_addition(plan['scenarios']))
     assert len(additions) == 32 and len(plan['scenarios']) == 215 + len(later)
     assert host['scenarioOrder'][-32:] == [row['id'] for row in accessible_ux_owners()]
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | later]
@@ -200,6 +203,11 @@ def sidebar_preferences_browser_addition(rows, readiness_scripts=()):
         rows, readiness_scripts, 'sidebar-preferences', current=True)
 
 
+def transcript_overflow_lifecycle_browser_addition(rows, readiness_scripts=()):
+    return selected_client_browser_addition(
+        rows, readiness_scripts, 'transcript-overflow-lifecycle', current=True)
+
+
 def consumer_update_settings_browser_additions(rows, readiness_scripts=()):
     """Validate the three new client owners before excluding historical coverage."""
     scripts = {'settings-search': 'settings-search',
@@ -244,7 +252,8 @@ def test_consumer_update_and_settings_preserve_every_prior_owner_and_order():
         assert host['scenarioOrder'][index - 1:index + 2] == [previous, name, following]
         assert host['scenarioOrder'].count(name) == 1
         assert (client_path.parent / Path(script).name).is_file()
-    journeys = user_journey_browser_additions(plan['scenarios'])
+    journeys = (user_journey_browser_additions(plan['scenarios'])
+                | transcript_overflow_lifecycle_browser_addition(plan['scenarios']))
     previous = [row['id'] for row in plan['scenarios'] if row['id'] not in additions | journeys]
     # Accepted .41/d8e37b28 order: no existing owner is removed or moved.
     assert len(previous) == len(set(previous)) == 217
@@ -1695,6 +1704,7 @@ def test_linked_instances_has_one_client_owner_and_preserves_prior_order():
                  | update_channels_browser_addition(plan['scenarios'])
                  | consumer_update_settings_browser_additions(plan['scenarios'])
                  | user_journey_browser_additions(plan['scenarios'])
+                 | transcript_overflow_lifecycle_browser_addition(plan['scenarios'])
                  | accessible_ux_browser_additions(plan['scenarios']))
     previous = [name for name in host['scenarioOrder']
                 if name not in {'linked-instances', 'session-health-retry-preparation', 'peer-rollup'} | additions]
@@ -1800,6 +1810,7 @@ def browser_additions_after_update_configuration_hold(rows, readiness_scripts=()
             | update_channels_browser_addition(rows, readiness_scripts)
             | consumer_update_settings_browser_additions(rows, readiness_scripts)
             | user_journey_browser_additions(rows, readiness_scripts)
+            | transcript_overflow_lifecycle_browser_addition(rows, readiness_scripts)
             | accessible_ux_browser_additions(rows, readiness_scripts))
 
 
@@ -4737,8 +4748,9 @@ def test_current_composed_registry_owns_every_executable_and_both_mixed_suites()
     linked_ids = linked_instances_browser_addition(plan['scenarios'])
     ux_client_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
     sidebar_ids = sidebar_preferences_browser_addition(plan['scenarios'])
+    overflow_ids = transcript_overflow_lifecycle_browser_addition(plan['scenarios'])
     update_settings_ids = consumer_update_settings_browser_additions(plan['scenarios'])
-    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids) + len(sidebar_ids) + len(update_settings_ids)
+    assert sum(row.get('cwd') == '.build/web-client' for row in plan['scenarios']) == 17 + len(preview_ids) + len(appearance_ids) + len(responsive_ids) + len(notices_ids) + len(shared_room_ids) + len(repair_ids) + len(layout_ids) + len(pass2_ids) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_messages_browser_addition(plan['scenarios'])) + len(ux_client_ids) + len(sidebar_ids) + len(overflow_ids) + len(update_settings_ids)
     client_path = source_test('tests/input-status-browser.mjs').with_name('browser-checks.json')
     assert proof['registrySha256'] == {'unified': runner.digest(host_path), 'client': runner.digest(client_path)}
     assert proof['clientSelectionSha256'] == runner.digest(ROOT / 'components/web-client.source.json')
@@ -4978,8 +4990,9 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
     queued_ids = queued_messages_browser_addition(plan['scenarios'])
     ux_ids = accessible_ux_browser_additions(plan['scenarios']) - {'question-answer-host', 'external-question-text-host'}
     sidebar_ids = sidebar_preferences_browser_addition(plan['scenarios'])
+    overflow_ids = transcript_overflow_lifecycle_browser_addition(plan['scenarios'])
     update_settings_ids = consumer_update_settings_browser_additions(plan['scenarios'])
-    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | sidebar_ids | update_settings_ids | {'attachment-preview'}]
+    preceding_client_ids = [row['id'] for row in client['scenarios'] if row['id'] not in identities | changelog_ids | activity_ids | context_ids | suggestion_ids | linked_ids | queued_ids | ux_ids | sidebar_ids | overflow_ids | update_settings_ids | {'attachment-preview'}]
     assert preceding_client_ids == [
         'shared-controls', 'composer-return-mounted', 'composer-return', 'conversation-error',
         'installation-repair', 'shared-room', 'shared-notices-motion', 'input-status',
@@ -4990,7 +5003,7 @@ def test_layout_pass2_assembly_retains_prior_order_and_binds_all_four_selected_o
         'history-refresh', 'appearance-lifecycle',
     ]
     assert len(preceding_client_ids) == 25
-    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids) + len(ux_ids) + len(sidebar_ids) + len(update_settings_ids)
+    assert len(client['scenarios']) == 26 + len(identities) + len(changelog_ids) + len(activity_ids) + len(context_ids) + len(suggestion_ids) + len(linked_ids) + len(queued_ids) + len(ux_ids) + len(sidebar_ids) + len(overflow_ids) + len(update_settings_ids)
     # Accepted f544781 host order includes worktree-move after assignment-adoption.
     # The other three guarded owners are additive to these exact 165 identities.
     new_ids = identities - {'worktree-move'}
