@@ -225,6 +225,37 @@ def _launch_installed_host(root: Path) -> dict:
     return out
 
 
+def _stop_installed_host(root: Path) -> dict:
+    """Stop the installed host cleanly via its owned service command so background updates cannot race setup."""
+    host_python = root / "host" / "python" / "python.exe"
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [
+            str(host_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "from amplifier_web import windows_service as s; "
+                "s.command('stop', Path(sys.argv[1]), timeout=180)"
+            ),
+            str(root / "app"),
+        ],
+        timeout=4 * 60,
+        capture_output=True,
+        text=True,
+    )
+    out: dict = {
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "seconds": round(time.monotonic() - t0, 2),
+    }
+    if proc.stderr.strip():
+        out["stderrTail"] = proc.stderr.strip()[-1000:]
+    return out
+
+
 def _collect_temp_failures(root: Path) -> dict[str, str]:
     temp_dir = root / "temp"
     if not temp_dir.is_dir():
@@ -251,6 +282,10 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     launch_res = _launch_installed_host(root)
     report["priorLaunch"] = launch_res
     account.need(launch_res["ok"], f"Prior host first launch failed: {launch_res}")
+
+    stop_res = _stop_installed_host(root)
+    report["priorStop"] = stop_res
+    account.need(stop_res["ok"], f"Prior host clean stop failed: {stop_res}")
 
     before = json.loads(install_receipt.read_text(encoding="utf-8"))
     report["beforeInstall"] = {
