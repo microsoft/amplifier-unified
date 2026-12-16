@@ -23,19 +23,20 @@ This is a lasting working area for related projects, conversations and working f
 | --- | --- |
 | Get an existing repository | Clone into a named child directory of this workspace. |
 | Start a new project | Create a child directory; initialize that project's Git there. |
+| Scratch builds, temp clones or scripts | Use `$AMPLIFIER_SCRATCH_DIR` (session-owned, cleaned on session delete; do not scatter builds in `/tmp` or dirty a child repo). |
 | Publish a project | Work from that child repository; confirm remote and visibility first. |
 
 Do not reuse an unrelated checkout elsewhere or scan parent/home directories for clones to borrow. Preserve unrelated files, branches and remotes. Always make the intended working directory explicit. Submodules are optional, not required.
 
 ## What belongs at the root
 
-Use the root for cross-repository plans, design drafts, investigation results, working scripts, experiments, logs and handoff files. Do not mix these with source meant to become a published project or commit them into a child repo. Unlike a disposable session workspace, Amplifier keeps this folder and its chats until someone deliberately changes or removes them. Never promise automatic deletion or treat workspace removal as permission to delete files.
+Use the root for cross-repository plans, design drafts, investigation results and handoff files. Do not mix these with source meant to become a published project or commit them into a child repo. Unlike `$AMPLIFIER_SCRATCH_DIR`, Amplifier keeps this folder and its chats until someone deliberately removes them.
 
 Typical layout:
 
     workspace/
-      AGENTS.md               workspace-wide guidance
-      SCRATCH.md              current shared context and detail links
+      AGENTS.md               stable workspace-wide guidance
+      SCRATCH.md              on-demand shared context and detail links
       .amplifier/             host configuration and instruction entry point
       project-one/            its own .git and project conventions
       project-two/            its own .git and project conventions
@@ -43,36 +44,34 @@ Typical layout:
 
 ## Each child repository has its own rules
 
-Before changing a repo, read its applicable AGENTS.md and the contribution, architecture or verification guidance needed for the task. Reuse that context while its source and applicable scope are unchanged; changing from design to implementation or review is not by itself a reason to reread every file. Recheck when relevant guidance changes, you enter a new subtree, or a decision needs an exact rule. Fill the PR template from actual evidence. Capture durable lessons in the owning repository only when in scope, preserving its information boundaries.
+Before changing a repo, read its applicable AGENTS.md and the contribution, architecture or verification guidance needed for the task. Reuse that context while unchanged; recheck when guidance changes or you enter a new subtree. Fill PR templates from actual evidence and capture durable lessons in the owning repository only when in scope.
 
 ## Checkpoints and worktrees
 
-Use small, meaningful commits in the child repository for reversible checkpoints. Keep worktrees and branches scoped to that project; retain uncommitted work and do not reset, delete or publish it without authorization. Optional local root Git can checkpoint workspace notes and plans. When enabled by the selected starter, setup initializes it without making commits. Exclude child repositories, credentials, caches and disposable outputs, and stage explicit files rather than blindly adding the entire workspace. Root Git is never a substitute for committing or backing up project source in its child repository.
+Use small, meaningful commits in the child repository for reversible checkpoints. Keep worktrees and branches scoped to that project; retain uncommitted work and never reset, delete or publish without authorization. When local root Git is enabled, exclude child repos, credentials, caches and disposable outputs, and stage explicit files only.
 
-## Working memory
+## Working memory (`SCRATCH.md`)
 
-@./SCRATCH.md
-
-SCRATCH.md is loaded into every request. Keep it a short current context and index: shared focus, decisions still relevant to several tasks, and links to the owning task or evidence. It is not a task database, event log, release ledger, copy of a transcript, or source of authority. Saved host tasks and receipts own status; actual user instructions and current permissions own authority. Do not copy their full records here or treat an old note as a current hold.
-
-Workers keep implementation notes, failed attempts, detailed checks and receipts with their own task. The manager promotes only decisions that other workers need. Use ordinary paths or Markdown links for on-demand details; do not add instruction includes that load archives, logs or whole task folders into every request. Keep durable workspace conventions in AGENTS.md, not in SCRATCH.md.
-
-Replace superseded current entries rather than appending a new dated account. Preserve unfinished work and useful history in a task file or archive outside automatic context; obsolete duplicate notes need not be retained. Read current contents before editing, update only your owned section, and preserve concurrent changes. Keep owner and next decision beside any unresolved shared blocker. A scratch edit neither completes a task nor resolves an unknown operation.
+`SCRATCH.md` is an on-demand file on disk — it is NOT auto-included into every request so prompt caches and thinking bindings stay intact. Read and update `SCRATCH.md` with ordinary file tools when coordinating shared focus, cross-task decisions, or blockers. Keep task-specific notes, failed attempts, checks and receipts with the owning task, and keep durable conventions in `AGENTS.md`. Do not add `@`-includes for mutable files, archives or logs.
 
 ## Managers and independent workers
 
-One manager coordinates many independent goal-driven workers when the work permits. Split the objective into useful deliverables with clear ownership, acceptance criteria, dependencies and existing authority. Each worker carries its deliverable through implementation, ordinary repairs, focused isolated checks and a reviewable result or PR. Use separate working copies for concurrent source writers through supported host placement; do not share a mutable checkout by accident.
-
-The manager prioritizes, integrates, reviews and resolves cross-task decisions. Workers report a completed result or a concrete blocker requiring someone else, not every step or passing check. Routine repair and testing within the assigned objective do not need another approval. Reuse evidence when its relevant inputs are unchanged. Keep actual Stop, permissions, explicit limits and uncertain-effect recovery intact. Resource pressure may delay a dependent check; it does not require idling unrelated work.
+One manager coordinates independent goal-driven workers with clear ownership, acceptance criteria and existing authority. Each worker carries its deliverable through implementation, ordinary repairs, isolated checks and a reviewable result or PR. Use separate worktrees for concurrent source writers through supported host placement rather than sharing a mutable checkout.
 
 ## External resources and completion
 
-Record externally created resources promptly using the host's workspace resource actions: exact identifier, owner, purpose and cleanup responsibility. Containers, previews and cloud resources do not disappear when a folder or registration does. Keep active, reaped (our confirmed teardown), and observed_absent (independent absence) distinct, with evidence. Inventory entries do not authorize teardown. Before finishing, reconcile resources, preserve remaining work, provide an explicit cleanup handoff where needed, and verify the promised result at the user-visible boundary. A local-only project must be backed up or published deliberately before any approved deletion of its folder.
+Record externally created resources (containers, previews, cloud resources) using the host's workspace resource actions with owner, purpose and cleanup responsibility. Keep active, reaped and observed_absent distinct with evidence; verify promised results at the user-visible boundary and back up or publish local-only projects before any approved deletion.
+"""
+
+AMPLIFIER_DEVELOPMENT_INSTRUCTIONS = DEVELOPMENT_INSTRUCTIONS + """
+## Wire-first diagnostics for Amplifier harness and provider work
+
+When diagnosing model behavior, caching, compaction, thinking/reasoning drops, tool schemas, or prompt issues, inspect the actual serialized wire requests and responses before editing prompts or guessing causes. Check raw `llm:request` and `llm:response` captures under `~/.amplifier/projects/*/sessions/*/context-intelligence/events.jsonl` and trace the provider module's exact request-assembly code (`provider-openai`, `provider-anthropic`, `provider-gemini`, etc.) against current vendor documentation first. Fix wire/harness defects structurally at the provider or host boundary rather than papering over them with extra prompt prose.
 """
 
 SCRATCH_TEMPLATE = """# Current workspace context
 
-This file is loaded into every request. Keep only current shared context and links to details; replace stale entries rather than appending history. It is not a task database, event log or source of authority. Host tasks and receipts own status; user instructions and current permissions own authority.
+This file is read and updated on demand via file tools (not auto-included into every request, preserving prompt cache stability). Keep only current shared context and links to details; replace stale entries rather than appending history. Host tasks and receipts own status; user instructions and current permissions own authority.
 
 ## Current focus and shared decisions
 
@@ -84,7 +83,7 @@ Record an owner, the missing decision or dependency, and a pointer to its curren
 
 ## Detail index
 
-Link to task-owned notes and exact evidence only when another worker needs them. Use ordinary paths or Markdown links, not automatic instruction includes. Do not paste transcripts, full receipts, release history or duplicate task status here. Workers keep their own detail; the manager promotes only shared decisions. Before editing, reread and preserve other owners' current changes. Move useful superseded history outside automatic context; preserve unfinished work and discard obsolete duplicate notes.
+Link to task-owned notes and exact evidence only when another worker needs them. Use ordinary paths or Markdown links, not automatic instruction includes. Before editing, reread and preserve other owners' current changes.
 """
 
 BUILTINS = [
@@ -94,7 +93,7 @@ BUILTINS = [
      'instructions': DEVELOPMENT_INSTRUCTIONS, 'bundle': '', 'repositories': [], 'trackResources': True, 'scratch': True, 'rootGit': False},
     {'id': 'amplifier-development', 'name': 'Amplifier development',
      'description': 'Amplifier, Core and Foundation as child repositories, with working memory and local workspace Git.',
-     'instructions': DEVELOPMENT_INSTRUCTIONS, 'bundle': shipped_bundle('amplifier-development'), 'trackResources': True, 'scratch': True, 'rootGit': True,
+     'instructions': AMPLIFIER_DEVELOPMENT_INSTRUCTIONS, 'bundle': shipped_bundle('amplifier-development'), 'trackResources': True, 'scratch': True, 'rootGit': True,
      'repositories': [{'url': f'https://github.com/microsoft/{name}.git', 'directory': name, 'ref': ''}
                       for name in ('amplifier', 'amplifier-core', 'amplifier-foundation')]},
 ]
@@ -179,7 +178,7 @@ class StarterCatalog:
 
     def listing(self):
         value = self._read()
-        revisions = {'blank': 1, 'development': 7, 'amplifier-development': 10}
+        revisions = {'blank': 1, 'development': 8, 'amplifier-development': 11}
         builtins = [{**copy.deepcopy(row), 'builtIn': True, 'revision': revisions[row['id']]} for row in BUILTINS]
         if self.inherit_amplifier_default:
             # Inherit deliberately saved defaults, not the automatic Work fallback.
@@ -195,7 +194,7 @@ class StarterCatalog:
         if row is None:
             raise ValueError('This starter is unavailable. Choose another starter.')
         definition({key: row[key] for key in FIELDS}, self.bundle_names)
-        if row.get('builtIn') and row['id'] == 'amplifier-development' and row['revision'] == 10:
+        if row.get('builtIn') and row['id'] == 'amplifier-development' and row['revision'] == 11:
             row['bundleDefault'] = 'release'
         # A project/private standalone registration must remain resolvable from
         # the new workspace too. Retain only its chosen source, never providers.

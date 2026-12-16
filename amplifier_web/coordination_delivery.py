@@ -120,14 +120,36 @@ def _same_json(left, right):
     return json.dumps(left, sort_keys=True, ensure_ascii=False) == json.dumps(right, sort_keys=True, ensure_ascii=False)
 
 
+def _provider_supports_turn_scoped_instructions(provider):
+    """True only for concrete OpenAI providers that explicitly implement
+    turn_scoped system partitioning (routing turn-scoped observations to
+    top-level instructions while keeping input[] immutable)."""
+    current = provider
+    seen = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        # Reject multi-provider routers first even if they proxy attributes.
+        if getattr(current, 'providers', None) is not None:
+            return False
+        if (
+            getattr(current, 'name', None) == 'openai'
+            and callable(getattr(current, '_partition_system_messages', None))
+        ):
+            return True
+        current = getattr(current, 'provider', None)
+    return False
+
+
 def reference_content(current):
     """Compact only explicitly idle observations; retain all active/unknown data."""
     awareness = current.get('awareness') or {}
     work = current.get('work') or {}
     required = work.get('required') or {}
     discovery = work.get('discovery') or {}
+    cancellations = current.get('cancellations') or {}
     if (current.get('status') in (None, 'available') and current.get('assignment') is None
             and current.get('grants') == [] and current.get('requests') == []
+            and not cancellations.get('items') and not cancellations.get('truncated')
             and awareness.get('peers') == [] and awareness.get('totalActivePeers') == 0
             and awareness.get('truncated') is False and awareness.get('nextOffset') is None
             and work.get('available') is False and required.get('status') == 'unavailable'
@@ -1064,11 +1086,18 @@ class CoordinationDelivery:
             candidate.work = (identity, binding)
         else:
             self._remember_work(identity, binding)
+        use_turn_scoped = _provider_supports_turn_scoped_instructions(provider)
+        observation_metadata = {
+            'ephemeral': True,
+            'coordinationObservation': True,
+            'workRequestObservation': identity,
+            **({'turn_scoped': True} if use_turn_scoped else {}),
+        }
         result = request.model_copy(update={'messages': [
             *[message for message in request.messages if not ((message.metadata or {}).get('coordinationObservation')
                 or (message.metadata or {}).get('workPlaintextObservation'))],
-            Message(role='user', content=content,
-                    metadata={'ephemeral': True, 'coordinationObservation': True, 'workRequestObservation': identity})]})
+            Message(role='system' if use_turn_scoped else 'user', content=content,
+                    metadata=observation_metadata)]})
         used = []
         coverage = self.request_coverage(result, used=used)
         if coverage.get('complete') and coverage.get('requirementCount'):

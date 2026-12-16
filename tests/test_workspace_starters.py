@@ -12,7 +12,11 @@ import pytest
 
 from amplifier_web.service import AppService, AppError
 from amplifier_web.workspace_starters import StarterCatalog, definition
-from amplifier_web.workspace_starters import DEVELOPMENT_INSTRUCTIONS, SCRATCH_TEMPLATE
+from amplifier_web.workspace_starters import (
+    AMPLIFIER_DEVELOPMENT_INSTRUCTIONS,
+    DEVELOPMENT_INSTRUCTIONS,
+    SCRATCH_TEMPLATE,
+)
 from amplifier_web import workspace_provisioning as provisioning
 from amplifier_web.bundle_selection import defaults
 
@@ -27,12 +31,14 @@ async def service(tmp_path):
 
 
 def test_provided_markdown_soft_wraps_prose_only():
-    for text in (DEVELOPMENT_INSTRUCTIONS, SCRATCH_TEMPLATE):
+    for text in (DEVELOPMENT_INSTRUCTIONS, AMPLIFIER_DEVELOPMENT_INSTRUCTIONS, SCRATCH_TEMPLATE):
         for block in text.strip().split('\n\n'):
             if block.startswith(('#', '@', '|', '    ')):
                 continue
             assert '\n' not in block, 'Provided prose paragraphs must let the viewer wrap naturally.'
-    assert '@./SCRATCH.md\n' in DEVELOPMENT_INSTRUCTIONS
+    assert '@./SCRATCH.md' not in DEVELOPMENT_INSTRUCTIONS
+    assert '$AMPLIFIER_SCRATCH_DIR' in DEVELOPMENT_INSTRUCTIONS
+    assert 'Wire-first diagnostics' in AMPLIFIER_DEVELOPMENT_INSTRUCTIONS
     assert '    workspace/\n' in DEVELOPMENT_INSTRUCTIONS
 
 
@@ -96,7 +102,7 @@ def test_only_preconfigured_bundles_offered_and_sources_correct(tmp_path):
     assert {row['value'] for row in catalog.listing()['bundles']} == expected
     assert catalog.snapshot('amplifier-development')['bundle'] == 'work-amp-dev'
     assert {row['id']: row['revision'] for row in catalog.listing()['items']} == {
-        'blank': 1, 'development': 7, 'amplifier-development': 10}
+        'blank': 1, 'development': 8, 'amplifier-development': 11}
     assert catalog.snapshot('development')['scratch'] is True
     assert catalog.snapshot('blank')['scratch'] is False
     assert catalog.snapshot('amplifier-development')['rootGit'] is True
@@ -139,9 +145,9 @@ async def test_amplifier_starter_created_root_respects_saved_defaults_or_fallbac
     settings = folder / '.amplifier/settings.yaml'
     assert read_yaml(settings) == {'bundle': {'releaseDefault': 'amplifier-development'}}
     assert not (folder / '.amplifier/settings.local.yaml').exists()
-    assert (folder / 'AGENTS.md').read_text() == DEVELOPMENT_INSTRUCTIONS + '\n'
+    assert (folder / 'AGENTS.md').read_text() == AMPLIFIER_DEVELOPMENT_INSTRUCTIONS + '\n'
     assert (folder / 'SCRATCH.md').read_text() == SCRATCH_TEMPLATE
-    assert (folder / '.amplifier/AGENTS.md').read_text() == '@../AGENTS.md\n@../SCRATCH.md\n'
+    assert (folder / '.amplifier/AGENTS.md').read_text() == '@../AGENTS.md\n'
     assert row['resourceTracking'] is True and row['resources']['resources'] == []
     assert row['setup']['rootGit']['status'] == 'ready'
     assert subprocess.run(['git', '-C', str(folder), 'rev-parse', '--verify', 'HEAD'],
@@ -234,6 +240,8 @@ async def test_inherited_starter_plan_stays_live_without_retargeting_existing_ro
 @pytest.mark.parametrize('old_revision', [8, 9])
 async def test_reviewed_older_builtin_plan_keeps_snapshot_not_automatic_pin(
         service, local_amplifier_repositories, monkeypatch, old_revision):
+    import hashlib
+    from amplifier_web import bundle_defaults
     original = StarterCatalog.listing
     def older_catalog(catalog):
         value = original(catalog)
@@ -241,6 +249,11 @@ async def test_reviewed_older_builtin_plan_keeps_snapshot_not_automatic_pin(
         row.update(revision=old_revision, bundle='work-amp-dev' if old_revision == 9 else 'anchors-amp-dev')
         return value
     # Prepare through the normal owner while reproducing the prior catalog.
+    monkeypatch.setitem(
+        bundle_defaults._LEGACY_INSTRUCTIONS,
+        old_revision,
+        hashlib.sha256(AMPLIFIER_DEVELOPMENT_INSTRUCTIONS.encode()).hexdigest(),
+    )
     with monkeypatch.context() as patch:
         patch.setattr(StarterCatalog, 'listing', older_catalog)
         plan = (await service.dispatch('workspace.prepare', {
@@ -292,7 +305,7 @@ async def test_prepared_starter_keeps_release_intent_when_defaults_appear_or_cle
             'scope': prepared_default_scope, 'bundle': 'work-amp-dev'})
     plan = (await service.dispatch('workspace.prepare', {
         'name': 'Default transition', 'starterId': 'amplifier-development'}))['result']
-    assert plan['starter']['revision'] == 10
+    assert plan['starter']['revision'] == 11
     assert plan['starter']['bundle'] == ('' if prepared_default_scope else 'work-amp-dev')
     if prepared_default_scope:
         await service.dispatch('bundle.default', {'scope': 'app', 'bundle': None})
@@ -473,7 +486,7 @@ async def test_blank_stays_empty_and_development_ready_without_git(service):
     assert not (folder / '.git').exists()
     assert (folder / 'SCRATCH.md').is_file()
     assert 'workspace root is never the source root' in (folder / 'AGENTS.md').read_text()
-    assert (folder / '.amplifier/AGENTS.md').read_text() == '@../AGENTS.md\n@../SCRATCH.md\n'
+    assert (folder / '.amplifier/AGENTS.md').read_text() == '@../AGENTS.md\n'
     assert service.state['sessions'] == []
     assert row['resourceTracking'] is True
     from types import SimpleNamespace
@@ -484,10 +497,13 @@ async def test_blank_stays_empty_and_development_ready_without_git(service):
     prepared = PreparedBundle(bundle.to_mount_plan(), BundleModuleResolver({}), bundle)
     session = SimpleNamespace(coordinator=SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock())))
     render = prepared.create_system_prompt_factory(session, session_cwd=folder)
-    assert 'The workspace is a container' in await render()
+    before_scratch_edit = await render()
+    assert 'The workspace is a container' in before_scratch_edit
+    (folder / 'SCRATCH.md').write_text('MUTABLE-SCRATCH-UPDATE')
+    assert await render() == before_scratch_edit
 
 
-async def test_custom_scratch_without_instructions_is_loaded(service):
+async def test_custom_scratch_without_instructions_is_on_disk_not_autoloaded(service):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from amplifier_foundation.bundle import Bundle, PreparedBundle, BundleModuleResolver
@@ -497,13 +513,14 @@ async def test_custom_scratch_without_instructions_is_loaded(service):
     _, row = await create(service, starter['id'], 'Scratch only')
     folder = Path(row['path'])
     assert not (folder / 'AGENTS.md').exists()
-    assert (folder / '.amplifier/AGENTS.md').read_text() == '@../SCRATCH.md\n'
+    assert not (folder / '.amplifier/AGENTS.md').exists()
+    assert (folder / 'SCRATCH.md').is_file()
     (folder / 'SCRATCH.md').write_text('CUSTOM-ROOT-MEMORY')
     bundle = include_instruction_files(Bundle(name='work'), execution_workspace=folder)
     prepared = PreparedBundle(bundle.to_mount_plan(), BundleModuleResolver({}), bundle)
     session = SimpleNamespace(coordinator=SimpleNamespace(hooks=SimpleNamespace(emit=AsyncMock())))
     render = prepared.create_system_prompt_factory(session, session_cwd=folder)
-    assert 'CUSTOM-ROOT-MEMORY' in await render()
+    assert 'CUSTOM-ROOT-MEMORY' not in await render()
 
 
 def test_existing_custom_definitions_keep_scratch_disabled_without_migration(tmp_path):

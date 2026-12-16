@@ -26,7 +26,9 @@ def defaults(state):
     workspace_id = (view.get('workWorkspaceId') if surface == 'workspace'
                     else state.get('selectedWorkspaceId') if surface == 'chat' else None)
     workspace = next((w for w in state.get('workspaces', [])
-                      if w['id'] == workspace_id), {})
+                      if w['id'] == workspace_id
+                      and not w.get('archived')
+                      and w.get('available', True) is not False), {})
     path = workspace.get('path') or ''
     return {'title': '', 'workspace': path, 'location': {'kind': 'workspace' if path else 'managed'},
             'bundle': '', 'selection': {}}
