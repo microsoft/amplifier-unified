@@ -159,6 +159,72 @@ def test_windows_process_observer_preserves_tokens_after_embedded_nul_in_native_
     assert '\x00' not in observed
 
 
+@pytest.mark.parametrize('op,err_attr,err_val', [
+    ('QueryFullProcessImageNameW', 'winerror', 31),
+    ('GetProcessTimes', 'winerror', 31),
+    ('NtQueryInformationProcess', 'native_status', 0xC000010A),
+    ('NtQueryInformationProcess', 'native_status', -1073741558),
+])
+@pytest.mark.parametrize('outcome', ['exited', 'recycled-live', 'still-denied'])
+def test_windows_process_observer_escalates_to_synchronized_exit_proof_on_terminating_race(
+        monkeypatch, op, err_attr, err_val, outcome):
+    from contextlib import contextmanager
+    from amplifier_web import windows_task_runtime
+
+    calls = []
+
+    @contextmanager
+    def observed(pid, **options):
+        calls.append((pid, options))
+        if options['query_only']:
+            error = OSError('transient terminating process')
+            error.native_operation = op
+            setattr(error, err_attr, err_val)
+            raise error
+        if outcome == 'exited':
+            yield None
+        elif outcome == 'recycled-live':
+            yield {'pid': pid, 'image': r'C:\App\new.exe', 'commandLine': 'new.exe --active'}
+        else:
+            denied = PermissionError('still live or synchronize denied')
+            denied.native_operation, denied.winerror = 'OpenProcess', 5
+            raise denied
+
+    monkeypatch.setattr(windows_task_runtime, 'process', observed)
+    payload = {'values': ['kept-img', 'kept-cmd'], 'seen': [41], 'missing': []}
+    if outcome == 'still-denied':
+        with pytest.raises(ValueError, match=f'pid=14576 name=unreported .*nativeOperation={op} {err_attr}={err_val}'):
+            applications._windows_process_text(json.dumps(payload), pids=[41, 14576])
+    else:
+        result = applications._windows_process_text(json.dumps(payload), pids=[41, 14576])
+        expected = ['kept-img', 'kept-cmd'] + ([] if outcome == 'exited' else [r'C:\App\new.exe', 'new.exe --active'])
+        assert result.splitlines() == expected
+    assert calls == [
+        (14576, {'query_only': True, 'command_line': True}),
+        (14576, {'query_only': False, 'command_line': True}),
+    ]
+
+
+def test_windows_process_observer_does_not_escalate_on_access_denied(monkeypatch):
+    from contextlib import contextmanager
+    from amplifier_web import windows_task_runtime
+
+    calls = []
+
+    @contextmanager
+    def denied(pid, **options):
+        calls.append((pid, options))
+        error = PermissionError('access denied')
+        error.native_operation, error.winerror = 'QueryFullProcessImageNameW', 5
+        raise error
+        yield
+
+    monkeypatch.setattr(windows_task_runtime, 'process', denied)
+    with pytest.raises(ValueError, match='nativeOperation=QueryFullProcessImageNameW winerror=5'):
+        applications._windows_process_text(json.dumps({'values': [], 'seen': [], 'missing': []}), pids=[42])
+    assert calls == [(42, {'query_only': True, 'command_line': True})]
+
+
 def test_binding_raw_compare_replace_never_interprets_corrupt_original(tmp_path):
     home = tmp_path / 'home'
     original = b'not JSON\xff\x00'
