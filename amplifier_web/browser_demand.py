@@ -57,6 +57,13 @@ def settings_page(view, canvas=None):
     return next(iter(expanded), None) or {'capabilities': 'app-bundles', 'maintenance': 'updates'}.get(view.get('settingsSection'), 'ai-connections')
 
 
+def _read_only_get(state, key, default=None):
+    local = getattr(state, 'local', None)
+    if local is not None and key in local:
+        return local[key]
+    return state.get(key, default)
+
+
 def worker_history_count(state):
     """Whether the bundled view can display the selected chat's child count.
 
@@ -65,26 +72,26 @@ def worker_history_count(state):
     an open non-settings Canvas may need the count. Ordinary chat streaming
     with Canvas closed must not query dormant worker history on every frame.
     """
-    view = state.get('view', {})
+    view = _read_only_get(state, 'view', {})
     panel = view.get('panel')
     if panel in {'chat-work', 'subagent-history'}:
         return True
     if panel == 'runtime' and view.get('runtimeDraft', {}).get('tab') == 'direction':
         return True
     return (view.get('workSurface', 'chat') == 'chat'
-            and bool(state.get('canvas', {}).get('open'))
+            and bool(_read_only_get(state, 'canvas', {}).get('open'))
             and not view.get('settingsCanvas'))
 
 
 def attention_session_scope(state):
     """Session notice bodies needed by this view; counts remain global."""
-    view = state.get('view', {})
-    page = settings_page(view, state.get('canvas'))
+    view = _read_only_get(state, 'view', {})
+    page = settings_page(view, _read_only_get(state, 'canvas'))
     if not page and view.get('workSurface') == 'workspace' and view.get('workWorkspaceTab') == 'details' and view.get('workWorkspaceSettings'):
         page = view['workWorkspaceSettings']
     if view.get('panel') == 'activity' or page == 'chats':
         return None
-    identity = state.get('selectedSessionId')
+    identity = _read_only_get(state, 'selectedSessionId')
     return (identity,) if identity else ()
 
 

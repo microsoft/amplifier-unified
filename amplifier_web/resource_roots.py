@@ -18,7 +18,9 @@ class Snapshot:
 def capture(db):
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     row = db.execute('SELECT value FROM state WHERE id=1').fetchone() if 'state' in tables else None
-    records = (tuple(db.execute('SELECT kind,id,value FROM state_records ORDER BY kind,id'))
+    # Exclude scalar revision rows: they never carry $resource references, and
+    # including them invalidates background GC on every unrelated revision bump.
+    records = (tuple(db.execute("SELECT kind,id,value FROM state_records WHERE kind != 'revision' ORDER BY kind,id"))
                if row is not None and 'state_records' in tables else None)
     stores = tuple((table, tuple(db.execute('SELECT id,value FROM ' + table + ' ORDER BY id')))
                    for table in ('smart_tool_operations', 'client_views', 'conversation_shares', 'output_records')

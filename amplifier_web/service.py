@@ -561,11 +561,16 @@ class AppService:
         self.installed_build = capture()
         self.data_dir = Path(data_dir).expanduser()
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        from .history_projection_process import cleanup_stale_spools
+        cleanup_stale_spools(self.data_dir)
         from .linked_instances import LinkedInstances
         self.linked_instances = LinkedInstances(self.data_dir, server_config or {"public_origins": []})
         self.db = sqlite3.connect(self.data_dir / "app.sqlite3")
         (self.data_dir / "app.sqlite3").chmod(0o600)
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA cache_size=-32000")
+        self.db.execute("PRAGMA temp_store=MEMORY")
+        self.db.execute("PRAGMA busy_timeout=5000")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)")
         self.db.execute("CREATE INDEX IF NOT EXISTS integration_receipts ON commands(json_extract(receipt,'$.commandAction'),json_extract(receipt,'$.result.sessionId'))")
@@ -991,7 +996,7 @@ class AppService:
     def browser_state(self, session_id=None):
         # Full/session and non-web reads may hydrate an existing owner in place
         # midway through projection. Only the bound web display is read-only.
-        client = self.clients.record()
+        client = self.clients.current_record()
         if session_id is not None or client is None or client['kind'] != 'web':
             return self._browser_state(session_id)
         return self.directory.read_frame(self._browser_state, session_id)
@@ -1071,7 +1076,7 @@ class AppService:
             session['subagentCount'] = len(index.children(row))
         session['workers'] = [{key: value for key, value in worker.items() if key != 'reportReceipts'}
                               for worker in session.get('workers', [])]
-        record = self.clients.record()
+        record = self.clients.current_record()
         if record is not None:
             session['draft'] = record.get('drafts', {}).get(session_id, '')
             session['draftAttachments'] = copy.deepcopy(record.get('attachments', {}).get(session_id, []))
@@ -1167,6 +1172,14 @@ class AppService:
                                 message_preparation=self._message_preparation, pending_messages=pending_messages,
                                 execution_preparation=self._execution_preparation, pending_execution=pending_execution)
             pending_clients = self.clients.save(defer_ack=True)
+            if pending_clients:
+                from .performance_diagnostics import count_bytes
+                count_bytes(self, 'save.client_views.bytes',
+                            sum(len(raw) for raw in pending_clients.values()))
+            if view_undo:
+                from .performance_diagnostics import count_bytes
+                count_bytes(self, 'save.view_json.bytes',
+                            sum(len(pending_views.get(str(p), '')) for p, _ in view_undo))
             preserve_globals = {'updates'} if getattr(
                 getattr(self, 'update_manager', None), '_manual_handoff_commit_unknown', False) else set()
             if record_only:
@@ -1473,9 +1486,33 @@ class AppService:
         else:
             deliver()
         if hasattr(self, "coordination"):
-            self.coordination.notify()
+            self.coordination.notify(session_ids)
         if self.update_manager:
             self.update_manager.notify_idle()
+        # Clear committed progress flags BEFORE cold_display.retire() so
+        # retirement is not blocked by stale _progress_dirty on every publish.
+        remaining_due = {}
+        if session_ids is not None:
+            for sid, due in getattr(self, '_progress_due_by_session', {}).items():
+                if sid not in session_ids:
+                    remaining_due[sid] = due
+        self._progress_due_by_session = remaining_due
+        if remaining_due:
+            self._progress_dirty = True
+            self._progress_session_ids = set(remaining_due)
+            self._progress_scope_known = True
+            self._progress_publish_due = min(remaining_due.values())
+            if getattr(self, '_progress_publish_task', None) is None:
+                self._progress_publish_wake = asyncio.Event()
+                self._progress_publish_task = self._task(self._flush_progress())
+        else:
+            self._progress_dirty = False
+            self._progress_session_ids = set()
+            self._progress_scope_known = False
+            self._progress_detail_only = True
+            self._progress_record_only = True
+            self._progress_global_keys = set()
+        self._progress_publish_error = None
         # Only after the publication committed and its snapshots were handed
         # out. Dirty/error retries remain hot; retirement itself emits no work.
         try:
@@ -1484,13 +1521,6 @@ class AppService:
             # Publication already committed. Optional cold retirement failure
             # cannot turn its successful durable command into a failed receipt.
             logging.getLogger(__name__).warning('Cold display retirement deferred; resident data kept.', exc_info=True)
-        self._progress_dirty = False
-        self._progress_session_ids = set()
-        self._progress_scope_known = False
-        self._progress_detail_only = True
-        self._progress_record_only = True
-        self._progress_global_keys = set()
-        self._progress_publish_error = None
         if getattr(self, 'event_log_view', None) is not None:
             self.event_log_view.flush_work_notifications()
         from .history_residency import retire
@@ -1503,11 +1533,18 @@ class AppService:
         """Batch stream/progress updates; final responses and approvals flush now."""
         if getattr(self, 'event_log_view', None) is not None:
             self.event_log_view.invalidate(session_ids, notify=False)
+        delay = .05 if stream and self._stream_is_observed(session_ids) else .25
+        due = asyncio.get_running_loop().time() + delay
+        due_map = getattr(self, '_progress_due_by_session', None)
+        if due_map is None:
+            due_map = {}
+            self._progress_due_by_session = due_map
         if not getattr(self, '_progress_dirty', False):
             self._progress_session_ids = set(session_ids) if session_ids is not None else None
             self._progress_detail_only = detail_only
             self._progress_record_only = record_only
             self._progress_global_keys = set(global_keys)
+            due_map.clear()
         else:
             pending = (getattr(self, '_progress_session_ids', None)
                        if getattr(self, '_progress_scope_known', False) else None)
@@ -1516,18 +1553,24 @@ class AppService:
             self._progress_detail_only = getattr(self, '_progress_detail_only', False) and detail_only
             self._progress_record_only = getattr(self, '_progress_record_only', False) and record_only
             self._progress_global_keys = getattr(self, '_progress_global_keys', set()) | set(global_keys)
+        if session_ids is not None and self._progress_session_ids is not None:
+            for sid in session_ids:
+                prev_due = due_map.get(sid)
+                if prev_due is None or due < prev_due:
+                    due_map[sid] = due
+        else:
+            due_map.clear()
         self._progress_dirty = True
         self._progress_scope_known = True
         # Only a live subscriber viewing this text needs the shorter batch.
         # Retained/offline clients and hidden workers keep the background window.
-        delay = .05 if stream and self._stream_is_observed(session_ids) else .25
-        due = asyncio.get_running_loop().time() + delay
+        earliest = min(due_map.values()) if due_map else due
         if getattr(self, '_progress_publish_task', None) is None:
-            self._progress_publish_due = due
+            self._progress_publish_due = earliest
             self._progress_publish_wake = asyncio.Event()
             self._progress_publish_task = self._task(self._flush_progress())
-        elif due < getattr(self, '_progress_publish_due', float('inf')):
-            self._progress_publish_due = due
+        elif earliest < getattr(self, '_progress_publish_due', float('inf')):
+            self._progress_publish_due = earliest
             wake = getattr(self, '_progress_publish_wake', None)
             if wake is not None:
                 wake.set()
@@ -1561,27 +1604,72 @@ class AppService:
 
     async def _flush_progress(self):
         try:
-            # A newly observed stream may shorten an existing background wait.
-            # Later events never move the deadline out, so bursts cannot starve it.
+            # A newly observed stream may shorten its own wait without forcing
+            # unrelated background sessions to serialize early.
             while True:
-                remaining = self._progress_publish_due - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(self._progress_publish_wake.wait(), remaining)
-                    self._progress_publish_wake.clear()
-                except asyncio.TimeoutError:
-                    break
-            async with self.lock:
-                if self._progress_dirty and not self.closed:
+                while True:
+                    remaining = self._progress_publish_due - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
                     try:
-                        self._commit_pending_progress()
+                        await asyncio.wait_for(self._progress_publish_wake.wait(), remaining)
+                        self._progress_publish_wake.clear()
+                    except asyncio.TimeoutError:
+                        break
+                async with self.lock:
+                    if not self._progress_dirty or self.closed:
+                        break
+                    try:
+                        self._commit_due_progress()
                     except Exception as exc:
                         # Retain dirty data for the next transition or shutdown.
                         self._progress_publish_error = str(exc)
+                        break
+                    if not self._progress_dirty:
+                        break
         finally:
             if self._progress_publish_task is asyncio.current_task():
                 self._progress_publish_task = None
+
+    def _commit_due_progress(self):
+        due_map = getattr(self, '_progress_due_by_session', None)
+        scope = getattr(self, '_progress_session_ids', None)
+        if not due_map or scope is None or getattr(self, '_progress_global_keys', set()):
+            self._commit_pending_progress()
+            return
+        # Any pending session in scope without an explicit deadline (for example
+        # after a prior failed scoped publish) must be flushed immediately rather
+        # than dropped when reconstructing remaining work from due_map.
+        unscheduled = scope - due_map.keys()
+        if unscheduled:
+            self._commit_pending_progress()
+            return
+        now = asyncio.get_running_loop().time()
+        due_now = {sid for sid, deadline in due_map.items() if deadline <= now + 0.005}
+        if not due_now or due_now >= scope:
+            self._commit_pending_progress()
+            return
+        # Publish only the sessions whose deadline has arrived, leaving slower
+        # background sessions coalesced for their own window.
+        saved_pending = {sid: deadline for sid, deadline in due_map.items() if sid not in due_now}
+        saved_detail = getattr(self, '_progress_detail_only', False)
+        saved_record = getattr(self, '_progress_record_only', False)
+        self._progress_dirty = False
+        self._progress_session_ids = set()
+        self._progress_due_by_session = saved_pending
+        try:
+            self._publish(session_ids=due_now, detail_only=saved_detail, record_only=saved_record)
+        except Exception:
+            for sid in due_now:
+                saved_pending[sid] = now
+            self._progress_due_by_session = saved_pending
+            self._progress_session_ids = set(saved_pending) | (scope - due_map.keys())
+            self._progress_dirty = True
+            self._progress_scope_known = True
+            self._progress_detail_only = saved_detail
+            self._progress_record_only = saved_record
+            self._progress_publish_due = min(saved_pending.values())
+            raise
 
     async def _flush_pending_progress(self):
         """Publish pending runtime mutations before revision-sensitive access.

@@ -118,11 +118,13 @@ def test_unchanged_eof_is_still_read_without_rewriting_offsets(db, tmp_path, mon
 
     monkeypatch.setattr(Path, 'open', record_open)
     assert index_shared(db, scopes, config) == []
-    assert opens == [('rb',)]
+    assert opens == []
     assert tuple(db.execute('SELECT offset,inode FROM captures').fetchone()) == before
     assert db.total_changes == changes
     write_capture(workspace, 'root', 'next', append=True)
+    opens.clear()
     assert [r[-1]['result'] for r in index_shared(db, scopes, config)] == ['next']
+    assert opens == [('rb',)]
     assert db.execute('SELECT offset FROM captures').fetchone()[0] == path.stat().st_size
     assert db.total_changes == changes + 2  # One new event and one advanced cursor.
 
@@ -206,6 +208,7 @@ def test_unchanged_eof_still_propagates_read_errors_without_advancing(db, tmp_pa
             raise PermissionError('Capture read denied')
         return original_open(self, *args, **kwargs)
 
+    write_capture(workspace, 'root', 'next', append=True)
     monkeypatch.setattr(Path, 'open', deny_open)
     with pytest.raises(PermissionError, match='Capture read denied'):
         index_shared(db, scopes, config)

@@ -7,6 +7,42 @@ from pathlib import Path
 
 from .host.storage import SessionStore
 
+_VIEW_WITNESS_MAX = 512
+_VIEW_WITNESS: dict[tuple[int, str], tuple[int, int, int, bytes]] = {}
+
+
+def _view_digest(text: str) -> bytes:
+    return hashlib.blake2b(text.encode('utf-8'), digest_size=16).digest()
+
+
+def _record_view_witness(cache: dict[str, str], path: Path, text: str) -> None:
+    key = (id(cache), str(path))
+    try:
+        st = path.stat()
+    except OSError:
+        _VIEW_WITNESS.pop(key, None)
+        return
+    if len(_VIEW_WITNESS) >= _VIEW_WITNESS_MAX:
+        _VIEW_WITNESS.pop(next(iter(_VIEW_WITNESS)), None)
+    _VIEW_WITNESS[key] = (st.st_ino, st.st_mtime_ns, st.st_size, _view_digest(text))
+
+
+def _verified_prior_view_text(path: Path, cache: dict[str, str]):
+    path_key = str(path)
+    cached = cache.get(path_key)
+    witness = _VIEW_WITNESS.get((id(cache), path_key))
+    if cached is not None and witness is not None:
+        try:
+            st = path.stat()
+            if (st.st_ino, st.st_mtime_ns, st.st_size) == witness[:3] and _view_digest(cached) == witness[3]:
+                return cached
+        except FileNotFoundError:
+            return None
+    try:
+        return path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+
 
 def view_path(home, session):
     if session.get('externalAgent'):
@@ -439,15 +475,17 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         if cache.get(str(path)) != text:
             if undo is not None:
                 # Restore the pre-transaction presentation if SQLite rejects its
-                # matching manifest. Canonical transcript/event files are never
-                # part of this rollback list.
-                undo.append((path, path.read_text(encoding='utf-8') if path.exists() else None))
+                # matching manifest. Reuse cached prior text only when the on-disk
+                # file still matches the recorded stat witness; otherwise read disk.
+                prior_text = _verified_prior_view_text(path, cache)
+                undo.append((path, prior_text))
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # This replaceable compatibility view is not a history authority.
             # Its mutable readers may retain the old object during publication.
             from .presentation_files import atomic_write
             atomic_write(path, text)
             cache[str(path)] = text
+            _record_view_witness(cache, path, text)
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.
         result['sessions'].append({**{key: session[key] for key in (

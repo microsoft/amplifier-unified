@@ -296,7 +296,7 @@ async def _maintenance_async(service):
     def unavailable():
         return service.closed or getattr(service, 'backup_in_progress', False)
 
-    async def finish(current):
+    async def finish(current, pre_witness=None):
         # Caller retains app.lock from the current live-root capture, with no
         # intervening await. Durable/index witnesses are checked in the writer
         # transaction before pruning; file cleanup retains the same exclusion.
@@ -308,8 +308,17 @@ async def _maintenance_async(service):
                     valid, reason = False, 'presentation-recovery-pending'
                 if valid and not (current | saved) <= sources.keys():
                     valid, reason = False, 'live-roots-changed'
-                if valid and resource_roots.capture(service.db) != snapshot:
-                    valid, reason = False, 'durable-roots-changed'
+                if valid:
+                    # Only recapture the entire DB snapshot if either an external
+                    # writer (data_version) or this connection (total_changes)
+                    # modified SQLite between line 400 and BEGIN IMMEDIATE.
+                    cur_witness = (
+                        service.db.execute('PRAGMA data_version').fetchone()[0],
+                        service.db.total_changes,
+                    )
+                    if pre_witness is None or cur_witness != pre_witness:
+                        if resource_roots.capture(service.db) != snapshot:
+                            valid, reason = False, 'durable-roots-changed'
             if valid:
                 try:
                     valid = all(detach(service.db, key) == value for key, value in sources.items())
@@ -397,12 +406,16 @@ async def _maintenance_async(service):
                 if drain_deadline is not None and time.monotonic() >= drain_deadline:
                     return
                 current = live_roots()
+                db_witness = (
+                    service.db.execute('PRAGMA data_version').fetchone()[0],
+                    service.db.total_changes,
+                )
                 final_snapshot = resource_roots.capture(service.db)
                 if (current is not None and final_snapshot == snapshot
                         and (current | saved) <= sources.keys()):
                     # Nothing can mutate live roots before finish takes its
                     # writer boundary. Rewalking the same graph adds no proof.
-                    await finish(current)
+                    await finish(current, pre_witness=db_witness)
                     if not valid or (complete and scan_complete) or time.monotonic() >= drain_deadline:
                         return
                     # finish's file worker settled before releasing app/writer

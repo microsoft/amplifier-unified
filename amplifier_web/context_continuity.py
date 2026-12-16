@@ -331,6 +331,8 @@ class ContextContinuity:
                     (type(row) is dict and type(row.get("content")) is str and len(row["content"]) > 16000)
                     or len(json.dumps(row, ensure_ascii=False)) > 16000)]
 
+    preserve.readonly_messages = True
+
     def save(self):
         if not self.loaded or self._recovery_busy:
             return
@@ -379,8 +381,10 @@ class ContextContinuity:
             raise ContextRecoveryError("recovery_writer_unavailable")
         if self.writer_guard is not None:
             self._check_writer()
-        write_private(self.path, text)
-        self._accepted_record = copy.deepcopy(record)
+        if getattr(self, "_accepted_text", None) != text:
+            write_private(self.path, text)
+            self._accepted_text = text
+            self._accepted_record = copy.deepcopy(record)
         self._prepared_identity = None
         self._suppress_save = False
         self.status = {"supported": True, "status": "progress_saved" if record.get("progress") else "saved", "sourceRevision": record["sourceRevision"], "originalsAvailable": True}
@@ -1308,6 +1312,7 @@ class ContextContinuity:
                 self._write_recovery()  # A crash from here needs reconciliation.
                 guard()
                 write_private(self.path, json.dumps(candidate, ensure_ascii=False, allow_nan=False))
+                self._accepted_text = None
                 if json.loads(self.path.read_text(encoding="utf-8")) != candidate:
                     raise ContextRecoveryError("recovery_install_unconfirmed")
                 guard()
@@ -1366,6 +1371,7 @@ class ContextContinuity:
                 raise ContextRecoveryError("recovery_install_unconfirmed")
             else:
                 self._accepted_record = json.loads(self.path.read_text(encoding="utf-8"))
+                self._accepted_text = None
                 self._prepared_identity = None
                 self.status = {"supported": True, "status": "saved", "originalsAvailable": True}
                 record["outcome"] = "checkpoint-installed"

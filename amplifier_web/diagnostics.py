@@ -155,8 +155,10 @@ class Diagnostics:
                 db.execute('PRAGMA auto_vacuum=INCREMENTAL')
             db.executescript('''
               PRAGMA journal_mode=WAL;
+              PRAGMA synchronous=NORMAL;
               CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);
               CREATE INDEX IF NOT EXISTS record_session ON records(session,seq);
+              CREATE INDEX IF NOT EXISTS record_at ON records(at);
               CREATE TABLE IF NOT EXISTS deliveries(record_id TEXT,destination TEXT,revision TEXT,payload TEXT,status TEXT,attempts INTEGER DEFAULT 0,next_at REAL DEFAULT 0,error TEXT,updated REAL,PRIMARY KEY(record_id,destination));
               CREATE INDEX IF NOT EXISTS delivery_ready ON deliveries(destination,status,next_at);
               CREATE TABLE IF NOT EXISTS counters(name TEXT PRIMARY KEY,value INTEGER);
@@ -193,6 +195,7 @@ class Diagnostics:
     def _db(self):
         db=sqlite3.connect(self.path,timeout=5)
         db.row_factory=sqlite3.Row
+        db.execute('PRAGMA synchronous=NORMAL')
         try:
             with db: yield db
         finally: db.close()
@@ -298,18 +301,25 @@ class Diagnostics:
                                (identity,dest['id'],route_revision(dest),json.dumps(payload),'pending',time.time()))
             cutoff=time.time()-cfg['retentionDays']*86400
             # The first row outside the retained count bounds all older seqs,
-            # including gaps. Avoid materializing every retained ID each flush.
+            # including gaps. Delete in set-based SQL instead of row-by-row loops.
             obsolete=[r[0] for r in db.execute('SELECT id FROM records WHERE at<? OR seq <= (SELECT seq FROM records WHERE ? >= 0 ORDER BY seq DESC LIMIT 1 OFFSET ?)',(cutoff,cfg['maxRecords'],cfg['maxRecords']))]
-            for identity in obsolete:
-                count=db.execute("SELECT count(*) FROM deliveries WHERE record_id=? AND status IN ('pending','failed')",(identity,)).fetchone()[0]
-                if count: db.execute("INSERT INTO counters VALUES('expiredPending',?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value",(count,))
-                db.execute('DELETE FROM deliveries WHERE record_id=?',(identity,));db.execute('DELETE FROM records WHERE id=?',(identity,))
+            if obsolete:
+                for start in range(0, len(obsolete), 500):
+                    chunk = obsolete[start:start + 500]
+                    placeholders = ','.join('?' for _ in chunk)
+                    expired = db.execute(
+                        f"SELECT count(*) FROM deliveries WHERE record_id IN ({placeholders}) AND status IN ('pending','failed')",
+                        chunk,
+                    ).fetchone()[0]
+                    if expired:
+                        db.execute("INSERT INTO counters VALUES('expiredPending',?) ON CONFLICT(name) DO UPDATE SET value=value+excluded.value", (expired,))
+                    db.execute(f"DELETE FROM deliveries WHERE record_id IN ({placeholders})", chunk)
+                    db.execute(f"DELETE FROM records WHERE id IN ({placeholders})", chunk)
+                db.execute('PRAGMA incremental_vacuum(100)')
             # Revocation applies on restart too. Accepted rows remain as receipts.
             for row in db.execute("SELECT DISTINCT destination,revision FROM deliveries WHERE status IN ('pending','failed')").fetchall():
                 if revisions.get(row['destination'])!=row['revision']:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
-            # Reuse freed pages and checkpoint WAL; maxRecords bounds logical storage.
-            db.execute('PRAGMA incremental_vacuum(100)')
 
     async def flush(self):
         async with self.flush_lock:

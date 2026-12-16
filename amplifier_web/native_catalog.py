@@ -173,6 +173,9 @@ class NativeCatalog:
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
+        db.execute('PRAGMA synchronous=NORMAL')
+        db.execute('PRAGMA cache_size=-32000')
+        db.execute('PRAGMA temp_store=MEMORY')
         db.create_function('native_match', 2, lambda value, pattern: fnmatch.fnmatchcase(value or '', pattern))
         try:
             with db:

@@ -222,10 +222,10 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
              detail_project=None, demand=False, directory=None):
     index = index or SessionIndex(state)
     directory = directory or index.directory
-    result = dict(state)
+    result = state.snapshot_dict() if hasattr(state, 'snapshot_dict') else dict(state)
     result.update(derived)
     from .appearance_activity import snapshot as appearance_activity
-    result['appActivity'] = appearance_activity(state, index)
+    result['appActivity'] = appearance_activity(result, index)
     if 'browserResources' in derived:
         # The bundled shell owns navigation pages. Do not accidentally retain a
         # prior full-state projection when constructing a selected-chat frame.
@@ -234,10 +234,10 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
                 result.pop(name, None)
     visible = {row['id'] for name in ('chatNavigation', 'headerChatNavigation', 'subagentNavigation')
                for row in derived.get(name, {}).get('items', [])}
-    selected = state.get('selectedSessionId')
+    selected = result.get('selectedSessionId')
     selected_row = index.by_id.get(selected) or (directory.resolve(selected) if directory else None) or {}
     visible.add(selected_row.get('parentId'))
-    full = {selected, session_id, state.get('voice', {}).get('sessionId')}
+    full = {selected, session_id, result.get('voice', {}).get('sessionId')}
     if client_id is None:
         full.update(index.active)  # Legacy unbound readers retain compatibility.
     visible.update(full)
@@ -245,7 +245,7 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     if workers is not None:
         visible.add(workers['scope']['sessionId'])
     from .browser_demand import worker_history_count
-    count_requested = 'browserResources' not in derived or worker_history_count(state)
+    count_requested = 'browserResources' not in derived or worker_history_count(result)
     selected_children = ((workers['unfilteredTotal'] if workers is not None and workers['scope']['sessionId'] == selected
                           else directory.child_count(state, selected_row) if directory else len(index.children(selected_row)))
                          if selected_row and count_requested else None)

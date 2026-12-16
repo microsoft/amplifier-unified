@@ -29,10 +29,15 @@ class HistoryWatch:
             return parts[0]
         return None
 
+    def _watch_filter(self, _change, path):
+        # Drop high-frequency noise (events.jsonl, provider-payloads, unified/view.json,
+        # media, live-jobs) before waking Python/acquiring locks.
+        return self._project(path) is not None
+
     def _run(self):
         try:
             from watchfiles import watch
-            for changes in watch(self.root, watch_filter=None, stop_event=self.stop,
+            for changes in watch(self.root, watch_filter=self._watch_filter, stop_event=self.stop,
                                  debounce=200, step=50, rust_timeout=500,
                                  yield_on_timeout=True, poll_delay_ms=15000,
                                  ignore_permission_denied=False):

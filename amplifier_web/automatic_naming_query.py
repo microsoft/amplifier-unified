@@ -58,6 +58,27 @@ async def read_candidates(service, cursor, *, projector_factory=ProcessProjector
                 'attentionRead', 'hiddenNativeSessions', 'hiddenNativeWorkspaces') if key in service._state}})
     except (InputLimit, OSError, sqlite3.Error):
         return []
+    if projector_factory is ProcessProjector:
+        # Run the bounded read-only SQLite query off the event loop in a worker
+        # thread instead of spawning and tearing down a fresh Python subprocess
+        # and disk spool every 15 seconds.
+        from .shell_query_model import ShellQueryModel
+        try:
+            with measure(service, 'naming.candidates.read'):
+                result = await asyncio.to_thread(ShellQueryModel(service.data_dir).project, inputs)
+            if (service.closed or service.db.in_transaction or _stamp(service, directory) != stamp
+                    or result.get('status') != 'complete' or result.get('durable') != stamp[-2]):
+                count(service, 'naming.candidates.deferred')
+                return []
+            for field in ('vmSteps', 'decodedRows'):
+                value = result.get('stats', {}).get(field, 0)
+                if type(value) is int and value >= 0:
+                    count(service, 'naming.candidates.' + field, value)
+            return result['value']
+        except asyncio.CancelledError:
+            raise
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+            return []
     projector = projector_factory(service.data_dir,
         _command=(sys.executable, '-s', '-m', 'amplifier_web.shell_query_worker'),
         _timeout=12, _input_limit=INPUT_LIMIT, _output_limit=OUTPUT_LIMIT,

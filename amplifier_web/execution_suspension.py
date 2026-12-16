@@ -635,9 +635,15 @@ class Suspension:
         if saved != self.record or saved['runtime'] != self.binding:
             raise ValueError('The saved execution belongs to another owner')
         # Cancellation is allowed after Stop changes the epoch; writer identity is still mandatory.
-        save(self.home, self.identity, {**saved, "state": state, "resumeAfterHandoff": False,
-                                      "revision": saved["revision"] + 1},
-             self.check_writer)
+        # Drop bulky active suspension payloads (envelope + frame.prepared_request)
+        # once settled so control-state.json shrinks from ~19 MB back to ~1 KB while
+        # preserving compact frame identity metadata.
+        settled = {k: v for k, v in saved.items() if k != "envelope"}
+        if isinstance(settled.get("frame"), dict) and "prepared_request" in settled["frame"]:
+            settled["frame"] = {k: v for k, v in settled["frame"].items() if k != "prepared_request"}
+        settled.update({"state": state, "resumeAfterHandoff": False,
+                        "revision": saved["revision"] + 1})
+        save(self.home, self.identity, settled, self.check_writer)
         self.record = read(self.home, self.identity)
 
     def can_pause(self):

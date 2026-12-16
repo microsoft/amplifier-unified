@@ -132,10 +132,10 @@ async def test_max_wait_returns_early_on_notification(transport):
     task = asyncio.create_task(tool.execute(request))
     # Establish that the actual host wait is listening before notifying it.
     for _ in range(100):
-        if transport.app.coordination.signal.event._waiters:
+        if transport.app.coordination.signal.has_waiters():
             break
         await asyncio.sleep(.001)
-    assert transport.app.coordination.signal.event._waiters
+    assert transport.app.coordination.signal.has_waiters()
     transport.root["messages"].append(
         {"id": "report-one", "role": "assistant", "text": "Synthetic result"})
     transport.app.coordination.notify()

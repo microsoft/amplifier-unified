@@ -53,6 +53,9 @@ class ShellQueryModel:
             return int(time.monotonic() > deadline)
         try:
             db.execute('PRAGMA query_only=ON')
+            db.execute('PRAGMA cache_size=-32000')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute('PRAGMA mmap_size=134217728')
             if native['path'] is not None:
                 db.execute('ATTACH DATABASE ? AS history_native',
                     (Path(native['path']).as_uri() + '?mode=ro',))

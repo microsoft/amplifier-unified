@@ -1,12 +1,13 @@
 """Explicit task/worker controls and delivery over existing authoritative stores."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
 import uuid
 
-from amplifier_operations.coordination import ChangeSignal, delivery
+from amplifier_operations.coordination import delivery
 from .owned_history import SCOPE, selected, require, metadata as scope_metadata
 from .task_binding import continuation_epoch
 from .peer_scope import descriptor
@@ -50,13 +51,98 @@ def observe_worker(worker, payload):
     del receipts[:-32]
 
 
+class TargetSignal:
+    """Target-scoped edge notification that avoids waking unrelated waiters.
+
+    ``self.event`` always rotates on every notification so global listeners such
+    as capacity waiters observe every publish immediately. Target-scoped waiters
+    register a single ``asyncio.Event`` under each canonical target key plus the
+    global-wake set and await it directly (no child tasks), releasing all slots
+    cleanly on exit.
+    """
+    def __init__(self):
+        self.event = asyncio.Event()
+        self._targets: dict[str, set[asyncio.Event]] = {}
+        self._global_waiters: set[asyncio.Event] = set()
+
+    def has_waiters(self) -> bool:
+        return bool(getattr(self.event, "_waiters", None) or self._global_waiters)
+
+    def notify(self, targets=None):
+        previous, self.event = self.event, asyncio.Event()
+        previous.set()
+        if targets is None:
+            if self._global_waiters:
+                waiters = self._global_waiters
+                self._global_waiters = set()
+                for ev in waiters:
+                    ev.set()
+            if self._targets:
+                old = self._targets
+                self._targets = {}
+                for bucket in old.values():
+                    for ev in bucket:
+                        ev.set()
+            return
+        for target in targets:
+            bucket = self._targets.pop(target, None)
+            if bucket:
+                for ev in bucket:
+                    ev.set()
+
+    def _register(self, target_keys: tuple[str, ...]) -> asyncio.Event:
+        ev = asyncio.Event()
+        self._global_waiters.add(ev)
+        for key in target_keys:
+            bucket = self._targets.get(key)
+            if bucket is None:
+                self._targets[key] = {ev}
+            else:
+                bucket.add(ev)
+        return ev
+
+    def _unregister(self, target_keys: tuple[str, ...], ev: asyncio.Event) -> None:
+        self._global_waiters.discard(ev)
+        for key in target_keys:
+            bucket = self._targets.get(key)
+            if bucket is not None:
+                bucket.discard(ev)
+                if not bucket:
+                    self._targets.pop(key, None)
+
+    async def wait(self, read, *, wait_ms=0, targets=None):
+        if type(wait_ms) is not int or not 0 <= wait_ms <= 60000:
+            raise ValueError("Wait must be between 0 and 60000 milliseconds")
+        deadline = asyncio.get_running_loop().time() + wait_ms / 1000
+        target_keys = tuple(dict.fromkeys(targets)) if targets else ()
+        while True:
+            wildcard_event = self.event
+            scoped_event = self._register(target_keys) if wait_ms > 0 and target_keys else None
+            try:
+                result = read()
+                if result["changed"] or wait_ms == 0:
+                    return {**result, "timedOut": False}
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return {**result, "timedOut": True}
+                wait_event = scoped_event if scoped_event is not None else wildcard_event
+                try:
+                    await asyncio.wait_for(wait_event.wait(), remaining)
+                except TimeoutError:
+                    latest = read()
+                    return {**latest, "timedOut": not latest["changed"]}
+            finally:
+                if scoped_event is not None:
+                    self._unregister(target_keys, scoped_event)
+
+
 class Coordination:
     def __init__(self, service):
         self.service = service
-        self.signal = ChangeSignal()
+        self.signal = TargetSignal()
 
-    def notify(self):
-        self.signal.notify()
+    def notify(self, session_ids=None):
+        self.signal.notify(session_ids)
 
     def task(self, sid):
         return self.service.state.get("runtimeControl", {}).get(sid, {}).get("task.get", {}).get("task") or {}
@@ -246,7 +332,15 @@ class Coordination:
                 except (ValueError, LookupError, AppError) as exc:
                     errors.append({"target": {key: target[key] for key in ("sessionId", "workerId") if key in target}, "error": str(exc)})
             return {"targets": results, "errors": errors, "changed": bool(errors or any(row["changed"] for row in results))}
-        return await self.signal.wait(read, wait_ms=args.get("waitMs", 0))
+        canonical_targets = []
+        for row in targets:
+            try:
+                canonical_targets.append(self.service._session(row["sessionId"])["id"])
+            except (ValueError, LookupError, AppError):
+                canonical_targets = None
+                break
+        target_sessions = tuple(dict.fromkeys(canonical_targets)) if canonical_targets else None
+        return await self.signal.wait(read, wait_ms=args.get("waitMs", 0), targets=target_sessions)
 
     async def dispatch(self, action, args, origin, command_id, include_state, caller_session_id, *, admission_check=None):
         from .errors import AppError

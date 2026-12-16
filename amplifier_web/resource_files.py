@@ -46,18 +46,23 @@ def prepare(value):
 
 
 def write_prepared(directory, prepared):
-    """Existing file protocol; caller must retain SQLite writer exclusion."""
+    """Existing file protocol; caller must retain SQLite writer exclusion.
+
+    Returns True when this call freshly wrote the artifact bytes to disk,
+    False when an existing same-size file was adopted or no directory exists.
+    """
     if directory is None:
-        return
+        return False
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / (prepared.identity + '.json')
     if path.exists() or path.is_symlink():
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != prepared.size:
             raise ValueError('Existing artifact file conflicts with its content identity; file preserved.')
-    else:
-        from .host.storage import SessionStore
-        SessionStore._atomic(path, prepared.encoded)
+        return False
+    from .host.storage import SessionStore
+    SessionStore._atomic(path, prepared.encoded)
+    return True
 
 
 def _stage(db, prepared):
@@ -91,9 +96,10 @@ def put(db, value):
     return put_prepared(db, prepared)
 
 
-def put_prepared(db, prepared, *, _execution_index=False):
+def put_prepared(db, prepared, *, _execution_index=False, fresh_out=None):
     """Adopt prepared bytes through the same transaction and file checks."""
     directory, indexed, owns_transaction = _stage(db, prepared)
+    freshly_written = False
     try:
         if _execution_index and directory is not None and not prepared.execution_root:
             # An outer deferred transaction may not hold the writer yet. Take
@@ -107,12 +113,17 @@ def put_prepared(db, prepared, *, _execution_index=False):
             if eligible and not path.exists() and not path.is_symlink():
                 # Do not convert file pointers or hide conflicting orphan files.
                 directory, indexed = None, prepared.text
+        existed_before = db.execute(
+            'SELECT 1 FROM state_resources WHERE id=?', (prepared.identity,)
+        ).fetchone() is not None
         _index_prepared(db, prepared, indexed)
-        write_prepared(directory, prepared)
+        freshly_written = bool(write_prepared(directory, prepared)) and not existed_before
         db.execute('RELEASE resource_put')
     except BaseException:
         _rollback_put(db, owns_transaction)
         raise
+    if fresh_out is not None:
+        fresh_out['fresh'] = freshly_written
     return {'$resource': prepared.identity, 'bytes': prepared.size}
 
 
@@ -379,19 +390,24 @@ class ValidatedReference:
     size: int
 
 
-def validate_reference(db, reference):
+def validate_reference(db, reference, *, freshly_written=False):
     """Compact evidence for an adopted file; the caller still owns commit.
 
     Existing-file adoption checks size, not content. Validate the COMPLETE hash
-    before retaining evidence, including when this save found a pre-existing
-    same-size file. Inline resources keep their original preparation path.
+    before retaining evidence when adopting a pre-existing file. When this
+    writer just atomically wrote the already-hashed bytes under writer
+    exclusion, capturing its file witness avoids re-reading and re-hashing
+    tens of megabytes off disk.
     """
     if not db.in_transaction:
         raise ValueError('Resource validation requires writer exclusion.')
     source = detach(db, reference['$resource'])
     if not _blob_index(source):
         return None
-    _, signature = project_detached(source, lambda stream: None)
+    if freshly_written:
+        signature = detached_signature(source)
+    else:
+        _, signature = project_detached(source, lambda stream: None)
     if signature[2] != reference['bytes']:
         raise ValueError('Artifact size conflicts with its reference.')
     return ValidatedReference(source, signature, reference['bytes'])
