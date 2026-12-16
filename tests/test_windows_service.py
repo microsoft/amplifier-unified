@@ -1034,6 +1034,21 @@ def test_stop_passes_the_exact_expected_run_and_timeout(backend, monkeypatch, ex
     assert calls[0][1]["expected"] is expected
 
 
+def test_stop_waits_for_ready_state_after_instances_drop_to_zero(monkeypatch):
+    from amplifier_web import windows_task_runtime
+    value = spec()
+    xml = service.task_xml(value)
+    snapshots = [
+        {"exists": True, "xml": xml, "state": 4, "instances": 0},
+        {"exists": True, "xml": xml, "state": 3, "instances": 0},
+    ]
+    monkeypatch.setattr(windows_task_runtime, "request_stop", lambda *a, **kw: None)
+    monkeypatch.setattr(service, "_scheduler", lambda op, sid: snapshots.pop(0))
+    monkeypatch.setattr(service.time, "sleep", lambda _: None)
+    stopped = service._stop({"xml": xml, "state": 4, "instances": 1}, value)
+    assert stopped["instances"] == 0 and stopped["state"] == 3 and not snapshots
+
+
 @pytest.mark.parametrize("exists", [False, True])
 def test_retire_transport_preserves_name_and_previous_and_requires_absence(monkeypatch, exists):
     calls = []

@@ -146,6 +146,11 @@ jobs:
           Get-Content -LiteralPath (Join-Path $root 'consumer-install.json')
 
   verify-windows-upgrade:
+    # Runs the real prior-fat -> thin upgrade inside a disposable non-admin
+    # Windows standard user desktop session via windows_standard_account_native.py.
+    # Scoped to Windows Server (windows-2025) because Windows 11 Client runners
+    # (windows-11-arm) do not allow a second concurrent loopback RDP session;
+    # ARM64 thin install/bootstrap is verified in verify-windows-fresh above.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     strategy:
@@ -156,10 +161,6 @@ jobs:
             runner: windows-2025
             py_arch: x64
             prior_url: https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-x86_64.exe
-          - target: windows-aarch64
-            runner: windows-11-arm
-            py_arch: arm64
-            prior_url: https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-aarch64.exe
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

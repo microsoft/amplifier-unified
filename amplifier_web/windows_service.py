@@ -726,16 +726,17 @@ def install(data_dir, workspace=None, *, replace=False) -> dict:
 
 def _stop(value, spec, *, timeout=60, expected=None):
     """Stop through the private runner, not Task.Stop/TerminateProcess."""
-    if value.get("instances", 0) == 0:
+    if value.get("instances", 0) == 0 and value.get("state", 3) == 3:
         return value
-    from .windows_task_runtime import request_stop
-    request_stop(spec, timeout=timeout, expected=expected)
+    if value.get("instances", 0) != 0:
+        from .windows_task_runtime import request_stop
+        request_stop(spec, timeout=timeout, expected=expected)
     deadline = time.monotonic() + 10
     while True:
         current = _scheduler("query", spec.sid)
         if (not current["exists"] or current.get("xml") != value["xml"]):
             raise WindowsServiceError("Task definition changed while stopping; reconcile status.")
-        if current.get("instances") == 0:
+        if current.get("instances") == 0 and current.get("state", 3) == 3:
             return current
         if time.monotonic() >= deadline:
             raise WindowsServiceError("Task still has a running instance; no force-stop attempted.")

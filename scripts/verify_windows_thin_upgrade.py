@@ -148,6 +148,7 @@ def _run_installer(exe: Path, log_path: Path, extra_args: list[str] | None = Non
         "/SUPPRESSMSGBOXES",
         "/NORESTART",
         "/NOOPEN",
+        "/NOSTART",
         *(extra_args or []),
         f"/LOG={log_path}",
     ]
@@ -157,6 +158,35 @@ def _run_installer(exe: Path, log_path: Path, extra_args: list[str] | None = Non
         "seconds": round(time.monotonic() - t0, 2),
         "logTail": _tail(log_path, 40),
     }
+
+
+def _task_state_snapshot(root: Path) -> dict:
+    host_python = root / "host" / "python" / "python.exe"
+    if not host_python.is_file():
+        return {"available": False}
+    proc = subprocess.run(
+        [
+            str(host_python),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import json, sys; from pathlib import Path; "
+                "from amplifier_web import windows_service as s; "
+                "print(json.dumps(s.task_state(Path(sys.argv[1]))))"
+            ),
+            str(root / "app"),
+        ],
+        timeout=30,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return {"available": False, "returncode": proc.returncode, "stderr": proc.stderr[-500:]}
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {"available": False, "stdout": proc.stdout[-500:]}
 
 
 def _collect_temp_failures(root: Path) -> dict[str, str]:
@@ -186,6 +216,7 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
     report["beforeInstall"] = {
         "version": before.get("version"),
         "deliveryKind": (before.get("delivery") or {}).get("kind"),
+        "taskState": _task_state_snapshot(root),
     }
     canary = root / "canary-chat.txt"
     canary.write_text(CANARY_TEXT + "\n", encoding="utf-8")
@@ -206,6 +237,7 @@ def _execute_upgrade(account, stage: Path, exchange: Path, report: dict) -> None
         "deliveryKind": (after.get("delivery") or {}).get("kind"),
         "hasConsumerShell": (root / "consumer-shell.json").is_file(),
         "hasComplete": (root / "unified-setup-complete.json").is_file(),
+        "taskState": _task_state_snapshot(root),
     }
     account.need(
         after.get("version") != before.get("version"),
