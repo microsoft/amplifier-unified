@@ -1734,6 +1734,142 @@ async def test_selection_already_removed_can_finish_cleanup_without_reconstructi
 
 
 @pytest.mark.asyncio
+async def test_repair_retires_stage_beside_completed_non_setup_journal(prepared_repair):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    journal_path = saved.services / refresh.JOURNAL
+    completed = json.dumps({'schema': 1, 'done': True, 'result': 'refreshed', 'registration': saved.owner.spec.registration_id})
+    journal_path.write_text(completed)
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+    assert not (saved.root / online.uninstall.STARTED).exists()
+    assert journal_path.read_text() == completed
+
+
+@pytest.mark.asyncio
+async def test_repair_retires_matching_completed_setup_refresh_journal_and_retains_baseline(prepared_repair, monkeypatch):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    previous_launcher = str(saved.root / 'launcher-0.142.5-eef9dd07')
+    journal = {
+        'schema': 1, 'done': True, 'result': 'refreshed', 'setup': expected_setup,
+        'registration': saved.owner.spec.registration_id,
+        'previous': previous_launcher, 'setupBaseline': {'proof': 'baseline-proof'},
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(journal))
+    validated, retained = [], []
+    monkeypatch.setattr(online.upgrade, '_maintenance_journal', lambda root, setup, value: validated.append((root, setup, value)))
+    monkeypatch.setattr(refresh, '_retain_for_cleanup', lambda home, previous, *, proof: retained.append((home, previous, proof)))
+
+    # Partial removal keeps the completed setup journal intact for retry.
+    saved.state['left'] = True
+    with pytest.raises(ValueError, match='still in use'):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert journal_path.exists() and (saved.root / 'new.json').exists() and (saved.root / online.uninstall.STARTED).exists()
+
+    # Retry completes removal of new/, launcher-refresh-journal.json, new.json, and started.
+    saved.state['left'] = False
+    await online._retire_preparation(saved.root, saved.operation)
+    assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+    assert not journal_path.exists() and not (saved.root / online.uninstall.STARTED).exists()
+    assert len(validated) == 2 and validated[-1][1] == expected_setup
+    assert retained[-1] == (saved.home, Path(previous_launcher), {'proof': 'baseline-proof'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['unfinished', 'rolled-back', 'wrong-selection', 'wrong-registration', 'corrupt', 'raced-change'])
+async def test_repair_refuses_unfinished_or_mismatched_journal(prepared_repair, monkeypatch, case):
+    from amplifier_web import application_retention, windows_launcher_refresh as refresh
+    saved = prepared_repair
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    if case == 'unfinished':
+        journal_path.write_text(json.dumps({'schema': 1, 'done': False, 'setup': expected_setup, 'registration': saved.owner.spec.registration_id}))
+    elif case == 'rolled-back':
+        journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'rolled-back', 'setup': expected_setup, 'registration': saved.owner.spec.registration_id}))
+    elif case == 'wrong-selection':
+        journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'refreshed', 'setup': {**expected_setup, 'selectionSha256': '0' * 64}, 'registration': saved.owner.spec.registration_id}))
+    elif case == 'wrong-registration':
+        journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'refreshed', 'setup': expected_setup, 'registration': 'f' * 32}))
+    elif case == 'corrupt':
+        journal_path.write_text('not-json')
+    elif case == 'raced-change':
+        journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'refreshed', 'registration': saved.owner.spec.registration_id}))
+        def mutate_journal(paths):
+            journal_path.write_text(json.dumps({'schema': 1, 'done': False}))
+            return []
+        monkeypatch.setattr(application_retention, 'process_references', mutate_journal)
+    before_started = (saved.root / online.uninstall.STARTED).read_bytes()
+    with pytest.raises(ValueError, match='changed'):
+        await online._retire_preparation(saved.root, saved.operation)
+    assert (saved.root / online.uninstall.STARTED).read_bytes() == before_started
+    assert (saved.root / 'new').exists() and (saved.root / 'new.json').exists()
+    assert 'remove-stage' not in saved.state['calls']
+
+
+def test_explicit_finish_allows_completed_non_setup_journal_but_refuses_setup_journal(finished_repair):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = finished_repair
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'refreshed', 'setup': {'root': str(saved.root)}}))
+    with pytest.raises(ValueError, match='saved result'):
+        online.continue_finish(saved.path)
+    journal_path.write_text(json.dumps({'schema': 1, 'done': True, 'result': 'refreshed'}))
+    online.continue_finish(saved.path)
+    assert not (saved.root / online.uninstall.STARTED).exists() and journal_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tamper', [None, 'escape-previous', 'escape-unused'])
+async def test_repair_real_maintenance_journal_validation_and_unsafe_path_rejection(prepared_repair, monkeypatch, tamper):
+    from amplifier_web import windows_launcher_refresh as refresh
+    saved = prepared_repair
+    selection_hash = hashlib.sha256((saved.root / 'new.json').read_bytes()).hexdigest()
+    expected_setup = {
+        'root': str(saved.root), 'selection': str(saved.root / 'new.json'),
+        'payload': str(saved.root / 'new'), 'selectionSha256': selection_hash,
+    }
+    digest = 'eef9dd07' + '0' * 56
+    previous_path = str(saved.root.parent / 'outside-dir') if tamper == 'escape-previous' else str(saved.root / 'launcher-0.142.5-eef9dd07')
+    unused_path = str(saved.root.parent / 'outside-unused') if tamper == 'escape-unused' else str(saved.root / 'launcher-not-used')
+    journal = {
+        'schema': 1, 'done': True, 'result': 'refreshed', 'packaged': True,
+        'registration': saved.owner.spec.registration_id, 'root': str(saved.root),
+        'prefix': str(online.payload.prefix(saved.root)),
+        'old': {'prefix': str(online.payload.prefix(saved.root)), 'digest': digest},
+        'from': {'version': '0.142.5', 'revision': '1' * 40},
+        'to': {'version': '0.142.20', 'revision': '2' * 40},
+        'previous': previous_path, 'unused': unused_path,
+        'pointer': None, 'setup': expected_setup, 'setupTask': '<owned-task />',
+        'consumer': {name: '' for name in refresh.RECEIPTS},
+    }
+    journal_path = saved.services / refresh.JOURNAL
+    journal_path.write_text(json.dumps(journal))
+    # Uses the REAL online.upgrade._maintenance_journal validator (no monkeypatch).
+    if tamper is not None:
+        with pytest.raises(ValueError, match='changed'):
+            await online._retire_preparation(saved.root, saved.operation)
+        assert journal_path.exists() and (saved.root / 'new').exists()
+        assert 'remove-stage' not in saved.state['calls']
+    else:
+        await online._retire_preparation(saved.root, saved.operation)
+        assert not (saved.root / 'new').exists() and not (saved.root / 'new.json').exists()
+        assert not journal_path.exists() and not (saved.root / online.uninstall.STARTED).exists()
+
+
+
+
+@pytest.mark.asyncio
 async def test_retiring_preparation_preserves_closed_unrelated_launcher_receipt(prepared_repair):
     from amplifier_web import windows_launcher_refresh as refresh
     saved = prepared_repair
