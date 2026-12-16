@@ -212,3 +212,20 @@ async def test_timeout_category_is_preserved_without_private_exception_text(mana
         assert error.value.receipt["requestState"] == "not_sent"
     active.connection.invoke.assert_awaited_once()
     assert "one" not in manager.interactions.active
+
+
+async def test_resumed_agent_call_tool_error_records_failure_reason(manager):
+    from amplifier_web.attention import snapshot
+
+    active = await scope(manager)
+    active.operation["action"] = "smartTools.call"
+    active.operation["origin"] = "agent"
+    await manager.interactions.respond("one", "browser", payload(active, content={"name": "answer"}))
+    active.connection.resume = AsyncMock(return_value=InvocationResult(
+        "complete", "invoke-one", "one", 2,
+        result={"isError": True, "content": [{"type": "text", "text": "Tool rejected input"}]}))
+    await manager.interactions.resume({"operationId": "one", "expectedRevision": active.revision})
+    record = manager.operation("one")
+    assert record["status"] == "failed"
+    assert record["failureReason"] == "tool_error"
+    assert [item for item in snapshot(manager.service.state)["items"] if item["page"] == "smart-tools"] == []

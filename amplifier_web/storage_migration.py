@@ -65,6 +65,11 @@ def trim_operations(db, state, *, expire_limit=None):
                 if not (isinstance(value, dict) and '$resource' in value) and len(json.dumps(value)) > 16_000:
                     operation[key] = put(db, value)
         else:
+            result = operation.get('result')
+            if (operation.get('action') == 'smartTools.call' and operation.get('status') == 'failed'
+                    and not operation.get('failureReason') and isinstance(result, dict)
+                    and (result.get('isError') is True or '$resource' in result)):
+                operation['failureReason'] = 'tool_error'
             for key in fields:
                 operation.pop(key, None)
             operation['resultExpired'] = True

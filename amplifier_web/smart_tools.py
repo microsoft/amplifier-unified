@@ -490,7 +490,8 @@ class SmartToolsManager(Lifecycle, ManagedUpdates):
             result = self._redact(bounded_result(result))
             is_error = isinstance(result, dict) and result.get("isError") is True
             error = " ".join(item.get("text", "") for item in result.get("content", []) if item.get("type") == "text")[:1500] if is_error else None
-            await self._change(lambda _: finish(status="failed" if is_error else "completed", result=result, error=error), defer_publish=defer_publish)
+            failure_reason = {"failureReason": "tool_error"} if is_error and action == "smartTools.call" else {}
+            await self._change(lambda _: finish(status="failed" if is_error else "completed", result=result, error=error, **failure_reason), defer_publish=defer_publish)
             return result
         except asyncio.CancelledError:
             await self._change(lambda _: finish(status="interrupted", error="The request was interrupted. Work was not replayed."), defer_publish=defer_publish)

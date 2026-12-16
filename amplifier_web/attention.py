@@ -31,6 +31,32 @@ def connection_failure_key(operation):
     return (server, operation.get('configuration') or '')
 
 
+def _is_internal_reach_operation(operation, servers_by_id):
+    """Amplifier Reach is managed under Computers & connections, not Smart Tools."""
+    target = operation.get('target')
+    if not isinstance(target, dict):
+        return False
+    server = servers_by_id.get(target.get('id'))
+    if isinstance(server, dict):
+        return server.get('integration') == 'amplifier-reach'
+    if operation.get('action') != 'smartTools.call':
+        return False
+    from .computers import TOOLS
+    return target.get('name') in TOOLS
+
+
+def _is_agent_tool_result_error(operation):
+    """Agent tool calls that returned a tool-level error belong to their chat."""
+    if (operation.get('origin') != 'agent'
+            or operation.get('action') != 'smartTools.call'
+            or operation.get('status') != 'failed'):
+        return False
+    if operation.get('failureReason') == 'tool_error':
+        return True
+    result = operation.get('result')
+    return isinstance(result, dict) and (result.get('isError') is True or '$resource' in result)
+
+
 def make_item(read, key, title, section, page, detail='', version=None, previous_titles=(), **target):
     fingerprints = [hashlib.sha256(json.dumps([key, label, detail, version], sort_keys=True,
                     default=str).encode()).hexdigest()[:24] for label in (title, *previous_titles)]
@@ -135,18 +161,21 @@ def snapshot(state, *, session_items=None):
         section,page=routes.get(action.split('.')[0],('maintenance','repair'))
         target = op.get('target', {}).get('sessionId') if action.split('.')[0] in {'configuration', 'runtime', 'conversation', 'session'} else None
         add('action:'+action,'Action needs attention','chats' if target else section,'chats' if target else page,op['error'],op.get('commandId'),**({'sessionId':target} if target else {}))
-    connection_groups = {}
-    for op in state.get('smartTools',{}).get('operations',[]):
-        if op.get('status') in {'failed','interrupted'}:
-            group = connection_failure_key(op)
-            if group:
-                connection_groups.setdefault(group, []).append(op)
-            else:
-                add('smart-tool:'+op['id'],'Smart Tool needs attention','capabilities','smart-tools',op.get('error','The tool did not finish.'),op.get('updatedAt'))
     servers_by_id = {
         row['id']: row for row in state.get('smartTools', {}).get('servers', [])
         if isinstance(row, dict) and row.get('id')
     }
+    connection_groups = {}
+    for op in state.get('smartTools',{}).get('operations',[]):
+        if op.get('status') not in {'failed','interrupted'}:
+            continue
+        if _is_internal_reach_operation(op, servers_by_id) or _is_agent_tool_result_error(op):
+            continue
+        group = connection_failure_key(op)
+        if group:
+            connection_groups.setdefault(group, []).append(op)
+        else:
+            add('smart-tool:'+op['id'],'Smart Tool needs attention','capabilities','smart-tools',op.get('error','The tool did not finish.'),op.get('updatedAt'))
     for (server_id, configuration), operations in connection_groups.items():
         server = servers_by_id.get(server_id)
         # CX6: clear stale pre-dispatch connection banners once the server is

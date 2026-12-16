@@ -326,9 +326,10 @@ class Interactions:
                 value = await self.accept(scope, result, lock_owned=True)
                 if not isinstance(value, Continuing):
                     error = isinstance(value, dict) and value.get("isError") is True
+                    failure_reason = {"failureReason": "tool_error"} if error and scope.operation.get("action") == "smartTools.call" else {}
                     await self.publish(scope, status="failed" if error else "completed",
                         result=self.manager._redact(value), continuation=None,
-                        error="The tool reported an error." if error else None)
+                        error="The tool reported an error." if error else None, **failure_reason)
             except BaseException as exc:
                 self.active.pop(identity, None)
                 await self.publish(scope, status="interrupted", continuation={"status": "interrupted"},
