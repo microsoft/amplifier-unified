@@ -6,7 +6,7 @@ Use only the mounted host actions and the selected device's capabilities.
 
 ## Begin with deterministic control
 
-At session start call `computers.mode` with this `sessionId` and
+Before the first desktop observation or action, call `computers.mode` with this `sessionId` and
 `deterministicOnly: true` through the host's discovered action interface.
 This Option A workflow disables Reach's inner `perform` loop.
 Keep multi-target orchestration, approvals, and annotations in Amplifier.
