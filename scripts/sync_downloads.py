@@ -136,7 +136,7 @@ SHELL_TO_DOWNLOAD_ID = {
 }
 
 
-def update_from_shells(manifest: dict, shells_source: str) -> dict:
+def update_from_shells(manifest: dict, shells_source: str, *, allow_partial: bool = False) -> dict:
     """Update docs/downloads.json entries from a shells.json file or HTTPS URL."""
     if shells_source.startswith("https://"):
         req = Request(shells_source, headers={"User-Agent": "amplifier-downloads-sync"})
@@ -147,15 +147,21 @@ def update_from_shells(manifest: dict, shells_source: str) -> dict:
     shells = json.loads(raw.decode("utf-8"))
     recommended = (shells.get("channels") or {}).get("recommended") or {}
     by_id = {row["id"]: row for row in manifest["downloads"]}
+    missing = []
     for target_key, download_id in SHELL_TO_DOWNLOAD_ID.items():
         entry = recommended.get(target_key)
         if not isinstance(entry, dict) or not isinstance(entry.get("installer"), dict):
+            missing.append(target_key)
             continue
         row = by_id[download_id]
         _, _, ext = EXPECTED_TARGETS[download_id]
         row["url"] = validate_release_url(entry["installer"]["url"], ext)
         if isinstance(entry.get("preview"), bool):
             row["preview"] = entry["preview"]
+    if missing and not allow_partial:
+        raise ValueError(
+            "shells.json recommended channel is missing required targets: " + ", ".join(missing)
+        )
     return manifest
 
 
@@ -168,11 +174,16 @@ def main(argv=None) -> int:
         default=None,
         help="Optional shells.json path or HTTPS URL to refresh docs/downloads.json from recommended channel",
     )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow --from-shells when recommended channel only populates a subset of targets",
+    )
     args = parser.parse_args(argv)
 
     data = load_manifest()
     if args.from_shells:
-        data = update_from_shells(data, args.from_shells)
+        data = update_from_shells(data, args.from_shells, allow_partial=args.allow_partial)
         if not args.check:
             MANIFEST_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             print(f"Updated {MANIFEST_PATH.relative_to(ROOT)}")

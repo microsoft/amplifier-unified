@@ -57,20 +57,20 @@ class InstallationGuidanceTests(unittest.TestCase):
         rows = rows[2:]  # The table's heading and separator.
         downloads = dict(rows)
         expected = {
-            "Windows 11, Intel or AMD": "AmplifierSetup-{version}-windows-x86_64.exe",
-            "Windows 11, ARM64": "AmplifierSetup-{version}-windows-aarch64.exe",
-            "Mac, Apple silicon": "Amplifier-macOS-full-darwin-aarch64.dmg",
-            "Mac, Intel": "Amplifier-macOS-full-darwin-x86_64.dmg",
-            "Ubuntu, Intel or AMD": "amplifier_{version}_amd64.deb",
-            "Ubuntu, ARM64": "amplifier_{version}_arm64.deb",
+            "Windows 11, Intel or AMD": ("AmplifierSetup-{version}-windows-x86_64.exe",),
+            "Windows 11, ARM64": ("AmplifierSetup-{version}-windows-aarch64.exe",),
+            "Mac, Apple silicon": ("Amplifier-macOS-full-darwin-aarch64.dmg", "Amplifier-macOS-thin.dmg"),
+            "Mac, Intel": ("Amplifier-macOS-full-darwin-x86_64.dmg", "Amplifier-macOS-thin.dmg"),
+            "Ubuntu, Intel or AMD": ("amplifier_{version}_amd64.deb",),
+            "Ubuntu, ARM64": ("amplifier_{version}_arm64.deb",),
         }
         self.assertEqual(len(rows), len(downloads))  # No duplicate or silently replaced platform.
         self.assertEqual(set(downloads), set(expected) | {"Ubuntu in WSL 2"})
-        for platform, filename in expected.items():
+        for platform, filenames in expected.items():
             with self.subTest(platform=platform):
                 download = downloads[platform]
                 links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", download)
-                if filename is None:
+                if filenames is None:
                     self.assertFalse(links)
                     self.assertNotRegex(download, r"https?://")
                     self.assertRegex(download.lower(), r"not available|pending")
@@ -81,7 +81,8 @@ class InstallationGuidanceTests(unittest.TestCase):
                     links[0])
                 self.assertIsNotNone(match, links[0])
                 version, basename = match.groups()
-                self.assertEqual(basename, filename.format(version=version))
+                allowed = {pattern.format(version=version) for pattern in filenames}
+                self.assertIn(basename, allowed)
         # WSL uses the current headless entry inside its distro, never a desktop installer.
         wsl = downloads["Ubuntu in WSL 2"]
         self.assertIn("shell/headless", wsl)
