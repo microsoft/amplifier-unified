@@ -139,7 +139,7 @@ dev = [
     "pytest>=8", "pytest-asyncio>=0.25", "pytest-aiohttp>=1.1", "hatchling>=1.27",
     # Offline native-input fixtures use the real loop/context, not a fake mount.
     # Accepted native continuation owner; Core stays on its published wheel.
-    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@f4667005efb8a647c2e2de1dcc7e482f6af0d8fd",
+    "amplifier-module-loop-live @ git+https://github.com/microsoft/amplifier-module-loop-live@c3978c65d6a586d7955e5b5ff35bfae00bda0517",
     # Real finite/resumed/persistent custody and context-projection checks use the accepted Foundation tool.
     "amplifier-module-tool-delegate @ git+https://github.com/microsoft/amplifier-foundation@1ce10e8f3c5cce6962aeabb49c8957a99c5d1153#subdirectory=modules/tool-delegate",
     # Match context-managed's authored source; uv.lock records the exact test
