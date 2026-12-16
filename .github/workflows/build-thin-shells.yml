@@ -1,0 +1,137 @@
+name: Build thin native shells
+
+on:
+  workflow_dispatch:
+    inputs:
+      shell_version:
+        description: Thin installer SemVer version (e.g. 1.0.0)
+        type: string
+        required: true
+        default: '1.0.0'
+      linux_client_json:
+        description: Optional JSON {runId, attempt, source, artifactId, transportSha256} from bkrabach/amplifier-client-linux
+        type: string
+        required: false
+        default: ''
+      windows_x64_client_json:
+        description: Optional JSON {runId, attempt, source, artifactId, transportSha256} from bkrabach/amplifier-client-windows (x64)
+        type: string
+        required: false
+        default: ''
+      windows_arm64_client_json:
+        description: Optional JSON {runId, attempt, source, artifactId, transportSha256} from bkrabach/amplifier-client-windows (arm64)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-ubuntu:
+    if: inputs.linux_client_json != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-x86_64, linux-aarch64]
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Install build script dependency
+        run: python3 -m pip install 'packaging==25.0'
+      - name: Build and self-verify thin Ubuntu .deb (${{ matrix.target }})
+        env:
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          SHELL_VERSION: ${{ inputs.shell_version }}
+          TARGET: ${{ matrix.target }}
+          CLIENT_JSON: ${{ inputs.linux_client_json }}
+        run: |
+          python3 -B scripts/build_thin_shells.py build-ubuntu \
+            --shell-version "$SHELL_VERSION" \
+            --target "$TARGET" \
+            --client-json "$CLIENT_JSON" \
+            --cache-dir "$RUNNER_TEMP/python-cache" \
+            --output-dir "$RUNNER_TEMP/thin-shell-$TARGET"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: thin-shell-${{ matrix.target }}
+          path: ${{ runner.temp }}/thin-shell-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    if: inputs.windows_x64_client_json != '' || inputs.windows_arm64_client_json != ''
+    runs-on: windows-2025
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [windows-x86_64, windows-aarch64]
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Select target input
+        id: select
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          X64_JSON: ${{ inputs.windows_x64_client_json }}
+          ARM64_JSON: ${{ inputs.windows_arm64_client_json }}
+        run: |
+          $selected = if ($env:TARGET -eq 'windows-x86_64') { $env:X64_JSON } else { $env:ARM64_JSON }
+          if ([string]::IsNullOrWhiteSpace($selected)) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.select.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.select.outputs.enabled == 'true'
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Install build script dependency
+        if: steps.select.outputs.enabled == 'true'
+        run: python -m pip install 'packaging==25.0'
+      - name: Build and self-verify thin Windows Inno .exe (${{ matrix.target }})
+        if: steps.select.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.CONSUMER_ARTIFACTS_READ_TOKEN || github.token }}
+          SHELL_VERSION: ${{ inputs.shell_version }}
+          TARGET: ${{ matrix.target }}
+          CLIENT_JSON: ${{ matrix.target == 'windows-x86_64' && inputs.windows_x64_client_json || inputs.windows_arm64_client_json }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler)) { throw 'Inno Setup 6 compiler (ISCC.exe) not found.' }
+          $verifyFlag = @()
+          if ($env:TARGET -eq 'windows-x86_64') { $verifyFlag = @('--verify-native-stage') }
+          python -B scripts/build_thin_shells.py build-windows `
+            --shell-version "$env:SHELL_VERSION" `
+            --target "$env:TARGET" `
+            --compiler "$compiler" `
+            --client-json "$env:CLIENT_JSON" `
+            --output-dir (Join-Path $env:RUNNER_TEMP "thin-shell-$env:TARGET") `
+            @verifyFlag
+          if ($LASTEXITCODE -ne 0) { throw 'Thin Windows shell build or /NATIVESTAGE verification failed.' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.select.outputs.enabled == 'true'
+        with:
+          name: thin-shell-${{ matrix.target }}
+          path: ${{ runner.temp }}/thin-shell-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
