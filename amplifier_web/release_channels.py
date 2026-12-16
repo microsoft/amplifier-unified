@@ -15,15 +15,25 @@ import re
 import ssl
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 from .consumer_bundles import TARGETS, _object, _regular
-from .consumer_composition import native_version, validate_artifact, validate_recipe
+from .consumer_composition import (
+    SHELL_PLATFORMS,
+    native_version,
+    validate_artifact,
+    validate_recipe,
+    validate_shell_artifact,
+    validate_shell_entry,
+    validate_shells_catalog,
+)
 
 CHANNELS = ("recommended", "preview", "experimental")
 DEFAULT = "recommended"
 CATALOG_URL = "https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/channels.json"
+SHELLS_URL = "https://raw.githubusercontent.com/microsoft/amplifier-unified/release-channels/shells.json"
 MAX_METADATA = 128 * 1024
 FILES = {"application": "application.zip", "runtime": "runtime.zip", "manifest": "manifest.json"}
 DOWNLOAD_HOSTS = frozenset({"github.com", "raw.githubusercontent.com", "objects.githubusercontent.com",
@@ -177,9 +187,55 @@ def compare_native(recipe, *, installed=None):
     return "update"
 
 
+def resolve_shell(selected_channel=DEFAULT, *, platform_target=None, read=read_public, url=SHELLS_URL):
+    """Resolve one target from release-channels/shells.json; 404 or absent target returns None."""
+    selected_channel = channel(selected_channel)
+    platform_target = platform_target or target()
+    try:
+        raw = read(url)
+    except HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    catalog_data = validate_shells_catalog(decode(raw))
+    entry = catalog_data["channels"][selected_channel].get(platform_target)
+    return dict(entry) if entry is not None else None
+
+
+def compare_shell(shell_entry, *, installed=None):
+    """Compare an observed desktop receipt against a shells.json entry."""
+    if shell_entry is None or installed is None:
+        return None
+    target_name = shell_entry.get("target")
+    entry = validate_shell_entry(shell_entry, target=target_name)
+    platform_info = SHELL_PLATFORMS.get(target_name.split("-", 1)[0])
+    if (not isinstance(installed, dict)
+            or set(installed) != {"source", "version", "target", "manifestSha256", "entrypoint"}
+            or installed["target"] != target_name or platform_info is None
+            or installed["entrypoint"] != platform_info[2]
+            or native_version(installed["version"]) is None
+            or not isinstance(installed["source"], str) or not re.fullmatch(r"[a-f0-9]{40}", installed["source"])
+            or not isinstance(installed["manifestSha256"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", installed["manifestSha256"])):
+        raise ValueError("The installed native app selection is invalid.")
+    if native_version(entry["version"]) < native_version(installed["version"]):
+        return "ahead"
+    if all(entry[key] == installed[key] for key in ("version", "source", "manifestSha256")):
+        return "current"
+    return "update"
+
+
+def fetch_shell(artifact, destination, *, open_url=_open, cancelled=None):
+    """Download one allowlisted shell installer into a new private file."""
+    return _fetch_verified(validate_shell_artifact(artifact), destination, open_url=open_url, cancelled=cancelled)
+
+
 def fetch(artifact, destination, *, open_url=_open, cancelled=None):
     """Download one exact asset into a new private file; never overwrite input."""
-    artifact = validate_artifact(artifact)
+    return _fetch_verified(validate_artifact(artifact), destination, open_url=open_url, cancelled=cancelled)
+
+
+def _fetch_verified(artifact, destination, *, open_url=_open, cancelled=None):
     destination = Path(destination)
     temporary = destination.with_name(destination.name + ".part")
     if destination.exists() or destination.is_symlink():

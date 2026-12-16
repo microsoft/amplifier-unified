@@ -1,0 +1,95 @@
+name: Publish native shells
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Comma-separated targets (windows-x86_64, windows-aarch64, darwin-universal, linux-all, etc.)
+        type: string
+        required: true
+      channels:
+        description: Comma-separated channels (e.g. experimental or experimental,preview,recommended)
+        type: string
+        required: true
+        default: experimental
+      installer_url:
+        description: Immutable GitHub release download URL for the shell installer
+        type: string
+        required: true
+      version:
+        description: Shell SemVer version (e.g. 1.0.0)
+        type: string
+        required: true
+      source:
+        description: Full 40-character Git commit SHA of the shell source
+        type: string
+        required: true
+      manifest_sha256:
+        description: 64-character SHA-256 digest of the shell manifest/identity
+        type: string
+        required: true
+      package_kind:
+        description: Package kind (windows-inno-thin-installer, ubuntu-thin-installer, macos-universal-thin-dmg, etc.)
+        type: string
+        required: true
+      preview:
+        description: Mark entry as preview on the website
+        type: boolean
+        required: false
+        default: false
+      min_installer_version:
+        description: Optional minimum thin installer version floor
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: Validate installer download and schema without modifying release-channels
+        type: boolean
+        required: false
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: release-channels-write
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'microsoft/amplifier-unified' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Validate and publish native shell entry to release-channels/shells.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_CHANNELS: ${{ inputs.channels }}
+          INPUT_INSTALLER_URL: ${{ inputs.installer_url }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE: ${{ inputs.source }}
+          INPUT_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          INPUT_PACKAGE_KIND: ${{ inputs.package_kind }}
+          INPUT_PREVIEW: ${{ inputs.preview }}
+          INPUT_MIN_INSTALLER: ${{ inputs.min_installer_version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(
+            --targets "$INPUT_TARGETS"
+            --channels "$INPUT_CHANNELS"
+            --installer-url "$INPUT_INSTALLER_URL"
+            --version "$INPUT_VERSION"
+            --source "$INPUT_SOURCE"
+            --manifest-sha256 "$INPUT_MANIFEST_SHA256"
+            --package-kind "$INPUT_PACKAGE_KIND"
+          )
+          if [ "$INPUT_PREVIEW" = "true" ]; then args+=(--preview); fi
+          if [ -n "$INPUT_MIN_INSTALLER" ]; then args+=(--min-installer-version "$INPUT_MIN_INSTALLER"); fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 -B scripts/publish_shells.py "${args[@]}"

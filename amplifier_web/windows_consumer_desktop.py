@@ -111,7 +111,8 @@ def source_info(path, checksum, target):
 
 def _identity(selected):
     if selected is not None and (
-            not isinstance(selected, dict) or set(selected) not in (SELECTION_FIELDS, SELECTION_FIELDS | {'releaseSelection'})
+            not isinstance(selected, dict)
+            or not SELECTION_FIELDS <= set(selected) <= SELECTION_FIELDS | {'releaseSelection', 'shellSelection'}
             or selected.get('target') not in {'windows-x86_64', 'windows-aarch64'}
             or selected.get('entrypoint') != 'Amplifier.exe'
             or not isinstance(selected.get('source'), str) or not re.fullmatch('[a-f0-9]{40}', selected['source'])
@@ -124,6 +125,12 @@ def _identity(selected):
                 or type(floor['sequence']) is not int or floor['sequence'] < 1
                 or not isinstance(floor['recipeSha256'], str) or not re.fullmatch('[a-f0-9]{64}', floor['recipeSha256'])):
             raise ValueError('The installed native release ordering record is invalid. Its files were kept.')
+    if selected is not None and 'shellSelection' in selected:
+        shell_floor = selected['shellSelection']
+        if (not isinstance(shell_floor, dict) or set(shell_floor) != {'shellSequence', 'shellSha256'}
+                or type(shell_floor['shellSequence']) is not int or shell_floor['shellSequence'] < 1
+                or not isinstance(shell_floor['shellSha256'], str) or not re.fullmatch('[a-f0-9]{64}', shell_floor['shellSha256'])):
+            raise ValueError('The installed native shell ordering record is invalid. Its files were kept.')
     return {key: selected[key] for key in SELECTION_FIELDS} if selected is not None else None
 
 
@@ -173,20 +180,42 @@ def release_selection(recipe, *, previous=None):
     return selected
 
 
-def completion(selected, *, recipe=None, previous=None):
+def shell_release_selection(shell, *, previous=None):
+    """Order shells.json entries independently of legacy host recipe sequences."""
+    from .consumer_composition import validate_shell_entry
+    entry = validate_shell_entry(shell, target=shell.get('target'))
+    _identity(previous)
+    floor = previous.get('shellSelection') if previous is not None else None
+    selected = {'shellSequence': entry['sequence'], 'shellSha256': hashlib.sha256(
+        json.dumps(entry, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+    if floor is not None and (selected['shellSequence'] < floor['shellSequence'] or
+            selected['shellSequence'] == floor['shellSequence'] and selected != floor):
+        raise ValueError('The native shell release is older or changed its accepted sequence.')
+    return selected
+
+
+def completion(selected, *, recipe=None, shell=None, previous=None):
     """Offline Repair preserves ordering without claiming an online selection."""
     identity = _identity(selected)
     _identity(previous)
     if identity is None:
         return None
     floor = previous.get('releaseSelection') if previous is not None else None
-    if recipe is not None and recipe.get('schemaVersion') == 2 and recipe.get('native') is not None:
+    shell_floor = previous.get('shellSelection') if previous is not None else None
+    if shell is not None:
+        from .consumer_composition import validate_shell_entry
+        entry = validate_shell_entry(shell, target=identity['target'])
+        if all(entry[key] == identity[key] for key in ('version', 'source', 'manifestSha256')):
+            shell_floor = shell_release_selection(entry, previous=previous)
+    elif recipe is not None and recipe.get('schemaVersion') == 2 and recipe.get('native') is not None:
         from .consumer_composition import validate_recipe
         recipe = validate_recipe(recipe, target=identity['target'])
         native = recipe['native']
         if all(native[key] == identity[key] for key in ('version', 'source', 'manifestSha256')):
             floor = release_selection(recipe, previous=previous)
-    return {**identity, **({'releaseSelection': floor} if floor is not None else {})}
+    return {**identity,
+            **({'releaseSelection': floor} if floor is not None else {}),
+            **({'shellSelection': shell_floor} if shell_floor is not None else {})}
 
 
 def verified(root, selected, *, contents=True):
@@ -278,7 +307,8 @@ def prepare(root, request, *, pending=None):
     selected, raw, value = source_info(incoming['directory'], incoming['sha256'], request['target'])
     # A captured native release carries ordering even when the host is current.
     # An offline installer has no self-referential final recipe and keeps the floor.
-    completion(selected, recipe=request.get('delivery', {}).get('recipe'), previous=previous)
+    completion(selected, recipe=request.get('delivery', {}).get('recipe'),
+               shell=request.get('shellSelection'), previous=previous)
     if pending is not None and pending != selected:
         raise ValueError('The pending native app differs from the saved setup selection.')
     if earlier is not None and _version(selected['version']) < _version(earlier['version']):
@@ -351,6 +381,14 @@ def native_selection(request):
     delivery = validate_delivery(request.get('delivery'), version=request['version'], target=request['target'])
     if delivery.get('kind') == 'composed':
         recipe = delivery['recipe']
+        shell = request.get('shellSelection')
+        if shell is not None:
+            from .consumer_composition import validate_shell_entry
+            if 'nativeInstallerReceipt' in request or recipe['revision'] != request['revision']:
+                raise ValueError('The native app update has no exact release selection.')
+            entry = validate_shell_entry(shell, target=request['target'])
+            return {key: entry[key] for key in ('source', 'version', 'manifestSha256')} | {
+                'target': entry['target'], 'entrypoint': 'Amplifier.exe'}
         native = recipe.get('native')
         if ('nativeInstallerReceipt' in request or native is None or recipe['revision'] != request['revision']):
             raise ValueError('The native app update has no exact release selection.')
@@ -392,6 +430,10 @@ def native_order(request, previous):
     """Keep published ordering; complete media grants no new sequence."""
     from . import release_channels
     selected, earlier = native_selection(request), _identity(previous)
+    shell = request.get('shellSelection')
+    if shell is not None:
+        shell_release_selection(shell, previous=previous)
+        return release_channels.compare_shell(shell, installed=earlier)
     recipe = request['delivery'].get('recipe')
     if recipe is not None:
         release_selection(recipe, previous=previous)
@@ -402,18 +444,21 @@ def native_order(request, previous):
         raise ValueError('The installed native app targets another platform.')
     if selected == earlier:
         return 'current'
-    if 'releaseSelection' in previous:
+    if 'releaseSelection' in previous or 'shellSelection' in previous:
         raise ValueError('Use the ordered release selection to replace this native app.')
     return 'ahead' if _version(selected['version']) < _version(earlier['version']) else 'update'
 
 
 def verify_native_installer(request):
     """Verify the supplied local EXE; the compiler's recorded path is inert."""
-    from .consumer_composition import MAX_BYTES as MAX_INSTALLER_BYTES, verify_artifact
+    from .consumer_composition import MAX_BYTES as MAX_INSTALLER_BYTES, verify_artifact, verify_shell_artifact
     native_selection(request)
     installer = request.get('nativeInstaller')
     if not isinstance(installer, str) or not Path(installer).is_absolute():
         raise ValueError('Choose the exact retained native installer.')
+    shell = request.get('shellSelection')
+    if shell is not None:
+        return verify_shell_artifact(installer, shell['installer'])
     recipe = request['delivery'].get('recipe')
     if recipe is not None:
         return verify_artifact(installer, recipe['native']['installer'])

@@ -786,33 +786,23 @@ def promoted_catalog(plan, selections):
 
 
 def publish_catalog(plan, desired, *, api=checks.gh):
-    """One fast-forward Git update; uncertain writes are read, never replayed."""
-    prefix = f'repos/{REPOSITORY}'
-    current = api('api', prefix + f'/git/ref/heads/{BRANCH}')['object']['sha']
-    value = api('api', prefix + f'/contents/channels.json?ref={current}')
-    raw = base64.b64decode(value['content'])
-    if channels.catalog(channels.decode(raw)) == desired:
-        return current  # Exact completed retry, not permission to overwrite later selections.
+    """One fast-forward Git update; uncertain writes are read, never replayed.
+
+    Uses per-file CAS on `channels.json` so concurrent commits to disjoint files
+    on `release-channels` (such as `shells.json` or Mac Sparkle feeds) never
+    abort a host delivery, while a competing `channels.json` write still fails closed.
+    """
+    import release_channels_branch as branch_writer
     before = plan['catalogBefore']
-    if current != before['commit'] or digest(raw) != before['sha256']:
-        raise ValueError('Channels changed after this release was selected. Inspect the competing delivery; no pointer changed.')
-    commit = api('api', prefix + '/git/commits/' + current)
-    tree = api('api', '--method', 'POST', prefix + '/git/trees', payload={
-        'base_tree': commit['tree']['sha'], 'tree': [{'path': 'channels.json', 'mode': '100644',
-        'type': 'blob', 'content': encoded(desired).decode()}]})
-    written = api('api', '--method', 'POST', prefix + '/git/commits', payload={
-        'message': f'Deliver Amplifier {plan["version"]} on all declared platforms',
-        'tree': tree['sha'], 'parents': [current]})['sha']
-    failure = None
-    try:
-        api('api', '--method', 'PATCH', prefix + f'/git/refs/heads/{BRANCH}',
-            payload={'sha': written, 'force': False})
-    except Exception as error:
-        failure = error
-    observed = api('api', prefix + f'/git/ref/heads/{BRANCH}')['object']['sha']
-    if observed != written:
-        raise RuntimeError('The single channel update was not confirmed; inspect its saved commit before retrying.') from failure
-    return written
+    return branch_writer.commit_files(
+        REPOSITORY,
+        BRANCH,
+        {'channels.json': encoded(desired)},
+        expected_sha256={'channels.json': before['sha256']},
+        message=f'Deliver Amplifier {plan["version"]} on all declared platforms',
+        api=api,
+        use_blobs=False,
+    )
 
 
 def public_readback(desired, *, read=channels.read_public, sleep=time.sleep, clock=time.monotonic, timeout=360):

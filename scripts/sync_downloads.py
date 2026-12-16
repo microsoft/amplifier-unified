@@ -126,13 +126,56 @@ def check_urls(data: dict) -> None:
         print(f"OK  {url}")
 
 
+SHELL_TO_DOWNLOAD_ID = {
+    "windows-x86_64": "windows-x64",
+    "windows-aarch64": "windows-arm64",
+    "darwin-aarch64": "mac-arm64",
+    "darwin-x86_64": "mac-x64",
+    "linux-x86_64": "ubuntu-x64",
+    "linux-aarch64": "ubuntu-arm64",
+}
+
+
+def update_from_shells(manifest: dict, shells_source: str) -> dict:
+    """Update docs/downloads.json entries from a shells.json file or HTTPS URL."""
+    if shells_source.startswith("https://"):
+        req = Request(shells_source, headers={"User-Agent": "amplifier-downloads-sync"})
+        with urlopen(req, timeout=30) as resp:
+            raw = resp.read(128 * 1024 + 1)
+    else:
+        raw = Path(shells_source).read_bytes()
+    shells = json.loads(raw.decode("utf-8"))
+    recommended = (shells.get("channels") or {}).get("recommended") or {}
+    by_id = {row["id"]: row for row in manifest["downloads"]}
+    for target_key, download_id in SHELL_TO_DOWNLOAD_ID.items():
+        entry = recommended.get(target_key)
+        if not isinstance(entry, dict) or not isinstance(entry.get("installer"), dict):
+            continue
+        row = by_id[download_id]
+        _, _, ext = EXPECTED_TARGETS[download_id]
+        row["url"] = validate_release_url(entry["installer"]["url"], ext)
+        if isinstance(entry.get("preview"), bool):
+            row["preview"] = entry["preview"]
+    return manifest
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Fail if Markdown docs differ from docs/downloads.json")
     parser.add_argument("--check-urls", action="store_true", help="Verify every URL returns HTTP 200")
+    parser.add_argument(
+        "--from-shells",
+        default=None,
+        help="Optional shells.json path or HTTPS URL to refresh docs/downloads.json from recommended channel",
+    )
     args = parser.parse_args(argv)
 
     data = load_manifest()
+    if args.from_shells:
+        data = update_from_shells(data, args.from_shells)
+        if not args.check:
+            MANIFEST_PATH.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            print(f"Updated {MANIFEST_PATH.relative_to(ROOT)}")
     if args.check_urls:
         check_urls(data)
 

@@ -454,6 +454,7 @@ def _complete(request, *, root=None):
     from . import windows_consumer_desktop as desktop
     selected = desktop.completion(request.get('desktopSelection'),
         recipe=request.get('delivery', {}).get('recipe'),
+        shell=request.get('shellSelection'),
         previous=desktop.installed_record(root) if root is not None else None)
     return {'schema': 1, 'version': request['version'], 'revision': request['revision'], 'packaged': True,
             **({'desktop': selected} if selected is not None else {}),
@@ -681,7 +682,12 @@ _NATIVE_SAVED = frozenset({'root', 'kind', 'phase', 'desktopSelection', 'nativeS
 
 
 def _native_keys(value):
-    return _NATIVE_INPUTS | ({'nativeInstallerReceipt'} if 'nativeInstallerReceipt' in value else set())
+    extra = set()
+    if 'nativeInstallerReceipt' in value:
+        extra.add('nativeInstallerReceipt')
+    if 'shellSelection' in value:
+        extra.add('shellSelection')
+    return _NATIVE_INPUTS | extra
 
 
 def _native_request(value, *, saved=False):
@@ -767,8 +773,8 @@ class NativePreparationCancelled(asyncio.CancelledError):
     """This call settled before admitting any native extractor or replacement."""
 
 
-async def prepare_native_update(home, delivery, channel, operation):
-    """Stage the update owner's captured recipe; never resolve another selection."""
+async def prepare_native_update(home, delivery, channel, operation, *, shell=None):
+    """Stage the update owner's captured recipe or shell selection; never resolve another selection."""
     import threading
     from . import release_channels, windows_consumer_desktop as desktop
     from . import windows_launcher_refresh as refresh
@@ -780,13 +786,16 @@ async def prepare_native_update(home, delivery, channel, operation):
     try:
         delivery = json.loads(_json(delivery))
         recipe = delivery['recipe']
+        shell = json.loads(_json(shell)) if shell is not None else None
+        native = shell if shell is not None else recipe['native']
         folder = root / 'temp' / ('native-' + operation)
         request = {'schemaVersion': 1, 'action': 'install', 'nativeOnly': True,
                    'destination': str(root), 'delivery': delivery, 'version': recipe['version'],
                    'revision': recipe['revision'], 'target': payload.target(), 'channel': channel,
                    'windowsDesktop': {'directory': str(folder / 'source'),
-                                      'sha256': recipe['native']['manifestSha256']},
-                   'nativeInstaller': str(folder / 'installer.exe'), 'operation': operation, 'yes': True}
+                                      'sha256': native['manifestSha256']},
+                   'nativeInstaller': str(folder / 'installer.exe'), 'operation': operation, 'yes': True,
+                   **({'shellSelection': shell} if shell is not None else {})}
         _native_request(request)
         with directory(root, owned_root=root), _one_at_a_time(root), refresh._lock(home):
             record, _ = _native_stage_record(root, request)
@@ -799,14 +808,20 @@ async def prepare_native_update(home, delivery, channel, operation):
                 _, current, active = await _native_observe(root, request)
                 _native_program(root, current, active)
                 previous = desktop.installed_record(root)
-                desktop.release_selection(recipe, previous=previous)
-                if previous is None or release_channels.compare_native(
-                        recipe, installed=desktop._identity(previous)) != 'update':
+                if shell is not None:
+                    desktop.shell_release_selection(shell, previous=previous)
+                    order = release_channels.compare_shell(shell, installed=desktop._identity(previous))
+                    fetcher = release_channels.fetch_shell
+                else:
+                    desktop.release_selection(recipe, previous=previous)
+                    order = release_channels.compare_native(recipe, installed=desktop._identity(previous))
+                    fetcher = release_channels.fetch
+                if previous is None or order != 'update':
                     raise ValueError('No native update is available for this installation.')
                 desktop.verified(root, desktop._identity(previous), contents=False)
                 with directory(folder, owned_root=root, create=True):
                     cancelled = threading.Event()
-                    await _settled_thread(release_channels.fetch, recipe['native']['installer'],
+                    await _settled_thread(fetcher, native['installer'],
                                           folder / 'installer.exe', cancelled=cancelled,
                                           on_cancel=cancelled.set)
         extraction_admitted = True
@@ -890,7 +905,8 @@ def _verify_native_completion(root, request, record, raw, finish):
         raise ValueError('The original native finish has no confirmed completion.')
     previous = json.loads(saved['nativeOriginalComplete'])
     completed = {**previous, 'desktop': desktop.completion(saved['desktopSelection'],
-        recipe=request['delivery'].get('recipe'), previous=previous['desktop'])}
+        recipe=request['delivery'].get('recipe'), shell=request.get('shellSelection'),
+        previous=previous['desktop'])}
     if paths.raw(root, uninstall.COMPLETE) != _json(completed):
         raise ValueError('The installed completion differs from the original native update.')
     desktop.verified(root, saved['desktopSelection'])
@@ -1312,7 +1328,8 @@ async def _native_finish(request_path):
         original = request['nativeOriginalComplete'].encode()
         previous = json.loads(original)
         completed_desktop = desktop.completion(request['desktopSelection'],
-            recipe=request['delivery'].get('recipe'), previous=previous['desktop'])
+            recipe=request['delivery'].get('recipe'), shell=request.get('shellSelection'),
+            previous=previous['desktop'])
         completed = _json({**previous, 'desktop': completed_desktop})
         current_complete = paths.raw(root, uninstall.COMPLETE)
         if (current_complete not in (original, completed)

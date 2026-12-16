@@ -43,6 +43,28 @@ NATIVE_PLATFORMS = {
     "windows": ("amplifier-client-windows", "windows-inno-complete-installer", "Amplifier.exe"),
     "linux": ("amplifier-client-linux", "ubuntu-complete-installer", "/usr/bin/amplifier-desktop"),
 }
+SHELL_RELEASE_REPOS = frozenset({
+    "microsoft/amplifier",
+    "microsoft/amplifier-unified",
+    "microsoft/amplifier-client-macos",
+})
+SHELL_PLATFORMS = {
+    "windows": (
+        "amplifier-client-windows",
+        frozenset({"windows-inno-complete-installer", "windows-inno-thin-installer"}),
+        "Amplifier.exe",
+    ),
+    "linux": (
+        "amplifier-client-linux",
+        frozenset({"ubuntu-complete-installer", "ubuntu-thin-installer"}),
+        "/usr/bin/amplifier-desktop",
+    ),
+    "darwin": (
+        "amplifier-client-macos",
+        frozenset({"macos-full-dmg", "macos-universal-thin-dmg"}),
+        "Amplifier.app",
+    ),
+}
 LINUX_NATIVE_IDENTITY = "/usr/lib/amplifier-desktop/identity.json"
 
 
@@ -183,6 +205,113 @@ def verify_artifact(path, artifact, *, check_cancelled=None):
             or bundles._digest(path, check_cancelled=check_cancelled) != artifact["sha256"]):
         raise ValueError("Composition artifact differs from the selected release")
     return path
+
+
+def validate_shell_artifact(value):
+    """Validate an immutable shell installer asset from an allowlisted Microsoft repo."""
+    if (not isinstance(value, dict) or not {"url", "sha256", "size"} <= set(value)
+            or not _sha(value.get("sha256")) or type(value.get("size")) is not int
+            or not 0 < value["size"] <= MAX_BYTES or not isinstance(value.get("url"), str)):
+        raise ValueError("Invalid shell installer artifact")
+    url = value["url"]
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.hostname != "github.com" or parsed.port not in {None, 443}
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment):
+        raise ValueError("Shell installer requires an official immutable GitHub release asset")
+    segments = parsed.path.lstrip("/").split("/")
+    if (len(segments) != 6 or f"{segments[0]}/{segments[1]}" not in SHELL_RELEASE_REPOS
+            or segments[2] != "releases" or segments[3] != "download"
+            or not re.fullmatch(r"v\d+\.\d+\.\d+", segments[4])
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", segments[5])
+            or segments[5].endswith(".")):
+        raise ValueError("Shell installer requires an allowlisted immutable release tag and filename")
+    return {"url": url, "sha256": value["sha256"], "size": value["size"]}
+
+
+def verify_shell_artifact(path, artifact, *, check_cancelled=None):
+    artifact = validate_shell_artifact(artifact)
+    path = Path(path)
+    if (bundles._regular(path).st_size != artifact["size"]
+            or bundles._digest(path, check_cancelled=check_cancelled) != artifact["sha256"]):
+        raise ValueError("Shell installer differs from the selected release")
+    return path
+
+
+def validate_shell_entry(value, *, target):
+    """Validate one target entry from shells.json; ignore unknown future keys."""
+    if target not in bundles.TARGETS:
+        raise ValueError("Unknown shell target")
+    platform_info = SHELL_PLATFORMS.get(target.split("-", 1)[0])
+    required = {"sequence", "product", "version", "source", "manifestSha256", "packageKind", "installer"}
+    if (platform_info is None or not isinstance(value, dict) or not required <= set(value)
+            or type(value.get("sequence")) is not int or value["sequence"] <= 0
+            or value.get("product") != platform_info[0]
+            or value.get("packageKind") not in platform_info[1]
+            or native_version(value.get("version")) is None
+            or not isinstance(value.get("source"), str) or not re.fullmatch(r"[a-f0-9]{40}", value["source"])
+            or not _sha(value.get("manifestSha256"))):
+        raise ValueError("Invalid native shell release selection")
+    result = {
+        "sequence": value["sequence"],
+        "product": value["product"],
+        "version": value["version"],
+        "source": value["source"],
+        "manifestSha256": value["manifestSha256"],
+        "packageKind": value["packageKind"],
+        "installer": validate_shell_artifact(value["installer"]),
+        "target": target,
+    }
+    if "preview" in value:
+        if type(value["preview"]) is not bool:
+            raise ValueError("Invalid native shell preview flag")
+        result["preview"] = value["preview"]
+    if value.get("appcastUrl") is not None:
+        appcast = value["appcastUrl"]
+        if not isinstance(appcast, str) or not appcast.startswith("https://"):
+            raise ValueError("Invalid native shell appcast URL")
+        result["appcastUrl"] = appcast
+    return result
+
+
+def _parse_min_installers(raw_min):
+    if raw_min is None:
+        return {}
+    if not isinstance(raw_min, dict):
+        raise ValueError("Invalid minInstallerVersion map")
+    result = {}
+    for target_key, ver in raw_min.items():
+        if target_key in bundles.TARGETS and ver is not None:
+            if native_version(ver) is None:
+                raise ValueError(f"Invalid minInstallerVersion for {target_key}")
+            result[target_key] = ver
+    return result
+
+
+def validate_shells_catalog(value):
+    """Validate release-channels/shells.json (v1); tolerate unknown extra keys."""
+    channels_tuple = ("recommended", "preview", "experimental")
+    if (not isinstance(value, dict) or not {"schemaVersion", "kind", "channels"} <= set(value)
+            or type(value.get("schemaVersion")) is not int or value["schemaVersion"] != 1
+            or value.get("kind") != "amplifier-native-shells"
+            or not isinstance(value.get("channels"), dict)
+            or not set(channels_tuple) <= set(value["channels"])):
+        raise ValueError("The native shells catalog is invalid.")
+    parsed_channels = {}
+    for name in channels_tuple:
+        entries = value["channels"][name]
+        if not isinstance(entries, dict):
+            raise ValueError("The native shells channel map is invalid.")
+        parsed_channels[name] = {
+            target_key: validate_shell_entry(entry, target=target_key)
+            for target_key, entry in entries.items()
+            if target_key in bundles.TARGETS and entry is not None
+        }
+    result = {"schemaVersion": 1, "kind": "amplifier-native-shells", "channels": parsed_channels}
+    min_installer = _parse_min_installers(value.get("minInstallerVersion"))
+    if min_installer:
+        result["minInstallerVersion"] = min_installer
+    return result
 
 
 def _inventory(rows, *, target=None, reserved=()):

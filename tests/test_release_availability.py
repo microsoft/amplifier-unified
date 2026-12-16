@@ -5,6 +5,7 @@ import inspect
 import io
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import pytest
 from amplifier_web import consumer_updates as updates, release_availability as readiness
@@ -208,8 +209,11 @@ async def test_check_uses_anonymous_ready_platform_without_git_or_worker(anonymo
     assert result['consumerBundle']['kind']=='composed'
     assert result['consumerBundle']['recipe']==anonymous_channel.recipe
     assert result['releaseRecipe']==anonymous_channel.entry and result['channel']=='recommended'
-    assert anonymous_channel.calls==[release_channels.CATALOG_URL,anonymous_channel.entry['url'],
-        'https://raw.githubusercontent.com/microsoft/amplifier-unified/'+'b'*40+'/amplifier_web/release-notes.json']
+    expected_calls=[release_channels.CATALOG_URL,anonymous_channel.entry['url']]
+    if sys.platform in {'win32','linux'}:
+        expected_calls.append(release_channels.SHELLS_URL)
+    expected_calls.append('https://raw.githubusercontent.com/microsoft/amplifier-unified/'+'b'*40+'/amplifier_web/release-notes.json')
+    assert anonymous_channel.calls==expected_calls
 
 
 @pytest.fixture
