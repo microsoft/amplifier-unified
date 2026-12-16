@@ -61,7 +61,7 @@ class CanvasViews:
         return client.setdefault('canvasViews', {'preferences': {}})
 
     def presentation(self, identity, version):
-        client = self.service.clients.record()
+        client = self.service.clients.current_record()
         return (client or {}).get('canvasViews', {}).get('presentations', {}).get(f'{identity}:{version}')
 
     def select_presentation(self, args, origin):
@@ -394,7 +394,7 @@ class CanvasViews:
         """Inspect at most this client's primary and eight inline leases."""
         from .canvas_feedback import summary
         from .errors import AppError
-        client = self.service.clients.record()
+        client = self.service.clients.current_record()
         if client is not None:
             views = client.get('canvasViews', {})
             candidates = [('primary', self.service.state.get('canvas', {})),
@@ -417,16 +417,17 @@ class CanvasViews:
     def project(self):
         from .errors import AppError
         views = []
-        try:
-            identities = ['primary', *self.record().get('inline', {})]
-        except AppError:
+        client = self.service.clients.current_record()
+        if client is None:
             return {'views': []}
+        canvas_views = client.get('canvasViews') or {}
+        identities = ['primary', *canvas_views.get('inline', {})]
         for identity in identities:
             try:
                 views.append(self.summary(identity))
             except AppError:
                 pass
-        presentations = [copy.deepcopy(value) for value in self.record().get('presentations', {}).values()
+        presentations = [copy.deepcopy(value) for value in canvas_views.get('presentations', {}).values()
                          if value['sessionId'] == self.service.state.get('selectedSessionId')]
         return {'views': views, 'presentations': presentations}
 

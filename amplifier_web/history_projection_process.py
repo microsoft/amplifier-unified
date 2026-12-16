@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 from .history_projection_worker import (
@@ -53,6 +54,26 @@ class _Limit(Exception):
 def _remove_paths(paths):
     for path in paths:
         path.unlink(missing_ok=True)
+
+
+def cleanup_stale_spools(cache_home, *, max_age_seconds=300):
+    """Remove orphaned projection-spool-* directories left behind by crashed hosts."""
+    root = Path(cache_home)
+    if not root.is_dir():
+        return 0
+    removed = 0
+    cutoff = time.time() - max_age_seconds
+    for entry in root.iterdir():
+        if not entry.name.startswith('projection-spool-') or not entry.is_dir():
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 class ProcessProjector:

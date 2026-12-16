@@ -131,10 +131,17 @@ def definitions(schema, string):
     return {'canvas.apps.' + name: value for name, value in actions.items()}
 
 
-def sync(service):
+def sync(service, identity=None):
     """Canonical shared surface state must never be overwritten by a client copy."""
     rows = {r['id']: r for r in service._state.get('canvasArtifacts', []) if r.get('app')}
-    for record in [service._state, *service.clients.records.values()]:
+    if not rows:
+        return
+    if identity is not None:
+        record = service.clients.records.get(identity)
+        targets = (service._state, record) if record is not None else (service._state,)
+    else:
+        targets = [service._state, *service.clients.records.values()]
+    for record in targets:
         canvas = record.get('canvas', {})
         row = rows.get(canvas.get('id'))
         if row and canvas.get('selectedVersion') is None and (canvas.get('app', {}).get('revision'), canvas.get('app', {}).get('stateRevision'), canvas.get('contentResource')) != (row['app']['revision'], row['app']['stateRevision'], row['contentResource']):

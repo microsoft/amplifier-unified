@@ -19,17 +19,35 @@ LOCAL_KEYS = frozenset({"view", "selectedSessionId", "selectedWorkspaceId", "can
 
 
 class ClientState(MutableMapping):
-    def __init__(self, shared, local):
+    def __init__(self, shared, local, on_dirty=None):
         self.shared, self.local = shared, local
+        self._on_dirty = on_dirty
+
+    def _mark_dirty(self):
+        if self._on_dirty is not None:
+            self._on_dirty()
 
     def __getitem__(self, key):
-        return (self.local if key in LOCAL_KEYS else self.shared)[key]
+        if key in LOCAL_KEYS:
+            value = self.local[key]
+            if isinstance(value, (dict, list)):
+                self._mark_dirty()
+            return value
+        return self.shared[key]
 
     def __setitem__(self, key, value):
-        (self.local if key in LOCAL_KEYS else self.shared)[key] = value
+        if key in LOCAL_KEYS:
+            self.local[key] = value
+            self._mark_dirty()
+        else:
+            self.shared[key] = value
 
     def __delitem__(self, key):
-        del (self.local if key in LOCAL_KEYS else self.shared)[key]
+        if key in LOCAL_KEYS:
+            del self.local[key]
+            self._mark_dirty()
+        else:
+            del self.shared[key]
 
     def __iter__(self):
         return iter(self.shared.keys() | (self.local.keys() & LOCAL_KEYS))
@@ -196,9 +214,13 @@ class ClientViews:
 
     def reconcile(self, identity):
         from .canvas_apps import sync
-        sync(self.service)
+        sync(self.service, identity=identity)
         record = self.records[identity]
-        self.dirty.add(identity)
+        before_sid = record.get("selectedSessionId")
+        before_wid = record.get("selectedWorkspaceId")
+        before_canvas = record.get("canvas")
+        before_canvas_open = before_canvas.get("open") if isinstance(before_canvas, dict) else None
+        before_focused = record.get("view", {}).get("canvasFocused")
         self.service.computer_visual.reconcile(identity)
         sid = record.get("selectedSessionId")
         projections = getattr(self.service, '_projections', None)
@@ -271,6 +293,13 @@ class ClientViews:
         if record["view"].get("draft") != draft:
             record["view"]["draft"] = draft
             self.dirty.add(identity)
+        after_canvas = record.get("canvas")
+        after_canvas_open = after_canvas.get("open") if isinstance(after_canvas, dict) else None
+        if (record.get("selectedSessionId") != before_sid
+                or record.get("selectedWorkspaceId") != before_wid
+                or after_canvas_open != before_canvas_open
+                or record.get("view", {}).get("canvasFocused") != before_focused):
+            self.dirty.add(identity)
 
     @contextmanager
     def bind(self, identity):
@@ -289,9 +318,13 @@ class ClientViews:
     def state(self, shared):
         identity = self.current.get()
         if identity is not None:
-            self.dirty.add(identity)
-            return ClientState(shared, self.records[identity])
+            return ClientState(shared, self.records[identity], lambda: self.dirty.add(identity))
         return shared
+
+    def current_record(self):
+        """Read-only lookup of the bound client record without marking it dirty."""
+        identity = self.current.get()
+        return self.records.get(identity) if identity is not None else None
 
     def record(self):
         identity = self.current.get()
@@ -339,7 +372,7 @@ class ClientViews:
 
     def attachment_draft_id(self):
         """Identity for the private unnamed draft, not the selected chat."""
-        record = self.record()
+        record = self.current_record()
         if record is None:
             return None
         setup = record.get('view', {}).get('newSessionDraft') or {}
@@ -391,9 +424,12 @@ class ClientViews:
         draft[:] = [row for row in draft if row['id'] not in consumed]
 
     def project(self, snapshot):
-        record = self.record()
+        identity = self.current.get()
+        record = self.current_record()
         if record is None:
             return snapshot
+        was_dirty = identity in self.dirty
+        before_draft_id = record.get("attachmentDraftId")
         if handoffs := getattr(self.service, "handoffs", None):
             snapshot["handoffs"] = handoffs.project()
         if feedback := getattr(self.service, "feedback", None):
@@ -434,6 +470,10 @@ class ClientViews:
                         # Archive/restore commits belong to organization, not
                         # directory metadata. Include its unknown epoch too.
                         self.service.shell.resources._epochs({'conversationOrganization'})])
+        if not was_dirty and record.get("attachmentDraftId") == before_draft_id:
+            # Projection is read-only; helper reads of state["view"] / canvasViews
+            # must not force a 600+ KB deepcopy+json.dumps on the next save.
+            self.dirty.discard(identity)
         return snapshot
 
     def remember_canvas(self, record=None):

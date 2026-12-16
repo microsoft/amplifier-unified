@@ -73,6 +73,8 @@ def index_shared(db, scopes, config, *, metadata_cache=None):
             metadata_cache.validate(directory)
         stat = path.stat()
         previous = db.execute('SELECT offset,inode FROM captures WHERE path=?', (str(path),)).fetchone()
+        if previous and previous[1] == stat.st_ino and previous[0] == stat.st_size:
+            continue
         offset = previous[0] if previous and previous[1] == stat.st_ino and previous[0] <= stat.st_size else 0
         if previous and not offset and previous[0]:
             # A repaired/replaced capture invalidates byte offsets. Leave the

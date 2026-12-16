@@ -435,13 +435,19 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             # view.json remains a compatible presentation, never the authority
             # for a newer transaction that failed before its pointer committed.
             encoded = text.encode()
-            payload = put_prepared(db, Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)))
+            digest = hashlib.sha256(encoded).hexdigest()
+            if prior.get('$viewPayload', {}).get('$resource') == digest:
+                payload = prior['$viewPayload']
+            else:
+                payload = put_prepared(db, Prepared(encoded, digest, len(encoded)))
         if cache.get(str(path)) != text:
             if undo is not None:
                 # Restore the pre-transaction presentation if SQLite rejects its
-                # matching manifest. Canonical transcript/event files are never
-                # part of this rollback list.
-                undo.append((path, path.read_text(encoding='utf-8') if path.exists() else None))
+                # matching manifest. Reuse cached prior text to avoid re-reading
+                # megabytes from disk on every save.
+                prior_text = cache[str(path)] if str(path) in cache else (
+                    path.read_text(encoding='utf-8') if path.exists() else None)
+                undo.append((path, prior_text))
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # This replaceable compatibility view is not a history authority.
             # Its mutable readers may retain the old object during publication.

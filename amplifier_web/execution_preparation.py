@@ -492,10 +492,12 @@ class ExecutionPreparation:
             # adoption and complete file validation, never a dangling pointer.
             prepared, signature = self._prepare(identity, tree, reserved=self._reserved(pending),
                                                node_parts=node_parts)
-        reference = resource_files.put_prepared(db, prepared)
+        fresh_state = {}
+        reference = resource_files.put_prepared(db, prepared, fresh_out=fresh_state)
         pending[identity] = None
         if signature is not None and eligible:
-            resource = resource_files.validate_reference(db, reference)
+            resource = resource_files.validate_reference(
+                db, reference, freshly_written=bool(fresh_state.get('fresh')))
             if resource is not None:
                 charge = (1024 + sys.getsizeof(identity) + sys.getsizeof(owner)
                     + sum(sys.getsizeof(value) for value in owner)

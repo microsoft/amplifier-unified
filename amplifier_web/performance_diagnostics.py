@@ -10,11 +10,17 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
 from functools import lru_cache
+import gc
 import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import re
+try:
+    import resource
+except ImportError:  # Windows does not provide Unix resource module.
+    resource = None
 import threading
 import time
 import uuid
@@ -317,12 +323,56 @@ def _serialization_shape(full, owners, identities):
     return facts
 
 
+def _read_proc_io():
+    path = Path('/proc/self/io')
+    if not path.exists():
+        return None
+    try:
+        out = {}
+        for line in path.read_text().splitlines():
+            if ':' in line:
+                key, value = line.split(':', 1)
+                out[key.strip()] = int(value.strip())
+        return out
+    except (OSError, ValueError):
+        return None
+
+
+def _lag_bucket(delay_ms):
+    if delay_ms < 10:
+        return 'lt10'
+    if delay_ms < 25:
+        return '10_25'
+    if delay_ms < 50:
+        return '25_50'
+    if delay_ms < 100:
+        return '50_100'
+    if delay_ms < 250:
+        return '100_250'
+    if delay_ms < 500:
+        return '250_500'
+    return 'ge500'
+
+
 class PerformanceDiagnostics:
     def __init__(self):
         self.operations = {}
         self.counters = {}
+        self.byte_counters = {}
         self.slow = deque(maxlen=60)
         self.lag = deque(maxlen=60)
+        self.lag_histogram = {
+            'samples': 0, 'blockedMs': 0.0,
+            'buckets': {'lt10': 0, '10_25': 0, '25_50': 0, '50_100': 0, '100_250': 0, '250_500': 0, 'ge500': 0},
+        }
+        self.lock_hold = {'count': 0, 'totalMs': 0.0, 'maxMs': 0.0}
+        # Lock-free GC pause accumulators: gc.callbacks may fire on any thread
+        # while self.lock is already held, so the callback must never acquire locks.
+        self._gc_count = 0
+        self._gc_total_ms = 0.0
+        self._gc_max_ms = 0.0
+        self._gc_started = None
+        self._gc_callback = None
         self.resource_rebuilds = deque(maxlen=60)
         self.projection_failures = deque(maxlen=16)
         self.shell_queries = deque(maxlen=60)
@@ -332,6 +382,8 @@ class PerformanceDiagnostics:
         self.lock = threading.Lock()
         self.task = None
         self.started = time.time()
+        self._perf_log_path = os.environ.get('AMPLIFIER_PERF_LOG') or None
+        self._last_io = None
 
     @contextmanager
     def measure(self, name, *, synchronous=False, session_id=None, serialization=None):
@@ -344,9 +396,10 @@ class PerformanceDiagnostics:
             yield
         finally:
             elapsed = (time.monotonic() - started) * 1000
+            cpu_ms = (time.thread_time() - cpu) * 1000 if cpu is not None else None
             row = {'operation': name, 'at': wall, 'elapsedMs': round(elapsed, 2), **shape}
-            if cpu is not None:
-                row['threadCpuMs'] = round((time.thread_time() - cpu) * 1000, 2)
+            if cpu_ms is not None:
+                row['threadCpuMs'] = round(cpu_ms, 2)
             if isinstance(session_id, str):
                 row['sessionId'] = session_id[:200]
             with self.lock:
@@ -355,6 +408,8 @@ class PerformanceDiagnostics:
                     summary['count'] += 1
                     summary['totalMs'] += elapsed
                     summary['maxMs'] = max(summary['maxMs'], elapsed)
+                    if cpu_ms is not None:
+                        summary['threadCpuTotalMs'] = summary.get('threadCpuTotalMs', 0.0) + cpu_ms
                 if elapsed >= 100:
                     self.slow.append(row)
 
@@ -362,6 +417,20 @@ class PerformanceDiagnostics:
         with self.lock:
             if name in self.counters or len(self.counters) < 64:
                 self.counters[name] = self.counters.get(name, 0) + amount
+
+    def record_bytes(self, name, amount):
+        if not amount:
+            return
+        with self.lock:
+            if name in self.byte_counters or len(self.byte_counters) < 64:
+                self.byte_counters[name] = self.byte_counters.get(name, 0) + int(amount)
+
+    def record_lock_hold(self, elapsed_ms):
+        with self.lock:
+            self.lock_hold['count'] += 1
+            self.lock_hold['totalMs'] += elapsed_ms
+            if elapsed_ms > self.lock_hold['maxMs']:
+                self.lock_hold['maxMs'] = elapsed_ms
 
     def record_runtime_timing(self, session_id, value):
         row = timing_metadata(value)
@@ -377,9 +446,14 @@ class PerformanceDiagnostics:
                 self.runtime_timings.append(row)
 
     def record_lag(self, delay):
-        if delay >= 0.1:
-            with self.lock:
-                self.lag.append({'at': time.time(), 'delayMs': round(delay * 1000, 2)})
+        delay_ms = max(0.0, delay * 1000)
+        bucket = _lag_bucket(delay_ms)
+        with self.lock:
+            self.lag_histogram['samples'] += 1
+            self.lag_histogram['blockedMs'] += delay_ms
+            self.lag_histogram['buckets'][bucket] += 1
+            if delay >= 0.1:
+                self.lag.append({'at': time.time(), 'delayMs': round(delay_ms, 2)})
 
     def record_storage_collection(self, *, outcome, reason, elapsed_ms, catchups,
                                   indexedPruned=0, indexedFilesRemoved=0,
@@ -457,17 +531,83 @@ class PerformanceDiagnostics:
         with self.lock:
             self.shell_queries.append(row)
 
+    def _on_gc(self, phase, info):
+        if info.get('generation') != 2:
+            return
+        if phase == 'start':
+            self._gc_started = time.monotonic()
+        elif phase == 'stop':
+            started = self._gc_started
+            self._gc_started = None
+            if started is not None:
+                elapsed_ms = (time.monotonic() - started) * 1000
+                self._gc_count += 1
+                self._gc_total_ms += elapsed_ms
+                if elapsed_ms > self._gc_max_ms:
+                    self._gc_max_ms = elapsed_ms
+
+    def _write_perf_gauge(self):
+        path_str = self._perf_log_path
+        if not path_str:
+            return
+        try:
+            path = Path(path_str)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size > 10 * 1024 * 1024:
+                path.replace(path.with_suffix(path.suffix + '.1'))
+            now_io = _read_proc_io()
+            io_diff = {}
+            if now_io and self._last_io:
+                for key in ('rchar', 'wchar', 'write_bytes', 'cancelled_write_bytes', 'syscr', 'syscw'):
+                    io_diff[key] = now_io.get(key, 0) - self._last_io.get(key, 0)
+            self._last_io = now_io
+            max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else None
+            with self.lock:
+                row = {
+                    'at': round(time.time(), 2),
+                    'maxRssRaw': max_rss,
+                    'io': io_diff,
+                    'blockedMs': round(self.lag_histogram['blockedMs'], 2),
+                    'lockHold': {k: round(v, 2) if isinstance(v, float) else v for k, v in self.lock_hold.items()},
+                    'gcGen2': {
+                        'count': self._gc_count,
+                        'totalMs': round(self._gc_total_ms, 2),
+                        'maxMs': round(self._gc_max_ms, 2),
+                    },
+                    'bytes': dict(self.byte_counters),
+                }
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(row, separators=(',', ':')) + '\n')
+        except OSError:
+            pass
+
     async def _heartbeat(self):
+        interval = 0.05
+        next_gauge = time.monotonic() + 1.0
         while True:
             started = time.monotonic()
-            await asyncio.sleep(0.2)
-            self.record_lag(max(0, time.monotonic() - started - 0.2))
+            await asyncio.sleep(interval)
+            now = time.monotonic()
+            self.record_lag(max(0.0, now - started - interval))
+            if self._perf_log_path and now >= next_gauge:
+                next_gauge = now + 1.0
+                self._write_perf_gauge()
 
     def start(self):
+        if self._gc_callback is None:
+            self._gc_callback = self._on_gc
+            gc.callbacks.append(self._gc_callback)
         if self.task is None:
+            self._last_io = _read_proc_io() if self._perf_log_path else None
             self.task = asyncio.create_task(self._heartbeat())
 
     async def close(self):
+        if self._gc_callback is not None:
+            try:
+                gc.callbacks.remove(self._gc_callback)
+            except ValueError:
+                pass
+            self._gc_callback = None
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
@@ -477,12 +617,28 @@ class PerformanceDiagnostics:
         with self.lock:
             return {'schemaVersion': 1, 'startedAt': self.started,
                     'counters': dict(self.counters),
+                    'byteCounters': dict(self.byte_counters),
                     'operations': {name: {key: round(value, 2) if key != 'count' else value
                                          for key, value in values.items()}
                                    for name, values in self.operations.items()},
                     'slowOperations': [dict(row) for row in self.slow],
                     'runtimeTimings': [{**row, 'marks': dict(row['marks'])} for row in self.runtime_timings],
                     'eventLoopDelays': [dict(row) for row in self.lag],
+                    'eventLoopHistogram': {
+                        'samples': self.lag_histogram['samples'],
+                        'blockedMs': round(self.lag_histogram['blockedMs'], 2),
+                        'buckets': dict(self.lag_histogram['buckets']),
+                    },
+                    'lockHold': {
+                        'count': self.lock_hold['count'],
+                        'totalMs': round(self.lock_hold['totalMs'], 2),
+                        'maxMs': round(self.lock_hold['maxMs'], 2),
+                    },
+                    'gcPauses': {
+                        'count': self._gc_count,
+                        'totalMs': round(self._gc_total_ms, 2),
+                        'maxMs': round(self._gc_max_ms, 2),
+                    },
                     'historyProjectionFailures': [dict(row) for row in self.projection_failures],
                     'shellQueries': [{**row, **({'failure': dict(row['failure'])}
                                       if 'failure' in row else {})} for row in self.shell_queries],
@@ -535,12 +691,32 @@ def count(service, name, amount=1):
         diagnostics.increment(name, amount)
 
 
+def count_bytes(service, name, amount):
+    diagnostics = getattr(service, 'performance_diagnostics', None)
+    if diagnostics is not None:
+        diagnostics.record_bytes(name, amount)
+
+
 class TimedLock(asyncio.Lock):
-    """Same cancellation/fairness behavior, with inclusive acquisition latency."""
+    """Same cancellation/fairness behavior, with inclusive acquisition and hold latency."""
     def __init__(self, service, name):
         super().__init__()
         self.service, self.name = service, name
+        self._acquired_at = None
 
     async def acquire(self):
         with measure(self.service, self.name):
-            return await super().acquire()
+            result = await super().acquire()
+        self._acquired_at = time.monotonic()
+        return result
+
+    def release(self):
+        acquired = self._acquired_at
+        self._acquired_at = None
+        try:
+            super().release()
+        finally:
+            if acquired is not None:
+                diagnostics = getattr(self.service, 'performance_diagnostics', None)
+                if diagnostics is not None:
+                    diagnostics.record_lock_hold((time.monotonic() - acquired) * 1000)

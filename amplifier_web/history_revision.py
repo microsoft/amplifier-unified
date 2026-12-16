@@ -36,6 +36,26 @@ def receipt_path(home, identity, operation_id):
     return Path(home) / 'sessions' / identity / 'history-revisions' / filename
 
 
+_ROLLBACK_PAYLOAD_KEYS = frozenset({
+    'contextBefore', 'nativeBefore', 'nativeAfter', 'visibleBefore', 'controlBefore', 'executionBefore',
+})
+_COMPACT_SETTLED_BYTES = 262_144
+
+
+def _compact_settled_receipt(receipt, phase):
+    """Drop multi-hundred-MB rollback copies once definitively committed/aborted.
+
+    Never discards rollback evidence for uncertain/superseded classifications.
+    """
+    settled = {**receipt, 'phase': phase}
+    encoded = json.dumps(settled, ensure_ascii=False)
+    if phase not in {'committed', 'aborted'} or len(encoded.encode('utf-8')) <= _COMPACT_SETTLED_BYTES:
+        return encoded
+    compact = {k: v for k, v in settled.items() if k not in _ROLLBACK_PAYLOAD_KEYS}
+    compact['rollbackCompacted'] = True
+    return json.dumps(compact, ensure_ascii=False)
+
+
 def same(left, right):
     return json.dumps(left, sort_keys=True, ensure_ascii=False) == json.dumps(right, sort_keys=True, ensure_ascii=False)
 
@@ -66,7 +86,7 @@ def recover_pending(home, workspace, identity):
             previous = receipt.get('controlBefore')
             if previous is not None and control.exists() and same(json.loads(control.read_text()), {**previous, 'goal': None}):
                 write_private(control, json.dumps(previous))
-        write_private(path, json.dumps({**receipt, 'phase': phase}, ensure_ascii=False))
+        write_private(path, _compact_settled_receipt(receipt, phase))
         pointer.unlink(missing_ok=True)
 
 
@@ -119,12 +139,12 @@ async def rewind(controls, args):
         await context.set_messages(before)
         controls.coordinator.session_state['goal'] = goal_before
         await controls.checkpoint()
-        write_private(path, json.dumps({**receipt, 'phase': 'aborted'}, ensure_ascii=False))
+        write_private(path, _compact_settled_receipt(receipt, 'aborted'))
         pointer.unlink(missing_ok=True)
         raise
     stamp = store.history(identity).transcript_path.stat()
     result['nativeRevision'] = [stamp.st_mtime_ns, stamp.st_size]
-    write_private(path, json.dumps({**receipt, 'phase': 'committed'}, ensure_ascii=False))
+    write_private(path, _compact_settled_receipt(receipt, 'committed'))
     pointer.unlink(missing_ok=True)
     return result
 
