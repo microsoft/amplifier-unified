@@ -900,3 +900,31 @@ async def test_legacy_handoff_migration_hydration_observations_and_source_deleti
         assert is_agent_created(reopened._session(finished_rev['targetSessionId'])) is False
     finally:
         await reopened.close()
+
+
+def test_handoff_start_schema_clarifies_audience_based_visibility_intent():
+    from amplifier_web.new_chat_handoffs import definitions
+
+    def _schema(props, required):
+        return {'type': 'object', 'properties': props, 'required': required, 'additionalProperties': False}
+
+    def _string(limit):
+        return {'type': 'string', 'maxLength': limit}
+
+    start_desc, start_schema = definitions(_schema, _string)['session.handoff.start']
+    intent_prop = start_schema['properties']['intent']
+    assert intent_prop['enum'] == ['autonomous', 'user_directed']
+    assert 'omit intent' in start_desc.casefold()
+    assert 'direct participation' in start_desc.casefold()
+    assert 'omit intent' in intent_prop['description'].casefold()
+    assert 'direct participation' in intent_prop['description'].casefold()
+    assert 'second opinions' in intent_prop['description'].casefold()
+
+
+def test_unified_shell_skills_avoid_raw_git_urls():
+    from pathlib import Path
+    import yaml
+
+    manifest = yaml.safe_load((Path(__file__).resolve().parents[1] / 'behaviors/unified-shell.yaml').read_text())
+    tool = next(row for row in manifest['tools'] if row['module'] == 'tool-skills')
+    assert not any(source.startswith(('git+', 'http://', 'https://')) for source in tool['config']['skills'])
