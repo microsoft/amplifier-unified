@@ -17,7 +17,8 @@ class _Unchanged(Exception):
 
 
 def _values(settings):
-    return settings.get('overrides', {}).get('tool-filesystem', {}).get('config', {})
+    from .host.config import as_dict
+    return as_dict(as_dict(as_dict(settings).get('overrides')).get('tool-filesystem')).get('config') or {}
 
 
 def _defaults(settings, session):

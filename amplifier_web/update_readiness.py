@@ -451,8 +451,7 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 phase = 'restart-ack'
             application = state.get('application', {})
             from .app_updates import version_tuple
-            raw_latest = application.get('latest')
-            latest_version = version_tuple(raw_latest) if isinstance(raw_latest, str) else None
+            latest_version = version_tuple(application.get('latest'))
             running_version = version_tuple(identity['version'])
             newer_offer = bool(latest_version and running_version and latest_version > running_version)
             # Settling the running release only completes the prerequisite of
@@ -474,6 +473,10 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                         # replacement ("Newer application components are available; ..."). The
                         # owner's next check is of the components and takes this row as it is.
                         application['detail'] = 'The latest published application release is installed.'
+                    elif latest_version and running_version and latest_version < running_version:
+                        application['detail'] = 'This installation is newer than the latest published release. Updates follow published releases, not the main branch.'
+                    elif not latest_version:
+                        application['detail'] = 'The current published installation is verified.'
             state['items'] = [application if row.get('id') == 'application' else row for row in state.get('items', [])]
             state['available'] = sum(row.get('status') == 'update' for row in state['items'])
             state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update',

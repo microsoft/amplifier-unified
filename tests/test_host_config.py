@@ -395,10 +395,24 @@ class HostSettingsTests(unittest.TestCase):
                 fake_setup = SimpleNamespace(config=lambda _ws: config)
                 self.assertEqual(naming_backfill.default_provider(fake_setup, "/workspace"), ("primary", "gpt-5"))
 
-                # Exercise host/session._apply_settings with null overrides/configurator.
-                bundle = Bundle(name="test", providers=copy.deepcopy(configured))
+                # Exercise host/session mount-path helpers with null overrides/configurator/bundle/sources.
+                from amplifier_web import chat_permissions, runtime_profiles
+                from amplifier_web.host.components import explicit_context_forwarding
+                from amplifier_web.host.model_selection import explicit_routing_settings
+                from amplifier_web.host.session import _apply_host_policy
+                bundle = Bundle(
+                    name="test",
+                    providers=copy.deepcopy(configured),
+                    tools=[{"module": "tool-filesystem"}],
+                    hooks=[{"module": "hook-context-intelligence"}],
+                )
                 applied = _apply_settings(bundle, config)
                 self.assertEqual(len(applied.providers), 1)
+                _apply_host_policy(applied, config)
+                explicit_context_forwarding(applied, settings)
+                self.assertFalse(explicit_routing_settings(settings, []))
+                self.assertEqual(chat_permissions._values(settings), {})
+                self.assertIsInstance(runtime_profiles.configuration_key(settings, Path("/app")), str)
 
                 # Exercise real SetupManager read, edit, rename, and bundle_selection.defaults.
                 with tempfile.TemporaryDirectory() as directory:

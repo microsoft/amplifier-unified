@@ -260,6 +260,8 @@ async def test_restart_ack_preserves_only_strictly_newer_application_offer(
         assert state['appAvailable'] is (expected_status == 'update')
         assert state['available'] == (1 if expected_status == 'update' else 0)
         assert state['sequence']['nextStage'] == expected_next
+        if expected_status == 'current':
+            assert 'An update is available' not in (state['application'].get('detail') or '')
     finally:
         await service.close()
 

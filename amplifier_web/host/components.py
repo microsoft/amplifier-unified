@@ -518,11 +518,12 @@ def explicit_context_forwarding(bundle, settings, default_instances=()):
         if row.get("module") != "hook-context-intelligence":
             continue
         config = row.setdefault("config", {})
-        patches = [item.get("config", {}) for section in ("modules", "config")
-                   for item in settings.get(section, {}).get("hooks", [])
-                   if item.get("module") == row["module"]]
-        overrides = settings.get("overrides", {})
-        patches.extend(overrides.get(key, {}).get("config", {}) for key in
+        from .config import as_dict
+        patches = [as_dict(item.get("config")) for section in ("modules", "config")
+                   for item in (as_dict(settings.get(section)).get("hooks") or [])
+                   if isinstance(item, dict) and item.get("module") == row["module"]]
+        overrides = as_dict(settings.get("overrides"))
+        patches.extend(as_dict(as_dict(overrides.get(key)).get("config")) for key in
                        (row["module"], row.get("id") or row.get("instance_id")) if key)
         scoped_legacy = any(any(key in patch for key in ambient) for patch in patches)
         identity = row.get("id") or row.get("instance_id") or row["module"]
