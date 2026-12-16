@@ -500,8 +500,8 @@ async def test_bridge_never_advances_after_failed_batch(failure):
     manager,row,task,_=await reader([event('first')],batch=fail,
         extra=b'{"op":"bridge","id":"blocked","operation":"capacity.admit"}\n')
     calls=[]
-    async def bridge(*args): calls.append(args)
-    manager.app_bridge=bridge
+    async def bridge(*args, **kwargs): calls.append(args)
+    manager._bridge=bridge
     await task
     assert not calls and not row['bridge_tasks']
 

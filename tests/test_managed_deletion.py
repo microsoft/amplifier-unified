@@ -1190,6 +1190,7 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
         assert snapshot['revision'] == app.state['revision']
         assert app._progress_dirty is False
         assert any('Failed to project state for client bad-web' in rec.message and 'RuntimeError' in rec.message
+                   and rec.exc_info is None
                    for rec in caplog.records)
         assert not any('synthetic client projection failure' in rec.message for rec in caplog.records)
 

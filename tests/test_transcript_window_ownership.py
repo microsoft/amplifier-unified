@@ -40,7 +40,7 @@ async def window_source(request, tmp_path, monkeypatch):
         dict.pop(session, 'messages')
         service.db = db
 
-    def lookup(identity, *, hydrate=True):
+    def lookup(identity, *, hydrate=True, allow_deleting=False):
         assert identity == 'app' and hydrate is False
         return session
 
