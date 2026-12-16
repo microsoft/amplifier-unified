@@ -147,8 +147,8 @@ jobs:
           if ($pFresh.ExitCode -ne 0) { throw "Windows thin fresh install failed with exit code $($pFresh.ExitCode)" }
           $root = Join-Path $env:LOCALAPPDATA 'Amplifier'
           Get-ChildItem -Path $root | Format-Table Name
-          if (-not (Test-Path -LiteralPath (Join-Path $root 'consumer-installation.json'))) { throw "Missing consumer-installation.json in $root" }
-          Get-Content -LiteralPath (Join-Path $root 'consumer-installation.json')
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'consumer-install.json'))) { throw "Missing consumer-install.json in $root" }
+          Get-Content -LiteralPath (Join-Path $root 'consumer-install.json')
           Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
 
       - name: Verify prior fat v0.144.14 -> thin v1.0.0 real in-place upgrade + data preservation (${{ matrix.target }})
@@ -173,5 +173,5 @@ jobs:
           if ($p2.ExitCode -ne 0) { throw "Thin v1.0.0 upgrade over v0.144.14 failed with exit code $($p2.ExitCode)" }
           $after = (Get-Content -LiteralPath $canary -Raw).Trim()
           if ($after -ne 'canary-windows-chat-preserved') { throw "Canary file altered or lost: $after" }
-          Get-Content -LiteralPath (Join-Path $root 'consumer-installation.json')
+          Get-Content -LiteralPath (Join-Path $root 'consumer-install.json')
           Write-Host "WINDOWS_UPGRADE_VERIFIED_OK ($($env:TARGET))"
