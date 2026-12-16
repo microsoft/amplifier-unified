@@ -47,6 +47,11 @@ KEPT = "launcher-refresh-kept.json"
 RUN_FIELDS = ("schema", "registration", "run", "pid", "created", "image")
 LOCK = "launcher-refresh.lock"
 RECEIPTS = ("consumer-install.json", "consumer-qualified.json")
+# Real-time Windows Defender scanning during full-tree SHA-256 verification and
+# runtime qualification in `windows_consumer --audit` can exceed 5 minutes on
+# consumer hardware; 30 minutes avoids spurious CommandTimeout rollbacks while
+# still bounding wedged child processes inside Setup's 2-hour maintenance budget.
+AUDIT_TIMEOUT = 1800
 _WINDOWS = os.name == "nt"
 
 
@@ -677,7 +682,7 @@ async def _refresh_payload(service, home, selected, previous, root, receipts, pr
     receipt.update(version=selected["new"]["version"], revision=selected["new"]["revision"], delivery=delivery)
     await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
     await process(runtime.python, "-B", "-I", "-m", "amplifier_web.windows_consumer", "--root", str(root),
-                  "--audit", env={**os.environ, **runtime.environment()}, timeout=300)
+                  "--audit", env={**os.environ, **runtime.environment()}, timeout=AUDIT_TIMEOUT)
     # The installed audit owns package probes, the final inventory check and
     # their receipt. Compare its bound result inside this rollback transaction.
     qualified = qualification(root)["qualification"]
@@ -738,7 +743,7 @@ async def _refresh_wheel(service, home, selected, previous, root, receipts, proc
                        artifact=artifact, graph=selected["graph"])
         await _settled(_write, root, root / "consumer-install.json", json.dumps(receipt))
         await process(python, "-I", "-B", "-m", "amplifier_web.windows_consumer", "--root", str(root),
-                      "--audit", env=environment, timeout=300)
+                      "--audit", env=environment, timeout=AUDIT_TIMEOUT)
     state["step"] = "selecting the complete installed app"
     await stopped()
     generations.settle_at_bootstrap(home, target, old["identity"], fresh["identity"])
