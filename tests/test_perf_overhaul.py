@@ -243,5 +243,15 @@ def test_session_projection_rollback_verifies_on_disk_witness(tmp_path: Path):
         undo: list[tuple[Path, str | None]] = []
         persist(app.data_dir, app._state, cache, session_ids={session["id"]}, by_id=by_id, undo=undo, db=app.db)
         assert undo and undo[0][1] == external
+
+        # Two separate caches targeting the same path must never cross-validate.
+        other_cache: dict[str, str] = {}
+        session["title"] = "v3-other"
+        persist(app.data_dir, app._state, other_cache, session_ids={session["id"]}, by_id=by_id, db=app.db)
+        disk_text = p.read_text(encoding="utf-8")
+        session["title"] = "v4-first"
+        undo2: list[tuple[Path, str | None]] = []
+        persist(app.data_dir, app._state, cache, session_ids={session["id"]}, by_id=by_id, undo=undo2, db=app.db)
+        assert undo2 and undo2[0][1] == disk_text
     finally:
         app.db.close()
