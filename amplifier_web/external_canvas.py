@@ -290,19 +290,51 @@ class ExternalCanvas:
                 raise web.HTTPForbidden(text='External canvas authorization changed.') from None
         return access
 
-    async def dispatch(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    def require(self, access: Access, capability: str) -> None:
+        self.validate(access)
+        session = self.service._session(access.session_id, hydrate=False)
+        _, selected, _ = self.service.external_conversations.selected(session, access.participant)
+        if selected.get(capability) is not True:
+            raise PermissionError('This external experience capability is not enabled.')
+
+    def require_action(self, access: Access, action: str) -> None:
+        if action not in {'canvas.show', 'canvas.versions.revise', 'canvas.apps.create', 'canvas.apps.revise',
+                          'canvas.apps.inspect', 'canvas.apps.state',
+                          'outputs.write', 'outputs.read', 'question.create', 'question.read'}:
+            raise PermissionError('This action is outside the scoped experience desk.')
+        if action.startswith('outputs.'):
+            self.require(access, 'externalOutputs')
+        elif action.startswith('question.'):
+            self.require(access, 'externalQuestions')
+            from .shared_conversation import is_shared
+            if action == 'question.create' and is_shared(self.service._session(access.session_id)):
+                raise AppError('Durable external decision cards currently require a direct agent conversation.', 409)
+        elif not action.startswith('canvas.'):
+            raise PermissionError('This action is outside the scoped experience desk.')
+
+    async def dispatch(self, action: str, args: dict[str, Any], *, request_id: str | None = None) -> dict[str, Any]:
         from mcp.server.mcpserver.exceptions import ToolError
         access = ACCESS.get()
         try:
+            if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()
+                                           or len(request_id) > 100):
+                raise ValueError('Keep a nonempty requestId up to 100 characters stable for retries.')
             async with self.service.lock:
                 self.validate(access)
+                self.require_action(access, action)
                 from .agent_canvas import target
                 client_id, _ = target(self.service, access.session_id, required=False)
             payload = {**args, 'sessionId': access.session_id}
+            def admission():
+                self.validate(access)
+                self.require_action(access, action)
             with self.service.clients.bind(client_id):
                 receipt = await self.service.dispatch(
                     action, payload, origin='agent', include_state=False,
-                    caller_session_id=access.session_id)
+                    caller_session_id=access.session_id,
+                    admission_check=admission,
+                    command_id=(f'experience:{access.session_id}:{access.participant}:{request_id}'
+                                if request_id else None))
             async with self.service.lock:
                 self.validate(access)
             result = receipt.get('result')
@@ -432,6 +464,9 @@ async def _post(request: web.Request, manager, owner: ExternalCanvas) -> web.Res
 
 
 def _register_tools(mcp, owner: ExternalCanvas) -> None:
+    from .external_experience import register_tools
+    register_tools(mcp, owner)
+
     @mcp.tool(structured_output=True)
     async def canvas_show(
         kind: str | None = None,
@@ -558,6 +593,10 @@ def _build_loopback_app(manager, owner: ExternalCanvas, expected_host: str) -> w
         return await _post(request, manager, owner)
 
     loopback_app.router.add_post(PATH, handler)
+    from .external_outbox import post as outbox_post
+    async def outbox(request):
+        return await outbox_post(request, owner)
+    loopback_app.router.add_post(PATH + '/outbox', outbox)
     return loopback_app
 
 
@@ -624,3 +663,7 @@ def setup_routes(app: web.Application) -> None:
     app.cleanup_ctx.append(lifetime)
     app.on_shutdown.append(shutdown)
     app.router.add_post(PATH, handler)
+    from .external_outbox import post as outbox_post
+    async def outbox(request):
+        return await outbox_post(request, owner)
+    app.router.add_post(PATH + '/outbox', outbox)

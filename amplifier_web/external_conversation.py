@@ -187,7 +187,7 @@ def shared_context(session, input_id):
 
 
 def source_identity(selected):
-    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace'}}
+    source = {key: value for key, value in selected.items() if key not in {'label', 'includeChatWorkspace', 'outbox'}}
     return hashlib.sha256(json.dumps(source, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
@@ -345,6 +345,9 @@ class ExternalConversations:
         self.approvals.restore(session)
         if is_shared(session):
             return self.shared.restore(session)
+        for message in session.get('messages', []):
+            if message.get('externalSteering') and message.get('delivery', {}).get('status') == 'sending':
+                self.service._delivery(session, message['inputId'], 'unknown')
         external = session.get('externalAgent', {})
         if external.get('activeInputId'):
             binding = addressed(session, external.get('activeAgentId'))
@@ -383,9 +386,11 @@ class ExternalConversations:
                 raise AppError('Agent settings are being saved. Send again when ready.', 409)
             if not is_shared(session):
                 self.selected(session, args.get('recipientAgentId'))
-            if args.get('attachmentIds') or args.get('document') or args.get('replyId') or args.get('expectedGenerationId'):
-                raise AppError('This external participant currently accepts ordinary text messages only.', 409)
+            if args.get('document') or args.get('replyId') or args.get('expectedGenerationId'):
+                raise AppError('Quoted documents and native generation controls are unavailable for this agent.', 409)
             if is_shared(session):
+                if args.get('attachmentIds'):
+                    raise AppError('Attachments are not yet supported in shared external rooms; use a direct agent chat.', 409)
                 return self.shared.guard(session, args)
             if not admitted:
                 from .message_delivery import find_message
@@ -395,6 +400,11 @@ class ExternalConversations:
                         message = find_message(session, input_id)
                         if message and message.get('delivery', {}).get('status') == 'queued_for_update':
                             raise AppError('An input is already saved for this external chat while the update finishes. Wait for it before sending another.', 409)
+            if args.get('deliveryMode') == 'after_turn' and not admitted:
+                return
+            from .external_queue import queue_send
+            if not admitted and queue_send(self.service, session, args):
+                return
             if (self.closing or session['id'] in self.turns
                     or not admitted and session.get('status') in {'starting', 'working', 'stopping'}):
                 raise AppError('The external participant is still working. Stop it or wait before sending.', 409)
@@ -545,6 +555,14 @@ class ExternalConversations:
             await asyncio.wait_for(turn.participant.connect(
                 dict(binding), lambda value: self._binding(sid, turn.agent_id, value),
                 mcp_providers=providers or None, source=source_ref), 30)
+            from .external_attachments import content_blocks
+            try:
+                content = await asyncio.to_thread(content_blocks, self.service.data_dir,
+                    source_proof.get('attachments', []), turn.participant.capabilities)
+            except (OSError, UnicodeError, ValueError) as error:
+                if isinstance(error, ProjectWorkspaceError):
+                    raise
+                raise ProjectWorkspaceError('This attachment could not be validated. Nothing was prompted; reattach a supported file.') from None
             async with self.service.lock:
                 session = self.service._session(sid)
                 if turn.stop or session.get('interruptionRevision', 0) != turn.revision:
@@ -560,7 +578,7 @@ class ExternalConversations:
                 self.service._publish_changes(sessions={sid})
                 turn.dispatched = True
             context = shared_context(session, turn.input_id)
-            response = await turn.participant.prompt(text, context=context,
+            response = await turn.participant.prompt(text, context=context, content=content,
                 metadata=turn.participant.source_metadata(turn.input_id, self.shared._actor(source_proof)[0], sid))
             await self._settle(sid, turn, 'accepted',
                                'stopped' if response.stop_reason == 'cancelled' else 'idle',
@@ -594,6 +612,9 @@ class ExternalConversations:
                 self.approvals.expire(session, turn=turn, terminal=True)
                 if self.turns.get(sid) is turn:
                     self.turns.pop(sid)
+                if session.get('status') == 'idle' and session.get('queuedMessages', {}).get('items'):
+                    from .external_queue import drain
+                    self.service._task(drain(self.service, sid))
 
     async def _update(self, sid, identity, update):
         turn = self.turns.get(sid)

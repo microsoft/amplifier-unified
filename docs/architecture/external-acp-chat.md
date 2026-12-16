@@ -1,7 +1,7 @@
 # External ACP chat pilot
 
 Unified can own a new conversation whose agent executes in an operator-configured
-external process. This is an opt-in text pilot in the existing host, not a new
+external process. This is an opt-in ACP integration in the existing host, not a new
 host protocol or conversion of native Amplifier chats. Existing native chats keep
 their runtime and history owners. Core is unchanged.
 
@@ -72,8 +72,120 @@ messages are posted to the conversation without choosing a recipient. Selecting
 one agent retains the existing direct chat experience. Earlier saved directed
 groups retain their **Send to** control and captured recipients. The existing chat
 interface displays external ownership and omits unsupported
-native configuration, voice, attachments, edit and fork controls. Rename, pin,
+native configuration, voice, edit and fork controls. The host now supports direct-chat
+uploads and waiting inputs; enabling those controls in clients is separate work. Rename, pin,
 archive, ordinary text, Stop and the existing Access control remain host actions.
+
+### Instance URL discovery (host API)
+
+`externalAgents.discoverInstance` is a private, **user-initiated Settings** action.
+It accepts `url` (an HTTPS origin), optional absolute `observeTokenFile`,
+`tokenFile` (ACP scope), `caFile` (discovery TLS trust), `expectedInstanceId`, `id`,
+and `save`. It reads bounded `/api/v1/descriptor` and `/api/v1/status` responses,
+checks matching identity and the advertised `agent-instance.wss/1` bridge profile,
+and returns `instance`, a proposed private `entry`, `blockers`, `saved`, and
+`attachmentVerified: false`. A descriptor is not an authenticated ACP attachment.
+No response-supplied executable or attachment command is executed or trusted.
+Redirects, credential-bearing URLs, query strings, paths and remote cleartext HTTP
+are refused. Loopback HTTP permits discovery only, not ACP attachment.
+
+With `save: true`, an unblocked HTTPS proposal is written through the existing
+private configuration owner. Exact repeated saves recover the identical entry;
+different existing settings are never overwritten. The configured native
+`agent-instance` executable must already be on this host's PATH, and an explicit
+ACP token-file reference must be provided. Missing software/credentials are
+prerequisites, not an invitation to install software or guess a private address.
+An optional observe token can be distinct from the ACP credential. Token contents,
+remote response bodies and private launch details never enter shared command
+receipts. Subsequent ACP initialization must report the enrolled `instanceId`;
+a mismatch fails before session creation or prompting.
+
+Custom discovery CA trust **does not configure native bridge trust**. This slice
+reports that prerequisite and does not auto-save a custom-CA proposal; advanced
+launch settings remain available for an explicitly configured native bridge home.
+The frontend should first show the verified identity and blockers, then request
+an explicit save. It must not label discovery as an attachment test.
+
+## Direct-chat uploads and follow-ups
+
+Uploaded files are immutable submitted references, not remote filesystem grants.
+The adapter snapshots and validates the saved bytes before any ACP prompt, then
+uses standard `image` blocks only with `promptCapabilities.image`, or embedded
+`resource` blocks only with `promptCapabilities.embeddedContext`. UTF-8 text is
+an exact text resource; other supported upload types are blob resources. The
+resource URI is a host upload URN, never a local file path or public file URL.
+Only attachment metadata remains in the host transcript/projections.
+
+Bounds are eight files, 8 MiB per file, 16 MiB combined, and 100,000 bytes per text
+file, with existing image decoder/pixel bounds. No text is silently truncated.
+Unsupported capabilities, changed metadata, invalid UTF-8, invalid images and unsafe
+paths fail before prompting. Saved PCM WAV uploads become standard `audio` blocks
+only with `promptCapabilities.audio`: complete mono/stereo recordings, 8–96 kHz,
+up to ten minutes, within the same byte bounds. Other audio codecs and live voice
+are not qualified by this slice.
+Shared-room attachments remain explicitly unavailable.
+
+Direct chats use the existing durable waiting-message owner for up to 32 submitted
+follow-ups, preserving recipient, upload references, interruption boundary and
+exact endpoint fingerprint. Busy plain-ACP input waits FIFO; only one prompt is
+ever active. `deliveryMode: after_turn` forces waiting. Negotiated Instance
+active-prompt awareness may incorporate an ordinary text follow-up into the exact
+current prompt. Its `injected` receipt means incorporated input, **not completed
+work**. Only a validated `promptRequired` receipt can return it to FIFO; a lost,
+malformed or timed-out receipt stays unknown and is never retried as a prompt.
+Uploads always wait for a new prompt.
+
+Stop clears positively unsubmitted direct-chat follow-ups with failed receipts,
+not uncertain in-flight inputs. A restart preserves waiting intent and marks
+interrupted attempts unknown. Unknown/error completion does not automatically
+drain the queue. Existing `conversation.queue.resume` with
+`expectedQueueRevision` deliberately releases only waiting intent; it never
+replays the earlier unknown input. Queue editing, cancellation and ordering use
+their existing revisioned actions. Per-item native Send now and native execution
+Pause/Resume are not implemented for ACP; clients must not infer them from FIFO
+support. Shared rooms retain their separate existing public-input semantics.
+
+## Scoped experience desk: Outputs, Questions and Owner Outbox
+
+The existing `amplifier-canvas` HTTP MCP descriptor remains the single desk.
+No global `app_control`, administrator API, filesystem callback or provider
+registry is exposed. Three opt-in booleans in a saved external-agent entry
+enable additional tools: `externalOutputs`, `externalQuestions`,
+`externalOutbox`. They default off and participate in the saved endpoint
+fingerprint; configure them before creating a chat. Capability receipts require
+the peer's HTTP MCP support and successful descriptor attachment.
+
+- `outputs_write(requestId, title, content, variant, subject?)` saves a typed
+  writing/document/email/chat/social output through the existing Outputs owner.
+  `outputs_read(id, offset?, limit?)` reads one exact conversation output.
+  Provenance records the host conversation and participant. Remote paths are
+  never interpreted as host paths. This slice does not provide arbitrary file
+  snapshots or external publication.
+- `questions_ask(requestId, prompt, dependency, required?, options?,
+  allowFreeText?)` creates an existing durable decision card in a direct agent chat.
+  `questions_read(id)` returns the saved human answer and its delivery receipt.
+  Human text answers queue to the issuing participant, including while it is busy,
+  without requiring a native runtime. A completed ACP prompt confirms delivery;
+  queue admission alone does not. Stop retains the immutable answer and a rejected
+  delivery receipt. Question-file answers and shared-room decision delivery remain
+  unavailable; a decision never grants tool permission.
+- `owner_outbox_submit(requestId, kind, title, content, options?)` retains an
+  explicitly configured personal assistant's `briefing`, `decision`, `interrupt`
+  or `fyi`. Decisions also require `externalQuestions`. The same operation is
+  available at `POST <descriptor.url>/outbox` with that exact descriptor's bearer
+  credential. Its payload cannot supply a conversation or participant identity.
+  Notices use the existing transcript/Attention projection; decisions use the
+  existing Question store. Intake never starts a prompt or marks work completed.
+  Receipts are durable and payload-bound: exact retries are idempotent; changed
+  content with the same request ID conflicts. Retention is not human review or
+  notification delivery. This bounded slice retains up to 32 items per chat.
+
+All tools revalidate the current source binding. Other chats, removed endpoints,
+archived/read-only chats and changed credentials cannot read or mutate this desk.
+Outbox transport credentials are ephemeral and cleared on host shutdown like
+Canvas credentials; an assistant must acquire the current descriptor after
+reconnection. No background polling of Vigil, shared secret installation, remote
+service reconfiguration or bypass of quiet-hour policy is performed here.
 
 ## Shared conversations
 

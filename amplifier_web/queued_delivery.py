@@ -16,6 +16,8 @@ def active_generation(session):
 
 
 def check_send_now(service, session):
+    if session.get('externalAgent'):
+        raise AppError('External agents deliver waiting messages in FIFO order. Resume the waiting queue instead.', 409)
     from .chat_navigation import prepare_human_post
     prepare_human_post(session)
     if not service.runtime or session.get('status') == 'stopping':
@@ -136,6 +138,9 @@ async def deliver(service, session, item, captured, previous):
 
 
 async def drain(service, session_id, explicit_resume=False):
+    if service._session(session_id, hydrate=False).get('externalAgent'):
+        from .external_queue import drain as external_drain
+        return await external_drain(service, session_id, explicit_resume)
     from .message_queue import take_for_send
     async with service.lock:
         if not ready(service, service._session(session_id, hydrate=False), explicit_resume):

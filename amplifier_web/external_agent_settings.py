@@ -18,8 +18,20 @@ def definitions(schema, string):
         'command': {**string(4000), 'minLength': 1},
         'args': {'type': 'array', 'maxItems': 256, 'items': string(4000)},
         'cwd': string(4000), 'sessionCwd': string(4000), 'includeChatWorkspace': {'type': 'boolean'},
+        'externalOutputs': {'type': 'boolean'}, 'externalQuestions': {'type': 'boolean'},
+        'externalOutbox': {'type': 'boolean'},
+        'instanceId': string(100),
+        'outbox': schema({
+            'enabled': {'type': 'boolean'}, 'url': string(4000), 'tokenFile': string(4000),
+            'pollIntervalSeconds': {'type': 'integer', 'minimum': 1, 'maximum': 3600},
+            'conversationId': string(200)}, []),
     }, ['label', 'command'])
     return {
+        'externalAgents.discoverInstance': (
+            'Owner-only: verify an Instance descriptor and propose a native ACP bridge entry. No remote commands are trusted. Optional save requires a verified HTTPS bridge prerequisite.',
+            schema({'url': string(4000), 'id': string(100), 'tokenFile': string(4000), 'observeTokenFile': string(4000),
+                    'caFile': string(4000), 'expectedInstanceId': string(100),
+                    'save': {'type': 'boolean'}}, ['url'])),
         'conversation.participantConfigure': ('Set an advertised option on one saved ACP agent session.', schema({
             'sessionId': string(200), 'participantId': identity, 'expectedRevision': string(64),
             'configId': string(200), 'value': string(500)},
@@ -60,7 +72,8 @@ def read(service, identity):
     if row is None:
         raise AppError('This external agent is not configured on this host.', 404)
     return {'revision': revision(row), 'agent': copy.deepcopy({key: row[key] for key in
-            ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace') if key in row})}
+            ('id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+             'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox') if key in row})}
 
 
 def mutate(service, action, args, command_id=None):
@@ -108,7 +121,8 @@ def mutate(service, action, args, command_id=None):
         if 'args' not in previous and selected.get('args') == []:
             selected.pop('args')
         unknown = {key: value for key, value in previous.items()
-                   if key not in {'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace'}}
+                   if key not in {'id', 'label', 'command', 'args', 'cwd', 'sessionCwd', 'includeChatWorkspace',
+                                  'externalOutputs', 'externalQuestions', 'externalOutbox', 'instanceId', 'outbox'}}
         rows[index] = {**unknown, **selected}
     try:
         saved = config if recovered else save_server_config(service.data_dir, {**config, 'externalAgents': rows})
@@ -120,3 +134,30 @@ def mutate(service, action, args, command_id=None):
         service.server_config['externalAgents'] = saved['externalAgents']
     return {**catalog(service), **({'savedId': identity} if selected is not None else {}),
             **({'recovered': True} if recovered else {})}
+
+
+async def discover_instance(service, args, origin, authority, admission_check):
+    from .external_instance import discover
+    if origin not in {'ui', 'user'}:
+        raise AppError('Instance enrollment must be initiated by the user in Settings.', 403)
+    async with service.lock:
+        if admission_check:
+            admission_check()
+        service.configuration_authority.check(authority)
+    result = await discover(args)
+    async with service.lock:
+        if admission_check:
+            admission_check()
+        service.configuration_authority.check(authority)
+        if args.get('save'):
+            if result['blockers']:
+                raise AppError('Resolve the reported Instance bridge prerequisites before saving.', 409)
+            previous = next((row for row in _rows(_config(service))
+                             if row.get('id') == result['entry']['id']), None)
+            if previous is not None and previous != result['entry']:
+                raise AppError('This external agent already exists; inspect its current settings before editing it.', 409)
+            if previous is None:
+                mutate(service, 'externalAgents.save', {'agent': result['entry']})
+            result['saved'] = True
+    # Like get, this is a private Settings response, never a shared command receipt.
+    return {'accepted': True, 'result': result, 'effects': []}

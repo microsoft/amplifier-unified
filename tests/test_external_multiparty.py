@@ -94,10 +94,12 @@ async def test_room_stop_and_late_callbacks_do_not_cross_participant_bindings(ap
     denied = await app.external_conversations._permission(session['id'], 'beta', [
         PermissionOption(option_id='allow-this', name='Allow', kind='allow_once')])
     assert denied == {'outcome': {'outcome': 'cancelled'}}
-    with pytest.raises(AppError, match='still working'):
-        await app.dispatch('conversation.send', {'sessionId': session['id'],
-            'recipientAgentId': 'beta', 'text': 'overlap'}, command_id='beta-overlap')
+    queued = await app.dispatch('conversation.send', {'sessionId': session['id'],
+        'recipientAgentId': 'beta', 'text': 'overlap'}, command_id='beta-overlap')
+    assert queued['delivery'] == 'queued'
+    assert session['_queuedMessageInputs']['beta-overlap']['queueParticipant'] == 'beta'
     await app.dispatch('conversation.stop', {'sessionId': session['id']}, command_id='room-stop')
+    assert not session['queuedMessages']['items']
     await until(lambda: session['id'] not in app.external_conversations.turns)
     session = app._session(session['id'])
     assert session['messages'][-1]['agentId'] == 'alpha', session['messages']

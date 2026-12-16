@@ -37,7 +37,7 @@ FIELDS = {
     'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
     'historyReadOnlyReason', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
     'preparation', 'pendingConfiguration', 'ownership', 'completion', 'manualUnread', 'unreadCompletion',
-    'error', 'errorAt', 'approvals', 'questions', 'collaboration', 'handoffProvenance', 'coordinationReference',
+    'error', 'errorAt', 'approvals', 'questions', 'ownerOutbox', 'collaboration', 'handoffProvenance', 'coordinationReference',
     '_catalogId', '_catalogRecentAt', '_deleting', '_navigationInput', '_navigationWaiting', '_navigationEndedGeneration',
 }
 PUBLIC_ID_BATCH = 128

@@ -66,7 +66,8 @@ def make_item(read, key, title, section, page, detail='', version=None, previous
 
 def session_item_count(session):
     """Addressable slots, including empty ones: pagination never rescans a prefix."""
-    return len(session.get('questions', [])) + 3 + len(session.get('approvals', []))
+    return (len(session.get('questions', [])) + 3 + len(session.get('approvals', []))
+            + len(session.get('ownerOutbox', [])))
 
 
 def session_item_at(session, read, position):
@@ -77,7 +78,7 @@ def session_item_at(session, read, position):
         return make_item(read, key, title, 'chats', 'chats', detail, version, **target, **extra)
     if position < len(questions):
         question = questions[position]
-        if question['status'] == 'pending':
+        if question['status'] == 'pending' and question.get('notify', True):
             return item('question:' + question['id'], 'Answer requested' if question['required'] else 'Optional question',
                         question['prompt'], question['revision'])
         from .questions import reminder_dismissed
@@ -101,6 +102,15 @@ def session_item_at(session, read, position):
             return item('session:' + session['id'], 'Conversation needs attention', session['error'],
                         version=session.get('errorAt'))
     else:
+        offset = position - 3 - len(session.get('approvals', []))
+        if offset >= 0:
+            notice = session.get('ownerOutbox', [])[offset]
+            if notice['kind'] == 'decision' or not notice.get('notify', True):
+                return None  # The existing durable question owns this attention item.
+            return item('owner-outbox:' + notice['id'], notice['title'],
+                        version=notice['id'], participantId=notice['participantId'],
+                        messageId=notice['messageId'], actionRequired=notice['kind'] == 'interrupt',
+                        informational=notice['kind'] == 'fyi', untrusted=notice.get('untrusted', False))
         approval = session.get('approvals', [])[position - 3]
         if approval.get('status') in {None, 'pending'}:
             return item('approval:' + approval['id'], 'Approval requested · ' + session.get('title', 'Conversation'),
