@@ -2145,8 +2145,8 @@ def test_host_startup_read_budget_fits_within_supervisor_pre_identity_deadline()
     assert worst_case_seconds <= 45 < 60
 
 
-@pytest.mark.asyncio
-async def test_supervise_owned_retries_only_initial_pre_launch_timeout(launcher_entry, monkeypatch):
+def test_supervise_owned_retries_only_initial_pre_launch_timeout(launcher_entry, monkeypatch):
+    import asyncio
     from amplifier_web import windows_task_runtime
     launch = launcher_entry
     timeout_error = service._definition_failure(
@@ -2176,7 +2176,7 @@ async def test_supervise_owned_retries_only_initial_pre_launch_timeout(launcher_
         "run": record, "target": {"revision": "b" * 40, "generation": "c" * 32, "attemptId": "d" * 32},
     })
     with pytest.raises(service.WindowsServiceError, match="timed out"):
-        await service._supervise_owned(launch.value)
+        asyncio.run(service._supervise_owned(launch.value))
     assert len(launched) == 1
     assert len(reads) == 4  # 3 attempts for initial cold-boot query + 1 single attempt on post-restart handoff
     assert sleeps == list(service._STARTUP_READ_DELAYS)
