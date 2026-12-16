@@ -1258,23 +1258,9 @@ async def test_old_canonical_media_restart_reopen_preserves_origin_without_displ
             assert not window['hasEarlier'] and window['before'] is None
             assert len({row['id'] for row in display}) == len(corpus) == 240
             assert [row['role'] for row in display] == [row['role'] for row in corpus]
-            assert [row['text'] for row in display] == [row['content'][:4096] for row in corpus]
-            detail = display[1]['textDetail']
-            assert detail['digest'] == hashlib.sha256(corpus[1]['content'].encode()).hexdigest()
-            assert detail['id'] != old, 'Disposable display IDs do not replace the canonical media origin'
-            pieces, offset = [], 0
-            for _ in range(32):
-                part = await reopened.history.windows.read_text(
-                    sid, {**detail, 'offset': offset, 'limit': 4096})
-                assert len(part['value']) <= 4096
-                pieces.append(part['value'])
-                if part['nextOffset'] is None:
-                    break
-                assert part['nextOffset'] > offset
-                offset = part['nextOffset']
-            else:
-                pytest.fail('Original assistant text did not complete within its fixture bound')
-            assert ''.join(pieces) == corpus[1]['content']
+            assert [row['text'] for row in display] == [row['content'] for row in corpus]
+            assert all('textDetail' not in row for row in display)
+            assert display[1]['id'] != old, 'Disposable display IDs do not replace the canonical media origin'
             assert reopened.history.windows.project(source) == shown
             if 'messages' in markers:
                 assert not dict.__contains__(source, 'messages')

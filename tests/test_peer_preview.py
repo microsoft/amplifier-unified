@@ -72,15 +72,8 @@ async def test_exact_transport_markdown_readonly_preview_and_page_boundary(app, 
         assert snapshot['page']['hasEarlier']
         crlf = next(m for m in snapshot['page']['items'] if m['text'].startswith('## CRLF'))
         assert crlf['text'] == CRLF
-        long = next(m for m in snapshot['page']['items'] if m.get('textDetail'))
-        ref = long['textDetail']
-        assert ref['peerPreview'] == meta['proof']
-        first = await service.peer_preview.read_text({**ref, 'offset': 0, 'limit': 3000})
-        chunks = [first['value']]
-        while first['nextOffset'] is not None:
-            first = await service.peer_preview.read_text({**ref, 'offset': first['nextOffset'], 'limit': 3000})
-            chunks.append(first['value'])
-        assert ''.join(chunks) == LONG
+        long = next(m for m in snapshot['page']['items'] if m['text'] == LONG)
+        assert 'textDetail' not in long
         earlier = await service.peer_preview.read({'proof': meta['proof'], 'before': snapshot['page']['before']})
         assert earlier['page']['items'][0]['text'] == TEXT
         assert service.state['selectedSessionId'] == selected

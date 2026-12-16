@@ -24,7 +24,7 @@ try{
  await expectCurrentWork();
  await answer.getByText('COMPLETE-RESPONSE-END',{exact:false}).waitFor();console.log('Assistant body loaded');
  assert.equal(await answer.getByRole('button',{name:'Show full text'}).count(),0);
- assert.equal(detailReads.filter(url=>url.searchParams.get('id')==='long-answer').length,2);
+ assert.equal(detailReads.filter(url=>url.searchParams.get('id')==='long-answer').length,0);
  assert.equal(detailReads.filter(url=>url.searchParams.get('part')==='nodes').length,0);
  for(const group of await page.locator('button.a-execution-turn-line').all())await group.click();
  const model=page.locator('[data-group-id="inspect@question"] [data-kind="llm"]'),modelLine=model.locator('.a-execution-line');
@@ -71,9 +71,9 @@ try{
  await expect(modelLine).toContainText('$0.004');
  assert.match(await page.locator('[data-group-id="inspect@question"] > .a-execution-turn-line').innerText(),/120 tokens · \$0.004/);
  const finalTimer=await modelLine.innerText();await new Promise(resolve=>setTimeout(resolve,1200));assert.equal(await modelLine.innerText(),finalTimer);
- let failDetail=true;await page.route('**/api/conversation/detail?**',route=>{if(failDetail&&new URL(route.request().url()).searchParams.get('id')==='long-answer'){failDetail=false;return route.fulfill({status:503,json:{error:'Fixture detail temporarily unavailable'}})}return route.continue()});
  await page.reload();await expectCurrentWork();await model.waitFor();assert.equal(await modelLine.innerText(),finalTimer);
- await answer.scrollIntoViewIfNeeded();await page.getByRole('button',{name:'Retry loading full text'}).click();await page.getByText('COMPLETE-RESPONSE-END',{exact:false}).waitFor();
+ await answer.scrollIntoViewIfNeeded();await answer.getByText('COMPLETE-RESPONSE-END',{exact:false}).waitFor();
+ assert.equal(detailReads.filter(url=>url.searchParams.get('id')==='long-answer').length,0);
  await toolRow.locator('button.a-execution-action-line').click();
  await tool.getByRole('link',{name:'https://example.com/artifact',exact:true}).waitFor();
  assert.deepEqual(errors,[]);console.log('Canonical owner content loads once with retry and full-copy support; clipboard denial retains selectable full content and explicit retry succeeds without another detail read; long fences preview 10 lines plus an explicit ellipsis; model one-liners stay visible; live timing and usage settle across reload.');

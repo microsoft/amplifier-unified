@@ -67,9 +67,10 @@ file index and reads only requested message bodies after index preparation.
 
 Clicking an unloaded target reads at most 60 messages around it. Earlier/Later
 replace that window, and Return to latest restores the live window. Incoming
-replies do not pull the reader out of older history. Full text and work details
-remain separate on-demand reads. Native activity outside the app's retained
-execution index is not reconstructed by this endpoint.
+replies do not pull the reader out of older history. Message text is delivered
+complete with its window, while work details remain separate on-demand reads.
+Native activity outside the app's retained execution index is not reconstructed
+by this endpoint.
 
 This is bounded navigation, not a full virtualized transcript: existing manual
 Load earlier paging still accumulates DOM rows, and the rail renders one mark

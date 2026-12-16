@@ -234,9 +234,9 @@ def test_navigation_helper_has_no_ambient_database(store):
 
 def test_private_navigation_window_keeps_raw_binding_before_compaction(store, monkeypatch):
     from amplifier_web import conversation_navigation
-    from amplifier_web.browser_detail import MESSAGE_LIMIT, TEXT_LIMIT, digest
+    from amplifier_web.browser_detail import MESSAGE_LIMIT
     long_text = TEXT * 180
-    assert len(long_text) > TEXT_LIMIT
+    assert len(long_text) > 4096
     peer, _ = retained(store, text=long_text)
     session = {"id": "recipient", "messages": [peer], "messageAnnotations": {
         peer["id"]: {"text": "forged", "inputId": "forged", "attribution": {"caption": "forged"},
@@ -264,10 +264,8 @@ def test_private_navigation_window_keeps_raw_binding_before_compaction(store, mo
     public = conversation_navigation.query(session, message_id=peer["id"], window=True)
     assert reads.pop() == list(range(MESSAGE_LIMIT))
     row = public["messages"][0]
-    assert row["text"] == long_text[:TEXT_LIMIT] and row["inputId"] == peer["inputId"]
-    assert row["reactions"] == ["✅"] and "attribution" not in row
-    assert row["textDetail"] == {"sessionId": "recipient", "part": "messages", "id": peer["id"],
-                                 "field": "text", "digest": digest(long_text), "length": len(long_text)}
+    assert row["text"] == long_text and row["inputId"] == peer["inputId"]
+    assert row["reactions"] == ["✅"] and "attribution" not in row and "textDetail" not in row
     assert {key: value for key, value in raw.items() if key != "messages"} == {
         key: value for key, value in public.items() if key != "messages"}
     assert session == original
@@ -319,7 +317,6 @@ def test_native_navigation_keeps_index_wide_input_ambiguity_without_body_scan(st
 async def test_focused_http_qualifies_raw_window_on_eventloop_and_filters_annotations(
         authenticated_client, tmp_path, monkeypatch):
     from amplifier_web.server import create_app
-    from amplifier_web.browser_detail import TEXT_LIMIT, digest, read_text
     from amplifier_web import conversation_navigation
     runtime = NoModel()
     webapp = await create_app(tmp_path / "http", workspace=tmp_path, runtime=runtime,
@@ -372,10 +369,9 @@ async def test_focused_http_qualifies_raw_window_on_eventloop_and_filters_annota
     assert "attribution" not in focused["messages"][0] and focused["messages"][0]["reactions"] == ["👍"]
     row = focused["messages"][1]
     assert row["id"] == peer["id"] and row["inputId"] == peer["inputId"] and row["role"] == "user"
-    assert row["text"] == long_text[:TEXT_LIMIT] and row["reactions"] == ["✅"]
+    assert row["text"] == long_text and row["reactions"] == ["✅"]
     assert row["attribution"] == {"caption": AGENT}
-    assert row["textDetail"]["digest"] == digest(long_text)
-    assert read_text(session, row["textDetail"])["value"] == long_text
+    assert "textDetail" not in row
     assert focused["offset"] == focused["sourceOffset"] == focused["userOffset"] == 0
     assert focused["total"] == 2 and focused["before"] is focused["after"] is None
     older = await client.get("/api/conversation/detail", params={"sessionId": "recipient", "part": "messages"})

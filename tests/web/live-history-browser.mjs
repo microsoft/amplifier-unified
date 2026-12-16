@@ -114,27 +114,17 @@ try{
  await expect(pane).toHaveAttribute('aria-busy','false');
  assert.deepEqual((await inspect()).session.messages,before.session.messages);
  assert.deepEqual((await inspect()).files,before.files);
- // An older user message's complete body requires its exact issued descriptor,
- // not a speculative full read or a larger canonical resident history.
+ // An older long user message arrives complete on its page without a secondary
+ // text-detail fetch or expanding the canonical resident history.
  const longRow=second.items.find(row=>row.text.startsWith('Saved message 150\n'));
- assert.equal(longRow.text.length,4096);assert.equal(longRow.textDetail.length,longText.length);
- assert.equal(longRow.textDetail.sessionId,native.id);assert.equal(textReads.length,0);
+ assert.equal(longRow.text,longText);assert.equal(longRow.textDetail,undefined);
+ assert.equal(textReads.length,0);
  const longElement=page.locator(`[data-message-id="${longRow.id}"]`);
- stage='explicit-long-text';
- await longElement.getByRole('button',{name:'Show full text',exact:true}).click();
+ stage='complete-long-text';
  await expect(longElement).toContainText('LONG-HISTORY-END');
- const chunks=await Promise.all(textResponses);assert.equal(chunks.length,textReads.length);
- assert.ok(textReads.length>1);let offset=0;
- for(const [index,{args,client}] of textReads.entries()){
-  for(const key of ['sessionId','part','id','field','digest','windowKey'])assert.equal(args[key],String(longRow.textDetail[key]));
-  assert.equal(client,initial.client);assert.equal(Number(args.offset),offset);
-  const chunk=chunks[index];assert.equal(chunk.status,200);assert.equal(chunk.value.total,longText.length);
-  const length=Array.from(chunk.value.value).length;assert.ok(length>0&&length<=16000);
-  offset+=length;assert.equal(chunk.value.nextOffset,index===chunks.length-1?null:offset);
- }
- assert.equal(offset,longText.length);assert.equal(pages.length,3);
- assert.equal(chunks.map(row=>row.value.value).join(''),longText);assert.equal(chunks.at(-1).value.nextOffset,null);
- const paged=await inspect();assert.deepEqual(paged,before,'All paging and long-text reads are observational');
+ await expect(longElement.getByRole('button',{name:'Show full text',exact:true})).toHaveCount(0);
+ assert.equal(textReads.length,0);assert.equal(pages.length,3);
+ const paged=await inspect();assert.deepEqual(paged,before,'All paging reads are observational');
  // A frozen reader keeps all305 messages while accepted live status changes.
  const frozenIds=[...ids];
  stage='frozen-working-idle';

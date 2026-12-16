@@ -118,11 +118,9 @@ try{
  assert.equal(detailReads.length,0,'Collapsed peer must not fetch its full payload');
  await summary.press('Enter');await expect(summary).toHaveAttribute('aria-expanded','true');
  await expect(summary).toBeFocused();
-   await expect(peer.locator('.a-message-body .a-markdown')).toContainText('Exact α 🐈');
- assert.equal(detailReads.length,0,'Expanding a preview does not eagerly fetch long text');
- await peer.getByRole('button',{name:'Show full text',exact:true}).click();
+ await expect(peer.locator('.a-message-body .a-markdown')).toContainText('Exact α 🐈');
  await expect(peer.getByRole('button',{name:'Show full text',exact:true})).toHaveCount(0);
- assert.equal(detailReads.length,1);
+ assert.equal(detailReads.length,0,'Long peer message arrives complete inline without a secondary detail read');
  const typography=async region=>region.locator('.a-markdown').evaluate(el=>{
   const paragraphs=[...el.querySelectorAll(':scope > p')];
   return {font:getComputedStyle(el).fontSize,

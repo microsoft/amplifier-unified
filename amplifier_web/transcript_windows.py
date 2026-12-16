@@ -86,7 +86,6 @@ def _native_page(reader, source, before, limit, *, public_only=False, utility=Fa
         items.append({'id': item['displayId'], 'role': value['role'],
             **utility_fields,
             **({'nativeInputId': exact_input} if exact_input else {}),
-            '_windowDigest': hashlib.sha256(text.encode()).hexdigest(),
             'text': text, 'source': 'native', 'via': 'chat',
             'createdAt': at or source.get('createdAt', 0), 'timestampKnown': at is not None,
             'displayOnly': True, 'windowKey': window['windowKey'],
@@ -533,7 +532,7 @@ class TranscriptWindows:
                           resolver if complete and not page.get('_peerChecked') else None)
         result['items'] = rows
         result.pop('_owner', None)
-        saved_owner = result.pop('_savedOwner', None)
+        result.pop('_savedOwner', None)
         # Reactions belong to the canonical saved message ID, independently of
         # the disposable body window. Look up only admitted IDs and never copy
         # unsupported annotation fields or decorate native display-only rows.
@@ -545,7 +544,7 @@ class TranscriptWindows:
             result['items'][index] = row
             if not row.get('displayOnly'):
                 from .browser_detail import compact
-                result['items'][index] = compact(row, session_id, 'messages', 4096)
+                result['items'][index] = compact(row, session_id, 'messages')
                 annotation = annotations.get(row.get('id'), {})
                 if isinstance(annotation, dict):
                     for field in ('reactions', 'assistantReactions'):
@@ -553,16 +552,6 @@ class TranscriptWindows:
                             result['items'][index][field] = copy.deepcopy(annotation[field])
                 if row.get('attribution'):
                     result['items'][index]['attribution'] = row['attribution']
-                if saved_owner and result['items'][index].get('textDetail'):
-                    result['items'][index]['textDetail']['windowKey'] = page['windowKey']
-                continue
-            text = row.get('text')
-            if isinstance(text, str) and len(text) > 4096:
-                row['text'] = text[:4096]
-                row['textDetail'] = {'sessionId': session_id, 'part': 'messages',
-                    'id': row['id'], 'field': 'text', 'windowKey': page['windowKey'],
-                    'digest': row.get('_windowDigest'), 'length': len(text)}
-            row.pop('_windowDigest', None)
         return result
 
     async def load(self, session_id, *, only_if_changed=False):
