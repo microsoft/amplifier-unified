@@ -146,8 +146,24 @@ async def _settled(change, *args):
             await asyncio.sleep(0.5)
 
 
+def _assert_not_link(path):
+    if os.path.islink(path):
+        raise ValueError(f"Refusing to move symlink or junction: {path}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if getattr(st, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"Refusing to move reparse point: {path}")
+
+
 async def _move(source, target):
-    await _settled(os.rename, source, target)
+    def _checked_rename(src, dst):
+        _assert_not_link(src)
+        _assert_not_link(dst)
+        os.rename(src, dst)
+
+    await _settled(_checked_rename, source, target)
 
 
 def _copy(source, target):
