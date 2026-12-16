@@ -221,6 +221,71 @@ async def test_failed_native_save_cannot_acknowledge_recency_receipts(service, t
     assert queries._fence('pinned_navigation') == before
 
 
+async def test_active_roots_stay_masked_when_live_sessions_exceed_max_mask(service, tmp_path):
+    from amplifier_web.native_query_receipts import MAX_MASK, masked_owners
+
+    workspace = deepcopy(service._state['workspaces'][0])
+    workspace['nativeProject'] = 'proof'
+    # Exceed MAX_MASK with both idle unmanaged (frozen) and idle managed sessions,
+    # alongside active working sessions of both kinds.
+    idle_unmanaged = [{'id': f'idle-local-{i}', 'nativeIdentity': f'idle-local-{i}', 'nativeProject': 'proof',
+        'sessionKind': 'root', 'title': f'Idle Local {i}', 'workspaceId': workspace['id'],
+        'workspace': workspace['path'], 'createdAt': 1, 'recentActivityAt': 10 + i} for i in range(MAX_MASK + 20)]
+    idle_managed = [{'id': f'idle-managed-{i}', 'nativeIdentity': f'idle-managed-{i}', 'nativeProject': 'proof',
+        'sessionKind': 'root', 'title': f'Idle Managed {i}', 'workspaceId': workspace['id'],
+        'workspace': workspace['path'], 'createdAt': 1, 'recentActivityAt': 500 + i} for i in range(20)]
+    active_roots = [
+        {'id': 'active-local', 'nativeIdentity': 'active-local', 'nativeProject': 'proof',
+         'sessionKind': 'root', 'title': 'Active Local', 'workspaceId': workspace['id'],
+         'workspace': workspace['path'], 'createdAt': 1, 'recentActivityAt': 1000},
+        {'id': 'active-managed', 'nativeIdentity': 'active-managed', 'nativeProject': 'proof',
+         'sessionKind': 'root', 'title': 'Active Managed', 'workspaceId': workspace['id'],
+         'workspace': workspace['path'], 'createdAt': 1, 'recentActivityAt': 1001},
+    ]
+    roots = idle_unmanaged + idle_managed + active_roots
+    project = {'workspace': workspace, 'sessions': roots}
+    catalog = NativeCatalog(tmp_path / 'native.sqlite3', tmp_path / 'native-home')
+    catalog.save({'proof': project}, {}, {}, ())
+    template = service._state['sessions'][0]
+    service._state['sessions'] = (
+        [{**deepcopy(template), **row, 'historyManaged': False, 'status': 'idle',
+          'navigationActivityAt': row['recentActivityAt'], 'messages': []} for row in idle_unmanaged]
+        + [{**deepcopy(template), **row, 'historyManaged': True, 'status': 'idle',
+            'navigationActivityAt': row['recentActivityAt'], 'messages': []} for row in idle_managed]
+        + [{**deepcopy(template), **active_roots[0], 'historyManaged': False, 'status': 'working',
+            'navigationActivityAt': active_roots[0]['recentActivityAt'], 'messages': []},
+           {**deepcopy(template), **active_roots[1], 'historyManaged': True, 'status': 'working',
+            'navigationActivityAt': active_roots[1]['recentActivityAt'], 'messages': []}]
+    )
+    service._state.update(selectedSessionId='active-local', pinnedSessionIds=['active-local', 'active-managed'])
+    service.directory.bind(catalog)
+    service._save_changes(sessions={row['id'] for row in roots}, globals={'workspaces', 'pinnedSessionIds'})
+    service.clients.attach('browser').update(selectedSessionId='active-local', selectedWorkspaceId=workspace['id'])
+
+    service.directory.observation_revision
+    assert len(service.directory._live_values) > MAX_MASK
+    masked = masked_owners(service.directory._live_values)
+    assert len(masked) == MAX_MASK
+    assert ['proof', 'active-local'] in masked
+    assert ['proof', 'active-managed'] in masked
+
+    # Active roots updating native recentActivityAt must not invalidate the fence.
+    queries = service.shell.resources.queries
+    before = queries._fence('pinned_navigation')
+    changed = deepcopy(project)
+    changed['sessions'][-2]['recentActivityAt'] += 100
+    changed['sessions'][-1]['recentActivityAt'] += 100
+    catalog.save({'proof': changed}, {'proof': project}, {}, ())
+    project = changed
+    assert queries._fence('pinned_navigation') == before
+
+    # An idle history-managed root updating native recentActivityAt still invalidates.
+    changed = deepcopy(project)
+    changed['sessions'][len(idle_unmanaged)]['recentActivityAt'] += 100
+    catalog.save({'proof': changed}, {'proof': project}, {}, ())
+    assert queries._fence('pinned_navigation') != before
+
+
 if __name__ == '__main__':
     import argparse
     from amplifier_web.history_projection_worker import run

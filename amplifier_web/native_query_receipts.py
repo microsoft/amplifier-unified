@@ -8,6 +8,7 @@ import uuid
 import sqlite3
 
 MAX_MASK = 128
+ACTIVE_STATUSES = ('working', 'starting', 'stopping', 'ready')
 
 
 def initialize(db):
@@ -68,18 +69,27 @@ class Writer:
 
 def masked_owners(live):
     """Only admitted owners; dormant history remains conservatively invalidated."""
-    if len(live) > MAX_MASK:
-        return []
     from .history_directory import COLUMNS
-    positions = {name: COLUMNS.index(name) for name in ('native_project', 'native_id', 'status', 'history_managed')}
+    positions = {name: COLUMNS.index(name) for name in ('native_project', 'native_id', 'status', 'history_managed', 'recent')}
     owners = {}
     for row in live.values():
         key = tuple(row[positions[name]] for name in ('native_project', 'native_id'))
         if not all(key):
             continue
-        frozen = not row[positions['history_managed']] or row[positions['status']] in ('working', 'starting', 'stopping', 'ready')
-        owners[key] = owners.get(key, True) and frozen
-    return [list(key) for key, frozen in sorted(owners.items()) if frozen]
+        active = row[positions['status']] in ACTIVE_STATUSES
+        frozen = not row[positions['history_managed']] or active
+        recent = row[positions['recent']] or 0
+        prior = owners.get(key)
+        if prior is None:
+            owners[key] = (frozen, active, recent)
+        else:
+            owners[key] = (prior[0] and frozen, prior[1] or active, max(prior[2], recent))
+    # Cap point lookups at MAX_MASK, prioritizing active sessions and most recent
+    # frozen rows so large local history never disables masking for active runs.
+    # Any subset of frozen owners is conservative and sound.
+    frozen_owners = [(not active, -recent, key) for key, (frozen, active, recent) in owners.items() if frozen]
+    frozen_owners.sort()
+    return [list(key) for _, _, key in frozen_owners[:MAX_MASK]]
 
 
 def receipt(db, namespace, collection, live):
@@ -100,7 +110,7 @@ def receipt(db, namespace, collection, live):
     for project, identity in masked:
         stored = db.execute('SELECT id,status,history_managed FROM history_local_rows '
             'WHERE native_project=? AND native_id=? LIMIT ?', (project, identity, MAX_MASK + 1)).fetchall()
-        if len(stored) > MAX_MASK or any(sid not in live and managed and status not in ('working', 'starting', 'stopping', 'ready')
+        if len(stored) > MAX_MASK or any(sid not in live and managed and status not in ACTIVE_STATUSES
                for sid, status, managed in stored):
             continue
         row = db.execute('SELECT revision FROM history_native.native_query_recency '

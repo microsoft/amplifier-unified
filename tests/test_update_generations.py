@@ -124,6 +124,50 @@ async def test_inventory_reuses_index_and_invalidates_on_configuration_change(
     assert scan.await_count == 3  # New inventory rules cannot reuse old app results.
 
 
+async def test_inventory_never_caches_check_failed_rows_and_ignores_poisoned_index(
+    tmp_path, monkeypatch
+):
+    import time
+    from amplifier_web.update_inventory_index import inventory, signature
+
+    home = tmp_path / "app"
+    (home / "updates").mkdir(parents=True)
+    manager = SimpleNamespace(
+        home=home,
+        directory=home / "updates",
+        service=SimpleNamespace(state={"settings": {"bundle": "work"}}),
+    )
+    index_path = home / "updates/inventory-index.json"
+    failed = [{"id": "cached", "label": "Unrecognized cached source", "status": "check_failed"}]
+    healthy = [{"id": "cached", "label": "github.com/example/bundle", "status": "current"}]
+
+    # A transient scan failure (such as a startup Git timeout) must not be persisted.
+    scan = AsyncMock(side_effect=[failed, healthy, healthy])
+    assert await inventory(manager, scan) == failed
+    assert not index_path.exists()
+    assert manager.inventory_evidence["source"] == "reconciliation"
+
+    # The next check rescans and caches the healthy inventory.
+    assert await inventory(manager, scan) == healthy
+    assert scan.await_count == 2 and index_path.exists()
+    assert await inventory(manager, scan) == healthy
+    assert scan.await_count == 2 and manager.inventory_evidence["source"] == "index"
+
+    # A pre-existing poisoned index on disk with a valid signature is rejected on read.
+    index_path.write_text(
+        json.dumps({"schema": 1, "signature": signature(manager), "scannedAt": time.time(), "rows": failed})
+    )
+    assert await inventory(manager, scan) == healthy
+    assert scan.await_count == 3 and manager.inventory_evidence["source"] == "reconciliation"
+    assert json.loads(index_path.read_text())["rows"] == healthy
+
+    # If a later invalidated scan fails, the previous index file is removed rather than kept stale.
+    monkeypatch.setattr("amplifier_web.__version__", "later-fixture-release")
+    failing_scan = AsyncMock(return_value=failed)
+    assert await inventory(manager, failing_scan) == failed
+    assert not index_path.exists()
+
+
 def test_offered_profiles_ignore_history_and_behavior_names(tmp_path):
     from amplifier_web.bundles import offered_profiles
 
