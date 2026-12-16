@@ -67,6 +67,11 @@ browser: Ask requires an explicit request through the current root; Full also
 supports qualified children and trusted systems. Review and navigation still
 require a client. For work owned by another existing manager, send that manager
 the brief; commissioning from here would inherit this workspace instead.
+Omit `intent` for all agent-consumed work so it stays hidden under Hide
+agent-created chats. Use `second-opinion` (`delegate`) for fresh cross-model
+reviews, and reuse an existing peer via `coordination.send` only for the same
+assignment or an ongoing domain-owning chat — never recycle a completed review
+chat for an unrelated topic.
 
 ## Continue when a dependency is resolved
 
