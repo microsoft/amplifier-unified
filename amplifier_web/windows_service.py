@@ -585,6 +585,12 @@ def _scheduler(op: str, sid: str, *, previous=None, xml=None, name=None, require
         raise
 
 
+_STARTUP_READ_ATTEMPTS = 3
+_STARTUP_READ_DELAYS = (1.0, 2.0)
+_HOST_STARTUP_READ_ATTEMPTS = 2
+_HOST_STARTUP_READ_DELAYS = (1.0,)
+
+
 def _read(data_dir=None):
     try:
         sid = _owner()
@@ -595,6 +601,26 @@ def _read(data_dir=None):
     if value["exists"]:
         return value, owned_spec(value.get("xml"), sid, data_dir)
     return value, None
+
+
+def _read_startup(data_dir=None, *, attempts=_STARTUP_READ_ATTEMPTS, delays=_STARTUP_READ_DELAYS):
+    """Read the registered task definition during task startup, retrying cold-boot timeouts.
+
+    Only the read-only ``query`` path during initial task/supervisor/host entry
+    retries on ``scheduler-timeout``. Mutating scheduler operations, post-restart
+    handoff checks, and direct ``_scheduler()`` / ``_read()`` calls never retry.
+    """
+    timeout_code = _TASK_DEFINITION_CODES["scheduler-timeout"]
+    for attempt in range(attempts):
+        try:
+            return _read(data_dir)
+        except WindowsServiceError as error:
+            if (getattr(error, "_task_definition_detail", None) != timeout_code
+                    or attempt + 1 >= attempts):
+                raise
+            delay = delays[min(attempt, len(delays) - 1)]
+            if delay > 0:
+                time.sleep(delay)
 
 
 def managed(data_dir=None) -> bool:
@@ -926,7 +952,7 @@ def _run(encoded: str, *, _entry=None) -> None:
     if spec.sid != _owner():
         raise WindowsServiceError("The task owner does not match the process token.")
     entry.stage = "definition"
-    value, installed = _read(spec.data_dir)
+    value, installed = _read_startup(spec.data_dir)
     if installed != spec:
         raise _definition_failure(WindowsServiceError("The running task definition does not match this host launch."),
                                   "registered-absent" if installed is None else "registered-unequal")
@@ -1035,12 +1061,14 @@ async def _supervise_owned(spec):
     requested = None
     restart = None
     stop_runs = ()
+    initial = True
     def stopped():
         return any(stop_requested(spec, run) for run in stop_runs)
     while True:
         if stopped():
             return 0
-        value, installed = _read(spec.data_dir)
+        value, installed = _read_startup(spec.data_dir) if initial else _read(spec.data_dir)
+        initial = False
         if installed != spec or value.get("state") != 4 or value.get("instances") != 1:
             raise WindowsServiceError("The scheduled launch definition changed.")
         try:
@@ -1270,7 +1298,8 @@ def _serve_host(spec, *, _entry=None):
     from .windows_hidden_console import ensure_hidden_console
     console = ensure_hidden_console()
     entry.stage = "host-definition"
-    value, installed = _read(spec.data_dir)
+    value, installed = _read_startup(
+        spec.data_dir, attempts=_HOST_STARTUP_READ_ATTEMPTS, delays=_HOST_STARTUP_READ_DELAYS)
     if installed != spec:
         raise _definition_failure(WindowsServiceError("The actual host differs from the owned qualified task launch."),
                                   "registered-absent" if installed is None else "registered-unequal")

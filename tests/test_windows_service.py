@@ -2091,10 +2091,130 @@ def test_definition_scheduler_detail_preserves_transport_and_direct_error(
     def read(home):
         raise error
     monkeypatch.setattr(service, "_read", read)
+    monkeypatch.setattr(service.time, "sleep", lambda seconds: None)
     with pytest.raises(SystemExit) as ended:
         service._main(["windows_service", "--run", launch.value.encoded()])
     assert ended.value.code == 0x414D0004 | (service._TASK_DEFINITION_CODES[detail] << 9)
     assert launch.saved == [] and launch.calls == []
+
+
+@pytest.mark.parametrize("target,expected_attempts,expected_delays", [
+    ("run", service._STARTUP_READ_ATTEMPTS, list(service._STARTUP_READ_DELAYS)),
+    ("serve-host", service._HOST_STARTUP_READ_ATTEMPTS, list(service._HOST_STARTUP_READ_DELAYS)),
+])
+def test_startup_read_retries_transient_scheduler_timeout(
+        launcher_entry, monkeypatch, target, expected_attempts, expected_delays):
+    launch = launcher_entry
+    timeout_error = service._definition_failure(
+        service.WindowsServiceError("Task Scheduler timed out; the outcome may be unknown. Read status before any retry."),
+        "scheduler-timeout",
+    )
+    attempts, sleeps = [], []
+    def flaky_read(home):
+        attempts.append(home)
+        if len(attempts) < expected_attempts:
+            raise timeout_error
+        return {"exists": True, "state": 4, "instances": 1}, launch.value
+    monkeypatch.setattr(service, "_read", flaky_read)
+    monkeypatch.setattr(service.time, "sleep", sleeps.append)
+    if target == "run":
+        monkeypatch.setattr(service, "_supervise", lambda s: 0)
+        with pytest.raises(SystemExit) as ended:
+            service._main(["windows_service", "--run", launch.value.encoded()])
+        assert ended.value.code == 0
+    else:
+        from contextlib import nullcontext
+        import io
+        from amplifier_web import windows_hidden_console, windows_task_runtime
+        monkeypatch.setattr(windows_hidden_console, "ensure_hidden_console", lambda: {"status": "ok"})
+        class StopRunner:
+            exit_code = 0
+            def __init__(self, s): pass
+            def stop_requested(self): return True
+            def phase(self, name): pass
+            def close(self): pass
+        monkeypatch.setattr(windows_task_runtime, "Runner", StopRunner)
+        monkeypatch.setattr(windows_task_runtime, "PrivateLog", lambda s: nullcontext(io.StringIO()))
+        service._serve_host(launch.value)
+    assert len(attempts) == expected_attempts
+    assert sleeps == expected_delays
+
+
+def test_host_startup_read_budget_fits_within_supervisor_pre_identity_deadline():
+    worst_case_seconds = service._HOST_STARTUP_READ_ATTEMPTS * 20 + sum(service._HOST_STARTUP_READ_DELAYS)
+    assert worst_case_seconds <= 45 < 60
+
+
+@pytest.mark.asyncio
+async def test_supervise_owned_retries_only_initial_pre_launch_timeout(launcher_entry, monkeypatch):
+    from amplifier_web import windows_task_runtime
+    launch = launcher_entry
+    timeout_error = service._definition_failure(
+        service.WindowsServiceError("Task Scheduler timed out; the outcome may be unknown. Read status before any retry."),
+        "scheduler-timeout",
+    )
+    reads, sleeps, launched = [], [], []
+    def flaky_initial_then_fail_handoff(home):
+        reads.append(home)
+        if len(reads) < 3:
+            raise timeout_error
+        if len(reads) == 3:
+            return {"exists": True, "state": 4, "instances": 1}, launch.value
+        # Second loop iteration (after a host restart handoff) must NOT retry.
+        raise timeout_error
+    record = {"registration": launch.value.registration_id, "run": "1" * 32,
+              "pid": 123, "created": "456", "image": launch.value.python}
+    async def fake_launch(spec, python, restart, *, stop_runs=(), packaged=False):
+        launched.append((python, restart))
+        return record, windows_task_runtime.RESTART_EXIT, False
+    monkeypatch.setattr(service, "_read", flaky_initial_then_fail_handoff)
+    monkeypatch.setattr(service.time, "sleep", sleeps.append)
+    monkeypatch.setattr(service, "_launch_python", lambda s: (s.python, None))
+    monkeypatch.setattr(service, "_launch_owned_host", fake_launch)
+    monkeypatch.setattr(windows_task_runtime, "stop_requested", lambda spec, run=None: False)
+    monkeypatch.setattr(windows_task_runtime, "read_restart", lambda spec: {
+        "run": record, "target": {"revision": "b" * 40, "generation": "c" * 32, "attemptId": "d" * 32},
+    })
+    with pytest.raises(service.WindowsServiceError, match="timed out"):
+        await service._supervise_owned(launch.value)
+    assert len(launched) == 1
+    assert len(reads) == 4  # 3 attempts for initial cold-boot query + 1 single attempt on post-restart handoff
+    assert sleeps == list(service._STARTUP_READ_DELAYS)
+
+
+def test_startup_read_exhausts_retries_on_persistent_timeout_and_skips_non_timeout(launcher_entry, monkeypatch):
+    launch = launcher_entry
+    timeout_error = service._definition_failure(
+        service.WindowsServiceError("Task Scheduler timed out; the outcome may be unknown. Read status before any retry."),
+        "scheduler-timeout",
+    )
+    calls, sleeps = [], []
+    def always_timeout(home):
+        calls.append(home)
+        raise timeout_error
+    monkeypatch.setattr(service, "_read", always_timeout)
+    monkeypatch.setattr(service.time, "sleep", sleeps.append)
+    with pytest.raises(SystemExit) as ended:
+        service._main(["windows_service", "--run", launch.value.encoded()])
+    assert ended.value.code == 0x414D0404
+    assert len(calls) == service._STARTUP_READ_ATTEMPTS
+    assert sleeps == list(service._STARTUP_READ_DELAYS)
+
+    # Non-timeout errors must never be retried.
+    for non_timeout in (
+        service._definition_failure(service.WindowsServiceError("refused"), "scheduler-refusal"),
+        service._definition_failure(service.WindowsServiceError("bad json"), "scheduler-json"),
+        OSError("boom"),
+    ):
+        calls.clear()
+        sleeps.clear()
+        def fail_once(home, err=non_timeout):
+            calls.append(home)
+            raise err
+        monkeypatch.setattr(service, "_read", fail_once)
+        with pytest.raises(type(non_timeout)):
+            service._read_startup(launch.value.data_dir)
+        assert len(calls) == 1 and sleeps == []
 
 
 @pytest.mark.parametrize("boundary,detail", [

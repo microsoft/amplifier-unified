@@ -545,6 +545,49 @@ def _cleanup_maintenance(root):
         delete_journal()
 
 
+def _completed_non_setup_journal(raw):
+    """True only for a completed non-setup launcher-refresh journal left after unlink failed."""
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        return False
+    return (isinstance(saved, dict) and saved.get('schema') == 1
+            and saved.get('done') is True and saved.get('setup') is None)
+
+
+def _settled_preparation_journal(root, owner, selection, raw_journal):
+    """Classify an existing launcher-refresh journal during abandoned-setup retirement.
+
+    Returns ``(settled_setup_journal, should_delete_journal)``. Fails closed on
+    any unfinished, malformed, rolled-back, or mismatched setup journal so
+    unfinished maintenance can never be discarded.
+    """
+    if raw_journal is None or _completed_non_setup_journal(raw_journal):
+        return None, False
+    if selection is None:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+    try:
+        journal = json.loads(raw_journal)
+    except ValueError as error:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+    selection_hash = hashlib.sha256(selection).hexdigest()
+    expected_setup = {
+        'root': str(root), 'selection': str(root / 'new.json'),
+        'payload': str(root / 'new'), 'selectionSha256': selection_hash,
+    }
+    registration = getattr(owner, 'registration', None) or owner.spec.registration_id
+    if (not isinstance(journal, dict) or journal.get('schema') != 1
+            or journal.get('done') is not True or journal.get('result') != 'refreshed'
+            or journal.get('setup') != expected_setup or journal.get('registration') != registration):
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.')
+    from . import windows_launcher_refresh as refresh
+    try:
+        upgrade._maintenance_journal(root, expected_setup, journal)
+    except (ValueError, refresh.Refused) as error:
+        raise ValueError('The current installation or an unfinished operation changed. Its files were kept.') from error
+    return journal, True
+
+
 def _home_process_references(home):
     """Executable/runtime directories under `home` owned by Amplifier.
 
@@ -601,6 +644,20 @@ async def _retire_preparation(root, operation, *, confirmed=None):
         run = owner.run()
         if owner.launcher != payload.prefix(root):
             raise ValueError('The current installation and its task launcher differ.')
+        services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
+
+        def _read_journal_bytes():
+            try:
+                return services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+            except FileNotFoundError:
+                return None
+
+        raw_journal = _read_journal_bytes()
+        settled_journal, retire_journal = _settled_preparation_journal(root, owner, selection, raw_journal)
+        delete_journal = (
+            pins.enter_context(services.removal_private(refresh.JOURNAL, hashlib.sha256(raw_journal).hexdigest()))
+            if retire_journal else None
+        )
         stopped_task = None
         if run is None:
             observed, spec = upgrade._stopped(root, home=home)
@@ -615,7 +672,7 @@ async def _retire_preparation(root, operation, *, confirmed=None):
             if (paths.home(root) != home or spec != owner.spec
                     or (observed.get('state'), observed.get('instances')) != ((3, 0) if run is None else (4, 1))
                     or owner.run() != run or owner.handoff_in_flight() or uninstall.unfinished(root)
-                    or refresh.read_json(home, refresh.JOURNAL) is not None
+                    or _read_journal_bytes() != raw_journal
                     or pending is not None and pending.get('status') != 'closed'
                     or generations.active(home) != target or payload.record(home) != current
                     or _started(root) != started):
@@ -664,13 +721,17 @@ async def _retire_preparation(root, operation, *, confirmed=None):
                 # This finite copy never supplies authority to stop/replace a
                 # host. Partial removal can continue only for this same identity.
                 temporary.publish_private(stem + '-previous.json', _json(evidence))
+            if settled_journal is not None and settled_journal.get('setupBaseline') is not None:
+                refresh._retain_for_cleanup(home, Path(settled_journal['previous']), proof=settled_journal['setupBaseline'])
             unchanged()
             result = owned.remove(['new'], expected_folders={'new': evidence['stage']})
             if result['leftCount'] or os.path.lexists(root / 'new'):
                 raise ValueError('The earlier setup files are still in use or changed. Its operation was kept.')
+        unchanged()
+        if delete_journal is not None:
+            delete_journal()
         if selection is not None:
             delete_selection()
-        unchanged()
         delete_started()
 
 
@@ -1595,11 +1656,12 @@ def continue_finish(request_path, *, pending_desktop=None, confirmed=None):
         payload.runtime(root)
         services = pins.enter_context(files.directory(home / 'config/services', owned_root=home))
         try:
-            services.read_private(refresh.JOURNAL, limit=1024 * 1024)
+            raw_journal = services.read_private(refresh.JOURNAL, limit=1024 * 1024)
         except FileNotFoundError:
             pass
         else:
-            raise ValueError('An installation operation still needs its saved result checked.')
+            if not _completed_non_setup_journal(raw_journal):
+                raise ValueError('An installation operation still needs its saved result checked.')
         refresh_request = refresh.read_json(home, refresh.REQUEST)
         if refresh_request is not None and refresh_request.get('status') != 'closed':
             raise ValueError('A launcher request still needs its saved result checked.')
