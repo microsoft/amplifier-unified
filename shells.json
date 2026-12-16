@@ -1,6 +1,20 @@
 {
   "channels": {
     "experimental": {
+      "linux-aarch64": {
+        "installer": {
+          "sha256": "971f1e955fb69a46c3bb7ff57d03eb9afccfab01df226a3b4bdb694d55a73bc4",
+          "size": 89382444,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.0/amplifier_1.0.0_arm64.deb"
+        },
+        "manifestSha256": "f0215e9f069cb7d0584774375e043601073e774f3f7e1d629e1c1bc38bb83ebd",
+        "packageKind": "ubuntu-thin-installer",
+        "preview": false,
+        "product": "amplifier-client-linux",
+        "sequence": 1,
+        "source": "3f7427898357d018bf69e39b4ccb09f4874d01a5",
+        "version": "0.1.3"
+      },
       "linux-x86_64": {
         "installer": {
           "sha256": "8591a0839f42f0b797b61dd27534b425385818d798a9e20e6b2bd696029c58e8",
