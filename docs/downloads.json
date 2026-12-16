@@ -8,7 +8,7 @@
       "computer": "Windows 11, Intel or AMD",
       "label": "Intel or AMD",
       "link_text": "Amplifier Setup",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-x86_64.exe",
+      "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/AmplifierSetup-1.0.1-windows-x86_64.exe",
       "preview": false
     },
     {
@@ -17,7 +17,7 @@
       "computer": "Windows 11, ARM64",
       "label": "ARM64",
       "link_text": "Amplifier Setup",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.144.21/AmplifierSetup-0.144.21-windows-aarch64.exe",
+      "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/AmplifierSetup-1.0.1-windows-aarch64.exe",
       "preview": false
     },
     {
@@ -26,7 +26,7 @@
       "computer": "Mac, Apple silicon",
       "label": "Apple silicon",
       "link_text": "Amplifier for Mac (.dmg)",
-      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-aarch64.dmg",
+      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.dmg",
       "preview": false
     },
     {
@@ -35,7 +35,7 @@
       "computer": "Mac, Intel",
       "label": "Intel",
       "link_text": "Amplifier for Mac (.dmg)",
-      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-x86_64.dmg",
+      "url": "https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.dmg",
       "preview": true
     },
     {
@@ -44,7 +44,7 @@
       "computer": "Ubuntu, Intel or AMD",
       "label": "Intel or AMD",
       "link_text": "Ubuntu desktop package (.deb)",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier_0.142.24_amd64.deb",
+      "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_amd64.deb",
       "preview": false
     },
     {
@@ -53,7 +53,7 @@
       "computer": "Ubuntu, ARM64",
       "label": "ARM64",
       "link_text": "Ubuntu desktop package (.deb)",
-      "url": "https://github.com/microsoft/amplifier-unified/releases/download/v0.142.24/amplifier_0.142.24_arm64.deb",
+      "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.1/amplifier_1.0.1_arm64.deb",
       "preview": false
     }
   ],
