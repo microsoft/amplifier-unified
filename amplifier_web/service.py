@@ -567,6 +567,12 @@ class AppService:
         self.linked_instances = LinkedInstances(self.data_dir, server_config or {"public_origins": []})
         self.db = sqlite3.connect(self.data_dir / "app.sqlite3")
         (self.data_dir / "app.sqlite3").chmod(0o600)
+        from .storage_migration import check_storage_layout
+        try:
+            check_storage_layout(self.db)
+        except BaseException:
+            self.db.close()
+            raise
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA cache_size=-32000")
         self.db.execute("PRAGMA temp_store=MEMORY")
@@ -3833,7 +3839,8 @@ class AppService:
                     self.state['view']['messageEdit']=None
                     from .workspace_selection import select_session_workspace
                     select_session_workspace(self.state,session)
-                    pending.append((self._send,(copy.deepcopy(session),text,input_id)))
+                    from .cold_display import cold_snapshot
+                    pending.append((self._send,(cold_snapshot(session),text,input_id)))
             elif action == 'session.inspect':
                 diagnostic_result = prepared_health
                 from .session_health import inspection_stamp
@@ -4074,9 +4081,10 @@ class AppService:
                     # Shared publication has no single native turn. Its owner
                     # resolves participants under the lock; retain only this
                     # accepted input's cancellation boundary across dispatch.
+                    from .cold_display import cold_snapshot
                     dispatch_session = ({'id': session['id'], 'externalAgent': {'participation': 'shared'},
                                          'interruptionRevision': session.get('interruptionRevision', 0)}
-                                        if shared_room else copy.deepcopy(session))
+                                        if shared_room else cold_snapshot(session))
                     pending.append((self._send, (dispatch_session, text, input_id, previous_activity, args.get('preserveDraft', False))))
             elif action == "conversation.retry":
                 from .message_delivery import find_message, latest_user_input
@@ -4120,7 +4128,8 @@ class AppService:
                     turn.pop('generationId', None)
                     if session.get('externalAgent'):
                         self.external_conversations.admit(session, message)
-                    pending.append((self._retry_message, (copy.deepcopy(session), message['text'], args['inputId'], before)))
+                    from .cold_display import cold_snapshot
+                    pending.append((self._retry_message, (cold_snapshot(session), message['text'], args['inputId'], before)))
             elif action == "conversation.stop":
                 from .message_delivery import execution_boundary
                 session = self._session(args.get("sessionId"), hydrate=False)
@@ -4156,7 +4165,8 @@ class AppService:
                 self._message(session, "user", text, "worker request", inputId=input_id)
                 session["status"] = "working"
                 ensure_turn(session,input_id,text)
-                pending.append((self._send, (copy.deepcopy(session), instruction, input_id)))
+                from .cold_display import cold_snapshot
+                pending.append((self._send, (cold_snapshot(session), instruction, input_id)))
             elif action in {"worker.stop", "worker.steer", "worker.message"}:
                 session = self._session(args.get("sessionId"), hydrate=False)
                 if not self.runtime:
@@ -6299,7 +6309,8 @@ class AppService:
                         from .attention import completed
                         completed(session,event)
                     if self.management and not scheduled_generation:
-                        self._task(self._notify_completion(copy.deepcopy(session),copy.deepcopy(payload)))
+                        from .cold_display import cold_snapshot
+                        self._task(self._notify_completion(cold_snapshot(session),copy.deepcopy(payload)))
                     pending = payload.get("active_job_ids", [])
                     self._activity(session, "waiting-workers" if pending else "processing",
                         f"Waiting for {len(pending)} delegated tasks" if pending else "Response ready")

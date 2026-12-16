@@ -50,6 +50,12 @@ def _database(home):
         raise ValueError("The existing application database is not an owned file.")
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     connection.execute("PRAGMA query_only=ON")
+    try:
+        from .storage_migration import check_storage_layout
+        check_storage_layout(connection)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 

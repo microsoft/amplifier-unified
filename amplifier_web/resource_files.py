@@ -9,7 +9,9 @@ from itertools import islice
 import json
 import os
 import re
+import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -645,17 +647,133 @@ class ReferenceEdges:
     device/inode/size/mtime/ctime. Changed, missing, or non-regular files must be
     revalidated or refuse collection; a cached graph is never deletion authority.
     Inline resources are deliberately not cached: their index is their payload.
+
+    When ``cache_path`` is provided, validated edges are persisted in a separate
+    rebuildable SQLite file so cold server restarts avoid re-reading gigabytes
+    of immutable artifacts just to rebuild the reference graph.
     """
-    def __init__(self, *, max_entries=65_536, max_edges=262_144):
+    def __init__(self, *, max_entries=65_536, max_edges=262_144, cache_path=None):
         self.entries = OrderedDict()
         self.max_entries, self.max_edges = max_entries, max_edges
         self.edge_count = 0
         self.hits = self.misses = self.bytes_read = 0
+        self._cache_path = Path(cache_path) if cache_path is not None else None
+        self._cache_db = None
+        self._cache_lock = threading.Lock()
+        self._pending_writes = []
+
+    def _open_cache(self):
+        if self._cache_path is None:
+            return None
+        if self._cache_db is not None:
+            return self._cache_db
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            db = sqlite3.connect(self._cache_path, timeout=2.0, check_same_thread=False)
+            try:
+                self._cache_path.chmod(0o600)
+            except OSError:
+                pass
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('PRAGMA synchronous=NORMAL')
+            db.execute('PRAGMA temp_store=MEMORY')
+            db.execute(
+                'CREATE TABLE IF NOT EXISTS reference_edges ('
+                'id TEXT PRIMARY KEY, dev INTEGER NOT NULL, ino INTEGER NOT NULL, '
+                'size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, '
+                'edges TEXT NOT NULL)'
+            )
+            db.commit()
+            self._cache_db = db
+            return db
+        except (OSError, sqlite3.Error):
+            self._cache_path = None
+            return None
+
+    def _read_disk(self, identity, signature):
+        if self._cache_path is None:
+            return None
+        with self._cache_lock:
+            if self._cache_db is None and not self._cache_path.exists():
+                return None
+            db = self._open_cache()
+            if db is None:
+                return None
+            try:
+                row = db.execute(
+                    'SELECT dev, ino, size, mtime_ns, ctime_ns, edges FROM reference_edges WHERE id=?',
+                    (identity,),
+                ).fetchone()
+            except sqlite3.Error:
+                return None
+        if row is None or row[:5] != signature:
+            return None
+        try:
+            parsed = json.loads(row[5])
+        except ValueError:
+            return None
+        if not isinstance(parsed, list) or any(
+            not isinstance(edge, str) or not re.fullmatch('[a-f0-9]{64}', edge) for edge in parsed
+        ):
+            return None
+        return tuple(parsed)
+
+    def _stage_disk(self, identity, signature, edges):
+        if self._cache_path is None:
+            return
+        with self._cache_lock:
+            self._pending_writes.append((identity, *signature, json.dumps(list(edges))))
+            if len(self._pending_writes) >= 64:
+                self._flush_locked()
+
+    def _flush_locked(self):
+        if not self._pending_writes:
+            return
+        db = self._open_cache()
+        if db is None:
+            self._pending_writes.clear()
+            return
+        batch = self._pending_writes
+        self._pending_writes = []
+        try:
+            db.executemany(
+                'INSERT OR REPLACE INTO reference_edges(id, dev, ino, size, mtime_ns, ctime_ns, edges) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                batch,
+            )
+            db.commit()
+        except sqlite3.Error:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+
+    def flush(self):
+        with self._cache_lock:
+            self._flush_locked()
+
+    def close(self):
+        with self._cache_lock:
+            self._flush_locked()
+            if self._cache_db is not None:
+                try:
+                    self._cache_db.close()
+                except sqlite3.Error:
+                    pass
+                self._cache_db = None
 
     def _drop(self, key):
         prior = self.entries.pop(key, None)
         if prior is not None:
             self.edge_count -= len(prior[1])
+
+    def _remember(self, source, signature, edges):
+        if self.max_entries > 0 and len(edges) <= self.max_edges:
+            while self.entries and (len(self.entries) >= self.max_entries
+                                    or self.edge_count + len(edges) > self.max_edges):
+                self._drop(next(iter(self.entries)))
+            self.entries[source] = (signature, edges)
+            self.edge_count += len(edges)
 
     def read(self, source):
         blob = _blob_index(source)
@@ -669,6 +787,12 @@ class ReferenceEdges:
             self.entries.move_to_end(source)
             self.hits += 1
             return prior[1]
+        if blob:
+            cached = self._read_disk(source.identity, signature)
+            if cached is not None:
+                self.hits += 1
+                self._remember(source, signature, cached)
+                return cached
         self._drop(source)
         self.misses += 1
         edges = tuple(set(detached_references(source)))
@@ -679,12 +803,9 @@ class ReferenceEdges:
         if any(not re.fullmatch('[a-f0-9]{64}', edge) for edge in edges):
             raise ValueError('Invalid retained resource reference.')
         self.bytes_read += signature[2] if blob else len(source.indexed.encode())
-        if blob and self.max_entries > 0 and len(edges) <= self.max_edges:
-            while self.entries and (len(self.entries) >= self.max_entries
-                                    or self.edge_count + len(edges) > self.max_edges):
-                self._drop(next(iter(self.entries)))
-            self.entries[source] = (signature, edges)
-            self.edge_count += len(edges)
+        if blob:
+            self._remember(source, signature, edges)
+            self._stage_disk(source.identity, signature, edges)
         return edges
 
 

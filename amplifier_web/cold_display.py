@@ -99,6 +99,20 @@ def materialize(row, db):
     return value
 
 
+def cold_snapshot(row):
+    """Deep-copy resident fields without hydrating cold references from disk.
+
+    Returns a detached ``ColdRecord`` over any still-cold fields so callers
+    (like ``_send``, ``_retry_message``, and ``_notify_completion``) do not
+    materialize multi-megabyte cold execution/message blobs from disk unless
+    they actually read those fields.
+    """
+    if not isinstance(row, ColdRecord):
+        return copy.deepcopy(row)
+    copied = {key: copy.deepcopy(value) for key, value in dict.items(row)}
+    return ColdRecord(copied, row.db)
+
+
 class ColdRecord(dict):
     """Resolve a named cold field before handing out its mutable value."""
     def __init__(self, value, db, touch=None):

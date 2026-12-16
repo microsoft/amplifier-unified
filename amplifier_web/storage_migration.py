@@ -86,9 +86,27 @@ def trim_operations(db, state, *, expire_limit=None):
     return {'expired': expired, 'changed': changed}
 
 
+STORAGE_LAYOUT_SUPPORTED_VERSION = 1
+
+
+def check_storage_layout(db):
+    """Fail loud before any schema mutation or read if DB requires a newer release."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_layout'").fetchone():
+        return 0
+    row = db.execute('SELECT MAX(version) FROM storage_layout').fetchone()
+    version = int(row[0]) if row and row[0] is not None else 0
+    if version > STORAGE_LAYOUT_SUPPORTED_VERSION:
+        raise RuntimeError(
+            f'Storage layout version {version} requires a newer amplifier-unified release '
+            f'(this version supports up to layout {STORAGE_LAYOUT_SUPPORTED_VERSION}).'
+        )
+    return version
+
+
 def upgrade(service):
     """Runs before accepting connections; keep the complete old DB for rollback."""
     db, state = service.db, service.state
+    check_storage_layout(db)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='storage_layout'").fetchone():
         return
     existing = db.execute('SELECT 1 FROM state WHERE id=1').fetchone()
@@ -257,7 +275,9 @@ async def _maintenance_async(service):
 
     edges = getattr(service, '_resource_edges', None)
     if edges is None:
-        edges = service._resource_edges = ReferenceEdges()
+        data_dir = getattr(service, 'data_dir', None)
+        cache_path = (data_dir / 'reference-edges.sqlite3') if data_dir is not None else None
+        edges = service._resource_edges = ReferenceEdges(cache_path=cache_path)
     before = (edges.hits, edges.misses, edges.bytes_read)
     deferred = None
     reason = None
@@ -479,6 +499,7 @@ async def _maintenance_async(service):
         count(service, 'storage.gc.edgeHits', edges.hits - before[0])
         count(service, 'storage.gc.edgeMisses', edges.misses - before[1])
         count(service, 'storage.gc.bodyBytesRead', edges.bytes_read - before[2])
+        edges.flush()
 
 
 async def close_maintenance(service):
@@ -487,3 +508,6 @@ async def close_maintenance(service):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         service._storage_maintenance_task = None
+    edges = getattr(service, '_resource_edges', None)
+    if edges is not None and hasattr(edges, 'close'):
+        edges.close()

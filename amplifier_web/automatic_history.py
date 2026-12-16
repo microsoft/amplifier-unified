@@ -484,7 +484,7 @@ class AutomaticHistory:
             targeted = (bool(getattr(self.index, '_recovery_urgent', ()))
                         or bool(getattr(self.index, '_pending_invalidations', ())))
             recovering = getattr(self.index, '_recovery', None) is not None
-            await asyncio.sleep(.1 if targeted else 1 if recovering else 15)
+            await asyncio.sleep(0.5 if targeted else 2.0 if recovering else 15)
 
     def hide_session(self, session):
         project = session.get('nativeProject') or project_slug(session['workspace'])

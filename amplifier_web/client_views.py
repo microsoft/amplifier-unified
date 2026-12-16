@@ -121,6 +121,15 @@ class ClientViews:
                 shared = self.service._state
                 record = {key: copy.deepcopy(shared.get(key)) for key in LOCAL_KEYS}
                 record["view"] = record.get("view") or {}
+                for draft_key in (
+                    "moduleEditor", "themeDraft", "themeDraftName", "providerEditor",
+                    "aiConnectionEditor", "routingEditor", "registryDraft", "bundleManager",
+                    "bundleDefaultsDraft", "smartToolsEditor", "canvasDraft", "messageEdit",
+                    "feedbackDraft", "feedbackFollowupDraft", "feedbackCorrectionDraft",
+                    "feedbackLifecycleDraft", "diagnosticsDraft", "maintenanceDraft",
+                    "newSessionDraft", "workerDraft", "workspaceDraft", "locationPicker",
+                ):
+                    record["view"].pop(draft_key, None)
                 if kind == 'web':
                     record['view']['workSurface'] = 'home'
                     record['view']['navPinned'] = False
