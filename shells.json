@@ -1,0 +1,24 @@
+{
+  "channels": {
+    "experimental": {
+      "windows-x86_64": {
+        "installer": {
+          "sha256": "b5f2cdcfd43589e6dac25cdea9444508bdc8baa8e58f733d0a191c6af3b4e48f",
+          "size": 211640011,
+          "url": "https://github.com/microsoft/amplifier/releases/download/v1.0.0/AmplifierSetup-1.0.0-windows-x86_64.exe"
+        },
+        "manifestSha256": "3b63645b0b81904d03bfa968ae325d724cab649b1f73aa892a9affee16a8df5d",
+        "packageKind": "windows-inno-thin-installer",
+        "preview": false,
+        "product": "amplifier-client-windows",
+        "sequence": 1,
+        "source": "8b71e33388d93a07b295d42d849b0a2d795fd89c",
+        "version": "0.1.0-preview.5"
+      }
+    },
+    "preview": {},
+    "recommended": {}
+  },
+  "kind": "amplifier-native-shells",
+  "schemaVersion": 1
+}
