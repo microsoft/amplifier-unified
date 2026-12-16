@@ -502,6 +502,20 @@
                   "writeActions": [
                     "voice.configure"
                   ]
+                },
+                {
+                  "label": "Microphone mode",
+                  "keywords": [
+                    "Open mic",
+                    "Push-to-talk",
+                    "hold to talk"
+                  ],
+                  "readActions": [
+                    "voice.configuration"
+                  ],
+                  "writeActions": [
+                    "voice.configure"
+                  ]
                 }
               ]
             }
