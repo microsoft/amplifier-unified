@@ -58,6 +58,10 @@ class ClientState(MutableMapping):
     def copy(self):
         return dict(self)
 
+    def snapshot_dict(self):
+        """Read-only merged copy of shared and local keys without marking dirty."""
+        return {**self.shared, **{key: self.local[key] for key in LOCAL_KEYS if key in self.local}}
+
     def __deepcopy__(self, memo):
         return copy.deepcopy(dict(self), memo)
 
@@ -424,12 +428,9 @@ class ClientViews:
         draft[:] = [row for row in draft if row['id'] not in consumed]
 
     def project(self, snapshot):
-        identity = self.current.get()
         record = self.current_record()
         if record is None:
             return snapshot
-        was_dirty = identity in self.dirty
-        before_draft_id = record.get("attachmentDraftId")
         if handoffs := getattr(self.service, "handoffs", None):
             snapshot["handoffs"] = handoffs.project()
         if feedback := getattr(self.service, "feedback", None):
@@ -470,10 +471,6 @@ class ClientViews:
                         # Archive/restore commits belong to organization, not
                         # directory metadata. Include its unknown epoch too.
                         self.service.shell.resources._epochs({'conversationOrganization'})])
-        if not was_dirty and record.get("attachmentDraftId") == before_draft_id:
-            # Projection is read-only; helper reads of state["view"] / canvasViews
-            # must not force a 600+ KB deepcopy+json.dumps on the next save.
-            self.dirty.discard(identity)
         return snapshot
 
     def remember_canvas(self, record=None):

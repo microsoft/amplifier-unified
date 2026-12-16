@@ -1174,11 +1174,11 @@ class AppService:
             if pending_clients:
                 from .performance_diagnostics import count_bytes
                 count_bytes(self, 'save.client_views.bytes',
-                            sum(len(raw.encode('utf-8')) for raw in pending_clients.values()))
+                            sum(len(raw) for raw in pending_clients.values()))
             if view_undo:
                 from .performance_diagnostics import count_bytes
                 count_bytes(self, 'save.view_json.bytes',
-                            sum(len(pending_views.get(str(p), '').encode('utf-8')) for p, _ in view_undo))
+                            sum(len(pending_views.get(str(p), '')) for p, _ in view_undo))
             preserve_globals = {'updates'} if getattr(
                 getattr(self, 'update_manager', None), '_manual_handoff_commit_unknown', False) else set()
             if record_only:
@@ -1636,6 +1636,13 @@ class AppService:
         if not due_map or scope is None or getattr(self, '_progress_global_keys', set()):
             self._commit_pending_progress()
             return
+        # Any pending session in scope without an explicit deadline (for example
+        # after a prior failed scoped publish) must be flushed immediately rather
+        # than dropped when reconstructing remaining work from due_map.
+        unscheduled = scope - due_map.keys()
+        if unscheduled:
+            self._commit_pending_progress()
+            return
         now = asyncio.get_running_loop().time()
         due_now = {sid for sid, deadline in due_map.items() if deadline <= now + 0.005}
         if not due_now or due_now >= scope:
@@ -1655,7 +1662,7 @@ class AppService:
             for sid in due_now:
                 saved_pending[sid] = now
             self._progress_due_by_session = saved_pending
-            self._progress_session_ids = set(saved_pending)
+            self._progress_session_ids = set(saved_pending) | (scope - due_map.keys())
             self._progress_dirty = True
             self._progress_scope_known = True
             self._progress_detail_only = saved_detail

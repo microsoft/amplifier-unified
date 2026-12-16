@@ -331,6 +331,8 @@ class ContextContinuity:
                     (type(row) is dict and type(row.get("content")) is str and len(row["content"]) > 16000)
                     or len(json.dumps(row, ensure_ascii=False)) > 16000)]
 
+    preserve.readonly_messages = True
+
     def save(self):
         if not self.loaded or self._recovery_busy:
             return

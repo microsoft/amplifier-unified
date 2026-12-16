@@ -7,6 +7,37 @@ from pathlib import Path
 
 from .host.storage import SessionStore
 
+_VIEW_WITNESS_MAX = 512
+_VIEW_WITNESS: dict[str, tuple[int, int, int, str]] = {}
+
+
+def _record_view_witness(path: Path, text: str) -> None:
+    try:
+        st = path.stat()
+    except OSError:
+        _VIEW_WITNESS.pop(str(path), None)
+        return
+    if len(_VIEW_WITNESS) >= _VIEW_WITNESS_MAX:
+        _VIEW_WITNESS.pop(next(iter(_VIEW_WITNESS)), None)
+    _VIEW_WITNESS[str(path)] = (st.st_ino, st.st_mtime_ns, st.st_size, text)
+
+
+def _verified_prior_view_text(path: Path, cache: dict[str, str]):
+    key = str(path)
+    cached = cache.get(key)
+    witness = _VIEW_WITNESS.get(key)
+    if cached is not None and witness is not None and witness[3] == cached:
+        try:
+            st = path.stat()
+            if (st.st_ino, st.st_mtime_ns, st.st_size) == witness[:3]:
+                return cached
+        except OSError:
+            pass
+    try:
+        return path.read_text(encoding='utf-8')
+    except OSError:
+        return None
+
 
 def view_path(home, session):
     if session.get('externalAgent'):
@@ -435,18 +466,13 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             # view.json remains a compatible presentation, never the authority
             # for a newer transaction that failed before its pointer committed.
             encoded = text.encode()
-            digest = hashlib.sha256(encoded).hexdigest()
-            if prior.get('$viewPayload', {}).get('$resource') == digest:
-                payload = prior['$viewPayload']
-            else:
-                payload = put_prepared(db, Prepared(encoded, digest, len(encoded)))
+            payload = put_prepared(db, Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)))
         if cache.get(str(path)) != text:
             if undo is not None:
                 # Restore the pre-transaction presentation if SQLite rejects its
-                # matching manifest. Reuse cached prior text to avoid re-reading
-                # megabytes from disk on every save.
-                prior_text = cache[str(path)] if str(path) in cache else (
-                    path.read_text(encoding='utf-8') if path.exists() else None)
+                # matching manifest. Reuse cached prior text only when the on-disk
+                # file still matches the recorded stat witness; otherwise read disk.
+                prior_text = _verified_prior_view_text(path, cache)
                 undo.append((path, prior_text))
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             # This replaceable compatibility view is not a history authority.
@@ -454,6 +480,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             from .presentation_files import atomic_write
             atomic_write(path, text)
             cache[str(path)] = text
+            _record_view_witness(path, text)
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.
         result['sessions'].append({**{key: session[key] for key in (

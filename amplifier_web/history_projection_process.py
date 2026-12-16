@@ -56,8 +56,30 @@ def _remove_paths(paths):
         path.unlink(missing_ok=True)
 
 
-def cleanup_stale_spools(cache_home, *, max_age_seconds=300):
-    """Remove orphaned projection-spool-* directories left behind by crashed hosts."""
+def _pid_alive(pid: int) -> bool:
+    """Return True when ``pid`` appears alive (or cannot be proved dead)."""
+    if pid <= 0:
+        return False
+    if os.name == 'nt':
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def cleanup_stale_spools(cache_home, *, max_age_seconds=3600):
+    """Remove orphaned projection-spool-* directories whose owning host has exited.
+
+    Never deletes a spool owned by a live PID. Directories lacking an ``owner.pid``
+    marker (created by older binaries) are only swept once older than
+    ``max_age_seconds`` so concurrent live hosts are not disrupted.
+    """
     root = Path(cache_home)
     if not root.is_dir():
         return 0
@@ -67,7 +89,15 @@ def cleanup_stale_spools(cache_home, *, max_age_seconds=300):
         if not entry.name.startswith('projection-spool-') or not entry.is_dir():
             continue
         try:
-            if entry.stat().st_mtime > cutoff:
+            pid_file = entry / 'owner.pid'
+            if pid_file.is_file():
+                try:
+                    owner_pid = int(pid_file.read_text(encoding='utf-8').strip())
+                except (ValueError, OSError):
+                    continue
+                if owner_pid == os.getpid() or _pid_alive(owner_pid):
+                    continue
+            elif entry.stat().st_mtime > cutoff:
                 continue
             shutil.rmtree(entry, ignore_errors=True)
             removed += 1
@@ -109,9 +139,17 @@ class ProcessProjector:
 
     def _make_root(self):
         self.cache_home.mkdir(parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix='projection-spool-', dir=self.cache_home))
+        path = Path(tempfile.mkdtemp(prefix='projection-spool-', dir=self.cache_home))
+        try:
+            (path / 'owner.pid').write_text(str(os.getpid()), encoding='utf-8')
+        except OSError:
+            pass
+        return path
 
     async def _home(self):
+        if self._root_task is not None and self._root is not None and not self._root.is_dir():
+            self._root_task = None
+            self._root = None
         if self._root_task is None:
             self._root_task = asyncio.create_task(asyncio.to_thread(self._make_root))
         task = self._root_task

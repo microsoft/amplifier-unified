@@ -77,7 +77,7 @@ async def read_candidates(service, cursor, *, projector_factory=ProcessProjector
             return result['value']
         except asyncio.CancelledError:
             raise
-        except (OSError, sqlite3.Error, ValueError, KeyError):
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
             return []
     projector = projector_factory(service.data_dir,
         _command=(sys.executable, '-s', '-m', 'amplifier_web.shell_query_worker'),
