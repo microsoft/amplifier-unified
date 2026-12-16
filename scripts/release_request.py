@@ -7,6 +7,7 @@ A maintainer merges that PR through the repository's existing rules.
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime
 import hashlib
 import json
@@ -15,7 +16,12 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
+import urllib.error
+import urllib.request
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release
@@ -24,11 +30,20 @@ METADATA = ('pyproject.toml', 'amplifier_web/__init__.py', 'uv.lock',
             'amplifier_web/release-notes.json')
 FAST = 'work-workflows.yml'
 MARKER = '<!-- amplifier-release-request:'
+DELIVERY_MODES = ('auto-retain-runtime', 'defer-for-runtime-refresh')
+DRIFT_CORE_REPOS = (
+    'microsoft/amplifier-foundation',
+    'microsoft/amplifier-bundle-work',
+    'microsoft/amplifier-bundle-skills',
+    'microsoft/amplifier-bundle-context-managed',
+)
+DRIFT_CALL_TIMEOUT = 8
+DRIFT_OVERALL_DEADLINE = 25
 
 
-def run(*args, root=None, data=None, env=None):
+def run(*args, root=None, data=None, env=None, timeout=120):
     completed = subprocess.run(args, cwd=root, input=data, capture_output=True,
-                               env=env, timeout=120)
+                               env=env, timeout=timeout)
     if completed.returncode:
         # Keep a closed status code for diagnosis, never arbitrary CLI output
         # that could include credentials or request data.
@@ -154,6 +169,9 @@ def plan(root, event, env, api):
         raise ValueError('Request provenance does not match this workflow and source')
     inputs = event.get('inputs', {})
     version = selected_version(release.version_at(root), inputs.get('version', 'patch').strip())
+    delivery_mode = (inputs.get('delivery_mode') or 'auto-retain-runtime').strip()
+    if delivery_mode not in DELIVERY_MODES:
+        raise ValueError(f"Unsupported delivery_mode {delivery_mode!r}; choose one of {', '.join(DELIVERY_MODES)}")
     entry = notes(root, inputs, version, original['created_at'])
     branch = 'codex/release-request-' + run_id
     previous = matching_ref(api, 'heads', branch)
@@ -163,6 +181,7 @@ def plan(root, event, env, api):
         require_available(api, branch, version)
     return {'schemaVersion': 1, 'repository': api.repository, 'requestRun': int(run_id),
             'base': base, 'branch': branch, 'version': version,
+            'deliveryMode': delivery_mode,
             'createdAt': original['created_at'], 'notes': entry,
             'highImpactAssessment': inputs.get('notice_assessment', 'none'),
             'inputSha256': sha(encode(inputs))}
@@ -205,14 +224,24 @@ def pr_state(pr):
 
 def pr_body(root, chosen, state):
     entry = chosen['notes']
+    delivery_mode = chosen.get('deliveryMode', 'auto-retain-runtime')
+    delivery_line = (
+        'Delivery mode: `defer-for-runtime-refresh` (`pyproject.toml` marks this version so automatic '
+        '`workflow_run` delivery defers until all six fresh native candidates are built and delivered via '
+        '`scripts/refresh_runtimes.py`).\n\n'
+        if delivery_mode == 'defer-for-runtime-refresh'
+        else 'Delivery mode: `auto-retain-runtime` (merges start publication and automatic delivery reusing the '
+             'current compatible packaged runtime).\n\n'
+    )
     return ('Prepared by the GitHub-hosted release request from `' + chosen['base'] + '`.\n\n'
             + release.notes_module(root).markdown([dict(entry, notices=entry.get('notices', []))], chosen['version'])
             + '\n## Validation\n\nCanonical release preparation/build and locked dependency dry-run completed. '
-              'The ordinary **Fast release checks** is dispatched on this exact branch. '
-              'Its result is separate from preparation.\n\n'
+              'The ordinary **Fast release checks** runs on this exact branch; '
+              'its result is separate from preparation.\n\n'
               'Mark this draft ready and merge through the normal repository rules after the check passes. '
-              'Merging starts the existing publisher and subsequent delivery. '
+              'Merging starts the existing publisher and subsequent delivery policy. '
               'No source or release protection has been bypassed.\n\n'
+            + delivery_line
             + 'High-impact notice assessment: ' + chosen['highImpactAssessment'] + '.\n\n'
             + MARKER + json.dumps(state, sort_keys=True, separators=(',', ':')) + ' -->\n')
 
@@ -291,7 +320,8 @@ def request(root, directory, event, env, api, *, sleep=time.sleep):
                         f'PR creation was not confirmed: {error}\n\n'
                         'Check for an existing PR from this branch before creating one. '
                         f'If none exists, [open the prepared branch in GitHub]({compare}) '
-                        'and use `maintainer-pr-body.md` from the request-result artifact. '
+                        'and use `maintainer-pr-body.md` from the request-result artifact, '
+                        f"or run locally with your `gh` auth: `python scripts/release_request.py open-pr --run-id {chosen['requestRun']}`. "
                         'Its ordinary PR checks start normally; do not repeat preparation.\n\n'
                         f'Exact prepared head: `{head}`. No token or protection was changed.\n')
             raise ValueError(f"Branch {chosen['branch']} is preserved, but PR creation was not confirmed: {error}. "
@@ -325,16 +355,391 @@ def request(root, directory, event, env, api, *, sleep=time.sleep):
     return result
 
 
+def _drift_allowlist(root):
+    repos = list(DRIFT_CORE_REPOS)
+    catalog = root / 'amplifier_web/provider_sources.json'
+    if catalog.is_file():
+        data = json.loads(catalog.read_text(encoding='utf-8'))
+        for uri in sorted(data.values()):
+            match = re.match(r'^git\+https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?(?:@|#|$)', str(uri))
+            if match and match[1] not in repos:
+                repos.append(match[1])
+    for repo in sorted(_authored_git_pins(root)):
+        if repo not in repos:
+            repos.append(repo)
+    return tuple(repos)
+
+
+def _authored_git_pins(root):
+    """Return {owner/repo: (package_name, 40-char sha)} for immutable commit pins in [project].dependencies."""
+    path = root / 'pyproject.toml'
+    if not path.is_file():
+        return {}
+    data = tomllib.loads(path.read_text(encoding='utf-8'))
+    pins = {}
+    for raw in data.get('project', {}).get('dependencies', ()):
+        match = re.match(
+            r'^\s*([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*@\s*git\+https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?@([a-f0-9]{40})(?:#|$)',
+            str(raw),
+        )
+        if match:
+            pins[match[2]] = (match[1], match[3])
+    return pins
+
+
+def _fetch_json_url(url, *, timeout=DRIFT_CALL_TIMEOUT, limit=16 * 1024 * 1024):
+    if not url.startswith('https://github.com/microsoft/amplifier-unified/releases/download/'):
+        raise ValueError('Refused non-canonical release asset URL during drift inspection')
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        raw = response.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('Release manifest exceeded drift inspection size bound')
+    return json.loads(raw.decode('utf-8'))
+
+
+def _extract_repo_revs_from_manifest(manifest):
+    revs = {}
+    bi = manifest.get('build_inputs') or {}
+    for row in bi.get('source_bindings', []):
+        url = str(row.get('requirement_url', ''))
+        rev = str(row.get('resolved_commit', ''))
+        match = re.match(r'^git\+https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?(?:@|#|$)', url)
+        if match and re.fullmatch(r'[a-f0-9]{40}', rev):
+            revs[match[1]] = rev
+    for row in bi.get('wheels', []):
+        url = str(row.get('url', ''))
+        rev = str(row.get('revision', ''))
+        match = re.match(r'^https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?$', url)
+        if match and re.fullmatch(r'[a-f0-9]{40}', rev):
+            revs.setdefault(match[1], rev)
+    return revs
+
+
+def _frozen_sources_from_plan(api, runtime_version, *, fetch_url=_fetch_json_url, timeout=DRIFT_CALL_TIMEOUT):
+    """Best-effort enrichment: follow v<runtime_version>'s delivery plan to its 12KB frozen-sources.json."""
+    if not re.fullmatch(r'\d+\.\d+\.\d+', str(runtime_version)):
+        return {}
+    plan_url = f'https://github.com/{api.repository}/releases/download/v{runtime_version}/release-delivery-plan.json'
+    plan_data = fetch_url(plan_url, timeout=timeout)
+    row = (plan_data.get('targets') or {}).get('linux-x86_64') or {}
+    cand = row.get('nativeCandidate') or {}
+    run_id = cand.get('runId')
+    if not isinstance(run_id, int) or run_id <= 0:
+        return {}
+    artifacts = []
+    for page in range(1, 5):
+        data = api.call(f'actions/runs/{run_id}/artifacts?per_page=100&page={page}')
+        batch = data.get('artifacts', []) if isinstance(data, dict) else []
+        artifacts.extend(batch)
+        if len(batch) < 100:
+            break
+    matches = [a for a in artifacts if a.get('name') == 'consumer-frozen-sources' and a.get('expired') is False]
+    if len(matches) != 1:
+        return {}
+    raw_zip = run('gh', 'api', f"repos/{api.repository}/actions/artifacts/{matches[0]['id']}/zip", timeout=timeout)
+    with tempfile.TemporaryDirectory(prefix='drift-frozen-') as tmp:
+        zpath = Path(tmp) / 'frozen.zip'
+        zpath.write_bytes(raw_zip)
+        with zipfile.ZipFile(zpath) as zf:
+            if 'frozen-sources.json' not in zf.namelist():
+                return {}
+            entries = json.loads(zf.read('frozen-sources.json').decode('utf-8'))
+    revs = {}
+    for item in entries if isinstance(entries, list) else []:
+        uri = str(item.get('uri', ''))
+        rev = str(item.get('revision', ''))
+        match = re.match(r'^git\+https://github\.com/(microsoft/[\w.-]+?)(?:\.git)?(?:@|#|$)', uri)
+        if match and re.fullmatch(r'[a-f0-9]{40}', rev):
+            revs[match[1]] = rev
+    return revs
+
+
+def _packaged_runtime_revisions(api, *, fetch_url=_fetch_json_url, timeout=DRIFT_CALL_TIMEOUT):
+    """Read current recommended linux-x86_64 packaged runtime revisions, returning (basis, runtime_version, repo_revs)."""
+    payload = api.call('contents/channels.json?ref=release-channels')
+    if not isinstance(payload, dict) or payload.get('encoding') != 'base64':
+        raise ValueError('Could not read release-channels/channels.json')
+    catalog = json.loads(base64.b64decode(payload['content']).decode('utf-8'))
+    chosen = catalog.get('channels', {}).get('recommended', {}).get('linux-x86_64', {})
+    recipe_url = chosen.get('url')
+    if not isinstance(recipe_url, str):
+        raise ValueError('No recommended linux-x86_64 recipe in channels.json')
+    recipe = fetch_url(recipe_url, timeout=timeout)
+    manifest_url = recipe.get('manifest', {}).get('url')
+    runtime_name = str(recipe.get('runtime', {}).get('url', '')).rsplit('/', 1)[-1]
+    if not isinstance(manifest_url, str):
+        raise ValueError('Recommended recipe has no manifest URL')
+    manifest = fetch_url(manifest_url, timeout=timeout)
+    revs = _extract_repo_revs_from_manifest(manifest)
+    rt_ver_match = re.search(r'amplifier-runtime-(\d+\.\d+\.\d+)-', runtime_name)
+    rt_ver = rt_ver_match[1] if rt_ver_match else recipe.get('version', '')
+    try:
+        for repo, sha_val in _frozen_sources_from_plan(api, rt_ver, fetch_url=fetch_url, timeout=timeout).items():
+            revs.setdefault(repo, sha_val)
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, urllib.error.URLError, json.JSONDecodeError):
+        pass
+    return 'packaged-runtime', runtime_name or recipe.get('version', 'unknown'), revs
+
+
+def _upstream_main_sha(repo, *, timeout=DRIFT_CALL_TIMEOUT):
+    if not re.fullmatch(r'microsoft/[\w.-]+', repo):
+        raise ValueError(f'Repository outside drift allowlist: {repo}')
+    raw = run('gh', 'api', f'repos/{repo}/git/ref/heads/main', timeout=timeout)
+    data = json.loads(raw)
+    sha_val = str((data.get('object') or {}).get('sha', ''))
+    if not re.fullmatch(r'[a-f0-9]{40}', sha_val):
+        raise ValueError(f'Unexpected main SHA for {repo}')
+    return sha_val
+
+
+def drift(root, directory, api, *, delivery_mode='auto-retain-runtime',
+          fetch_url=_fetch_json_url, fetch_main=_upstream_main_sha,
+          deadline=DRIFT_OVERALL_DEADLINE, summary_path=None):
+    """Collect a bounded, read-only advisory report comparing packaged runtime & pins against upstream main."""
+    started = time.monotonic()
+    repos = _drift_allowlist(root)
+    pins = _authored_git_pins(root)
+    packaged = {}
+    runtime_label = 'unavailable'
+    basis = 'declared-fallback'
+    basis_error = None
+    try:
+        basis, runtime_label, packaged = _packaged_runtime_revisions(api, fetch_url=fetch_url, timeout=DRIFT_CALL_TIMEOUT)
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile,
+            subprocess.TimeoutExpired, urllib.error.URLError, json.JSONDecodeError) as exc:
+        basis_error = str(exc)
+
+    loop_started = time.monotonic()
+    rows = []
+    timed_out = False
+    for repo in repos:
+        remaining = deadline - (time.monotonic() - loop_started)
+        if remaining <= 0.5:
+            timed_out = True
+            upstream = None
+        else:
+            try:
+                upstream = fetch_main(repo, timeout=min(DRIFT_CALL_TIMEOUT, max(1, int(remaining))))
+            except (ValueError, KeyError, OSError, TypeError, AttributeError,
+                    subprocess.TimeoutExpired, json.JSONDecodeError):
+                upstream = None
+        pkg_sha = packaged.get(repo)
+        pin_info = pins.get(repo)
+        pin_sha = pin_info[1] if pin_info else None
+        pin_pkg = pin_info[0] if pin_info else None
+        if upstream is None:
+            status = 'unavailable'
+        elif pin_sha and pin_sha != upstream:
+            status = 'pin-behind'
+        elif pkg_sha and pkg_sha != upstream:
+            status = 'behind'
+        elif pkg_sha and pkg_sha == upstream:
+            status = 'current'
+        else:
+            status = 'unpacked'
+        rows.append({
+            'repository': repo,
+            'packagedSha': pkg_sha,
+            'upstreamMainSha': upstream,
+            'pinPackage': pin_pkg,
+            'pinSha': pin_sha,
+            'status': status,
+        })
+
+    behind = [r for r in rows if r['status'] in ('behind', 'pin-behind')]
+    pin_behind = [r for r in rows if r['status'] == 'pin-behind']
+    report = {
+        'schemaVersion': 1,
+        'advisory': True,
+        'basis': basis,
+        'basisError': basis_error,
+        'runtimeLabel': runtime_label,
+        'deliveryMode': delivery_mode,
+        'timedOut': timed_out,
+        'behindCount': len(behind),
+        'pinBehindCount': len(pin_behind),
+        'repositories': rows,
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    write(directory / 'upstream-drift.json', report)
+
+    heading = ('Packaged runtime vs. upstream `main`'
+               if basis == 'packaged-runtime'
+               else 'Declared sources vs. upstream `main` (packaged runtime inventory unavailable)')
+    lines = [f'## Advisory: {heading}\n']
+    if basis == 'packaged-runtime':
+        lines.append(f'Current recommended Linux runtime: `{runtime_label}` | Selected `delivery_mode`: `{delivery_mode}`.\n')
+    else:
+        lines.append(f'Could not inspect recommended packaged runtime (`{basis_error}`); showing authored pin checks only.\n')
+    if pin_behind:
+        names = ', '.join(f"`{r['pinPackage']}` ({r['pinSha'][:12]} vs `{r['upstreamMainSha'][:12]}`)" for r in pin_behind)
+        lines.append(f'> **Pin alert:** Authored commit pins in `pyproject.toml` lag upstream `main`: {names}. '
+                     'Bump both `pyproject.toml` and `amplifier_web/runtime_deps/pyproject.toml` before running a runtime refresh.\n')
+    if behind and delivery_mode == 'auto-retain-runtime':
+        lines.append(f'> **Heads-up:** `{len(behind)}` tracked upstream repositories are ahead of the currently promoted runtime. '
+                     'With `delivery_mode=auto-retain-runtime`, this release will reuse the existing runtime; '
+                     'choose `delivery_mode=defer-for-runtime-refresh` if these upstream changes should ship in this release.\n')
+    lines.append('| Repository | Packaged / Pin | Upstream `main` | Status |')
+    lines.append('| --- | --- | --- | --- |')
+    for row in rows:
+        left = f"`{row['packagedSha'][:12]}`" if row['packagedSha'] else '—'
+        if row['pinSha']:
+            left = f"{left} (pin `{row['pinSha'][:12]}`)"
+        right = f"`{row['upstreamMainSha'][:12]}`" if row['upstreamMainSha'] else 'unavailable'
+        lines.append(f"| `{row['repository']}` | {left} | {right} | `{row['status']}` |")
+    if timed_out:
+        lines.append('\n_Drift check reached its overall deadline; remaining repositories are marked `unavailable`._')
+    summary_text = '\n'.join(lines) + '\n\n'
+    target_summary = summary_path if summary_path is not None else os.environ.get('GITHUB_STEP_SUMMARY')
+    if target_summary:
+        with open(target_summary, 'a', encoding='utf-8') as stream:
+            stream.write(summary_text)
+    return report
+
+
+def _download_result_artifact(repository, run_id, attempt, destination):
+    """Download and safely extract release-request-result-<attempt> into destination."""
+    expected_name = f'release-request-result-{attempt}'
+    artifacts = []
+    for page in range(1, 11):
+        data = json.loads(run('gh', 'api', f'repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100&page={page}'))
+        batch = data.get('artifacts', []) if isinstance(data, dict) else []
+        artifacts.extend(batch)
+        if len(batch) < 100:
+            break
+    matches = [row for row in artifacts if row.get('name') == expected_name and row.get('expired') is False]
+    if len(matches) != 1:
+        raise ValueError(f'Expected one non-expired {expected_name} artifact on run {run_id}, found {len(matches)}')
+    art_id = matches[0]['id']
+    archive_path = destination / 'artifact.zip'
+    raw = run('gh', 'api', f'repos/{repository}/actions/artifacts/{art_id}/zip')
+    archive_path.write_bytes(raw)
+    extracted = destination / 'extracted'
+    extracted.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive_path) as zf:
+        for info in zf.infolist():
+            member = PurePosixPath(info.filename)
+            if member.is_absolute() or '..' in member.parts:
+                raise ValueError(f'Refused unsafe artifact entry: {info.filename}')
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ValueError(f'Refused symlink artifact entry: {info.filename}')
+        zf.extractall(extracted)
+    return extracted
+
+
+def open_pr(run_id, *, repository='microsoft/amplifier-unified', attempt=None,
+            api=None, artifact_loader=_download_result_artifact):
+    """Standalone maintainer helper: create the draft release PR from a retained release-request artifact."""
+    if not re.fullmatch(r'[1-9][0-9]*', str(run_id)):
+        raise ValueError('Expected a positive numeric release-request run ID')
+    if attempt is not None and not re.fullmatch(r'[1-9][0-9]*', str(attempt)):
+        raise ValueError('Expected a positive numeric run attempt')
+    api = api or GitHub(repository)
+    endpoint = f'actions/runs/{run_id}/attempts/{attempt}' if attempt is not None else f'actions/runs/{run_id}'
+    run_info = api.call(endpoint)
+    if (str(run_info.get('id')) != str(run_id)
+            or run_info.get('event') != 'workflow_dispatch'
+            or run_info.get('path') != '.github/workflows/release-request.yml'
+            or run_info.get('head_branch') != 'main'):
+        raise ValueError('Selected run is not a main-branch release-request.yml dispatch')
+    resolved_attempt = int(run_info['run_attempt'])
+    if attempt is not None and resolved_attempt != int(attempt):
+        raise ValueError('Run attempt does not match the selected attempt')
+
+    with tempfile.TemporaryDirectory(prefix='release-open-pr-') as tmp:
+        folder = artifact_loader(repository, int(run_id), resolved_attempt, Path(tmp))
+        for required in ('pr-creation-failure.json', 'branch-result.json', 'plan.json', 'maintainer-pr-body.md'):
+            if not (folder / required).is_file():
+                raise ValueError(f'Retained artifact is missing {required}; inspect run {run_id} before opening a PR')
+        failure = json.loads((folder / 'pr-creation-failure.json').read_text(encoding='utf-8'))
+        branch_res = json.loads((folder / 'branch-result.json').read_text(encoding='utf-8'))
+        chosen = json.loads((folder / 'plan.json').read_text(encoding='utf-8'))
+        body = (folder / 'maintainer-pr-body.md').read_text(encoding='utf-8')
+
+    expected_branch = f'codex/release-request-{run_id}'
+    head = branch_res.get('head')
+    base = branch_res.get('base')
+    tree = branch_res.get('tree')
+    if (branch_res.get('branch') != expected_branch or failure.get('branch') != expected_branch
+            or chosen.get('branch') != expected_branch or failure.get('head') != head
+            or chosen.get('base') != base or str(chosen.get('requestRun')) != str(run_id)
+            or chosen.get('repository') != repository
+            or (run_info.get('head_sha') and base != run_info.get('head_sha'))):
+        raise ValueError('Retained release-request artifacts disagree on branch, head, base, repository, or run ID')
+    marker = pr_state({'body': body})
+    if (str(marker.get('run')) != str(run_id) or marker.get('head') != head
+            or marker.get('base') != base or marker.get('tree') != tree
+            or marker.get('inputSha256') != chosen.get('inputSha256')):
+        raise ValueError('Retained maintainer-pr-body.md marker does not match branch-result.json')
+
+    remote_head = matching_ref(api, 'heads', expected_branch)
+    if remote_head != head:
+        raise ValueError(f'Remote branch {expected_branch} ({remote_head}) differs from retained head ({head})')
+    commit = api.call(f'git/commits/{head}')
+    parents = [p.get('sha') for p in commit.get('parents', [])]
+    if parents != [base] or (commit.get('tree') or {}).get('sha') != tree:
+        raise ValueError('Remote release commit parent or tree differs from retained request provenance')
+
+    owner = repository.split('/', 1)[0]
+    existing = api.pages(f'pulls?state=all&head={owner}:{expected_branch}')
+    if len(existing) > 1:
+        raise ValueError('Multiple PRs claim this release request branch')
+    if existing:
+        pr = existing[0]
+        old = pr_state(pr)
+        expected_state = {k: v for k, v in marker.items() if k != 'fastDispatchRequested'}
+        observed_state = {k: v for k, v in old.items() if k != 'fastDispatchRequested'}
+        if observed_state != expected_state or pr['head']['sha'] != head or pr['base']['ref'] != 'main':
+            raise ValueError('Existing PR identity differs from this retained release request')
+        status = 'existing-closed-request' if pr['state'] != 'open' else 'existing-pr'
+        return {'status': status, 'pr': pr['html_url'], 'number': pr['number'],
+                'state': pr['state'], 'head': head, 'version': chosen['version']}
+
+    require_available(api, expected_branch, chosen['version'])
+    pr = api.call('pulls', method='POST', value={
+        'title': f"Release {chosen['version']}: {chosen['notes']['title']}",
+        'head': expected_branch, 'base': 'main', 'draft': True, 'body': body,
+    })
+    if pr['head']['sha'] != head or pr['base']['ref'] != 'main':
+        raise ValueError('Created PR head or base differs from the retained release branch')
+    return {'status': 'draft-pr-created', 'pr': pr['html_url'], 'number': pr['number'],
+            'head': head, 'version': chosen['version'], 'branch': expected_branch}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['plan', 'seal', 'request'])
-    parser.add_argument('--directory', type=Path, required=True)
+    parser.add_argument('command', choices=['plan', 'drift', 'seal', 'request', 'open-pr'])
+    parser.add_argument('--directory', type=Path)
+    parser.add_argument('--run-id', help='Release-request workflow run ID (open-pr only)')
+    parser.add_argument('--attempt', type=int, help='Exact workflow run attempt (open-pr only)')
+    parser.add_argument('--repository', default='microsoft/amplifier-unified', help='GitHub owner/repo (open-pr only)')
     args = parser.parse_args()
-    root, directory = Path.cwd(), args.directory
+    root = Path.cwd()
+    if args.command == 'open-pr':
+        if not args.run_id:
+            parser.error('open-pr requires --run-id')
+        try:
+            result = open_pr(args.run_id, repository=args.repository, attempt=args.attempt)
+        except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
+            parser.exit(1, f'Release open-pr stopped: {error}\n')
+        print(json.dumps(result))
+        return
+
+    if not args.directory:
+        parser.error(f'{args.command} requires --directory')
+    directory = args.directory
     directory.mkdir(parents=True, exist_ok=True)
     try:
         if args.command == 'seal':
             result = seal(root, directory)
+        elif args.command == 'drift':
+            env = os.environ
+            api = GitHub(env.get('GITHUB_REPOSITORY', args.repository))
+            delivery_mode = 'auto-retain-runtime'
+            plan_path = directory / 'plan.json'
+            if plan_path.is_file():
+                delivery_mode = json.loads(plan_path.read_text(encoding='utf-8')).get('deliveryMode', delivery_mode)
+            result = drift(root, directory, api, delivery_mode=delivery_mode)
         else:
             env = os.environ
             event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_text())
@@ -344,7 +749,7 @@ def main():
                 write(directory / 'plan.json', result)
                 write(directory / 'notes.json', result['notes'])
                 with open(env['GITHUB_OUTPUT'], 'a') as output:
-                    output.write(f"version={result['version']}\nbase={result['base']}\n")
+                    output.write(f"version={result['version']}\nbase={result['base']}\ndelivery_mode={result['deliveryMode']}\n")
             else:
                 result = request(root, directory, event, env, api)
                 with open(env['GITHUB_STEP_SUMMARY'], 'a') as summary:
@@ -354,8 +759,9 @@ def main():
                     for check in result.get('checks', []):
                         summary.write(f"\n- [Fast run {check['id']}]({check['html_url']}): {check['status']} / {check['conclusion'] or 'pending'}\n")
         print(json.dumps(result))
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
-        write(directory / 'failure.json', {'stage': args.command, 'error': str(error)})
+    except (ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
+        if args.command != 'drift':
+            write(directory / 'failure.json', {'stage': args.command, 'error': str(error)})
         parser.exit(1, f'Release request stopped: {error}\n')
 
 

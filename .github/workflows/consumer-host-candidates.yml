@@ -33,6 +33,11 @@ on:
         description: Explicit supported deployment floor, required only when the selected Mac app includes native engines
         type: string
         required: false
+      skip_darwin_first_chat:
+        description: Skip unsigned macOS first-chat check when handing off directly to signed-host-candidate.yml (which qualifies the signed payload)
+        type: boolean
+        default: false
+        required: false
       windows_installed_acceptance:
         description: Run scheduled-host installation and classic migration checks after packaging
         type: boolean
@@ -83,6 +88,10 @@ on:
         default: ''
       macos_engine_deployment_target:
         type: string
+        required: false
+      skip_darwin_first_chat:
+        type: boolean
+        default: false
         required: false
       windows_installed_acceptance:
         type: boolean
@@ -656,8 +665,29 @@ jobs:
           $uv = (Get-Command uv.exe -ErrorAction Stop).Source
           & $controller -B -I tests/fixtures/windows_packaged_legacy_native.py --native-build $root --previous-wheel $wheels[0].FullName --uv $uv --output (Join-Path $root 'legacy-install-evidence') --script-adoption
           if ($LASTEXITCODE -ne 0) { throw 'Retained legacy worker qualification failed; inspect original result and cleanup.' }
-      - name: Run actual Work first chat under macOS loopback-only policy
+      - name: Record selected macOS first-chat scope
         if: runner.os == 'macOS'
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          SKIP_DARWIN_FIRST_CHAT: ${{ inputs.skip_darwin_first_chat }}
+        run: |
+          python -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          skipped = os.environ['SKIP_DARWIN_FIRST_CHAT'] == 'true'
+          path = Path(os.environ['RUNNER_TEMP']) / 'native-consumer/darwin-first-chat-scope.json'
+          with path.open('x', encoding='utf-8') as stream:
+              json.dump({
+                  'schemaVersion': 1,
+                  'target': os.environ['EXPECTED_TARGET'],
+                  'firstChatScope': 'deferred-to-signed-host' if skipped else 'unsigned-loopback-and-signed-host',
+                  'unsignedFirstChatSkipped': skipped,
+                  'publicAcceptance': False,
+              }, stream, indent=2)
+              stream.write('\n')
+          PY
+      - name: Run actual Work first chat under macOS loopback-only policy
+        if: runner.os == 'macOS' && !inputs.skip_darwin_first_chat
         run: |
           payload="$RUNNER_TEMP/native-consumer/host"
           private_python="$(python -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print(p/json.loads((p/"bundle.json").read_text())["python"])' "$payload")"
@@ -718,6 +748,7 @@ jobs:
             ${{ runner.temp }}/native-consumer/linux-setup
             ${{ runner.temp }}/native-consumer/candidate.json
             ${{ runner.temp }}/native-consumer/windows-acceptance-scope.json
+            ${{ runner.temp }}/native-consumer/darwin-first-chat-scope.json
             ${{ runner.temp }}/native-consumer/first-chat-control
             ${{ runner.temp }}/native-consumer/producer-inputs.json
             ${{ runner.temp }}/native-consumer/runtime-configuration.json
@@ -773,3 +804,55 @@ jobs:
           name: consumer-wsl-capabilities
           path: ${{ runner.temp }}/wsl-capabilities.json
           if-no-files-found: warn
+      - name: Project compact runtime dispatch metadata
+        id: runtime-meta
+        if: success()
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          PRODUCER_RUN_ID: ${{ github.run_id }}
+          PRODUCER_ATTEMPT: ${{ github.run_attempt }}
+          APPLICATION_RUN_ID: ${{ inputs.application_run_id }}
+          APPLICATION_ATTEMPT: ${{ inputs.application_attempt }}
+        run: |
+          python -B - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'native-consumer'
+          candidate = json.loads((root / 'candidate.json').read_bytes())
+          inputs = json.loads((root / 'producer-inputs.json').read_bytes())
+          composition = candidate.get('composition')
+          runtime = composition.get('runtime') if isinstance(composition, dict) else None
+          if not isinstance(runtime, dict):
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out_fh:
+                  out_fh.write('present=false\n')
+              raise SystemExit(0)
+          metadata = {
+              'schemaVersion': 1,
+              'version': candidate['version'],
+              'source': candidate['source'],
+              'producerSource': inputs['producerSource'],
+              'target': candidate['target'],
+              'applicationRunId': os.environ['APPLICATION_RUN_ID'] or None,
+              'applicationAttempt': os.environ['APPLICATION_ATTEMPT'] or None,
+              'producerRunId': os.environ['PRODUCER_RUN_ID'],
+              'producerAttempt': os.environ['PRODUCER_ATTEMPT'],
+              'manifestSha256': candidate['manifestSha256'],
+              'runtime': {
+                  'name': runtime['name'],
+                  'sha256': runtime['sha256'],
+                  'size': runtime['size'],
+                  'inputSha256': runtime['inputSha256'],
+              },
+          }
+          out = Path(os.environ['RUNNER_TEMP']) / 'runtime-metadata.json'
+          out.write_text(json.dumps(metadata, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out_fh:
+              out_fh.write('present=true\n')
+          PY
+      - name: Retain compact runtime dispatch metadata
+        if: success() && steps.runtime-meta.outputs.present == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: consumer-runtime-metadata-${{ matrix.target }}
+          path: ${{ runner.temp }}/runtime-metadata.json
+          if-no-files-found: error

@@ -524,6 +524,34 @@ def read_plan(item, *, selected=None, targets=None):
     return raw, validate_plan(channels.decode(raw, limit=MAX_PLAN_BYTES), selected=selected, targets=targets)
 
 
+def runtime_refresh_required(pyproject_text, version):
+    """Return True when the published source declares runtime refresh required for exact version."""
+    from scripts.release import runtime_refresh_required as _check
+    return _check(pyproject_text, version)
+
+
+def fetch_source_pyproject(repository, revision):
+    """Read pyproject.toml at an exact committed SHA through GitHub's read-only contents API."""
+    import base64
+    if not re.fullmatch(r'[a-f0-9]{40}', str(revision)):
+        raise ValueError('Published source revision must be a 40-char commit SHA.')
+    payload = checks.gh('api', f'repos/{repository}/contents/pyproject.toml?ref={revision}')
+    if not isinstance(payload, dict) or payload.get('encoding') != 'base64' or not isinstance(payload.get('content'), str):
+        raise ValueError('Could not read pyproject.toml from the exact published revision.')
+    return base64.b64decode(payload['content']).decode('utf-8')
+
+
+def resolve_workflow_status(result, event_name, *, read_pyproject=fetch_source_pyproject):
+    """Compute the workflow control status without altering the verified publication identity."""
+    status = result['publicationStatus']
+    if status != 'published' or event_name != 'workflow_run':
+        return status
+    text = read_pyproject(REPOSITORY, result['revision'])
+    if runtime_refresh_required(text, result['version']):
+        return 'deferred-for-runtime-refresh'
+    return status
+
+
 def freeze_plan(selected, root, output, *, native_candidates_text=''):
     from scripts.consumer_release_handoff import delivery_policy
     selected = check_identity(selected)
@@ -532,6 +560,11 @@ def freeze_plan(selected, root, output, *, native_candidates_text=''):
     targets, independent = delivery_policy(root)
     if not independent:
         raise ValueError('This source has not selected independent application delivery.')
+    pyproject_path = Path(root) / 'pyproject.toml'
+    refresh_required = (
+        runtime_refresh_required(pyproject_path.read_text(encoding='utf-8'), selected['version'])
+        if pyproject_path.is_file() else False
+    )
     parsed_candidates = parse_native_candidates(native_candidates_text, targets=targets)
     assets = inventory(selected['tag'])
     if PLAN in assets:
@@ -544,7 +577,17 @@ def freeze_plan(selected, root, output, *, native_candidates_text=''):
             requested_runs = {t: (spec['repository'], spec['runId']) for t, spec in parsed_candidates.items()}
             if existing_runs != requested_runs:
                 raise ValueError('An existing frozen plan has different native candidates; inspect it before resuming.')
+            for t, spec in parsed_candidates.items():
+                if spec['attempt'] is not None and value['targets'][t]['nativeCandidate']['attempt'] != spec['attempt']:
+                    raise ValueError('An existing frozen plan has a different native candidate attempt; inspect it before resuming.')
     else:
+        if refresh_required and set(parsed_candidates) != set(targets):
+            missing = ', '.join(sorted(set(targets) - set(parsed_candidates)))
+            raise ValueError(
+                'This release requires freshly rebuilt native candidates for every declared target before channel delivery '
+                f'(missing: {missing}). Run scripts/refresh_runtimes.py --publication-run '
+                f"{selected['publisher']['id']} --deliver."
+            )
         snapshot = catalog_snapshot()
         # Share exact immutable metadata only until this fresh plan is complete.
         # At most one entry per channel/target; no retained or cross-run cache.
@@ -977,10 +1020,24 @@ def main(argv=None):
     if args.operation == 'resolve':
         result = identity(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_EVENT_NAME'],
                           os.environ['GITHUB_REF'], read_json(os.environ['GITHUB_EVENT_PATH']))
-        write(args.output, result)
+        workflow_status = resolve_workflow_status(result, os.environ['GITHUB_EVENT_NAME'])
+        written = dict(result)
+        if workflow_status == 'deferred-for-runtime-refresh':
+            written['deliveryStatus'] = workflow_status
+            if os.environ.get('GITHUB_STEP_SUMMARY'):
+                pub_id = result['publisher']['id']
+                with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                    summary.write(
+                        f"## Automatic delivery deferred for runtime refresh (v{result['version']})\n\n"
+                        f"`pyproject.toml` at `{result['revision']}` marks `{result['version']}` as requiring freshly "
+                        'rebuilt native runtimes across all declared targets. No channel plan was frozen or modified.\n\n'
+                        'Next step:\n\n'
+                        f'```sh\npython scripts/refresh_runtimes.py --publication-run {pub_id} --deliver\n```\n'
+                    )
+        write(args.output, written)
         with args.github_output.open('a') as output:
             output.write('identity=' + json.dumps(result, separators=(',', ':')) + '\n')
-            output.write('status=' + result['publicationStatus'] + '\n')
+            output.write('status=' + workflow_status + '\n')
             for key in ('revision', 'version'):
                 if key in result:
                     output.write(key + '=' + result[key] + '\n')
