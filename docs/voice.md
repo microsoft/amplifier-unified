@@ -36,10 +36,22 @@ Live accounting starts with a pending receipt when provider session creation suc
 
 ## Endpoints
 
-- `GET /api/voice/config`: credential availability and model names, never credentials.
-- `POST /api/voice/connect`: `{sdp, sessionId?, attemptId?, provider?: "auto"|"live"|"realtime"}` → `{id,attemptId,sdp,provider,model,sessionId,fallbackReason?}`. The bundled browser creates a fresh `attemptId` for each microphone setup.
+- `GET /api/voice/config`: credential availability, model names and `micMode`, never credentials.
+- `POST /api/voice/connect`: `{sdp, sessionId?, attemptId?, provider?: "auto"|"live"|"realtime", micMode?: "push_to_talk"|"open_mic"}` → `{id,attemptId,sdp,provider,model,sessionId,micMode,fallbackReason?}`. The bundled browser creates a fresh `attemptId` for each microphone setup.
 - `POST /api/voice/ready`: `{id,attemptId?}` after media and the data channel connect, and after Live emits `session.started`. Both identities must match the active call.
 - `POST /api/voice/end`: `{id?,attemptId?}` → `{closed,finalized,workContinues}`. At least one identity is required; delayed requests cannot end a replacement call. Explicit host-side `end()` remains a separate global operation.
+- `POST /api/voice/ptt`: `{id, action: "commit"|"cancel"}` → `{accepted,id,action,micMode}`. Only an active push-to-talk call accepts controls; stale IDs and open-mic calls return 409.
+
+Omitted microphone mode uses saved `voice.mic_mode`, defaulting to `open_mic`
+so existing web/mobile calls retain VAD. `voice.configure` accepts `micMode`
+without a credential-source change; an `apiKey` still requires `source`.
+Manual turns currently require Realtime: auto + push-to-talk selects Realtime,
+explicit Live + push-to-talk fails before provider I/O, and Live open mic is
+unchanged. Live has no documented manual commit/frontend cancellation events.
+PTT-capable clients must gate their local microphone track while the control
+is held; this host endpoint alone does not gate WebRTC audio. Do not enable the
+saved PTT preference for clients without those controls. See the
+[transport extraction design](design/realtime-voice-contract.md).
 
 All routes use the application's existing local authentication and origin checks. Browser `VoiceClient` takes the authenticated JSON `request` wrapper. Native microphone permission still belongs to the browser/operating system; agents can request a call but cannot grant that permission.
 

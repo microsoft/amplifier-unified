@@ -1,0 +1,10 @@
+bundle:
+  name: desktop-copilot
+  display_name: Desktop Copilot
+  version: 1.0.0
+  description: Opt-in deterministic desktop observation, persistent answer ink, and supervised input.
+  namespace_root: ..
+
+context:
+  include:
+    - unified:context/desktop-copilot.md
