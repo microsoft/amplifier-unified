@@ -160,6 +160,7 @@ def installed(tmp_path, monkeypatch, request):
         if "amplifier_web.windows_consumer" in args:
             calls.append("audit")
             assert args[0] == str(launcher / "bin/python") and args[-3:] == ["--root", str(root), "--audit"]
+            assert timeout == refresher.AUDIT_TIMEOUT == 1800
             if fail.get("audit"):
                 raise fail["audit"]
             (root / "consumer-qualified.json").write_text("proof of the new launcher")
@@ -1715,3 +1716,54 @@ def test_same_version_automatic_success_survives_result_interruption(installed, 
     assert generations.bootstrap_identity(installed.launcher) == installed.old
     assert auto(installed, service, request)['result'] == 'refreshed'
     assert service.events == ['stop', 'start']
+
+
+@pytest.mark.asyncio
+async def test_packaged_refresh_audit_uses_extended_timeout_budget(tmp_path, monkeypatch):
+    from amplifier_web import consumer_bundles, consumer_runtime, execution_suspension, windows_consumer_payload as payload
+    root = tmp_path / "Amplifier"
+    home = root / "app"
+    (root / "host/python").mkdir(parents=True)
+    (root / "new/python").mkdir(parents=True)
+    home.mkdir(parents=True)
+    previous = root / "launcher-0.142.20-12345678"
+    captured = {}
+
+    class FakeRuntime:
+        python = root / "host/python/python.exe"
+        def environment(self):
+            return {"AMPLIFIER_TEST": "1"}
+
+    monkeypatch.setattr(execution_suspension, "require_package_unused", lambda h, p: None)
+    monkeypatch.setattr(generations, "retire_for_adoption", lambda h, ptr, ident: None)
+    monkeypatch.setattr(consumer_bundles, "stage_bundle", lambda src, dst, **kw: (dst / "python").mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(consumer_runtime, "load_runtime", lambda folder, **kw: FakeRuntime())
+    monkeypatch.setattr(payload, "qualification", lambda r: {"qualification": {"componentDigest": "a" * 64}})
+    monkeypatch.setattr(refresher, "launcher_facts", lambda prefix: {
+        "version": "0.145.3", "revision": "b" * 40, "identity": {"prefix": str(prefix), "digest": "c" * 64},
+    })
+
+    async def fake_process(*args, env=None, timeout=None, **kwargs):
+        captured["args"] = [str(item) for item in args]
+        captured["timeout"] = timeout
+        return ""
+
+    async def fake_stopped():
+        return None
+
+    delivery = {"target": "windows-x86_64", "sha256": "2" * 64, "manifestSha256": "3" * 64, "url": "https://example.invalid/a.zip"}
+    selected = {
+        "new": {"version": "0.145.3", "revision": "b" * 40},
+        "old": {"identity": {"prefix": str(root / "host/python"), "digest": "1" * 64}},
+        "validated": {"componentDigest": "a" * 64, "consumerBundle": delivery},
+        "source": root / "new",
+        "pointer": None,
+        "setup": {"root": str(root)},
+    }
+    receipts = {"consumer-install.json": json.dumps({"schema": 2, "version": "0.142.20", "revision": "0" * 40})}
+    state = {"step": ""}
+    service = SimpleNamespace(launcher=str(root / "host/python"))
+
+    await refresher._refresh_payload(service, home, selected, previous, root, receipts, fake_process, fake_stopped, state)
+    assert captured["args"][-3:] == ["--root", str(root), "--audit"]
+    assert captured["timeout"] == refresher.AUDIT_TIMEOUT == 1800
