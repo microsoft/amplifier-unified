@@ -8,10 +8,10 @@ from pathlib import Path
 from .host.storage import SessionStore
 
 _VIEW_WITNESS_MAX = 512
-_VIEW_WITNESS: dict[str, tuple[int, int, int, str]] = {}
+_VIEW_WITNESS: dict[str, tuple[int, int, int]] = {}
 
 
-def _record_view_witness(path: Path, text: str) -> None:
+def _record_view_witness(path: Path, _text: str = '') -> None:
     try:
         st = path.stat()
     except OSError:
@@ -19,23 +19,23 @@ def _record_view_witness(path: Path, text: str) -> None:
         return
     if len(_VIEW_WITNESS) >= _VIEW_WITNESS_MAX:
         _VIEW_WITNESS.pop(next(iter(_VIEW_WITNESS)), None)
-    _VIEW_WITNESS[str(path)] = (st.st_ino, st.st_mtime_ns, st.st_size, text)
+    _VIEW_WITNESS[str(path)] = (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _verified_prior_view_text(path: Path, cache: dict[str, str]):
     key = str(path)
     cached = cache.get(key)
     witness = _VIEW_WITNESS.get(key)
-    if cached is not None and witness is not None and witness[3] == cached:
+    if cached is not None and witness is not None:
         try:
             st = path.stat()
-            if (st.st_ino, st.st_mtime_ns, st.st_size) == witness[:3]:
+            if (st.st_ino, st.st_mtime_ns, st.st_size) == witness:
                 return cached
-        except OSError:
-            pass
+        except FileNotFoundError:
+            return None
     try:
         return path.read_text(encoding='utf-8')
-    except OSError:
+    except FileNotFoundError:
         return None
 
 

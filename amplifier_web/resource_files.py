@@ -113,8 +113,11 @@ def put_prepared(db, prepared, *, _execution_index=False, fresh_out=None):
             if eligible and not path.exists() and not path.is_symlink():
                 # Do not convert file pointers or hide conflicting orphan files.
                 directory, indexed = None, prepared.text
+        existed_before = db.execute(
+            'SELECT 1 FROM state_resources WHERE id=?', (prepared.identity,)
+        ).fetchone() is not None
         _index_prepared(db, prepared, indexed)
-        freshly_written = bool(write_prepared(directory, prepared))
+        freshly_written = bool(write_prepared(directory, prepared)) and not existed_before
         db.execute('RELEASE resource_put')
     except BaseException:
         _rollback_put(db, owns_transaction)

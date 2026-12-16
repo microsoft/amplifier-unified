@@ -65,6 +65,9 @@ class TargetSignal:
         self._targets: dict[str, set[asyncio.Event]] = {}
         self._global_waiters: set[asyncio.Event] = set()
 
+    def has_waiters(self) -> bool:
+        return bool(getattr(self.event, "_waiters", None) or self._global_waiters)
+
     def notify(self, targets=None):
         previous, self.event = self.event, asyncio.Event()
         previous.set()
