@@ -720,7 +720,8 @@
           "scope": "External agent connections on this Amplifier",
           "readActions": [
             "externalAgents.list",
-            "externalAgents.get"
+            "externalAgents.get",
+            "externalAgents.discoverInstance"
           ],
           "writeActions": [
             "externalAgents.save",
@@ -729,13 +730,34 @@
           "keywords": [
             "ACP",
             "Constellation",
+            "Instance URL",
+            "Instance discovery",
             "agent connection",
-            "external assistant"
+            "external assistant",
+            "Canvas",
+            "Outputs",
+            "Decision Cards",
+            "Owner Outbox",
+            "poller"
           ],
           "sections": [
             {
               "title": "External agents",
               "controls": [
+                {
+                  "label": "Connect Constellation Instance (URL)",
+                  "keywords": [
+                    "discover Instance identity",
+                    "token file",
+                    "private assistant outbox"
+                  ],
+                  "readActions": [
+                    "externalAgents.discoverInstance"
+                  ],
+                  "writeActions": [
+                    "externalAgents.save"
+                  ]
+                },
                 {
                   "label": "Add external agent",
                   "keywords": [
