@@ -20,13 +20,17 @@ from .voice_options import voices_for
 
 SAMPLE = "Hello! I'm ready to help."
 PRIVATE_KEY = 'AMPLIFIER_VOICE_API_KEY'
+VALID_MIC_MODES = frozenset({'push_to_talk', 'open_mic'})
 
 
 def definitions(schema, string):
     return {
         'voice.configuration': ('Read voice availability and credential source names, never key values.', schema()),
-        'voice.configure': ('Choose the host OpenAI environment key or save a separate private key for voice.', schema(
-            {'source': {'enum': ['environment', 'private']}, 'apiKey': string(4000)}, ['source'])),
+        'voice.configure': ('Choose voice microphone mode or the host/private OpenAI key; changes apply to the next call.', {
+            **schema({'source': {'enum': ['environment', 'private']}, 'apiKey': string(4000),
+                      'micMode': {'enum': sorted(VALID_MIC_MODES)}}, []),
+            'anyOf': [{'required': ['source']}, {'required': ['micMode']}],
+            'dependentRequired': {'apiKey': ['source']}}),
         'voice.preview': ('Generate a short audible sample with the selected voice model. No microphone or conversation is sent.', schema(
             {'model': {'enum': ['gpt-live-1', 'gpt-realtime-2.1']}, 'voice': string(100)}, ['model', 'voice'])),
     }
@@ -38,8 +42,18 @@ def key_source(service):
     return settings.get('voice', {}).get('credential_source', 'environment')
 
 
+def mic_mode(service) -> str:
+    """Keep existing web/mobile callers on open mic unless explicitly changed."""
+    if not hasattr(service, 'data_dir'):
+        return 'open_mic'
+    settings = SettingsStore(service.data_dir).read(service.default_workspace)
+    value = settings.get('voice', {}).get('mic_mode', 'open_mic')
+    return value if isinstance(value, str) and value in VALID_MIC_MODES else 'open_mic'
+
+
 def configuration(manager):
     return {'available': bool(manager.api_key), 'source': manager.credential_source,
+            'micMode': mic_mode(manager.service),
             'environmentAvailable': bool(os.environ.get('OPENAI_API_KEY')),
             'privateKeyAvailable': bool(os.environ.get(PRIVATE_KEY)),
             'reason': None if manager.api_key else 'Add an OpenAI API key in Voice settings to enable calls and previews.'}
@@ -55,8 +69,13 @@ async def dispatch(service, action, args):
     if action == 'voice.configure':
         async with manager.lock:
             if manager.call and not manager.call.closed or service.state.get('voicePreviewBusy'):
-                raise VoiceError('Finish the active call or preview before changing its key.', 409)
-            source = args['source']
+                raise VoiceError('Finish the active call or preview before changing voice settings.', 409)
+            source = args.get('source')
+            mode = args.get('micMode')
+            if 'micMode' in args and (not isinstance(mode, str) or mode not in VALID_MIC_MODES):
+                raise VoiceError('Choose push_to_talk or open_mic.', 400, 'invalid_mic_mode')
+            if source is None and ('apiKey' in args or mode is None):
+                raise VoiceError('Choose a credential source when changing its key.', 400)
             value = args.get('apiKey', '').strip()
             if source == 'environment' and not os.environ.get('OPENAI_API_KEY'):
                 raise VoiceError('No OPENAI_API_KEY is available to this Amplifier host.', 409)
@@ -66,8 +85,13 @@ async def dispatch(service, action, args):
                 from .setup import SetupManager
                 await asyncio.to_thread(SetupManager(service.data_dir)._keys, {PRIVATE_KEY: value})
             store = SettingsStore(service.data_dir)
+            changes = {}
+            if source is not None:
+                changes['credential_source'] = source
+            if mode is not None:
+                changes['mic_mode'] = mode
             await asyncio.to_thread(store.update, service.default_workspace, 'global',
-                                    lambda settings: settings.setdefault('voice', {}).update(credential_source=source))
+                                    lambda settings: settings.setdefault('voice', {}).update(changes))
     manager.credential_source = key_source(service)
     result = configuration(manager)
     async with service.lock:

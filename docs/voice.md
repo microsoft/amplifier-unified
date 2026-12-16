@@ -36,10 +36,33 @@ Live accounting starts with a pending receipt when provider session creation suc
 
 ## Endpoints
 
-- `GET /api/voice/config`: credential availability and model names, never credentials.
-- `POST /api/voice/connect`: `{sdp, sessionId?, attemptId?, provider?: "auto"|"live"|"realtime"}` → `{id,attemptId,sdp,provider,model,sessionId,fallbackReason?}`. The bundled browser creates a fresh `attemptId` for each microphone setup.
+- `GET /api/voice/config`: credential availability, model names and `micMode`, never credentials.
+- `POST /api/voice/connect`: `{sdp, sessionId?, attemptId?, provider?: "auto"|"live"|"realtime", micMode?: "push_to_talk"|"open_mic"}` → `{id,attemptId,sdp,provider,model,sessionId,micMode,fallbackReason?}`. The bundled browser creates a fresh `attemptId` for each microphone setup.
 - `POST /api/voice/ready`: `{id,attemptId?}` after media and the data channel connect, and after Live emits `session.started`. Both identities must match the active call.
 - `POST /api/voice/end`: `{id?,attemptId?}` → `{closed,finalized,workContinues}`. At least one identity is required; delayed requests cannot end a replacement call. Explicit host-side `end()` remains a separate global operation.
+- `POST /api/voice/ptt`: `{id, action: "begin"|"commit"|"cancel"}` → `{accepted,id,action,micMode}`. Only an active push-to-talk call accepts controls; stale IDs and open-mic calls return 409.
+
+Omitting `micMode` on `POST /api/voice/connect` always selects `open_mic`,
+even when saved `voice.mic_mode` is `push_to_talk`. Legacy web/mobile clients
+omit the field and have no PTT controls: their provider selection and VAD
+remain unchanged. `GET /api/voice/config` and `voice.configuration` still expose
+the saved preference as `micMode`. PTT-capable clients read that preference and
+explicitly pass `micMode: "push_to_talk"` on connect.
+`voice.configure` accepts `micMode` without a credential-source change;
+an `apiKey` still requires `source`. Saving a preference never changes a running
+call or the omission rule.
+Manual turns currently require Realtime: auto + push-to-talk selects Realtime,
+explicit Live + push-to-talk fails before provider I/O, and Live open mic is
+unchanged. Live has no documented manual commit/frontend cancellation events.
+PTT-capable clients must gate their local microphone track while the control
+is held; this host endpoint alone does not gate WebRTC audio. Key-down sends
+`begin` to clear pre-hold ambient audio, hold backend narration, and interrupt
+active generation/playback. Release sends `commit`, reserving the response slot
+until the provider reports creation or error; overlapping commits return 409
+`response_in_progress`. An aborted hold sends `cancel` to discard input, cancel
+only an active/awaiting response, and let deferred narration resume when idle.
+Uncertain control sends must not be retried automatically. See the
+[transport extraction design](design/realtime-voice-contract.md).
 
 All routes use the application's existing local authentication and origin checks. Browser `VoiceClient` takes the authenticated JSON `request` wrapper. Native microphone permission still belongs to the browser/operating system; agents can request a call but cannot grant that permission.
 

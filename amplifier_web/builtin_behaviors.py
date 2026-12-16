@@ -3,6 +3,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 SHELL_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-unified@main#subdirectory=behaviors/unified-shell.yaml"
+DESKTOP_COPILOT_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-unified@main#subdirectory=behaviors/desktop-copilot.yaml"
 IMAGEGEN_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-imagegen@main#subdirectory=behaviors/imagegen.yaml"
 COMPUTER_USE_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-computer-use@main#subdirectory=behaviors/computer-use.yaml"
 CONTEXT_INTELLIGENCE_BEHAVIOR_URI = "git+https://github.com/microsoft/amplifier-bundle-context-intelligence@main#subdirectory=behaviors/context-intelligence.yaml"
@@ -68,6 +69,8 @@ def resolve_builtin_behavior(uri):
     if uri == SHELL_BEHAVIOR_URI:
         # Keep the repository boundary explicit for Foundation namespace lookup.
         return resource_root().as_uri() + "#subdirectory=behaviors/unified-shell.yaml"
+    if uri == DESKTOP_COPILOT_BEHAVIOR_URI:
+        return resource_root().as_uri() + "#subdirectory=behaviors/desktop-copilot.yaml"
     return uri
 
 
