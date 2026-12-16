@@ -4,12 +4,21 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Amplifier</title>
         <item>
-            <title>0.1.29</title>
-            <pubDate>Mon, 14 Dec 2026 01:01:44 +0000</pubDate>
-            <sparkle:version>30</sparkle:version>
-            <sparkle:shortVersionString>0.1.29</sparkle:shortVersionString>
+            <title>0.1.30</title>
+            <pubDate>Wed, 16 Dec 2026 14:58:32 +0000</pubDate>
+            <sparkle:version>31</sparkle:version>
+            <sparkle:shortVersionString>0.1.30</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.29
+            <description sparkle:format="markdown"><![CDATA[# Amplifier for Mac 0.1.30
+
+One smaller, universal download now works on Apple silicon and Intel Macs.
+Amplifier automatically downloads and sets up the latest version on first run,
+with clear progress and macOS approval for its secure local connection.
+
+Repair can download a fresh copy even when the existing installation is damaged.
+Your existing chats, settings and saved connections stay in place.
+
+# Amplifier for Mac 0.1.29
 
 macOS Notification Center alerts now group into a single Amplifier stack with
 bold chat titles so multiple conversations stay clean and scannable without
@@ -430,10 +439,10 @@ Source and native component qualification are recorded in
 Signed-candidate installation and upgrade qualification must complete before
 this release is published. A development build is not the public installer.
 ]]></description>
-            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.29/Amplifier-macOS-full-darwin-aarch64.zip" length="734286284" type="application/octet-stream" sparkle:edSignature="yj/d58pGqjC20mEYMHopHKpooA2j/NG73EdA7bTnNEVHT6AXAZp1voVnit1jRLWDFUm0KrcVo0BRaIRfB2+aCw=="></enclosure>
+            <enclosure url="https://github.com/microsoft/amplifier-client-macos/releases/download/v0.1.30/Amplifier-macOS-thin.zip" length="152156399" type="application/octet-stream" sparkle:edSignature="FYUrofcrTfmrs48ki2ys1bK3dWyeMygzeV7lB+9swdQYlhzWEp2bHs8K1uxw91NZIf1YU0so7VEAuacBiz2yAQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: 7SDcDKKTCKCfcmkxtCrifM25iqWG4Mpb/v2rMvWoLV+weEdhjRIStAKup1smz7YHUS1uMs6ewyMvnYoHsd78Bw==
-length: 22222
+edSignature: Zkr+m8flzZJFiE/JRr60ShvB8nP9KUTxulZR7Jg6J38V76Cfk/GLqY0RsT6bDAo54on9evycJjkhZgJp69IADA==
+length: 22611
 -->
