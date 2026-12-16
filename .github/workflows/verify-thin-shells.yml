@@ -146,19 +146,29 @@ jobs:
           Get-Content -LiteralPath (Join-Path $root 'consumer-install.json')
 
   verify-windows-upgrade:
+    # Runs the real prior-fat -> thin upgrade inside a disposable non-admin
+    # Windows standard user desktop session via windows_standard_account_native.py.
+    # Scoped to Windows Server (windows-2025) because Windows 11 Client runners
+    # (windows-11-arm) do not allow a second concurrent loopback RDP session;
+    # ARM64 thin install/bootstrap is verified in verify-windows-fresh above.
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: windows-x86_64
             runner: windows-2025
+            py_arch: x64
             prior_url: https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-x86_64.exe
-          - target: windows-aarch64
-            runner: windows-11-arm
-            prior_url: https://github.com/microsoft/amplifier-unified/releases/download/v0.144.14/AmplifierSetup-0.144.14-windows-aarch64.exe
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+          architecture: ${{ matrix.py_arch }}
       - name: Download thin and prior fat Windows installers
         shell: pwsh
         env:
@@ -174,31 +184,19 @@ jobs:
           Invoke-WebRequest -UseBasicParsing -Uri $env:PRIOR_URL -OutFile (Join-Path $dir 'prior-fat.exe')
           Get-ChildItem $dir | Format-Table Name, Length
 
-      - name: Verify prior fat v0.144.14 -> thin real in-place upgrade + data preservation (${{ matrix.target }})
+      - name: Verify prior fat v0.144.14 -> thin upgrade as a standard non-admin Windows user (${{ matrix.target }})
         shell: pwsh
         env:
+          AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'
           CHANNEL: ${{ inputs.channel }}
           TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
           $prior = Join-Path $env:RUNNER_TEMP 'win-installers/prior-fat.exe'
           $thin = Join-Path $env:RUNNER_TEMP 'win-installers/thin.exe'
-          $priorLog = Join-Path $env:RUNNER_TEMP 'win-prior-setup.log'
-          $p1 = Start-Process -FilePath $prior -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/LOG=$priorLog" -Wait -PassThru
-          if (Test-Path -LiteralPath $priorLog) { Get-Content -LiteralPath $priorLog -Tail 30 }
-          if ($p1.ExitCode -ne 0) { throw "Prior fat v0.144.14 install failed with exit code $($p1.ExitCode)" }
-          $root = Join-Path $env:LOCALAPPDATA 'Amplifier'
-          $beforeInstall = Get-Content -LiteralPath (Join-Path $root 'consumer-install.json') -Raw
-          Write-Host "BEFORE UPGRADE: $beforeInstall"
-          $canary = Join-Path $root 'canary-chat.txt'
-          Set-Content -LiteralPath $canary -Value 'canary-windows-chat-preserved' -Encoding utf8
-          # Run thin installer directly over the live registered fat v0.144.14 installation.
-          $upgradeLog = Join-Path $env:RUNNER_TEMP 'win-upgrade-setup.log'
-          $p2 = Start-Process -FilePath $thin -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/NOOPEN","/CHANNEL=$($env:CHANNEL)","/LOG=$upgradeLog" -Wait -PassThru
-          if (Test-Path -LiteralPath $upgradeLog) { Get-Content -LiteralPath $upgradeLog -Tail 40 }
-          if ($p2.ExitCode -ne 0) { throw "Thin upgrade over v0.144.14 failed with exit code $($p2.ExitCode)" }
-          $after = (Get-Content -LiteralPath $canary -Raw).Trim()
-          if ($after -ne 'canary-windows-chat-preserved') { throw "Canary file altered or lost: $after" }
-          $afterInstall = Get-Content -LiteralPath (Join-Path $root 'consumer-install.json') -Raw
-          Write-Host "AFTER UPGRADE: $afterInstall"
-          Write-Host "WINDOWS_UPGRADE_VERIFIED_OK ($($env:TARGET))"
+          python -I -B scripts/verify_windows_thin_upgrade.py run `
+            --prior-installer "$prior" `
+            --thin-installer "$thin" `
+            --channel "$env:CHANNEL"
+          if ($LASTEXITCODE -ne 0) { throw "Standard-user Windows thin upgrade failed for $($env:TARGET)" }
+          Write-Host "WINDOWS_STANDARD_USER_UPGRADE_VERIFIED_OK ($($env:TARGET))"

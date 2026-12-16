@@ -207,6 +207,19 @@ class ThinShellBuildTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", workflow)
         self.assertIn("workflow_dispatch:", workflow)
 
+    def test_verify_thin_shells_workflow_uses_standard_user_upgrade_harness_and_pinned_actions(self) -> None:
+        workflow = (ROOT / ".github/workflows/verify-thin-shells.yml").read_text(encoding="utf-8")
+        uses_lines = re.findall(r"uses:\s*([^\s#]+)", workflow)
+        self.assertGreaterEqual(len(uses_lines), 2)
+        for ref in uses_lines:
+            self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("AMPLIFIER_CREATE_A_STANDARD_USER_ON_THIS_RUNNER: '1'", workflow)
+        self.assertIn("scripts/verify_windows_thin_upgrade.py", workflow)
+        script = ROOT / "scripts/verify_windows_thin_upgrade.py"
+        self.assertTrue(script.is_file())
+        compile(script.read_text(encoding="utf-8"), str(script), "exec")
+
 
 if __name__ == "__main__":
     unittest.main()
