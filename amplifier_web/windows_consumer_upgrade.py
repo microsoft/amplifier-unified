@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 from . import application_generations as generations
 from . import windows_consumer_payload as payload
@@ -128,6 +129,19 @@ def _stopped(root, expected=None, *, home=None):
             if matches(run, actual) and not actual["exited"]():
                 raise refresh.Refused("Amplifier is still finishing its stop. Wait for it to stop, then run setup again.")
     return observed, spec
+
+
+def _wait_for_stopped(root, *, home, timeout=10.0):
+    """Wait briefly when Task Scheduler reports 0 instances while flipping state from Running (4) to Ready (3)."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            return _stopped(root, home=home)
+        except refresh.Refused:
+            observed, spec = service._read(home)
+            if spec is None or observed.get("instances") != 0 or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
 
 
 def _maintenance_source(root, selection, folder):
@@ -325,7 +339,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
     if saved and saved.get("setup") and saved.get("done") is True and not retry:
         raise refresh.Refused("Run Setup again to finish removing its verified temporary files.")
     owner = refresh.TaskService(home)
-    refresh._outside(owner)
+    await asyncio.to_thread(refresh._outside, owner, settle=3.0)
     with _one_at_a_time(root), refresh._lock(home):
         if admission is not None:
             admission()  # An online child may have waited while its earlier operation was retired.
@@ -395,7 +409,7 @@ async def maintain(root, selection, folder, *, stop=False, process=None, retry_c
             # This is the same normal owned Stop as the product command. It
             # waits for the exact process; it never uses Task.Stop or a kill.
             await asyncio.to_thread(service.command, "stop", home, timeout=180)
-            _stopped(root, home=home)
+            await asyncio.to_thread(_wait_for_stopped, root, home=home)
             return {"ok": True, "stopped": True, "started": False, "running": False,
                     "ready": False, "stopPreserved": True}
         observed, _ = _stopped(root, home=home)

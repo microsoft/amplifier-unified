@@ -612,6 +612,40 @@ async def test_stop_step_uses_only_normal_owned_stop_and_confirms_exit(maintenan
     assert refresh.unfinished(t.home) is None
 
 
+async def test_stop_step_waits_briefly_when_instances_clear_before_ready_state(maintenance, monkeypatch):
+    t = maintenance
+    t.task.update(instances=1, state=4)
+    snapshots = [
+        {"xml": t.task["xml"], "instances": 0, "state": 4},
+        {"xml": t.task["xml"], "instances": 0, "state": 4},
+        {"xml": t.task["xml"], "instances": 0, "state": 3},
+    ]
+    def command(name, home, *, timeout=60):
+        t.task.update(instances=0, state=4)
+    def read_task(home):
+        if snapshots:
+            t.task.update(snapshots.pop(0))
+        return dict(t.task), t.spec
+    sleeps = []
+    monkeypatch.setattr(upgrade.service, "command", command)
+    monkeypatch.setattr(upgrade.service, "_read", read_task)
+    monkeypatch.setattr(upgrade.time, "sleep", sleeps.append)
+    result = await run(t, stop=True)
+    assert result["ok"] and result["stopped"] and not result["started"]
+    assert sleeps and not snapshots
+
+
+async def test_stop_step_refuses_immediately_when_instance_remains_running(maintenance, monkeypatch):
+    t = maintenance
+    t.task.update(instances=1, state=4)
+    sleeps = []
+    monkeypatch.setattr(upgrade.service, "command", lambda name, home, *, timeout=60: None)
+    monkeypatch.setattr(upgrade.time, "sleep", sleeps.append)
+    with pytest.raises(refresh.Refused, match="Stop Amplifier"):
+        await run(t, stop=True)
+    assert not sleeps
+
+
 @pytest.mark.parametrize("change", ["outside", "selection", "interpreter", "source", "bytes"])
 async def test_unbound_stage_never_stops_or_replaces_installation(maintenance, monkeypatch, change):
     t = maintenance
