@@ -41,7 +41,7 @@ def ink_service(service=None):
         service.state = {}
     if not hasattr(service, 'computers'):
         service.computers = SimpleNamespace(rows=lambda: [
-            {'id': 'remote'}, {'id': 'fixture', 'reachLocal': True}])
+            {'id': 'remote', 'reachLocal': False}, {'id': 'fixture', 'reachLocal': True}])
     service.queues, service.queue_clients, service.queue_sessions = set(), {}, {}
     service.ink_overlay = InkOverlayManager(service)
     return service
@@ -59,6 +59,10 @@ def events(queue):
         event = queue.get_nowait()
         result.append(event)
     return result
+
+
+def lease(active, generation):
+    return {'type': 'ink.lease', 'active': active, 'generation': generation}
 
 
 async def upsert(manager, **patch):
@@ -201,7 +205,7 @@ async def test_window_registry_invalid_ids(ids):
 async def test_broadcast_is_dedicated_nonblocking_session_scoped_and_self_healing():
     service = ink_service()
     own = subscribe(service)
-    other = subscribe(service, 'other')
+    other = subscribe(service, 'other', session='chat-b')
     fixed = subscribe(service, 'other', session='chat-a')
     ordinary = asyncio.Queue(maxsize=1)
     ordinary.put_nowait({'revision': 1})
@@ -212,7 +216,7 @@ async def test_broadcast_is_dedicated_nonblocking_session_scoped_and_self_healin
     assert fixed.get_nowait() == {'resync': True} and other.empty()
     assert ordinary.get_nowait() == {'revision': 1}
     replay = service.ink_overlay.reconciliation(own)
-    assert replay[0] == {'type': 'ink.lease', 'active': False}
+    assert replay[0] == lease(False, 0)
     assert replay[1] == {'type': 'ink.clear'}
     assert len([event for event in replay if event['type'] == 'ink.upsert']) == 65
     assert replay[-1] == {'type': 'ink.status', 'status': None}
@@ -224,16 +228,16 @@ def test_control_leases_reference_count_and_stale_releases():
     manager.acquire_control_lease('fixture', 'one')
     manager.acquire_control_lease('fixture', 'two')
     manager.acquire_control_lease('fixture', 'one')
-    assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+    assert events(queue) == [lease(True, 1)]
     manager.release_control_lease('fixture', 'one')
     assert queue.empty() and manager.project('chat-a')['controlLeaseActive']
     manager.release_control_lease('fixture', 'two')
-    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(False, 2)]
     manager.acquire_control_lease('fixture', 'new')
     manager.release_control_lease('fixture', 'two')
     assert manager.project('chat-a')['controlLeaseActive']
     manager.release_control_lease('fixture', 'new')
-    assert events(queue) == [{'type': 'ink.lease', 'active': True}, {'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(True, 3), lease(False, 4)]
 
 
 @pytest.fixture
@@ -296,6 +300,11 @@ async def test_overlay_exclusion_capability_gated_and_merges_batch_without_mutat
 ])
 async def test_host_control_lease_wraps_only_mutating_calls(wired, monkeypatch, method, mutating):
     queue = subscribe(wired)
+    async def consumer():
+        frame = await queue.get()
+        wired.ink_overlay.acknowledge_lease({'generation': frame['generation']})
+        return frame
+    consumer_task = asyncio.create_task(consumer()) if mutating else None
     async def tool(identity, name, args, **kwargs):
         assert wired.ink_overlay.project('chat-a')['controlLeaseActive'] is mutating
         return {'structuredContent': {}}
@@ -304,13 +313,18 @@ async def test_host_control_lease_wraps_only_mutating_calls(wired, monkeypatch, 
     await wired.computers.dispatch('computers.call', {'sessionId': 'chat-a', 'name': name,
         'arguments': {'method': method}}, 'agent', 'chat-a')
     assert not wired.ink_overlay.project('chat-a')['controlLeaseActive']
-    assert events(queue) == ([{'type': 'ink.lease', 'active': True}, {'type': 'ink.lease', 'active': False}]
-                             if mutating else [])
+    assert ([await consumer_task] if consumer_task else []) + events(queue) == (
+        [lease(True, 1), lease(False, 2)] if mutating else [])
 
 
 @pytest.mark.parametrize('step,mutating', [('desktop.observe', False), ('desktop.action', True)])
 async def test_batch_lease_is_derived_from_steps(wired, monkeypatch, step, mutating):
     queue = subscribe(wired)
+    async def consumer():
+        frame = await queue.get()
+        wired.ink_overlay.acknowledge_lease({'generation': frame['generation']})
+        return frame
+    consumer_task = asyncio.create_task(consumer()) if mutating else None
     async def tool(identity, name, args, **kwargs):
         assert wired.ink_overlay.project('chat-a')['controlLeaseActive'] is mutating
         return {'structuredContent': {}}
@@ -318,8 +332,8 @@ async def test_batch_lease_is_derived_from_steps(wired, monkeypatch, step, mutat
     await wired.computers.dispatch('computers.call', {'sessionId': 'chat-a', 'name': CALL,
         'arguments': {'method': 'operations.batch', 'params': {'steps': [
             {'method': 'desktop.displays'}, {'method': step}]}}}, 'agent', 'chat-a')
-    assert events(queue) == ([{'type': 'ink.lease', 'active': True}, {'type': 'ink.lease', 'active': False}]
-                             if mutating else [])
+    assert ([await consumer_task] if consumer_task else []) + events(queue) == (
+        [lease(True, 1), lease(False, 2)] if mutating else [])
 
 
 async def test_interrupt_retains_lease_until_all_inflight_calls_terminate(wired, monkeypatch):
@@ -338,11 +352,14 @@ async def test_interrupt_retains_lease_until_all_inflight_calls_terminate(wired,
     args = {'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'desktop.action'}}
     tasks = [asyncio.create_task(manager.dispatch('computers.call', args, 'agent', 'chat-a')) for _ in range(2)]
     try:
+        frame = await asyncio.wait_for(queue.get(), 1)
+        assert frame == lease(True, 1)
+        wired.ink_overlay.acknowledge_lease({'generation': frame['generation']})
         async with asyncio.timeout(5):
             await entered.get()
             await entered.get()
         assert len(wired.ink_overlay.lease_holders['fixture']) == 2
-        assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+        assert events(queue) == []
         await manager.interrupt('chat-a')
         assert interrupting.is_set()
         assert events(queue) == []
@@ -351,7 +368,7 @@ async def test_interrupt_retains_lease_until_all_inflight_calls_terminate(wired,
         finish.set()
         await asyncio.gather(*tasks)
     assert not wired.ink_overlay.project('chat-a')['controlLeaseActive']
-    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(False, 2)]
 
 
 async def test_lease_release_on_failure_and_cancellation(wired, monkeypatch):
@@ -507,6 +524,8 @@ async def test_local_window_exclusion_never_leaks_to_remote_reach(wired, monkeyp
     assert manager._inject_overlay_exclusions('fixture', CALL, args) == args
     monkeypatch.setattr(manager.manager, '_server', lambda identity: {'reachLocal': True})
     assert manager._inject_overlay_exclusions('fixture', CALL, args)['params']['exclude_window_ids'] == [10]
+    monkeypatch.setattr(manager.manager, '_server', lambda identity: {})
+    assert manager._inject_overlay_exclusions('fixture', CALL, args)['params']['exclude_window_ids'] == [10]
 
 
 @pytest.mark.parametrize('arguments', [
@@ -552,14 +571,14 @@ def test_device_leases_broadcast_across_sessions_and_release_only_own_holders():
     manager.acquire_control_lease('fixture', 'background-chat')
     manager.acquire_control_lease('fixture', 'other-background-chat')
     for queue in (first, second):
-        assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+        assert events(queue) == [lease(True, 1)]
     manager.release_control_lease('fixture', 'background-chat')
     manager.release_control_lease('fixture', 'not-the-holder')
     assert manager.project('chat-b')['controlLeaseActive']
     assert first.empty() and second.empty()
     manager.release_control_lease('fixture', 'other-background-chat')
     for queue in (first, second):
-        assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+        assert events(queue) == [lease(False, 2)]
     assert manager.sessions == {} and manager.lease_holders == {}
 
 
@@ -567,7 +586,7 @@ def test_device_scoped_leases_default_to_strictly_local_reach_and_reconcile_per_
     service = ink_service()
     service.computers.rows = lambda: [
         {'id': 'fixture', 'reachLocal': True}, {'id': 'second-local', 'reachLocal': True},
-        {'id': 'remote'}, {'id': 'local'}, {'id': 'truthy-not-local', 'reachLocal': 1}]
+        {'id': 'remote', 'reachLocal': False}, {'id': 'local', 'reachLocal': False}]
     manager = service.ink_overlay
     local = subscribe(service)
     with_device = service.clients.current.set('other')
@@ -576,47 +595,48 @@ def test_device_scoped_leases_default_to_strictly_local_reach_and_reconcile_per_
     remote = subscribe(service, 'other')
     manager.acquire_control_lease('remote', 'remote-holder')
     manager.acquire_control_lease('local', 'misleading-name')
-    manager.acquire_control_lease('truthy-not-local', 'misleading-flag')
     assert local.empty()
-    assert events(remote) == [{'type': 'ink.lease', 'active': True}]
-    assert manager.reconciliation(local)[0] == {'type': 'ink.lease', 'active': False}
-    assert manager.reconciliation(remote)[0] == {'type': 'ink.lease', 'active': True}
+    assert events(remote) == [lease(True, 1)]
+    assert manager.reconciliation(local)[0] == lease(False, 0)
+    assert manager.reconciliation(remote)[0] == lease(True, 1)
     manager.acquire_control_lease('fixture', 'local-holder')
-    assert events(local) == [{'type': 'ink.lease', 'active': True}]
+    assert events(local) == [lease(True, 3)]
     assert remote.empty()
     manager.acquire_control_lease('second-local', 'another-local-holder')
     manager.release_control_lease('fixture', 'local-holder')
     assert local.empty()
     manager.release_control_lease('second-local', 'another-local-holder')
-    assert events(local) == [{'type': 'ink.lease', 'active': False}]
+    assert events(local) == [lease(False, 6)]
     assert remote.empty()
     manager.release_control_lease('remote', 'remote-holder')
-    assert events(remote) == [{'type': 'ink.lease', 'active': False}]
+    assert events(remote) == [lease(False, 7)]
 
 
 def test_registering_empty_windows_still_binds_device_and_refreshes_effective_lease():
     service = ink_service()
     manager, queue = service.ink_overlay, subscribe(service)
     manager.acquire_control_lease('fixture', 'local-holder')
-    assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+    assert events(queue) == [lease(True, 1)]
     manager.register_windows({'deviceId': 'remote', 'windowIds': []})
-    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(False, 2)]
     manager.acquire_control_lease('remote', 'remote-holder')
-    assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+    assert events(queue) == [lease(True, 3)]
     manager.release_control_lease('fixture', 'local-holder')
     assert queue.empty()
     manager.disconnect_client('native')
-    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(False, 5)]
 
 
-async def test_control_lease_yields_to_subscriber_before_tool_dispatch(wired, monkeypatch):
+async def test_control_lease_waits_for_subscriber_ack_before_tool_dispatch(wired, monkeypatch):
     queue = subscribe(wired)
     flushed = []
     async def writer():
-        flushed.append(await queue.get())
+        frame = await queue.get()
+        flushed.append(frame)
+        wired.ink_overlay.acknowledge_lease({'generation': frame['generation']})
     writer_task = asyncio.create_task(writer())
     async def tool(*args, **kwargs):
-        assert flushed == [{'type': 'ink.lease', 'active': True}]
+        assert flushed == [lease(True, 1)]
         return {'structuredContent': {}}
     monkeypatch.setattr(wired.computers, 'tool', tool)
     try:
@@ -626,13 +646,182 @@ async def test_control_lease_yields_to_subscriber_before_tool_dispatch(wired, mo
     finally:
         writer_task.cancel()
         await asyncio.gather(writer_task, return_exceptions=True)
-    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert events(queue) == [lease(False, 2)]
+
+
+async def test_delayed_native_http_ack_gates_actual_computer_dispatch(wired, monkeypatch, aiohttp_client):
+    from aiohttp import web
+    from amplifier_web.ink_overlay import setup_routes
+
+    @web.middleware
+    async def client_context(request, handler):
+        token = wired.clients.current.set(request.headers.get('X-Amplifier-Client'))
+        try:
+            return await handler(request)
+        finally:
+            wired.clients.current.reset(token)
+
+    app = web.Application(middlewares=[client_context])
+    app['service'] = wired
+    streams = set()
+    setup_routes(app, streams)
+    client = await aiohttp_client(app)
+    headers = {'X-Amplifier-Client': 'native'}
+    # The synthetic configured MCP server has no reachLocal key, just like
+    # manually added local Reach servers. It must still bind local overlays.
+    assert 'reachLocal' not in wired.computers.manager._server('fixture')
+    response = await client.post('/api/ink/windows', headers=headers,
+                                json={'deviceId': 'local', 'windowIds': [55]})
+    assert response.status == 200
+    stream = await client.get('/api/ink/events', headers=headers)
+    assert [await read_ink_frame(stream) for _ in range(3)] == [
+        lease(False, 0), {'type': 'ink.clear'}, {'type': 'ink.status', 'status': None}]
+    dispatched, finish = asyncio.Event(), asyncio.Event()
+
+    async def tool(identity, name, arguments, **kwargs):
+        dispatched.set()
+        await finish.wait()
+        return {'structuredContent': {}}
+
+    monkeypatch.setattr(wired.computers, 'tool', tool)
+    args = {'sessionId': 'chat-a', 'name': CALL, 'arguments': {'method': 'desktop.action'}}
+    tasks = [asyncio.create_task(wired.computers.dispatch('computers.call', args, 'agent', 'chat-a'))]
+    try:
+        frame = await read_ink_frame(stream)
+        assert frame == lease(True, 1) and not dispatched.is_set()
+        # Receiving SSE is insufficient: even a previous generation's HTTP ACK
+        # must not dispatch input before the native app applies this generation.
+        stale = await client.post('/api/ink/lease-ack', headers=headers, json={'generation': 0})
+        assert stale.status == 200 and not dispatched.is_set()
+        await asyncio.sleep(.02)  # A deliberately delayed consumer, not a flush.
+        assert not dispatched.is_set()
+        ack = await client.post('/api/ink/lease-ack', headers=headers,
+                                json={'generation': frame['generation']})
+        assert ack.status == 200
+        await asyncio.wait_for(dispatched.wait(), 1)
+        # A concurrent call shares the acknowledged active lease: no second
+        # frame/ACK round trip is needed, nor a new generation.
+        dispatched.clear()
+        tasks.append(asyncio.create_task(wired.computers._dispatch(
+            'computers.call', args, 'agent', 'chat-a')))
+        await asyncio.wait_for(dispatched.wait(), .2)
+        assert wired.ink_overlay._lease_generation == 1
+    finally:
+        finish.set()
+        await asyncio.gather(*tasks)
+        stream.close()
+        for task in list(streams):
+            task.cancel()
+        await asyncio.gather(*list(streams), return_exceptions=True)
+    assert not wired.ink_overlay.lease_holders
+
+
+@pytest.mark.parametrize('attached', [False, True])
+async def test_no_matching_native_overlay_has_zero_scheduling_or_timer_overhead(wired, monkeypatch, attached):
+    manager = wired.ink_overlay
+    if attached:
+        monkeypatch.setattr(wired.computers, 'rows', lambda: [
+            {'id': 'fixture'}, {'id': 'remote', 'reachLocal': False}])
+        token = wired.clients.current.set('other')
+        manager.register_windows({'deviceId': 'remote', 'windowIds': []})
+        wired.clients.current.reset(token)
+        subscribe(wired, 'other')
+        wired.clients.records['web'] = {'kind': 'web'}
+        manager.subscribe('web')  # Non-native streams do not count.
+    forwarded = []
+    async def tool(*args, **kwargs):
+        forwarded.append(True)
+        return {'structuredContent': {}}
+    def timer(*args):
+        pytest.fail('No native overlay must not allocate an ACK timer')
+    monkeypatch.setattr(wired.computers, 'tool', tool)
+    monkeypatch.setattr(asyncio, 'timeout_at', timer)
+    operation = wired.computers._dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL,
+        'arguments': {'method': 'desktop.action'}}, 'agent', 'chat-a')
+    # Proves 0 event-loop turns of delay, rather than a flaky wall-clock bound.
+    with pytest.raises(StopIteration):
+        operation.send(None)
+    assert forwarded == [True]
+
+
+async def test_ack_wait_requires_every_matching_client_or_its_disconnect():
+    service = ink_service()
+    manager = service.ink_overlay
+    first, second = subscribe(service), subscribe(service, 'other')
+    generation = manager.acquire_control_lease('fixture', 'holder')
+    waiting = asyncio.create_task(manager.wait_for_lease_ack('fixture', generation, is_local=True))
+    try:
+        await asyncio.sleep(0)
+        manager.acknowledge_lease({'generation': generation})
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        # An unrelated device transition cannot force an ACK for a generation
+        # this overlay never received, nor reset an already-active lease.
+        manager.acquire_control_lease('remote', 'unrelated')
+        assert manager.acquire_control_lease('fixture', 'concurrent') == generation
+        manager.unsubscribe(second)
+        assert await asyncio.wait_for(waiting, .2)
+        assert manager._subscribers[first]['ack_generation'] == generation
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_expired_device_binding_never_reuses_a_previously_acknowledged_generation():
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    manager.acquire_control_lease('fixture', 'first')
+    assert events(queue) == [lease(True, 1)]
+    manager.register_windows({'deviceId': 'remote', 'windowIds': []})
+    assert events(queue) == [lease(False, 2)]
+    manager.acknowledge_lease({'generation': 2})
+    manager.overlay_windows['native'] = ('remote', [], 0)
+    # The original device is still held, but expiry changes the subscriber's
+    # effective state. Reusing generation 1 would accept the stale false ACK.
+    generation = manager.acquire_control_lease('fixture', 'second')
+    assert events(queue) == [lease(True, 3)]
+    assert not await manager.wait_for_lease_ack('fixture', generation, is_local=True, timeout=.01)
+    manager.acknowledge_lease({'generation': 3})
+    assert await manager.wait_for_lease_ack('fixture', generation, is_local=True, timeout=0)
+
+
+async def test_ack_timeout_refuses_input_and_releases_lease(wired, monkeypatch):
+    subscribe(wired)
+    async def tool(*args, **kwargs):
+        pytest.fail('Input must never be dispatched without an attached overlay ACK')
+    monkeypatch.setattr(wired.computers, 'tool', tool)
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(AppError) as denied:
+        await wired.computers._dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL,
+            'arguments': {'method': 'desktop.action'}}, 'agent', 'chat-a')
+    elapsed = asyncio.get_running_loop().time() - started
+    assert denied.value.code == 'ink_lease_ack_timeout'
+    assert .45 <= elapsed < 1.0
+    assert not wired.ink_overlay.lease_holders and not wired.computers.running
+
+
+@pytest.mark.parametrize('data', [
+    {}, None, [], {'generation': -1}, {'generation': True}, {'generation': 1.0},
+    {'generation': '1'}, {'generation': 2}, {'generation': 1, 'clientId': 'other'},
+])
+def test_lease_ack_validation_is_client_bound_and_never_accepts_future_generation(data):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    manager.acquire_control_lease('fixture', 'holder')
+    with pytest.raises(AppError):
+        manager.acknowledge_lease(data)
+    assert manager._subscribers[queue]['ack_generation'] == -1
 
 
 @pytest.mark.parametrize('action', ['ink.upsert', 'ink.status'])
 async def test_unscoped_subscribers_follow_active_ink_with_clean_switch_reconciliation(action):
     service = ink_service()
-    service.clients.records['native'].pop('selectedSessionId')
+    # Native attach can inherit an older client/host selection. Neither may
+    # prevent fresh ink from another conversation reaching the overlay.
+    service.clients.records['native']['selectedSessionId'] = 'old-chat'
+    service.state['selectedSessionId'] = 'older-host-chat'
     manager, queue = service.ink_overlay, subscribe(service)
     fixed = subscribe(service, 'native', session='chat-a')
     for sid in ('chat-a', 'chat-b'):
@@ -643,7 +832,7 @@ async def test_unscoped_subscribers_follow_active_ink_with_clean_switch_reconcil
         assert manager.last_active_session_id == sid
         assert events(queue) == [{'resync': True}]
         replay = manager.reconciliation(queue)
-        assert replay[:2] == [{'type': 'ink.lease', 'active': False}, {'type': 'ink.clear'}]
+        assert replay[:2] == [lease(False, 0), {'type': 'ink.clear'}]
         assert (replay[2]['item']['id'] if action == 'ink.upsert' else replay[2]['status']['text']) == sid
     assert [event['type'] for event in events(fixed)] == [action]
     await upsert(manager, sessionId='chat-b', id='live')
@@ -655,17 +844,19 @@ async def test_unscoped_subscribers_follow_active_ink_with_clean_switch_reconcil
     assert fixed.empty()
 
 
-def test_subscriber_session_resolution_prefers_explicit_client_host_then_active_ink():
+def test_subscriber_session_resolution_prefers_explicit_active_ink_client_then_host():
     service = ink_service()
     manager = service.ink_overlay
     manager.last_active_session_id = 'ink-active'
     service.state['selectedSessionId'] = 'host-selected'
     queue = subscribe(service)
+    assert manager._session_for(manager._subscribers[queue]) == 'ink-active'
+    manager.last_active_session_id = None
     assert manager._session_for(manager._subscribers[queue]) == 'chat-a'
     service.clients.records['native'].pop('selectedSessionId')
     assert manager._session_for(manager._subscribers[queue]) == 'host-selected'
     service.state.pop('selectedSessionId')
-    assert manager._session_for(manager._subscribers[queue]) == 'ink-active'
+    assert manager._session_for(manager._subscribers[queue]) is None
     fixed = subscribe(service, session='explicit')
     assert manager._session_for(manager._subscribers[fixed]) == 'explicit'
 
@@ -848,6 +1039,7 @@ async def read_ink_frame(stream):
 
 async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp_client, tmp_path):
     import secrets
+    import uuid
     from aiohttp import web
     from amplifier_web.device_pairing import challenge
     from amplifier_web.server import create_app
@@ -874,8 +1066,10 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
     service = app['service']
     assert service.clients.records['paired-native']['deviceOwner'] == credential['deviceID']
     assert not service.clients.records['paired-native'].get('selectedSessionId')
-    # No client or host selection: ink in the active conversation must reach it.
-    service.state['selectedSessionId'] = None
+    # An inherited selection must not shadow ink in another conversation.
+    await service.dispatch('session.create', {})
+    old_sid = service.state['selectedSessionId']
+    service.clients.records['paired-native']['selectedSessionId'] = old_sid
     response = await client.post('/api/ink/windows', headers=headers,
         json={'deviceId': 'local', 'windowIds': [55]})
     assert response.status == 200
@@ -883,15 +1077,19 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
     try:
         assert stream.status == 200
         assert [await read_ink_frame(stream) for _ in range(3)] == [
-            {'type': 'ink.lease', 'active': False}, {'type': 'ink.clear'},
+            lease(False, 0), {'type': 'ink.clear'},
             {'type': 'ink.status', 'status': None}]
-        await service.dispatch('session.create', {'select': False})
-        sid = service.state['sessions'][-1]['id']
+        response = await client.post('/api/ink/lease-ack', headers=headers, json={'generation': 0})
+        assert response.status == 200 and (await response.json())['acknowledged']
+        assert all(row['ack_generation'] == 0 for row in service.ink_overlay._subscribers.values())
+        sid = str(uuid.uuid4())
+        await service.dispatch('session.create', {'id': sid, 'select': False})
         await upsert(service.ink_overlay, sessionId=sid)
         replay = [await read_ink_frame(stream) for _ in range(4)]
         assert [frame['type'] for frame in replay] == ['ink.lease', 'ink.clear', 'ink.upsert', 'ink.status']
         assert replay[2]['item']['id'] == 'answer'
-        for address in ('::1', 'localhost'):
+        assert sid != old_sid
+        for address in ('::1', 'localhost', '::ffff:127.0.0.1', '127.0.0.2'):
             peer = address
             response = await client.post('/api/ink/windows', headers=headers,
                 json={'deviceId': 'local', 'windowIds': [55]})
@@ -904,12 +1102,17 @@ async def test_paired_native_ink_auth_loopback_and_remote_device_binding(aiohttp
         service.computers.rows = lambda: [{'id': 'remote'}]
         response = await client.post('/api/ink/windows', headers=headers,
             json={'deviceId': 'remote', 'windowIds': [99]})
-        assert response.status == 200
-        assert service.ink_overlay.overlay_windows['paired-native'][:2] == ('remote', [99])
+        assert response.status == 403
+        peer = '::ffff:127.0.0.1'
+        response = await client.post('/api/ink/windows', headers=headers,
+            json={'deviceId': 'remote', 'windowIds': [99]})
+        assert response.status == 403
+        assert service.ink_overlay.overlay_windows['paired-native'][:2] == ('local', [55])
         service.clients.attach('foreign', kind='native', device='different-owner')
         service.clients.attach('not-native', kind='web', device=credential['deviceID'])
         for identity in ('foreign', 'not-native', 'missing'):
-            for method, path in (('GET', '/api/ink/events'), ('POST', '/api/ink/windows')):
+            for method, path in (('GET', '/api/ink/events'), ('POST', '/api/ink/windows'),
+                                 ('POST', '/api/ink/lease-ack')):
                 refused = await client.request(method, path,
                     headers={**headers, 'X-Amplifier-Client': identity},
                     json={'deviceId': 'remote', 'windowIds': [123]})
@@ -944,9 +1147,10 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
         other_sid = service.state['selectedSessionId']
         await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
         await service.dispatch('session.select', {'id': sid})
+        await upsert(service.ink_overlay, sessionId=sid)
     headers = {'X-Amplifier-Client': identity}
-    for path in ('/api/ink/windows', '/api/ink/events'):
-        response = await client.request('POST' if path.endswith('windows') else 'GET', path,
+    for path in ('/api/ink/windows', '/api/ink/events', '/api/ink/lease-ack'):
+        response = await client.request('GET' if path.endswith('events') else 'POST', path,
             headers={'Authorization': 'Bearer invalid'}, json={})
         assert response.status == 401
     response = await client.get('/api/ink/events')
@@ -971,15 +1175,16 @@ async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disco
         assert (await read_ink_frame(fixed))['item']['id'] == 'live'
         with service.clients.bind(identity):
             await service.dispatch('session.select', {'id': other_sid})
+        await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
         frames = [await read_ink_frame(stream) for _ in range(4)]
-        assert frames[0] == {'type': 'ink.lease', 'active': False}
+        assert frames[0] == lease(False, 0)
         assert frames[1] == {'type': 'ink.clear'}
         assert frames[2]['item']['id'] == 'other-chat'
         assert frames[3] == {'type': 'ink.status', 'status': None}
         service.ink_overlay.acquire_control_lease('fixture', 'background-chat')
-        assert await read_ink_frame(stream) == {'type': 'ink.lease', 'active': True}
+        assert await read_ink_frame(stream) == lease(True, 1)
         # The fixed-session stream did not switch, but still receives device leases.
-        assert await read_ink_frame(fixed) == {'type': 'ink.lease', 'active': True}
+        assert await read_ink_frame(fixed) == lease(True, 1)
         stream.close()
         for _ in range(5):
             await upsert(service.ink_overlay, sessionId=other_sid)
@@ -1039,6 +1244,7 @@ async def test_ordinary_web_stream_never_sees_ink_during_mutating_call(authentic
         await finish.wait()
         return {'structuredContent': {}}
     monkeypatch.setattr(service.computers, 'selected', lambda *args: 'fixture')
+    monkeypatch.setattr(service.smart_tools, '_server', lambda identity: {})
     monkeypatch.setattr(service.computers, 'tool', tool)
     task = None
     try:

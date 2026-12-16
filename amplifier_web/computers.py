@@ -925,7 +925,7 @@ class Computers:
         if not (isinstance(features, list) and 'overlay-exclusion' in features
                 or isinstance(native, dict) and native.get('overlay_exclusion') is True):
             return arguments
-        is_local = bool(self.manager._server(identity).get('reachLocal'))
+        is_local = self.manager._server(identity).get('reachLocal') is not False
         ids = ink.overlay_window_ids(identity, is_local=is_local)
         if not ids:
             return arguments
@@ -1143,10 +1143,12 @@ class Computers:
                         acquired = True
                     current()
                     if lease_holder:
-                        ink.acquire_control_lease(identity, lease_holder)
-                        # Let local SSE writers flush the click-through lease
-                        # before dispatching input to Reach.
-                        await asyncio.sleep(0)
+                        generation = ink.acquire_control_lease(identity, lease_holder)
+                        if not await ink.wait_for_lease_ack(identity, generation,
+                                is_local=self.manager._server(identity).get('reachLocal') is not False):
+                            raise AppError('The native overlay did not confirm click-through. No computer input was dispatched.',
+                                           409, code='ink_lease_ack_timeout')
+                        current()
                     result = await self.tool(identity, name, arguments, guard=current)
                     result = self._tokenize_work_result(sid, identity, epoch, selection_epoch, result)
                     observed_result = payload(result) if not result.get('isError') else {}

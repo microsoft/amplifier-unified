@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
+import ipaddress
 import json
 import math
 import time
@@ -87,6 +88,9 @@ class InkOverlayManager:
         self.sessions = {}
         self.overlay_windows: dict[str, tuple[str, list[int], float]] = {}
         self.lease_holders: dict[str, set[str]] = {}
+        self._lease_generation: int = 0
+        self._device_lease_generations: dict[str, int] = {}
+        self._lease_ack_changed = asyncio.Event()
         self._subscribers: dict[asyncio.Queue, dict] = {}
         self.last_active_session_id: str | None = None
 
@@ -104,6 +108,7 @@ class InkOverlayManager:
     def disconnect_client(self, client_id):
         self.overlay_windows.pop(client_id, None)
         self._broadcast_leases()
+        self._lease_ack_changed.set()
 
     def disconnect_if_idle(self, client_id):
         if not any(row['client_id'] == client_id for row in self._subscribers.values()):
@@ -129,6 +134,7 @@ class InkOverlayManager:
         # An empty window list still registers the overlay's device binding.
         self.overlay_windows[current] = (device, ids, time.monotonic() + 120.0)
         self._broadcast_leases()
+        self._lease_ack_changed.set()
         return {'overlayWindowIDs': ids}
 
     def _device_for(self, client_id):
@@ -140,19 +146,38 @@ class InkOverlayManager:
         # connection that happens to have that name.
         if device_id == 'local':
             return any(self.lease_holders.get(row['id']) for row in self.service.computers.rows()
-                       if row.get('reachLocal') is True)
+                       if row.get('reachLocal') is not False)
         return bool(self.lease_holders.get(device_id))
 
-    def _broadcast_leases(self):
-        for queue, subscriber in self._subscribers.items():
-            active = self._lease_active(self._device_for(subscriber['client_id']))
-            if active != subscriber['lease_active']:
-                subscriber['lease_active'] = active
-                self._enqueue(queue, {'type': 'ink.lease', 'active': active})
+    @staticmethod
+    def _lease_event(subscriber):
+        return {'type': 'ink.lease', 'active': subscriber['lease_active'],
+                'generation': subscriber['lease_generation']}
+
+    def _broadcast_leases(self, *, generation=None):
+        changed = []
+        for queue, row in self._subscribers.items():
+            active = self._lease_active(self._device_for(row['client_id']))
+            if active != row['lease_active']:
+                changed.append((queue, row, active))
+        if changed and (generation is None or generation <= max(
+                row['lease_generation'] for _, row, _ in changed)):
+            self._lease_generation += 1
+            generation = self._lease_generation
+        for queue, subscriber, active in changed:
+            subscriber.update(lease_active=active, lease_generation=generation)
+            self._enqueue(queue, self._lease_event(subscriber))
+        if changed:
+            self._lease_ack_changed.set()
 
     def acquire_control_lease(self, device_id, holder_id):
-        self.lease_holders.setdefault(device_id, set()).add(holder_id)
-        self._broadcast_leases()
+        holders = self.lease_holders.setdefault(device_id, set())
+        if not holders:
+            self._lease_generation += 1
+            self._device_lease_generations[device_id] = self._lease_generation
+        holders.add(holder_id)
+        self._broadcast_leases(generation=self._device_lease_generations[device_id])
+        return self._device_lease_generations[device_id]
 
     def release_control_lease(self, device_id, holder_id):
         holders = self.lease_holders.get(device_id)
@@ -160,25 +185,74 @@ class InkOverlayManager:
             holders.discard(holder_id)
             if not holders:
                 self.lease_holders.pop(device_id, None)
-        self._broadcast_leases()
+                self._device_lease_generations.pop(device_id, None)
+                self._lease_generation += 1
+        self._broadcast_leases(generation=self._lease_generation)
+
+    def acknowledge_lease(self, data):
+        client_id = self.service.clients.current.get()
+        subscribers = [row for row in self._subscribers.values() if row['client_id'] == client_id]
+        if not subscribers:
+            raise AppError('Open the native ink stream before acknowledging its lease.', 409)
+        generation = data.get('generation') if isinstance(data, dict) else None
+        if (type(generation) is not int or generation < 0 or set(data) != {'generation'}
+                or generation > max(row['lease_generation'] for row in subscribers)):
+            raise AppError('Supply an integer generation received on this native ink stream.')
+        for row in subscribers:
+            row['ack_generation'] = max(row['ack_generation'], generation)
+        self._lease_ack_changed.set()
+        return {'acknowledged': True, 'generation': generation}
+
+    async def wait_for_lease_ack(self, device_id, generation, *, is_local=False, timeout=0.5) -> bool:
+        deadline = None
+        while True:
+            self._lease_ack_changed.clear()
+            pending = False
+            for queue, row in self._subscribers.items():
+                if self.service.clients.records.get(row['client_id'], {}).get('kind') != 'native':
+                    continue
+                device = self._device_for(row['client_id'])
+                if not (is_local if device == 'local' else device == device_id):
+                    continue
+                # Two local Reach connections can share an already-active
+                # overlay. Send the newer transition before requiring its ACK.
+                if row['lease_generation'] < generation:
+                    row['lease_generation'] = generation
+                    self._enqueue(queue, self._lease_event(row))
+                if row['ack_generation'] < row['lease_generation']:
+                    pending = True
+            if not pending:
+                # No scheduling or timer allocation without attached overlays,
+                # or when the current state is already acknowledged.
+                return True
+            if deadline is None:
+                deadline = asyncio.get_running_loop().time() + timeout
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._lease_ack_changed.wait()
+            except TimeoutError:
+                return False
 
     def _session_for(self, subscriber):
-        return subscriber['session_id'] or self.service.clients.records.get(
+        return subscriber['session_id'] or self.last_active_session_id or self.service.clients.records.get(
             subscriber['client_id'], {}).get('selectedSessionId') or self.service.state.get(
-                'selectedSessionId') or self.last_active_session_id
+                'selectedSessionId')
 
     def subscribe(self, client_id, session_id=None):
         queue = asyncio.Queue(maxsize=64)
         subscriber = {'client_id': client_id, 'session_id': session_id}
         subscriber['resolved_session_id'] = self._session_for(subscriber)
         subscriber['lease_active'] = self._lease_active(self._device_for(client_id))
+        subscriber.update(lease_generation=self._lease_generation, ack_generation=-1)
         self._subscribers[queue] = subscriber
+        self._lease_ack_changed.set()
         return queue
 
     def unsubscribe(self, queue):
         subscriber = self._subscribers.pop(queue, None)
         if subscriber:
             self.disconnect_if_idle(subscriber['client_id'])
+            self._lease_ack_changed.set()
 
     @staticmethod
     def _resync(queue):
@@ -197,12 +271,13 @@ class InkOverlayManager:
                     self._resync(queue)
 
     def reconciliation(self, queue):
+        self._broadcast_leases()
         subscriber = self._subscribers[queue]
         subscriber['resolved_session_id'] = self._session_for(subscriber)
         state = self.project(subscriber['resolved_session_id'],
                              device_id=self._device_for(subscriber['client_id']))
         subscriber['lease_active'] = state['controlLeaseActive']
-        return [{'type': 'ink.lease', 'active': state['controlLeaseActive']},
+        return [self._lease_event(subscriber),
                 {'type': 'ink.clear'},
                 *({'type': 'ink.upsert', 'item': item} for item in state['items']),
                 {'type': 'ink.status', 'status': state['status']}]
@@ -310,10 +385,21 @@ def setup_routes(app, streams):
         # bind this request; a body cannot impersonate a different client.
         require_native(request, service.clients.current.get())
         data = await request.json()
-        if isinstance(data, dict) and data.get('deviceId') == 'local' and request.remote not in {
-                '127.0.0.1', '::1', 'localhost'}:
+        try:
+            addr = ipaddress.ip_address(request.remote)
+            loopback = (getattr(addr, 'ipv4_mapped', None) or addr).is_loopback
+        except ValueError:
+            loopback = request.remote == 'localhost'
+        if request.get('companion_device') and (not loopback or not isinstance(data, dict)
+                                               or data.get('deviceId') != 'local'):
+            raise AppError('Paired native overlays must register deviceId "local" from loopback.', 403)
+        if isinstance(data, dict) and data.get('deviceId') == 'local' and not loopback:
             raise AppError('Remote native clients must supply an explicit computer deviceId.', 403)
         return web.json_response(manager.register_windows(data))
+
+    async def lease_ack(request):
+        require_client(request)
+        return web.json_response(manager.acknowledge_lease(await request.json()))
 
     async def events(request):
         client_id = require_client(request)
@@ -352,4 +438,5 @@ def setup_routes(app, streams):
         return response
 
     app.router.add_post('/api/ink/windows', windows)
+    app.router.add_post('/api/ink/lease-ack', lease_ack)
     app.router.add_get('/api/ink/events', events)
