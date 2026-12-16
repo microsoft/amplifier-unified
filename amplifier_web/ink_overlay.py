@@ -244,8 +244,9 @@ class InkOverlayManager:
                 return False
 
     def _session_for(self, subscriber):
+        host_state = getattr(self.service, '_state', self.service.state)
         return subscriber['session_id'] or self.last_active_session_id or self.service.clients.records.get(
-            subscriber['client_id'], {}).get('selectedSessionId') or self.service.state.get(
+            subscriber['client_id'], {}).get('selectedSessionId') or host_state.get(
                 'selectedSessionId')
 
     def subscribe(self, client_id, session_id=None):
@@ -432,11 +433,25 @@ def setup_routes(app, streams):
             await response.prepare(request)
             for payload in manager.reconciliation(queue):
                 await write(payload)
+            idle_seconds = 0
             while True:
+                transport = getattr(request, 'transport', None)
+                if transport is not None and transport.is_closing():
+                    break
+                wait_seconds = 1.0 if transport is not None else 20
                 try:
-                    payload = await asyncio.wait_for(queue.get(), 20)
+                    payload = await asyncio.wait_for(queue.get(), wait_seconds)
+                    idle_seconds = 0
                 except TimeoutError:
-                    await response.write(b': heartbeat\n\n')
+                    if transport is None:
+                        await response.write(b': heartbeat\n\n')
+                        continue
+                    idle_seconds += 1
+                    if transport.is_closing():
+                        break
+                    if idle_seconds >= 20:
+                        await response.write(b': heartbeat\n\n')
+                        idle_seconds = 0
                     continue
                 for event in manager.reconciliation(queue) if payload.get('resync') else [payload]:
                     await write(event)

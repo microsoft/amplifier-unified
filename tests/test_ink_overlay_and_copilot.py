@@ -1299,3 +1299,30 @@ async def test_ordinary_web_stream_never_sees_ink_during_mutating_call(authentic
             await stream.close()
         else:
             stream.close()
+
+
+def test_reconcile_client_uses_canonical_host_selection_without_resync_loop():
+    class ClientOverlayService(SimpleNamespace):
+        @property
+        def state(self):
+            current = self.clients.current.get()
+            selected = self.clients.records.get(current, {}).get('selectedSessionId') if current else self._state.get('selectedSessionId')
+            return {**self._state, 'selectedSessionId': selected}
+
+    base = ink_service()
+    clients = base.clients
+    clients.records['native']['selectedSessionId'] = None
+    service = ClientOverlayService(
+        _state={'revision': 1, 'sessions': [{'id': 'chat-a'}], 'selectedSessionId': 'chat-a'},
+        clients=clients,
+        computers=base.computers,
+        _session=base._session,
+    )
+    manager = InkOverlayManager(service)
+    queue = manager.subscribe('native')
+    assert manager._subscribers[queue]['resolved_session_id'] == 'chat-a'
+    # Binding the native client during POST /api/ink/lease-ack must never oscillate
+    # resolved_session_id back to None and trigger a resync storm.
+    manager.reconcile_client('native')
+    assert queue.empty()
+    assert manager._subscribers[queue]['resolved_session_id'] == 'chat-a'
