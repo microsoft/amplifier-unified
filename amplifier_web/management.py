@@ -302,11 +302,12 @@ class Management:
                 scopes.add((workspace, False))
                 continue
             paths = settings_paths(workspace, shared_home=self.settings.shared_home)
+            from .host.config import disabled_providers
             for scope in ('project', 'local'):
                 values = read_yaml(paths[scope]) if scope in paths else {}
                 if ((values.get('config') or {}).get('providers')
-                        or (values.get('configurator') or {}).get('disabled', {}).get('providers')
-                        or any(str(key).startswith('provider-') for key in values.get('module_sources', {}))):
+                        or disabled_providers(values)
+                        or any(str(key).startswith('provider-') for key in (values.get('module_sources') or {}))):
                     scopes.add((workspace, False))
                     break
         for stale in self.catalog_rosters.keys() - scopes:

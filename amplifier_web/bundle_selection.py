@@ -43,12 +43,14 @@ def defaults(home, workspace, app_bundle=None, *, global_only=False):
     from .shared_settings import read_yaml, settings_paths
     paths = settings_paths(workspace, global_only=global_only)
     settings = {key: read_yaml(path) for key, path in paths.items()}
-    values = {key: value.get('bundle', {}).get('active') for key, value in settings.items()}
+    values = {key: (value.get('bundle') or {}).get('active') if isinstance(value.get('bundle'), dict) else None
+              for key, value in settings.items()}
     workspace_bundle = values.get('local') or values.get('project')
     release_intent = {}
     for value in settings.values():
-        if 'releaseDefault' in value.get('bundle', {}):
-            release_intent = {'bundle': {'releaseDefault': value['bundle']['releaseDefault']}}
+        bundle = value.get('bundle')
+        if isinstance(bundle, dict) and 'releaseDefault' in bundle:
+            release_intent = {'bundle': {'releaseDefault': bundle['releaseDefault']}}
     effective = workspace_bundle or app_bundle or values['global'] or fallback(release_intent)
     source = 'workspace' if workspace_bundle else 'app' if app_bundle else 'shared'
     return {'app': app_bundle or None, 'workspace': workspace_bundle or None,

@@ -449,14 +449,15 @@ def _apply_settings(bundle, config):
     # Settings keeps decision services out of the ordinary LLM list. Runtime
     # preparation still receives the same logical roster, in declaration order,
     # before DecisionAccounts projects its accounts onto exact-source hooks.
+    from .config import as_dict
     bundle.providers = merge(bundle.providers, getattr(config, "connections", config.providers))
-    bundle.providers.sort(key=lambda row: row.get("config", {}).get("priority", 100))
+    bundle.providers.sort(key=lambda row: as_dict(row.get("config")).get("priority", 100))
     for kind in ("tools", "hooks"):
-        values = merge(getattr(bundle, kind), settings.get("modules", {}).get(kind, []))
-        values = merge(values, settings.get("config", {}).get(kind, []))
+        values = merge(getattr(bundle, kind), as_dict(settings.get("modules")).get(kind) or [])
+        values = merge(values, as_dict(settings.get("config")).get(kind) or [])
         setattr(bundle, kind, values)
-    bundle.session = merge(bundle.session, settings.get("config", {}).get("session", {}))
-    routing = settings.get("routing", {})
+    bundle.session = merge(bundle.session, as_dict(as_dict(settings.get("config")).get("session")))
+    routing = as_dict(settings.get("routing"))
     if routing or any(row.get("module") == "hooks-routing" for row in bundle.hooks):
         from ..shared_settings import routing_dirs
         for hook in bundle.hooks:
@@ -466,8 +467,8 @@ def _apply_settings(bundle, config):
                     patch["default_matrix"] = routing["matrix"]
                 if routing.get("overrides"):
                     patch["overrides"] = routing["overrides"]
-                hook["config"] = merge(hook.get("config", {}), patch)
-    overrides = settings.get("overrides", {})
+                hook["config"] = merge(as_dict(hook.get("config")), patch)
+    overrides = as_dict(settings.get("overrides"))
     unavailable_image_providers = []
     for kind in ("providers", "tools", "hooks"):
         values = []
@@ -475,13 +476,13 @@ def _apply_settings(bundle, config):
             override_id = row.get("id") or row.get("instance_id")
             if kind == "providers" and not override_id:
                 override_id = row["module"].removeprefix("provider-")
-            override = merge(overrides.get(row.get("module"), {}), overrides.get(override_id, {}))
+            override = merge(as_dict(overrides.get(row.get("module"))), as_dict(overrides.get(override_id)))
             if provider_dropped(row, settings) if kind == "providers" else override.get("enabled") is False:
                 if kind == "providers":
                     # Removing a connection must not erase its old image intent
                     # and silently authorize another account through routing.
                     # Keep only the migration's image fields, never credentials.
-                    effective_config = merge(row.get("config", {}), override.get("config", {}))
+                    effective_config = merge(as_dict(row.get("config")), as_dict(override.get("config")))
                     image = effective_config.get("image_generation")
                     if isinstance(image, dict) and image:
                         unavailable_image_providers.append({
@@ -685,11 +686,12 @@ def _apply_host_policy(bundle, config, *, execution_workspace=None):
             result.append(path)
         return result
 
+    from .config import as_dict
     # Settings support both legacy module lists and current config/overrides.
     # Resolve their precedence before sharing any writer's effective boundary.
-    configured = merge(settings.get("modules", {}).get("tools", []), settings.get("config", {}).get("tools", []))
+    configured = merge(as_dict(settings.get("modules")).get("tools") or [], as_dict(settings.get("config")).get("tools") or [])
     policies = {"tool-filesystem": {}}
-    overrides = settings.get("overrides", {})
+    overrides = as_dict(settings.get("overrides"))
     def discover(rows, children):
         for row in rows:
             if isinstance(row, dict) and row.get('module') == 'tool-filesystem':
@@ -701,11 +703,11 @@ def _apply_host_policy(bundle, config, *, execution_workspace=None):
     discover(bundle.tools, bundle.agents)
     for row in configured:
         if isinstance(row, dict) and row.get("module") == "tool-filesystem":
-            policies[row.get("id") or row.get("instance_id") or "tool-filesystem"] = row.get("config", {})
+            policies[row.get("id") or row.get("instance_id") or "tool-filesystem"] = as_dict(row.get("config"))
     for identity, values in policies.items():
-        values = merge(values, overrides.get("tool-filesystem", {}).get("config", {}))
+        values = merge(values, as_dict(as_dict(overrides.get("tool-filesystem")).get("config")))
         if identity != "tool-filesystem":
-            values = merge(values, overrides.get(identity, {}).get("config", {}))
+            values = merge(values, as_dict(as_dict(overrides.get(identity)).get("config")))
         policy = expand_environment({key: value for key, value in values.items() if key in policy_keys
                                      and not (key == "allowed_read_paths" and value is None)})
         # Match the CLI's _ensure_cwd_in_write_paths policy. Shared allowed
@@ -925,9 +927,11 @@ async def compose_configured_bundle(registry, loaded, config, *, execution_works
         from ..session_files import capture_dir, project_slug
         # App lists may contain saved defaults, but without explicit provenance
         # we cannot distinguish those from a deliberate selection. Stay strict.
+        from .config import as_dict
+        bundle_app = as_dict(config.settings.get("bundle")).get("app")
         explicit_routing = bool(routing_hooks(loaded.to_mount_plan())) or any(
             default_behavior_uri(uri) == ROUTING_BEHAVIOR_URI
-            for uri in config.settings.get("bundle", {}).get("app", []))
+            for uri in (bundle_app if isinstance(bundle_app, list) else ()))
         context_repository = 'git+https://github.com/microsoft/amplifier-bundle-context-intelligence'
         # The capture fallback must share an explicit root sibling's revision,
         # even when no capability default registers the root's sources. Seed
@@ -1603,7 +1607,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                                         copy.deepcopy(coordinator.config.get("agents", {})))
         with startup_timing.phase('manager.settings'):
             if not snapshot:
-                settings = config.settings.get("configurator") or {}
+                from .config import normalize_configurator
+                settings = normalize_configurator(config.settings)
                 if settings:
                     with hook_configuration(coordinator):
                         await configurator.apply_saved_settings(settings)

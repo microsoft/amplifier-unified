@@ -123,7 +123,9 @@ def verified_version(manager,output,expected,phase):
     return version.removeprefix('v')
 
 def version_tuple(value):
-    match=re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)',value or '')
+    if not isinstance(value, str):
+        return None
+    match=re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)',value)
     return tuple(map(int,match.groups())) if match else None
 
 

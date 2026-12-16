@@ -48,16 +48,19 @@ def migrate_settings(home, workspaces):
             if not target.exists():
                 current.update(copy.deepcopy({k: v for k, v in legacy.items() if k not in {'_migration', '_workspace', 'provider_order'}}))
                 order = {identity: i + 1 for i, identity in enumerate(legacy.get('provider_order', []))}
-                disabled = set(current.get('configurator', {}).get('disabled', {}).get('providers', []))
+                from .host.config import disabled_providers, set_disabled_providers
+                disabled = set(disabled_providers(current))
                 for row in current.get('config', {}).get('providers', []):
                     identity = row.get('id') or row.get('instance_id') or row.get('module', '').removeprefix('provider-')
                     if identity in order:
                         row.setdefault('config', {})['priority'] = order[identity]
-                    if row.pop('enabled', True) is False or current.get('overrides', {}).get(identity, {}).get('enabled') is False:
+                    overrides = current.get('overrides') if isinstance(current.get('overrides'), dict) else {}
+                    override = overrides.get(identity) if isinstance(overrides.get(identity), dict) else {}
+                    if row.pop('enabled', True) is False or override.get('enabled') is False:
                         disabled.add(identity)
-                    current.get('overrides', {}).get(identity, {}).pop('enabled', None)
+                    override.pop('enabled', None)
                 if disabled:
-                    current.setdefault('configurator', {}).setdefault('disabled', {})['providers'] = sorted(disabled)
+                    set_disabled_providers(current, disabled)
             else:
                 # Retain access to Unified-only named bundles without changing
                 # shared model choices, behavior composition or active bundle.

@@ -21,7 +21,14 @@ import yaml
 from filelock import FileLock
 from .preferences import SettingsStore
 from .shared_settings import atomic_write, routing_dirs, overlay
-from .host.config import credential_environment_source, expand_environment, load_config, write_private
+from .host.config import (
+    credential_environment_source,
+    disabled_providers,
+    expand_environment,
+    load_config,
+    set_disabled_providers,
+    write_private,
+)
 from .bundles import SECRET_KEYS, validate_uri
 
 _WINDOWS = os.name == 'nt'
@@ -366,7 +373,7 @@ class SetupManager:
             if account:configured=connected and (account['authMode']!='chatgpt_plan' or account['planEnabled'])
             rows.append({'credential':credential,'id':identity,'module':value['module'],'source':public_source(value.get('source')),'config':redact(raw),
                 'displayName': value.get('label') or value.get('name') or _SERVICE_NAMES.get(value['module'], value['module'].removeprefix('provider-')),
-                'authenticationRequired':needs_auth,'account':account,'accountConnected':connected,'credentialsConfigured':configured,'keySource':'environment' if (not refs and credential['available']) or any(isinstance(v,str) and v.startswith('${') for v in refs) else ('configuration' if refs else 'provider-managed'), 'enabled':value.get('enabled',True) and identity not in config.settings.get('configurator',{}).get('disabled',{}).get('providers',[])})
+                'authenticationRequired':needs_auth,'account':account,'accountConnected':connected,'credentialsConfigured':configured,'keySource':'environment' if (not refs and credential['available']) or any(isinstance(v,str) and v.startswith('${') for v in refs) else ('configuration' if refs else 'provider-managed'), 'enabled':value.get('enabled',True) and identity not in disabled_providers(config.settings)})
         return rows
 
     async def discover_catalog(self, workspace, *, refresh=False, instance=None, selected_only=False, cache_only=False):
@@ -666,8 +673,8 @@ class SetupManager:
         merged = {}
         for name in self._scopes_through(scope):
             merged = merge_settings(merged, self.store.read(workspace, name))
-        rows = sorted(logical_rows(merged), key=lambda row: row.get('config', {}).get('priority', 100))
-        disabled = set(merged.get('configurator', {}).get('disabled', {}).get('providers', []))
+        rows = sorted(logical_rows(merged), key=lambda row: (row.get('config') if isinstance(row.get('config'), dict) else {}).get('priority', 100))
+        disabled = set(disabled_providers(merged))
         return merged, rows, disabled
 
     def _copy_private_token_file(self, old_path, new_path, *, remove_source=False):
@@ -738,10 +745,13 @@ class SetupManager:
         from .decision_namespace import connections, key
         for name in reversed(broader):
             data = self.store.read(workspace, name)
-            override_label = data.get('overrides', {}).get(identity, {}).get('label')
+            overrides = data.get('overrides') if isinstance(data.get('overrides'), dict) else {}
+            entry = overrides.get(identity) if isinstance(overrides.get(identity), dict) else {}
+            override_label = entry.get('label')
             if isinstance(override_label, str):
                 return override_label or None
-            for row in data.get('config', {}).get('providers', []):
+            config_block = data.get('config') if isinstance(data.get('config'), dict) else {}
+            for row in (config_block.get('providers') or []):
                 if (row.get('id') or row.get('instance_id') or row['module'].removeprefix('provider-')) == identity:
                     if 'label' in row:
                         return row['label'] or None
@@ -765,7 +775,7 @@ class SetupManager:
         def signature(config):
             return fingerprint([config.connections,
                 [configuration_key(workspace,row['module'],row.get('config',{}),config.module_sources.get(row['module']) or row.get('source'),home=self.home) for row in config.connections],
-                config.settings.get('configurator',{}).get('disabled',{}).get('providers',[]), config.settings.get('image_generation')])
+                disabled_providers(config.settings), config.settings.get('image_generation')])
         before=signature(effective)
         scoped_settings, scoped_connections, scoped_disabled = self._scoped_effective_state(workspace, scope)
         def find_connection(rows_list, conn_id):
@@ -950,7 +960,9 @@ class SetupManager:
                         row['label']=''
                 elif existing:
                     source_id = previous_id if renaming else identity
-                    effective_label = scoped_settings.get('overrides', {}).get(source_id, {}).get('label')
+                    scoped_overrides = scoped_settings.get('overrides') if isinstance(scoped_settings.get('overrides'), dict) else {}
+                    scoped_entry = scoped_overrides.get(source_id) if isinstance(scoped_overrides.get(source_id), dict) else {}
+                    effective_label = scoped_entry.get('label')
                     if effective_label is None:
                         effective_label = existing.get('label') if 'label' in existing else existing.get('name')
                     if effective_label:
@@ -1020,7 +1032,7 @@ class SetupManager:
                     if scoped_accounts.get(identity_key, {}).get('provider') == identity_key:
                         del scoped_accounts[identity_key]
             from .decision_namespace import merge_settings
-            disabled=set(merge_settings(scoped_settings,settings).get('configurator',{}).get('disabled',{}).get('providers',[]))
+            disabled=set(disabled_providers(merge_settings(scoped_settings,settings)))
             if renaming:
                 prev_inherited = self._exists_in_broader_scope(workspace, scope, previous_id)
                 if dedicated:
@@ -1055,28 +1067,32 @@ class SetupManager:
                     disabled.add(previous_id)
                 else:
                     disabled.discard(previous_id)
-                settings.get('overrides', {}).get(previous_id, {}).pop('enabled', None)
+                overrides = settings.get('overrides') if isinstance(settings.get('overrides'), dict) else {}
+                prev_entry = overrides.get(previous_id)
+                if isinstance(prev_entry, dict):
+                    prev_entry.pop('enabled', None)
             if remove:
                 if inherited_remove:disabled.add(identity)
                 else:disabled.discard(identity)
             else:
                 disabled.discard(identity)
-            settings.setdefault('configurator',{}).setdefault('disabled',{})['providers']=sorted(disabled)
+            set_disabled_providers(settings, disabled)
             # Clear the older Unified-only flag when editing an existing entry.
-            override_entry = settings.get('overrides',{}).get(identity)
+            overrides = settings.get('overrides') if isinstance(settings.get('overrides'), dict) else {}
+            override_entry = overrides.get(identity)
             if isinstance(override_entry, dict):
                 override_entry.pop('enabled',None)
                 if remove or 'label' in row:
                     override_entry.pop('label',None)
                 if not override_entry:
-                    settings['overrides'].pop(identity,None)
+                    overrides.pop(identity,None)
             if renaming:
-                prev_override = settings.get('overrides',{}).get(previous_id)
+                prev_override = overrides.get(previous_id)
                 if isinstance(prev_override, dict):
                     prev_override.pop('enabled',None)
                     prev_override.pop('label',None)
                     if not prev_override:
-                        settings['overrides'].pop(previous_id,None)
+                        overrides.pop(previous_id,None)
         try:
             self.store.update(workspace,scope,mutate,migrate_decisions=True)
         except Exception:
@@ -1310,18 +1326,25 @@ class SetupManager:
                         row['label']=''
                     else:
                         row.pop('label',None)
-                    override=settings.get('overrides',{}).get(identity)
+                    overrides=settings.get('overrides') if isinstance(settings.get('overrides'),dict) else {}
+                    override=overrides.get(identity)
                     if isinstance(override,dict):
                         override.pop('label',None)
                         if not override:
-                            settings['overrides'].pop(identity,None)
+                            overrides.pop(identity,None)
                 else:
                     # Inherited connection: store the scoped display-name override
                     # under overrides instead of appending a credential-less stub
                     # row to config.providers (which would resurrect as a ghost if
                     # the owning broader scope removes the connection).
-                    overrides=settings.setdefault('overrides',{})
-                    override=overrides.setdefault(identity,{})
+                    overrides=settings.get('overrides')
+                    if not isinstance(overrides,dict):
+                        overrides={}
+                        settings['overrides']=overrides
+                    override=overrides.get(identity)
+                    if not isinstance(override,dict):
+                        override={}
+                        overrides[identity]=override
                     if label:
                         override['label']=label
                     elif broader_label:
@@ -1475,7 +1498,7 @@ class SetupManager:
                         account=account_status(config)
                         if not account['connected']:raise ValueError('No authenticated account was saved.')
                         current=next((p for p in self.config(workspace).providers if (p.get('id') or p.get('instance_id') or p['module'].removeprefix('provider-'))==identity),None)
-                        disabled=self.config(workspace).settings.get('configurator',{}).get('disabled',{}).get('providers',[])
+                        disabled=disabled_providers(self.config(workspace).settings)
                         if current!=original or identity in disabled:
                             row.update(status='failed',error='This connection changed during sign-in. Refresh its settings before trying again.')
                         else:

@@ -14,6 +14,7 @@ from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 from .configuration_authority import fingerprint
+from .host.config import as_dict
 from .shared_settings import SettingsReadCache, read_settings, settings_paths
 
 WRITE_KEYS = ('allowed_write_paths', 'denied_write_paths')
@@ -35,7 +36,7 @@ def _agents(agents):
 
 def _without_writes(settings):
     result = copy.deepcopy(settings)
-    values = result.get('overrides', {}).get('tool-filesystem', {}).get('config', {})
+    values = as_dict(as_dict(as_dict(result.get('overrides')).get('tool-filesystem')).get('config'))
     for key in WRITE_KEYS:
         values.pop(key, None)
     # Reset prunes empty ancestors; absent and empty containers mean the same.
@@ -52,13 +53,13 @@ def _without_write_defaults(settings):
     result = copy.deepcopy(settings)
     parents = [('overrides',), ('overrides', 'tool-filesystem'),
                ('overrides', 'tool-filesystem', 'config')]
-    values = result.get('overrides', {}).get('tool-filesystem', {}).get('config', {})
+    values = as_dict(as_dict(as_dict(result.get('overrides')).get('tool-filesystem')).get('config'))
     for key in WRITE_KEYS:
         values.pop(key, None)
     for path in reversed(parents):
         parent = result
         for key in path[:-1]:
-            parent = parent.get(key, {})
+            parent = as_dict(parent.get(key))
         if parent.get(path[-1]) == {}:
             parent.pop(path[-1])
     return result
@@ -85,13 +86,13 @@ class WritePolicySource:
         enabled, rather than guessing which config fields a module will consume.
         Providers, decision selection and unrelated tools are not composed here.
         """
-        selected = {key: {'tools': _rows(settings.get(key, {}).get('tools', []))}
+        selected = {key: {'tools': _rows(as_dict(settings.get(key)).get('tools') or [])}
                     for key in ('modules', 'config')}
         from .access_mode import walk_tools
         rows = [*walk_tools(self), *selected['modules']['tools'], *selected['config']['tools']]
         identities = {row.get('id') or row.get('instance_id') or row['module'] for row in rows}
         selected['overrides'] = {key: copy.deepcopy(value)
-            for key, value in settings.get('overrides', {}).items() if key in identities | MODULES}
+            for key, value in as_dict(settings.get('overrides')).items() if key in identities | MODULES}
         # Ordinary mounts also resolve sources.modules, with override sources
         # taking precedence (HostConfig.module_sources). Retain only effective
         # selections for declared writers, including children; snapshots use

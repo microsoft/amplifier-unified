@@ -450,11 +450,16 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                 detail = 'Application update installed and the restarted server is healthy.'
                 phase = 'restart-ack'
             application = state.get('application', {})
+            from .app_updates import version_tuple
+            latest_version = version_tuple(application.get('latest'))
+            running_version = version_tuple(identity['version'])
+            newer_offer = bool(latest_version and running_version and latest_version > running_version)
             # Settling the running release only completes the prerequisite of
             # a newer offer. Let the ordinary sequence check that offer again;
             # this acknowledgment cannot declare the newer release installed.
             recheck_application = (not selected and not successor
-                and application.get('status') == 'update' and application.get('waitingForSettlement')
+                and application.get('status') == 'update'
+                and (application.get('waitingForSettlement') or newer_offer)
                 and (target.get('updateIntent') or {}).get('scope') != 'app')
             if not selected:
                 application.pop('componentUpdates', None)
@@ -463,13 +468,15 @@ async def confirm_readiness(manager, health, expected=None, command_id=None, *, 
                     application.update(latest='v'+identity['version'], revision=identity['revision'],
                         releaseBehind=False, detail='The current published installation is verified.')
                 elif not recheck_application:
-                    from .app_updates import version_tuple
-                    latest = version_tuple(application.get('latest'))
-                    if latest and latest == version_tuple(identity['version']):
+                    if latest_version and latest_version == running_version:
                         # The row can still hold the sentence of the check that offered this
                         # replacement ("Newer application components are available; ..."). The
                         # owner's next check is of the components and takes this row as it is.
                         application['detail'] = 'The latest published application release is installed.'
+                    elif latest_version and running_version and latest_version < running_version:
+                        application['detail'] = 'This installation is newer than the latest published release. Updates follow published releases, not the main branch.'
+                    elif not latest_version:
+                        application['detail'] = 'The current published installation is verified.'
             state['items'] = [application if row.get('id') == 'application' else row for row in state.get('items', [])]
             state['available'] = sum(row.get('status') == 'update' for row in state['items'])
             state.update(phase='installed', pendingRestart=None, pendingReplacement=None, pendingApp=None, appAvailable=application.get('status')=='update',

@@ -58,26 +58,27 @@ def configuration_key(settings, *roots):
     # Match Config.registrations precedence. Re-declaring a built-in bundle,
     # or an added alias already shadowed by sources.bundles, changes no source.
     # Retain every other alias: lazy agents can resolve it after startup.
-    from .host.config import FOUNDATION_SOURCE, PRECONFIGURED_BUNDLES
+    from .host.config import FOUNDATION_SOURCE, PRECONFIGURED_BUNDLES, as_dict
     defaults = {"foundation": FOUNDATION_SOURCE, **PRECONFIGURED_BUNDLES}
-    bundle_sources = settings.get("sources", {}).get("bundles", {})
+    raw_sources = as_dict(settings.get("sources"))
+    bundle_sources = as_dict(raw_sources.get("bundles"))
     added = {
-        name: source for name, source in settings.get("bundle", {}).get("added", {}).items()
+        name: source for name, source in as_dict(as_dict(settings.get("bundle")).get("added")).items()
         if name not in bundle_sources and (name not in defaults or source != defaults[name])
     }
     # Removing the last source through Settings leaves an empty category.
     # Empty module/bundle maps declare no code and must reuse the same graph.
-    sources = {key: rows for key, rows in settings.get("sources", {}).items()
+    sources = {key: rows for key, rows in raw_sources.items()
                if not (key in {"modules", "bundles"} and rows == {})}
     value = {
         "sources": sources,
         "bundles": added,
         "behaviors": app_behaviors(settings),
         "routing": bool(settings.get("routing")),
-        "modules": declarations(settings.get("config", {})),
+        "modules": declarations(as_dict(settings.get("config"))),
         "overrides": {
             key: row.get("source")
-            for key, row in settings.get("overrides", {}).items()
+            for key, row in as_dict(settings.get("overrides")).items()
             if isinstance(row, dict) and row.get("source")
         },
     }

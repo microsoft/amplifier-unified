@@ -595,9 +595,10 @@ class RuntimeControls:
         # A full mount-plan edit supersedes previous live module toggles.
         if self.state_path().exists():
             controls = json.loads(self.state_path().read_text())
-            disabled = controls.get('configurator', {}).get('disabled', {})
-            for section in SECTIONS:
-                disabled.pop(section, None)
+            disabled = (controls.get('configurator') or {}).get('disabled')
+            if isinstance(disabled, dict):
+                for section in SECTIONS:
+                    disabled.pop(section, None)
             write_private(self.state_path(), json.dumps(controls))
 
     def prepare_patch_placement(self, payload):

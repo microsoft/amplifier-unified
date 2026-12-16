@@ -218,6 +218,54 @@ async def test_same_version_settlement_requires_exact_stable_installation(tmp_pa
         await service.close()
 
 
+@pytest.mark.parametrize('latest_value, expected_status, expected_next', [
+    ('v9999.0.0', 'update', 'application'),
+    (f'v{__version__}', 'current', 'included'),
+    ('v0.0.1', 'current', 'included'),
+    ('not-a-version', 'current', 'included'),
+    (123, 'current', 'included'),
+])
+async def test_restart_ack_preserves_only_strictly_newer_application_offer(
+        tmp_path, monkeypatch, latest_value, expected_status, expected_next):
+    """Activating an older staged release preserves strictly newer offers without breaking equal/older/malformed rows."""
+    service, manager = make_manager(
+        tmp_path,
+        monkeypatch,
+        state={
+            'phase': 'activating',
+            'pendingRestart': deepcopy(TARGET),
+            'application': {
+                'id': 'application',
+                'status': 'update',
+                'current': '0.0.1',
+                'latest': latest_value,
+                'revision': 'f' * 40,
+                'detail': 'An update is available.',
+            },
+            'items': [{
+                'id': 'application',
+                'status': 'update',
+                'current': '0.0.1',
+                'latest': latest_value,
+                'revision': 'f' * 40,
+            }],
+        },
+    )
+    try:
+        assert await manager.confirm_readiness(health(manager), expected=TARGET) is True
+        state = service.state['updates']
+        assert state['applicationResult']['phase'] == 'restart-ack'
+        assert state['application']['current'] == __version__
+        assert state['application']['status'] == expected_status
+        assert state['appAvailable'] is (expected_status == 'update')
+        assert state['available'] == (1 if expected_status == 'update' else 0)
+        assert state['sequence']['nextStage'] == expected_next
+        if expected_status == 'current':
+            assert 'An update is available' not in (state['application'].get('detail') or '')
+    finally:
+        await service.close()
+
+
 @pytest.mark.parametrize('auto_install, install, can_install', [
     (False, False, True), (True, False, True), (False, True, True),
     (True, True, True), (True, False, False), (False, True, False),

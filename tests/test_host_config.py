@@ -350,6 +350,116 @@ class HostSettingsTests(unittest.TestCase):
         self.assertNotIn('private',json.dumps(value))
         self.assertEqual(value['providers'][0]['config']['default_model'],'model')
 
+    def test_null_yaml_configurator_overrides_and_bundle_do_not_crash_provider_loading_or_editing(self):
+        from amplifier_web import bundle_defaults, bundle_selection, decision_settings, naming_backfill
+        from amplifier_web.host.config import (
+            disabled_providers,
+            normalize_configurator,
+            provider_dropped,
+            provider_mount_sources,
+            set_disabled_providers,
+        )
+        from amplifier_web.setup import SetupManager
+
+        yaml_cases = [
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n    providers:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\n  disabled:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\nconfigurator:\noverrides:\nsources:\nbundle:\n",
+            "config:\n  providers:\n  - id: primary\n    module: provider-openai\n    config:\n      default_model: gpt-5\noverrides:\n  primary:\n  tool-filesystem:\nconfigurator:\n  disabled:\n    providers:\n",
+        ]
+        for raw_yaml in yaml_cases:
+            with self.subTest(raw_yaml=raw_yaml):
+                settings = yaml.safe_load(raw_yaml)
+                self.assertEqual(disabled_providers(settings), [])
+                normalized = normalize_configurator(settings)
+                if "disabled" in normalized:
+                    self.assertIsInstance(normalized["disabled"], dict)
+                    for items in normalized["disabled"].values():
+                        self.assertIsInstance(items, list)
+                config = HostConfig(Path("/app"), Path("/workspace"), settings, Path("/registry"))
+                configured = config.configured_connections
+                saved = config.saved_connections
+                self.assertEqual(len(configured), 1)
+                self.assertEqual(configured[0]["id"], "primary")
+                self.assertTrue(configured[0]["enabled"])
+                self.assertEqual(len(saved), 1)
+                self.assertFalse(provider_dropped(configured[0], settings))
+                self.assertIn("primary", provider_mount_sources(configured, settings))
+                self.assertEqual(config.active_bundle, "work")
+                self.assertEqual(bundle_defaults.fallback(settings), "work")
+                self.assertIsInstance(config.app_bundles, list)
+                self.assertEqual(config.bundle_sources, {})
+                self.assertIsInstance(config.module_sources, dict)
+                self.assertIn("work", config.registrations)
+                self.assertIsInstance(decision_settings.describe(settings), dict)
+                fake_setup = SimpleNamespace(config=lambda _ws: config)
+                self.assertEqual(naming_backfill.default_provider(fake_setup, "/workspace"), ("primary", "gpt-5"))
+
+                # Exercise host/session mount-path helpers with null overrides/configurator/bundle/sources.
+                from amplifier_web import chat_permissions, runtime_profiles, write_policy_refresh
+                from amplifier_web.host.components import explicit_context_forwarding
+                from amplifier_web.host.model_selection import explicit_routing_settings
+                from amplifier_web.host.session import _apply_host_policy
+                bundle = Bundle(
+                    name="test",
+                    providers=copy.deepcopy(configured),
+                    tools=[{"module": "tool-filesystem"}],
+                    hooks=[{"module": "hook-context-intelligence"}],
+                )
+                applied = _apply_settings(bundle, config)
+                self.assertEqual(len(applied.providers), 1)
+                _apply_host_policy(applied, config)
+                explicit_context_forwarding(applied, settings)
+                self.assertFalse(explicit_routing_settings(settings, []))
+                self.assertEqual(chat_permissions._values(settings), {})
+                self.assertIsInstance(runtime_profiles.configuration_key(settings, Path("/app")), str)
+                policy_source = write_policy_refresh.WritePolicySource(applied, config)
+                write_policy_refresh.LiveWritePolicy(policy_source, settings, "session-1")
+                write_policy_refresh._without_write_defaults(settings)
+
+                # Exercise real SetupManager read, edit, rename, and bundle_selection.defaults.
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    shared = root / "shared"
+                    shared.mkdir()
+                    (shared / "settings.yaml").write_text(raw_yaml, encoding="utf-8")
+                    home = root / "home"
+                    home.mkdir()
+                    ws = root / "ws"
+                    ws.mkdir()
+                    with patch.dict(os.environ, {"AMPLIFIER_HOME": str(shared)}):
+                        defaults_info = bundle_selection.defaults(home, str(ws))
+                        self.assertEqual(defaults_info["effective"], "work")
+                        manager = SetupManager(home)
+                        rows = manager.provider_rows(str(ws), ordinary_only=True)
+                        self.assertEqual(len(rows), 1)
+                        self.assertTrue(rows[0]["enabled"])
+                        # Editing existing connection without explicit label exercises overrides + disabled write paths.
+                        import asyncio
+                        asyncio.run(manager.perform("providers.save", {
+                            "id": "primary",
+                            "module": "provider-openai",
+                            "config": {"default_model": "gpt-6"},
+                            "scope": "global",
+                            "workspace": str(ws),
+                        }))
+                        # Renaming label in workspace scope with null overrides repairs overrides mapping.
+                        (ws / ".amplifier").mkdir()
+                        (ws / ".amplifier/settings.yaml").write_text("overrides:\n", encoding="utf-8")
+                        asyncio.run(manager.perform("providers.rename", {
+                            "id": "primary",
+                            "label": "Renamed Primary",
+                            "scope": "project",
+                            "workspace": str(ws),
+                        }))
+                        updated = yaml.safe_load((shared / "settings.yaml").read_text(encoding="utf-8"))
+                        self.assertEqual(disabled_providers(updated), [])
+                        proj = yaml.safe_load((ws / ".amplifier/settings.yaml").read_text(encoding="utf-8"))
+                        self.assertEqual(proj["overrides"]["primary"]["label"], "Renamed Primary")
+
+                set_disabled_providers(settings, {"legacy"})
+                self.assertEqual(disabled_providers(settings), ["legacy"])
+
 
 @unittest.skipUnless(os.name == "nt", "requires native Windows junctions, local NTFS and profile ACLs")
 class NativeHomeBoundaryTests(unittest.TestCase):

@@ -26,6 +26,49 @@ _KEY_FILE_VALUES = {}
 _KNOWN_PROVIDER_SOURCES = json.loads((Path(__file__).parents[1] / 'provider_sources.json').read_text())
 
 
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def disabled_providers(settings) -> list[str]:
+    """Return configured disabled provider identities, tolerating null YAML values."""
+    configurator = as_dict(as_dict(settings).get("configurator"))
+    disabled = as_dict(configurator.get("disabled"))
+    providers = disabled.get("providers")
+    if isinstance(providers, (list, tuple, set)):
+        return [item for item in providers if isinstance(item, str)]
+    return []
+
+
+def normalize_configurator(settings) -> dict:
+    """Return a Foundation-safe configurator mapping with null sections normalized."""
+    raw = as_dict(as_dict(settings).get("configurator"))
+    if not raw:
+        return {}
+    normalized = {key: copy.deepcopy(value) for key, value in raw.items() if key != "disabled"}
+    if "disabled" in raw:
+        disabled = as_dict(raw.get("disabled"))
+        normalized["disabled"] = {
+            section: [item for item in items if isinstance(item, str)]
+            if isinstance(items, (list, tuple, set)) else []
+            for section, items in disabled.items()
+        }
+    return normalized
+
+
+def set_disabled_providers(settings, providers) -> None:
+    """Write disabled provider identities cleanly, repairing null YAML ancestors."""
+    configurator = settings.get("configurator")
+    if not isinstance(configurator, dict):
+        configurator = {}
+        settings["configurator"] = configurator
+    disabled = configurator.get("disabled")
+    if not isinstance(disabled, dict):
+        disabled = {}
+        configurator["disabled"] = disabled
+    disabled["providers"] = sorted(providers)
+
+
 def provider_mount_sources(rows, settings):
     """Resolve intended mount sources, not proof of an implicit probe import.
 
@@ -34,6 +77,8 @@ def provider_mount_sources(rows, settings):
     Ambiguous declarations remain unresolved; never borrow another account's
     configuration or choose arbitrarily between implementations.
     """
+    overrides = as_dict(as_dict(settings).get('overrides'))
+    module_sources = as_dict(as_dict(as_dict(settings).get('sources')).get('modules'))
     sources = {}
     for row in rows:
         if row.get('source'):
@@ -43,8 +88,8 @@ def provider_mount_sources(rows, settings):
         module = row['module']
         identity = row.get('id') or row.get('instance_id') or module.removeprefix('provider-')
         explicit = (row.get('source') or
-                    settings.get('overrides', {}).get(module, {}).get('source') or
-                    settings.get('sources', {}).get('modules', {}).get(module))
+                    as_dict(overrides.get(module)).get('source') or
+                    module_sources.get(module))
         candidates = sources.get(module, set())
         source = explicit or (next(iter(candidates)) if len(candidates) == 1 else
                               _KNOWN_PROVIDER_SOURCES.get(module) if not candidates else None)
@@ -100,10 +145,10 @@ def provider_dropped(row, settings):
     update owner's question "does a connection exist" (profile_catalog).
     """
     identity = row.get("id") or row.get("instance_id") or row["module"].removeprefix("provider-")
-    overrides = settings.get("overrides", {})
-    override = merge(overrides.get(row.get("module"), {}), overrides.get(identity, {}))
+    overrides = as_dict(as_dict(settings).get("overrides"))
+    override = merge(as_dict(overrides.get(row.get("module"))), as_dict(overrides.get(identity)))
     return (override.get("enabled") is False
-            or identity in settings.get("configurator", {}).get("disabled", {}).get("providers", []))
+            or identity in disabled_providers(settings))
 
 
 def _read_keys(path):
@@ -248,7 +293,7 @@ class HostConfig:
     @property
     def active_bundle(self):
         from ..bundle_defaults import fallback
-        return self.settings.get("bundle", {}).get("active") or fallback(self.settings)
+        return as_dict(self.settings.get("bundle")).get("active") or fallback(self.settings)
 
     @property
     def app_bundles(self):
@@ -261,13 +306,13 @@ class HostConfig:
         dedicated = {key for key, row in connections(self.settings).items() if "provider" not in row}
         from ..decision_namespace import key
         rows = [row for row in logical_rows(self.settings) if key(row) not in dedicated]
-        return sorted(rows, key=lambda row: row.get("config", {}).get("priority", 100))
+        return sorted(rows, key=lambda row: as_dict(row.get("config")).get("priority", 100))
 
     @property
     def connections(self):
         """All logical accounts for setup/binding, not the ordinary LLM list."""
         from ..decision_namespace import logical_rows
-        return sorted(logical_rows(self.settings), key=lambda row: row.get("config", {}).get("priority", 100))
+        return sorted(logical_rows(self.settings), key=lambda row: as_dict(row.get("config")).get("priority", 100))
 
     @property
     def configured_connections(self):
@@ -280,35 +325,35 @@ class HostConfig:
         return self._configured_connections(self.connections)
 
     def _configured_connections(self, originals):
-        overrides = self.settings.get('overrides', {})
-        disabled = self.settings.get('configurator', {}).get('disabled', {}).get('providers', [])
+        overrides = as_dict(self.settings.get('overrides'))
+        disabled = disabled_providers(self.settings)
         rows = []
         for original in originals:
             identity = original.get('id') or original.get('instance_id') or original['module'].removeprefix('provider-')
-            patch = merge(overrides.get(original['module'], {}), overrides.get(identity, {}))
+            patch = merge(as_dict(overrides.get(original['module'])), as_dict(overrides.get(identity)))
             row = merge(original, {key:value for key,value in patch.items() if key in {'source','config','label'}})
             row['enabled'] = original.get('enabled', True) and patch.get('enabled') is not False and identity not in disabled
             rows.append(row)
-        return sorted(rows, key=lambda row: row.get('config', {}).get('priority', 100))
+        return sorted(rows, key=lambda row: as_dict(row.get('config')).get('priority', 100))
 
     @property
     def module_sources(self):
-        result = dict(self.settings.get("sources", {}).get("modules", {}))
-        result.update({key:row["source"] for key,row in self.settings.get("overrides", {}).items()
+        result = dict(as_dict(as_dict(self.settings.get("sources")).get("modules")))
+        result.update({key:row["source"] for key,row in as_dict(self.settings.get("overrides")).items()
             if isinstance(row, dict) and "source" in row})
         result.update({row["module"]:row["source"] for row in self.connections if row.get("source")})
         return result
 
     @property
     def bundle_sources(self):
-        return self.settings.get("sources", {}).get("bundles", {})
+        return as_dict(as_dict(self.settings.get("sources")).get("bundles"))
 
     @property
     def registrations(self):
         return {
             "foundation": FOUNDATION_SOURCE,
             **PRECONFIGURED_BUNDLES,
-            **self.settings.get("bundle", {}).get("added", {}),
+            **as_dict(as_dict(self.settings.get("bundle")).get("added")),
             **self.bundle_sources,
         }
 

@@ -49,4 +49,5 @@ def automatic_starter(starter):
 
 
 def fallback(settings):
-    return shipped_bundle(settings.get('bundle', {}).get('releaseDefault'))
+    bundle = settings.get('bundle') if isinstance(settings, dict) else None
+    return shipped_bundle(bundle.get('releaseDefault') if isinstance(bundle, dict) else None)

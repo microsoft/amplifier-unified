@@ -9,13 +9,15 @@ def routing_hooks(plan):
 
 def explicit_routing_settings(settings, hooks):
     """Read intent before defaults erase the distinction, including balanced."""
+    from .config import as_dict
+    settings = as_dict(settings)
     identities = {"hooks-routing", *(row.get("id") or row.get("instance_id") for row in hooks)}
     return bool(
         settings.get("routing")
-        or any(row.get("module") == "hooks-routing" or (row.get("id") or row.get("instance_id")) in identities - {None}
-               for section in ("modules", "config") for row in settings.get(section, {}).get("hooks", []))
-        or any(key in settings.get("overrides", {}) for key in identities - {None})
-        or "hooks-routing" in settings.get("sources", {}).get("modules", {})
+        or any(isinstance(row, dict) and (row.get("module") == "hooks-routing" or (row.get("id") or row.get("instance_id")) in identities - {None})
+               for section in ("modules", "config") for row in (as_dict(settings.get(section)).get("hooks") or []))
+        or any(key in as_dict(settings.get("overrides")) for key in identities - {None})
+        or "hooks-routing" in as_dict(as_dict(settings.get("sources")).get("modules"))
     )
 
 
