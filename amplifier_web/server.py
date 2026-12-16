@@ -156,8 +156,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     visual_routes(app)
     from .computer_visual import setup_routes as computer_visual_routes
     computer_visual_routes(app)
-    from .ink_overlay import setup_routes as ink_overlay_routes
-    ink_overlay_routes(app)
     from .terminal_setup import setup_routes as setup_terminal
     setup_terminal(app)
     from .device_pairing import setup_routes as setup_device_pairing
@@ -204,6 +202,8 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     if background_updates:
         service.update_manager.task = asyncio.create_task(service.update_manager.loop())
     streams = set()
+    from .ink_overlay import setup_routes as ink_overlay_routes
+    ink_overlay_routes(app, streams)
 
     def clear_reset_access():
         # Revoke pending in-memory enrollment before it could mint a new device

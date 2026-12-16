@@ -1,9 +1,12 @@
 """Conversation answer ink and host-owned control leases, separate from chat state."""
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
+import json
 import math
+import time
 import uuid
 
 from aiohttp import web
@@ -43,7 +46,7 @@ def definitions(schema, string):
     ]}
     session = {'sessionId': string(200), 'nativeProject': string(4000)}
     return {
-        'ink.list': ('Read this conversation’s answer ink, status, control lease and native overlay window IDs.', schema(session, ['sessionId'])),
+        'ink.list': ('Read this conversation’s answer ink, status and host control lease.', schema(session, ['sessionId'])),
         'ink.upsert': ('Add or replace persistent answer ink in global display points. kind and anchor use InkOverlayKit tagged objects; ink never expires.', schema({
             **session, 'id': string(200), 'kind': kind, 'bounds': rect,
             'colorHex': color, 'strokeWidth': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 256},
@@ -55,9 +58,6 @@ def definitions(schema, string):
             **session, 'text': string(2000), 'level': {'enum': ['info', 'working', 'attention', 'error']},
             'ttlSeconds': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 86400},
             'clear': {'type': 'boolean'}}, ['sessionId'])),
-        'ink.windows': ('Register this attached native client’s current overlay windows for capture exclusion; send an empty list to unregister.', schema({
-            **session, 'windowIds': {'type': 'array', 'maxItems': 64, 'items': integer},
-            'deviceId': string(200), 'clientId': string(100)}, ['sessionId', 'windowIds'])),
     }
 
 
@@ -85,73 +85,119 @@ class InkOverlayManager:
     def __init__(self, service):
         self.service = service
         self.sessions = {}
-        self.overlay_windows: dict[str, tuple[str | None, list[int]]] = {}
+        self.overlay_windows: dict[str, tuple[str, list[int], float]] = {}
+        self.lease_holders: dict[str, set[str]] = {}
+        self._subscribers: dict[asyncio.Queue, dict] = {}
 
     def _state(self, session_id):
-        return self.sessions.setdefault(session_id, {
-            'items': {}, 'status': None, 'control_lease_active': False, 'lease_holders': set()})
+        return self.sessions.setdefault(session_id, {'items': {}, 'status': None})
 
-    def overlay_window_ids(self, device_id=None):
-        return sorted({wid for device, ids in self.overlay_windows.values()
-                       if device_id is None or device in (None, device_id) for wid in ids})
+    def overlay_window_ids(self, device_id, *, is_local=False):
+        now = time.monotonic()
+        for client, (_, _, expires) in list(self.overlay_windows.items()):
+            if expires <= now:
+                self.overlay_windows.pop(client, None)
+        return sorted({wid for device, ids, _ in self.overlay_windows.values()
+                       if (is_local if device == 'local' else device == device_id) for wid in ids})
 
     def disconnect_client(self, client_id):
         self.overlay_windows.pop(client_id, None)
 
-    def register_windows(self, data, client_id=None):
+    def disconnect_if_idle(self, client_id):
+        if not any(row['client_id'] == client_id for row in self._subscribers.values()):
+            self.disconnect_client(client_id)
+
+    def register_windows(self, data):
         current = self.service.clients.current.get()
-        if not current or client_id not in (None, current):
+        if not current or self.service.clients.records.get(current, {}).get('kind') != 'native':
             raise AppError('Attach the native client registering its own overlay windows.', 403, code='ink_client_required')
-        spec = _DEFINITIONS['ink.windows'][1]['properties']
         try:
-            validate(data, schema({key: spec[key] for key in ('windowIds', 'deviceId')}, ['windowIds']))
+            validate(data, schema({
+                'windowIds': {'type': 'array', 'maxItems': 64, 'items': {
+                    'type': 'integer', 'minimum': 1, 'maximum': 4294967295}},
+                'deviceId': string(200)}, ['windowIds', 'deviceId']))
         except ValidationError as exc:
-            raise AppError('Supply at most 64 positive overlay window IDs and an optional deviceId.') from exc
+            raise AppError('Supply at most 64 positive overlay window IDs and an explicit deviceId.') from exc
+        device = data['deviceId']
+        if not device.strip() or device != 'local' and device not in {row['id'] for row in self.service.computers.rows()}:
+            raise AppError('deviceId must be "local" or an exact configured computer ID.')
         if any(type(wid) is not int for wid in data['windowIds']):
             raise AppError('Overlay window IDs must be positive integers.')
         ids = sorted(set(data['windowIds']))
         if ids:
-            self.overlay_windows[current] = (data.get('deviceId'), ids)
+            self.overlay_windows[current] = (device, ids, time.monotonic() + 120.0)
         else:
             self.disconnect_client(current)
         return {'overlayWindowIDs': ids}
 
-    def _lease_changed(self, session_id, state):
-        active = bool(state['lease_holders'])
-        if state['control_lease_active'] != active:
-            state['control_lease_active'] = active
-            self._broadcast_ink_event('ink.lease', {'type': 'ink.lease', 'active': active}, session_id)
+    def _lease_active(self):
+        # Conservatively lock all attached overlays while any device is driven.
+        # Holders belong to devices, never to whichever chat a client displays.
+        return any(self.lease_holders.values())
 
-    def acquire_control_lease(self, session_id, holder_id):
-        state = self._state(session_id)
-        state['lease_holders'].add(holder_id)
-        self._lease_changed(session_id, state)
+    def acquire_control_lease(self, device_id, holder_id):
+        before = self._lease_active()
+        self.lease_holders.setdefault(device_id, set()).add(holder_id)
+        if before != self._lease_active():
+            self._broadcast_ink_event({'type': 'ink.lease', 'active': True})
 
-    def release_control_lease(self, session_id, holder_id):
-        state = self._state(session_id)
-        state['lease_holders'].discard(holder_id)
-        self._lease_changed(session_id, state)
+    def release_control_lease(self, device_id, holder_id):
+        before = self._lease_active()
+        holders = self.lease_holders.get(device_id)
+        if holders is not None:
+            holders.discard(holder_id)
+            if not holders:
+                self.lease_holders.pop(device_id, None)
+        if before != self._lease_active():
+            self._broadcast_ink_event({'type': 'ink.lease', 'active': False})
 
-    def clear_control_leases(self, session_id):
-        state = self._state(session_id)
-        state['lease_holders'].clear()
-        self._lease_changed(session_id, state)
+    def _session_for(self, subscriber):
+        return subscriber['session_id'] or self.service.clients.records.get(
+            subscriber['client_id'], {}).get('selectedSessionId')
 
-    def _broadcast_ink_event(self, event_type, payload, session_id=None):
-        message = {'inkEvent': {'event': event_type, 'id': 'ink-' + uuid.uuid4().hex,
-                               'sessionId': session_id, 'data': copy.deepcopy(payload)}}
-        for queue in self.service.queues:
-            # Versioned session readers accept snapshots only. Ink uses the
-            # browser/native event stream, bound to the client's displayed chat.
-            if self.service.queue_sessions.get(queue) is not None:
-                continue
-            client_id = self.service.queue_clients.get(queue)
-            record = self.service.clients.records.get(client_id, {})
-            if not client_id or (session_id is not None and record.get('selectedSessionId') != session_id):
+    def subscribe(self, client_id, session_id=None):
+        queue = asyncio.Queue(maxsize=64)
+        subscriber = {'client_id': client_id, 'session_id': session_id}
+        subscriber['resolved_session_id'] = self._session_for(subscriber)
+        self._subscribers[queue] = subscriber
+        return queue
+
+    def unsubscribe(self, queue):
+        subscriber = self._subscribers.pop(queue, None)
+        if subscriber:
+            self.disconnect_if_idle(subscriber['client_id'])
+
+    @staticmethod
+    def _resync(queue):
+        # Drop incremental events only in this dedicated queue. The consumer
+        # rebuilds from authoritative state when it reads the marker.
+        while not queue.empty():
+            queue.get_nowait()
+        queue.put_nowait({'resync': True})
+
+    def reconcile_client(self, client_id):
+        for queue, subscriber in self._subscribers.items():
+            if subscriber['client_id'] == client_id:
+                sid = self._session_for(subscriber)
+                if sid != subscriber['resolved_session_id']:
+                    subscriber['resolved_session_id'] = sid
+                    self._resync(queue)
+
+    def reconciliation(self, queue):
+        state = self.project(self._session_for(self._subscribers[queue]))
+        return [{'type': 'ink.clear'},
+                *({'type': 'ink.upsert', 'item': item} for item in state['items']),
+                {'type': 'ink.status', 'status': state['status']},
+                {'type': 'ink.lease', 'active': state['controlLeaseActive']}]
+
+    def _broadcast_ink_event(self, payload, session_id=None):
+        for queue, subscriber in self._subscribers.items():
+            if session_id is not None and self._session_for(subscriber) != session_id:
                 continue
             if queue.full():
-                queue.get_nowait()
-            queue.put_nowait(message)
+                self._resync(queue)
+            else:
+                queue.put_nowait(copy.deepcopy(payload))
 
     def project(self, session_id):
         state = self.sessions.get(session_id, {})
@@ -159,10 +205,11 @@ class InkOverlayManager:
         if status and status.get('expiresAt') and status['expiresAt'] <= _iso(datetime.now(timezone.utc)):
             status = None
         return copy.deepcopy({'sessionId': session_id, 'items': list(state.get('items', {}).values()),
-                              'status': status, 'controlLeaseActive': state.get('control_lease_active', False),
-                              'overlayWindowIDs': self.overlay_window_ids()})
+                              'status': status, 'controlLeaseActive': self._lease_active()})
 
     async def dispatch(self, action, args):
+        if action not in _DEFINITIONS:
+            raise AppError('Unknown ink action.', 404)
         try:
             validate(args, _DEFINITIONS[action][1])
             # Validate before clamping so booleans/strings cannot become points.
@@ -170,22 +217,25 @@ class InkOverlayManager:
         except ValidationError as exc:
             raise AppError('Invalid ink request: ' + exc.message) from exc
         sid = args['sessionId']
-        self.service._session(sid)
-        state = self._state(sid)
+        self.service._session(sid, hydrate=False)
+        if action in {'ink.upsert', 'ink.remove'} and not args['id'].strip():
+            raise AppError('Ink item id must not be empty or whitespace.')
+        state = self.sessions.get(sid, {'items': {}, 'status': None})
         now = datetime.now(timezone.utc)
         event = None
-        if action == 'ink.windows':
-            return {'accepted': True, 'effects': [], 'result': self.register_windows(
-                {key: args[key] for key in ('windowIds', 'deviceId') if key in args}, args.get('clientId'))}
         if action == 'ink.upsert':
+            if args['id'] not in state['items'] and len(state['items']) >= 200:
+                raise AppError('A conversation can contain at most 200 ink items.', 409)
             old = state['items'].get(args['id'], {})
             item = {key: args[key] for key in ('id', 'kind', 'bounds')}
             item.update(colorHex=args.get('colorHex', '#38BDF8'), strokeWidth=args.get('strokeWidth', 2.5),
                         anchor=args.get('anchor', {'type': 'display', 'displayID': 0}),
                         anchorStatus=args.get('anchorStatus', 'active'), createdAt=old.get('createdAt', _iso(now)),
                         updatedAt=_iso(now), ephemeral=False)
-            state['items'][item['id']] = item
             event = {'type': action, 'item': item}
+            if len(json.dumps(event).encode('utf-8')) > 200 * 1024:
+                raise AppError('Serialized ink item exceeds the 200 KiB event limit.', 409)
+            self._state(sid)['items'][item['id']] = item
         elif action == 'ink.remove':
             state['items'].pop(args['id'], None)
             event = {'type': action, 'id': args['id']}
@@ -201,19 +251,66 @@ class InkOverlayManager:
                 status = {'id': uuid.uuid4().hex, 'text': args['text'], 'level': args.get('level', 'info')}
                 if 'ttlSeconds' in args:
                     status['expiresAt'] = _iso(now + timedelta(seconds=args['ttlSeconds']))
-            state['status'] = status
+            if status is not None or sid in self.sessions:
+                self._state(sid)['status'] = status
             event = {'type': action, 'status': status}
         if event:
-            self._broadcast_ink_event(action, event, sid)
+            self._broadcast_ink_event(event, sid)
         return {'accepted': True, 'effects': [], 'result': self.project(sid)}
 
 
-def setup_routes(app):
+def setup_routes(app, streams):
     service = app['service']
+    manager = service.ink_overlay
+
+    def require_client(request):
+        client_id = service.clients.current.get()
+        if not client_id or not request.headers.get('X-Amplifier-Client'):
+            raise AppError('Attach a client and send X-Amplifier-Client.', 400)
+        return client_id
 
     async def windows(request):
         # The application's auth and client_context middleware authenticate and
         # bind this request; a body cannot impersonate a different client.
-        return web.json_response(service.ink_overlay.register_windows(await request.json()))
+        if request.get('companion_device'):
+            raise AppError('Overlay windows require the native host client.', 403)
+        return web.json_response(manager.register_windows(await request.json()))
+
+    async def events(request):
+        client_id = require_client(request)
+        session_id = request.query.get('sessionId')
+        if session_id is not None:
+            if not session_id.strip():
+                raise AppError('sessionId must not be empty.')
+            service._session(session_id, hydrate=False)
+        response = web.StreamResponse(headers={'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})
+        queue = manager.subscribe(client_id, session_id)
+        task = asyncio.current_task()
+        streams.add(task)
+
+        async def write(payload):
+            await response.write(('event: ' + payload['type'] + '\nid: ink-' + uuid.uuid4().hex
+                                  + '\ndata: ' + json.dumps(payload) + '\n\n').encode())
+
+        try:
+            await response.prepare(request)
+            for payload in manager.reconciliation(queue):
+                await write(payload)
+            while True:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), 20)
+                except TimeoutError:
+                    await response.write(b': heartbeat\n\n')
+                    continue
+                for event in manager.reconciliation(queue) if payload.get('resync') else [payload]:
+                    await write(event)
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            streams.discard(task)
+            manager.unsubscribe(queue)
+        return response
 
     app.router.add_post('/api/ink/windows', windows)
+    app.router.add_get('/api/ink/events', events)

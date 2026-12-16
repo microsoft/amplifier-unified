@@ -1612,7 +1612,7 @@ class AppService:
         client_id = self.queue_clients.pop(queue, None)
         if client_id and client_id not in self.queue_clients.values():
             self.computer_visual.reconcile(client_id, disconnect=True)
-            self.ink_overlay.disconnect_client(client_id)
+            self.ink_overlay.disconnect_if_idle(client_id)
         self.queue_sessions.pop(queue, None)
 
     def _admit_session(self, metadata):

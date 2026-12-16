@@ -60,22 +60,17 @@ async def serve(request, service, streams):
         build_delta = (WarmPageDelta().build if compact and request.query.get('reuse') == 'message-page'
                        else delta)
         while True:
-            ink_ev = snapshot.get('inkEvent')
-            if ink_ev:
-                event, payload = ink_ev['event'], ink_ev['data']
-                identity = 'id: ' + ink_ev['id'] + '\n'
+            snapshot = with_history_scope(request, snapshot)
+            if 'shellClientId' in snapshot:
+                event, payload = 'shell', snapshot
             else:
-                snapshot = with_history_scope(request, snapshot)
-                if 'shellClientId' in snapshot:
-                    event, payload = 'shell', snapshot
-                else:
-                    event = 'state-delta' if compact and previous is not None else 'state'
-                    payload = build_delta(previous, snapshot) if event == 'state-delta' else snapshot
-                    previous = snapshot
-                identity = '' if event == 'shell' else 'id: ' + str(snapshot['revision']) + '\n'
+                event = 'state-delta' if compact and previous is not None else 'state'
+                payload = build_delta(previous, snapshot) if event == 'state-delta' else snapshot
+                previous = snapshot
             if socket:
-                await response.send_json({'event': event, **({'id': ink_ev['id']} if ink_ev else {}), 'data': payload})
+                await response.send_json({'event': event, 'data': payload})
             else:
+                identity = '' if event == 'shell' else 'id: ' + str(snapshot['revision']) + '\n'
                 await response.write(('event: ' + event + '\n' + identity +
                                       'data: ' + json.dumps(payload) + '\n\n').encode())
             try:

@@ -237,6 +237,7 @@ class ClientViews:
             record["selectedSessionId"] = None
             record["canvas"] = {}
         self.service.computer_visual.reconcile(identity)
+        self.service.ink_overlay.reconcile_client(identity)
         from .managed_chats import is_managed
         selected = selected or {}
         managed = is_managed(selected) or (sid is None and is_managed(record.get("view", {}).get("newSessionDraft", {})))

@@ -1,6 +1,7 @@
 """Synthetic Reach effects; real ink owner, action admission and SSE/WS transport."""
 import asyncio
 import copy
+import json
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -30,25 +31,30 @@ KINDS = [
 
 def ink_service(service=None):
     service = service or SimpleNamespace(_session=lambda sid: {'id': sid})
+    session = service._session
+    service._session = lambda sid, *, hydrate=True: session(sid)
     service.clients = SimpleNamespace(
         current=ContextVar('ink-test-client', default='native'),
-        records={'native': {'selectedSessionId': 'chat-a'}, 'other': {'selectedSessionId': 'chat-b'}})
+        records={'native': {'selectedSessionId': 'chat-a', 'kind': 'native'},
+                 'other': {'selectedSessionId': 'chat-b', 'kind': 'native'}})
+    if not hasattr(service, 'computers'):
+        service.computers = SimpleNamespace(rows=lambda: [{'id': 'remote'}, {'id': 'fixture'}])
     service.queues, service.queue_clients, service.queue_sessions = set(), {}, {}
     service.ink_overlay = InkOverlayManager(service)
     return service
 
 
 def subscribe(service, client='native', session=None, maxsize=64):
-    queue = asyncio.Queue(maxsize=maxsize)
-    service.queues.add(queue)
-    service.queue_clients[queue], service.queue_sessions[queue] = client, session
+    queue = service.ink_overlay.subscribe(client, session)
+    assert queue.maxsize == 64
     return queue
 
 
 def events(queue):
     result = []
     while not queue.empty():
-        result.append(queue.get_nowait()['inkEvent']['data'])
+        event = queue.get_nowait()
+        result.append(event)
     return result
 
 
@@ -159,49 +165,53 @@ async def test_invalid_status(args):
 async def test_window_registry_bound_to_client_deduplicated_and_disconnected():
     service = ink_service()
     manager = service.ink_overlay
-    await manager.dispatch('ink.windows', {'sessionId': 'chat-a', 'windowIds': [8, 3, 8]})
-    assert manager.overlay_windows['native'] == (None, [3, 8])
+    manager.register_windows({'deviceId': 'local', 'windowIds': [8, 3, 8]})
+    assert manager.overlay_windows['native'][:2] == ('local', [3, 8])
     token = service.clients.current.set('other')
-    await manager.dispatch('ink.windows', {'sessionId': 'chat-b', 'deviceId': 'remote', 'windowIds': [5, 3]})
-    assert manager.overlay_window_ids('remote') == [3, 5, 8]
-    assert manager.overlay_window_ids('different') == [3, 8]
-    with pytest.raises(AppError, match='own overlay'):
-        await manager.dispatch('ink.windows', {'sessionId': 'chat-b', 'clientId': 'native', 'windowIds': [99]})
+    manager.register_windows({'deviceId': 'remote', 'windowIds': [5, 3]})
+    assert manager.overlay_window_ids('remote') == [3, 5]
+    assert manager.overlay_window_ids('different') == []
+    assert manager.overlay_window_ids('fixture', is_local=True) == [3, 8]
+    with pytest.raises(AppError):
+        manager.register_windows({'clientId': 'native', 'deviceId': 'remote', 'windowIds': [99]})
     service.clients.current.reset(token)
     manager.disconnect_client('native')
-    assert manager.overlay_window_ids() == [3, 5]
+    assert manager.overlay_window_ids('remote') == [3, 5]
     token = service.clients.current.set(None)
     with pytest.raises(AppError):
         manager.register_windows({'windowIds': [1]})
     service.clients.current.reset(token)
     token = service.clients.current.set('other')
-    manager.register_windows({'windowIds': []})
+    manager.register_windows({'deviceId': 'remote', 'windowIds': []})
     service.clients.current.reset(token)
-    assert manager.overlay_window_ids() == []
+    assert manager.overlay_window_ids('remote') == []
 
 
 @pytest.mark.parametrize('ids', [[0], [-1], [True], [1.0], [1.5], ['2'], list(range(1, 66)), [4294967296]])
 async def test_window_registry_invalid_ids(ids):
     manager = ink_service().ink_overlay
     with pytest.raises(AppError):
-        await manager.dispatch('ink.windows', {'sessionId': 'chat-a', 'windowIds': ids})
+        manager.register_windows({'deviceId': 'local', 'windowIds': ids})
     assert manager.overlay_windows == {}
 
 
-async def test_broadcast_is_small_nonblocking_client_scoped_and_snapshot_safe():
+async def test_broadcast_is_dedicated_nonblocking_session_scoped_and_self_healing():
     service = ink_service()
-    own = subscribe(service, maxsize=1)
+    own = subscribe(service)
     other = subscribe(service, 'other')
-    anonymous = subscribe(service, None)
-    versioned = subscribe(service, session='chat-a')
-    own.put_nowait({'revision': 1})
-    await upsert(service.ink_overlay)
-    message = own.get_nowait()
-    assert set(message) == {'inkEvent'}
-    assert set(message['inkEvent']) == {'event', 'id', 'sessionId', 'data'}
-    assert message['inkEvent']['event'] == 'ink.upsert'
-    assert message['inkEvent']['sessionId'] == 'chat-a'
-    assert other.empty() and anonymous.empty() and versioned.empty()
+    fixed = subscribe(service, 'other', session='chat-a')
+    ordinary = asyncio.Queue(maxsize=1)
+    ordinary.put_nowait({'revision': 1})
+    service.queues.add(ordinary)
+    for i in range(65):
+        await upsert(service.ink_overlay, id=str(i))
+    assert own.qsize() == 1 and own.get_nowait() == {'resync': True}
+    assert fixed.get_nowait() == {'resync': True} and other.empty()
+    assert ordinary.get_nowait() == {'revision': 1}
+    replay = service.ink_overlay.reconciliation(own)
+    assert replay[0] == {'type': 'ink.clear'}
+    assert len([event for event in replay if event['type'] == 'ink.upsert']) == 65
+    assert replay[-2:] == [{'type': 'ink.status', 'status': None}, {'type': 'ink.lease', 'active': False}]
 
 
 def test_control_leases_reference_count_and_stale_releases():
@@ -213,7 +223,7 @@ def test_control_leases_reference_count_and_stale_releases():
     assert events(queue) == [{'type': 'ink.lease', 'active': True}]
     manager.release_control_lease('chat-a', 'one')
     assert queue.empty() and manager.project('chat-a')['controlLeaseActive']
-    manager.clear_control_leases('chat-a')
+    manager.release_control_lease('chat-a', 'two')
     assert events(queue) == [{'type': 'ink.lease', 'active': False}]
     manager.acquire_control_lease('chat-a', 'new')
     manager.release_control_lease('chat-a', 'two')
@@ -228,9 +238,12 @@ async def wired(computer_service):
 
 
 @pytest.mark.parametrize('ready,inject', [
-    ({'protocol': {'features': ['overlay-exclusion']}}, True),
+    ({'device': {'protocol': {'features': ['overlay-exclusion']}}}, True),
     ({'capabilities': {'native': {'overlay_exclusion': True}}}, True),
-    ({'capabilities': {'overlay_exclusion': True}}, True),
+    ({'capabilities': {'overlay_exclusion': True}}, False),
+    ({'protocol': {'features': ['overlay-exclusion']}}, False),
+    ({'device': None, 'capabilities': None}, False),
+    ({'device': {'protocol': {'features': 'overlay-exclusion'}}}, False),
     ({'platform': 'windows', 'capabilities': {'native': {}}}, False),
     ({'platform': 'linux', 'protocol': {'features': ['desktop']}}, False),
     ({'capabilities': {'native': {'overlay_exclusion': False}}}, False),
@@ -269,9 +282,9 @@ async def test_overlay_exclusion_capability_gated_and_merges_batch_without_mutat
 
 
 @pytest.mark.parametrize('method,mutating', [
-    ('desktop.action', True), ('browser.action', True), ('desktop.focus', True),
-    ('browser.navigate', True), ('files.write', True), ('desktop.observe', False),
+    ('desktop.action', True), ('browser.action', True), ('files.write', True), ('desktop.observe', False),
     ('desktop.displays', False), ('browser.targets', False),
+    ('future.status', True), ('unknown', True), ('files.read', False),
     ('amplifier_reach_perform', True), ('amplifier_reach_decide', True),
 ])
 async def test_host_control_lease_wraps_only_mutating_calls(wired, monkeypatch, method, mutating):
@@ -302,12 +315,12 @@ async def test_batch_lease_is_derived_from_steps(wired, monkeypatch, step, mutat
                              if mutating else [])
 
 
-async def test_concurrent_calls_and_interrupt_clear_lease_before_waiting_on_reach(wired, monkeypatch):
+async def test_interrupt_retains_lease_until_all_inflight_calls_terminate(wired, monkeypatch):
     manager = wired.computers
     queue, entered, finish, interrupting = subscribe(wired), asyncio.Queue(), asyncio.Event(), asyncio.Event()
     async def tool(identity, name, arguments, **kwargs):
         if name == INTERRUPT:
-            assert not wired.ink_overlay.project('chat-a')['controlLeaseActive']
+            assert wired.ink_overlay.project('chat-a')['controlLeaseActive']
             interrupting.set()
         else:
             assert wired.ink_overlay.project('chat-a')['controlLeaseActive']
@@ -321,17 +334,17 @@ async def test_concurrent_calls_and_interrupt_clear_lease_before_waiting_on_reac
         async with asyncio.timeout(5):
             await entered.get()
             await entered.get()
-        assert len(wired.ink_overlay.sessions['chat-a']['lease_holders']) == 2
+        assert len(wired.ink_overlay.lease_holders['fixture']) == 2
         assert events(queue) == [{'type': 'ink.lease', 'active': True}]
         await manager.interrupt('chat-a')
         assert interrupting.is_set()
-        assert events(queue) == [{'type': 'ink.lease', 'active': False}]
-        wired.ink_overlay.acquire_control_lease('chat-a', 'new-attempt')
+        assert events(queue) == []
+        assert wired.ink_overlay.project('chat-b')['controlLeaseActive']
     finally:
         finish.set()
         await asyncio.gather(*tasks)
-    assert wired.ink_overlay.project('chat-a')['controlLeaseActive']
-    wired.ink_overlay.release_control_lease('chat-a', 'new-attempt')
+    assert not wired.ink_overlay.project('chat-a')['controlLeaseActive']
+    assert events(queue) == [{'type': 'ink.lease', 'active': False}]
 
 
 async def test_lease_release_on_failure_and_cancellation(wired, monkeypatch):
@@ -370,6 +383,13 @@ async def test_deterministic_mode_opt_in_default_perform_replay_and_read_calls(w
     assert forwarded == ['amplifier_reach_perform']
     result = await manager.dispatch('computers.mode', {'sessionId': 'chat-a', 'deterministicOnly': True}, 'agent', 'chat-a')
     assert result['result']['deterministicOnly']
+    assert manager.project('chat-a')['deterministicOnly']
+    assert (await manager.dispatch('computers.mode', {'sessionId': 'chat-a'}, 'agent', 'chat-a'))['result']['deterministicOnly']
+    for origin in ('agent', 'user'):
+        with pytest.raises(AppError) as denied:
+            await manager.dispatch('computers.mode', {'sessionId': 'chat-a', 'deterministicOnly': False}, origin, 'chat-a')
+        assert denied.value.status == 403
+        assert manager.project('chat-a')['deterministicOnly']
     with pytest.raises(AppError) as error:
         await manager.dispatch('computers.call', args, 'agent', 'chat-a')
     assert error.value.status == 409 and error.value.code == 'perform_disabled_in_deterministic_mode'
@@ -385,6 +405,7 @@ async def test_deterministic_mode_opt_in_default_perform_replay_and_read_calls(w
     await manager.dispatch('computers.mode', {'sessionId': 'chat-a', 'deterministicOnly': False}, 'ui')
     await manager.dispatch('computers.call', args, 'agent', 'chat-a')
     assert forwarded[-1] == 'amplifier_reach_perform'
+    assert not manager.project('chat-a')['deterministicOnly']
 
 
 async def test_deterministic_mode_rechecked_at_actual_transport_dispatch(wired, monkeypatch):
@@ -433,41 +454,362 @@ async def test_preview_target_and_optional_capture_options_are_preserved(wired, 
         assert result['result']['image']['type'] == 'image'
 
 
+@pytest.mark.parametrize('device', [None, '', '   ', 'not-configured'])
+def test_window_registration_requires_explicit_configured_device(device):
+    manager = ink_service().ink_overlay
+    data = {'windowIds': [10], **({'deviceId': device} if device is not None else {})}
+    with pytest.raises(AppError) as denied:
+        manager.register_windows(data)
+    assert denied.value.status == 400 and manager.overlay_windows == {}
+
+
+@pytest.mark.parametrize('kind', ['web', 'companion', 'unknown', None])
+def test_window_registration_requires_native_client_kind(kind):
+    service = ink_service()
+    service.clients.records['native']['kind'] = kind
+    with pytest.raises(AppError) as denied:
+        service.ink_overlay.register_windows({'deviceId': 'local', 'windowIds': [10]})
+    assert denied.value.status == 403
+    assert not service.ink_overlay.overlay_windows
+
+
+def test_window_registry_ttl_does_not_depend_on_open_stream(monkeypatch):
+    from amplifier_web import ink_overlay
+    service = ink_service()
+    manager = service.ink_overlay
+    now = 1000.0
+    monkeypatch.setattr(ink_overlay.time, 'monotonic', lambda: now)
+    manager.register_windows({'deviceId': 'local', 'windowIds': [10]})
+    assert manager.overlay_windows['native'] == ('local', [10], 1120.0)
+    assert manager.overlay_window_ids('remote') == []
+    # "local" is a reserved binding, not an exact ID that a remote connection
+    # named "local" can use to claim this Mac's exclusions.
+    assert manager.overlay_window_ids('local') == []
+    assert manager.overlay_window_ids('fixture', is_local=True) == [10]
+    now = 1120.0
+    assert manager.overlay_window_ids('fixture', is_local=True) == []
+    assert not manager.overlay_windows
+
+
+async def test_local_window_exclusion_never_leaks_to_remote_reach(wired, monkeypatch):
+    manager = wired.computers
+    wired.ink_overlay.register_windows({'deviceId': 'local', 'windowIds': [10]})
+    manager.readiness['fixture'] = {'device': {'protocol': {'features': ['overlay-exclusion']}}}
+    args = {'method': 'desktop.observe', 'params': {}}
+    monkeypatch.setattr(manager.manager, '_server', lambda identity: {'reachLocal': False})
+    assert manager._inject_overlay_exclusions('fixture', CALL, args) == args
+    monkeypatch.setattr(manager.manager, '_server', lambda identity: {'reachLocal': True})
+    assert manager._inject_overlay_exclusions('fixture', CALL, args)['params']['exclude_window_ids'] == [10]
+
+
+@pytest.mark.parametrize('arguments', [
+    None, [], 'invalid', {'method': None}, {'method': ['desktop.observe']},
+    {'method': 'desktop.observe', 'params': None},
+    {'method': 'operations.batch', 'params': None},
+    {'method': 'operations.batch', 'params': {'steps': [None]}},
+    {'method': 'operations.batch', 'params': {'steps': [{'method': None}]}},
+    {'method': 'operations.batch', 'params': {'steps': {'a': 1}}},
+    {'method': 'operations.batch', 'params': {'steps': [{'method': 'desktop.observe', 'params': []}]}},
+])
+async def test_malformed_calls_are_total_and_cannot_orphan_activity(wired, monkeypatch, arguments):
+    manager = wired.computers
+    wired.ink_overlay.register_windows({'deviceId': 'fixture', 'windowIds': [10]})
+    manager.readiness['fixture'] = {'capabilities': {'native': {'overlay_exclusion': True}}}
+    assert manager._is_mutating_computer_call(CALL, arguments) is True
+    assert manager._inject_overlay_exclusions('fixture', CALL, arguments) == arguments
+    async def tool(*args, **kwargs):
+        assert wired.ink_overlay.project('chat-b')['controlLeaseActive']
+        raise AppError('Synthetic malformed Reach request.', 400)
+    monkeypatch.setattr(manager, 'tool', tool)
+    with pytest.raises(AppError):
+        await manager._dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL, 'arguments': arguments}, 'agent', 'chat-a')
+    assert not manager.running
+    assert manager.project('chat-a')['activity']['state'] != 'working'
+    assert not wired.ink_overlay.lease_holders
+
+
+@pytest.mark.parametrize('excluded', [None, {}, [None], [[1]], [True], ['1']])
+async def test_malformed_exclusions_are_never_coerced(wired, excluded):
+    manager = wired.computers
+    wired.ink_overlay.register_windows({'deviceId': 'fixture', 'windowIds': [10]})
+    manager.readiness['fixture'] = {'capabilities': {'native': {'overlay_exclusion': True}}}
+    arguments = {'method': 'desktop.observe', 'params': {'exclude_window_ids': excluded}}
+    assert manager._inject_overlay_exclusions('fixture', CALL, arguments) == arguments
+
+
+def test_device_leases_broadcast_across_sessions_and_release_only_own_holders():
+    service = ink_service()
+    manager = service.ink_overlay
+    first, second = subscribe(service), subscribe(service, 'other')
+    manager.acquire_control_lease('device-one', 'background-chat')
+    manager.acquire_control_lease('device-two', 'other-background-chat')
+    for queue in (first, second):
+        assert events(queue) == [{'type': 'ink.lease', 'active': True}]
+    manager.release_control_lease('device-one', 'background-chat')
+    manager.release_control_lease('device-two', 'not-the-holder')
+    assert manager.project('chat-b')['controlLeaseActive']
+    assert first.empty() and second.empty()
+    manager.release_control_lease('device-two', 'other-background-chat')
+    for queue in (first, second):
+        assert events(queue) == [{'type': 'ink.lease', 'active': False}]
+    assert manager.sessions == {} and manager.lease_holders == {}
+
+
+async def test_perform_lock_and_running_cleanup_survive_lease_release_failure(wired, monkeypatch):
+    manager = wired.computers
+    async def tool(*args, **kwargs):
+        return {'structuredContent': {}}
+    monkeypatch.setattr(manager, 'tool', tool)
+    def release(*args):
+        raise RuntimeError('Synthetic release failure')
+    monkeypatch.setattr(wired.ink_overlay, 'release_control_lease', release)
+    with pytest.raises(RuntimeError, match='release failure'):
+        await manager._dispatch('computers.call', {'sessionId': 'chat-a',
+            'name': 'amplifier_reach_perform', 'arguments': {'goal': 'synthetic'}}, 'agent', 'chat-a')
+    assert not manager.perform_locks['chat-a'].locked()
+    assert not manager.running
+    assert manager.project('chat-a')['activity']['state'] != 'working'
+
+
+async def test_ink_size_and_item_caps_are_atomic_and_existing_ids_remain_updatable():
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    oversized = {'type': 'diagram', 'nodes': [
+        {'id': str(i), 'label': '\U0001f600' * 2000, 'frame': RECT} for i in range(10)], 'edges': []}
+    with pytest.raises(AppError, match='200 KiB') as denied:
+        await upsert(manager, kind=oversized)
+    assert denied.value.status == 409 and not manager.sessions and queue.empty()
+    for i in range(200):
+        await upsert(manager, id=str(i))
+    before = copy.deepcopy(manager.project('chat-a'))
+    with pytest.raises(AppError, match='200 ink items') as denied:
+        await upsert(manager, id='one-too-many')
+    assert denied.value.status == 409 and manager.project('chat-a') == before
+    await upsert(manager, id='0', kind={'type': 'callout', 'text': 'Updated'})
+    assert len(manager.project('chat-a')['items']) == 200
+    before = copy.deepcopy(manager.project('chat-a'))
+    with pytest.raises(AppError, match='200 KiB'):
+        await upsert(manager, id='0', kind=oversized)
+    assert manager.project('chat-a') == before
+
+
+@pytest.mark.parametrize('action', ['ink.upsert', 'ink.remove'])
+@pytest.mark.parametrize('identity', ['', '   ', '\t\n'])
+async def test_empty_item_ids_never_allocate_or_publish(action, identity):
+    service = ink_service()
+    manager, queue = service.ink_overlay, subscribe(service)
+    with pytest.raises(AppError):
+        if action == 'ink.upsert':
+            await upsert(manager, id=identity)
+        else:
+            await manager.dispatch(action, {'sessionId': 'chat-a', 'id': identity})
+    assert not manager.sessions and queue.empty()
+
+
+async def test_ink_passive_validation_never_hydrates_or_allocates_session_state():
+    service = ink_service()
+    seen = []
+    def session(sid, *, hydrate=True):
+        assert hydrate is False
+        seen.append(sid)
+    service._session = session
+    for action in ('ink.list', 'ink.clear'):
+        await service.ink_overlay.dispatch(action, {'sessionId': 'chat-a'})
+    service.ink_overlay.release_control_lease('unused-device', 'no-holder')
+    assert seen == ['chat-a', 'chat-a']
+    assert not service.ink_overlay.sessions
+    assert not service.ink_overlay.lease_holders
+    assert 'overlayWindowIDs' not in service.ink_overlay.project('chat-a')
+
+
+async def test_stream_resync_replays_authoritative_state_heartbeat_and_finally_cleanup(monkeypatch):
+    from aiohttp import web
+    from amplifier_web import ink_overlay
+    service = ink_service()
+    manager = service.ink_overlay
+    await upsert(manager)
+    await manager.dispatch('ink.status', {'sessionId': 'chat-a', 'text': 'Working'})
+    manager.acquire_control_lease('fixture', 'holder')
+    manager.register_windows({'deviceId': 'local', 'windowIds': [77]})
+    chunks = []
+    class Response:
+        def __init__(self, **kwargs):
+            assert kwargs['headers']['Content-Type'] == 'text/event-stream'
+        async def prepare(self, request):
+            pass
+        async def write(self, data):
+            chunks.append(data)
+    monkeypatch.setattr(ink_overlay.web, 'StreamResponse', Response)
+    original = manager.subscribe
+    def subscribe_with_overflow(*args):
+        queue = original(*args)
+        for _ in range(64):
+            queue.put_nowait({'type': 'ink.remove', 'id': 'obsolete'})
+        manager._broadcast_ink_event({'type': 'ink.clear'}, 'chat-a')
+        return queue
+    monkeypatch.setattr(manager, 'subscribe', subscribe_with_overflow)
+    calls = 0
+    async def wait_for(pending, timeout):
+        nonlocal calls
+        assert timeout == 20
+        calls += 1
+        if calls == 1:
+            return await pending
+        pending.close()
+        if calls == 2:
+            raise TimeoutError
+        raise asyncio.CancelledError
+    monkeypatch.setattr(ink_overlay.asyncio, 'wait_for', wait_for)
+    app = web.Application()
+    app['service'] = service
+    streams = set()
+    ink_overlay.setup_routes(app, streams)
+    handler = next(route.handler for route in app.router.routes() if route.method == 'GET')
+    await handler(SimpleNamespace(headers={'X-Amplifier-Client': 'native'}, query={}))
+    frames = [json.loads(line[6:]) for chunk in chunks for line in chunk.decode().splitlines()
+              if line.startswith('data: ')]
+    assert [event['type'] for event in frames] == ['ink.clear', 'ink.upsert', 'ink.status', 'ink.lease'] * 2
+    assert frames[:4] == frames[4:]
+    assert frames[2]['status']['text'] == 'Working'
+    assert frames[3]['active'] is True
+    assert chunks[-1] == b': heartbeat\n\n'
+    assert not streams and not manager._subscribers and not manager.overlay_windows
+
+
 async def test_registered_actions_policies_agent_scope_and_disconnect(tmp_path):
     from amplifier_web.service import ACTION_DEFINITIONS, ACTION_POLICIES, AppService
     app = AppService(tmp_path / 'host', workspace=tmp_path)
     try:
         await app.dispatch('session.create', {})
         sid = app.state['selectedSessionId']
-        app.clients.attach('native')
+        app.clients.attach('native', kind='native')
         for action in definitions(schema, string):
             assert action in ACTION_DEFINITIONS
             assert ACTION_POLICIES[action] == {'access': 'caller_controlled', 'target': 'sessionId'}
+        assert 'ink.windows' not in ACTION_DEFINITIONS
+        assert 'ink.windows' not in definitions(schema, string)
+        with pytest.raises(AppError):
+            await app.ink_overlay.dispatch('ink.windows', {'sessionId': sid, 'windowIds': [99]})
         with pytest.raises(AppError):
             await app.dispatch('ink.list', {'sessionId': sid}, 'agent', caller_session_id='foreign')
         listed = await app.app_bridge('dispatch', {'action': 'ink.list', 'args': {}}, sid)
         assert listed['result']['sessionId'] == sid
         with app.clients.bind('native'):
-            queues = [app.subscribe(), app.subscribe()]
-            await app.dispatch('ink.windows', {'sessionId': sid, 'windowIds': [7]})
+            queues = [app.ink_overlay.subscribe('native'), app.ink_overlay.subscribe('native')]
+            app.ink_overlay.register_windows({'deviceId': 'local', 'windowIds': [7]})
             await app.dispatch('ink.upsert', {'sessionId': sid, 'id': 'answer', 'kind': KINDS[0], 'bounds': RECT},
                                'agent', caller_session_id=sid)
             assert app.ink_overlay.project(sid)['items'][0]['id'] == 'answer'
-            app.unsubscribe(queues[0])
-            assert app.ink_overlay.overlay_window_ids() == [7]
-            app.unsubscribe(queues[1])
-            assert app.ink_overlay.overlay_window_ids() == []
+            app.ink_overlay.unsubscribe(queues[0])
+            assert app.ink_overlay.overlay_window_ids('fixture', is_local=True) == [7]
+            ordinary = app.subscribe()
+            app.unsubscribe(ordinary)
+            assert app.ink_overlay.overlay_window_ids('fixture', is_local=True) == [7]
+            app.ink_overlay.unsubscribe(queues[1])
+            assert app.ink_overlay.overlay_window_ids('fixture', is_local=True) == []
+            # A native registration made without an ink stream also disappears
+            # immediately on the client's ordinary state-stream disconnect.
+            ordinary = app.subscribe()
+            app.ink_overlay.register_windows({'deviceId': 'local', 'windowIds': [8]})
+            app.unsubscribe(ordinary)
+            assert app.ink_overlay.overlay_window_ids('fixture', is_local=True) == []
     finally:
         await app.close()
 
 
+async def read_ink_frame(stream):
+    async with asyncio.timeout(5):
+        kind = None
+        while True:
+            line = await stream.content.readline()
+            assert line, 'Ink stream ended unexpectedly'
+            if line.startswith(b'event: '):
+                kind = line[7:].decode().strip()
+            if line.startswith(b'data: '):
+                payload = json.loads(line[6:])
+                assert kind == payload['type']
+                return payload
+
+
+async def test_real_dedicated_stream_initial_live_switch_fixed_session_and_disconnect(authenticated_client, tmp_path):
+    import uuid
+    from amplifier_web.server import create_app
+    from test_service import Runtime
+
+    app = await create_app(tmp_path, workspace=tmp_path, runtime=Runtime(),
+                           voice=False, preload_providers=False, background_updates=False)
+    client = await authenticated_client(app)
+    identity = str(uuid.uuid4())
+    response = await client.post('/api/clients/attach', json={
+        'clientId': identity, 'kind': 'native', 'includeState': False})
+    assert response.status == 200
+    service = app['service']
+    with service.clients.bind(identity):
+        await service.dispatch('session.create', {})
+        sid = service.state['selectedSessionId']
+        await upsert(service.ink_overlay, sessionId=sid)
+        await service.dispatch('session.create', {})
+        other_sid = service.state['selectedSessionId']
+        await upsert(service.ink_overlay, sessionId=other_sid, id='other-chat')
+        await service.dispatch('session.select', {'id': sid})
+    headers = {'X-Amplifier-Client': identity}
+    for path in ('/api/ink/windows', '/api/ink/events'):
+        response = await client.request('POST' if path.endswith('windows') else 'GET', path,
+            headers={'Authorization': 'Bearer invalid'}, json={})
+        assert response.status == 401
+    response = await client.get('/api/ink/events')
+    assert response.status == 400
+    response = await client.post('/api/ink/windows', json={'deviceId': 'local', 'windowIds': [55]})
+    assert response.status == 403
+    response = await client.post('/api/ink/windows', headers=headers, json={'windowIds': [55]})
+    assert response.status == 400
+    response = await client.post('/api/ink/windows', headers=headers,
+                                json={'deviceId': 'local', 'windowIds': [55, 55]})
+    assert response.status == 200 and await response.json() == {'overlayWindowIDs': [55]}
+    stream = await client.get('/api/ink/events', headers=headers)
+    fixed = await client.get('/api/ink/events?sessionId=' + sid, headers=headers)
+    try:
+        for current in (stream, fixed):
+            frames = [await read_ink_frame(current) for _ in range(4)]
+            assert [frame['type'] for frame in frames] == ['ink.clear', 'ink.upsert', 'ink.status', 'ink.lease']
+            assert frames[1]['item']['id'] == 'answer'
+            assert frames[-1]['active'] is False
+        await upsert(service.ink_overlay, sessionId=sid, id='live')
+        assert (await read_ink_frame(stream))['item']['id'] == 'live'
+        assert (await read_ink_frame(fixed))['item']['id'] == 'live'
+        with service.clients.bind(identity):
+            await service.dispatch('session.select', {'id': other_sid})
+        frames = [await read_ink_frame(stream) for _ in range(4)]
+        assert frames[0] == {'type': 'ink.clear'}
+        assert frames[1]['item']['id'] == 'other-chat'
+        assert frames[-2:] == [{'type': 'ink.status', 'status': None}, {'type': 'ink.lease', 'active': False}]
+        service.ink_overlay.acquire_control_lease('fixture', 'background-chat')
+        assert await read_ink_frame(stream) == {'type': 'ink.lease', 'active': True}
+        # The fixed-session stream did not switch, but still receives device leases.
+        assert await read_ink_frame(fixed) == {'type': 'ink.lease', 'active': True}
+        stream.close()
+        for _ in range(5):
+            await upsert(service.ink_overlay, sessionId=other_sid)
+            await asyncio.sleep(.01)
+        assert len(service.ink_overlay._subscribers) == 1
+        assert service.ink_overlay.overlay_window_ids('fixture', is_local=True) == [55]
+        fixed.close()
+        async with asyncio.timeout(3):
+            while service.ink_overlay._subscribers:
+                await upsert(service.ink_overlay, sessionId=sid)
+                await asyncio.sleep(.01)
+        assert service.ink_overlay.overlay_window_ids('fixture', is_local=True) == []
+    finally:
+        stream.close()
+        fixed.close()
+
+
 @pytest.mark.parametrize('transport', ['sse', 'ws'])
-async def test_real_http_window_auth_and_exact_live_ink_frames(authenticated_client, tmp_path, transport):
-    import json
+async def test_ordinary_web_stream_never_sees_ink_during_mutating_call(authenticated_client, tmp_path, monkeypatch, transport):
     from amplifier_web.server import create_app
     from test_service import Runtime
     from test_browser_events import attached
-
     app = await create_app(tmp_path, workspace=tmp_path, runtime=Runtime(),
                            voice=False, preload_providers=False, background_updates=False)
     client = await authenticated_client(app)
@@ -476,51 +818,52 @@ async def test_real_http_window_auth_and_exact_live_ink_frames(authenticated_cli
     with service.clients.bind(identity):
         await service.dispatch('session.create', {})
         sid = service.state['selectedSessionId']
-    # Unauthenticated requests and unbound clients cannot claim windows.
-    response = await client.post('/api/ink/windows', headers={'Authorization': 'Bearer invalid'},
-                                 json={'windowIds': [55]})
-    assert response.status == 401
-    response = await client.post('/api/ink/windows', json={'windowIds': [55]})
+    response = await client.post('/api/ink/windows', headers={'X-Amplifier-Client': identity},
+        json={'deviceId': 'local', 'windowIds': [99]})
     assert response.status == 403
-    headers = {'X-Amplifier-Client': identity}
-    response = await client.post('/api/ink/windows', headers=headers, json={'windowIds': [55, 55]})
-    assert response.status == 200 and await response.json() == {'overlayWindowIDs': [55]}
-    assert service.ink_overlay.overlay_window_ids() == [55]
-    if transport == 'ws':
-        stream = await client.ws_connect('/api/events/ws?transport=delta-v1&clientId=' + identity)
-        assert (await stream.receive_json(timeout=3))['event'] == 'state'
-    else:
-        stream = await client.get('/api/events?clientId=' + identity)
+    stream = (await client.ws_connect('/api/events/ws?transport=delta-v1&clientId=' + identity) if transport == 'ws'
+              else await client.get('/api/events?transport=delta-v1&clientId=' + identity))
 
-    with service.clients.bind(identity):
-        await service.ink_overlay.dispatch('ink.upsert', {
-            'sessionId': sid, 'id': 'answer', 'kind': KINDS[0], 'bounds': RECT})
-    expected = {'type': 'ink.upsert', 'item': service.ink_overlay.project(sid)['items'][0]}
-    try:
-        async with asyncio.timeout(5):
-            if transport == 'ws':
-                while True:
-                    frame = await stream.receive_json()
-                    if frame['event'] == 'ink.upsert':
-                        break
-                assert set(frame) == {'event', 'id', 'data'}
-                assert frame['id'].startswith('ink-') and frame['data'] == expected
-                # An ink frame must not replace the delta's previous state.
-                with service.clients.bind(identity):
-                    service._publish_changes()
-                while True:
-                    frame = await stream.receive_json()
-                    if frame['event'] == 'state-delta':
-                        break
-            else:
+    async def read_state():
+        if transport == 'ws':
+            frame = await stream.receive_json(timeout=3)
+        else:
+            async with asyncio.timeout(3):
                 while True:
                     line = await stream.content.readline()
-                    if line == b'event: ink.upsert\n':
+                    if line.startswith(b'event: '):
+                        kind = line[7:].decode().strip()
+                    if line.startswith(b'data: '):
+                        frame = {'event': kind, 'data': json.loads(line[6:])}
                         break
-                assert (await stream.content.readline()).startswith(b'id: ink-')
-                assert await stream.content.readline() == ('data: ' + json.dumps(expected) + '\n').encode()
-                assert await stream.content.readline() == b'\n'
+        assert frame['event'] in {'state', 'state-delta', 'shell'}
+        assert 'inkEvent' not in frame['data']
+        return frame
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+    async def tool(*args, **kwargs):
+        entered.set()
+        assert service.ink_overlay.project(sid)['controlLeaseActive']
+        await finish.wait()
+        return {'structuredContent': {}}
+    monkeypatch.setattr(service.computers, 'selected', lambda *args: 'fixture')
+    monkeypatch.setattr(service.computers, 'tool', tool)
+    task = None
+    try:
+        assert (await read_state())['event'] == 'state'
+        task = asyncio.create_task(service.computers._dispatch('computers.call', {
+            'sessionId': sid, 'name': CALL, 'arguments': {'method': 'desktop.action'}}, 'agent', sid))
+        await asyncio.wait_for(entered.wait(), 3)
+        await upsert(service.ink_overlay, sessionId=sid)
+        await read_state()
+        finish.set()
+        await task
+        await read_state()
+        assert not service.ink_overlay.project(sid)['controlLeaseActive']
     finally:
+        finish.set()
+        if task:
+            await task
         if transport == 'ws':
             await stream.close()
         else:
