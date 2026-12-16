@@ -20,7 +20,6 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable
 
-from .errors import AppError
 from .runtime_protocol import INPUT_CONTROLS, MAX_MESSAGE_BYTES, encode_message
 from .update_drain import UpdateDeferred
 from .performance_diagnostics import measure, measured
@@ -1143,7 +1142,7 @@ class RuntimeManager:
                 "elapsedSeconds": round(time.monotonic() - preparation["started_at"], 2)})
 
     async def _emit_progress(self, sid, row):
-        await self._emit_event(sid, row, "runtime.status", {"sessionId": sid, "status": "starting",
+        await row["emit"]("runtime.status", {"sessionId": sid, "status": "starting",
             "phase": row["phase"], "detail": row["detail"],
             "elapsedSeconds": int(time.monotonic() - row["started_at"]),
             "preparationProgress": True})
@@ -1310,18 +1309,11 @@ class RuntimeManager:
             # start/takeover may replace the callback during the fairness yield,
             # just as in the single-event path. Never call a retired callback.
             sink = row['emit']
-            try:
-                if isinstance(sink, EventSink):
-                    await sink.batch(events)
-                else:
-                    for kind, payload in events:
-                        await row['emit'](kind, payload)
-            except AppError:
-                _LOG.exception(
-                    'Host event batch handler raised AppError for worker %s (%d events); keeping live worker pipe open',
-                    sid, len(events),
-                )
-                return
+            if isinstance(sink, EventSink):
+                await sink.batch(events)
+            else:
+                for kind, payload in events:
+                    await row['emit'](kind, payload)
             # Delivery succeeded durably before lifecycle bookkeeping advances.
             for _, payload in events:
                 if payload.get('lifecycle') == 'background':
@@ -1411,14 +1403,14 @@ class RuntimeManager:
                         row['preparation_error'] = error
                         reported_error = str(error)
                         from .worker_diagnostics import diagnostic_reference
-                        await self._emit_event(sid, row, 'runtime.error', {'sessionId': sid,
+                        await row['emit']('runtime.error', {'sessionId': sid,
                             'error': str(error), 'errorType': 'RuntimeStartupError',
                             'phase': 'worker_startup', 'moduleFailures': error.failures,
                             **diagnostic_reference(error)})
                         if input_id:
                             # Only first sends are tracked here. A rejected
                             # retry cannot settle its earlier uncertain attempt.
-                            await self._emit_event(sid, row, 'runtime.delivery', {'sessionId': sid,
+                            await row['emit']('runtime.delivery', {'sessionId': sid,
                                 'inputId': input_id, 'delivery': 'failed'})
                     if future and not future.done():
                         if error:
@@ -1431,13 +1423,13 @@ class RuntimeManager:
                             and result.get('inputId', peer_input['inputId']) == peer_input['inputId']):
                         # Control replies can outlive their caller just like sends.
                         # Retain exact admission evidence, never another submission.
-                        await self._emit_event(sid, row, 'runtime.delivery', {'sessionId': sid,
+                        await row['emit']('runtime.delivery', {'sessionId': sid,
                             **peer_input, 'peerAdmission': result})
                     if (input_id and not data.get('error') and isinstance(result, dict)
                             and result.get('accepted') is True and result.get('inputId', input_id) == input_id):
                         # The HTTP caller may already have timed out. Reconcile
                         # only this send's receipt, without changing turn state.
-                        await self._emit_event(sid, row, 'runtime.delivery', {'sessionId': sid, 'inputId': input_id})
+                        await row['emit']('runtime.delivery', {'sessionId': sid, 'inputId': input_id})
                 elif data.get("type") == "runtime.progress":
                     if not row["ready"].done() and not row["closing"]:
                         row["phase"] = data.get("phase", row["phase"])
@@ -1481,14 +1473,14 @@ class RuntimeManager:
                     row["idle"] = True
                     row["idle_at"] = self.retention.clock()
                     self.retention.wake()
-                    await self._emit_event(sid, row, "runtime.status", {"sessionId": sid, "status": "ready", "phase": "ready",
+                    await row["emit"]("runtime.status", {"sessionId": sid, "status": "ready", "phase": "ready",
                         "detail": "Amplifier is ready.", "elapsedSeconds": int(time.monotonic() - row["started_at"]),
                         "runtimeOwnerId": row['runtimeOwnerId'], "configurationRevision": row['configurationRevision'],
                         "report": data.get("report", {})})
                 elif data.get("type") == "runtime.ownership":
                     row['yielded'] = data.get('status') == 'yielded'
                     row['yielding'] = data.get('status') in {'yielding', 'yield-failed'}
-                    await self._emit_event(sid, row, 'runtime.ownership', {'sessionId': sid,
+                    await row['emit']('runtime.ownership', {'sessionId': sid,
                         **{key: data[key] for key in ('status', 'source', 'detail') if key in data}})
                 elif data.get("type") == "runtime.error":
                     if row.get('startup_failure_reported'):
@@ -1502,7 +1494,7 @@ class RuntimeManager:
                         normalized = normalize_event(data, sid)
                         if (self.workers.get(sid) is row and not row['closing']
                                 and row['ready'].done() and normalized):
-                            await self._emit_event(sid, row, *normalized)
+                            await row['emit'](*normalized)
                         continue
                     from .session_health import failure_details
                     from .worker_diagnostics import validate_command_failure_facts
@@ -1562,7 +1554,7 @@ class RuntimeManager:
                     if not row["ready"].done():
                         row["ready"].set_exception(failure)
                     if isinstance(failure, SessionInUseError):
-                        await self._emit_event(sid, row, "runtime.ownership", {"sessionId": sid, "status": "blocked", "owner": failure.owner})
+                        await row["emit"]("runtime.ownership", {"sessionId": sid, "status": "blocked", "owner": failure.owner})
                     else:
                         from .module_failures import ConfiguredModuleError
                         execution_failure = None
@@ -1571,7 +1563,7 @@ class RuntimeManager:
                             execution_failure = public_execution_failure(data['executionFailure'])
                             if execution_failure and execution_failure['runtimeSessionId'] != row['runtime_id']:
                                 execution_failure = None
-                        await self._emit_event(sid, row, "runtime.error", {"sessionId": sid, "error": error,
+                        await row["emit"]("runtime.error", {"sessionId": sid, "error": error,
                             **({"errorType": "RuntimeStartupError"} if startup else
                                {"errorType": failure_details(error, data["errorType"])["errorType"]} if data.get("errorType") else {}),
                             **({'phase': 'worker_startup'} if startup else {}),
@@ -1588,7 +1580,7 @@ class RuntimeManager:
                         if startup:
                             row['startup_failure_reported'] = True
                 elif data.get("type") == "history.revised":
-                    await self._emit_event(sid, row, "history.revised", {**data, "sessionId": sid})
+                    await row["emit"]("history.revised", {**data, "sessionId": sid})
                 elif data.get("type") in {"approval.requested", "approval.resolved"} and data.get("id"):
                     # Only this live worker channel supplies ordinary tool
                     # scopes. Never accept them from saved/display event data.
@@ -1598,7 +1590,7 @@ class RuntimeManager:
                     scopes.pop(data['id'], None)
                     if data['type'] == 'approval.requested' and isinstance(scope, dict):
                         scopes[data['id']] = scope
-                    await self._emit_event(sid, row, data["type"], {**data, "sessionId": sid})
+                    await row["emit"](data["type"], {**data, "sessionId": sid})
                 else:
                     if data.get('type') == 'execution.event' and isinstance(data.get('event'), dict):
                         data = {**data, 'event': dict(data['event'])}
@@ -1648,7 +1640,7 @@ class RuntimeManager:
                             # bind its native jobs/children. Progress and peer
                             # chats cannot acquire that execution ownership.
                             normalized[1]['runtimeOwnerId'] = row['runtimeOwnerId']
-                        await self._emit_event(sid, row, *normalized)
+                        await row["emit"](*normalized)
             reader_phase = 'wait_exit'
             code = await _wait_worker(row)
             reader_exit = row['process'].returncode
@@ -1689,7 +1681,10 @@ class RuntimeManager:
             reader_exit = row['process'].returncode
             raise
         except Exception as exc:
-            _LOG.warning('Worker %s reader failed during %s (%s)', sid, reader_phase, type(exc).__name__, exc_info=True)
+            _LOG.warning(
+                'Worker %s reader failed during %s (%s, frame=%s)',
+                sid, reader_phase, type(exc).__name__, reader_frame,
+            )
             from .worker_diagnostics import command_failure_facts
             reader_reason, reader_facts = 'exception', command_failure_facts(exc)
             # Snapshot BEFORE containment cleanup. Its kill/exit must not be
@@ -1792,17 +1787,6 @@ class RuntimeManager:
         if reader is not None:
             return not reader.done()
         return not row.get('executionEnded')
-
-    async def _emit_event(self, sid, row, kind, payload):
-        try:
-            await row["emit"](kind, payload)
-            return True
-        except AppError:
-            _LOG.exception(
-                'Host event handler raised AppError for worker %s event %s; keeping live worker pipe open',
-                sid, kind,
-            )
-            return False
 
     async def _emit_best_effort(self, sid, row, kind, payload):
         try:

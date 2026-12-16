@@ -1444,13 +1444,15 @@ class AppService:
                     try:
                         with self.clients.bind(key[0]):
                             published[key] = self.session_state(key[1]) if key[1] is not None else self.browser_state()
-                    except Exception:
+                    except AssertionError:
+                        raise
+                    except Exception as exc:
                         # Durable state already committed in _save(); isolate
                         # one client's projection error from peers and callers.
                         failed.add(key)
                         logging.getLogger(__name__).warning(
-                            'Failed to project state for client %s (session %s); skipping queue delivery.',
-                            key[0], key[1], exc_info=True,
+                            'Failed to project state for client %s (session %s, %s); skipping queue delivery.',
+                            key[0], key[1], type(exc).__name__,
                         )
                         continue
                 snapshot = published[key]

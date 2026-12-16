@@ -1026,7 +1026,8 @@ def test_check_no_mounts_refuses_cross_device_and_bind_mounts_while_allowing_sym
         managed_deletion._check_no_mounts(root, root_dev=root.stat().st_dev + 1)
 
 
-async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events(tmp_path, monkeypatch):
+async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events(tmp_path, monkeypatch, caplog):
+    import logging
     import sys
     from amplifier_web.runtime import RuntimeManager
 
@@ -1052,12 +1053,14 @@ async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events
     app = AppService(tmp_path / 'app', manager, workspace=tmp_path)
     app.clients.attach('web', kind='web')
     app.clients.attach('peer', kind='web')
-    browser_queue = session_queue = None
+    browser_queue = session_queue = delete_task = None
     entered = threading.Event()
     release = threading.Event()
     try:
         running = await create(app)
         deleting = await create(app)
+        deleting['messages'] = [{'id': 'm-del', 'role': 'user', 'text': 'chat being deleted'}]
+        app._save()
         # User selects the chat being deleted in the browser client while `running` has a live worker.
         await command(app, 'web', 'session.select', {'id': deleting['id']})
         await command(app, 'peer', 'session.select', {'id': running['id']})
@@ -1068,11 +1071,9 @@ async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events
         worker_row = manager.workers[running['id']]
 
         original_read_plan = managed_deletion._read_plan
-        calls = {'n': 0}
 
         def paused_read_plan(*args, **kwargs):
-            calls['n'] += 1
-            if calls['n'] == 2:
+            if deleting.get('_deleting') and not entered.is_set():
                 # Runs off-thread after row['_deleting'] = True is set and app.lock is released.
                 entered.set()
                 assert release.wait(timeout=10)
@@ -1083,34 +1084,57 @@ async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events
         assert await asyncio.to_thread(entered.wait, 5)
         assert deleting.get('_deleting') is True
 
+        # Drain any pre-window frames and force a cold cache-miss projection during the delete window.
+        while not browser_queue.empty():
+            browser_queue.get_nowait()
+        while not session_queue.empty():
+            session_queue.get_nowait()
+        pre_window_revision = app.state['revision']
+        app._client_snapshots.clear()
+        app._browser_snapshot = None
+
         # Mutating actions on the deleting chat are still refused with 409.
         with pytest.raises(AppError, match='chat is being deleted') as exc_info:
             await command(app, 'web', 'conversation.send', {'sessionId': deleting['id'], 'text': 'blocked'})
         assert exc_info.value.status == 409
 
-        # Passive browser/session projections succeed and do not leak private deletion markers.
-        with app.clients.bind('web'):
-            browser_snap = app.browser_state()
-            session_snap = app.session_state(deleting['id'])
-        assert all('_deleting' not in row and '_deleting_preserve_workspace' not in row
-                   for row in browser_snap.get('sessions', []))
-        assert all('_deleting' not in row and '_deleting_preserve_workspace' not in row
-                   for row in session_snap.get('sessions', []))
+        with caplog.at_level(logging.WARNING):
+            # Cold passive browser/session projections (including transcript_windows._wire) succeed
+            # without 409 and without leaking private deletion markers.
+            with app.clients.bind('web'):
+                browser_snap = app.browser_state()
+                session_snap = app.session_state(deleting['id'])
+            assert all('_deleting' not in row and '_deleting_preserve_workspace' not in row
+                       for row in browser_snap.get('sessions', []))
+            assert all('_deleting' not in row and '_deleting_preserve_workspace' not in row
+                       for row in session_snap.get('sessions', []))
 
-        # While `deleting` is selected and mid-deletion, the unrelated live worker completes its turn.
-        send_result = await command(app, 'peer', 'conversation.send', {
-            'sessionId': running['id'], 'text': 'run while sibling deletes'})
-        assert send_result['delivery'] == 'accepted'
-        async with asyncio.timeout(5):
-            while not any(m.get('role') == 'assistant' and m.get('text') == 'still alive during peer delete'
-                          for m in running['messages']):
-                await asyncio.sleep(0.02)
+            # Unrelated fan-outs outside _publish (e.g. peer session.pin) also succeed cleanly.
+            pin_result = await command(app, 'peer', 'session.pin', {'id': running['id'], 'pinned': True})
+            assert pin_result['accepted'] is True
+
+            # While `deleting` is selected and mid-deletion, the unrelated live worker completes its turn.
+            send_result = await command(app, 'peer', 'conversation.send', {
+                'sessionId': running['id'], 'text': 'run while sibling deletes'})
+            assert send_result['delivery'] == 'accepted'
+            async with asyncio.timeout(5):
+                while not (
+                    any(m.get('role') == 'assistant' and m.get('text') == 'still alive during peer delete'
+                        for m in running['messages'])
+                    and (running.get('collaborationGeneration') or {}).get('terminal') is True
+                ):
+                    await asyncio.sleep(0.02)
 
         assert worker_row['process'].returncode is None
         assert manager.workers.get(running['id']) is worker_row
         assert running.get('status') != 'error'
         assert running.get('errorType') != 'WorkerCommunicationError'
-        assert not browser_queue.empty()
+        # Fresh post-window frames arrived for the browser watching `deleting` with zero projection warnings.
+        frames = []
+        while not browser_queue.empty():
+            frames.append(browser_queue.get_nowait())
+        assert frames and frames[-1]['revision'] > pre_window_revision
+        assert not any('Failed to project state' in rec.message for rec in caplog.records)
 
         release.set()
         deleted = await asyncio.wait_for(delete_task, 10)
@@ -1119,6 +1143,9 @@ async def test_mid_deletion_selected_chat_does_not_break_unrelated_worker_events
         assert worker_row['process'].returncode is None
     finally:
         release.set()
+        if delete_task is not None and not delete_task.done():
+            delete_task.cancel()
+            await asyncio.gather(delete_task, return_exceptions=True)
         if browser_queue is not None:
             app.unsubscribe(browser_queue)
         if session_queue is not None:
@@ -1140,10 +1167,14 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
         good_queue = app.subscribe()
 
     original_browser_state = app.browser_state
+    fault = {'mode': 'runtime'}
 
     def flaky_browser_state(session_id=None):
         if app.clients.current.get() == 'bad-web':
-            raise RuntimeError('synthetic client projection failure')
+            if fault['mode'] == 'runtime':
+                raise RuntimeError('synthetic client projection failure')
+            if fault['mode'] == 'assertion':
+                raise AssertionError('invariant violation must propagate')
         return original_browser_state(session_id=session_id)
 
     monkeypatch.setattr(app, 'browser_state', flaky_browser_state)
@@ -1158,7 +1189,27 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
         snapshot = good_queue.get_nowait()
         assert snapshot['revision'] == app.state['revision']
         assert app._progress_dirty is False
-        assert any('Failed to project state for client bad-web' in rec.message for rec in caplog.records)
+        assert any('Failed to project state for client bad-web' in rec.message and 'RuntimeError' in rec.message
+                   for rec in caplog.records)
+        assert not any('synthetic client projection failure' in rec.message for rec in caplog.records)
+
+        # Transient failure must not poison subsequent publications once cleared.
+        fault['mode'] = None
+        await app.on_runtime_event('assistant.message', {
+            'sessionId': session['id'],
+            'text': 'recovered on next publish',
+        })
+        assert not bad_queue.empty()
+        assert bad_queue.get_nowait()['revision'] == app.state['revision']
+
+        # Programming/test AssertionErrors must still propagate loudly.
+        fault['mode'] = 'assertion'
+        with pytest.raises(AssertionError, match='invariant violation'):
+            await app.on_runtime_event('assistant.message', {
+                'sessionId': session['id'],
+                'text': 'assertion propagates',
+            })
     finally:
+        fault['mode'] = None
         app.unsubscribe(bad_queue)
         app.unsubscribe(good_queue)
