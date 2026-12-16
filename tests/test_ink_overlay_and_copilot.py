@@ -745,7 +745,7 @@ async def test_no_matching_native_overlay_has_zero_scheduling_or_timer_overhead(
     assert forwarded == [True]
 
 
-async def test_ack_wait_requires_every_matching_client_or_its_disconnect():
+async def test_ack_wait_fails_closed_on_disconnect_before_ack():
     service = ink_service()
     manager = service.ink_overlay
     first, second = subscribe(service), subscribe(service, 'other')
@@ -760,12 +760,45 @@ async def test_ack_wait_requires_every_matching_client_or_its_disconnect():
         # this overlay never received, nor reset an already-active lease.
         manager.acquire_control_lease('remote', 'unrelated')
         assert manager.acquire_control_lease('fixture', 'concurrent') == generation
+        # Disconnecting before confirming click-through fails closed for this attempt.
         manager.unsubscribe(second)
-        assert await asyncio.wait_for(waiting, .2)
+        assert await asyncio.wait_for(waiting, .2) is False
         assert manager._subscribers[first]['ack_generation'] == generation
+        # A subsequent attempt sees only the remaining already-ACKed subscriber.
+        assert await manager.wait_for_lease_ack('fixture', generation, is_local=True, timeout=0) is True
     finally:
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
+
+
+async def test_disconnect_before_ack_never_dispatches_input(wired, monkeypatch):
+    queue = subscribe(wired)
+    dispatched = []
+
+    async def tool(*args, **kwargs):
+        dispatched.append(True)
+        return {'isError': False, 'content': []}
+
+    monkeypatch.setattr(wired.computers, 'tool', tool)
+    call_task = asyncio.create_task(wired.computers._dispatch('computers.call', {
+        'sessionId': 'chat-a', 'name': CALL,
+        'arguments': {'method': 'desktop.action'}}, 'agent', 'chat-a'))
+    try:
+        await asyncio.sleep(0.02)
+        wired.ink_overlay.unsubscribe(queue)
+        with pytest.raises(AppError) as denied:
+            await asyncio.wait_for(call_task, .5)
+        assert denied.value.code == 'ink_lease_ack_timeout'
+        assert dispatched == []
+        assert not wired.ink_overlay.lease_holders and not wired.computers.running
+        # Once disconnected, a fresh attempt with no attached overlay proceeds normally.
+        result = await wired.computers._dispatch('computers.call', {
+            'sessionId': 'chat-a', 'name': CALL,
+            'arguments': {'method': 'desktop.action'}}, 'agent', 'chat-a')
+        assert result['accepted'] is True and dispatched == [True]
+    finally:
+        call_task.cancel()
+        await asyncio.gather(call_task, return_exceptions=True)
 
 
 async def test_expired_device_binding_never_reuses_a_previously_acknowledged_generation():

@@ -205,9 +205,18 @@ class InkOverlayManager:
 
     async def wait_for_lease_ack(self, device_id, generation, *, is_local=False, timeout=0.5) -> bool:
         deadline = None
+        required: dict[asyncio.Queue, int] = {}
         while True:
             self._lease_ack_changed.clear()
             pending = False
+            for queue, required_gen in list(required.items()):
+                row = self._subscribers.get(queue)
+                if row is None:
+                    # A native overlay disconnected while its ACK was outstanding:
+                    # fail closed for this attempt rather than dispatching unconfirmed input.
+                    return False
+                if row['ack_generation'] < required_gen:
+                    pending = True
             for queue, row in self._subscribers.items():
                 if self.service.clients.records.get(row['client_id'], {}).get('kind') != 'native':
                     continue
@@ -220,6 +229,7 @@ class InkOverlayManager:
                     row['lease_generation'] = generation
                     self._enqueue(queue, self._lease_event(row))
                 if row['ack_generation'] < row['lease_generation']:
+                    required[queue] = max(required.get(queue, -1), row['lease_generation'])
                     pending = True
             if not pending:
                 # No scheduling or timer allocation without attached overlays,
