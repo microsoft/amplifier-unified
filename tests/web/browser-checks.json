@@ -1541,6 +1541,7 @@
     "chat-title",
     "message-outbox",
     "queued-messages",
+    "transcript-overflow-lifecycle",
     "consumer-update-action",
     "update-message-delivery",
     "retained-update-recovery",
