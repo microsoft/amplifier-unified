@@ -501,7 +501,7 @@ source = { git = "https://github.com/microsoft/amplifier-module-tool-search?rev=
 [[package]]
 name = "amplifier-module-tool-skills"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=509cabe8bd4aa6c54c54ca9d99e6b5ff79180632#509cabe8bd4aa6c54c54ca9d99e6b5ff79180632" }
+source = { git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=52abe0fbb9ab1d965ac837d695c294b7d407a77e#52abe0fbb9ab1d965ac837d695c294b7d407a77e" }
 dependencies = [
     { name = "pyyaml" },
 ]
@@ -631,7 +631,7 @@ requires-dist = [
     { name = "amplifier-module-provider-local-decisions", marker = "extra == 'decisions-local'", git = "https://github.com/microsoft/amplifier-module-provider-local-decisions?rev=main" },
     { name = "amplifier-module-provider-openai", extras = ["decisions"], marker = "extra == 'decisions-openai'", git = "https://github.com/microsoft/amplifier-module-provider-openai?rev=main" },
     { name = "amplifier-module-tool-mcp", git = "https://github.com/microsoft/amplifier-module-tool-mcp?rev=e7da386fb2d632793e4f92614a40647f53aeb880" },
-    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=509cabe8bd4aa6c54c54ca9d99e6b5ff79180632" },
+    { name = "amplifier-module-tool-skills", git = "https://github.com/microsoft/amplifier-bundle-skills?subdirectory=modules%2Ftool-skills&rev=52abe0fbb9ab1d965ac837d695c294b7d407a77e" },
     { name = "certifi", specifier = ">=2025.1.31" },
     { name = "cryptography", specifier = ">=44,<51" },
     { name = "filelock", specifier = ">=4.3.3,<5" },

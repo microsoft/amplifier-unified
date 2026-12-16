@@ -28,7 +28,7 @@ dependencies = [
     # Accepted shared SDK transport and modern capability owner.
     "amplifier-module-tool-mcp @ git+https://github.com/microsoft/amplifier-module-tool-mcp@e7da386fb2d632793e4f92614a40647f53aeb880",
     # Shared manifest and skill-scope policy also run in the host bridge.
-    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@509cabe8bd4aa6c54c54ca9d99e6b5ff79180632#subdirectory=modules/tool-skills",
+    "amplifier-module-tool-skills @ git+https://github.com/microsoft/amplifier-bundle-skills@52abe0fbb9ab1d965ac837d695c294b7d407a77e#subdirectory=modules/tool-skills",
     "httpx>=0.28,<1",
     "certifi>=2025.1.31",
     # Included host capability: installers ship this library and its closure.
