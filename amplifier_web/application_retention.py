@@ -196,6 +196,20 @@ ConvertTo-Json -InputObject @{values=$answer;missing=$missing;seen=$seen} -Depth
 """
 
 
+_EXITING_PROCESS_OPERATIONS = frozenset({
+    'GetProcessTimes', 'QueryFullProcessImageNameW', 'NtQueryInformationProcess',
+})
+_STATUS_PROCESS_IS_TERMINATING = frozenset({-1073741558, 0xC000010A})
+
+
+def _maybe_exiting_process_error(error):
+    operation = getattr(error, 'native_operation', None)
+    if operation not in _EXITING_PROCESS_OPERATIONS:
+        return False
+    return (getattr(error, 'winerror', None) == 31
+            or getattr(error, 'native_status', None) in _STATUS_PROCESS_IS_TERMINATING)
+
+
 def _windows_process_missing(value):
     from .windows_task_runtime import process
     if (not isinstance(value, dict) or type(value.get('pid')) is not int
@@ -210,6 +224,20 @@ def _windows_process_missing(value):
                 return []
             return [actual['image'], actual['commandLine']]
     except (OSError, ValueError) as error:
+        if isinstance(error, OSError) and _maybe_exiting_process_error(error):
+            # A process that exited between enumeration and metadata read can leave a
+            # zombie handle whose QueryFullProcessImageNameW fails with ERROR_GEN_FAILURE
+            # (31) or STATUS_PROCESS_IS_TERMINATING. Escalate (never weaken) to a
+            # synchronized handle so only kernel-proven exit (WaitForSingleObject == 0
+            # or OpenProcess winerror=87) can omit the PID; a recycled live PID returns
+            # its current image/command line, and any refusal preserves the original error.
+            try:
+                with process(value['pid'], query_only=False, command_line=True) as verified:
+                    if verified is None:
+                        return []
+                    return [verified['image'], verified['commandLine']]
+            except (OSError, ValueError):
+                pass
         detail = ''
         operation = getattr(error, 'native_operation', None)
         if operation in {'OpenProcess', 'GetProcessTimes', 'QueryFullProcessImageNameW',
